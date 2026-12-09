@@ -3764,9 +3764,12 @@ mod tests {
         expected_ledger_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
     }
 
+    type CheckpointHook = Box<dyn FnMut(&FakeAppTransactionOps, AppTxFailurePoint) + Send>;
+
     struct FakeAppTransactionOps {
         state: Mutex<FakeState>,
         fence_probe: Mutex<Option<FenceProbe>>,
+        checkpoint_hook: Mutex<Option<CheckpointHook>>,
         extra_inprocess_fault: Mutex<Option<AppTxFailurePoint>>,
         cleanup_sync_fault: Mutex<Option<(AppTransactionKind, AppTransactionState, PathBuf)>>,
         preflight_probe: Mutex<Option<(&'static str, rusqlite::Connection)>>,
@@ -3811,6 +3814,7 @@ mod tests {
                 cleanup_sync_fault: Mutex::new(None),
                 preflight_probe: Mutex::new(None),
                 fence_probe: Mutex::new(None),
+                checkpoint_hook: Mutex::new(None),
                 extra_inprocess_fault: Mutex::new(None),
                 real_candidate_config: Mutex::new(None),
                 real_candidate_child: Mutex::new(None),
@@ -4152,6 +4156,14 @@ mod tests {
                     Some(j.app_bundle.new_generation_id.as_str())
                 );
                 p.reach("candidate", None, true);
+            }
+            let maybe_hook = self.checkpoint_hook.lock().unwrap().take();
+            if let Some(mut hook) = maybe_hook {
+                hook(self, point);
+                let mut slot = self.checkpoint_hook.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(hook);
+                }
             }
             if self.state.lock().unwrap().fail_at == Some(point)
                 || *self.extra_inprocess_fault.lock().unwrap() == Some(point)

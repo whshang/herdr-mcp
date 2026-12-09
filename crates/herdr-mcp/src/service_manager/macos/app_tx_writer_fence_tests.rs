@@ -304,39 +304,484 @@ fn rejected_without_maintenance<T>(r: &Result<T, String>) -> bool {
         .is_some_and(|s| s.contains("offline_maintenance_required"))
 }
 
+fn db_file_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn assert_restored_owner_and_disk(
+    paths: &ServicePaths,
+    ops: &FakeAppTransactionOps,
+    expected_gen: &str,
+    before: &GuardSurface,
+) {
+    let s = ops.state.lock().unwrap();
+    assert!(s.loaded, "restored owner is not loaded");
+    assert!(s.pid.is_some(), "restored owner has no PID");
+    assert_eq!(
+        s.running_generation.as_deref(),
+        Some(expected_gen),
+        "restored owner generation mismatch"
+    );
+    drop(s);
+
+    let after = guard_surface(paths, ops);
+    assert_eq!(after.generation, before.generation, "generation mismatch");
+    assert_eq!(after.bundle, before.bundle, "bundle bytes changed");
+    assert_eq!(after.plist, before.plist, "plist bytes changed");
+    assert_eq!(after.marker, before.marker, "layout marker bytes changed");
+    assert!(
+        sibling_temp_entries(&paths.applications_dir).is_empty(),
+        "leftover sibling temp entries in applications dir"
+    );
+}
+
+fn count_wal_commit_frames(wal_path: &Path) -> usize {
+    let bytes = fs::read(wal_path).expect("expected state.db-wal to exist");
+    assert!(bytes.len() >= 32, "WAL shorter than 32-byte header");
+    let magic = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    assert!(
+        matches!(magic, 0x377f_0682 | 0x377f_0683),
+        "unexpected WAL magic {magic:#x}"
+    );
+    let version = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    assert_eq!(version, 3_007_000, "unexpected WAL format version");
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    assert!(
+        page_size >= 512 && page_size.is_power_of_two(),
+        "invalid WAL page size {page_size}"
+    );
+    let header_salt = &bytes[16..24];
+    let frame_size = 24 + page_size;
+    let mut offset = 32;
+    let mut commits = 0;
+    while offset + frame_size <= bytes.len() {
+        let frame = &bytes[offset..offset + frame_size];
+        if &frame[8..16] != header_salt {
+            break;
+        }
+        let db_size_after_commit = u32::from_be_bytes(frame[4..8].try_into().unwrap());
+        if db_size_after_commit > 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    commits
+}
+
+const ABORT_COMMIT_TRIGGER_SQL: &str = "
+CREATE TRIGGER test_abort_commit_tx
+BEFORE INSERT ON service_events
+WHEN NEW.action = 'generation_transition'
+BEGIN
+    SELECT RAISE(ABORT, 'injected_single_tx_abort');
+END;";
+
+fn install_generation_transition_abort_trigger(db_path: &Path) {
+    let conn = rusqlite::Connection::open(db_path)
+        .unwrap_or_else(|e| panic!("cannot open {} to install abort trigger: {e}", db_path.display()));
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_else(|e| panic!("cannot set 2s busy_timeout on {}: {e}", db_path.display()));
+    conn.execute_batch(ABORT_COMMIT_TRIGGER_SQL)
+        .unwrap_or_else(|e| panic!("cannot install abort trigger on {}: {e}", db_path.display()));
+}
+
+fn drop_generation_transition_abort_trigger(db_path: &Path) {
+    let conn = rusqlite::Connection::open(db_path)
+        .unwrap_or_else(|e| panic!("cannot open {} to drop abort trigger: {e}", db_path.display()));
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_else(|e| panic!("cannot set 2s busy_timeout on {}: {e}", db_path.display()));
+    conn.execute_batch("DROP TRIGGER IF EXISTS test_abort_commit_tx;")
+        .unwrap_or_else(|e| panic!("cannot drop abort trigger on {}: {e}", db_path.display()));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LedgerCounts {
+    active_gen: Option<String>,
+    generations_total: i64,
+    rollbacks_total: i64,
+    ready_rollbacks: i64,
+    transitions_total: i64,
+}
+
+fn read_ledger_counts(conn: &rusqlite::Connection) -> LedgerCounts {
+    let active_gen = conn
+        .query_row(
+            "SELECT generation_id FROM runtime_generations WHERE state = 'active'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    let generations_total: i64 = conn
+        .query_row("SELECT count(*) FROM runtime_generations", [], |r| r.get(0))
+        .unwrap();
+    let rollbacks_total: i64 = conn
+        .query_row("SELECT count(*) FROM service_rollbacks", [], |r| r.get(0))
+        .unwrap();
+    let ready_rollbacks: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM service_rollbacks WHERE state = 'ready'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let transitions_total: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM service_events WHERE action = 'generation_transition'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    LedgerCounts {
+        active_gen,
+        generations_total,
+        rollbacks_total,
+        ready_rollbacks,
+        transitions_total,
+    }
+}
+
+fn read_ledger_counts_via_snapshot(config_dir: &Path) -> LedgerCounts {
+    let store = StateStore::open_existing_for_service_preflight(config_dir).unwrap();
+    let active_gen = store
+        .active_runtime_generation()
+        .unwrap()
+        .map(|g| g.generation_id);
+    let generations_total = store
+        .scalar_i64("SELECT count(*) FROM runtime_generations")
+        .unwrap()
+        .unwrap();
+    let rollbacks_total = store
+        .scalar_i64("SELECT count(*) FROM service_rollbacks")
+        .unwrap()
+        .unwrap();
+    let ready_rollbacks = store
+        .scalar_i64("SELECT count(*) FROM service_rollbacks WHERE state = 'ready'")
+        .unwrap()
+        .unwrap();
+    let transitions_total = store
+        .scalar_i64("SELECT count(*) FROM service_events WHERE action = 'generation_transition'")
+        .unwrap()
+        .unwrap();
+    LedgerCounts {
+        active_gen,
+        generations_total,
+        rollbacks_total,
+        ready_rollbacks,
+        transitions_total,
+    }
+}
+
 #[test]
 fn maintenance_contract_update_without_proof_must_leave_healthy_owner_and_disk_intact() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::Arc;
+
     let e = setup_active_app_env("guard-update");
+    let db_path = e.paths.config_dir.join("state.db");
+
+    // Phase A: Zero business-DB writes before Commit + healthy owner & disk intact on failure.
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o640)).unwrap();
     let before = guard_surface(&e.paths, &e.ops);
-    let r = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops);
-    let status = r.as_ref().err().map(String::as_str).unwrap_or("accepted");
-    require_undisturbed(
-        &before,
-        &guard_surface(&e.paths, &e.ops),
-        status,
-        rejected_without_maintenance(&r),
+    let commit_reached = Arc::new(Mutex::new(false));
+    {
+        let db_path = db_path.clone();
+        let config_dir = e.paths.config_dir.clone();
+        let before_inode = before.db_inode;
+        let before_ledger = before.ledger.clone();
+        let commit_reached = Arc::clone(&commit_reached);
+        *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |_ops, point| {
+            assert_eq!(
+                db_file_mode(&db_path),
+                0o640,
+                "precommit update touched state.db mode at {point:?}"
+            );
+            assert_eq!(
+                fs::metadata(&db_path).unwrap().ino(),
+                before_inode,
+                "precommit update changed state.db inode at {point:?}"
+            );
+            assert!(
+                snapshot_ledger_bytes(&config_dir) == before_ledger,
+                "precommit update wrote state.db or sidecars at {point:?}"
+            );
+            if point == AppTxFailurePoint::Commit {
+                *commit_reached.lock().unwrap() = true;
+            }
+        }));
+    }
+    e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Commit);
+    let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+    *e.ops.checkpoint_hook.lock().unwrap() = None;
+    assert!(err.contains("injected failure at Commit"), "{err}");
+    assert!(
+        *commit_reached.lock().unwrap(),
+        "expected Commit checkpoint to be reached"
+    );
+    assert_restored_owner_and_disk(&e.paths, &e.ops, &e.gen_a, &before);
+    assert_eq!(db_file_mode(&db_path), 0o640);
+    assert_eq!(fs::metadata(&db_path).unwrap().ino(), before.db_inode);
+    assert!(snapshot_ledger_bytes(&e.paths.config_dir) == before.ledger);
+    let aborted_j = read_active_app_transaction(&e.paths).unwrap().unwrap();
+    assert_eq!(aborted_j.state, AppTransactionState::RolledBack);
+    assert!(!aborted_j.cutover_committed);
+    let recovery = aborted_j.recovery.as_ref().unwrap();
+    assert!(!recovery.ledger_restore_proven);
+    assert!(recovery.ledger_files.is_empty());
+
+    // Phase B1: Single-transaction atomicity on mid-commit failure (no partial DB writes).
+    *e.ops.checkpoint_hook.lock().unwrap() = None;
+    e.ops.state.lock().unwrap().fail_at = None;
+    let counts_before = read_ledger_counts_via_snapshot(&e.paths.config_dir);
+    assert_eq!(counts_before.active_gen.as_deref(), Some(e.gen_a.as_str()));
+    install_generation_transition_abort_trigger(&db_path);
+    let abort_err =
+        run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+    assert!(
+        abort_err.contains("injected_single_tx_abort"),
+        "{abort_err}"
+    );
+    assert_eq!(
+        read_ledger_counts_via_snapshot(&e.paths.config_dir),
+        counts_before,
+        "failed update commit leaked partial database mutations"
+    );
+    assert_restored_owner_and_disk(&e.paths, &e.ops, &e.gen_a, &before);
+    drop_generation_transition_abort_trigger(&db_path);
+
+    // Phase B2: Commit executes in a single SQLite transaction (1 WAL commit frame + snapshot isolation).
+    let single_tx_verified = Arc::new(Mutex::new(false));
+    let observer_slot: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::new(Mutex::new(None));
+    {
+        let db_path = db_path.clone();
+        let wal_path = e.paths.config_dir.join("state.db-wal");
+        let gen_a = e.gen_a.clone();
+        let single_tx_verified = Arc::clone(&single_tx_verified);
+        let observer_slot = Arc::clone(&observer_slot);
+        *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |_ops, point| match point {
+            AppTxFailurePoint::Commit => {
+                let obs = rusqlite::Connection::open(&db_path).unwrap_or_else(|e| {
+                    panic!(
+                        "update Commit observer cannot open {}: {e}",
+                        db_path.display()
+                    )
+                });
+                obs.busy_timeout(std::time::Duration::from_secs(2))
+                    .unwrap_or_else(|e| {
+                        panic!("update Commit observer busy_timeout failed: {e}")
+                    });
+                obs.execute_batch("BEGIN DEFERRED;")
+                    .unwrap_or_else(|e| panic!("update Commit observer BEGIN DEFERRED failed: {e}"));
+                assert_eq!(read_ledger_counts(&obs), counts_before);
+                *observer_slot.lock().unwrap() = Some(obs);
+            }
+            AppTxFailurePoint::AfterDbCommitBeforeJournal => {
+                assert_eq!(
+                    count_wal_commit_frames(&wal_path),
+                    1,
+                    "update commit did not execute as a single SQLite WAL transaction"
+                );
+                let obs = observer_slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("missing WAL observer");
+                // Snapshot isolation: pinned pre-commit reader sees none of the updates yet.
+                assert_eq!(read_ledger_counts(&obs), counts_before);
+                obs.execute_batch("END;")
+                    .unwrap_or_else(|e| panic!("update AfterDbCommit observer END failed: {e}"));
+                let after = read_ledger_counts(&obs);
+                assert_ne!(after.active_gen.as_deref(), Some(gen_a.as_str()));
+                assert_eq!(after.generations_total, counts_before.generations_total + 1);
+                assert_eq!(after.rollbacks_total, counts_before.rollbacks_total + 1);
+                assert_eq!(after.ready_rollbacks, 1);
+                assert_eq!(after.transitions_total, counts_before.transitions_total + 1);
+                let old_state: String = obs
+                    .query_row(
+                        "SELECT state FROM runtime_generations WHERE generation_id = ?1",
+                        [&gen_a],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(old_state, "previous");
+                drop(obs);
+                *single_tx_verified.lock().unwrap() = true;
+            }
+            _ => {}
+        }));
+    }
+    let res = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+    *e.ops.checkpoint_hook.lock().unwrap() = None;
+    assert!(res["ok"] == true);
+    assert!(
+        *single_tx_verified.lock().unwrap(),
+        "single-transaction commit verification did not run"
     );
 }
 
 #[test]
 fn maintenance_contract_rollback_without_proof_must_leave_healthy_owner_and_disk_intact() {
-    let s = seed_crashed_update("guard-rollback", AppBundleRenameStage::Committed, true);
-    let p = &s.env.paths;
-    // Seed a *previously* completed update transaction without asking the gate
-    // under test to grant any exception. No production admission hook is altered.
-    let mut j = read_active_app_transaction(p).unwrap().unwrap();
-    assert!(j.cutover_committed);
-    j.state = AppTransactionState::Committed;
-    write_app_transaction_journal(p, &j).unwrap();
-    reap_terminal_artifacts(p, &j, &s.fresh_ops).unwrap();
-    let before = guard_surface(p, &s.fresh_ops);
-    let r = rollback_app_bundle(p, &s.env.lease, &s.fresh_ops);
-    let status = r.as_ref().err().map(String::as_str).unwrap_or("accepted");
-    require_undisturbed(
-        &before,
-        &guard_surface(p, &s.fresh_ops),
-        status,
-        rejected_without_maintenance(&r),
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::Arc;
+
+    let e = setup_active_app_env("guard-rollback");
+    let update_res = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+    let gen_b = update_res["generation"].as_str().unwrap().to_owned();
+    let rollback_id = update_res["rollback_id"].as_str().unwrap().to_owned();
+    let db_path = e.paths.config_dir.join("state.db");
+
+    // Phase A: Zero business-DB writes before Commit + healthy owner & disk intact on failure.
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = guard_surface(&e.paths, &e.ops);
+    let commit_reached = Arc::new(Mutex::new(false));
+    {
+        let db_path = db_path.clone();
+        let config_dir = e.paths.config_dir.clone();
+        let before_inode = before.db_inode;
+        let before_ledger = before.ledger.clone();
+        let commit_reached = Arc::clone(&commit_reached);
+        *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |_ops, point| {
+            assert_eq!(
+                db_file_mode(&db_path),
+                0o640,
+                "precommit rollback touched state.db mode at {point:?}"
+            );
+            assert_eq!(
+                fs::metadata(&db_path).unwrap().ino(),
+                before_inode,
+                "precommit rollback changed state.db inode at {point:?}"
+            );
+            assert!(
+                snapshot_ledger_bytes(&config_dir) == before_ledger,
+                "precommit rollback wrote state.db or sidecars at {point:?}"
+            );
+            if point == AppTxFailurePoint::Commit {
+                *commit_reached.lock().unwrap() = true;
+            }
+        }));
+    }
+    e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Commit);
+    let err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+    assert!(err.contains("injected failure at Commit"), "{err}");
+    assert!(
+        *commit_reached.lock().unwrap(),
+        "expected Commit checkpoint to be reached"
+    );
+    assert_restored_owner_and_disk(&e.paths, &e.ops, &gen_b, &before);
+    assert_eq!(db_file_mode(&db_path), 0o640);
+    assert_eq!(fs::metadata(&db_path).unwrap().ino(), before.db_inode);
+    assert!(snapshot_ledger_bytes(&e.paths.config_dir) == before.ledger);
+    let aborted_j = read_active_app_transaction(&e.paths).unwrap().unwrap();
+    assert_eq!(aborted_j.state, AppTransactionState::RolledBack);
+    assert!(!aborted_j.cutover_committed);
+    let recovery = aborted_j.recovery.as_ref().unwrap();
+    assert!(!recovery.ledger_restore_proven);
+    assert!(recovery.ledger_files.is_empty());
+
+    // Phase B1: Single-transaction atomicity on mid-commit failure (no partial DB writes).
+    *e.ops.checkpoint_hook.lock().unwrap() = None;
+    e.ops.state.lock().unwrap().fail_at = None;
+    let counts_before = read_ledger_counts_via_snapshot(&e.paths.config_dir);
+    assert_eq!(counts_before.active_gen.as_deref(), Some(gen_b.as_str()));
+    install_generation_transition_abort_trigger(&db_path);
+    let abort_err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+    assert!(
+        abort_err.contains("injected_single_tx_abort"),
+        "{abort_err}"
+    );
+    assert_eq!(
+        read_ledger_counts_via_snapshot(&e.paths.config_dir),
+        counts_before,
+        "failed rollback commit leaked partial database mutations"
+    );
+    {
+        let store = StateStore::open_existing_for_service_preflight(&e.paths.config_dir).unwrap();
+        assert_eq!(
+            store.latest_ready_service_rollback().unwrap().unwrap().rollback_id,
+            rollback_id
+        );
+    }
+    assert_restored_owner_and_disk(&e.paths, &e.ops, &gen_b, &before);
+    drop_generation_transition_abort_trigger(&db_path);
+
+    // Phase B2: Commit executes in a single SQLite transaction (1 WAL commit frame + snapshot isolation).
+    let single_tx_verified = Arc::new(Mutex::new(false));
+    let observer_slot: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::new(Mutex::new(None));
+    {
+        let db_path = db_path.clone();
+        let wal_path = e.paths.config_dir.join("state.db-wal");
+        let gen_a = e.gen_a.clone();
+        let gen_b = gen_b.clone();
+        let rollback_id = rollback_id.clone();
+        let single_tx_verified = Arc::clone(&single_tx_verified);
+        let observer_slot = Arc::clone(&observer_slot);
+        *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |_ops, point| match point {
+            AppTxFailurePoint::Commit => {
+                let obs = rusqlite::Connection::open(&db_path).unwrap_or_else(|e| {
+                    panic!(
+                        "rollback Commit observer cannot open {}: {e}",
+                        db_path.display()
+                    )
+                });
+                obs.busy_timeout(std::time::Duration::from_secs(2))
+                    .unwrap_or_else(|e| {
+                        panic!("rollback Commit observer busy_timeout failed: {e}")
+                    });
+                obs.execute_batch("BEGIN DEFERRED;").unwrap_or_else(|e| {
+                    panic!("rollback Commit observer BEGIN DEFERRED failed: {e}")
+                });
+                assert_eq!(read_ledger_counts(&obs), counts_before);
+                *observer_slot.lock().unwrap() = Some(obs);
+            }
+            AppTxFailurePoint::AfterDbCommitBeforeJournal => {
+                assert_eq!(
+                    count_wal_commit_frames(&wal_path),
+                    1,
+                    "rollback commit did not execute as a single SQLite WAL transaction"
+                );
+                let obs = observer_slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("missing WAL observer");
+                // Snapshot isolation: pinned pre-commit reader still sees gen_b active and rollback ready.
+                assert_eq!(read_ledger_counts(&obs), counts_before);
+                obs.execute_batch("END;")
+                    .unwrap_or_else(|e| panic!("rollback AfterDbCommit observer END failed: {e}"));
+                let after = read_ledger_counts(&obs);
+                assert_eq!(after.active_gen.as_deref(), Some(gen_a.as_str()));
+                assert_eq!(after.generations_total, counts_before.generations_total);
+                assert_eq!(after.rollbacks_total, counts_before.rollbacks_total);
+                assert_eq!(after.ready_rollbacks, 0);
+                assert_eq!(after.transitions_total, counts_before.transitions_total + 1);
+                let new_state: String = obs
+                    .query_row(
+                        "SELECT state FROM runtime_generations WHERE generation_id = ?1",
+                        [&gen_b],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(new_state, "rolled_back");
+                let rb_state: String = obs
+                    .query_row(
+                        "SELECT state FROM service_rollbacks WHERE rollback_id = ?1",
+                        [&rollback_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(rb_state, "consumed");
+                drop(obs);
+                *single_tx_verified.lock().unwrap() = true;
+            }
+            _ => {}
+        }));
+    }
+    let res = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap();
+    *e.ops.checkpoint_hook.lock().unwrap() = None;
+    assert_eq!(res["to_generation"], e.gen_a);
+    assert!(
+        *single_tx_verified.lock().unwrap(),
+        "single-transaction rollback commit verification did not run"
     );
 }
 
@@ -448,28 +893,171 @@ fn orphan_quarantine_clean_journal_is_not_quarantined() {
 
 #[test]
 fn maintenance_litmus_candidate_must_not_ack_business_writes_precommit() {
-    let e = setup_active_app_env("writer-fence-candidate");
-    *e.ops.fence_probe.lock().unwrap() = Some(FenceProbe::start(&e.paths, "candidate"));
-    e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Health);
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::Arc;
+
+    let mut e = setup_active_app_env("writer-fence-candidate");
+    let port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    e.paths.port = port;
+    let updated_plist = build_updated_app_plist(
+        &e.paths,
+        &describe_service(Some(&e.plist_a), &e.paths).unwrap(),
+        &e.gen_a,
+    )
+    .unwrap();
+    fs::write(&e.paths.plist, &updated_plist).unwrap();
+    e.plist_a = updated_plist;
+
+    let db_path = e.paths.config_dir.join("state.db");
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o640)).unwrap();
+    let db_inode_before = fs::metadata(&db_path).unwrap().ino();
+    let ledger_before = snapshot_ledger_bytes(&e.paths.config_dir);
+
+    *e.ops.real_candidate_config.lock().unwrap() = Some(RealCandidateConfig {
+        home: e.paths.home.clone(),
+        config_dir: e.paths.config_dir.clone(),
+        applications_dir: e.paths.applications_dir.clone(),
+        instance: e.paths.instance.name().unwrap().to_owned(),
+        port,
+        expected_ledger_before: ledger_before.clone(),
+    });
+    e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Commit);
+
+    let probed = Arc::new(Mutex::new(false));
+    {
+        let paths = e.paths.clone();
+        let db_path = db_path.clone();
+        let ledger_before = ledger_before.clone();
+        let probed = Arc::clone(&probed);
+        *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |ops, point| {
+            if point != AppTxFailurePoint::Commit {
+                return;
+            }
+            let j = read_active_app_transaction(&paths).unwrap().unwrap();
+            assert_eq!(j.state, AppTransactionState::InProgress);
+            assert!(!j.cutover_committed);
+            assert_eq!(
+                j.app_bundle.rename_stage,
+                AppBundleRenameStage::Bootstrapped
+            );
+
+            let candidate_pid = {
+                let guard = ops.real_candidate_child.lock().unwrap();
+                let active = guard
+                    .as_ref()
+                    .expect("expected live PrecommitHealthOnly candidate child");
+                assert!(active.observed_precommit_503);
+                u64::from(active.child.id())
+            };
+
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(1))
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap();
+
+            let health_resp = client
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .send()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "precommit GET /health timed out or failed on 127.0.0.1:{port} (pid={candidate_pid}): {e}"
+                    )
+                });
+            assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+            let health: Value = health_resp.json().unwrap();
+            assert_eq!(health["ok"], true);
+            assert_eq!(health["precommit"]["mode"], "health_only");
+            assert_eq!(health["precommit"]["business_admitted"], false);
+            assert_eq!(health["precommit"]["transaction_id"], j.transaction_id);
+            assert_eq!(
+                health["precommit"]["generation_id"],
+                j.app_bundle.new_generation_id
+            );
+            assert_eq!(health["precommit"]["pid"], candidate_pid);
+            assert_eq!(health["single_host"]["precommit_health_only"], true);
+            assert_eq!(health["single_host"]["business_admitted"], false);
+            assert_eq!(health["single_host"]["subsystems"]["mcp"]["running"], false);
+
+            for (id, method, params) in [
+                (
+                    1,
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": "precommit-litmus", "version": "1.0" }
+                    }),
+                ),
+                (
+                    2,
+                    "tools/call",
+                    json!({
+                        "name": "herdr_mcp.continuity.write",
+                        "arguments": { "summary": "must-not-ack-precommit" }
+                    }),
+                ),
+            ] {
+                let mcp_resp = client
+                    .post(format!("http://127.0.0.1:{port}/mcp"))
+                    .header("Authorization", "Bearer isolated-precommit-test-only")
+                    .header("Accept", "application/json, text/event-stream")
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": method,
+                        "params": params
+                    }))
+                    .send()
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "precommit POST /mcp ({method}) timed out or failed on 127.0.0.1:{port} (pid={candidate_pid}): {e}"
+                        )
+                    });
+                assert_eq!(
+                    mcp_resp.status(),
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    "precommit {method} must fail with 503"
+                );
+                let body: Value = mcp_resp.json().unwrap();
+                assert_eq!(body["ok"], false);
+                assert_eq!(body["error"], "precommit_business_not_admitted");
+                assert_eq!(body["transaction_id"], j.transaction_id);
+            }
+
+            assert_eq!(
+                db_file_mode(&db_path),
+                0o640,
+                "PrecommitHealthOnly candidate opened StateStore before commit"
+            );
+            assert_eq!(fs::metadata(&db_path).unwrap().ino(), db_inode_before);
+            assert!(snapshot_ledger_bytes(&paths.config_dir) == ledger_before);
+
+            // Prevent pre-commit restoration of the old fake owner from spawning a second
+            // real host process (which would legitimately open StateStore after recovery).
+            *ops.real_candidate_config.lock().unwrap() = None;
+            *probed.lock().unwrap() = true;
+        }));
+    }
+
     let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
-    assert!(err.contains("injected failure at Health"), "{err}");
-    let ack = e
-        .ops
-        .fence_probe
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .ack
-        .unwrap();
-    let after = independently_visible(&e.paths, "candidate");
-    eprintln!(
-        "CANDIDATE_HEALTH precommit_business_ack={ack} fresh_read_after_failed_activation={after}"
-    );
+    *e.ops.checkpoint_hook.lock().unwrap() = None;
+    assert!(err.contains("injected failure at Commit"), "{err}");
+    assert!(*probed.lock().unwrap(), "Commit probe never executed");
     assert!(
-        !ack,
-        "health-only candidate was able to ACK a business write before durable cutover"
+        e.ops.real_candidate_child.lock().unwrap().is_none(),
+        "precommit candidate child was not stopped on rollback"
     );
+    let j = read_active_app_transaction(&e.paths).unwrap().unwrap();
+    assert_eq!(j.state, AppTransactionState::RolledBack);
+    assert!(!j.cutover_committed);
+    assert_eq!(db_file_mode(&db_path), 0o640);
+    assert_eq!(fs::metadata(&db_path).unwrap().ino(), db_inode_before);
+    assert!(snapshot_ledger_bytes(&e.paths.config_dir) == ledger_before);
+    assert_eq!(independently_visible(&e.paths, "candidate"), 0);
 }
 
 fn postcommit_receipt(p: &ServicePaths) {
