@@ -728,6 +728,12 @@ fn dispatch_definitely_not_delivered(result: &Value) -> bool {
             || result.get("retryable").and_then(Value::as_bool) == Some(true))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    // Scoped to the test thread, records attempts before any IO can occur.
+    static H3_PROMPT_CALLS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
+}
+
 struct PromptRegistryInner {
     // Serialize durable task read/modify/write across report, lifecycle, ack and
     // parent notification so a stale snapshot cannot erase an accepted report.
@@ -755,6 +761,40 @@ struct PromptRegistryInner {
     store: Option<Arc<Mutex<StateStore>>>,
     cache: Option<Arc<EventCache>>,
     client: Option<HerdrClient>,
+}
+
+/// Allocation only: no client, cache, store query, socket access or reconciliation.
+/// Not a business-admission capability. There is no public conversion into a registry.
+pub(crate) struct InertPromptState {
+    inner: Arc<PromptRegistryInner>,
+}
+impl InertPromptState {
+    /// Do not open a live database merely to obtain this handle. The already-owned
+    /// store is supplied by the caller; this constructor never acquires its mutex.
+    #[allow(dead_code)] // Deliberately not connected to the stock worker/server.
+    pub(crate) fn for_compat(store: Arc<Mutex<StateStore>>) -> Self {
+        Self::build(store, None)
+    }
+    fn build(store: Arc<Mutex<StateStore>>, admitted_core_socket: Option<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(PromptRegistryInner {
+                task_mutations: Mutex::new(()),
+                role_dispatches: Mutex::new(()),
+                spawn_resumes: Mutex::new(HashSet::new()),
+                spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
+                #[cfg(test)]
+                clock: None,
+                core_socket_override: Mutex::new(admitted_core_socket),
+                handoff_injected_panes: Mutex::new(HashSet::new()),
+                store: Some(store),
+                cache: None,
+                client: None,
+            }),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -937,22 +977,7 @@ impl PromptRegistry {
     #[cfg(test)]
     pub fn with_store(store: Arc<Mutex<StateStore>>) -> Self {
         Self {
-            inner: Arc::new(PromptRegistryInner {
-                task_mutations: Mutex::new(()),
-                role_dispatches: Mutex::new(()),
-                spawn_resumes: Mutex::new(HashSet::new()),
-                spawn_early_exit_watch_disabled: AtomicBool::new(false),
-                core_sweep_in_flight: AtomicBool::new(false),
-                core_sweeper_started: AtomicBool::new(false),
-                process_started_at_ms: now_ms(),
-                #[cfg(test)]
-                clock: None,
-                core_socket_override: Mutex::new(None),
-                handoff_injected_panes: Mutex::new(HashSet::new()),
-                store: Some(store),
-                cache: None,
-                client: None,
-            }),
+            inner: InertPromptState::for_compat(store).inner,
         }
     }
 
@@ -973,22 +998,7 @@ impl PromptRegistry {
         admitted_core_socket: Option<PathBuf>,
     ) -> Self {
         let registry = Self {
-            inner: Arc::new(PromptRegistryInner {
-                task_mutations: Mutex::new(()),
-                role_dispatches: Mutex::new(()),
-                spawn_resumes: Mutex::new(HashSet::new()),
-                spawn_early_exit_watch_disabled: AtomicBool::new(false),
-                core_sweep_in_flight: AtomicBool::new(false),
-                core_sweeper_started: AtomicBool::new(false),
-                process_started_at_ms: now_ms(),
-                #[cfg(test)]
-                clock: None,
-                core_socket_override: Mutex::new(admitted_core_socket),
-                handoff_injected_panes: Mutex::new(HashSet::new()),
-                store: Some(store),
-                cache: None,
-                client: None,
-            }),
+            inner: InertPromptState::build(store, admitted_core_socket).inner,
         };
         registry.reconcile_active_tasks();
         registry
@@ -2805,6 +2815,11 @@ impl PromptRegistry {
     }
 
     fn reconcile_active_tasks(&self) {
+        #[cfg(test)]
+        H3_PROMPT_CALLS.with(|a| {
+            let (r, n, t) = a.get();
+            a.set((r + 1, n, t));
+        });
         self.repair_supersession_gaps();
         let Ok(tasks) = self.list_tasks(512) else {
             return;
@@ -3192,6 +3207,11 @@ impl PromptRegistry {
     }
 
     fn maybe_notify_parent(&self, trigger: &PromptTaskRecord) {
+        #[cfg(test)]
+        H3_PROMPT_CALLS.with(|a| {
+            let (r, n, t) = a.get();
+            a.set((r, n + 1, t));
+        });
         let Ok(_guard) = self.inner.task_mutations.lock() else {
             return;
         };
@@ -3371,6 +3391,11 @@ impl PromptRegistry {
     }
 
     fn reconcile_task(&self, task_id: &str) -> Result<Option<PromptTaskRecord>, String> {
+        #[cfg(test)]
+        H3_PROMPT_CALLS.with(|a| {
+            let (r, n, t) = a.get();
+            a.set((r, n, t + 1));
+        });
         let _guard = self
             .inner
             .task_mutations
@@ -10933,6 +10958,7 @@ fn pane_worktree_from_snapshot(
 
 #[cfg(all(test, unix))]
 mod tests {
+    include!("prompt_inert_cases.rs");
     use super::*;
     use std::env;
     use std::fs;
