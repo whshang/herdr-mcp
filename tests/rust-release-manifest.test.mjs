@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  LEGACY_BRIDGE_PROFILES,
+  LEGACY_BRIDGE_QUALIFIED_PLATFORMS,
+  LEGACY_QUALIFICATION_MAX_BYTES,
   PREVIOUS_FROZEN_RUNTIME_SCHEMA,
   RUST_RELEASE_MATRIX,
   RUST_RELEASE_PROVENANCE,
   RUST_RELEASE_TARGETS,
   buildRustReleaseManifest,
   edgeReleaseAssetName,
+  legacyQualificationAssetName,
   parseCargoPackageVersion,
   parseRustStateSchema,
   releaseAssetName,
@@ -269,6 +274,208 @@ test("Rust release manifest refuses incomplete assets and tag/version drift", as
       }),
       /source tag ref/,
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user receives a manifest-bound legacy pair qualification digest | Given a qualified ARM64 evidence asset | When building the manifest | Then legacy_compatible_pairs binds its asset name and sha256", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-rust-release-qual-"));
+  const assetsDir = join(root, "assets");
+  await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+  await mkdir(join(root, "contracts"), { recursive: true });
+  await mkdir(assetsDir, { recursive: true });
+  const contractHash = `sha256:${"c".repeat(64)}`;
+  await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+  await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "pub const SCHEMA_VERSION: i64 = 16;\n");
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({
+    contract_epoch: 6,
+    contract_hash: contractHash,
+    tool_count: 18,
+  }));
+  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify({
+    contract_epoch: 5,
+    contract_hash: `sha256:${"5".repeat(64)}`,
+    tool_count: 18,
+    state_schema: 16,
+  }));
+  for (const target of RUST_RELEASE_TARGETS) {
+    await writeFile(join(assetsDir, releaseAssetName("1.5.0", target)), `binary-${target}`);
+  }
+  await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.0")), "export default {};\n");
+  const options = {
+    root,
+    assetsDir,
+    repo: "whshang/herdr-mcp",
+    tag: "v1.5.0",
+    repositoryId: "1340180695",
+    sourceCommit: "b".repeat(40),
+    sourceRef: "refs/tags/v1.5.0",
+  };
+  try {
+    const withoutQual = await buildRustReleaseManifest(options);
+    assert.equal(Object.hasOwn(withoutQual, "legacy_compatible_pairs"), false);
+
+    assert.deepEqual(LEGACY_BRIDGE_QUALIFIED_PLATFORMS, ["aarch64-apple-darwin"]);
+    const armTarget = withoutQual.assets.find((asset) => asset.target === "aarch64-apple-darwin");
+    const sourceSha = "1".repeat(64);
+    const qualName = legacyQualificationAssetName("1.5.0", "aarch64-apple-darwin");
+    assert.equal(qualName, "legacy-pair-qualification-1.5.0-aarch64-apple-darwin.json");
+    const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
+    const qualPayload = Buffer.from(JSON.stringify({
+      profile: "stock-1.4.1-split-v1",
+      platform: "aarch64-apple-darwin",
+      source_sha256: sourceSha,
+      target_sha256: armTarget.sha256,
+      state_schema: 16,
+      control_hash: contractHash,
+      data: profile.data,
+      auth: profile.auth,
+      layout: profile.layout,
+      link: profile.link,
+    }));
+    const qualSha = createHash("sha256").update(qualPayload).digest("hex");
+    await writeFile(join(assetsDir, qualName), qualPayload);
+
+    const withQual = await buildRustReleaseManifest(options);
+    assert.deepEqual(withQual.legacy_compatible_pairs, [{
+      platform: "aarch64-apple-darwin",
+      source_commit: profile.sourceCommit,
+      source_sha256: sourceSha,
+      target_sha256: armTarget.sha256,
+      qualification_asset: qualName,
+      qualification_sha256: qualSha,
+    }]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user manifest build rejects unqualified or tampered legacy qualification assets | Given invalid qualification files | When building the manifest | Then each invalid case fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-rust-release-qual-fail-"));
+  const assetsDir = join(root, "assets");
+  await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+  await mkdir(join(root, "contracts"), { recursive: true });
+  await mkdir(assetsDir, { recursive: true });
+  const contractHash = `sha256:${"c".repeat(64)}`;
+  const schemaPath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
+  await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+  await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({
+    contract_epoch: 6,
+    contract_hash: contractHash,
+    tool_count: 18,
+  }));
+  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), JSON.stringify({
+    contract_epoch: 5,
+    contract_hash: `sha256:${"5".repeat(64)}`,
+    tool_count: 18,
+    state_schema: 16,
+  }));
+  for (const target of RUST_RELEASE_TARGETS) {
+    await writeFile(join(assetsDir, releaseAssetName("1.5.0", target)), `binary-${target}`);
+  }
+  await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.0")), "export default {};\n");
+  const armTargetSha = createHash("sha256").update("binary-aarch64-apple-darwin").digest("hex");
+  const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
+  const validPayload = {
+    profile: "stock-1.4.1-split-v1",
+    platform: "aarch64-apple-darwin",
+    source_sha256: "2".repeat(64),
+    target_sha256: armTargetSha,
+    state_schema: 16,
+    control_hash: contractHash,
+    data: profile.data,
+    auth: profile.auth,
+    layout: profile.layout,
+    link: profile.link,
+  };
+  const armQualName = legacyQualificationAssetName("1.5.0", "aarch64-apple-darwin");
+  const options = {
+    root,
+    assetsDir,
+    repo: "whshang/herdr-mcp",
+    tag: "v1.5.0",
+    repositoryId: "1340180695",
+    sourceCommit: "b".repeat(40),
+    sourceRef: "refs/tags/v1.5.0",
+  };
+  try {
+    // 1. Unqualified platform (Intel) must be refused.
+    const intelQualPath = join(assetsDir, "legacy-pair-qualification-1.5.0-x86_64-apple-darwin.json");
+    await writeFile(intelQualPath, JSON.stringify({ ...validPayload, platform: "x86_64-apple-darwin" }));
+    await assert.rejects(buildRustReleaseManifest(options), /unqualified or mismatched legacy qualification asset/);
+    await rm(intelQualPath);
+
+    // 2. Mismatched target_sha256 must be refused.
+    const armQualPath = join(assetsDir, armQualName);
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, target_sha256: "9".repeat(64) }));
+    await assert.rejects(buildRustReleaseManifest(options), /target_sha256 mismatch/);
+
+    // 3. Unknown extra field must be refused.
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, extra: "unexpected" }));
+    await assert.rejects(buildRustReleaseManifest(options), /missing or unexpected fields/);
+
+    // 4. Schema migration conflict must be refused.
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, state_schema: 17 }));
+    await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 17;\n");
+    await assert.rejects(buildRustReleaseManifest(options), /refuses state schema migrations/);
+    await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
+
+    // 5. Oversized qualification file (>128 KiB) must be refused.
+    await writeFile(armQualPath, " ".repeat(LEGACY_QUALIFICATION_MAX_BYTES + 1));
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification asset size/);
+
+    // 6. A one-element array holding an otherwise valid source digest must be refused on type.
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, source_sha256: [validPayload.source_sha256] }));
+    await assert.rejects(buildRustReleaseManifest(options), /legacy qualification source_sha256 must be a JSON string/);
+
+    // 7. A one-element array holding the otherwise valid profile name must be refused on type.
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, profile: [validPayload.profile] }));
+    await assert.rejects(buildRustReleaseManifest(options), /legacy qualification profile must be a JSON string/);
+
+    // 8. A float literal for the i64 state_schema must be refused (Rust refuses `16.0`).
+    await writeFile(armQualPath, JSON.stringify(validPayload).replace('"state_schema":16', '"state_schema":16.0'));
+    await assert.rejects(buildRustReleaseManifest(options), /legacy qualification state_schema must be a JSON integer/);
+
+    // 8b. An exponent literal, a negative zero and an out-of-i64-range literal are folded by
+    // JSON.parse into an integer, but Rust `i64` refuses them; the raw literal must be checked so
+    // the result is the same on every Node version, including those whose reviver has no
+    // `context.source`.
+    for (const literal of ["1.6e1", "16e0", "-0", "9223372036854775808"]) {
+      await writeFile(armQualPath, JSON.stringify(validPayload).replace('"state_schema":16', `"state_schema":${literal}`));
+      await assert.rejects(
+        buildRustReleaseManifest(options),
+        /legacy qualification state_schema must be a JSON integer/,
+        `${literal} must be refused as a Rust i64 literal`,
+      );
+    }
+
+    // 9. A duplicated top-level member must be refused before the fold. A boolean `profile` in
+    // front of the valid one is folded away by JSON.parse (last wins), but Rust rejects duplicate
+    // fields and refuses the wrong first type; the digest still covers the raw bytes.
+    const duplicatedProfile = `{"profile": false, ${JSON.stringify(validPayload).slice(1)}`;
+    assert.deepEqual(JSON.parse(duplicatedProfile), validPayload, "JSON.parse folds the duplicate away");
+    await writeFile(armQualPath, duplicatedProfile);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "profile"/);
+
+    // 10. A duplicated member nested anywhere in the document must also be refused.
+    const duplicatedNested = `{"profile": {"inner": 1, "inner": 2}, ${JSON.stringify(validPayload).slice(1)}`;
+    await writeFile(armQualPath, duplicatedNested);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "inner"/);
+
+    // 11. An escaped spelling of a second key is the same member for Rust, so it must be refused.
+    const escapedDuplicate = `{"\\u0070rofile": false, ${JSON.stringify(validPayload).slice(1)}`;
+    assert.deepEqual(JSON.parse(escapedDuplicate), validPayload, "JSON.parse decodes the escaped key");
+    await writeFile(armQualPath, escapedDuplicate);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "profile"/);
+
+    // 12. A duplicated member whose both values are already correct still folds into a fully valid
+    // document for JSON.parse. Rust refuses it as `duplicate field`, so the generator must too.
+    const duplicatedSameValue = `{"data": ${JSON.stringify(validPayload.data)}, ${JSON.stringify(validPayload).slice(1)}`;
+    assert.deepEqual(JSON.parse(duplicatedSameValue), validPayload, "JSON.parse folds the duplicate away");
+    await writeFile(armQualPath, duplicatedSameValue);
+    await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "data"/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

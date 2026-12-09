@@ -138,6 +138,20 @@ pub(super) struct DiscoveredRelease {
     pub(super) source: ManifestSource,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedCachedManifest {
+    #[allow(dead_code)]
+    pub(super) manifest_name: &'static str,
+    pub(super) tag: String,
+    pub(super) fetched_at_secs: i64,
+    pub(super) age_secs: i64,
+    pub(super) value: Value,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(super) manifest_sha256: String,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(super) identity: ReleaseIdentity,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedManifestRecord {
     schema_version: u64,
@@ -518,7 +532,7 @@ fn ensure_cache_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn save_verified_manifest_cache(
+pub(super) fn save_verified_manifest_cache(
     config_dir: &Path,
     channel: UpdateChannel,
     manifest_name: &str,
@@ -588,13 +602,13 @@ fn save_verified_manifest_cache(
     Ok(target)
 }
 
-fn load_verified_cached_manifest_with<Verify>(
+fn read_verified_cached_manifest_for_channel_with<Verify>(
     config_dir: &Path,
     channel: UpdateChannel,
-    older_release: OlderReleasePolicy,
+    expected_tag: Option<&str>,
     now_secs: i64,
     verify_attestation: Verify,
-) -> Result<DiscoveredRelease, String>
+) -> Result<VerifiedCachedManifest, String>
 where
     Verify: Fn(&[u8], &str, &str, &ReleaseIdentity) -> Result<(), String>,
 {
@@ -661,6 +675,11 @@ where
             "cached manifest is stale (age {age_secs}s exceeds max {MANIFEST_CACHE_MAX_AGE_SECS}s)"
         ));
     }
+    if let Some(expected) = expected_tag
+        && record.tag != expected
+    {
+        return Err("cached manifest tag does not match requested tag".to_owned());
+    }
 
     let manifest_bytes = STANDARD
         .decode(record.manifest_b64.as_bytes())
@@ -686,26 +705,96 @@ where
         &identity,
     )?;
 
-    let source = ManifestSource::Cached {
-        age_secs,
+    Ok(VerifiedCachedManifest {
+        manifest_name,
+        tag: record.tag,
         fetched_at_secs: record.fetched_at_secs,
+        age_secs,
+        value,
+        manifest_sha256,
+        identity,
+    })
+}
+
+fn load_verified_cached_manifest_with<Verify>(
+    config_dir: &Path,
+    channel: UpdateChannel,
+    older_release: OlderReleasePolicy,
+    now_secs: i64,
+    verify_attestation: Verify,
+) -> Result<DiscoveredRelease, String>
+where
+    Verify: Fn(&[u8], &str, &str, &ReleaseIdentity) -> Result<(), String>,
+{
+    let cached = read_verified_cached_manifest_for_channel_with(
+        config_dir,
+        channel,
+        None,
+        now_secs,
+        verify_attestation,
+    )?;
+
+    let source = ManifestSource::Cached {
+        age_secs: cached.age_secs,
+        fetched_at_secs: cached.fetched_at_secs,
     };
     if older_release == OlderReleasePolicy::SkipInScheduled
-        && let Some(older) = older_release_for_scheduled(&value, channel, true)?
+        && let Some(older) = older_release_for_scheduled(&cached.value, channel, true)?
     {
         return Ok(DiscoveredRelease {
             discovery: ReleaseDiscovery::Older(older),
             source,
         });
     }
-    let plan = parsed_plan(&value, channel, true)?;
-    if plan.tag != record.tag {
+    let plan = parsed_plan(&cached.value, channel, true)?;
+    if plan.tag != cached.tag {
         return Err("cached manifest tag mismatch".to_owned());
     }
     Ok(DiscoveredRelease {
         discovery: ReleaseDiscovery::Ready(Box::new(plan)),
         source,
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn load_verified_cached_manifest_for_tag_with<Verify>(
+    config_dir: &Path,
+    expected_tag: &str,
+    now_secs: i64,
+    verify_attestation: Verify,
+) -> Result<VerifiedCachedManifest, String>
+where
+    Verify: Fn(&[u8], &str, &str, &ReleaseIdentity) -> Result<(), String>,
+{
+    let mut last_error = "no verified cached manifest for requested tag".to_owned();
+    for channel in [UpdateChannel::Stable, UpdateChannel::Preview] {
+        match read_verified_cached_manifest_for_channel_with(
+            config_dir,
+            channel,
+            Some(expected_tag),
+            now_secs,
+            &verify_attestation,
+        ) {
+            Ok(cached) => return Ok(cached),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+pub(super) fn load_verified_cached_manifest_for_tag(
+    config_dir: &Path,
+    expected_tag: &str,
+    now_secs: i64,
+) -> Result<VerifiedCachedManifest, String> {
+    load_verified_cached_manifest_for_tag_with(
+        config_dir,
+        expected_tag,
+        now_secs,
+        release_trust::verify_github_attestations,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

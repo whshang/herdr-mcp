@@ -50,10 +50,189 @@ export function parseRustStateSchema(text) {
   return parsed;
 }
 
+export const LEGACY_QUALIFICATION_MAX_BYTES = 128 * 1024;
+export const LEGACY_BRIDGE_QUALIFIED_PLATFORMS = Object.freeze(["aarch64-apple-darwin"]);
+export const LEGACY_BRIDGE_PROFILES = Object.freeze({
+  "stock-1.4.1-split-v1": Object.freeze({
+    sourceCommit: "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03",
+    data: "bidirectional-same-store-no-rewind",
+    auth: "existing-broker-identity-no-prompt",
+    layout: "split-candidate-no-host-migration",
+    link: "preserve-existing-owner-and-credentials",
+  }),
+});
+// Mirrors the Rust `updater::legacy_pair::Qualification` struct: every field is a JSON string
+// except the i64 `state_schema`. The exact JSON type is checked before any whitelist, format
+// or equality check, because the Rust deserializer refuses anything else.
+const LEGACY_QUALIFICATION_FIELD_TYPES = Object.freeze({
+  profile: "string",
+  platform: "string",
+  source_sha256: "string",
+  target_sha256: "string",
+  state_schema: "integer",
+  control_hash: "string",
+  data: "string",
+  auth: "string",
+  layout: "string",
+  link: "string",
+});
+const LEGACY_QUALIFICATION_KEYS = Object.freeze(Object.keys(LEGACY_QUALIFICATION_FIELD_TYPES));
+
+function hasExactJsonType(value, expected) {
+  if (expected === "integer") return typeof value === "number" && Number.isInteger(value);
+  return typeof value === expected;
+}
+
+const RUST_I64_MIN = -(2n ** 63n);
+const RUST_I64_MAX = 2n ** 63n - 1n;
+
+// Rust `i64` accepts only a plain, in-range integer literal. `JSON.parse` additionally accepts
+// `16.0`, `1.6e1`, `-0`, `007` and values beyond the `i64` range and folds the first three into the
+// integer 16, so the folded number cannot prove the literal was acceptable. The literal itself is
+// therefore checked, from the raw text, on every Node version.
+function isRustI64Literal(literal) {
+  if (typeof literal !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(literal)) return false;
+  const value = BigInt(literal);
+  return value >= RUST_I64_MIN && value <= RUST_I64_MAX;
+}
+
+// `JSON.parse` folds a duplicated member into its last value, so a reviver or `Object.keys` can no
+// longer see the first occurrence. Rust `serde` refuses the whole document instead (`duplicate
+// field`), and the release digest covers the raw bytes. The generator therefore walks the raw text
+// itself and refuses any duplicated member at any object level before the document is folded.
+// The same walk reports the raw spelling of every top-level numeric member. A reviver used to
+// report it, but `context.source` only exists from Node 21, so on older Node the literal was
+// silently unverifiable; reading the text keeps the result identical on every Node version.
+const STRICT_JSON_MAX_DEPTH = 64;
+const JSON_WHITESPACE = new Set(["\u0009", "\u000a", "\u000d", "\u0020"]);
+
+function scanStrictJsonText(text) {
+  const source = String(text);
+  const numberLiterals = new Map();
+  let rootMemberKey;
+  let index = 0;
+  const fail = (message, at = index) => {
+    throw new Error(`${message} at offset ${at}`);
+  };
+  const skipWhitespace = () => {
+    while (index < source.length && JSON_WHITESPACE.has(source[index])) index += 1;
+  };
+  // Returns the decoded member name exactly as `serde`/`JSON.parse` would see it, so an escaped
+  // spelling such as "\u0070rofile" is recognised as the same key as "profile".
+  const readString = () => {
+    const start = index;
+    index += 1;
+    while (index < source.length) {
+      const character = source[index];
+      if (character === "\\") {
+        index += 2;
+        continue;
+      }
+      if (character === '"') {
+        index += 1;
+        try {
+          return JSON.parse(source.slice(start, index));
+        } catch (error) {
+          fail(error.message, start);
+        }
+      }
+      if (character.charCodeAt(0) < 0x20) fail("unescaped control character in string");
+      index += 1;
+    }
+    return fail("unterminated string", start);
+  };
+  const readScalar = (depth) => {
+    const match = source.slice(index).match(/^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/);
+    if (!match) fail(`unexpected character ${JSON.stringify(source[index] ?? "<end of input>")}`);
+    const literal = match[0];
+    index += literal.length;
+    // A top-level member's value sits one level below the root object; keep the exact spelling so
+    // the caller can refuse a literal that Rust `i64` would not accept.
+    if (depth === 1 && rootMemberKey !== undefined && /^-?\d/.test(literal)) {
+      numberLiterals.set(rootMemberKey, literal);
+    }
+  };
+  const parseValue = (depth) => {
+    if (depth > STRICT_JSON_MAX_DEPTH) fail(`nesting deeper than ${STRICT_JSON_MAX_DEPTH} levels`);
+    skipWhitespace();
+    const character = source[index];
+    if (character === "{") return parseObject(depth);
+    if (character === "[") return parseArray(depth);
+    if (character === '"') {
+      readString();
+      return undefined;
+    }
+    readScalar(depth);
+    return undefined;
+  };
+  const parseArray = (depth) => {
+    index += 1;
+    skipWhitespace();
+    if (source[index] === "]") {
+      index += 1;
+      return undefined;
+    }
+    for (;;) {
+      parseValue(depth + 1);
+      skipWhitespace();
+      if (source[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (source[index] === "]") {
+        index += 1;
+        return undefined;
+      }
+      return fail("expected ',' or ']'");
+    }
+  };
+  const parseObject = (depth) => {
+    index += 1;
+    const members = new Set();
+    skipWhitespace();
+    if (source[index] === "}") {
+      index += 1;
+      return undefined;
+    }
+    for (;;) {
+      skipWhitespace();
+      const keyOffset = index;
+      if (source[index] !== '"') fail("expected a quoted object key");
+      const key = readString();
+      if (members.has(key)) fail(`duplicate object key ${JSON.stringify(key)}`, keyOffset);
+      members.add(key);
+      skipWhitespace();
+      if (source[index] !== ":") fail("expected ':' after object key");
+      index += 1;
+      if (depth === 0) rootMemberKey = key;
+      parseValue(depth + 1);
+      skipWhitespace();
+      if (source[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (source[index] === "}") {
+        index += 1;
+        return undefined;
+      }
+      return fail("expected ',' or '}'");
+    }
+  };
+  parseValue(0);
+  skipWhitespace();
+  if (index !== source.length) fail("unexpected trailing content");
+  return numberLiterals;
+}
+
 export function releaseAssetName(version, target) {
   if (!RUST_RELEASE_TARGETS.includes(target)) throw new Error(`unsupported Rust release target: ${target}`);
   const suffix = target.includes("windows") ? ".exe" : "";
   return `herdr-mcp-${version}-${target}${suffix}`;
+}
+
+export function legacyQualificationAssetName(version, target) {
+  if (!RUST_RELEASE_TARGETS.includes(target)) throw new Error(`unsupported Rust release target: ${target}`);
+  return `legacy-pair-qualification-${version}-${target}.json`;
 }
 
 export function edgeReleaseAssetName(version) {
@@ -168,6 +347,97 @@ export async function buildRustReleaseManifest({
     }
     : undefined;
 
+  const qualificationFiles = [...names]
+    .filter((name) => /^legacy-pair-qualification-.*\.json$/.test(name))
+    .sort();
+  const legacyCompatiblePairs = [];
+  if (qualificationFiles.length > 0 && stateSchemaMigration) {
+    throw new Error("legacy bridge qualification refuses state schema migrations");
+  }
+  const assetsByTarget = new Map(assets.map((asset) => [asset.target, asset]));
+  for (const fileName of qualificationFiles) {
+    const target = LEGACY_BRIDGE_QUALIFIED_PLATFORMS.find(
+      (candidate) => legacyQualificationAssetName(version, candidate) === fileName,
+    );
+    if (!target) {
+      throw new Error(`unqualified or mismatched legacy qualification asset: ${fileName}`);
+    }
+    const targetAsset = assetsByTarget.get(target);
+    if (!targetAsset) {
+      throw new Error(`missing target release asset for legacy qualification: ${target}`);
+    }
+    const qualPath = join(assetsDir, fileName);
+    const qualInfo = await stat(qualPath);
+    if (!qualInfo.isFile() || qualInfo.size <= 0 || qualInfo.size > LEGACY_QUALIFICATION_MAX_BYTES) {
+      throw new Error(`invalid legacy qualification asset size: ${fileName}`);
+    }
+    const qualBytes = await readFile(qualPath);
+    const qualSha256 = createHash("sha256").update(qualBytes).digest("hex");
+    let parsed;
+    let rawNumberLiterals;
+    const qualText = qualBytes.toString("utf8");
+    try {
+      rawNumberLiterals = scanStrictJsonText(qualText);
+      parsed = JSON.parse(qualText);
+    } catch (error) {
+      throw new Error(`invalid legacy qualification JSON (${fileName}): ${error.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`legacy qualification must be a JSON object: ${fileName}`);
+    }
+    const keys = Object.keys(parsed);
+    if (
+      keys.length !== LEGACY_QUALIFICATION_KEYS.length
+      || LEGACY_QUALIFICATION_KEYS.some((key) => !Object.hasOwn(parsed, key))
+    ) {
+      throw new Error(`legacy qualification has missing or unexpected fields: ${fileName}`);
+    }
+    for (const key of LEGACY_QUALIFICATION_KEYS) {
+      const expected = LEGACY_QUALIFICATION_FIELD_TYPES[key];
+      // Rust `i64` refuses `16.0` (and `1.6e1`, `-0`, out-of-range literals) that `JSON.parse`
+      // folds into 16, so the raw literal is checked instead of the folded number.
+      if (!hasExactJsonType(parsed[key], expected)
+        || (expected === "integer" && !isRustI64Literal(rawNumberLiterals.get(key)))) {
+        throw new Error(`legacy qualification ${key} must be a JSON ${expected}: ${fileName}`);
+      }
+    }
+    if (!Object.hasOwn(LEGACY_BRIDGE_PROFILES, parsed.profile)) {
+      throw new Error(`unsupported legacy qualification profile: ${parsed.profile}`);
+    }
+    const profile = LEGACY_BRIDGE_PROFILES[parsed.profile];
+    if (parsed.platform !== target) {
+      throw new Error(`legacy qualification platform mismatch: ${parsed.platform} !== ${target}`);
+    }
+    if (!/^[a-f0-9]{64}$/.test(parsed.source_sha256)) {
+      throw new Error(`invalid legacy qualification source_sha256: ${fileName}`);
+    }
+    if (parsed.target_sha256 !== targetAsset.sha256 || parsed.source_sha256 === parsed.target_sha256) {
+      throw new Error(`legacy qualification target_sha256 mismatch: ${fileName}`);
+    }
+    if (parsed.state_schema !== stateSchema) {
+      throw new Error(`legacy qualification state_schema mismatch: ${fileName}`);
+    }
+    if (!/^sha256:[a-f0-9]{64}$/.test(parsed.control_hash) || parsed.control_hash !== contract.contract_hash) {
+      throw new Error(`legacy qualification control_hash mismatch: ${fileName}`);
+    }
+    if (
+      parsed.data !== profile.data
+      || parsed.auth !== profile.auth
+      || parsed.layout !== profile.layout
+      || parsed.link !== profile.link
+    ) {
+      throw new Error(`legacy qualification contract constraints mismatch: ${fileName}`);
+    }
+    legacyCompatiblePairs.push({
+      platform: target,
+      source_commit: profile.sourceCommit,
+      source_sha256: parsed.source_sha256,
+      target_sha256: parsed.target_sha256,
+      qualification_asset: fileName,
+      qualification_sha256: qualSha256,
+    });
+  }
+
   return {
     schema_version: 2,
     product: "herdr-mcp",
@@ -199,6 +469,7 @@ export async function buildRustReleaseManifest({
       tool_count: contract.tool_count,
     },
     ...(contractMigration ? { contract_migration: contractMigration } : {}),
+    ...(legacyCompatiblePairs.length > 0 ? { legacy_compatible_pairs: legacyCompatiblePairs } : {}),
     edge,
     assets,
   };
