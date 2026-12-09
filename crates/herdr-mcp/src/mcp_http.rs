@@ -354,6 +354,7 @@ fn candidate_workers(
     exec_state_dir: &std::path::Path,
     admitted_core_socket: Option<std::path::PathBuf>,
     admitted_exec: Option<ExecRegistry>,
+    admitted_prompt: Option<PromptRegistry>,
 ) -> Result<(Arc<EventCache>, ExecRegistry, PromptRegistry), String> {
     let cache = Arc::new(if plan.tui_event_cache {
         EventCache::start(client.clone())
@@ -368,15 +369,23 @@ fn candidate_workers(
         )?,
     };
     let has_core_socket = admitted_core_socket.is_some();
-    let prompt = if plan.tui_prompt_tracker {
-        PromptRegistry::with_runtime_and_core_socket(
-            state_store.clone(),
-            cache.clone(),
-            client.clone(),
-            admitted_core_socket,
-        )
-    } else {
-        PromptRegistry::with_store_only_and_core_socket(state_store.clone(), admitted_core_socket)
+    let prompt = match admitted_prompt {
+        Some(prompt) => prompt,
+        None => {
+            if plan.tui_prompt_tracker {
+                PromptRegistry::with_runtime_and_core_socket(
+                    state_store.clone(),
+                    cache.clone(),
+                    client.clone(),
+                    admitted_core_socket,
+                )
+            } else {
+                PromptRegistry::with_store_only_and_core_socket(
+                    state_store.clone(),
+                    admitted_core_socket,
+                )
+            }
+        }
     };
     // #1113 F1 & #1111: Core OSC 7501 observation and Core parent idle-gated
     // notification retries run independently of the TUI tracker in both
@@ -420,7 +429,8 @@ pub(crate) async fn prepare_candidate_server(
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
 ) -> Result<PreparedCandidateServer, String> {
     prepare_candidate_server_with_store(port, runtime_backend, host_status, |dir| {
-        StateStore::open_in_dir(dir, "state").map(|store| (store, None))
+        let store = StateStore::open_in_dir(dir, "state")?;
+        Ok((Arc::new(Mutex::new(store)), None, None))
     })
     .await
 }
@@ -439,12 +449,15 @@ pub(crate) async fn prepare_admitted_compat_candidate(
     }
     prepare_candidate_server_with_store(port, runtime_backend, None, |dir| {
         let (store, exec) = crate::state_store::bridge_open::open_compat_startup_pair(dir, proof)?;
+        let state_store = Arc::new(Mutex::new(store));
+        let prompt = PromptRegistry::from_admitted_bridge(state_store.clone(), proof);
         Ok((
-            store,
+            state_store,
             Some(ExecRegistry::from_empty_admitted_bridge(
                 dir.to_owned(),
                 exec,
             )),
+            Some(prompt),
         ))
     })
     .await
@@ -454,7 +467,16 @@ async fn prepare_candidate_server_with_store(
     port: u16,
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
-    open_store: impl FnOnce(&std::path::Path) -> Result<(StateStore, Option<ExecRegistry>), String>,
+    open_store: impl FnOnce(
+        &std::path::Path,
+    ) -> Result<
+        (
+            Arc<Mutex<StateStore>>,
+            Option<ExecRegistry>,
+            Option<PromptRegistry>,
+        ),
+        String,
+    >,
 ) -> Result<PreparedCandidateServer, String> {
     let token = env::var("HERDR_MCP_TOKEN")
         .ok()
@@ -489,8 +511,7 @@ async fn prepare_candidate_server_with_store(
     if host_status.is_none() {
         crate::service_manager::precheck_standalone_candidate(&paths.config_dir, &exec_state_dir)?;
     }
-    let (store, admitted_exec) = open_store(&exec_state_dir)?;
-    let state_store = Arc::new(Mutex::new(store));
+    let (state_store, admitted_exec, admitted_prompt) = open_store(&exec_state_dir)?;
     runtime_started_at_ms();
     let (cache, exec, prompt) = candidate_workers(
         worker_plan,
@@ -499,6 +520,7 @@ async fn prepare_candidate_server_with_store(
         &exec_state_dir,
         runtime_backend.herdr_core_socket.clone(),
         admitted_exec,
+        admitted_prompt,
     )?;
     let skill = SkillService::new();
     // Herdr is a recoverable local dependency. EventCache owns reconnect/backoff,
@@ -5164,6 +5186,7 @@ mod tests {
             &root.join("exec-core"),
             None,
             None,
+            None,
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(400));
@@ -5184,6 +5207,7 @@ mod tests {
             &client,
             &store,
             &root.join("exec-tui"),
+            None,
             None,
             None,
         )

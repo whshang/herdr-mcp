@@ -7,8 +7,24 @@
 //! `SQLITE_READONLY`, exclusive `xShmLock` -> `SQLITE_READONLY`, and forced
 //! `SQLITE_READONLY` on `xShmMap` so SQLite stays in `WAL_SHM_RDONLY` even in
 //! the same process as an RW writer). When `-shm` is absent, proves absence of
-//! concurrent writers with a POSIX `F_WRLCK` on SQLite's `PENDING_BYTE` range
-//! before copying into a private mode-`0700` temp directory.
+//! concurrent writers with a `F_WRLCK` on SQLite's `PENDING_BYTE` range before
+//! copying into a private mode-`0700` temp directory.
+//!
+//! # POSIX Record-Lock Discipline
+//!
+//! On Linux, `F_OFD_SETLK` is attempted first (with `F_SETLK` fallback on `EINVAL`).
+//! On macOS (which lacks `F_OFD_SETLK`), `F_SETLK` is process-scoped:
+//! 1. **Single-fd invariant while locked**: POSIX `fcntl(F_SETLK)` releases all
+//!    locks held by the process on an inode whenever *any* descriptor to that
+//!    inode is closed. While `PendingByteWriteLock` is held, callers and identity
+//!    checks MUST NOT open or close any second descriptor to the database inode
+//!    (identity checks use `statat` on the directory fd and `fstat` on the
+//!    lock-holding fd).
+//! 2. **Same-process SQLite connections**: A process-scoped lock cannot conflict
+//!    with another SQLite connection open in the same process, and closing a
+//!    same-process connection on the same file would drop the lock. Callers MUST
+//!    NOT hold any open `StateStore`, `UpdateStore`, or `rusqlite::Connection`
+//!    to the target database while invoking `ro_snapshot` readers.
 
 use rusqlite::{Connection, OptionalExtension, config::DbConfig, ffi};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
@@ -56,7 +72,10 @@ pub(crate) struct PinnedDb {
     pub(crate) db_id: FileObjectIdentity,
 }
 
-struct PendingByteWriteLock(fs::File);
+struct PendingByteWriteLock {
+    file: fs::File,
+    lock_cmd: c_int,
+}
 
 impl Drop for PendingByteWriteLock {
     fn drop(&mut self) {
@@ -68,9 +87,91 @@ impl Drop for PendingByteWriteLock {
             l_whence: libc::SEEK_SET as libc::c_short,
         };
         unsafe {
-            let _ = libc::fcntl(self.0.as_raw_fd(), libc::F_SETLK, &fl);
+            let _ = libc::fcntl(self.file.as_raw_fd(), self.lock_cmd, &fl);
         }
     }
+}
+
+fn acquire_pending_byte_write_lock(
+    lock_fd: fs::File,
+) -> Result<PendingByteWriteLock, std::io::Error> {
+    let fl = libc::flock {
+        l_start: SQLITE_PENDING_BYTE,
+        l_len: SQLITE_PENDING_LEN,
+        l_pid: 0,
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let ofd_rc = unsafe { libc::fcntl(lock_fd.as_raw_fd(), libc::F_OFD_SETLK, &fl) };
+        if ofd_rc == 0 {
+            return Ok(PendingByteWriteLock {
+                file: lock_fd,
+                lock_cmd: libc::F_OFD_SETLK,
+            });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(err);
+        }
+    }
+    let lock_rc = unsafe { libc::fcntl(lock_fd.as_raw_fd(), libc::F_SETLK, &fl) };
+    if lock_rc == 0 {
+        Ok(PendingByteWriteLock {
+            file: lock_fd,
+            lock_cmd: libc::F_SETLK,
+        })
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingByteLockTestPoint {
+    AfterVerifyBeforeCopy,
+    AfterCopyBeforeUnlock,
+}
+
+#[cfg(test)]
+type PendingByteLockHookFn = Box<dyn FnMut(PendingByteLockTestPoint)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static PENDING_BYTE_LOCK_TEST_HOOK: std::cell::RefCell<Option<PendingByteLockHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct PendingByteLockHookGuard;
+
+#[cfg(test)]
+impl PendingByteLockHookGuard {
+    pub(crate) fn install(hook: impl FnMut(PendingByteLockTestPoint) + 'static) -> Self {
+        PENDING_BYTE_LOCK_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PendingByteLockHookGuard {
+    fn drop(&mut self) {
+        PENDING_BYTE_LOCK_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn fire_pending_byte_lock_hook(point: PendingByteLockTestPoint) {
+    PENDING_BYTE_LOCK_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(point);
+        }
+    });
 }
 
 pub(crate) fn identity_from_meta(meta: &fs::Metadata) -> FileObjectIdentity {
@@ -202,7 +303,7 @@ pub(crate) fn open_locked_private_snapshot_connection(
     db_name: &str,
     db_identity: FileObjectIdentity,
     has_wal: bool,
-    verify_identity: impl Fn() -> Result<(), String>,
+    verify_identity: impl Fn(&fs::File) -> Result<(), String>,
     max_db_bytes: u64,
     max_wal_bytes: u64,
     label: &str,
@@ -233,38 +334,34 @@ pub(crate) fn open_locked_private_snapshot_connection(
         )));
     }
 
-    let fl = libc::flock {
-        l_start: SQLITE_PENDING_BYTE,
-        l_len: SQLITE_PENDING_LEN,
-        l_pid: 0,
-        l_type: libc::F_WRLCK as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
-    };
-    let lock_rc = unsafe { libc::fcntl(lock_fd.as_raw_fd(), libc::F_SETLK, &fl) };
-    if lock_rc != 0 {
-        let err = std::io::Error::last_os_error();
-        let raw = err.raw_os_error();
-        if matches!(raw, Some(libc::EAGAIN | libc::EACCES)) {
-            let wal_now = inspect_optional_regular_at(dir_fd, &wal_name, &format!("{label} WAL"))
-                .map_err(LockedSnapshotOutcome::Fatal)?
-                .is_some();
-            let shm_now = inspect_optional_regular_at(dir_fd, &shm_name, &format!("{label} SHM"))
-                .map_err(LockedSnapshotOutcome::Fatal)?
-                .is_some();
-            if !for_vacuum_rw && wal_now && shm_now {
-                return Err(LockedSnapshotOutcome::RetryLiveWal);
+    let mut locked = match acquire_pending_byte_write_lock(lock_fd) {
+        Ok(locked) => locked,
+        Err(err) => {
+            let raw = err.raw_os_error();
+            if matches!(raw, Some(libc::EAGAIN | libc::EACCES)) {
+                let wal_now =
+                    inspect_optional_regular_at(dir_fd, &wal_name, &format!("{label} WAL"))
+                        .map_err(LockedSnapshotOutcome::Fatal)?
+                        .is_some();
+                let shm_now =
+                    inspect_optional_regular_at(dir_fd, &shm_name, &format!("{label} SHM"))
+                        .map_err(LockedSnapshotOutcome::Fatal)?
+                        .is_some();
+                if !for_vacuum_rw && wal_now && shm_now {
+                    return Err(LockedSnapshotOutcome::RetryLiveWal);
+                }
+                return Err(LockedSnapshotOutcome::Fatal(format!(
+                    "{label} is locked by an active connection without WAL SHM"
+                )));
             }
             return Err(LockedSnapshotOutcome::Fatal(format!(
-                "{label} is locked by an active connection without WAL SHM"
+                "cannot acquire exclusive read lock on {label}: {err}"
             )));
         }
-        return Err(LockedSnapshotOutcome::Fatal(format!(
-            "cannot acquire exclusive read lock on {label}: {err}"
-        )));
-    }
-    let mut locked = PendingByteWriteLock(lock_fd);
+    };
 
-    verify_identity().map_err(LockedSnapshotOutcome::Fatal)?;
+    // Single-fd invariant: `verify_identity` must NOT open/close another fd on `db_identity`.
+    verify_identity(&locked.file).map_err(LockedSnapshotOutcome::Fatal)?;
     let shm_now = inspect_optional_regular_at(dir_fd, &shm_name, &format!("{label} SHM"))
         .map_err(LockedSnapshotOutcome::Fatal)?
         .is_some();
@@ -285,6 +382,9 @@ pub(crate) fn open_locked_private_snapshot_connection(
             "{label} has an active rollback journal"
         )));
     }
+
+    #[cfg(test)]
+    fire_pending_byte_lock_hook(PendingByteLockTestPoint::AfterVerifyBeforeCopy);
 
     static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
     let temp_root = std::env::temp_dir()
@@ -309,37 +409,52 @@ pub(crate) fn open_locked_private_snapshot_connection(
     let temp_guard = TempSnapshotDir(snap_dir.clone());
 
     let snap_db = snap_dir.join(db_name);
-    copy_locked_file_to_private(&mut locked.0, &snap_db, max_db_bytes, label)
+    copy_locked_file_to_private(&mut locked.file, &snap_db, max_db_bytes, label)
         .map_err(LockedSnapshotOutcome::Fatal)?;
 
     let copied_wal = if has_wal {
-        match openat(
-            dir_fd,
-            &wal_name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-        ) {
-            Ok(fd) => {
-                let mut wal_file = fs::File::from(fd);
-                copy_locked_file_to_private(
-                    &mut wal_file,
-                    &snap_dir.join(&wal_name),
-                    max_wal_bytes,
-                    &format!("{label} WAL"),
-                )
-                .map_err(LockedSnapshotOutcome::Fatal)?;
-                true
-            }
-            Err(error) if error == rustix::io::Errno::NOENT => false,
-            Err(error) => {
+        let wal_stat = inspect_optional_regular_at(dir_fd, &wal_name, &format!("{label} WAL"))
+            .map_err(LockedSnapshotOutcome::Fatal)?;
+        if let Some(st) = wal_stat {
+            // Never open/close a hard-linked WAL pointing at the DB inode while locked.
+            if identity_from_stat(&st) == db_identity {
                 return Err(LockedSnapshotOutcome::Fatal(format!(
-                    "cannot open {label} WAL: {error}"
+                    "{label} WAL aliases the database file"
                 )));
             }
+            match openat(
+                dir_fd,
+                &wal_name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let mut wal_file = fs::File::from(fd);
+                    copy_locked_file_to_private(
+                        &mut wal_file,
+                        &snap_dir.join(&wal_name),
+                        max_wal_bytes,
+                        &format!("{label} WAL"),
+                    )
+                    .map_err(LockedSnapshotOutcome::Fatal)?;
+                    true
+                }
+                Err(error) if error == rustix::io::Errno::NOENT => false,
+                Err(error) => {
+                    return Err(LockedSnapshotOutcome::Fatal(format!(
+                        "cannot open {label} WAL: {error}"
+                    )));
+                }
+            }
+        } else {
+            false
         }
     } else {
         false
     };
+
+    #[cfg(test)]
+    fire_pending_byte_lock_hook(PendingByteLockTestPoint::AfterCopyBeforeUnlock);
 
     drop(locked);
 
@@ -470,16 +585,59 @@ pub(crate) fn pin_existing_db(
     }))
 }
 
-fn verify_pinned_db_identity(
+/// Verify directory and database object identity WITHOUT opening/closing a second
+/// file descriptor on `db_name`, preserving any held POSIX `F_SETLK` record lock.
+fn verify_pinned_db_identity_via_fd(
     dir: &Path,
     db_name: &str,
     expected: &PinnedDb,
+    lock_fd: Option<&fs::File>,
     label: &str,
 ) -> Result<(), String> {
-    let current = pin_existing_db(dir, db_name, label)?
-        .ok_or_else(|| format!("{label} disappeared during read"))?;
-    if current.dir_id != expected.dir_id || current.db_id != expected.db_id {
+    validate_clean_absolute_path(dir, &format!("{label} directory"))?;
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|error| format!("{label} disappeared during read: {error}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(format!("{label} directory is not a real directory"));
+    }
+    let expected_dir_id = identity_from_meta(&dir_meta);
+    let real_dir = fs::canonicalize(dir)
+        .map_err(|error| format!("cannot canonicalize {label} directory: {error}"))?;
+    let real_meta = fs::symlink_metadata(&real_dir)
+        .map_err(|error| format!("cannot inspect canonical {label} directory: {error}"))?;
+    if real_meta.file_type().is_symlink()
+        || !real_meta.is_dir()
+        || identity_from_meta(&real_meta) != expected_dir_id
+    {
+        return Err(format!("{label} directory changed during resolution"));
+    }
+    let dir_fd = open_pinned_dir_tree(&real_dir, &format!("{label} directory"))?;
+    let dir_stat =
+        fstat(&dir_fd).map_err(|error| format!("cannot stat pinned {label} directory: {error}"))?;
+    let dir_id = identity_from_stat(&dir_stat);
+    if dir_id != expected.dir_id {
         return Err(format!("{label} object identity changed"));
+    }
+    let db_stat = statat(&dir_fd, db_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
+        if error == rustix::io::Errno::NOENT {
+            format!("{label} disappeared during read")
+        } else {
+            format!("cannot inspect {label}: {error}")
+        }
+    })?;
+    if FileType::from_raw_mode(db_stat.st_mode) != FileType::RegularFile {
+        return Err(format!("{label} is not a real file"));
+    }
+    if identity_from_stat(&db_stat) != expected.db_id {
+        return Err(format!("{label} object identity changed"));
+    }
+    if let Some(fd) = lock_fd {
+        let fd_stat = fstat(fd).map_err(|error| format!("cannot stat locked {label}: {error}"))?;
+        if FileType::from_raw_mode(fd_stat.st_mode) != FileType::RegularFile
+            || identity_from_stat(&fd_stat) != expected.db_id
+        {
+            return Err(format!("{label} object identity changed"));
+        }
     }
     Ok(())
 }
@@ -554,7 +712,9 @@ pub(crate) fn read_existing_db_in_single_ro_tx<T>(
                 db_name,
                 pinned.db_id,
                 has_wal,
-                || verify_pinned_db_identity(dir, db_name, &pinned, label),
+                |lock_fd| {
+                    verify_pinned_db_identity_via_fd(dir, db_name, &pinned, Some(lock_fd), label)
+                },
                 max_db_bytes,
                 max_wal_bytes,
                 label,
@@ -576,12 +736,13 @@ pub(crate) fn read_existing_db_in_single_ro_tx<T>(
             }
         };
 
-        verify_pinned_db_identity(dir, db_name, &pinned, label)?;
+        verify_pinned_db_identity_via_fd(dir, db_name, &pinned, None, label)?;
         return Ok(Some(value));
     }
     Err(format!("{label} changed concurrently during read"))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn open_existing_db_readonly_connection(
     dir: &Path,
     db_name: &str,
@@ -643,7 +804,9 @@ pub(crate) fn open_existing_db_readonly_connection(
                 db_name,
                 pinned.db_id,
                 has_wal,
-                || verify_pinned_db_identity(dir, db_name, &pinned, label),
+                |lock_fd| {
+                    verify_pinned_db_identity_via_fd(dir, db_name, &pinned, Some(lock_fd), label)
+                },
                 max_db_bytes,
                 max_wal_bytes,
                 label,
@@ -660,7 +823,7 @@ pub(crate) fn open_existing_db_readonly_connection(
             }
         };
 
-        verify_pinned_db_identity(dir, db_name, &pinned, label)?;
+        verify_pinned_db_identity_via_fd(dir, db_name, &pinned, None, label)?;
         return Ok((conn, temp_dir));
     }
     Err(format!("{label} changed concurrently during open"))
@@ -711,14 +874,14 @@ pub(crate) fn open_existing_db_for_vacuum(
         db_name,
         pinned.db_id,
         has_wal,
-        || verify_pinned_db_identity(dir, db_name, &pinned, label),
+        |lock_fd| verify_pinned_db_identity_via_fd(dir, db_name, &pinned, Some(lock_fd), label),
         max_db_bytes,
         max_wal_bytes,
         label,
         true,
     ) {
         Ok(pair) => {
-            verify_pinned_db_identity(dir, db_name, &pinned, label)?;
+            verify_pinned_db_identity_via_fd(dir, db_name, &pinned, None, label)?;
             Ok(pair)
         }
         Err(LockedSnapshotOutcome::RetryLiveWal) => Err(format!(
@@ -1137,5 +1300,229 @@ unsafe extern "C" fn ro_io_unfetch(
     match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xUnfetch) } {
         Some(f) => unsafe { f(real, ofst, p) },
         None => ffi::SQLITE_OK,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_RO_LOCK_TEST: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    #[ignore = "isolated external-process probe for PENDING_BYTE lock lifetime"]
+    fn pending_byte_lock_probe_child() {
+        let db_path = PathBuf::from(std::env::var_os("HERDR_TEST_LOCK_PROBE_DB").unwrap());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let mut fl_get = libc::flock {
+            l_start: SQLITE_PENDING_BYTE,
+            l_len: SQLITE_PENDING_LEN,
+            l_pid: 0,
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+        };
+        let get_rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl_get) };
+        assert_eq!(
+            get_rc,
+            0,
+            "F_GETLK failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let fl_try = libc::flock {
+            l_start: SQLITE_PENDING_BYTE,
+            l_len: SQLITE_PENDING_LEN,
+            l_pid: 0,
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+        };
+        let set_rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl_try) };
+        if set_rc == 0 {
+            let fl_un = libc::flock {
+                l_start: SQLITE_PENDING_BYTE,
+                l_len: SQLITE_PENDING_LEN,
+                l_pid: 0,
+                l_type: libc::F_UNLCK as libc::c_short,
+                l_whence: libc::SEEK_SET as libc::c_short,
+            };
+            unsafe {
+                let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl_un);
+            }
+            println!("LOCK_STATUS=free");
+        } else {
+            let err = std::io::Error::last_os_error();
+            assert!(
+                matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)),
+                "unexpected F_SETLK error: {err}"
+            );
+            println!("LOCK_STATUS=held:{}", fl_get.l_pid);
+        }
+    }
+
+    fn probe_pending_byte_lock_external(db_path: &Path) -> String {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "state_store::ro_snapshot::tests::pending_byte_lock_probe_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HERDR_TEST_LOCK_PROBE_DB", db_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("external lock probe timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout
+            .lines()
+            .find_map(|line| line.split_once("LOCK_STATUS=").map(|(_, rest)| rest))
+            .unwrap_or_else(|| panic!("missing LOCK_STATUS in probe output: {stdout}"))
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn pending_byte_lock_stays_held_in_external_process_across_entire_snapshot_copy() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(
+                "herdr-ro-lock-lifetime-{}-{}",
+                std::process::id(),
+                NEXT_RO_LOCK_TEST.fetch_add(1, Ordering::Relaxed)
+            ));
+        let config_dir = root.join("config");
+        let state_db = config_dir.join("state.db");
+
+        // 1. Test StateStore snapshot read (`state.db` without -wal/-shm).
+        {
+            let store = crate::state_store::StateStore::open_in_dir(&config_dir, "state").unwrap();
+            drop(store);
+            assert!(
+                !config_dir.join("state.db-shm").exists(),
+                "cleanly closed StateStore must not leave -shm"
+            );
+
+            let observed: Rc<RefCell<Vec<(PendingByteLockTestPoint, String)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let observed_clone = Rc::clone(&observed);
+            let probe_path = state_db.clone();
+            let _guard = PendingByteLockHookGuard::install(move |point| {
+                let status = probe_pending_byte_lock_external(&probe_path);
+                observed_clone.borrow_mut().push((point, status));
+            });
+
+            let schema = read_existing_db_in_single_ro_tx(
+                &config_dir,
+                "state.db",
+                16 * 1024 * 1024,
+                32 * 1024 * 1024,
+                "state database",
+                crate::state_store::schema::i64_schema_version,
+            )
+            .unwrap();
+            assert_eq!(schema, Some(crate::state_store::SCHEMA_VERSION));
+
+            let points = observed.borrow();
+            assert_eq!(
+                points.len(),
+                2,
+                "expected both lock checkpoints: {points:?}"
+            );
+            assert_eq!(points[0].0, PendingByteLockTestPoint::AfterVerifyBeforeCopy);
+            assert_eq!(points[1].0, PendingByteLockTestPoint::AfterCopyBeforeUnlock);
+            for (point, status) in points.iter() {
+                assert!(
+                    status.starts_with("held:"),
+                    "external probe saw `{status}` instead of held at {point:?}"
+                );
+                #[cfg(target_os = "macos")]
+                assert_eq!(status, &format!("held:{}", std::process::id()));
+            }
+        }
+        assert_eq!(probe_pending_byte_lock_external(&state_db), "free");
+
+        // 2. Test UpdateStore snapshot read (`update/state.db` without -wal/-shm).
+        let paths = crate::paths::RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_file: config_dir.join("config.json"),
+            dev_state_dir: root.join("dev"),
+            herdr_socket: None,
+            config_dir: config_dir.clone(),
+        };
+        let update_db = config_dir.join("update").join("state.db");
+        {
+            let store = crate::updater_store::UpdateStore::open(&paths).unwrap();
+            drop(store);
+            assert!(
+                !config_dir.join("update").join("state.db-shm").exists(),
+                "cleanly closed UpdateStore must not leave -shm"
+            );
+
+            let observed: Rc<RefCell<Vec<(PendingByteLockTestPoint, String)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let observed_clone = Rc::clone(&observed);
+            let probe_path = update_db.clone();
+            let _guard = PendingByteLockHookGuard::install(move |point| {
+                let status = probe_pending_byte_lock_external(&probe_path);
+                observed_clone.borrow_mut().push((point, status));
+            });
+
+            let snap = crate::updater_store::UpdateStore::read_existing_job_snapshot(
+                &paths,
+                "upd-missing",
+            )
+            .unwrap();
+            assert!(snap.is_none());
+
+            let points = observed.borrow();
+            assert_eq!(
+                points.len(),
+                2,
+                "expected both lock checkpoints: {points:?}"
+            );
+            assert_eq!(points[0].0, PendingByteLockTestPoint::AfterVerifyBeforeCopy);
+            assert_eq!(points[1].0, PendingByteLockTestPoint::AfterCopyBeforeUnlock);
+            for (point, status) in points.iter() {
+                assert!(
+                    status.starts_with("held:"),
+                    "external probe saw `{status}` instead of held at {point:?}"
+                );
+                #[cfg(target_os = "macos")]
+                assert_eq!(status, &format!("held:{}", std::process::id()));
+            }
+        }
+        assert_eq!(probe_pending_byte_lock_external(&update_db), "free");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

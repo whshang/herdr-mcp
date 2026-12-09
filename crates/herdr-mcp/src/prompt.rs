@@ -771,7 +771,7 @@ pub(crate) struct InertPromptState {
 impl InertPromptState {
     /// Do not open a live database merely to obtain this handle. The already-owned
     /// store is supplied by the caller; this constructor never acquires its mutex.
-    #[allow(dead_code)] // Deliberately not connected to the stock worker/server.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Deliberately not connected to the stock worker/server.
     pub(crate) fn for_compat(store: Arc<Mutex<StateStore>>) -> Self {
         Self::build(store, None)
     }
@@ -972,6 +972,17 @@ impl PromptRegistry {
         self.inner
             .spawn_early_exit_watch_disabled
             .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)] // Witness-gated compat startup only; never connected to stock worker/server.
+    pub(crate) fn from_admitted_bridge(
+        store: Arc<Mutex<StateStore>>,
+        _proof: &crate::state_store::bridge_open::BridgeStoreWitness,
+    ) -> Self {
+        Self {
+            inner: InertPromptState::for_compat(store).inner,
+        }
     }
 
     #[cfg(test)]

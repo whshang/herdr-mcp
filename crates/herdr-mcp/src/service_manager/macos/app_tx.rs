@@ -586,10 +586,21 @@ fn read_app_bundle_metadata(
     Ok(meta)
 }
 
+struct ActiveAppTransactionSnapshot {
+    pointer: Option<ActiveAppTransactionPointer>,
+    journal: AppTransactionJournal,
+}
+
 fn read_active_app_transaction(
     paths: &ServicePaths,
 ) -> Result<Option<AppTransactionJournal>, String> {
     read_active_app_transaction_in(&app_transactions_dir(paths))
+}
+
+fn read_active_app_transaction_snapshot(
+    paths: &ServicePaths,
+) -> Result<Option<ActiveAppTransactionSnapshot>, String> {
+    read_active_app_transaction_snapshot_in(&app_transactions_dir(paths))
 }
 
 fn is_consistent_terminal(j: &AppTransactionJournal) -> bool {
@@ -599,7 +610,22 @@ fn is_consistent_terminal(j: &AppTransactionJournal) -> bool {
     )
 }
 
+fn journal_cutover_is_active_or_committed(journal: &AppTransactionJournal) -> bool {
+    journal.cutover_committed
+        && journal.app_bundle.rename_stage == AppBundleRenameStage::Committed
+        && matches!(
+            journal.state,
+            AppTransactionState::Committed | AppTransactionState::InProgress
+        )
+}
+
 fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransactionJournal>, String> {
+    Ok(read_active_app_transaction_snapshot_in(tx_dir)?.map(|snapshot| snapshot.journal))
+}
+
+fn read_active_app_transaction_snapshot_in(
+    tx_dir: &Path,
+) -> Result<Option<ActiveAppTransactionSnapshot>, String> {
     match fs::symlink_metadata(tx_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -621,6 +647,7 @@ fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransaction
         if ptr.schema_version != APP_METADATA_SCHEMA_VERSION
             || !valid_app_tx_id(&ptr.transaction_id)
             || ptr.journal_file != app_tx_journal_filename(&ptr.transaction_id)
+            || (ptr.committed_owner_pid.is_some() && !ptr.cutover_committed)
         {
             return Err(
                 "app transaction active pointer failed schema or filename check".to_owned(),
@@ -641,7 +668,7 @@ fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransaction
         {
             return Err("app transaction journal id or schema mismatch".to_owned());
         }
-        Some((ptr.journal_file, journal))
+        Some((ptr, journal))
     } else {
         None
     };
@@ -671,7 +698,9 @@ fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransaction
         if name == ACTIVE_APP_TX_FILE
             || name.starts_with('.')
             || name.ends_with(".snapshot")
-            || pointed.as_ref().is_some_and(|(pf, _)| pf == name)
+            || pointed
+                .as_ref()
+                .is_some_and(|(ptr, _)| ptr.journal_file == name)
         {
             continue;
         }
@@ -722,7 +751,10 @@ fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransaction
     }
 
     if unpointed_non_terminal.is_empty() {
-        return Ok(pointed.map(|(_, journal)| journal));
+        return Ok(pointed.map(|(ptr, journal)| ActiveAppTransactionSnapshot {
+            pointer: Some(ptr),
+            journal,
+        }));
     }
     if unpointed_non_terminal.len() > 1
         || pointed
@@ -731,7 +763,13 @@ fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransaction
     {
         return Err("multiple non-terminal app transaction journals exist on disk".to_owned());
     }
-    Ok(unpointed_non_terminal.into_iter().next())
+    Ok(unpointed_non_terminal
+        .into_iter()
+        .next()
+        .map(|journal| ActiveAppTransactionSnapshot {
+            pointer: None,
+            journal,
+        }))
 }
 
 fn uncommitted_replay(j: &AppTransactionJournal) -> bool {
@@ -951,40 +989,253 @@ fn check_precommit_host_disposition(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostTxAdmission {
+    AdmitCommitted,
+    AdmitTerminalCommitted,
+    AdmitOldHost,
+    PrecommitHealthOnly {
+        transaction_id: String,
+        generation_id: String,
+    },
+    NeedsPostCommitRecovery,
+    Refuse(String),
+}
+
+fn pointer_durably_admits_host(
+    pointer: Option<&ActiveAppTransactionPointer>,
+    journal: &AppTransactionJournal,
+    self_pid: u64,
+) -> bool {
+    if !journal_cutover_is_active_or_committed(journal)
+        || journal.app_bundle.new_owner_pid != Some(self_pid)
+    {
+        return false;
+    }
+    pointer.is_some_and(|ptr| {
+        ptr.schema_version == APP_METADATA_SCHEMA_VERSION
+            && ptr.transaction_id == journal.transaction_id
+            && ptr.journal_file == app_tx_journal_filename(&journal.transaction_id)
+            && ptr.cutover_committed
+            && ptr.committed_owner_pid == Some(self_pid)
+    })
+}
+
+fn evaluate_host_tx_admission(
+    snapshot: &ActiveAppTransactionSnapshot,
+    config: &Path,
+    self_pid: u64,
+    self_env_generation: Option<&str>,
+    expected_service_pid: Option<u64>,
+) -> HostTxAdmission {
+    let journal = &snapshot.journal;
+    match journal.state {
+        AppTransactionState::Committed if !journal.cutover_committed => {
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "journal_corrupt",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "contradictory terminal state and cutover_committed flag",
+                RECOVERY_FAILED_NEXT_STEP,
+            ));
+        }
+        AppTransactionState::RolledBack if journal.cutover_committed => {
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "journal_corrupt",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "contradictory terminal state and cutover_committed flag",
+                RECOVERY_FAILED_NEXT_STEP,
+            ));
+        }
+        AppTransactionState::RecoveryFailed => {
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                journal.detail.as_deref().unwrap_or("prior recovery failed"),
+                journal
+                    .next_step
+                    .as_deref()
+                    .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+            ));
+        }
+        AppTransactionState::RolledBack => {
+            return HostTxAdmission::AdmitOldHost;
+        }
+        AppTransactionState::Committed
+        | AppTransactionState::Staged
+        | AppTransactionState::InProgress
+        | AppTransactionState::RollingBack => {}
+    }
+
+    if journal.cutover_committed {
+        if !journal_cutover_is_active_or_committed(journal) {
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "journal_corrupt",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "cutover_committed set on non-committed journal state or stage",
+                RECOVERY_FAILED_NEXT_STEP,
+            ));
+        }
+        let lock_held = an_existing_mutator_holds_lock(config);
+        if pointer_durably_admits_host(snapshot.pointer.as_ref(), journal, self_pid) {
+            if self_env_generation
+                .is_none_or(|gen_id| gen_id == journal.app_bundle.new_generation_id.as_str())
+            {
+                return HostTxAdmission::AdmitCommitted;
+            }
+            if lock_held {
+                return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                    "precommit_candidate_not_admitted",
+                    Some(&journal.transaction_id),
+                    Some(journal.app_bundle.rename_stage),
+                    "host generation does not match committed transaction generation",
+                    "wait for durable cutover commit before admitting business host startup",
+                ));
+            }
+            return HostTxAdmission::NeedsPostCommitRecovery;
+        }
+        if journal.state == AppTransactionState::Committed
+            && !lock_held
+            && snapshot
+                .pointer
+                .as_ref()
+                .is_some_and(|ptr| ptr.cutover_committed)
+        {
+            return HostTxAdmission::AdmitTerminalCommitted;
+        }
+        if journal.app_bundle.new_owner_pid != Some(self_pid) {
+            if lock_held {
+                return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                    "precommit_candidate_not_admitted",
+                    Some(&journal.transaction_id),
+                    Some(journal.app_bundle.rename_stage),
+                    "cutover committed without matching host PID",
+                    "wait for durable cutover commit before admitting business host startup",
+                ));
+            }
+            return HostTxAdmission::NeedsPostCommitRecovery;
+        }
+        if snapshot
+            .pointer
+            .as_ref()
+            .and_then(|ptr| ptr.committed_owner_pid)
+            .is_some_and(|pid| pid != self_pid)
+        {
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "precommit_candidate_not_admitted",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "cutover pointer committed to a different host PID",
+                "wait for durable cutover commit before admitting business host startup",
+            ));
+        }
+        if lock_held {
+            let target_gen_matches =
+                self_env_generation == Some(journal.app_bundle.new_generation_id.as_str());
+            if target_gen_matches && expected_service_pid == Some(self_pid) {
+                return HostTxAdmission::PrecommitHealthOnly {
+                    transaction_id: journal.transaction_id.clone(),
+                    generation_id: journal.app_bundle.new_generation_id.clone(),
+                };
+            }
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "precommit_candidate_not_admitted",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "cutover pointer not yet durably synced for this host",
+                "wait for durable cutover commit before admitting business host startup",
+            ));
+        }
+        return HostTxAdmission::NeedsPostCommitRecovery;
+    }
+
+    // `cutover_committed == false` (Staged | InProgress | RollingBack).
+    // If an active coordinator still holds the mutation lease, NEVER promote
+    // from DB ownership (`AfterDbCommitBeforeJournal` window) and NEVER Proceed
+    // straight into business; route strictly through pre-commit host disposition.
+    if an_existing_mutator_holds_lock(config) {
+        return match check_precommit_host_disposition(
+            journal,
+            config,
+            self_pid,
+            self_env_generation,
+            expected_service_pid,
+        ) {
+            Ok(PrecommitHostDisposition::ProceedOldHost) => HostTxAdmission::AdmitOldHost,
+            Ok(PrecommitHostDisposition::PrecommitHealthOnly {
+                transaction_id,
+                generation_id,
+            }) => HostTxAdmission::PrecommitHealthOnly {
+                transaction_id,
+                generation_id,
+            },
+            Err(error) => HostTxAdmission::Refuse(error),
+        };
+    }
+
+    match db_proves_bootstrapped_commit(config, journal) {
+        Ok(true) => HostTxAdmission::NeedsPostCommitRecovery,
+        Ok(false) => HostTxAdmission::Refuse(orphan_blocked(journal)),
+        Err(error) => HostTxAdmission::Refuse(commit_proof_read_error(journal, &error)),
+    }
+}
+
 pub(crate) fn precheck_app_journal_before_host_reap_disposition(
     config: &Path,
 ) -> Result<Option<PrecommitHostDisposition>, String> {
+    let self_pid = u64::from(std::process::id());
+    let self_env_generation = std::env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
+    precheck_app_journal_before_host_reap_disposition_in(
+        config,
+        self_pid,
+        self_env_generation.as_deref(),
+        |owner_launch_id| owner_launch_id.and_then(launchd_service_pid),
+    )
+}
+
+fn precheck_app_journal_before_host_reap_disposition_in(
+    config: &Path,
+    self_pid: u64,
+    self_env_generation: Option<&str>,
+    resolve_expected_pid: impl FnOnce(Option<&str>) -> Option<u64>,
+) -> Result<Option<PrecommitHostDisposition>, String> {
     let tx_dir = config.join("runtime").join(APP_TRANSACTIONS_DIR);
-    let j = read_active_app_transaction_in(&tx_dir).map_err(|e| {
+    let snapshot = read_active_app_transaction_snapshot_in(&tx_dir).map_err(|e| {
         format_recovery_blocked_error("journal_corrupt", None, None, &e, RECOVERY_FAILED_NEXT_STEP)
     })?;
-    let Some(j) = j else {
+    let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    if uncommitted_replay(&j)
-        && !db_proves_bootstrapped_commit(config, &j)
-            .map_err(|error| commit_proof_read_error(&j, &error))?
-    {
-        if !an_existing_mutator_holds_lock(config) {
-            return Err(orphan_blocked(&j));
+    let expected_pid = resolve_expected_pid(snapshot.journal.app_bundle.owner_launch_id.as_deref());
+    match evaluate_host_tx_admission(
+        &snapshot,
+        config,
+        self_pid,
+        self_env_generation,
+        expected_pid,
+    ) {
+        HostTxAdmission::PrecommitHealthOnly {
+            transaction_id,
+            generation_id,
+        } => Ok(Some(PrecommitHostDisposition::PrecommitHealthOnly {
+            transaction_id,
+            generation_id,
+        })),
+        HostTxAdmission::AdmitOldHost => {
+            if snapshot.journal.state == AppTransactionState::RollingBack {
+                Ok(Some(PrecommitHostDisposition::ProceedOldHost))
+            } else {
+                Ok(None)
+            }
         }
-        let self_pid = u64::from(std::process::id());
-        let self_env_generation = std::env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
-        let expected_pid = j
-            .app_bundle
-            .owner_launch_id
-            .as_deref()
-            .and_then(launchd_service_pid);
-        return check_precommit_host_disposition(
-            &j,
-            config,
-            self_pid,
-            self_env_generation.as_deref(),
-            expected_pid,
-        )
-        .map(Some);
+        HostTxAdmission::AdmitCommitted
+        | HostTxAdmission::AdmitTerminalCommitted
+        | HostTxAdmission::NeedsPostCommitRecovery => Ok(None),
+        HostTxAdmission::Refuse(error) => Err(error),
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -1001,10 +1252,8 @@ pub(crate) fn poll_precommit_candidate_status(
     if !valid_app_tx_id(transaction_id) {
         return PrecommitPollOutcome::Aborted("invalid transaction id".to_owned());
     }
-    let path = config_dir
-        .join("runtime")
-        .join(APP_TRANSACTIONS_DIR)
-        .join(app_tx_journal_filename(transaction_id));
+    let tx_dir = config_dir.join("runtime").join(APP_TRANSACTIONS_DIR);
+    let path = tx_dir.join(app_tx_journal_filename(transaction_id));
     let bytes = match read_optional_bounded(&path, MAX_APP_JSON_BYTES) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -1030,75 +1279,60 @@ pub(crate) fn poll_precommit_candidate_status(
             "app transaction identity or generation mismatch".to_owned(),
         );
     }
-    if journal.cutover_committed {
-        if journal.app_bundle.new_owner_pid != Some(self_pid) {
-            return PrecommitPollOutcome::Aborted(
-                "cutover committed without matching host PID".to_owned(),
-            );
-        }
-        let pointer_path = config_dir
-            .join("runtime")
-            .join(APP_TRANSACTIONS_DIR)
-            .join(ACTIVE_APP_TX_FILE);
-        let ptr = match read_optional_bounded(&pointer_path, MAX_APP_JSON_BYTES) {
-            Ok(Some(bytes)) => {
-                match serde_json::from_slice::<ActiveAppTransactionPointer>(&bytes) {
-                    Ok(ptr) => Some(ptr),
-                    Err(error) => {
-                        return PrecommitPollOutcome::Aborted(format!(
-                            "invalid active app transaction pointer: {error}"
-                        ));
-                    }
+
+    let pointer_path = tx_dir.join(ACTIVE_APP_TX_FILE);
+    let pointer = match read_optional_bounded(&pointer_path, MAX_APP_JSON_BYTES) {
+        Ok(Some(bytes)) => {
+            let ptr = match serde_json::from_slice::<ActiveAppTransactionPointer>(&bytes) {
+                Ok(ptr) => ptr,
+                Err(error) => {
+                    return PrecommitPollOutcome::Aborted(format!(
+                        "invalid active app transaction pointer: {error}"
+                    ));
                 }
-            }
-            Ok(None) => None,
-            Err(error) => return PrecommitPollOutcome::Aborted(error),
-        };
-        if let Some(ptr) = ptr {
+            };
             if ptr.schema_version != APP_METADATA_SCHEMA_VERSION
                 || ptr.transaction_id != transaction_id
                 || ptr.journal_file != app_tx_journal_filename(transaction_id)
+                || (ptr.committed_owner_pid.is_some() && !ptr.cutover_committed)
             {
                 return PrecommitPollOutcome::Aborted(
                     "active app transaction pointer identity mismatch".to_owned(),
                 );
             }
-            if let Some(committed_pid) = ptr.committed_owner_pid
-                && committed_pid != self_pid
-            {
-                return PrecommitPollOutcome::Aborted(
-                    "cutover pointer committed to a different host PID".to_owned(),
-                );
+            Some(ptr)
+        }
+        Ok(None) => None,
+        Err(error) => return PrecommitPollOutcome::Aborted(error),
+    };
+
+    let snapshot = ActiveAppTransactionSnapshot { pointer, journal };
+    match evaluate_host_tx_admission(
+        &snapshot,
+        config_dir,
+        self_pid,
+        Some(generation_id),
+        Some(self_pid),
+    ) {
+        HostTxAdmission::AdmitCommitted => PrecommitPollOutcome::Committed,
+        HostTxAdmission::PrecommitHealthOnly { .. } => PrecommitPollOutcome::Wait,
+        HostTxAdmission::AdmitTerminalCommitted => {
+            PrecommitPollOutcome::Aborted("cutover committed without matching host PID".to_owned())
+        }
+        HostTxAdmission::AdmitOldHost => PrecommitPollOutcome::Aborted(format!(
+            "app transaction transitioned to {:?}",
+            snapshot.journal.state
+        )),
+        HostTxAdmission::NeedsPostCommitRecovery => PrecommitPollOutcome::Aborted(
+            if snapshot.journal.cutover_committed {
+                "cutover journal was not durably synced before coordinator exited"
+            } else {
+                "transaction coordinator released lock before durable commit"
             }
-            if ptr.cutover_committed && ptr.committed_owner_pid == Some(self_pid) {
-                return PrecommitPollOutcome::Committed;
-            }
-        }
-        if an_existing_mutator_holds_lock(config_dir) {
-            return PrecommitPollOutcome::Wait;
-        }
-        return PrecommitPollOutcome::Aborted(
-            "cutover journal was not durably synced before coordinator exited".to_owned(),
-        );
+            .to_owned(),
+        ),
+        HostTxAdmission::Refuse(reason) => PrecommitPollOutcome::Aborted(reason),
     }
-    let at_precommit_stage = journal.state == AppTransactionState::InProgress
-        && (journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped
-            || (journal.kind == AppTransactionKind::Rollback
-                && journal.recovery.as_ref().is_some_and(|r| !r.new_was_loaded)
-                && journal.app_bundle.rename_stage
-                    == AppBundleRenameStage::PlistAndCurrentUpdated));
-    if at_precommit_stage {
-        if an_existing_mutator_holds_lock(config_dir) {
-            return PrecommitPollOutcome::Wait;
-        }
-        return PrecommitPollOutcome::Aborted(
-            "transaction coordinator released lock before durable commit".to_owned(),
-        );
-    }
-    PrecommitPollOutcome::Aborted(format!(
-        "app transaction transitioned to {:?}",
-        journal.state
-    ))
 }
 
 pub(in crate::service_manager) fn precheck_orphan_before_lease(
@@ -1151,12 +1385,13 @@ fn write_app_transaction_journal_with_pointer_boundary(
     bytes.push(b'\n');
     atomic_write_fsynced(&tx_dir.join(&file_name), &bytes, 0o600)?;
     before_pointer()?;
+    let pointer_admits_commit = journal_cutover_is_active_or_committed(journal);
     let pointer = ActiveAppTransactionPointer {
         schema_version: APP_METADATA_SCHEMA_VERSION,
         transaction_id: journal.transaction_id.clone(),
         journal_file: file_name,
-        cutover_committed: journal.cutover_committed,
-        committed_owner_pid: if journal.cutover_committed {
+        cutover_committed: pointer_admits_commit,
+        committed_owner_pid: if pointer_admits_commit {
             journal.app_bundle.new_owner_pid
         } else {
             None
@@ -2443,7 +2678,7 @@ fn recover_post_commit_forward(
     paths: &ServicePaths,
     journal: &mut AppTransactionJournal,
     ops: &dyn AppTransactionOps,
-    self_host_starting: bool,
+    self_host_pid: Option<u64>,
 ) -> Result<AppTxRecoveryOutcome, String> {
     if !journal.cutover_committed {
         return Err(
@@ -2560,7 +2795,9 @@ fn recover_post_commit_forward(
         }
 
         ops.verify_single_owner_sidecars_absent(paths)?;
-        if recovery.new_was_loaded && !self_host_starting {
+        if let Some(self_pid) = self_host_pid {
+            journal.app_bundle.new_owner_pid = Some(self_pid);
+        } else if recovery.new_was_loaded {
             match ops.label_loaded_state(&paths.service_label) {
                 Some(false) => {
                     ops.bootstrap(&paths.plist, &paths.service_label)?;
@@ -2655,7 +2892,7 @@ pub(super) fn recover_unfinished_app_transaction_if_needed(
         {
             journal.cutover_committed = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
-            return recover_post_commit_forward(paths, &mut journal, ops, false);
+            return recover_post_commit_forward(paths, &mut journal, ops, None);
         }
         // A newly acquired coordinator lease proves nothing about writes since the
         // former coordinator exited. Never restore detached legacy SQLite files here.
@@ -2693,7 +2930,7 @@ pub(super) fn recover_unfinished_app_transaction_if_needed(
         AppTransactionState::Staged
         | AppTransactionState::InProgress
         | AppTransactionState::RollingBack => {
-            recover_post_commit_forward(paths, &mut journal, ops, false)
+            recover_post_commit_forward(paths, &mut journal, ops, None)
         }
     }
 }
@@ -2705,7 +2942,7 @@ pub(super) fn recover_app_transaction_on_host_start_in(
     self_pid: u64,
     self_env_generation: Option<&str>,
 ) -> Result<HostStartRecoveryAction, String> {
-    let Some(mut journal) = read_active_app_transaction(paths).map_err(|error| {
+    let Some(snapshot) = read_active_app_transaction_snapshot(paths).map_err(|error| {
         format_recovery_blocked_error(
             "journal_corrupt",
             None,
@@ -2718,14 +2955,104 @@ pub(super) fn recover_app_transaction_on_host_start_in(
         return Ok(HostStartRecoveryAction::Proceed);
     };
 
+    let expected_pid = ops.service_pid(&paths.service_label);
+    match evaluate_host_tx_admission(
+        &snapshot,
+        &paths.config_dir,
+        self_pid,
+        self_env_generation,
+        expected_pid,
+    ) {
+        HostTxAdmission::AdmitOldHost | HostTxAdmission::AdmitTerminalCommitted => {
+            return Ok(HostStartRecoveryAction::Proceed);
+        }
+        HostTxAdmission::AdmitCommitted => {
+            if snapshot.journal.state == AppTransactionState::Committed
+                || an_existing_mutator_holds_lock(&paths.config_dir)
+            {
+                return Ok(HostStartRecoveryAction::Proceed);
+            }
+        }
+        HostTxAdmission::PrecommitHealthOnly {
+            transaction_id,
+            generation_id,
+        } => {
+            return Ok(HostStartRecoveryAction::PrecommitHealthOnly {
+                transaction_id,
+                generation_id,
+                config_dir: paths.config_dir.clone(),
+            });
+        }
+        HostTxAdmission::Refuse(error) => return Err(error),
+        HostTxAdmission::NeedsPostCommitRecovery => {}
+    }
+
+    let lease = match ServiceMutationLease::acquire(&paths.config_dir) {
+        Ok(lease) => lease,
+        Err(acquire_error) => {
+            let Some(fresh_snapshot) =
+                read_active_app_transaction_snapshot(paths).map_err(|error| {
+                    format_recovery_blocked_error(
+                        "journal_corrupt",
+                        None,
+                        None,
+                        &error,
+                        RECOVERY_FAILED_NEXT_STEP,
+                    )
+                })?
+            else {
+                return Ok(HostStartRecoveryAction::Proceed);
+            };
+            let fresh_expected_pid = ops.service_pid(&paths.service_label);
+            return match evaluate_host_tx_admission(
+                &fresh_snapshot,
+                &paths.config_dir,
+                self_pid,
+                self_env_generation,
+                fresh_expected_pid,
+            ) {
+                HostTxAdmission::AdmitCommitted
+                | HostTxAdmission::AdmitTerminalCommitted
+                | HostTxAdmission::AdmitOldHost => Ok(HostStartRecoveryAction::Proceed),
+                HostTxAdmission::PrecommitHealthOnly {
+                    transaction_id,
+                    generation_id,
+                } => Ok(HostStartRecoveryAction::PrecommitHealthOnly {
+                    transaction_id,
+                    generation_id,
+                    config_dir: paths.config_dir.clone(),
+                }),
+                HostTxAdmission::Refuse(error) => Err(error),
+                HostTxAdmission::NeedsPostCommitRecovery => Err(acquire_error),
+            };
+        }
+    };
+
+    let Some(fresh_snapshot) = read_active_app_transaction_snapshot(paths).map_err(|error| {
+        format_recovery_blocked_error(
+            "journal_corrupt",
+            None,
+            None,
+            &error,
+            RECOVERY_FAILED_NEXT_STEP,
+        )
+    })?
+    else {
+        drop(lease);
+        return Ok(HostStartRecoveryAction::Proceed);
+    };
+    let mut journal = fresh_snapshot.journal;
     match journal.state {
         AppTransactionState::Committed if journal.cutover_committed => {
+            drop(lease);
             return Ok(HostStartRecoveryAction::Proceed);
         }
         AppTransactionState::RolledBack if !journal.cutover_committed => {
+            drop(lease);
             return Ok(HostStartRecoveryAction::Proceed);
         }
         AppTransactionState::Committed | AppTransactionState::RolledBack => {
+            drop(lease);
             return Err(format_recovery_blocked_error(
                 "journal_corrupt",
                 Some(&journal.transaction_id),
@@ -2735,6 +3062,7 @@ pub(super) fn recover_app_transaction_on_host_start_in(
             ));
         }
         AppTransactionState::RecoveryFailed => {
+            drop(lease);
             return Err(format_recovery_blocked_error(
                 "recovery_failed",
                 Some(&journal.transaction_id),
@@ -2758,40 +3086,15 @@ pub(super) fn recover_app_transaction_on_host_start_in(
             journal.cutover_committed = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
         } else {
-            let expected_pid = ops.service_pid(&paths.service_label);
-            match check_precommit_host_disposition(
-                &journal,
-                &paths.config_dir,
-                self_pid,
-                self_env_generation,
-                expected_pid,
-            )? {
-                PrecommitHostDisposition::ProceedOldHost => {
-                    return Ok(HostStartRecoveryAction::Proceed);
-                }
-                PrecommitHostDisposition::PrecommitHealthOnly {
-                    transaction_id,
-                    generation_id,
-                } => {
-                    return Ok(HostStartRecoveryAction::PrecommitHealthOnly {
-                        transaction_id,
-                        generation_id,
-                        config_dir: paths.config_dir.clone(),
-                    });
-                }
-            }
+            drop(lease);
+            return Err(orphan_blocked(&journal));
         }
     }
-    // Only forward completion can reach an owning lease from here.
-    let lease = match ServiceMutationLease::acquire(&paths.config_dir) {
-        Ok(lease) => lease,
-        Err(_) => return Ok(HostStartRecoveryAction::Proceed),
-    };
 
     let running_as_launchd_owner = ops.service_pid(&paths.service_label) == Some(self_pid);
     if running_as_launchd_owner {
         if self_env_generation == Some(journal.app_bundle.new_generation_id.as_str()) {
-            let _ = recover_post_commit_forward(paths, &mut journal, ops, true)?;
+            let _ = recover_post_commit_forward(paths, &mut journal, ops, Some(self_pid))?;
             drop(lease);
             return Ok(HostStartRecoveryAction::Proceed);
         }
@@ -2808,7 +3111,7 @@ pub(super) fn recover_app_transaction_on_host_start_in(
             next_step,
         ));
     }
-    let _ = recover_post_commit_forward(paths, &mut journal, ops, false)?;
+    let _ = recover_post_commit_forward(paths, &mut journal, ops, None)?;
     drop(lease);
     Ok(
         if ops.label_loaded_state(&paths.service_label) == Some(true) {
@@ -3766,7 +4069,7 @@ pub(super) fn rollback_app_bundle(
 pub(crate) fn precheck_standalone_candidate(config: &Path, state: &Path) -> Result<(), String> {
     fn check(root: &Path) -> Result<(), String> {
         let txs = root.join("runtime").join(APP_TRANSACTIONS_DIR);
-        let Some(j) = read_active_app_transaction_in(&txs).map_err(|e| {
+        let Some(snapshot) = read_active_app_transaction_snapshot_in(&txs).map_err(|e| {
             format_recovery_blocked_error(
                 "journal_corrupt",
                 None,
@@ -3778,12 +4081,20 @@ pub(crate) fn precheck_standalone_candidate(config: &Path, state: &Path) -> Resu
         else {
             return Ok(());
         };
+        let j = &snapshot.journal;
         // Do not erase a live, abandoned, failed or post-commit-finalizing transaction.
         // Terminal consistency here only ends this extra denial: it does not grant
         // permission to mutate a journal or restore bytes.
         match (j.state, j.cutover_committed, j.app_bundle.rename_stage) {
             (AppTransactionState::Committed, true, AppBundleRenameStage::Committed)
-            | (AppTransactionState::RolledBack, false, AppBundleRenameStage::RestoredOld) => Ok(()),
+                if snapshot
+                    .pointer
+                    .as_ref()
+                    .is_some_and(|ptr| ptr.cutover_committed) =>
+            {
+                Ok(())
+            }
+            (AppTransactionState::RolledBack, false, AppBundleRenameStage::RestoredOld) => Ok(()),
             _ => Err(format_recovery_blocked_error(
                 "precommit_candidate_not_admitted",
                 Some(&j.transaction_id),
@@ -6931,6 +7242,7 @@ mod tests {
 
         // Missing new_owner_pid must abort even when cutover_committed=true.
         journal.cutover_committed = true;
+        journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
         journal.app_bundle.new_owner_pid = None;
         atomic_write_fsynced(&journal_path, &serde_json::to_vec(&journal).unwrap(), 0o600).unwrap();
         assert!(matches!(
@@ -6981,6 +7293,141 @@ mod tests {
             ),
             PrecommitPollOutcome::Committed
         );
+
+        // RecoveryFailed must NEVER write cutover_committed=true into active.json and
+        // poll_precommit_candidate_status must NEVER yield Committed even if PID/pointer match.
+        journal.state = AppTransactionState::RecoveryFailed;
+        write_app_transaction_journal(&seed.env.paths, &journal).unwrap();
+        let ptr_bytes = fs::read(tx_dir.join(ACTIVE_APP_TX_FILE)).unwrap();
+        let ptr: ActiveAppTransactionPointer = serde_json::from_slice(&ptr_bytes).unwrap();
+        assert!(!ptr.cutover_committed);
+        assert_eq!(ptr.committed_owner_pid, None);
+        assert!(matches!(
+            poll_precommit_candidate_status(
+                &seed.env.paths.config_dir,
+                &seed.tx_id,
+                &seed.gen_b,
+                self_pid,
+            ),
+            PrecommitPollOutcome::Aborted(reason) if reason.contains("recovery_failed")
+        ));
+        let tampered_ptr = ActiveAppTransactionPointer {
+            schema_version: APP_METADATA_SCHEMA_VERSION,
+            transaction_id: journal.transaction_id.clone(),
+            journal_file: app_tx_journal_filename(&journal.transaction_id),
+            cutover_committed: true,
+            committed_owner_pid: Some(self_pid),
+        };
+        atomic_write_fsynced(
+            &tx_dir.join(ACTIVE_APP_TX_FILE),
+            &serde_json::to_vec(&tampered_ptr).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        assert!(matches!(
+            poll_precommit_candidate_status(
+                &seed.env.paths.config_dir,
+                &seed.tx_id,
+                &seed.gen_b,
+                self_pid,
+            ),
+            PrecommitPollOutcome::Aborted(reason) if reason.contains("recovery_failed")
+        ));
+    }
+
+    #[test]
+    fn host_start_and_precheck_in_after_db_commit_before_journal_never_proceed_while_locked() {
+        let e = setup_active_app_env("after-db-before-journal-host");
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::AfterDbCommitBeforeJournal);
+        let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(err.contains("AfterDbCommitBeforeJournal"), "{err}");
+
+        let journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+        assert!(!journal.cutover_committed);
+        assert_eq!(
+            journal.app_bundle.rename_stage,
+            AppBundleRenameStage::Bootstrapped
+        );
+        let tx_id = journal.transaction_id.clone();
+        let gen_b = journal.app_bundle.new_generation_id.clone();
+        let self_pid = e.ops.service_pid(&e.paths.service_label).unwrap();
+        let tx_dir = app_transactions_dir(&e.paths);
+
+        e.ops.state.lock().unwrap().fail_at = None;
+
+        // Coordinator still holds `e.lease`: neither precheck nor host start may Proceed!
+        let precheck = precheck_app_journal_before_host_reap_disposition_in(
+            &e.paths.config_dir,
+            self_pid,
+            Some(&gen_b),
+            |_| Some(self_pid),
+        )
+        .unwrap();
+        assert_eq!(
+            precheck,
+            Some(PrecommitHostDisposition::PrecommitHealthOnly {
+                transaction_id: tx_id.clone(),
+                generation_id: gen_b.clone(),
+            })
+        );
+        let action =
+            recover_app_transaction_on_host_start_in(&e.paths, &e.ops, self_pid, Some(&gen_b))
+                .unwrap();
+        assert_eq!(
+            action,
+            HostStartRecoveryAction::PrecommitHealthOnly {
+                transaction_id: tx_id.clone(),
+                generation_id: gen_b.clone(),
+                config_dir: e.paths.config_dir.clone(),
+            }
+        );
+
+        // Wrong generation or wrong PID must be refused while coordinator holds lock.
+        let wrong_gen_err =
+            recover_app_transaction_on_host_start_in(&e.paths, &e.ops, self_pid, Some(&e.gen_a))
+                .unwrap_err();
+        assert!(
+            wrong_gen_err.contains("precommit_candidate_not_admitted"),
+            "{wrong_gen_err}"
+        );
+
+        // Post-journal, pre-pointer window (journal flipped to cutover_committed=true
+        // with new_owner_pid=Some(self_pid), active.json pointer still has cutover_committed=false)
+        // must STILL enter PrecommitHealthOnly.
+        let mut half_journal = journal.clone();
+        half_journal.cutover_committed = true;
+        half_journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
+        half_journal.app_bundle.new_owner_pid = Some(self_pid);
+        atomic_write_fsynced(
+            &tx_dir.join(app_tx_journal_filename(&tx_id)),
+            &serde_json::to_vec(&half_journal).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let half_action =
+            recover_app_transaction_on_host_start_in(&e.paths, &e.ops, self_pid, Some(&gen_b))
+                .unwrap();
+        assert_eq!(
+            half_action,
+            HostStartRecoveryAction::PrecommitHealthOnly {
+                transaction_id: tx_id.clone(),
+                generation_id: gen_b.clone(),
+                config_dir: e.paths.config_dir.clone(),
+            }
+        );
+
+        // Restore unflipped journal on disk and release coordinator lock ->
+        // restarted host acquires lease, completes forward recovery, and Proceeds.
+        write_app_transaction_journal(&e.paths, &journal).unwrap();
+        drop(e.lease);
+        let recovered =
+            recover_app_transaction_on_host_start_in(&e.paths, &e.ops, self_pid, Some(&gen_b))
+                .unwrap();
+        assert_eq!(recovered, HostStartRecoveryAction::Proceed);
+        let final_ptr: ActiveAppTransactionPointer =
+            serde_json::from_slice(&fs::read(tx_dir.join(ACTIVE_APP_TX_FILE)).unwrap()).unwrap();
+        assert!(final_ptr.cutover_committed);
+        assert_eq!(final_ptr.committed_owner_pid, Some(self_pid));
     }
 
     #[test]
@@ -7051,7 +7498,7 @@ mod tests {
             journal.cutover_committed = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
             let err =
-                recover_post_commit_forward(&seed.env.paths, &mut journal, &seed.fresh_ops, false)
+                recover_post_commit_forward(&seed.env.paths, &mut journal, &seed.fresh_ops, None)
                     .unwrap_err();
             assert!(err.contains("status=recovery_failed"), "{err}");
             assert_eq!(fs::read(&seed.env.paths.plist).unwrap(), plist_sentinel);

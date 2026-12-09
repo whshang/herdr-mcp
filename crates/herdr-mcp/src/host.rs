@@ -3300,7 +3300,34 @@ pub(crate) mod tests {
         drop(listener);
 
         let dir = unique_temp_dir("herdr-precommit-stop-timeout");
-        fs::create_dir_all(&dir).unwrap();
+        let tx_dir = dir.join("runtime").join("app-transactions");
+        fs::create_dir_all(&tx_dir).unwrap();
+        let _lease = crate::service_manager::ServiceMutationLease::acquire(&dir).unwrap();
+        let journal_json = json!({
+            "schema_version": 1,
+            "transaction_id": "aptx-test-stop-timeout",
+            "kind": "update",
+            "state": "in_progress",
+            "cutover_committed": false,
+            "from_layout": "single_host_app_v1",
+            "to_layout": "single_host_app_v1",
+            "app_bundle": {
+                "app_path": "/Applications/Herdr MCP.app",
+                "new_bundle_sha256": "a".repeat(64),
+                "new_generation_id": "gen-test-stop",
+                "signing_certificate_fingerprint": "fp",
+                "signing_designated_requirement": "req",
+                "rename_stage": crate::migration_journal::AppBundleRenameStage::Bootstrapped,
+                "new_owner_pid": u64::from(std::process::id()),
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+        });
+        fs::write(
+            tx_dir.join("aptx-test-stop-timeout.json"),
+            serde_json::to_vec(&journal_json).unwrap(),
+        )
+        .unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

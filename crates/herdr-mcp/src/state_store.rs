@@ -9242,6 +9242,16 @@ fn upsert_app_tx_commit_ownership(
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn clear_app_tx_commit_ownership(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        [META_APP_TX_COMMIT_OWNERSHIP],
+    )
+    .map_err(|error| format!("cannot clear app transaction commit ownership: {error}"))?;
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn read_app_tx_commit_ownership_in(
     conn: &Connection,
 ) -> Result<Option<AppTxCommitOwnershipRecord>, String> {
@@ -10078,11 +10088,7 @@ impl StateStore {
             )
             .map_err(|error| format!("cannot record generation transition: {error}"))?;
         }
-        tx.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            [META_APP_TX_COMMIT_OWNERSHIP],
-        )
-        .map_err(|error| format!("cannot clear app transaction commit ownership: {error}"))?;
+        clear_app_tx_commit_ownership(&tx)?;
         tx.commit()
             .map_err(|error| format!("cannot commit generation activation: {error}"))
     }
@@ -10514,6 +10520,7 @@ impl StateStore {
                 "service rollback consume expected one claimed row, updated {changed}"
             ));
         }
+        clear_app_tx_commit_ownership(&tx)?;
         tx.commit()
             .map_err(|error| format!("cannot commit completed service rollback: {error}"))
     }
@@ -11328,6 +11335,73 @@ mod tests {
                 .as_deref(),
             Some("consumed")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn complete_service_rollback_clears_app_tx_commit_ownership_in_same_transaction() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        store
+            .stage_runtime_generation("rust-a", "/runtime/a", "sha-a", "install", 10)
+            .unwrap();
+        store.activate_runtime_generation("rust-a", 20).unwrap();
+
+        let rollback = ServiceRollbackRecord {
+            rollback_id: "rb-app-tx-1".to_owned(),
+            source_kind: "single_host_app_v1".to_owned(),
+            activated_generation_id: "rust-b".to_owned(),
+            server_plist_backup: Some("/backups/server.plist".to_owned()),
+            watchdog_plist_backup: None,
+            previous_current_target: Some("generations/rust-a".to_owned()),
+            server_was_loaded: true,
+            watchdog_was_loaded: false,
+            created_at: 30,
+            state: "prepared".to_owned(),
+        };
+        let transition = GenerationTransitionRecord {
+            timestamp_ms: 35,
+            previous_generation: Some("rust-a".to_owned()),
+            new_generation: Some("rust-b".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: crate::qualification::generation_trigger("service_install"),
+        };
+        store
+            .commit_app_bundle_generation(
+                "rust-b",
+                "/runtime/b",
+                "sha-b",
+                "host-app-update",
+                &rollback,
+                35,
+                &transition,
+                "aptx-test-ownership-clear",
+            )
+            .unwrap();
+        assert!(
+            read_app_tx_commit_ownership_in(&store.conn)
+                .unwrap()
+                .is_some()
+        );
+
+        let claimed = store
+            .begin_latest_service_rollback()
+            .unwrap()
+            .expect("ready rollback");
+        assert_eq!(claimed.rollback_id, "rb-app-tx-1");
+        store
+            .complete_service_rollback("rb-app-tx-1", "rust-b", Some("rust-a"), 45)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "rust-a"
+        );
+        assert_eq!(read_app_tx_commit_ownership_in(&store.conn).unwrap(), None);
     }
 
     #[test]

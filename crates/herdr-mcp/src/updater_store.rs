@@ -910,11 +910,9 @@ mod unix_snapshot {
         open_strict_ro_vfs_connection, validate_clean_absolute_path,
     };
     use rusqlite::Connection;
-    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
     use std::fs;
-    #[cfg(target_os = "macos")]
-    use std::path::Path;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const MAX_READ_DB_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_READ_WAL_BYTES: u64 = 32 * 1024 * 1024;
@@ -1029,6 +1027,84 @@ mod unix_snapshot {
         Ok(())
     }
 
+    /// Verify store directory and `state.db` object identity WITHOUT opening or
+    /// closing a second descriptor on `state.db`, preserving the held POSIX
+    /// `PENDING_BYTE` record lock on `lock_fd`.
+    pub(super) fn verify_store_identity_via_fd(
+        paths: &RuntimePaths,
+        expected: StoreObjectIdentity,
+        lock_fd: &fs::File,
+    ) -> Result<(), String> {
+        validate_clean_absolute_path(&paths.config_dir, "config directory")?;
+        let config_meta = fs::symlink_metadata(&paths.config_dir)
+            .map_err(|error| format!("cannot inspect update state directory: {error}"))?;
+        if config_meta.file_type().is_symlink() || !config_meta.is_dir() {
+            return Err("update state path is not a real directory".to_owned());
+        }
+        let expected_config_id = identity_from_meta(&config_meta);
+        let config_real = fs::canonicalize(&paths.config_dir)
+            .map_err(|error| format!("cannot canonicalize config directory: {error}"))?;
+        let real_meta = fs::symlink_metadata(&config_real)
+            .map_err(|error| format!("cannot inspect canonical config directory: {error}"))?;
+        if real_meta.file_type().is_symlink()
+            || !real_meta.is_dir()
+            || identity_from_meta(&real_meta) != expected_config_id
+        {
+            return Err("update state path changed during resolution".to_owned());
+        }
+        let config_fd = open_pinned_dir_tree(&config_real, "config directory")?;
+        let config_stat = fstat(&config_fd)
+            .map_err(|error| format!("cannot stat pinned config directory: {error}"))?;
+        if identity_from_stat(&config_stat) != expected.config_dir {
+            return Err("update state store object identity changed".to_owned());
+        }
+        let update_fd = fs::File::from(
+            openat(
+                &config_fd,
+                "update",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| {
+                if error == rustix::io::Errno::NOENT {
+                    "update state store disappeared".to_owned()
+                } else {
+                    format!("cannot open update state directory: {error}")
+                }
+            })?,
+        );
+        let update_stat = fstat(&update_fd)
+            .map_err(|error| format!("cannot stat update state directory: {error}"))?;
+        if FileType::from_raw_mode(update_stat.st_mode) != FileType::Directory {
+            return Err("update state path is not a real directory".to_owned());
+        }
+        if identity_from_stat(&update_stat) != expected.update_dir {
+            return Err("update state store object identity changed".to_owned());
+        }
+        let db_stat =
+            statat(&update_fd, "state.db", AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
+                if error == rustix::io::Errno::NOENT {
+                    "update state store disappeared".to_owned()
+                } else {
+                    format!("cannot inspect update state database: {error}")
+                }
+            })?;
+        if FileType::from_raw_mode(db_stat.st_mode) != FileType::RegularFile {
+            return Err("update state database is not a real file".to_owned());
+        }
+        if identity_from_stat(&db_stat) != expected.db_file {
+            return Err("update state store object identity changed".to_owned());
+        }
+        let lock_stat = fstat(lock_fd)
+            .map_err(|error| format!("cannot stat locked update state database: {error}"))?;
+        if FileType::from_raw_mode(lock_stat.st_mode) != FileType::RegularFile
+            || identity_from_stat(&lock_stat) != expected.db_file
+        {
+            return Err("update state store object identity changed".to_owned());
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn verify_regular_file_identity(
         path: &Path,
@@ -1098,7 +1174,7 @@ mod unix_snapshot {
             "state.db",
             pinned.identity.db_file,
             has_wal,
-            || verify_store_identity(paths, pinned.identity),
+            |lock_fd| verify_store_identity_via_fd(paths, pinned.identity, lock_fd),
             MAX_READ_DB_BYTES,
             MAX_READ_WAL_BYTES,
             "update state database",
