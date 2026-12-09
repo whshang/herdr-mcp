@@ -92,6 +92,25 @@ pub fn load_in_config_dir(
     }
 }
 
+/// Read a device credential through an already installed macOS helper only.
+///
+/// Unlike [`load_in_config_dir`] this never installs or updates the helper, so a
+/// missing helper, a helper whose bytes are not a shipped helper build, and a
+/// locked default Keychain (detected before any spawn) are reported as
+/// [`crate::macos_credential_helper::InstalledReadUnavailable`] and nothing on
+/// disk is changed.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // exposed for the legacy-bridge wiring, which lands separately
+pub fn load_installed_in_config_dir(
+    config_dir: &Path,
+    service: &str,
+    account: &str,
+) -> Result<String, crate::macos_credential_helper::InstalledReadUnavailable> {
+    validate_key(service, account)
+        .map_err(|_| crate::macos_credential_helper::InstalledReadUnavailable::Mismatched)?;
+    crate::macos_credential_helper::load_installed_in(config_dir, service, account)
+}
+
 pub fn store_in_config_dir(
     config_dir: &Path,
     service: &str,
@@ -567,6 +586,33 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_only_read_rejects_invalid_key_without_touching_the_directory() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-cred-installed-only-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let error = load_installed_in_config_dir(&dir, "herdr-edge-link-test\n", "tester")
+            .expect_err("an invalid credential key must not reach the helper");
+
+        assert_eq!(
+            error,
+            crate::macos_credential_helper::InstalledReadUnavailable::Mismatched
+        );
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "a rejected read must not install helper files"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn key_id_is_stable_and_separates_fields() {
