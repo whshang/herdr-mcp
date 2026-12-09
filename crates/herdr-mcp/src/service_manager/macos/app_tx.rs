@@ -3136,6 +3136,7 @@ mod tests {
 
     include!("app_tx_writer_fence_tests.rs");
     include!("app_tx_auto_bridge_model.rs");
+    include!("app_tx_worker_entry_tests.rs");
 
     static NEXT_TX_TEST: AtomicU64 = AtomicU64::new(0);
 

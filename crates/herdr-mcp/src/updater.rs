@@ -3237,6 +3237,46 @@ fn activate_single_host_update(
     Ok(result)
 }
 
+// This selector has no bridge authorization. A recognized launch layout describes the
+// disk, not the authenticated provenance of the running source/candidate, deployed broker,
+// or a compatibility contract. Keeping explicit route evidence avoids promoting None or
+// an otherwise ordinary old update job to a silent first-cutover permission.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerInstallRoute {
+    SingleHost,
+    GenericInstall {
+        layout: Option<crate::service_manager::ServiceLayout>,
+    },
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn worker_install_route(paths: &RuntimePaths) -> WorkerInstallRoute {
+    let layout = std::env::var_os("HOME").and_then(|home| {
+        crate::service_manager::installed_service_layout(
+            Path::new(&home),
+            &paths.config_dir,
+            &paths.instance,
+        )
+    });
+    if layout.is_some_and(crate::service_manager::ServiceLayout::is_single_host) {
+        WorkerInstallRoute::SingleHost
+    } else {
+        WorkerInstallRoute::GenericInstall { layout }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    // Test probe is stop-only. It cannot change the production route or run an alternate.
+    static STOP_AT_WORKER_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn stop_before_worker_install_for_test() {
+    STOP_AT_WORKER_INSTALL.with(|slot| slot.set(true));
+}
+
 fn worker(job_id: &str) -> Result<ExitCode, String> {
     worker_before_mutation(job_id, |_| Ok(()))
 }
@@ -3329,10 +3369,12 @@ pub(crate) fn worker_before_mutation(
             };
         }
 
-        #[cfg(target_os = "macos")]
-        let host_update = crate::service_manager::installed_single_host(&paths);
-        #[cfg(not(target_os = "macos"))]
-        let host_update = false;
+        let route = worker_install_route(&paths);
+        let host_update = matches!(route, WorkerInstallRoute::SingleHost);
+        #[cfg(all(test, target_os = "macos"))]
+        if STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false)) {
+            return Err(format!("stopped before selected worker install: {route:?}"));
+        }
         let install = if host_update {
             #[cfg(target_os = "macos")]
             {
