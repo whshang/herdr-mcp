@@ -1,6 +1,5 @@
 //! Candidate-only verification boundary. No caller in service install, updater dispatch,
 //! or release generation until the release and platform evidence actually exist.
-#![allow(dead_code)]
 use super::{
     ATTESTATION_MAX_BYTES, BINARY_MAX_BYTES, release_plan::parse_release_plan, sha256_bytes,
     valid_job_id, valid_sha256,
@@ -249,9 +248,12 @@ struct QualifiedPair {
     platform: String,
     source: String,
     target: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     source_manifest: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     target_manifest: String,
     asset_name: String,
+    #[allow(dead_code)]
     qualification_asset: String,
     qualifier: String,
     schema: i64,
@@ -581,6 +583,7 @@ pub(super) fn load_cached_target_manifest_for_classification(
     )
 }
 
+#[allow(dead_code)]
 pub(super) fn authenticate_target_manifest_for_platform(
     e: &Envelope<'_>,
     platform: &str,
@@ -598,6 +601,7 @@ pub(super) fn authenticate_target_manifest_for_platform(
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn authenticate_target_manifest(
     e: &Envelope<'_>,
     expected_tag: &str,
@@ -750,6 +754,7 @@ impl<'a> VerifiedPair<'a> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl<'a> VerifiedPair<'a> {
     pub(super) fn job_id(&self) -> &str {
         self.job
@@ -768,6 +773,112 @@ impl<'a> VerifiedPair<'a> {
     }
     pub(super) fn epoch(&self) -> u64 {
         self.live.epoch
+    }
+}
+
+fn lifetime_id_u64(lifetime: crate::platform_observe_macos::LifetimeId) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(lifetime.pid.to_le_bytes());
+    hasher.update(lifetime.started.seconds.to_le_bytes());
+    hasher.update(lifetime.started.micros.to_le_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes(digest[..8].try_into().expect("8-byte prefix"));
+    if raw == 0 { 1 } else { raw }
+}
+
+impl LiveAttempt {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_platform_observations(
+        job_id: String,
+        instance: String,
+        config_path: PathBuf,
+        config_file: &File,
+        business_store_file: &File,
+        source_sample_1: &crate::platform_observe_macos::ProcessObservation,
+        source_sample_2: &crate::platform_observe_macos::ProcessObservation,
+        source_sha256: String,
+        source_file: &File,
+        worker_sample_1: &crate::platform_observe_macos::ProcessObservation,
+        worker_sample_2: &crate::platform_observe_macos::ProcessObservation,
+        worker_sha256: String,
+        worker_file: &File,
+        launch_layout: crate::service_manager::ServiceLayout,
+        launched_generation: String,
+        epoch: u64,
+    ) -> Check<Self> {
+        if source_sample_1.lifetime != source_sample_2.lifetime
+            || !source_sample_1
+                .text_vnode
+                .is_same_object(source_sample_2.text_vnode)
+            || worker_sample_1.lifetime != worker_sample_2.lifetime
+            || !worker_sample_1
+                .text_vnode
+                .is_same_object(worker_sample_2.text_vnode)
+            || source_sample_1.lifetime == worker_sample_1.lifetime
+            || source_sample_1.uid != worker_sample_1.uid
+        {
+            return Err(Refusal::UnknownOwner);
+        }
+        if !valid_job_id(&job_id) || epoch == 0 {
+            return Err(Refusal::Attempt);
+        }
+        if !valid_sha256(&source_sha256) || !valid_sha256(&worker_sha256) {
+            return Err(Refusal::LocalIdentity);
+        }
+        let source_open = crate::platform_observe_macos::vnode_id_of_open_file(source_file)
+            .map_err(|_| Refusal::LocalIdentity)?;
+        let worker_open = crate::platform_observe_macos::vnode_id_of_open_file(worker_file)
+            .map_err(|_| Refusal::LocalIdentity)?;
+        if !source_sample_1.text_vnode.is_same_object(source_open)
+            || !worker_sample_1.text_vnode.is_same_object(worker_open)
+        {
+            return Err(Refusal::ImageChanged);
+        }
+        let source_lifetime_id = lifetime_id_u64(source_sample_1.lifetime);
+        let mut worker_lifetime_id = lifetime_id_u64(worker_sample_1.lifetime);
+        if worker_lifetime_id == source_lifetime_id {
+            worker_lifetime_id = worker_lifetime_id.wrapping_add(1).max(1);
+        }
+        let source_vnode = source_file
+            .try_clone()
+            .map_err(|_| Refusal::LocalIdentity)?;
+        let worker_vnode = worker_file
+            .try_clone()
+            .map_err(|_| Refusal::LocalIdentity)?;
+        Ok(Self {
+            job_id,
+            instance,
+            config_path,
+            install: object(config_file)?,
+            store: object(business_store_file)?,
+            source_process: RunningImage {
+                process_lifetime_id: source_lifetime_id,
+                loaded_artifact_sha256: source_sha256,
+                vnode: source_vnode,
+            },
+            worker_process: RunningImage {
+                process_lifetime_id: worker_lifetime_id,
+                loaded_artifact_sha256: worker_sha256,
+                vnode: worker_vnode,
+            },
+            launch_layout,
+            launched_generation,
+            epoch,
+        })
+    }
+}
+
+impl ActiveAttempt {
+    pub(super) fn from_observed_job(job_id: String, config_file: &File, epoch: u64) -> Check<Self> {
+        if !valid_job_id(&job_id) || epoch == 0 {
+            return Err(Refusal::Attempt);
+        }
+        Ok(Self {
+            job_id,
+            install: object(config_file)?,
+            epoch,
+        })
     }
 }
 
@@ -977,6 +1088,7 @@ pub(super) fn verify_claimed_for_platform<'a>(
     bind(qualify(&s, &t, qualification)?, live, active, disk, job)
 }
 
+#[cfg(test)]
 pub(super) fn verify_claimed<'a>(
     s: Envelope<'_>,
     t: Envelope<'_>,

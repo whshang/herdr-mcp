@@ -1673,6 +1673,7 @@ mod tests {
         let allowed: BTreeSet<&str> = BTreeSet::from([
             "link/run.rs",
             "linux_service_manager.rs",
+            "updater/edge_cas.rs",
             "windows_service_manager.rs",
             "worker.rs",
         ]);
@@ -1699,6 +1700,24 @@ mod tests {
         assert!(
             unexpected.is_empty(),
             "unexpected {MARKER} callers introduced: {unexpected:?}"
+        );
+        // `updater/edge_cas.rs` may ONLY use the installed-helper read mode, never
+        // `credential_store::load` or `credential_store::load_in_config_dir`.
+        let edge_cas_source = std::fs::read_to_string(src_dir.join("updater/edge_cas.rs"))
+            .expect("read updater/edge_cas.rs");
+        let installed_only_lines = crate::test_source_scan::marker_lines(
+            &edge_cas_source,
+            "credential_store::load_installed_in_config_dir(",
+        );
+        assert_eq!(
+            installed_only_lines.len(),
+            1,
+            "updater/edge_cas.rs must have exactly one installed-helper credential read"
+        );
+        assert_eq!(
+            found.get("updater/edge_cas.rs"),
+            Some(&installed_only_lines),
+            "updater/edge_cas.rs must not call any other {MARKER} function"
         );
     }
 

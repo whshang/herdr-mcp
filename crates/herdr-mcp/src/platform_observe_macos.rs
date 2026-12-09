@@ -24,9 +24,7 @@
 //! signed the request to start it) is unavailable: a caller that needs it must
 //! refuse rather than infer it.
 //!
-//! Staged until the compatibility-bridge integrator wires it into
-//! `updater::legacy_pair`; until then nothing calls it.
-#![allow(dead_code)]
+//! Staged and wired into `updater::legacy_pair` / `updater::legacy_worker`.
 
 use std::ffi::CStr;
 use std::fs::File;

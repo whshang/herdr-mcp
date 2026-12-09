@@ -6,8 +6,10 @@ use crate::paths::RuntimePaths;
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 use url::Url;
 
@@ -15,6 +17,7 @@ pub(super) const EDGE_UPGRADE_BRIDGE_CONSUME_PATH: &str = "/devices/upgrade-brid
 const WORKSTATION_HEADER: &str = "X-Herdr-Workstation";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +42,29 @@ pub(super) enum EdgeCasOutcome {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EdgeCasInitError {
+    CredentialUnavailable(crate::macos_credential_helper::InstalledReadUnavailable),
+    Config(String),
+}
+
+impl EdgeCasInitError {
+    pub(super) fn code(&self) -> String {
+        match self {
+            Self::CredentialUnavailable(
+                crate::macos_credential_helper::InstalledReadUnavailable::Missing,
+            ) => "credential_unavailable:missing".to_owned(),
+            Self::CredentialUnavailable(
+                crate::macos_credential_helper::InstalledReadUnavailable::Mismatched,
+            ) => "credential_unavailable:mismatched".to_owned(),
+            Self::CredentialUnavailable(
+                crate::macos_credential_helper::InstalledReadUnavailable::Locked,
+            ) => "credential_unavailable:locked".to_owned(),
+            Self::Config(msg) => format!("edge_config:{msg}"),
+        }
+    }
+}
+
 /// Authenticated HTTPS client for the Edge Worker's `POST /devices/upgrade-bridge/consume` CAS.
 #[derive(Clone)]
 pub(super) struct EdgeCasClient {
@@ -54,9 +80,6 @@ impl EdgeCasClient {
         workstation_id: String,
         device_secret: String,
     ) -> Result<Self, String> {
-        if !origin.username().is_empty() || origin.password().is_some() {
-            return Err("edge origin must not contain credentials".to_owned());
-        }
         let loopback = validate_origin(&origin)?;
         if workstation_id.is_empty()
             || workstation_id.len() > 128
@@ -88,38 +111,72 @@ impl EdgeCasClient {
         })
     }
 
-    /// Build an `EdgeCasClient` from `config.json` and the stable macOS credential helper
-    /// without mutating config files or printing secrets.
-    pub(super) fn from_paths(paths: &RuntimePaths) -> Result<Self, String> {
-        let meta = std::fs::symlink_metadata(&paths.config_file)
-            .map_err(|_| "edge config.json unavailable for CAS".to_owned())?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("edge config.json is not a regular file".to_owned());
+    /// Build an `EdgeCasClient` from `config.json` and the already-installed macOS
+    /// credential helper without installing/updating the helper, unlocking Keychain,
+    /// mutating or migrating config files, or printing secrets.
+    pub(super) fn from_paths(paths: &RuntimePaths) -> Result<Self, EdgeCasInitError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&paths.config_file)
+            .map_err(|_| {
+                EdgeCasInitError::Config("edge config.json unavailable for CAS".to_owned())
+            })?;
+        let meta = file.metadata().map_err(|_| {
+            EdgeCasInitError::Config("edge config.json unavailable for CAS".to_owned())
+        })?;
+        if !meta.is_file() {
+            return Err(EdgeCasInitError::Config(
+                "edge config.json is not a regular file".to_owned(),
+            ));
         }
-        let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
-        let raw_origin = config
-            .link_upstream_origin()
-            .ok_or_else(|| "edge upstream origin is not configured".to_owned())?;
+        if meta.len() > MAX_CONFIG_BYTES as u64 {
+            return Err(EdgeCasInitError::Config(
+                "edge config.json exceeded size limit".to_owned(),
+            ));
+        }
+        let mut raw = String::new();
+        file.take(MAX_CONFIG_BYTES as u64 + 1)
+            .read_to_string(&mut raw)
+            .map_err(|_| {
+                EdgeCasInitError::Config("cannot read edge config.json for CAS".to_owned())
+            })?;
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(EdgeCasInitError::Config(
+                "edge config.json exceeded size limit".to_owned(),
+            ));
+        }
+        let config = Config::parse_json_for_instance(&raw, &paths.instance)
+            .map_err(EdgeCasInitError::Config)?;
+        let raw_origin = config.link_upstream_origin().ok_or_else(|| {
+            EdgeCasInitError::Config("edge upstream origin is not configured".to_owned())
+        })?;
         let origin = crate::tailnet_sync::derive_edge_http_origin(
             raw_origin,
             config.edge_link_upstream_origin.as_deref(),
-        )?;
+        )
+        .map_err(EdgeCasInitError::Config)?;
         // Reject a non-production scheme before any credential lookup is attempted.
-        validate_origin(&origin)?;
-        let raw_device_id = config
-            .edge_device_id
-            .as_deref()
-            .ok_or_else(|| "edge device_id is not configured".to_owned())?;
-        let device_id = normalize_device_id(raw_device_id)?;
-        let service = config
-            .edge_link_keychain_service()
-            .ok_or_else(|| "edge device credential service is not configured".to_owned())?;
-        let account = crate::macos_credential_helper::current_account()
-            .ok_or_else(|| "cannot resolve user account for edge credential lookup".to_owned())?;
-        let secret =
-            crate::credential_store::load_in_config_dir(&paths.config_dir, &service, &account)
-                .map_err(|_| "edge device credential unavailable".to_owned())?;
-        Self::new(origin, device_id, secret)
+        validate_origin(&origin).map_err(EdgeCasInitError::Config)?;
+        let raw_device_id = config.edge_device_id.as_deref().ok_or_else(|| {
+            EdgeCasInitError::Config("edge device_id is not configured".to_owned())
+        })?;
+        let device_id = normalize_device_id(raw_device_id).map_err(EdgeCasInitError::Config)?;
+        let service = config.edge_link_keychain_service().ok_or_else(|| {
+            EdgeCasInitError::Config("edge device credential service is not configured".to_owned())
+        })?;
+        let account = crate::macos_credential_helper::current_account().ok_or_else(|| {
+            EdgeCasInitError::Config(
+                "cannot resolve user account for edge credential lookup".to_owned(),
+            )
+        })?;
+        let secret = crate::credential_store::load_installed_in_config_dir(
+            &paths.config_dir,
+            &service,
+            &account,
+        )
+        .map_err(EdgeCasInitError::CredentialUnavailable)?;
+        Self::new(origin, device_id, secret).map_err(EdgeCasInitError::Config)
     }
 
     pub(super) fn consume(&self, req: &EdgeCasRequest) -> Result<EdgeCasOutcome, String> {
@@ -163,14 +220,23 @@ impl EdgeCasClient {
         Err(format!("edge_cas_http_{status}_{code}"))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn complete(&self, req: &EdgeCasRequest) -> Result<(), String> {
+    pub(super) fn complete(
+        &self,
+        req: &EdgeCasRequest,
+        expected_serial: u64,
+    ) -> Result<(), String> {
+        if expected_serial == 0 {
+            return Err("invalid edge CAS expected_serial".to_owned());
+        }
         let (status, value) = self.post_phase(req, "complete")?;
         if status == 200
             && value.get("ok").and_then(Value::as_bool) == Some(true)
             && value.get("outcome").and_then(Value::as_str) == Some("spent")
         {
             validate_echoed_identity(&value, req)?;
+            if value.get("serial").and_then(Value::as_u64) != Some(expected_serial) {
+                return Err("edge CAS complete payload mismatched serial".to_owned());
+            }
             return Ok(());
         }
         let code = extract_code(&value).unwrap_or("unexpected");
@@ -530,8 +596,12 @@ mod tests {
                 idempotent_replay: true
             }
         );
-        // Complete marks it spent.
-        client.complete(&req).unwrap();
+        // Complete rejects wrong expected_serial and accepts matching serial.
+        assert_eq!(
+            client.complete(&req, 99).unwrap_err(),
+            "edge CAS complete payload mismatched serial"
+        );
+        client.complete(&req, 1).unwrap();
         assert!(matches!(
             client.consume(&req).unwrap(),
             EdgeCasOutcome::Spent {
@@ -559,5 +629,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn edge_cas_from_paths_never_migrates_legacy_toml_when_config_json_absent() {
+        let _guard = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!("h3-edge-cas-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            concat!(
+                "[edge]\n",
+                "link_upstream_origin = \"https://edge.example.invalid\"\n",
+                "device_id = \"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\"\n",
+            ),
+        )
+        .unwrap();
+        let mut paths = RuntimePaths::discover().unwrap();
+        paths.config_dir = root.clone();
+        paths.config_file = root.join("config.json");
+        let err = EdgeCasClient::from_paths(&paths).err().expect("must fail");
+        assert!(matches!(err, EdgeCasInitError::Config(_)));
+        assert!(!paths.config_file.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

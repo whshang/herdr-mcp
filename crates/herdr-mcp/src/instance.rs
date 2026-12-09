@@ -95,7 +95,7 @@ impl InstanceId {
         self.name.as_deref()
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn is_default(&self) -> bool {
         self.name.is_none()
     }
