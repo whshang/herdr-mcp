@@ -72,13 +72,40 @@ pub(crate) struct PinnedDb {
     pub(crate) db_id: FileObjectIdentity,
 }
 
+/// Holds the `PENDING_BYTE` write lock (`F_OFD_SETLK` on Linux when supported,
+/// `F_SETLK` on macOS) and every file descriptor opened during the locked window.
+///
+/// # Drop Order Invariant
+///
+/// On macOS (`F_SETLK` is process-scoped), closing *any* file descriptor that
+/// refers to the locked database inode releases the process's record lock on
+/// that inode. Because Rust runs `Drop::drop(&mut self)` before dropping any
+/// struct fields, `Drop::drop` explicitly unlocks `self.file` FIRST and only
+/// afterwards does the compiler drop `self.file` and `self.retained_fds` (in
+/// field declaration order). Pushing every descriptor opened while the lock is
+/// held (such as `-wal` before its `fstat` alias check) into `retained_fds`
+/// guarantees that even if `-wal` turns out to be a hardlink to the database
+/// inode or returns an error mid-copy, its descriptor is never closed while the
+/// `PENDING_BYTE` lock is still held.
 struct PendingByteWriteLock {
     file: fs::File,
     lock_cmd: c_int,
+    retained_fds: Vec<fs::File>,
+}
+
+impl PendingByteWriteLock {
+    fn retain_fd(&mut self, fd: fs::File) -> &mut fs::File {
+        self.retained_fds.push(fd);
+        self.retained_fds
+            .last_mut()
+            .expect("just pushed retained fd")
+    }
 }
 
 impl Drop for PendingByteWriteLock {
     fn drop(&mut self) {
+        // Explicit F_UNLCK runs here BEFORE `self.file` and `self.retained_fds`
+        // are dropped, so no descriptor close can prematurely drop F_SETLK.
         let fl = libc::flock {
             l_start: SQLITE_PENDING_BYTE,
             l_len: SQLITE_PENDING_LEN,
@@ -109,6 +136,7 @@ fn acquire_pending_byte_write_lock(
             return Ok(PendingByteWriteLock {
                 file: lock_fd,
                 lock_cmd: libc::F_OFD_SETLK,
+                retained_fds: Vec::new(),
             });
         }
         let err = std::io::Error::last_os_error();
@@ -121,6 +149,7 @@ fn acquire_pending_byte_write_lock(
         Ok(PendingByteWriteLock {
             file: lock_fd,
             lock_cmd: libc::F_SETLK,
+            retained_fds: Vec::new(),
         })
     } else {
         Err(std::io::Error::last_os_error())
@@ -131,6 +160,8 @@ fn acquire_pending_byte_write_lock(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingByteLockTestPoint {
     AfterVerifyBeforeCopy,
+    BeforeWalOpen,
+    OnWalAliasRefusalBeforeUnlock,
     AfterCopyBeforeUnlock,
 }
 
@@ -416,12 +447,17 @@ pub(crate) fn open_locked_private_snapshot_connection(
         let wal_stat = inspect_optional_regular_at(dir_fd, &wal_name, &format!("{label} WAL"))
             .map_err(LockedSnapshotOutcome::Fatal)?;
         if let Some(st) = wal_stat {
-            // Never open/close a hard-linked WAL pointing at the DB inode while locked.
             if identity_from_stat(&st) == db_identity {
+                #[cfg(test)]
+                fire_pending_byte_lock_hook(
+                    PendingByteLockTestPoint::OnWalAliasRefusalBeforeUnlock,
+                );
                 return Err(LockedSnapshotOutcome::Fatal(format!(
                     "{label} WAL aliases the database file"
                 )));
             }
+            #[cfg(test)]
+            fire_pending_byte_lock_hook(PendingByteLockTestPoint::BeforeWalOpen);
             match openat(
                 dir_fd,
                 &wal_name,
@@ -429,9 +465,32 @@ pub(crate) fn open_locked_private_snapshot_connection(
                 Mode::empty(),
             ) {
                 Ok(fd) => {
-                    let mut wal_file = fs::File::from(fd);
+                    // Retain the opened fd inside `locked` BEFORE inspecting or
+                    // returning: if `-wal` was swapped to a hardlink of `db_name`
+                    // after `statat`, closing it before unlocking `locked` would
+                    // drop macOS's process-scoped `F_SETLK` on `db_identity`.
+                    let wal_file = locked.retain_fd(fs::File::from(fd));
+                    let opened_wal_stat = fstat(&*wal_file).map_err(|error| {
+                        LockedSnapshotOutcome::Fatal(format!(
+                            "cannot stat opened {label} WAL: {error}"
+                        ))
+                    })?;
+                    if FileType::from_raw_mode(opened_wal_stat.st_mode) != FileType::RegularFile {
+                        return Err(LockedSnapshotOutcome::Fatal(format!(
+                            "{label} WAL is not a real file"
+                        )));
+                    }
+                    if identity_from_stat(&opened_wal_stat) == db_identity {
+                        #[cfg(test)]
+                        fire_pending_byte_lock_hook(
+                            PendingByteLockTestPoint::OnWalAliasRefusalBeforeUnlock,
+                        );
+                        return Err(LockedSnapshotOutcome::Fatal(format!(
+                            "{label} WAL aliases the database file"
+                        )));
+                    }
                     copy_locked_file_to_private(
-                        &mut wal_file,
+                        wal_file,
                         &snap_dir.join(&wal_name),
                         max_wal_bytes,
                         &format!("{label} WAL"),
@@ -440,6 +499,11 @@ pub(crate) fn open_locked_private_snapshot_connection(
                     true
                 }
                 Err(error) if error == rustix::io::Errno::NOENT => false,
+                Err(error) if error == rustix::io::Errno::LOOP => {
+                    return Err(LockedSnapshotOutcome::Fatal(format!(
+                        "{label} WAL is not a real file"
+                    )));
+                }
                 Err(error) => {
                     return Err(LockedSnapshotOutcome::Fatal(format!(
                         "cannot open {label} WAL: {error}"
@@ -1523,6 +1587,174 @@ mod tests {
         }
         assert_eq!(probe_pending_byte_lock_external(&update_db), "free");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_byte_lock_refuses_toctou_wal_hardlink_without_dropping_lock() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(
+                "herdr-ro-wal-toctou-{}-{}",
+                std::process::id(),
+                NEXT_RO_LOCK_TEST.fetch_add(1, Ordering::Relaxed)
+            ));
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let db_path = config_dir.join("state.db");
+        let wal_path = config_dir.join("state.db-wal");
+        let shm_path = config_dir.join("state.db-shm");
+
+        // Create a WAL-mode database with an uncheckpointed -wal and no -shm.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO kv (k, v) VALUES ('k1', 'in_wal');",
+            )
+            .unwrap();
+        }
+        if shm_path.exists() {
+            fs::remove_file(&shm_path).unwrap();
+        }
+        assert!(wal_path.is_file(), "expected real -wal file");
+
+        let observed: Rc<RefCell<Vec<(PendingByteLockTestPoint, String)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let observed_clone = Rc::clone(&observed);
+        let swap_db = db_path.clone();
+        let swap_wal = wal_path.clone();
+        let probe_db = db_path.clone();
+        let _guard = PendingByteLockHookGuard::install(move |point| match point {
+            PendingByteLockTestPoint::BeforeWalOpen => {
+                fs::remove_file(&swap_wal).unwrap();
+                fs::hard_link(&swap_db, &swap_wal).unwrap();
+            }
+            PendingByteLockTestPoint::OnWalAliasRefusalBeforeUnlock => {
+                let status = probe_pending_byte_lock_external(&probe_db);
+                observed_clone.borrow_mut().push((point, status));
+            }
+            PendingByteLockTestPoint::AfterVerifyBeforeCopy
+            | PendingByteLockTestPoint::AfterCopyBeforeUnlock => {}
+        });
+
+        let err = read_existing_db_in_single_ro_tx(
+            &config_dir,
+            "state.db",
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            "state database",
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("WAL aliases the database file"),
+            "unexpected error: {err}"
+        );
+
+        let points = observed.borrow();
+        assert_eq!(points.len(), 1, "expected alias refusal hook: {points:?}");
+        assert_eq!(
+            points[0].0,
+            PendingByteLockTestPoint::OnWalAliasRefusalBeforeUnlock
+        );
+        assert!(
+            points[0].1.starts_with("held:"),
+            "lock dropped early on alias refusal: {:?}",
+            points[0]
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(points[0].1, format!("held:{}", std::process::id()));
+
+        assert_eq!(probe_pending_byte_lock_external(&db_path), "free");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_byte_lock_copies_real_wal_under_held_lock() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(
+                "herdr-ro-wal-copy-{}-{}",
+                std::process::id(),
+                NEXT_RO_LOCK_TEST.fetch_add(1, Ordering::Relaxed)
+            ));
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let db_path = config_dir.join("state.db");
+        let wal_path = config_dir.join("state.db-wal");
+        let shm_path = config_dir.join("state.db-shm");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO kv (k, v) VALUES ('wal_only_key', 'wal_only_value');",
+            )
+            .unwrap();
+        }
+        if shm_path.exists() {
+            fs::remove_file(&shm_path).unwrap();
+        }
+        let wal_bytes_before = fs::read(&wal_path).unwrap();
+        assert!(!wal_bytes_before.is_empty(), "expected non-empty -wal");
+        assert!(!shm_path.exists());
+
+        let observed: Rc<RefCell<Vec<(PendingByteLockTestPoint, String)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let observed_clone = Rc::clone(&observed);
+        let probe_db = db_path.clone();
+        let _guard = PendingByteLockHookGuard::install(move |point| {
+            let status = probe_pending_byte_lock_external(&probe_db);
+            observed_clone.borrow_mut().push((point, status));
+        });
+
+        let val: Option<String> = read_existing_db_in_single_ro_tx(
+            &config_dir,
+            "state.db",
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            "state database",
+            |conn| {
+                conn.query_row("SELECT v FROM kv WHERE k = 'wal_only_key'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(val.as_deref(), Some("wal_only_value"));
+
+        let points = observed.borrow();
+        assert_eq!(
+            points.iter().map(|(point, _)| *point).collect::<Vec<_>>(),
+            vec![
+                PendingByteLockTestPoint::AfterVerifyBeforeCopy,
+                PendingByteLockTestPoint::BeforeWalOpen,
+                PendingByteLockTestPoint::AfterCopyBeforeUnlock,
+            ]
+        );
+        for (point, status) in points.iter() {
+            assert!(
+                status.starts_with("held:"),
+                "external probe saw `{status}` instead of held at {point:?}"
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(status, &format!("held:{}", std::process::id()));
+        }
+        assert_eq!(probe_pending_byte_lock_external(&db_path), "free");
+        assert!(!shm_path.exists());
+        assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes_before);
         let _ = fs::remove_dir_all(&root);
     }
 }

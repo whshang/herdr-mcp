@@ -2821,6 +2821,20 @@ fn run_service_command(binary: &Path, paths: &RuntimePaths, args: &[&str]) -> Re
 const SERVICE_STOP_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(target_os = "macos")]
 const SERVICE_STOP_VERIFY_MAX_OUTPUT: usize = 32 * 1024;
+#[cfg(all(test, target_os = "macos"))]
+std::thread_local! {
+    static SERVICE_STOP_LAUNCHCTL_BIN: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bin_for_stop_verify() -> PathBuf {
+    #[cfg(test)]
+    if let Some(override_bin) = SERVICE_STOP_LAUNCHCTL_BIN.with(|slot| slot.borrow().clone()) {
+        return override_bin;
+    }
+    PathBuf::from("/bin/launchctl")
+}
 
 #[cfg(target_os = "macos")]
 fn verify_major_upgrade_service_stopped(paths: &RuntimePaths) -> Result<(), String> {
@@ -2829,7 +2843,7 @@ fn verify_major_upgrade_service_stopped(paths: &RuntimePaths) -> Result<(), Stri
     let uid = unsafe { libc::getuid() };
     let label = paths.instance.service_label();
     let target = format!("gui/{uid}/{label}");
-    let mut command = Command::new("/bin/launchctl");
+    let mut command = Command::new(launchctl_bin_for_stop_verify());
     command.args(["print", &target]).env("LC_ALL", "C");
     let output = match crate::child_process::run_bounded_output(
         &mut command,
@@ -5124,6 +5138,56 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    struct FakeLaunchctlStopVerifyGuard {
+        script_path: PathBuf,
+        previous: Option<PathBuf>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FakeLaunchctlStopVerifyGuard {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            SERVICE_STOP_LAUNCHCTL_BIN.with(|slot| {
+                *slot.borrow_mut() = previous;
+            });
+            let _ = fs::remove_file(&self.script_path);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_fake_launchctl_for_stop_verify(script_body: &str) -> FakeLaunchctlStopVerifyGuard {
+        static FAKE_LAUNCHCTL_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = FAKE_LAUNCHCTL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let script_path = env::temp_dir().join(format!(
+            "herdr-fake-launchctl-stop-{}-{seq}.sh",
+            std::process::id()
+        ));
+        write_test_executable(&script_path, script_body);
+        let previous =
+            SERVICE_STOP_LAUNCHCTL_BIN.with(|slot| slot.borrow_mut().replace(script_path.clone()));
+        FakeLaunchctlStopVerifyGuard {
+            script_path,
+            previous,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_fake_stopped_launchctl() -> FakeLaunchctlStopVerifyGuard {
+        with_fake_launchctl_for_stop_verify(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"print\" ]; then\n\
+               rest=\"${2#gui/}\"\n\
+               uid=\"${rest%%/*}\"\n\
+               label=\"${rest#*/}\"\n\
+               printf 'Could not find service \"%s\" in domain for user gui: %s\\n' \"$label\" \"$uid\" >&2\n\
+               exit 113\n\
+             fi\n\
+             exit 1\n",
+        )
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn write_test_executable(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -5339,6 +5403,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_upgrade_record_keeps_private_executable_source_binary() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-source-{}-{}",
             std::process::id(),
@@ -5475,6 +5541,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn rollback_restores_schema_fifteen_before_starting_the_old_binary() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-state-migration-rollback-{}-{}",
             std::process::id(),
@@ -5536,6 +5604,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn install_failure_after_migration_restores_backup_before_old_binary_and_clears_material() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-state-migration-install-failure-{}-{}",
             std::process::id(),
@@ -5775,6 +5845,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_rollback_accepts_source_install_error_only_after_restored_runtime_is_proven() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-source-install-postcondition-{}-{}",
             std::process::id(),
@@ -5837,6 +5909,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_rollback_keeps_failure_when_source_install_did_not_restore_recorded_runtime() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-source-install-unrestored-{}-{}",
             std::process::id(),
@@ -5887,6 +5961,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_rollback_rejects_non_link_install_error_even_if_source_runtime_was_committed() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-source-install-wrong-class-{}-{}",
             std::process::id(),
@@ -5993,6 +6069,8 @@ mod tests {
     #[test]
     fn major_rollback_accepts_source_and_partial_migration_states() {
         let _guard = crate::test_env::lock();
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-half-recovered-{}-{}",
             std::process::id(),
@@ -6108,6 +6186,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_snapshot_failure_restarts_source_without_rollback_material() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-snapshot-failure-{}-{}",
             std::process::id(),
@@ -7836,9 +7916,36 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_major_upgrade_service_stopped_uses_injected_launchctl_and_fails_closed_when_running()
+    {
+        let root = env::temp_dir().join(format!(
+            "herdr-major-stop-verify-seam-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+
+        {
+            let _stopped = with_fake_stopped_launchctl();
+            verify_major_upgrade_service_stopped(&paths).unwrap();
+        }
+        {
+            let _running =
+                with_fake_launchctl_for_stop_verify("#!/bin/sh\necho 'state = running'\nexit 0\n");
+            let err = verify_major_upgrade_service_stopped(&paths).unwrap_err();
+            assert!(err.contains("cannot confirm service"), "{err}");
+        }
+        fs::remove_dir_all(root).ok();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn install_failure_after_migration_without_fence_refuses_db_overwrite_and_keeps_material() {
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-state-migration-unfenced-{}-{}",
             std::process::id(),
