@@ -534,8 +534,11 @@ fn read_app_bundle_metadata(
 fn read_active_app_transaction(
     paths: &ServicePaths,
 ) -> Result<Option<AppTransactionJournal>, String> {
-    let tx_dir = app_transactions_dir(paths);
-    match fs::symlink_metadata(&tx_dir) {
+    read_active_app_transaction_in(&app_transactions_dir(paths))
+}
+
+fn read_active_app_transaction_in(tx_dir: &Path) -> Result<Option<AppTransactionJournal>, String> {
+    match fs::symlink_metadata(tx_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(format!(
@@ -576,6 +579,71 @@ fn read_active_app_transaction(
         return Err("app transaction journal id or schema mismatch".to_owned());
     }
     Ok(Some(journal))
+}
+
+fn uncommitted_replay(j: &AppTransactionJournal) -> bool {
+    !j.cutover_committed
+        && matches!(
+            j.state,
+            AppTransactionState::Staged
+                | AppTransactionState::InProgress
+                | AppTransactionState::RollingBack
+        )
+}
+
+fn orphan_blocked(j: &AppTransactionJournal) -> String {
+    format_recovery_blocked_error(
+        "offline_maintenance_required",
+        Some(&j.transaction_id),
+        Some(j.app_bundle.rename_stage),
+        "incomplete app transaction; continuous exclusion of ledger writers cannot be established",
+        "leave the healthy service, journal, and snapshot intact; obtain offline maintenance before recovery",
+    )
+}
+
+// This observation can only rule out online replay; it is NEVER a maintenance
+// proof. It neither creates/chmods a lease file nor writes the transaction.
+fn an_existing_mutator_holds_lock(config: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = config.join(super::super::MUTATION_LOCK_FILE);
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+}
+
+pub(in crate::service_manager) fn precheck_orphan_before_lease(
+    config: &Path,
+) -> Result<(), String> {
+    let tx_dir = config.join("runtime").join(APP_TRANSACTIONS_DIR);
+    let Some(j) = read_active_app_transaction_in(&tx_dir).map_err(|e| {
+        format_recovery_blocked_error("journal_corrupt", None, None, &e, RECOVERY_FAILED_NEXT_STEP)
+    })?
+    else {
+        return Ok(());
+    };
+    if uncommitted_replay(&j) {
+        if an_existing_mutator_holds_lock(config) {
+            return Err(format_recovery_blocked_error(
+                "transaction_in_progress",
+                Some(&j.transaction_id),
+                Some(j.app_bundle.rename_stage),
+                "another service mutation holds the lease",
+                "wait for the ongoing mutation; do not replay the journal",
+            ));
+        }
+        return Err(orphan_blocked(&j));
+    }
+    Ok(())
 }
 
 fn write_app_transaction_journal(
@@ -1993,6 +2061,12 @@ pub(super) fn recover_unfinished_app_transaction_if_needed(
         return Ok(AppTxRecoveryOutcome::Clean);
     };
 
+    // A newly acquired coordinator lease proves nothing about writes since the
+    // former coordinator exited. Never restore detached legacy SQLite files here.
+    if uncommitted_replay(&journal) {
+        return Err(orphan_blocked(&journal));
+    }
+
     match journal.state {
         AppTransactionState::Committed if journal.cutover_committed => {
             reap_terminal_artifacts(paths, &journal, ops)?;
@@ -2024,17 +2098,7 @@ pub(super) fn recover_unfinished_app_transaction_if_needed(
         AppTransactionState::Staged
         | AppTransactionState::InProgress
         | AppTransactionState::RollingBack => {
-            if journal.cutover_committed {
-                recover_post_commit_forward(paths, &mut journal, ops, false)
-            } else {
-                recover_pre_commit_from_journal(
-                    paths,
-                    &mut journal,
-                    ops,
-                    "crash recovery on next service mutation",
-                    false,
-                )
-            }
+            recover_post_commit_forward(paths, &mut journal, ops, false)
         }
     }
 }
@@ -2092,76 +2156,41 @@ pub(super) fn recover_app_transaction_on_host_start_in(
         | AppTransactionState::RollingBack => {}
     }
 
+    if uncommitted_replay(&journal) {
+        if !an_existing_mutator_holds_lock(&paths.config_dir) {
+            return Err(orphan_blocked(&journal));
+        }
+        // A busy lock does NOT authorize a restore, even if its holder is the
+        // old coordinator. Retain the pre-existing boot disposition only; this
+        // branch writes no journal, cleans nothing, and takes no service action.
+        if (journal.state == AppTransactionState::InProgress
+            && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped)
+            || journal.state == AppTransactionState::RollingBack
+        {
+            return Ok(HostStartRecoveryAction::Proceed);
+        }
+        return Err(format_recovery_blocked_error(
+            "transaction_in_progress",
+            Some(&journal.transaction_id),
+            Some(journal.app_bundle.rename_stage),
+            "another service mutation holds the lease",
+            "wait for the active service mutation; do not replay the journal",
+        ));
+    }
+    // Only forward completion can reach an owning lease from here.
     let lease = match ServiceMutationLease::acquire(&paths.config_dir) {
         Ok(lease) => lease,
-        Err(lock_err) => {
-            // A live updater/rollback process holds the mutation lease. If it has
-            // already bootstrapped this host (or is recovering pre-commit), let
-            // this host boot so `/health` succeeds; otherwise fail closed.
-            if (journal.state == AppTransactionState::InProgress
-                && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped)
-                || journal.state == AppTransactionState::RollingBack
-                || journal.cutover_committed
-            {
-                return Ok(HostStartRecoveryAction::Proceed);
-            }
-            return Err(format_recovery_blocked_error(
-                "transaction_in_progress",
-                Some(&journal.transaction_id),
-                Some(journal.app_bundle.rename_stage),
-                &lock_err,
-                "wait for the active service mutation to finish or run 'herdr-mcp service status'",
-            ));
-        }
+        Err(_) => return Ok(HostStartRecoveryAction::Proceed),
     };
 
     let running_as_launchd_owner = ops.service_pid(&paths.service_label) == Some(self_pid);
-    if journal.cutover_committed {
-        if running_as_launchd_owner {
-            if self_env_generation == Some(journal.app_bundle.new_generation_id.as_str()) {
-                let _ = recover_post_commit_forward(paths, &mut journal, ops, true)?;
-                drop(lease);
-                return Ok(HostStartRecoveryAction::Proceed);
-            }
-            let next_step = "run 'herdr-mcp service restart' from an independent terminal to reload the committed generation";
-            journal.next_step = Some(next_step.to_owned());
-            journal.updated_at_ms = now_ms_u64();
-            let _ = write_app_transaction_journal(paths, &journal);
-            drop(lease);
-            return Err(format_recovery_blocked_error(
-                "recovery_reload_required",
-                Some(&journal.transaction_id),
-                Some(journal.app_bundle.rename_stage),
-                "launchd host started with stale generation after committed cutover",
-                next_step,
-            ));
-        }
-        let _ = recover_post_commit_forward(paths, &mut journal, ops, false)?;
-        drop(lease);
-        return Ok(
-            if ops.label_loaded_state(&paths.service_label) == Some(true) {
-                HostStartRecoveryAction::HandedOffToService
-            } else {
-                HostStartRecoveryAction::Proceed
-            },
-        );
-    }
-
     if running_as_launchd_owner {
-        if self_env_generation.is_some()
-            && self_env_generation == journal.app_bundle.old_generation_id.as_deref()
-        {
-            let _ = recover_pre_commit_from_journal(
-                paths,
-                &mut journal,
-                ops,
-                "crash recovery on host start",
-                true,
-            )?;
+        if self_env_generation == Some(journal.app_bundle.new_generation_id.as_str()) {
+            let _ = recover_post_commit_forward(paths, &mut journal, ops, true)?;
             drop(lease);
             return Ok(HostStartRecoveryAction::Proceed);
         }
-        let next_step = "run 'herdr-mcp service restart' from an independent terminal to stop the wrong-generation host and restore the previous generation";
+        let next_step = "run 'herdr-mcp service restart' from an independent terminal to reload the committed generation";
         journal.next_step = Some(next_step.to_owned());
         journal.updated_at_ms = now_ms_u64();
         let _ = write_app_transaction_journal(paths, &journal);
@@ -2170,26 +2199,19 @@ pub(super) fn recover_app_transaction_on_host_start_in(
             "recovery_reload_required",
             Some(&journal.transaction_id),
             Some(journal.app_bundle.rename_stage),
-            "launchd host started under uncommitted new generation; cannot self-bootout",
+            "launchd host started with stale generation after committed cutover",
             next_step,
         ));
     }
-
-    let _ = recover_pre_commit_from_journal(
-        paths,
-        &mut journal,
-        ops,
-        "crash recovery on host start",
-        false,
-    )?;
+    let _ = recover_post_commit_forward(paths, &mut journal, ops, false)?;
     drop(lease);
-    Ok(
+    return Ok(
         if ops.label_loaded_state(&paths.service_label) == Some(true) {
             HostStartRecoveryAction::HandedOffToService
         } else {
             HostStartRecoveryAction::Proceed
         },
-    )
+    );
 }
 
 /// Commit a staged, signed `StagedHostAppUpdate` into `~/Applications/Herdr MCP.app`
@@ -3362,6 +3384,22 @@ mod tests {
                 && let Some(p) = self.fence_probe.lock().unwrap().as_mut()
             {
                 p.reach("external", None, self.state.lock().unwrap().pid.is_none());
+            }
+            if point == AppTxFailurePoint::Health
+                && let Some(p) = self.fence_probe.lock().unwrap().as_mut()
+                && p.role == "candidate"
+            {
+                let j =
+                    read_active_app_transaction(&p.paths)?.ok_or("missing candidate journal")?;
+                assert!(
+                    !j.cutover_committed
+                        && j.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped
+                );
+                assert_eq!(
+                    self.state.lock().unwrap().running_generation.as_deref(),
+                    Some(j.app_bundle.new_generation_id.as_str())
+                );
+                p.reach("candidate", None, true);
             }
             if self.state.lock().unwrap().fail_at == Some(point) {
                 return Err(format!("injected failure at {point:?}"));

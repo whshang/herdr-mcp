@@ -63,6 +63,8 @@ pub(crate) struct ServiceMutationLease {
 impl ServiceMutationLease {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn acquire(config_dir: &std::path::Path) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        macos::precheck_orphan_before_lease(config_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

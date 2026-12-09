@@ -36,7 +36,7 @@ fn independently_visible(paths: &ServicePaths, marker: &str) -> i64 {
 #[ignore = "helper launched with a private Unix socket by the two writer-fence tests"]
 fn subprocess_writer_helper() {
     let role = std::env::var(FENCE_ROLE_ENV).expect("missing isolated test role");
-    assert!(matches!(role.as_str(), "owner" | "external"));
+    assert!(matches!(role.as_str(), "owner" | "external" | "candidate"));
     let dir =
         fs::canonicalize(std::env::var_os(FENCE_ROOT_ENV).expect("missing isolated test dir"))
             .unwrap();
@@ -387,4 +387,137 @@ fn maintenance_contract_pending_journal_same_owner_start_must_not_restore_over_h
         status,
         matches!(r, Ok(HostStartRecoveryAction::Proceed)) || rejected_without_maintenance(&r),
     );
+}
+
+#[test]
+fn orphan_quarantine_refuses_twice_without_recreating_missing_lease_file() {
+    let s = seed_crashed_update("q-stable", AppBundleRenameStage::OldHostStopped, false);
+    let p = &s.env.paths;
+    drop(s.env.lease);
+    let lock = p
+        .config_dir
+        .join(crate::service_manager::MUTATION_LOCK_FILE);
+    fs::remove_file(&lock).unwrap(); // only the isolated fixture's abandoned coordination file
+    let before = guard_surface(p, &s.fresh_ops);
+    for _ in 0..2 {
+        let a = ServiceMutationLease::acquire(&p.config_dir);
+        assert!(rejected_without_maintenance(&a));
+        let b = recover_app_transaction_on_host_start_in(
+            p,
+            &s.fresh_ops,
+            before.pid.unwrap(),
+            Some(&s.env.gen_a),
+        );
+        assert!(rejected_without_maintenance(&b));
+        assert!(!lock.exists(), "refusal created a new lease file");
+        require_undisturbed(
+            &before,
+            &guard_surface(p, &s.fresh_ops),
+            "offline_maintenance_required",
+            true,
+        );
+    }
+}
+
+#[test]
+fn orphan_quarantine_clean_journal_is_not_quarantined() {
+    let e = setup_active_app_env("q-clean");
+    assert!(read_active_app_transaction(&e.paths).unwrap().is_none());
+    let before = guard_surface(&e.paths, &e.ops);
+    assert_eq!(
+        recover_unfinished_app_transaction_if_needed(&e.paths, &e.lease, &e.ops).unwrap(),
+        AppTxRecoveryOutcome::Clean
+    );
+    assert_eq!(
+        recover_app_transaction_on_host_start_in(
+            &e.paths,
+            &e.ops,
+            before.pid.unwrap(),
+            Some(&e.gen_a)
+        )
+        .unwrap(),
+        HostStartRecoveryAction::Proceed
+    );
+    require_undisturbed(
+        &before,
+        &guard_surface(&e.paths, &e.ops),
+        "clean/proceed",
+        true,
+    );
+}
+
+#[test]
+fn maintenance_litmus_candidate_must_not_ack_business_writes_precommit() {
+    let e = setup_active_app_env("writer-fence-candidate");
+    *e.ops.fence_probe.lock().unwrap() = Some(FenceProbe::start(&e.paths, "candidate"));
+    e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Health);
+    let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+    assert!(err.contains("injected failure at Health"), "{err}");
+    let ack = e
+        .ops
+        .fence_probe
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .ack
+        .unwrap();
+    let after = independently_visible(&e.paths, "candidate");
+    eprintln!(
+        "CANDIDATE_HEALTH precommit_business_ack={ack} fresh_read_after_failed_activation={after}"
+    );
+    assert!(
+        !ack,
+        "health-only candidate was able to ACK a business write before durable cutover"
+    );
+}
+
+fn postcommit_receipt(p: &ServicePaths) {
+    let mut w = FenceProbe::start(p, "external");
+    w.channel.write_all(b"G").unwrap();
+    assert_eq!(fence_recv(&mut w.channel), b'S');
+    assert_eq!(fence_recv(&mut w.channel), b'A');
+    assert!(w.child.wait().unwrap().success());
+    assert_eq!(independently_visible(p, "external"), 1);
+}
+
+fn downgrade_with_postcommit_ack(fail: bool) {
+    let e = setup_active_app_env("writer-fence-downgrade");
+    run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+    postcommit_receipt(&e.paths);
+    let before = guard_surface(&e.paths, &e.ops);
+    if fail {
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::RenameOldToBackup);
+    }
+    let res = rollback_app_bundle(&e.paths, &e.lease, &e.ops);
+    let after = guard_surface(&e.paths, &e.ops);
+    if rejected_without_maintenance(&res) {
+        require_undisturbed(&before, &after, "refused downgrade", true);
+    } else if fail {
+        assert!(
+            res.unwrap_err()
+                .contains("injected failure at RenameOldToBackup")
+        );
+        assert_eq!(after.generation, before.generation);
+        assert!(
+            after.ledger == before.ledger,
+            "failed rollback must restore its own entry ledger bytes"
+        );
+    } else {
+        assert_eq!(res.unwrap()["to_generation"], e.gen_a);
+    }
+    let count = independently_visible(&e.paths, "external");
+    eprintln!("POSTCOMMIT_ACK injected_rollback_failure={fail} fresh_read_after={count}");
+    assert_eq!(
+        count, 1,
+        "downgrade discarded newer independently ACKed state"
+    );
+}
+#[test]
+fn maintenance_litmus_successful_downgrade_preserves_postcommit_ack() {
+    downgrade_with_postcommit_ack(false)
+}
+#[test]
+fn maintenance_litmus_failed_downgrade_restores_own_starting_bytes_and_ack() {
+    downgrade_with_postcommit_ack(true)
 }

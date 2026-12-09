@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod app_tx;
+pub(super) use app_tx::precheck_orphan_before_lease;
 mod migrate;
 pub(crate) use app_tx::{HostStartRecoveryAction, StagedHostAppUpdate};
 pub(crate) use migrate::run_host_migrate;
