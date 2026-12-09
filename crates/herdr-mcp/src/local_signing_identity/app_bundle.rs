@@ -129,6 +129,12 @@ pub(crate) fn build_app_bundle(
             source_binary.display()
         ));
     }
+    if has_quarantine_xattr(source_binary)? {
+        return Err(format!(
+            "bundle source binary carries com.apple.quarantine attribute: {}",
+            source_binary.display()
+        ));
+    }
     if fs::symlink_metadata(bundle_dir).is_ok() {
         return Err(format!(
             "app bundle target already exists: {}",
@@ -417,7 +423,7 @@ fn collect_bundle_files(
     Ok(())
 }
 
-fn has_quarantine_xattr(path: &Path) -> Result<bool, String> {
+pub(crate) fn has_quarantine_xattr(path: &Path) -> Result<bool, String> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("invalid NUL byte in path: {}", path.display()))?;
     let rc = unsafe {
@@ -658,6 +664,82 @@ where
         architectures,
         identity: expected_identity.clone(),
     })
+}
+
+/// Recursively copy a validated `.app` bundle directory without following
+/// symlinks or copying non-regular entries. Never mutates `src`.
+pub(crate) fn copy_app_bundle_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    validate_app_bundle_layout(src)?;
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(format!(
+            "app bundle copy destination already exists: {}",
+            dst.display()
+        ));
+    }
+    let result = copy_bundle_dir_recursive(src, dst).and_then(|()| {
+        validate_app_bundle_layout(dst)?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(dst);
+    }
+    result
+}
+
+fn copy_bundle_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|error| format!("cannot create bundle directory {}: {error}", dst.display()))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o755)).map_err(|error| {
+        format!(
+            "cannot set permissions on bundle directory {}: {error}",
+            dst.display()
+        )
+    })?;
+    for entry in fs::read_dir(src)
+        .map_err(|error| format!("cannot read bundle directory {}: {error}", src.display()))?
+    {
+        let entry = entry.map_err(|error| {
+            format!("cannot inspect bundle entry in {}: {error}", src.display())
+        })?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|error| format!("cannot stat bundle entry {}: {error}", src_path.display()))?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            return Err(format!(
+                "app bundle must not contain symlinks: {}",
+                src_path.display()
+            ));
+        }
+        if file_type.is_dir() {
+            copy_bundle_dir_recursive(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            let bytes = fs::read(&src_path).map_err(|error| {
+                format!("cannot read bundle file {}: {error}", src_path.display())
+            })?;
+            fs::write(&dst_path, &bytes).map_err(|error| {
+                format!("cannot write bundle file {}: {error}", dst_path.display())
+            })?;
+            let mode = if meta.permissions().mode() & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode)).map_err(|error| {
+                format!(
+                    "cannot set permissions on bundle file {}: {error}",
+                    dst_path.display()
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "app bundle contains unsupported entry type: {}",
+                src_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

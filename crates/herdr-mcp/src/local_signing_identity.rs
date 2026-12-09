@@ -109,7 +109,7 @@ pub(crate) mod macos {
         pub identity: &'a SignedIdentity,
     }
 
-    fn load_local_signing_config(
+    pub(crate) fn load_local_signing_config(
         config_dir: &Path,
     ) -> Result<Option<(PathBuf, SignedIdentity)>, String> {
         let state = config_dir.join("local-signing-identity.json");

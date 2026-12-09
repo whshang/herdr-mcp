@@ -252,7 +252,7 @@ fn managed_service_layout() -> Option<crate::service_manager::ServiceLayout> {
 /// production mode; every other invocation keeps the isolated candidate value.
 fn host_health_mode(layout: Option<crate::service_manager::ServiceLayout>) -> &'static str {
     match layout {
-        Some(crate::service_manager::ServiceLayout::SingleHostV1) => "single_host",
+        Some(layout) if layout.is_single_host() => "single_host",
         _ => "single_host_candidate",
     }
 }
@@ -1659,6 +1659,10 @@ pub(crate) mod tests {
         // Only the managed single-host service is the production contract.
         assert_eq!(
             host_health_mode(Some(crate::service_manager::ServiceLayout::SingleHostV1)),
+            "single_host"
+        );
+        assert_eq!(
+            host_health_mode(Some(crate::service_manager::ServiceLayout::SingleHostAppV1)),
             "single_host"
         );
     }

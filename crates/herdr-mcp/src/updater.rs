@@ -3055,6 +3055,101 @@ fn activate_single_host_update(
     crate::update_scheduler::ensure_updates_allowed()?;
     let force = job.detail.as_deref() == Some(STAGED_FORCED_UPDATE);
     let is_auto = !force && job.detail.as_deref() != Some(STAGED_MANUAL_UPDATE);
+    let installed_layout = std::env::var_os("HOME").and_then(|home| {
+        crate::service_manager::installed_service_layout(
+            Path::new(&home),
+            &paths.config_dir,
+            &paths.instance,
+        )
+    });
+    let use_app_bundle = installed_layout
+        == Some(crate::service_manager::ServiceLayout::SingleHostAppV1)
+        || paths
+            .config_dir
+            .join("local-signing-identity.json")
+            .exists();
+    if use_app_bundle {
+        verify_staged_file(binary, &job.sha256)?;
+        let staged_res = crate::service_manager::stage_host_app_update(binary, &job.version);
+        let identity = match &staged_res {
+            Ok(staged) => tcc_auth::inspect_runtime_code_identity(staged.executable_path()),
+            Err(error) => {
+                eprintln!("[herdr-mcp update] Local app bundle re-signing failed: {error}");
+                RuntimeCodeIdentity::unverifiable()
+            }
+        };
+        let current_auth = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
+        let forced_reason = match tcc_auth::evaluate_tcc_update_gate(
+            true,
+            force,
+            is_auto,
+            &current_auth,
+            &identity,
+            &job.version,
+            &format!("v{}", job.version),
+            None,
+            tcc_auth::unix_now_ms(),
+        ) {
+            TccUpdateGateDecision::Proceed => None,
+            TccUpdateGateDecision::Pause(record) => {
+                if let Ok(staged) = staged_res {
+                    staged.cleanup();
+                }
+                tcc_auth::persist_tcc_update_pause(&paths.config_dir, &record)?;
+                store.update_update_job(
+                    &job.job_id,
+                    "paused",
+                    Some(&record.reason),
+                    None,
+                    now_ms_i64(),
+                )?;
+                return Ok(ExitCode::from(2));
+            }
+            TccUpdateGateDecision::ProceedForced { reason, .. } => {
+                store.update_update_job(
+                    &job.job_id,
+                    "installing",
+                    Some(&format!("explicit update apply --force; {reason}")),
+                    None,
+                    now_ms_i64(),
+                )?;
+                Some(reason)
+            }
+        };
+        let staged = staged_res?;
+        let candidate_version = Version::parse(&job.version).map_err(|error| error.to_string())?;
+        let contract_identity = crate::contract::identity()?;
+        if let Err(error) = probe_candidate_binary(
+            staged.executable_path(),
+            &candidate_version,
+            &contract_identity,
+            job.state_schema_target,
+        ) {
+            staged.cleanup();
+            return Err(error);
+        }
+        let candidate_identity = tcc_auth::inspect_runtime_code_identity(staged.executable_path());
+        let result = crate::service_manager::activate_staged_host_app_update(staged, &lease)?;
+        if let Some(reason) = forced_reason {
+            let recorded = crate::macos_permissions::mark_authorization_required(&paths.config_dir)
+                .and_then(|()| {
+                    tcc_auth::record_reauth_required_for_identity(
+                        &paths.config_dir,
+                        candidate_identity,
+                        &reason,
+                    )
+                });
+            if let Err(error) = recorded {
+                eprintln!(
+                    "[herdr-mcp update] Host committed, but recording required re-authorization failed: {error}"
+                );
+                return Ok(result);
+            }
+        }
+        tcc_auth::clear_tcc_update_pause(&paths.config_dir);
+        return Ok(result);
+    }
+
     let signed = binary.with_file_name("signed-runtime");
     let signing = crate::local_signing_identity::macos::resign_staged_generation(
         &paths.config_dir,

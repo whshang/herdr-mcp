@@ -25,7 +25,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod app_tx;
 mod migrate;
+pub(crate) use app_tx::StagedHostAppUpdate;
 pub(crate) use migrate::run_host_migrate;
 
 #[cfg(test)]
@@ -550,17 +552,14 @@ impl ServicePaths {
         }
     }
 
-    #[allow(dead_code)]
     fn generation_dir(&self, generation_id: &str) -> PathBuf {
         self.generations_dir.join(generation_id)
     }
 
-    #[allow(dead_code)]
     fn generation_app_bundle(&self, generation_id: &str) -> PathBuf {
         self.generation_dir(generation_id).join(APP_BUNDLE_NAME)
     }
 
-    #[allow(dead_code)]
     fn generation_app_executable(&self, generation_id: &str) -> PathBuf {
         self.generation_app_bundle(generation_id)
             .join("Contents")
@@ -1565,6 +1564,52 @@ fn install(
     )
 }
 
+pub(crate) fn stage_host_app_update(
+    payload: &Path,
+    version: &str,
+) -> Result<StagedHostAppUpdate, String> {
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        return Err("host updates require an independent process".to_owned());
+    }
+    let paths = ServicePaths::discover()?;
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("service_install"),
+    )?;
+    app_tx::stage_app_bundle_update(&paths, payload, version, &app_tx::RealAppTransactionOps)
+}
+
+pub(crate) fn activate_staged_host_app_update(
+    staged: StagedHostAppUpdate,
+    mutation_lock: &ServiceMutationLease,
+) -> Result<ExitCode, String> {
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        staged.cleanup();
+        return Err("host updates require an independent process".to_owned());
+    }
+    let paths = match ServicePaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            staged.cleanup();
+            return Err(error);
+        }
+    };
+    if let Err(error) = crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("service_install"),
+    ) {
+        staged.cleanup();
+        return Err(error);
+    }
+    app_tx::commit_staged_app_bundle_update(
+        &paths,
+        mutation_lock,
+        staged,
+        &app_tx::RealAppTransactionOps,
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) fn activate_host_update(
     payload: &Path,
     mutation_lock: &ServiceMutationLease,
@@ -1578,8 +1623,47 @@ pub(crate) fn activate_host_update(
         &paths.config_dir,
         &crate::qualification::generation_trigger("service_install"),
     )?;
+    let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
+    let existing = describe_service(existing_bytes.as_deref(), &paths)?;
+    let use_app_bundle = existing.layout == Some(ServiceLayout::SingleHostAppV1)
+        || paths
+            .config_dir
+            .join("local-signing-identity.json")
+            .exists();
+    if use_app_bundle {
+        app_tx::run_app_bundle_update(
+            &paths,
+            mutation_lock,
+            payload,
+            env!("CARGO_PKG_VERSION"),
+            &app_tx::RealAppTransactionOps,
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     install_transaction(&paths, false, mutation_lock, || false, || false, true)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn verify_single_owner_sidecars_absent_in(paths: &ServicePaths) -> Result<(), String> {
+    let mut excluded = vec![
+        paths.watchdog_label.as_str(),
+        paths.health_watchdog_label.as_str(),
+    ];
+    if !paths.instance.is_named() {
+        excluded.extend([
+            crate::link::ownership::LINK_LABEL,
+            crate::link::ownership::LINK_PROD_LABEL,
+            crate::herdr_supervisor::LABEL,
+        ]);
+    }
+    for label in excluded {
+        if crate::link::ownership::launchd_label_loaded_state(label) != Some(false) {
+            return Err(format!(
+                "single-host update cannot prove sidecar {label} is absent"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn install_with_noop_checks<Loaded, Healthy>(
@@ -1642,24 +1726,7 @@ where
 
     let watchdog_bytes = read_optional_bounded(&paths.watchdog_plist, 256 * 1024)?;
     if host_update {
-        let mut excluded = vec![
-            paths.watchdog_label.as_str(),
-            paths.health_watchdog_label.as_str(),
-        ];
-        if !paths.instance.is_named() {
-            excluded.extend([
-                crate::link::ownership::LINK_LABEL,
-                crate::link::ownership::LINK_PROD_LABEL,
-                crate::herdr_supervisor::LABEL,
-            ]);
-        }
-        for label in excluded {
-            if crate::link::ownership::launchd_label_loaded_state(label) != Some(false) {
-                return Err(format!(
-                    "single-host update cannot prove sidecar {label} is absent"
-                ));
-            }
-        }
+        verify_single_owner_sidecars_absent_in(paths)?;
     }
     if watchdog_bytes.is_some() && !watchdog_is_legacy_owned(watchdog_bytes.as_deref())? {
         return Err("existing watchdog plist is not the legacy herdr-mcp watchdog".to_owned());
@@ -2399,6 +2466,10 @@ pub(super) fn rollback_target_runtime_binary() -> Result<Option<PathBuf>, String
     let generation_id = generation_id_from_target(&target).ok_or_else(|| {
         "Rust rollback source has no managed previous generation target".to_owned()
     })?;
+    let app_exec = paths.generation_app_executable(generation_id);
+    if app_exec.is_file() {
+        return Ok(Some(app_exec));
+    }
     let binary = paths.generations_dir.join(generation_id).join("herdr-mcp");
     if !binary.is_file() {
         return Err(format!(
@@ -2421,6 +2492,24 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
     let current_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
         .ok_or_else(|| "Rust service plist is missing".to_owned())?;
     let current = require_rust_service(paths)?;
+    if current.layout == Some(ServiceLayout::SingleHostAppV1) {
+        let mut result =
+            app_tx::rollback_app_bundle(paths, mutation_lock, &app_tx::RealAppTransactionOps)?;
+        let native_host_sync = if paths.instance.is_named() {
+            false
+        } else {
+            crate::native_host_install::sync_owned_runtime_from_active()
+                .map(|value| value.get("synced").and_then(Value::as_bool) == Some(true))
+                .unwrap_or(false)
+        };
+        if let Some(object) = result.as_object_mut() {
+            object.insert(
+                "native_host_runtime_synced".to_owned(),
+                json!(native_host_sync),
+            );
+        }
+        return Ok(result);
+    }
     let current_generation = current
         .env
         .get("HERDR_MCP_RUNTIME_GENERATION")
@@ -3317,6 +3406,7 @@ fn prune_obsolete_generations(paths: &ServicePaths) -> Result<GenerationGcReport
             protect_generation_target(target, &mut protected);
         }
     }
+    protected.extend(app_tx::protected_app_transaction_generations(paths)?);
 
     match fs::symlink_metadata(&paths.guardians_dir) {
         Ok(metadata) => {
@@ -3462,7 +3552,11 @@ fn prepare_generation(paths: &ServicePaths) -> Result<PreparedGeneration, String
 }
 
 fn switch_current(paths: &ServicePaths, generation: &PreparedGeneration) -> Result<(), String> {
-    let target = PathBuf::from("generations").join(&generation.generation_id);
+    switch_current_generation_id(paths, &generation.generation_id)
+}
+
+fn switch_current_generation_id(paths: &ServicePaths, generation_id: &str) -> Result<(), String> {
+    let target = PathBuf::from("generations").join(generation_id);
     if let Some(existing) = current_target(paths)?
         && !is_owned_generation_target(&existing)
     {

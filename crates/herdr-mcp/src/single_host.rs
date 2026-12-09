@@ -643,8 +643,9 @@ fn collect_inventory_with_snapshots(
     };
     let effective_config = config.or(loaded_config.as_ref());
 
-    let is_single_host_service = service_snapshot.service_layout
-        == Some(ServiceLayout::SingleHostV1)
+    let is_single_host_service = service_snapshot
+        .service_layout
+        .is_some_and(ServiceLayout::is_single_host)
         && service_snapshot.plist_error.is_none();
 
     let mcp = build_mcp_health(&service_snapshot, is_single_host_service, probes);
@@ -2314,6 +2315,55 @@ mod tests {
         assert_eq!(corrupt.owner.mode, HostOwnerMode::Unknown);
         assert_eq!(corrupt.subsystems.mcp.owner, SubsystemOwner::Unknown);
         assert_eq!(corrupt.subsystems.supervisor.owner, SubsystemOwner::Unknown);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_host_app_layout_classifies_as_single_host_owner() {
+        let root = unique_temp_dir("herdr-tcc3-s3-single-host-app");
+        let home = root.join("home");
+        let config_dir = root.join("cfg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let instance = InstanceId::parse("tcc3app").unwrap();
+        let cfg = Config::missing_file_default_for_instance(&instance);
+
+        let snapshot = service_manager::ServiceArtifactSnapshot {
+            label: instance.service_label(),
+            implementation: "rust",
+            service_layout: Some(ServiceLayout::SingleHostAppV1),
+            plist_generation: Some("rust-0123456789abcdef".to_owned()),
+            current_generation: Some("rust-0123456789abcdef".to_owned()),
+            current_target_present: true,
+            current_target_error: None,
+            plist_error: None,
+            platform_unsupported_reason: None,
+        };
+        let probes = SingleHostLiveProbes {
+            mcp_loaded: Some(true),
+            mcp_running: Some(true),
+            ..SingleHostLiveProbes::default()
+        };
+        let mut sup = herdr_supervisor::SupervisorArtifactSnapshot::unsupported_platform("macos");
+        sup.platform_unsupported_reason = None;
+        let state = collect_inventory_with_snapshots(
+            &home,
+            &config_dir,
+            &instance,
+            Some(&cfg),
+            &probes,
+            snapshot,
+            sup,
+        );
+        assert_eq!(state.owner.mode, HostOwnerMode::SingleHost);
+        assert_eq!(state.subsystems.mcp.owner, SubsystemOwner::SingleHost);
+        assert_eq!(state.subsystems.link.owner, SubsystemOwner::SingleHost);
+        assert_eq!(
+            state.subsystems.supervisor.owner,
+            SubsystemOwner::SingleHost
+        );
+        assert_eq!(state.subsystems.tcc.owner, SubsystemOwner::SingleHost);
 
         let _ = fs::remove_dir_all(&root);
     }

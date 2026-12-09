@@ -355,7 +355,6 @@ impl ServiceLayout {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn is_single_host(self) -> bool {
         matches!(self, Self::SingleHostV1 | Self::SingleHostAppV1)
     }
@@ -395,7 +394,9 @@ pub(crate) fn installed_service_layout(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{activate_host_update, run_host_migrate};
+pub(crate) use macos::{
+    activate_host_update, activate_staged_host_app_update, run_host_migrate, stage_host_app_update,
+};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn installed_single_host(paths: &crate::paths::RuntimePaths) -> bool {
