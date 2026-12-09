@@ -1,6 +1,6 @@
 // Test-only, included inside app_tx::tests. The service and signer remain fake;
 // the ledger writers below are distinct OS processes using real StateStore SQL.
-use std::io::{Read as FenceRead, Write as FenceWrite};
+use std::io::Write as FenceWrite;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};

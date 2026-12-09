@@ -4306,6 +4306,26 @@ fn wait_for_generation_health(
     ))
 }
 
+pub(super) fn project_lifecycle(
+    req: super::lifecycle_probe::LifecycleRequest<'_>,
+    home: &Path,
+    config: &Path,
+    instance: &InstanceId,
+    executable: &Path,
+    caller_state: Option<&Path>,
+    default_candidate: &Path,
+) -> super::lifecycle_probe::LifecycleIntent {
+    let p = ServicePaths::for_values(
+        instance.clone(),
+        home.into(),
+        config.into(),
+        executable.into(),
+        executable.into(),
+        config.join("herdr.sock"),
+    );
+    app_tx::lifecycle_intent::project_with_roots(&p, req, caller_state, default_candidate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6660,23 +6680,4 @@ mod tests {
         drop(second);
         fs::remove_dir_all(root).unwrap();
     }
-}
-pub(super) fn project_lifecycle(
-    req: super::lifecycle_probe::LifecycleRequest<'_>,
-    home: &Path,
-    config: &Path,
-    instance: &InstanceId,
-    executable: &Path,
-    caller_state: Option<&Path>,
-    default_candidate: &Path,
-) -> super::lifecycle_probe::LifecycleIntent {
-    let p = ServicePaths::for_values(
-        instance.clone(),
-        home.into(),
-        config.into(),
-        executable.into(),
-        executable.into(),
-        config.join("herdr.sock"),
-    );
-    app_tx::lifecycle_intent::project_with_roots(&p, req, caller_state, default_candidate)
 }

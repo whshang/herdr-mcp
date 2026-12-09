@@ -2227,13 +2227,13 @@ pub(super) fn recover_app_transaction_on_host_start_in(
     }
     let _ = recover_post_commit_forward(paths, &mut journal, ops, false)?;
     drop(lease);
-    return Ok(
+    Ok(
         if ops.label_loaded_state(&paths.service_label) == Some(true) {
             HostStartRecoveryAction::HandedOffToService
         } else {
             HostStartRecoveryAction::Proceed
         },
-    );
+    )
 }
 
 /// Commit a staged, signed `StagedHostAppUpdate` into `~/Applications/Herdr MCP.app`
@@ -3120,6 +3120,46 @@ pub(super) fn rollback_app_bundle(
         result["cleanup_error"] = json!(error);
     }
     Ok(result)
+}
+
+/// Standalone `candidate` is never the launchd host a signed-App transaction
+/// waits for. Refuse known overlapping work before cleanup, SQLite or listeners.
+/// This is a point-in-time denial, not a writer lock or an admission certificate.
+pub(crate) fn precheck_standalone_candidate(config: &Path, state: &Path) -> Result<(), String> {
+    fn check(root: &Path) -> Result<(), String> {
+        let txs = root.join("runtime").join(APP_TRANSACTIONS_DIR);
+        let Some(j) = read_active_app_transaction_in(&txs).map_err(|e| {
+            format_recovery_blocked_error(
+                "journal_corrupt",
+                None,
+                None,
+                &e,
+                RECOVERY_FAILED_NEXT_STEP,
+            )
+        })?
+        else {
+            return Ok(());
+        };
+        // Do not erase a live, abandoned, failed or post-commit-finalizing transaction.
+        // Terminal consistency here only ends this extra denial: it does not grant
+        // permission to mutate a journal or restore bytes.
+        match (j.state, j.cutover_committed, j.app_bundle.rename_stage) {
+            (AppTransactionState::Committed, true, AppBundleRenameStage::Committed)
+            | (AppTransactionState::RolledBack, false, AppBundleRenameStage::RestoredOld) => Ok(()),
+            _ => Err(format_recovery_blocked_error(
+                "precommit_candidate_not_admitted",
+                Some(&j.transaction_id),
+                Some(j.app_bundle.rename_stage),
+                "standalone candidate is not the transaction's managed host and cannot start on a pending store",
+                "leave the serving owner and transaction evidence intact",
+            )),
+        }
+    }
+    check(config)?;
+    if state != config {
+        check(state)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5108,43 +5148,4 @@ mod tests {
         drop(reader);
         assert_eq!(fs::read(&db).unwrap(), before);
     }
-}
-/// Standalone `candidate` is never the launchd host a signed-App transaction
-/// waits for. Refuse known overlapping work before cleanup, SQLite or listeners.
-/// This is a point-in-time denial, not a writer lock or an admission certificate.
-pub(crate) fn precheck_standalone_candidate(config: &Path, state: &Path) -> Result<(), String> {
-    fn check(root: &Path) -> Result<(), String> {
-        let txs = root.join("runtime").join(APP_TRANSACTIONS_DIR);
-        let Some(j) = read_active_app_transaction_in(&txs).map_err(|e| {
-            format_recovery_blocked_error(
-                "journal_corrupt",
-                None,
-                None,
-                &e,
-                RECOVERY_FAILED_NEXT_STEP,
-            )
-        })?
-        else {
-            return Ok(());
-        };
-        // Do not erase a live, abandoned, failed or post-commit-finalizing transaction.
-        // Terminal consistency here only ends this extra denial: it does not grant
-        // permission to mutate a journal or restore bytes.
-        match (j.state, j.cutover_committed, j.app_bundle.rename_stage) {
-            (AppTransactionState::Committed, true, AppBundleRenameStage::Committed)
-            | (AppTransactionState::RolledBack, false, AppBundleRenameStage::RestoredOld) => Ok(()),
-            _ => Err(format_recovery_blocked_error(
-                "precommit_candidate_not_admitted",
-                Some(&j.transaction_id),
-                Some(j.app_bundle.rename_stage),
-                "standalone candidate is not the transaction's managed host and cannot start on a pending store",
-                "leave the serving owner and transaction evidence intact",
-            )),
-        }
-    }
-    check(config)?;
-    if state != config {
-        check(state)?;
-    }
-    Ok(())
 }

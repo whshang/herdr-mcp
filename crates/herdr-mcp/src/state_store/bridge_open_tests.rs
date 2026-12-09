@@ -5,6 +5,7 @@ mod bridge_open_cases {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
     const HELPER: &str = "state_store::tests::bridge_open_cases::bridge_store_boot_child";
+    type LedgerSnapshot = (u32, Vec<Option<(u32, Vec<u8>)>>);
     struct Rig {
         root: PathBuf,
         dir: PathBuf,
@@ -83,7 +84,7 @@ mod bridge_open_cases {
                 snapshot,
             }
         }
-        fn files(&self) -> (u32, Vec<Option<(u32, Vec<u8>)>>) {
+        fn files(&self) -> LedgerSnapshot {
             (
                 fs::metadata(&self.dir).unwrap().mode() & 0o777,
                 [
