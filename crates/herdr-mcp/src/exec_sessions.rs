@@ -1,5 +1,9 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+#[cfg(unix)]
+#[allow(dead_code)] // Standalone compatibility projection; not a public runtime path.
+mod historical;
+
 use crate::exec_compact;
 use crate::herdr::HerdrClient;
 use crate::state_store::{ClosedExecSessionRecord, ExecSessionFence, StateStore};
