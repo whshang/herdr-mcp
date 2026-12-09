@@ -895,3 +895,115 @@ fn lifecycle_intent_nondefault_root_preserves_bytes_modes_and_sidecar_absence() 
     ));
     assert!(leftover.is_dir());
 }
+
+#[test]
+#[ignore = "private subprocess helper; requires an isolated app-transaction fixture"]
+fn actual_boot_precommit_helper() {
+    let root = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+    let root = root.parent().unwrap();
+    assert_eq!(
+        root.parent(),
+        Some(fs::canonicalize(std::env::temp_dir()).unwrap().as_path())
+    );
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("herdr-tcc3-real-boot-")
+    );
+    let config = PathBuf::from(std::env::var_os("HERDR_MCP_CONFIG_DIR").unwrap());
+    assert!(config == root.join("config") || config == root.join("standalone-config"));
+    assert_eq!(
+        PathBuf::from(std::env::var_os("HERDR_MCP_STATE_DIR").unwrap()),
+        root.join("config")
+    );
+    let role = std::env::var("H3_BOOT_ROLE").unwrap();
+    let port = std::env::var("H3_OCCUPIED_PORT").unwrap();
+    let args = match role.as_str() {
+        "host" => vec!["host", "run", "--port", &port],
+        "standalone" | "alias" => vec!["candidate", "--port", &port],
+        _ => panic!("bad isolated role"),
+    };
+    let error =
+        crate::run_public_argv(args.into_iter().map(str::to_owned), |_| Ok(())).unwrap_err();
+    eprintln!("ACTUAL_STARTUP_DISPOSITION={error}");
+}
+
+fn actual_precommit_startup(role: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let s = seed_crashed_update(
+        &format!("real-boot-{role}"),
+        AppBundleRenameStage::Bootstrapped,
+        true,
+    );
+    let p = &s.env.paths;
+    let db = p.config_dir.join("state.db");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = snapshot_ledger_bytes(&p.config_dir);
+    let n = s.fresh_ops.state.lock().unwrap().stop_calls.len();
+    // Bind before spawn: even the vulnerable path cannot publish a service,
+    // launch supervisors or establish Link. The real Rust CLI/HTTP startup is not
+    // simulated; StateStore::open_in_dir changes the canary mode before bind.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let actual_config = if role == "alias" {
+        s.env.root.join("standalone-config")
+    } else {
+        p.config_dir.clone()
+    };
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--ignored",
+            "service_manager::macos::app_tx::tests::actual_boot_precommit_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &p.home)
+        .env("TMPDIR", fs::canonicalize(std::env::temp_dir()).unwrap())
+        .env("HERDR_MCP_CONFIG_DIR", actual_config)
+        .env("HERDR_MCP_STATE_DIR", &p.config_dir)
+        .env("HERDR_MCP_INSTANCE", p.instance.name().unwrap())
+        .env("HERDR_MCP_RUNTIME_BACKEND", "none")
+        .env("HERDR_MCP_RUNTIME_GENERATION", &s.gen_b)
+        .env("HERDR_MCP_CHILD_REGISTRY", "0")
+        .env("HERDR_MCP_TOKEN", "isolated-test-only")
+        .env("H3_BOOT_ROLE", role)
+        .env("H3_OCCUPIED_PORT", port)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let detail = String::from_utf8_lossy(&out.stderr);
+    let mode = fs::symlink_metadata(&db).unwrap().permissions().mode() & 0o777;
+    eprintln!("REAL_STARTUP role={role} db_mode_after={mode:o} {detail}");
+    assert_eq!(
+        mode, 0o640,
+        "a real business StateStore was opened before serving or committing"
+    );
+    assert!(before == snapshot_ledger_bytes(&p.config_dir));
+    assert!(
+        detail.contains("precommit_candidate_not_admitted"),
+        "{detail}"
+    );
+    assert_eq!(n, s.fresh_ops.state.lock().unwrap().stop_calls.len());
+}
+
+#[test]
+fn real_boot_precommit_standalone_must_not_open_live_db() {
+    actual_precommit_startup("standalone");
+}
+#[test]
+fn real_boot_precommit_alias_config_same_db_must_not_open_live_db() {
+    actual_precommit_startup("alias");
+}
+#[test]
+fn real_boot_precommit_managed_host_must_not_open_live_db() {
+    actual_precommit_startup("host");
+}
