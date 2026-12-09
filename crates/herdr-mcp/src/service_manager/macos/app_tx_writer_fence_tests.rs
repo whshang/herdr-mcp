@@ -1028,3 +1028,158 @@ fn real_standalone_gate_keeps_clean_and_valid_terminal_start_possible() {
     assert!(precheck_standalone_candidate(&p.config_dir, &p.config_dir).is_ok());
     assert!(before == snapshot_ledger_bytes(&p.config_dir));
 }
+
+#[test]
+#[ignore = "requires the independently built candidate CLI and its exact SHA-256; mixed-owner release-gate receipt"]
+fn legacy_owner_launch_receipt_does_not_assume_standalone_or_admit_business() {
+    use std::os::unix::fs::PermissionsExt;
+    let exe =
+        PathBuf::from(std::env::var_os("HERDR_TEST_MIXED_CLI").expect("compiled candidate CLI"));
+    let digest = std::env::var("HERDR_TEST_MIXED_SHA256").expect("compiled candidate digest");
+    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(file_sha256(&exe).unwrap(), digest);
+    let s = seed_crashed_update_with_payload(
+        "legacy-owner-boot",
+        AppBundleRenameStage::Bootstrapped,
+        false,
+        Some(&exe),
+    );
+    let p = &s.env.paths;
+    let j = read_active_app_transaction(p).unwrap().unwrap();
+    assert_eq!(j.transaction_id, s.tx_id);
+    assert_eq!(j.state, AppTransactionState::InProgress);
+    assert!(!j.cutover_committed);
+    assert_eq!(
+        j.app_bundle.rename_stage,
+        AppBundleRenameStage::Bootstrapped
+    );
+    assert_eq!(j.app_bundle.new_generation_id, s.gen_b);
+    assert_eq!(
+        j.app_bundle.old_generation_id.as_deref(),
+        Some(s.env.gen_a.as_str())
+    );
+    assert_eq!(j.recovery.as_ref().unwrap().new_executable_sha256, digest);
+    assert_eq!(
+        current_target(p).unwrap().unwrap(),
+        PathBuf::from("generations").join(&s.gen_b)
+    );
+    assert_eq!(
+        fs::canonicalize(&p.current_binary).unwrap(),
+        fs::canonicalize(p.generation_app_executable(&s.gen_b)).unwrap()
+    );
+    assert_eq!(file_sha256(&p.current_binary).unwrap(), digest);
+    let marker = read_app_layout_marker(p).unwrap().unwrap();
+    assert_eq!(marker.generation_id, s.gen_b);
+    assert_eq!(marker.executable_sha256, digest);
+    // Explicitly construct the mixed field condition. This does not claim this
+    // plist is produced by the normal forward App transaction, or by launchd.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut old = p.clone();
+    old.port = occupied.local_addr().unwrap().port();
+    let cfg = old.config_dir.display().to_string();
+    let env = BTreeMap::from([
+        ("HERDR_MCP_CONFIG_DIR".into(), cfg.clone()),
+        ("HERDR_MCP_STATE_DIR".into(), cfg),
+        ("HERDR_MCP_SERVICE_IMPL".into(), SERVICE_IMPL.into()),
+        ("HERDR_MCP_RUNTIME_GENERATION".into(), s.env.gen_a.clone()),
+        ("HERDR_MCP_RUNTIME_BACKEND".into(), "none".into()),
+        ("HERDR_MCP_TOKEN".into(), "test-only".into()),
+        (
+            "HERDR_MCP_INSTANCE".into(),
+            p.instance.name().unwrap().to_owned(),
+        ),
+        ("HERDR_MCP_CHILD_REGISTRY".into(), "0".into()),
+        ("HOME".into(), old.home.display().to_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ]);
+    let legacy =
+        encode_service_plist_for_layout(&old, &env, ServiceLayout::SplitCandidateV1).unwrap();
+    atomic_write_fsynced(&p.plist, &legacy, 0o600).unwrap();
+    let bytes = fs::read(&p.plist).unwrap();
+    let plist_hash = sha256_bytes(&bytes);
+    let observed = describe_service(Some(&bytes), p).unwrap();
+    assert_eq!(observed.layout, Some(ServiceLayout::SplitCandidateV1));
+    assert!(!observed.env.contains_key(SERVICE_LAYOUT_ENV_KEY));
+    let doc = PlistValue::from_reader(std::io::Cursor::new(&bytes)).unwrap();
+    let root = doc.as_dictionary().unwrap();
+    assert_eq!(root["KeepAlive"].as_boolean(), Some(true));
+    assert_eq!(root["RunAtLoad"].as_boolean(), Some(true));
+    assert_eq!(root["Label"].as_string(), Some(p.service_label.as_str()));
+    let args: Vec<&str> = root["ProgramArguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_string().unwrap())
+        .collect();
+    let port = old.port.to_string();
+    assert_eq!(
+        args,
+        vec![
+            p.current_binary.to_str().unwrap(),
+            "candidate",
+            "--port",
+            port.as_str()
+        ]
+    );
+    let vars: BTreeMap<String, String> = root["EnvironmentVariables"]
+        .as_dictionary()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.as_string().unwrap().to_owned()))
+        .collect();
+    assert_eq!(vars["HERDR_MCP_STATE_DIR"], vars["HERDR_MCP_CONFIG_DIR"]);
+    assert_eq!(vars["HERDR_MCP_RUNTIME_GENERATION"], s.env.gen_a);
+    assert_ne!(s.env.gen_a, s.gen_b);
+    // Simulate an abandoned coordinator; there is no valid maintenance lease
+    // or claim that this new process owns the old recovery transaction.
+    drop(s.env.lease);
+    assert!(!an_existing_mutator_holds_lock(&p.config_dir));
+    let db = p.config_dir.join("state.db");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
+    let ledger = snapshot_ledger_bytes(&p.config_dir);
+    let ptr = fs::read(app_transactions_dir(p).join(ACTIVE_APP_TX_FILE)).unwrap();
+    // Execute the exact file and argv selected by the legacy-shaped plist.
+    // The occupied loopback listener prevents an operational endpoint even if
+    // the legacy distinction regresses; no actual launchd/TCC state is used.
+    let output = std::process::Command::new(args[0])
+        .args(&args[1..])
+        .env_clear()
+        .envs(vars)
+        .current_dir(root["WorkingDirectory"].as_string().unwrap())
+        .output()
+        .unwrap();
+    let detail = String::from_utf8_lossy(&output.stderr);
+    eprintln!(
+        "MIXED_OWNER label={} keepalive=true run_at_load=true layout=split_candidate_v1 old_env_generation={} current_generation={} journal_tx={} journal_stage={:?} chosen=false coordinator_lease=false current_exe_sha256={} plist_sha256={} exit={:?} stderr={}",
+        p.service_label,
+        s.env.gen_a,
+        s.gen_b,
+        j.transaction_id,
+        j.app_bundle.rename_stage,
+        digest,
+        plist_hash,
+        output.status.code(),
+        detail.trim()
+    );
+    assert!(
+        !output.status.success(),
+        "ambiguous recovered owner must not silently serve"
+    );
+    assert!(ledger == snapshot_ledger_bytes(&p.config_dir));
+    assert_eq!(
+        fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        ptr,
+        fs::read(app_transactions_dir(p).join(ACTIVE_APP_TX_FILE)).unwrap()
+    );
+    assert_eq!(j, read_active_app_transaction(p).unwrap().unwrap());
+    assert_eq!(plist_hash, sha256_bytes(&fs::read(&p.plist).unwrap()));
+    // Current e3982e0b fails here: it misidentifies the configured legacy
+    // service as ad hoc. Recognition does NOT mean it may start business writers.
+    assert!(
+        !detail.contains("standalone candidate is not the transaction's managed host"),
+        "legacy-shaped configured owner received the ad-hoc standalone disposition"
+    );
+}

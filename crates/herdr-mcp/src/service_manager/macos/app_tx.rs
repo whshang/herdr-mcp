@@ -3621,6 +3621,15 @@ mod tests {
         target_stage: AppBundleRenameStage,
         after_action: bool,
     ) -> CrashedUpdateSeed {
+        seed_crashed_update_with_payload(tag, target_stage, after_action, None)
+    }
+
+    fn seed_crashed_update_with_payload(
+        tag: &str,
+        target_stage: AppBundleRenameStage,
+        after_action: bool,
+        payload: Option<&Path>,
+    ) -> CrashedUpdateSeed {
         let env = setup_active_app_env(tag);
         let bundle_a_bytes = snapshot_dir_bytes(&env.paths.stable_app_bundle);
         let ledger_a_bytes = snapshot_ledger_bytes(&env.paths.config_dir);
@@ -3630,7 +3639,9 @@ mod tests {
         let previous_current = current_target(&env.paths).unwrap().unwrap();
         let old_pid = env.ops.service_pid(&env.paths.service_label).unwrap();
 
-        let staged = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let staged =
+            stage_app_bundle_update(&env.paths, payload.unwrap_or(&env.bin_b), "1.5.1", &env.ops)
+                .unwrap();
         let gen_b = staged.generation_id.clone();
         let manifest_b = staged.verified.manifest_sha256.clone();
         let bundle_b_bytes = snapshot_dir_bytes(&staged.staging_bundle_path);
