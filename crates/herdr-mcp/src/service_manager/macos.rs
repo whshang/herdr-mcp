@@ -30,6 +30,7 @@ pub(super) use app_tx::precheck_orphan_before_lease;
 mod migrate;
 pub(crate) use app_tx::{
     HostStartRecoveryAction, StagedHostAppUpdate, precheck_app_journal_before_host_reap,
+    precheck_standalone_candidate,
 };
 pub(crate) use migrate::run_host_migrate;
 

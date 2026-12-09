@@ -17,6 +17,12 @@ impl RuntimePaths {
         self.dev_state_dir.join("candidate")
     }
 
+    pub(crate) fn effective_candidate_state_dir(&self) -> PathBuf {
+        env::var_os("HERDR_MCP_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.default_candidate_state_dir())
+    }
+
     pub fn discover() -> Result<Self, String> {
         let home = home_dir().ok_or_else(|| "cannot determine user home directory".to_owned())?;
         let instance = InstanceId::discover()?;

@@ -1007,3 +1007,24 @@ fn real_boot_precommit_alias_config_same_db_must_not_open_live_db() {
 fn real_boot_precommit_managed_host_must_not_open_live_db() {
     actual_precommit_startup("host");
 }
+
+#[test]
+fn real_standalone_gate_keeps_clean_and_valid_terminal_start_possible() {
+    let e = setup_active_app_env("standalone-clean");
+    assert!(precheck_standalone_candidate(&e.paths.config_dir, &e.paths.config_dir).is_ok());
+    let s = seed_crashed_update(
+        "standalone-committed",
+        AppBundleRenameStage::Committed,
+        true,
+    );
+    let p = &s.env.paths;
+    assert!(precheck_standalone_candidate(&p.config_dir, &p.config_dir).is_err());
+    s.fresh_ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalBeforePointer);
+    let _ =
+        recover_unfinished_app_transaction_if_needed(p, &s.env.lease, &s.fresh_ops).unwrap_err();
+    let j = read_active_app_transaction(p).unwrap().unwrap();
+    assert_eq!(j.state, AppTransactionState::Committed);
+    let before = snapshot_ledger_bytes(&p.config_dir);
+    assert!(precheck_standalone_candidate(&p.config_dir, &p.config_dir).is_ok());
+    assert!(before == snapshot_ledger_bytes(&p.config_dir));
+}

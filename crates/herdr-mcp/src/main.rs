@@ -399,6 +399,14 @@ fn run_public_argv(
         cli::Command::Dev(command) => dev::run(command),
         cli::Command::ProfileCheck { file } => workstation_profile::check(&file),
         cli::Command::Candidate { port } => {
+            #[cfg(target_os = "macos")]
+            {
+                let p = paths::RuntimePaths::discover()?;
+                service_manager::precheck_standalone_candidate(
+                    &p.config_dir,
+                    &p.effective_candidate_state_dir(),
+                )?;
+            }
             // An explicit `--port` wins. Otherwise only an explicit
             // `runtime.port` in config.json moves the standalone default, so a
             // bare `candidate` never lands on a live production runtime's port.

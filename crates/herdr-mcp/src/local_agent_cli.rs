@@ -239,9 +239,7 @@ pub(crate) fn run_browser_page(command: BrowserPageCommand) -> Result<ExitCode, 
         BrowserPageCommand::Action { params_json } => (BROWSER_PAGE_ACTION_METHOD, params_json),
         BrowserPageCommand::Unknown(unknown) => {
             let paths = RuntimePaths::discover()?;
-            let state_dir = std::env::var_os("HERDR_MCP_STATE_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| paths.default_candidate_state_dir());
+            let state_dir = paths.effective_candidate_state_dir();
             let mut store = crate::state_store::StateStore::open_in_dir(&state_dir, "state")?;
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

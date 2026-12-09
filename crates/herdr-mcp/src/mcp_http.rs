@@ -443,9 +443,11 @@ pub(crate) async fn prepare_candidate_server(
     } else {
         HerdrClient::detached()
     };
-    let exec_state_dir = env::var_os("HERDR_MCP_STATE_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| paths.default_candidate_state_dir());
+    let exec_state_dir = paths.effective_candidate_state_dir();
+    #[cfg(target_os = "macos")]
+    if host_status.is_none() {
+        crate::service_manager::precheck_standalone_candidate(&paths.config_dir, &exec_state_dir)?;
+    }
     let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(
         &exec_state_dir,
         "state",
