@@ -1029,6 +1029,49 @@ impl StateStore {
         })
     }
 
+    /// Existing host-app ledger only: no directory creation, chmod, schema
+    /// migrations, WAL-mode transition, or application writes during preflight.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_existing_for_service_preflight(dir: &Path) -> Result<Self, String> {
+        use rusqlite::OpenFlags;
+        reject_symlink(dir, "state dir")?;
+        // macOS exposes TMPDIR through the system /var -> /private/var alias.
+        // Resolve existing ancestor aliases after rejecting a symlink at the
+        // configured directory itself; SQLite NOFOLLOW still pins the final path.
+        let dir = std::fs::canonicalize(dir)
+            .map_err(|e| format!("cannot resolve existing service ledger directory: {e}"))?;
+        let path = dir.join("state.db");
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "cannot inspect existing service ledger {}: {e}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "service ledger {} must be a regular file",
+                path.display()
+            ));
+        }
+        for name in ["state.db-wal", "state.db-shm", "state.db-journal"] {
+            reject_symlink(&dir.join(name), "service ledger sidecar")?;
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| format!("cannot open existing service ledger read-only: {e}"))?;
+        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+            .map_err(|e| format!("cannot set service ledger preflight timeout: {e}"))?;
+        Ok(Self {
+            path: Some(path),
+            conn,
+            unregistered_source_turns: Vec::new(),
+            request_ledger: crate::request_ledger::RequestLedger::default(),
+            durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
+        })
+    }
+
     /// Run `body` inside a single transaction. On `Ok` the transaction commits;
     /// on `Err` it rolls back and the error is returned. Use for the future
     /// browser-binding cutover and operation-ledger updates that must be atomic.

@@ -161,6 +161,9 @@ pub(super) enum AppTxFailurePoint {
     Start,
     Health,
     Commit,
+    TerminalJournal,
+    TerminalWritten,
+    TerminalBeforePointer,
 }
 
 /// Verified `.app` bundle staged at `~/Applications/.Herdr MCP.app.<tx>.new`,
@@ -221,6 +224,13 @@ pub(super) trait AppTransactionOps {
                 to.display()
             )
         })
+    }
+    fn sync_cleanup_parent(
+        &self,
+        _journal: &AppTransactionJournal,
+        parent: &Path,
+    ) -> Result<(), String> {
+        sync_dir(parent)
     }
     fn checkpoint(&self, _point: AppTxFailurePoint) -> Result<(), String> {
         Ok(())
@@ -572,6 +582,14 @@ fn write_app_transaction_journal(
     paths: &ServicePaths,
     journal: &AppTransactionJournal,
 ) -> Result<(), String> {
+    write_app_transaction_journal_with_pointer_boundary(paths, journal, || Ok(()))
+}
+
+fn write_app_transaction_journal_with_pointer_boundary(
+    paths: &ServicePaths,
+    journal: &AppTransactionJournal,
+    before_pointer: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     ensure_secure_dir(&paths.config_dir)?;
     ensure_secure_dir(&paths.runtime_root)?;
     let tx_dir = app_transactions_dir(paths);
@@ -581,6 +599,7 @@ fn write_app_transaction_journal(
         .map_err(|error| format!("cannot encode app transaction journal: {error}"))?;
     bytes.push(b'\n');
     atomic_write_fsynced(&tx_dir.join(&file_name), &bytes, 0o600)?;
+    before_pointer()?;
     let pointer = ActiveAppTransactionPointer {
         schema_version: APP_METADATA_SCHEMA_VERSION,
         transaction_id: journal.transaction_id.clone(),
@@ -590,6 +609,109 @@ fn write_app_transaction_journal(
         .map_err(|error| format!("cannot encode active app transaction pointer: {error}"))?;
     ptr_bytes.push(b'\n');
     atomic_write_fsynced(&tx_dir.join(ACTIVE_APP_TX_FILE), &ptr_bytes, 0o600)
+}
+
+fn persist_terminal_journal(
+    paths: &ServicePaths,
+    journal: &AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+) -> Result<(), String> {
+    ops.checkpoint(AppTxFailurePoint::TerminalJournal)?;
+    write_app_transaction_journal_with_pointer_boundary(paths, journal, || {
+        ops.checkpoint(AppTxFailurePoint::TerminalBeforePointer)
+    })?;
+    ops.checkpoint(AppTxFailurePoint::TerminalWritten)
+}
+
+/// Only the mutation lease holder reaps terminal evidence. The independent host-start
+/// fast path never races a mutator to delete an artifact.
+fn reap_terminal_artifacts(
+    paths: &ServicePaths,
+    journal: &AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+) -> Result<(), String> {
+    let tx = &journal.transaction_id;
+    let terminal = matches!(
+        (&journal.state, journal.cutover_committed),
+        (AppTransactionState::Committed, true) | (AppTransactionState::RolledBack, false)
+    );
+    if !terminal || !valid_app_tx_id(tx) {
+        return Err("refusing to reap non-terminal or invalid app transaction".into());
+    }
+    // Older journals without durable recovery context have no owned snapshot.
+    let Some(recovery) = &journal.recovery else {
+        return Ok(());
+    };
+    if recovery.snapshot_dir != tx_snapshot_dir_name(tx)
+        || journal.app_bundle.app_path != paths.stable_app_bundle.to_string_lossy().as_ref()
+    {
+        return Err("terminal transaction paths are not owned by this transaction".into());
+    }
+    let snap = app_transactions_dir(paths).join(&recovery.snapshot_dir);
+    let pending = |e: String| format!("app transaction {tx} is terminal; cleanup pending: {e}");
+    let remove_dir_if_present = |path: &Path| -> Result<(), String> {
+        let parent = path.parent().ok_or("missing artifact parent")?;
+        match fs::symlink_metadata(parent) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => (),
+            _ => {
+                return Err(format!(
+                    "unsafe or unreadable artifact parent {}",
+                    parent.display()
+                ));
+            }
+        }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                fs::remove_dir_all(path)
+                    .map_err(|e| format!("cannot reap {}: {e}", path.display()))?;
+                Ok(())
+            }
+            _ => Err(format!(
+                "unsafe or unreadable app transaction artifact {}",
+                path.display()
+            )),
+        }
+    };
+    remove_dir_if_present(&sibling_staging_path(paths, tx)).map_err(&pending)?;
+    if journal.state == AppTransactionState::Committed {
+        remove_dir_if_present(&sibling_backup_path(paths, tx)).map_err(&pending)?;
+    }
+    // An absent name can mean a previous unlink succeeded but the directory
+    // fsync failed. Only a successful parent sync proves durable cleanup.
+    ops.sync_cleanup_parent(journal, &paths.applications_dir)
+        .map_err(&pending)?;
+    if journal.state == AppTransactionState::RolledBack
+        && journal.kind == AppTransactionKind::Update
+        && let Some(name) = &recovery.server_backup_file
+        && fs::symlink_metadata(&snap).is_ok()
+    {
+        let prefix = format!("{}.rust-server.", paths.service_label);
+        let timestamp = name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".plist"));
+        if !timestamp.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(pending("invalid generated server backup name".into()));
+        }
+        let meta = fs::symlink_metadata(&paths.backups_dir).map_err(|e| pending(e.to_string()))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(pending("unsafe backup directory".into()));
+        }
+        let path = paths.backups_dir.join(name);
+        if let Some(bytes) = read_optional_bounded(&path, 256 * 1024).map_err(&pending)? {
+            if sha256_bytes(&bytes) != recovery.plist_snapshot_sha256 {
+                return Err(pending(
+                    "rollback backup digest no longer matches transaction".into(),
+                ));
+            }
+            remove_regular_file(&path).map_err(&pending)?;
+        }
+        ops.sync_cleanup_parent(journal, &paths.backups_dir)
+            .map_err(&pending)?;
+    }
+    remove_dir_if_present(&snap).map_err(&pending)?;
+    ops.sync_cleanup_parent(journal, &app_transactions_dir(paths))
+        .map_err(&pending)
 }
 
 type StateLedgerSnapshot = Vec<(String, Option<Vec<u8>>)>;
@@ -1626,23 +1748,6 @@ fn recover_pre_commit_from_journal(
             )?;
         }
 
-        let staging_path = sibling_staging_path(paths, &journal.transaction_id);
-        if fs::symlink_metadata(&staging_path).is_ok() {
-            fs::remove_dir_all(&staging_path).map_err(|error| {
-                format!(
-                    "cannot remove leftover sibling staging {}: {error}",
-                    staging_path.display()
-                )
-            })?;
-            sync_dir(&paths.applications_dir)?;
-        }
-        if journal.kind == AppTransactionKind::Update
-            && let Some(backup_name) = recovery.server_backup_file.as_deref()
-        {
-            validate_single_component_name(backup_name, "server backup file")?;
-            remove_regular_file(&paths.backups_dir.join(backup_name))?;
-        }
-        cleanup_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir);
         Ok(Some(old_generation_id.to_owned()))
     })();
 
@@ -1653,7 +1758,8 @@ fn recover_pre_commit_from_journal(
             journal.next_step = None;
             journal.updated_at_ms = now_ms_u64();
             journal.detail = Some(format!("restored previous layout after: {reason}"));
-            write_app_transaction_journal(paths, journal)?;
+            persist_terminal_journal(paths, journal, ops)?;
+            reap_terminal_artifacts(paths, journal, ops)?;
             Ok(AppTxRecoveryOutcome::RestoredOld {
                 transaction_id: journal.transaction_id.clone(),
                 restored_generation,
@@ -1828,20 +1934,6 @@ fn recover_post_commit_forward(
             journal.app_bundle.new_owner_pid = Some(pid);
         }
 
-        let backup_bundle_path = sibling_backup_path(paths, &journal.transaction_id);
-        if fs::symlink_metadata(&backup_bundle_path).is_ok() {
-            let _ = fs::remove_dir_all(&backup_bundle_path);
-            let _ = sync_dir(&paths.applications_dir);
-        }
-        let staging_bundle_path = sibling_staging_path(paths, &journal.transaction_id);
-        if fs::symlink_metadata(&staging_bundle_path).is_ok() {
-            let _ = fs::remove_dir_all(&staging_bundle_path);
-            let _ = sync_dir(&paths.applications_dir);
-        }
-        cleanup_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir);
-        if journal.kind == AppTransactionKind::Update {
-            let _ = prune_obsolete_generations(paths);
-        }
         Ok(())
     })();
 
@@ -1853,7 +1945,11 @@ fn recover_post_commit_forward(
             journal.updated_at_ms = now_ms_u64();
             journal.detail =
                 Some("post-commit app bundle transaction completed forward".to_owned());
-            write_app_transaction_journal(paths, journal)?;
+            persist_terminal_journal(paths, journal, ops)?;
+            reap_terminal_artifacts(paths, journal, ops)?;
+            if journal.kind == AppTransactionKind::Update {
+                let _ = prune_obsolete_generations(paths);
+            }
             Ok(AppTxRecoveryOutcome::CompletedForward {
                 transaction_id: journal.transaction_id.clone(),
                 active_generation: journal.app_bundle.new_generation_id.clone(),
@@ -1899,9 +1995,11 @@ pub(super) fn recover_unfinished_app_transaction_if_needed(
 
     match journal.state {
         AppTransactionState::Committed if journal.cutover_committed => {
+            reap_terminal_artifacts(paths, &journal, ops)?;
             Ok(AppTxRecoveryOutcome::Clean)
         }
         AppTransactionState::RolledBack if !journal.cutover_committed => {
+            reap_terminal_artifacts(paths, &journal, ops)?;
             Ok(AppTxRecoveryOutcome::Clean)
         }
         AppTransactionState::Committed | AppTransactionState::RolledBack => {
@@ -2112,6 +2210,8 @@ pub(super) fn commit_staged_app_bundle_update(
         return Err(error);
     }
 
+    // Preserve pre-open sidecar presence for a later transaction rollback.
+    // Preflight refusals and an unchanged generation never restore this capture.
     let ledger_snapshot = match capture_state_ledger_in_memory(&paths.config_dir) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -2147,7 +2247,7 @@ pub(super) fn commit_staged_app_bundle_update(
             return Err("service plist generation does not match runtime/current".to_owned());
         }
         {
-            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let store = StateStore::open_existing_for_service_preflight(&paths.config_dir)?;
             let active_gen = store
                 .active_runtime_generation()?
                 .map(|record| record.generation_id);
@@ -2191,7 +2291,6 @@ pub(super) fn commit_staged_app_bundle_update(
     } = match preflight {
         Ok(ok) => ok,
         Err(error) => {
-            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
             staged.cleanup();
             return Err(error);
         }
@@ -2201,7 +2300,6 @@ pub(super) fn commit_staged_app_bundle_update(
         && existing.layout == Some(ServiceLayout::SingleHostAppV1)
     {
         let generation_id = staged.generation_id.clone();
-        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
         staged.cleanup();
         return Ok(json!({
             "ok": true,
@@ -2304,7 +2402,6 @@ pub(super) fn commit_staged_app_bundle_update(
     } = match prep {
         Ok(ok) => ok,
         Err(error) => {
-            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
             staged.cleanup();
             return Err(error);
         }
@@ -2504,19 +2601,12 @@ pub(super) fn commit_staged_app_bundle_update(
         }
     };
 
-    // Deferred GC only runs after durable commit; GC failure never reverts a committed update.
-    let mut backup_gc_ok = true;
-    if old_bundle_sha256.is_some()
-        && fs::symlink_metadata(&backup_bundle_path).is_ok()
-        && (fs::remove_dir_all(&backup_bundle_path).is_err()
-            || sync_dir(&paths.applications_dir).is_err())
-    {
-        backup_gc_ok = false;
-    }
-    if fs::symlink_metadata(&staged.staging_bundle_path).is_ok() {
-        let _ = fs::remove_dir_all(&staged.staging_bundle_path);
-    }
-    cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
+    journal.state = AppTransactionState::Committed;
+    journal.updated_at_ms = now_ms_u64();
+    journal.detail = Some("app bundle update verified and committed".to_owned());
+    persist_terminal_journal(paths, &journal, ops)?;
+
+    let cleanup_error = reap_terminal_artifacts(paths, &journal, ops).err();
     let gen_gc = prune_obsolete_generations(paths);
     let store = StateStore::open_in_dir(&paths.config_dir, "state");
     if let Ok(store) = store {
@@ -2528,10 +2618,6 @@ pub(super) fn commit_staged_app_bundle_update(
             Some("single_host_app_v1"),
         );
     }
-    journal.state = AppTransactionState::Committed;
-    journal.updated_at_ms = now_ms_u64();
-    journal.detail = Some("app bundle update verified and committed".to_owned());
-    let _ = write_app_transaction_journal(paths, &journal);
 
     let mut result = json!({
         "ok": true,
@@ -2550,8 +2636,12 @@ pub(super) fn commit_staged_app_bundle_update(
         "host_pid": new_pid,
         "rollback_id": rollback_id,
         "rollback_ready": true,
-        "backup_bundle_gc_ok": backup_gc_ok,
+        "backup_bundle_gc_ok": cleanup_error.is_none(),
     });
+    if let Some(error) = cleanup_error {
+        result["cleanup_pending"] = json!(true);
+        result["cleanup_error"] = json!(error);
+    }
     annotate_generation_gc(&mut result, gen_gc);
     crate::macos_permissions::annotate_service_result(&mut result, &paths.config_dir);
     Ok(result)
@@ -2631,7 +2721,7 @@ pub(super) fn rollback_app_bundle(
         };
 
         let rollback = {
-            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let store = StateStore::open_existing_for_service_preflight(&paths.config_dir)?;
             let active_generation = store.active_runtime_generation()?;
             if active_generation
                 .as_ref()
@@ -2792,13 +2882,7 @@ pub(super) fn rollback_app_bundle(
         staging_bundle_path,
         backup_bundle_path,
         recovery,
-    ) = match rollback_setup {
-        Ok(ok) => ok,
-        Err(error) => {
-            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
-            return Err(error);
-        }
-    };
+    ) = rollback_setup?;
 
     let created_ms = now_ms_u64();
     let mut journal = AppTransactionJournal {
@@ -2954,14 +3038,12 @@ pub(super) fn rollback_app_bundle(
         }
     };
 
-    if fs::symlink_metadata(&backup_bundle_path).is_ok() {
-        let _ = fs::remove_dir_all(&backup_bundle_path);
-        let _ = sync_dir(&paths.applications_dir);
-    }
-    if fs::symlink_metadata(&staging_bundle_path).is_ok() {
-        let _ = fs::remove_dir_all(&staging_bundle_path);
-    }
-    cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
+    journal.state = AppTransactionState::Committed;
+    journal.updated_at_ms = now_ms_u64();
+    journal.detail = Some("app bundle rollback verified and committed".to_owned());
+    persist_terminal_journal(paths, &journal, ops)?;
+
+    let cleanup_error = reap_terminal_artifacts(paths, &journal, ops).err();
 
     let evidence_recorded = StateStore::open_in_dir(&paths.config_dir, "state")
         .and_then(|store| {
@@ -2974,12 +3056,8 @@ pub(super) fn rollback_app_bundle(
             )
         })
         .is_ok();
-    journal.state = AppTransactionState::Committed;
-    journal.updated_at_ms = now_ms_u64();
-    journal.detail = Some("app bundle rollback verified and committed".to_owned());
-    let _ = write_app_transaction_journal(paths, &journal);
 
-    Ok(json!({
+    let mut result = json!({
         "ok": true,
         "action": "rollback",
         "layout": ServiceLayout::SingleHostAppV1.as_str(),
@@ -2992,7 +3070,12 @@ pub(super) fn rollback_app_bundle(
         "host_pid": new_pid,
         "evidence_recorded": evidence_recorded,
         "generation_transition_recorded": true,
-    }))
+    });
+    if let Some(error) = cleanup_error {
+        result["cleanup_pending"] = json!(true);
+        result["cleanup_error"] = json!(error);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -3069,11 +3152,34 @@ mod tests {
 
     struct FakeAppTransactionOps {
         state: Mutex<FakeState>,
+        cleanup_sync_fault: Mutex<Option<(AppTransactionKind, AppTransactionState, PathBuf)>>,
+        preflight_probe: Mutex<Option<(&'static str, rusqlite::Connection)>>,
     }
 
     impl FakeAppTransactionOps {
+        fn interleave_ledger_writer(&self, point: &str) -> Result<(), String> {
+            let guard = self.preflight_probe.lock().unwrap();
+            let Some((mode, conn)) = guard.as_ref() else {
+                return Ok(());
+            };
+            let matched = matches!(
+                (*mode, point),
+                ("update-noop" | "update-reject", "preflight") | ("verify-reject", "verify")
+            );
+            if matched {
+                conn.execute("INSERT INTO h3_external_ack(id) VALUES (42)", [])
+                    .unwrap();
+                if *mode != "update-noop" {
+                    return Err("injected refusal after external commit".to_owned());
+                }
+            }
+            Ok(())
+        }
+
         fn new(identity: SignedIdentity) -> Self {
             Self {
+                cleanup_sync_fault: Mutex::new(None),
+                preflight_probe: Mutex::new(None),
                 state: Mutex::new(FakeState {
                     expected_identity: identity.clone(),
                     signer_identity: identity,
@@ -3118,6 +3224,9 @@ mod tests {
             expected_manifest_sha256: Option<&str>,
             expected_executable_sha256: Option<&str>,
         ) -> Result<VerifiedAppBundle, String> {
+            if expected_manifest_sha256.is_some() {
+                self.interleave_ledger_writer("verify")?;
+            }
             verify_app_bundle_with(
                 bundle_dir,
                 expected,
@@ -3218,12 +3327,29 @@ mod tests {
         }
 
         fn verify_single_owner_sidecars_absent(&self, _paths: &ServicePaths) -> Result<(), String> {
+            self.interleave_ledger_writer("preflight")?;
             if self.state.lock().unwrap().sidecars_present {
                 return Err("sidecar still loaded".to_owned());
             }
             Ok(())
         }
 
+        fn sync_cleanup_parent(
+            &self,
+            journal: &AppTransactionJournal,
+            parent: &Path,
+        ) -> Result<(), String> {
+            if self
+                .cleanup_sync_fault
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(k, s, p)| *k == journal.kind && *s == journal.state && p == parent)
+            {
+                return Err("injected cleanup fsync".to_owned());
+            }
+            sync_dir(parent)
+        }
         fn checkpoint(&self, point: AppTxFailurePoint) -> Result<(), String> {
             if self.state.lock().unwrap().fail_at == Some(point) {
                 return Err(format!("injected failure at {point:?}"));
@@ -4530,5 +4656,367 @@ mod tests {
             assert!(err.contains("sha256 mismatch"), "{err}");
             assert!(!seed.fresh_ops.state.lock().unwrap().loaded);
         }
+    }
+    fn verify_terminal_boundary(
+        paths: &ServicePaths,
+        lease: &ServiceMutationLease,
+        ops: &FakeAppTransactionOps,
+        result: Result<(), String>,
+        expected: AppTransactionState,
+    ) {
+        let journal = read_active_app_transaction(paths).unwrap().unwrap();
+        let evidence =
+            app_transactions_dir(paths).join(tx_snapshot_dir_name(&journal.transaction_id));
+        assert!(
+            evidence.is_dir(),
+            "recovery snapshot was removed before terminal journal write"
+        );
+        assert!(result.unwrap_err().contains("TerminalJournal"));
+        assert_ne!(journal.state, expected);
+        ops.state.lock().unwrap().fail_at = None;
+        recover_unfinished_app_transaction_if_needed(paths, lease, ops).unwrap();
+        assert_eq!(
+            read_active_app_transaction(paths).unwrap().unwrap().state,
+            expected
+        );
+        assert!(!evidence.exists());
+    }
+
+    #[test]
+    fn terminal_journal_update_preserves_recovery_on_write_failure() {
+        let e = setup_active_app_env("terminal-update");
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalJournal);
+        let result =
+            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).map(|_| ());
+        verify_terminal_boundary(
+            &e.paths,
+            &e.lease,
+            &e.ops,
+            result,
+            AppTransactionState::Committed,
+        );
+    }
+
+    #[test]
+    fn terminal_journal_rollback_preserves_recovery_on_write_failure() {
+        let e = setup_active_app_env("terminal-rollback");
+        run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalJournal);
+        let result = rollback_app_bundle(&e.paths, &e.lease, &e.ops).map(|_| ());
+        verify_terminal_boundary(
+            &e.paths,
+            &e.lease,
+            &e.ops,
+            result,
+            AppTransactionState::Committed,
+        );
+    }
+
+    #[test]
+    fn terminal_journal_forward_preserves_recovery_on_write_failure() {
+        let s = seed_crashed_update("terminal-forward", AppBundleRenameStage::Committed, true);
+        s.fresh_ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalJournal);
+        let result =
+            recover_unfinished_app_transaction_if_needed(&s.env.paths, &s.env.lease, &s.fresh_ops)
+                .map(|_| ());
+        verify_terminal_boundary(
+            &s.env.paths,
+            &s.env.lease,
+            &s.fresh_ops,
+            result,
+            AppTransactionState::Committed,
+        );
+    }
+
+    #[test]
+    fn terminal_journal_precommit_preserves_recovery_on_write_failure() {
+        let s = seed_crashed_update(
+            "terminal-precommit",
+            AppBundleRenameStage::OldHostStopped,
+            true,
+        );
+        s.fresh_ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalJournal);
+        let result =
+            recover_unfinished_app_transaction_if_needed(&s.env.paths, &s.env.lease, &s.fresh_ops)
+                .map(|_| ());
+        verify_terminal_boundary(
+            &s.env.paths,
+            &s.env.lease,
+            &s.fresh_ops,
+            result,
+            AppTransactionState::RolledBack,
+        );
+    }
+
+    #[test]
+    fn terminal_journal_reaps_idempotently_after_terminal_write_but_before_cleanup() {
+        let s = seed_crashed_update("terminal-gc", AppBundleRenameStage::Committed, true);
+        let ops = &s.fresh_ops;
+        let p = &s.env.paths;
+        ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalWritten);
+        let err = recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops).unwrap_err();
+        assert!(err.contains("TerminalWritten"), "{err}");
+        let durable = read_active_app_transaction(p).unwrap().unwrap();
+        assert_eq!(durable.state, AppTransactionState::Committed);
+        let evidence = app_transactions_dir(p).join(tx_snapshot_dir_name(&s.tx_id));
+        assert!(evidence.is_dir());
+        let unrelated = app_transactions_dir(p).join("aptx-unrelated.snapshot");
+        fs::create_dir(&unrelated).unwrap();
+        ops.state.lock().unwrap().fail_at = None;
+        let boot_count = ops.state.lock().unwrap().bootstrap_calls.len();
+        for _ in 0..2 {
+            assert_eq!(
+                recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops).unwrap(),
+                AppTxRecoveryOutcome::Clean
+            );
+            assert!(!evidence.exists());
+            assert!(unrelated.is_dir());
+            assert_eq!(ops.state.lock().unwrap().bootstrap_calls.len(), boot_count);
+        }
+    }
+    fn set_terminal_sync_fault(
+        ops: &FakeAppTransactionOps,
+        kind: AppTransactionKind,
+        state: AppTransactionState,
+        parent: &Path,
+    ) {
+        *ops.cleanup_sync_fault.lock().unwrap() = Some((kind, state, parent.to_owned()));
+    }
+
+    #[test]
+    fn journal2_committed_rollback_reports_cleanup_pending_and_records_event() {
+        let e = setup_active_app_env("journal2-rollback-result");
+        run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+        set_terminal_sync_fault(
+            &e.ops,
+            AppTransactionKind::Rollback,
+            AppTransactionState::Committed,
+            &app_transactions_dir(&e.paths),
+        );
+        let r = rollback_app_bundle(&e.paths, &e.lease, &e.ops)
+            .expect("already committed rollback must return the committed result");
+        assert_eq!(r["ok"], true);
+        assert!(
+            r["cleanup_error"]
+                .as_str()
+                .unwrap()
+                .contains("injected cleanup fsync")
+        );
+        assert_eq!(r["evidence_recorded"], true);
+        assert_eq!(r["cleanup_pending"], true);
+        let db = rusqlite::Connection::open(e.paths.config_dir.join("state.db")).unwrap();
+        let n: i64 = db.query_row("SELECT count(*) FROM service_events WHERE action='rollback' AND detail='restored-single_host_app_v1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            read_active_app_transaction(&e.paths)
+                .unwrap()
+                .unwrap()
+                .state,
+            AppTransactionState::Committed
+        );
+        *e.ops.cleanup_sync_fault.lock().unwrap() = None;
+        assert_eq!(
+            recover_unfinished_app_transaction_if_needed(&e.paths, &e.lease, &e.ops).unwrap(),
+            AppTxRecoveryOutcome::Clean
+        );
+    }
+
+    fn assert_cleanup_retries_absent_snapshot(
+        tag: &str,
+        stage: AppBundleRenameStage,
+        terminal: AppTransactionState,
+    ) {
+        let s = seed_crashed_update(tag, stage, true);
+        let (p, ops) = (&s.env.paths, &s.fresh_ops);
+        let parent = app_transactions_dir(p);
+        let snapshot = parent.join(tx_snapshot_dir_name(&s.tx_id));
+        assert!(snapshot.is_dir());
+        set_terminal_sync_fault(ops, AppTransactionKind::Update, terminal, &parent);
+        let e1 = recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops).unwrap_err();
+        assert!(e1.contains("injected cleanup fsync"), "{e1}");
+        assert!(
+            !snapshot.exists(),
+            "fault must occur after directory removal"
+        );
+        assert_eq!(
+            read_active_app_transaction(p).unwrap().unwrap().state,
+            terminal
+        );
+        let boots = ops.state.lock().unwrap().bootstrap_calls.len();
+        let e2 = recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops)
+            .expect_err("absent artifact does not establish parent fsync");
+        assert!(e2.contains("injected cleanup fsync"), "{e2}");
+        *ops.cleanup_sync_fault.lock().unwrap() = None;
+        assert_eq!(
+            recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops).unwrap(),
+            AppTxRecoveryOutcome::Clean
+        );
+        assert_eq!(ops.state.lock().unwrap().bootstrap_calls.len(), boots);
+    }
+
+    #[test]
+    fn journal2_committed_retries_parent_fsync_for_already_absent_snapshot() {
+        assert_cleanup_retries_absent_snapshot(
+            "journal2-committed",
+            AppBundleRenameStage::Committed,
+            AppTransactionState::Committed,
+        );
+    }
+
+    #[test]
+    fn journal2_rolled_back_retries_parent_fsync_for_already_absent_snapshot() {
+        assert_cleanup_retries_absent_snapshot(
+            "journal2-rolledback",
+            AppBundleRenameStage::OldHostStopped,
+            AppTransactionState::RolledBack,
+        );
+    }
+
+    #[test]
+    fn journal2_boundary_between_journal_and_active_pointer_preserves_evidence() {
+        for (tag, stage, terminal) in [
+            (
+                "journal2-pointer-committed",
+                AppBundleRenameStage::Committed,
+                AppTransactionState::Committed,
+            ),
+            (
+                "journal2-pointer-rollback",
+                AppBundleRenameStage::OldHostStopped,
+                AppTransactionState::RolledBack,
+            ),
+        ] {
+            let s = seed_crashed_update(tag, stage, true);
+            let (p, ops) = (&s.env.paths, &s.fresh_ops);
+            let parent = app_transactions_dir(p);
+            let snapshot = parent.join(tx_snapshot_dir_name(&s.tx_id));
+            let old_ptr = fs::read(parent.join(ACTIVE_APP_TX_FILE)).unwrap();
+            ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalBeforePointer);
+            let err =
+                recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops).unwrap_err();
+            assert!(err.contains("TerminalBeforePointer"), "{err}");
+            assert_eq!(fs::read(parent.join(ACTIVE_APP_TX_FILE)).unwrap(), old_ptr);
+            let j = read_active_app_transaction(p).unwrap().unwrap();
+            assert_eq!(j.transaction_id, s.tx_id);
+            assert_eq!(j.state, terminal);
+            assert!(snapshot.is_dir());
+            ops.state.lock().unwrap().fail_at = None;
+            let boots = ops.state.lock().unwrap().bootstrap_calls.len();
+            assert_eq!(
+                recover_unfinished_app_transaction_if_needed(p, &s.env.lease, ops).unwrap(),
+                AppTxRecoveryOutcome::Clean
+            );
+            assert!(!snapshot.exists());
+            assert_eq!(ops.state.lock().unwrap().bootstrap_calls.len(), boots);
+        }
+    }
+
+    fn monitor_preflight(e: &TestEnv, mode: &'static str) {
+        let writer = rusqlite::Connection::open(e.paths.config_dir.join("state.db")).unwrap();
+        writer
+            .execute("CREATE TABLE h3_external_ack(id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        *e.ops.preflight_probe.lock().unwrap() = Some((mode, writer));
+    }
+
+    fn verify_ack(e: &TestEnv, before: usize) {
+        assert_eq!(e.ops.state.lock().unwrap().stop_calls.len(), before);
+        let reader = rusqlite::Connection::open(e.paths.config_dir.join("state.db")).unwrap();
+        let count: i64 = reader
+            .query_row(
+                "SELECT count(*) FROM h3_external_ack WHERE id=42",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "preflight lost an acknowledged unrelated commit");
+        assert_eq!(
+            reader
+                .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn live_ledger_update_refusal_retains_external_commit() {
+        let e = setup_active_app_env("ack-update-refusal");
+        monitor_preflight(&e, "update-reject");
+        let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(
+            err.contains("injected refusal after external commit"),
+            "{err}"
+        );
+        verify_ack(&e, 0);
+    }
+
+    #[test]
+    fn live_ledger_update_noop_retains_external_commit() {
+        let e = setup_active_app_env("ack-update-noop");
+        monitor_preflight(&e, "update-noop");
+        let result = run_app_bundle_update(
+            &e.paths,
+            &e.lease,
+            &e.root.join("source-a"),
+            "1.5.0",
+            &e.ops,
+        )
+        .unwrap();
+        assert_eq!(result["unchanged"], true);
+        verify_ack(&e, 0);
+    }
+
+    #[test]
+    fn live_ledger_update_signature_refusal_retains_external_commit() {
+        let e = setup_active_app_env("ack-update-sig");
+        monitor_preflight(&e, "verify-reject");
+        let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(
+            err.contains("injected refusal after external commit"),
+            "{err}"
+        );
+        verify_ack(&e, 0);
+    }
+
+    #[test]
+    fn live_ledger_rollback_signature_refusal_retains_external_commit() {
+        let e = setup_active_app_env("ack-rollback-sig");
+        run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+        let before = e.ops.state.lock().unwrap().stop_calls.len();
+        monitor_preflight(&e, "verify-reject");
+        let err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+        assert!(
+            err.contains("injected refusal after external commit"),
+            "{err}"
+        );
+        verify_ack(&e, before);
+    }
+
+    #[test]
+    fn live_ledger_preflight_opens_only_existing_schema_without_migration() {
+        let parent = isolated_root("preflight-no-migrate");
+        let _cleanup = RootCleanup(parent.clone());
+        let dir = parent.join("state");
+        assert!(StateStore::open_existing_for_service_preflight(&dir).is_err());
+        assert!(!dir.exists());
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        assert!(StateStore::open_existing_for_service_preflight(&dir).is_err());
+        assert!(!db.exists());
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute("CREATE TABLE legacy_marker (id INTEGER)", [])
+            .unwrap();
+        drop(writer);
+        let before = fs::read(&db).unwrap();
+        let reader = StateStore::open_existing_for_service_preflight(&dir).unwrap();
+        assert!(reader.active_runtime_generation().is_err());
+        assert!(
+            reader
+                .execute("CREATE TABLE forbidden(id INTEGER)")
+                .is_err()
+        );
+        drop(reader);
+        assert_eq!(fs::read(&db).unwrap(), before);
     }
 }
