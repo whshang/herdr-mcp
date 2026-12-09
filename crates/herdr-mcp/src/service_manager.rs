@@ -395,7 +395,8 @@ pub(crate) fn installed_service_layout(
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    activate_host_update, activate_staged_host_app_update, run_host_migrate, stage_host_app_update,
+    HostStartRecoveryAction, activate_host_update, activate_staged_host_app_update,
+    recover_app_transaction_on_host_start, run_host_migrate, stage_host_app_update,
 };
 
 #[cfg(target_os = "macos")]

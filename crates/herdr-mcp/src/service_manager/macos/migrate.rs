@@ -961,6 +961,11 @@ pub(super) fn execute_host_migration(
     inject: Option<FailureCheckpoint>,
 ) -> Result<ExitCode, String> {
     let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+    app_tx::recover_unfinished_app_transaction_if_needed(
+        paths,
+        &lease,
+        &app_tx::RealAppTransactionOps,
+    )?;
     crate::qualification::ensure_generation_change_allowed_in(
         &paths.config_dir,
         &crate::qualification::generation_trigger("host_migrate"),
@@ -2028,6 +2033,11 @@ pub(super) fn execute_reverse_migration(
     inject: Option<FailureCheckpoint>,
 ) -> Result<ExitCode, String> {
     let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+    app_tx::recover_unfinished_app_transaction_if_needed(
+        paths,
+        &lease,
+        &app_tx::RealAppTransactionOps,
+    )?;
     crate::qualification::ensure_generation_change_allowed_in(
         &paths.config_dir,
         &crate::qualification::generation_trigger("host_reverse_migration"),

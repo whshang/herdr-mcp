@@ -439,6 +439,14 @@ where
         .map(|executable| crate::link::daemon::managed_host_generation(&executable))
         .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
 
+    #[cfg(target_os = "macos")]
+    match crate::service_manager::recover_app_transaction_on_host_start()? {
+        crate::service_manager::HostStartRecoveryAction::Proceed => {}
+        crate::service_manager::HostStartRecoveryAction::HandedOffToService => {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
     let prepared =
         mcp_http::prepare_candidate_server(port, runtime_backend, Some(host_status.clone()))
             .await?;

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod app_tx;
 mod migrate;
-pub(crate) use app_tx::StagedHostAppUpdate;
+pub(crate) use app_tx::{HostStartRecoveryAction, StagedHostAppUpdate};
 pub(crate) use migrate::run_host_migrate;
 
 #[cfg(test)]
@@ -241,6 +241,13 @@ fn run_with_optional_mutation_lock(
             None
         };
     let mutation_lock = external_mutation_lock.or(owned_mutation_lock.as_ref());
+    if let Some(lease) = mutation_lock {
+        app_tx::recover_unfinished_app_transaction_if_needed(
+            &paths,
+            lease,
+            &app_tx::RealAppTransactionOps,
+        )?;
+    }
     let result = match command {
         ServiceCommand::Install { adopt_node } => install_with_post_commit(
             &paths,
@@ -298,6 +305,11 @@ fn install_with_post_commit(
     adopt_node: bool,
     mutation_lock: &ServiceMutationLease,
 ) -> Result<Value, String> {
+    app_tx::recover_unfinished_app_transaction_if_needed(
+        paths,
+        mutation_lock,
+        &app_tx::RealAppTransactionOps,
+    )?;
     let trigger = crate::qualification::generation_trigger("service_install");
     crate::qualification::ensure_generation_change_allowed_in(&paths.config_dir, &trigger)?;
     crate::update_scheduler::preflight_service_install_fence()?;
@@ -437,6 +449,25 @@ impl ServicePaths {
         let herdr_socket = runtime
             .herdr_socket
             .ok_or_else(|| "service manager requires a Herdr Unix socket path".to_owned())?;
+        Ok(Self::for_values(
+            runtime.instance,
+            home,
+            runtime.config_dir,
+            source_binary.clone(),
+            source_binary,
+            herdr_socket,
+        ))
+    }
+
+    fn discover_for_app_recovery() -> Result<Self, String> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "cannot determine user home directory".to_owned())?;
+        let runtime = RuntimePaths::discover()?;
+        let source_binary = resolved_current_executable()?;
+        let herdr_socket = runtime
+            .herdr_socket
+            .unwrap_or_else(|| runtime.config_dir.join("herdr.sock"));
         Ok(Self::for_values(
             runtime.instance,
             home,
@@ -1564,6 +1595,21 @@ fn install(
     )
 }
 
+pub(crate) fn recover_app_transaction_on_host_start() -> Result<HostStartRecoveryAction, String> {
+    let runtime = RuntimePaths::discover()?;
+    if !app_tx::has_active_app_transaction_file(&runtime.config_dir) {
+        return Ok(HostStartRecoveryAction::Proceed);
+    }
+    let paths = ServicePaths::discover_for_app_recovery()?;
+    let env_gen = env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
+    app_tx::recover_app_transaction_on_host_start_in(
+        &paths,
+        &app_tx::RealAppTransactionOps,
+        u64::from(std::process::id()),
+        env_gen.as_deref(),
+    )
+}
+
 pub(crate) fn stage_host_app_update(
     payload: &Path,
     version: &str,
@@ -1618,6 +1664,11 @@ pub(crate) fn activate_host_update(
         return Err("host updates require an independent process".to_owned());
     }
     let mut paths = ServicePaths::discover()?;
+    app_tx::recover_unfinished_app_transaction_if_needed(
+        &paths,
+        mutation_lock,
+        &app_tx::RealAppTransactionOps,
+    )?;
     paths.source_binary = payload.to_path_buf();
     crate::qualification::ensure_generation_change_allowed_in(
         &paths.config_dir,
@@ -2379,8 +2430,10 @@ where
         ServiceKind::Node => "node",
         ServiceKind::Other => "other",
     };
-    Ok(json!({
-        "ok": descriptor.kind == ServiceKind::Rust && loaded && health,
+    let app_transaction = app_tx::inspect_app_transaction_status(paths);
+    let ok = descriptor.kind == ServiceKind::Rust && loaded && health && app_transaction.is_none();
+    let mut payload = json!({
+        "ok": ok,
         "label": paths.service_label,
         "implementation": implementation,
         "layout": descriptor.layout.map(ServiceLayout::as_str),
@@ -2395,7 +2448,13 @@ where
         "health_watchdog_label": paths.health_watchdog_label,
         "health_watchdog_present": paths.health_watchdog_plist.exists(),
         "health_watchdog_loaded": health_watchdog_loaded(),
-    }))
+    });
+    if let Some(app_transaction) = app_transaction
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("app_transaction".to_owned(), app_transaction);
+    }
+    Ok(payload)
 }
 
 fn start(paths: &ServicePaths) -> Result<Value, String> {

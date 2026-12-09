@@ -21,6 +21,14 @@ const APP_TRANSACTIONS_DIR: &str = "app-transactions";
 const ACTIVE_APP_TX_FILE: &str = "active.json";
 const APP_METADATA_SCHEMA_VERSION: u32 = 1;
 const MAX_APP_JSON_BYTES: usize = 64 * 1024;
+const MAX_LEDGER_FILE_BYTES: usize = 256 * 1024 * 1024;
+const STATE_LEDGER_FILES: [&str; 4] = [
+    "state.db",
+    "state.db-wal",
+    "state.db-shm",
+    "state.db-journal",
+];
+const RECOVERY_FAILED_NEXT_STEP: &str = "inspect 'herdr-mcp service status', verify ~/Applications/Herdr MCP.app, launchd plist, runtime/current, and state.db, or repair from an independent terminal before retrying";
 
 fn now_ms_u64() -> u64 {
     crate::tcc_auth::unix_now_ms()
@@ -70,6 +78,33 @@ pub(super) enum AppTransactionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LedgerFileSnapshotMeta {
+    pub file_name: String,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AppTransactionRecoveryContext {
+    pub snapshot_dir: String,
+    pub previous_current_target: String,
+    pub previous_was_loaded: bool,
+    pub new_was_loaded: bool,
+    pub plist_snapshot_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_plist_snapshot_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_snapshot_sha256: Option<String>,
+    pub ledger_files: Vec<LedgerFileSnapshotMeta>,
+    pub new_executable_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_backup_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AppTransactionJournal {
     pub schema_version: u32,
     pub transaction_id: String,
@@ -79,10 +114,34 @@ pub(super) struct AppTransactionJournal {
     pub from_layout: String,
     pub to_layout: String,
     pub app_bundle: AppBundleJournalState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<AppTransactionRecoveryContext>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AppTxRecoveryOutcome {
+    Clean,
+    RestoredOld {
+        transaction_id: String,
+        restored_generation: Option<String>,
+    },
+    CompletedForward {
+        transaction_id: String,
+        active_generation: String,
+    },
+}
+
+/// Action returned by startup app-transaction crash recovery in `host run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostStartRecoveryAction {
+    Proceed,
+    HandedOffToService,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,19 +592,396 @@ fn write_app_transaction_journal(
     atomic_write_fsynced(&tx_dir.join(ACTIVE_APP_TX_FILE), &ptr_bytes, 0o600)
 }
 
-fn ensure_no_blocked_app_transaction(paths: &ServicePaths) -> Result<(), String> {
-    if let Some(active) = read_active_app_transaction(paths)?
-        && !matches!(
-            active.state,
-            AppTransactionState::Committed | AppTransactionState::RolledBack
-        )
-    {
+type StateLedgerSnapshot = Vec<(String, Option<Vec<u8>>)>;
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn capture_state_ledger_in_memory(config_dir: &Path) -> Result<StateLedgerSnapshot, String> {
+    let mut captured = Vec::with_capacity(STATE_LEDGER_FILES.len());
+    for name in STATE_LEDGER_FILES {
+        let path = config_dir.join(name);
+        let bytes = read_optional_bounded(&path, MAX_LEDGER_FILE_BYTES)?;
+        captured.push((name.to_owned(), bytes));
+    }
+    Ok(captured)
+}
+
+fn restore_state_ledger_in_memory(
+    config_dir: &Path,
+    snapshot: &[(String, Option<Vec<u8>>)],
+) -> Result<(), String> {
+    for (name, bytes) in snapshot {
+        let path = config_dir.join(name);
+        match bytes {
+            Some(data) => atomic_write_fsynced(&path, data, 0o600)?,
+            None => remove_regular_file(&path)?,
+        }
+    }
+    sync_dir(config_dir)
+}
+
+fn validate_single_component_name(name: &str, label: &str) -> Result<(), String> {
+    let path = Path::new(name);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(component)), None) if component.to_str() == Some(name) => Ok(()),
+        _ => Err(format!("{label} must be a single path component: {name}")),
+    }
+}
+
+fn tx_snapshot_dir_name(tx_id: &str) -> String {
+    format!("{tx_id}.snapshot")
+}
+
+fn resolve_tx_snapshot_dir(
+    paths: &ServicePaths,
+    tx_id: &str,
+    dir_name: &str,
+) -> Result<PathBuf, String> {
+    if !valid_app_tx_id(tx_id) || dir_name != tx_snapshot_dir_name(tx_id) {
         return Err(format!(
-            "unresolved app bundle transaction {} in state {:?}; refusing new mutation",
-            active.transaction_id, active.state
+            "invalid app transaction snapshot directory name {dir_name:?} for {tx_id}"
         ));
     }
+    let tx_dir = app_transactions_dir(paths);
+    let tx_dir_meta = fs::symlink_metadata(&tx_dir).map_err(|error| {
+        format!(
+            "cannot inspect app transactions directory {}: {error}",
+            tx_dir.display()
+        )
+    })?;
+    if tx_dir_meta.file_type().is_symlink() || !tx_dir_meta.is_dir() {
+        return Err("app-transactions directory must not be a symlink".to_owned());
+    }
+    let snapshot_dir = tx_dir.join(dir_name);
+    let snap_meta = fs::symlink_metadata(&snapshot_dir).map_err(|error| {
+        format!(
+            "missing app transaction snapshot {}: {error}",
+            snapshot_dir.display()
+        )
+    })?;
+    if snap_meta.file_type().is_symlink() || !snap_meta.is_dir() {
+        return Err(format!(
+            "app transaction snapshot {} must be a real non-symlink directory",
+            snapshot_dir.display()
+        ));
+    }
+    Ok(snapshot_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_tx_snapshot(
+    paths: &ServicePaths,
+    tx_id: &str,
+    old_plist_bytes: &[u8],
+    new_plist_bytes: &[u8],
+    prev_marker_bytes: Option<&[u8]>,
+    previous_current_target: &Path,
+    previous_was_loaded: bool,
+    new_was_loaded: bool,
+    ledger_snapshot: &[(String, Option<Vec<u8>>)],
+    new_executable_sha256: &str,
+    rollback_id: Option<&str>,
+    server_backup_file: Option<&str>,
+) -> Result<AppTransactionRecoveryContext, String> {
+    if !valid_app_tx_id(tx_id) {
+        return Err(format!("invalid app transaction id {tx_id}"));
+    }
+    ensure_secure_dir(&paths.config_dir)?;
+    ensure_secure_dir(&paths.runtime_root)?;
+    let tx_dir = app_transactions_dir(paths);
+    ensure_secure_dir(&tx_dir)?;
+
+    let dir_name = tx_snapshot_dir_name(tx_id);
+    let snapshot_dir = tx_dir.join(&dir_name);
+    if fs::symlink_metadata(&snapshot_dir).is_ok() {
+        return Err(format!(
+            "app transaction snapshot directory already exists: {}",
+            snapshot_dir.display()
+        ));
+    }
+    let ledger_dir = snapshot_dir.join("ledger");
+    let build_res = (|| -> Result<AppTransactionRecoveryContext, String> {
+        ensure_secure_dir(&snapshot_dir)?;
+        ensure_secure_dir(&ledger_dir)?;
+
+        atomic_write_fsynced(&snapshot_dir.join("plist.bak"), old_plist_bytes, 0o600)?;
+        atomic_write_fsynced(&snapshot_dir.join("new-plist.bak"), new_plist_bytes, 0o600)?;
+        let marker_snapshot_sha256 = match prev_marker_bytes {
+            Some(bytes) => {
+                atomic_write_fsynced(&snapshot_dir.join("app-layout.json.bak"), bytes, 0o600)?;
+                Some(sha256_bytes(bytes))
+            }
+            None => None,
+        };
+
+        let mut ledger_files = Vec::with_capacity(ledger_snapshot.len());
+        for (file_name, bytes) in ledger_snapshot {
+            validate_single_component_name(file_name, "ledger snapshot file")?;
+            let meta = match bytes {
+                Some(data) => {
+                    atomic_write_fsynced(&ledger_dir.join(file_name), data, 0o600)?;
+                    LedgerFileSnapshotMeta {
+                        file_name: file_name.clone(),
+                        present: true,
+                        sha256: Some(sha256_bytes(data)),
+                    }
+                }
+                None => LedgerFileSnapshotMeta {
+                    file_name: file_name.clone(),
+                    present: false,
+                    sha256: None,
+                },
+            };
+            ledger_files.push(meta);
+        }
+
+        sync_dir(&ledger_dir)?;
+        sync_dir(&snapshot_dir)?;
+        sync_dir(&tx_dir)?;
+
+        Ok(AppTransactionRecoveryContext {
+            snapshot_dir: dir_name.clone(),
+            previous_current_target: previous_current_target.to_string_lossy().into_owned(),
+            previous_was_loaded,
+            new_was_loaded,
+            plist_snapshot_sha256: sha256_bytes(old_plist_bytes),
+            new_plist_snapshot_sha256: Some(sha256_bytes(new_plist_bytes)),
+            marker_snapshot_sha256,
+            ledger_files,
+            new_executable_sha256: new_executable_sha256.to_owned(),
+            rollback_id: rollback_id.map(str::to_owned),
+            server_backup_file: server_backup_file.map(str::to_owned),
+        })
+    })();
+    if build_res.is_err() {
+        let _ = fs::remove_dir_all(&snapshot_dir);
+    }
+    build_res
+}
+
+fn validate_ledger_snapshot_metas(
+    snapshot_dir: &Path,
+    expected_files: &[LedgerFileSnapshotMeta],
+) -> Result<StateLedgerSnapshot, String> {
+    if expected_files.len() != STATE_LEDGER_FILES.len() {
+        return Err("state ledger snapshot metadata has unexpected entry count".to_owned());
+    }
+    let ledger_dir = snapshot_dir.join("ledger");
+    let ledger_meta = fs::symlink_metadata(&ledger_dir).map_err(|error| {
+        format!(
+            "state ledger snapshot directory {} missing: {error}",
+            ledger_dir.display()
+        )
+    })?;
+    if ledger_meta.file_type().is_symlink() || !ledger_meta.is_dir() {
+        return Err("state ledger snapshot directory must not be a symlink".to_owned());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut loaded = Vec::with_capacity(expected_files.len());
+    for entry in expected_files {
+        if !STATE_LEDGER_FILES.contains(&entry.file_name.as_str())
+            || !seen.insert(entry.file_name.as_str())
+        {
+            return Err(format!(
+                "unexpected or duplicate state ledger snapshot entry {:?}",
+                entry.file_name
+            ));
+        }
+        if entry.present {
+            let expected_sha = entry.sha256.as_deref().ok_or_else(|| {
+                format!(
+                    "state ledger snapshot {} marked present without sha256",
+                    entry.file_name
+                )
+            })?;
+            let snap_file = ledger_dir.join(&entry.file_name);
+            let bytes =
+                read_optional_bounded(&snap_file, MAX_LEDGER_FILE_BYTES)?.ok_or_else(|| {
+                    format!("missing state ledger snapshot file {}", snap_file.display())
+                })?;
+            if sha256_bytes(&bytes) != expected_sha {
+                return Err(format!(
+                    "state ledger snapshot {} sha256 mismatch",
+                    entry.file_name
+                ));
+            }
+            loaded.push((entry.file_name.clone(), Some(bytes)));
+        } else {
+            if entry.sha256.is_some() {
+                return Err(format!(
+                    "state ledger snapshot {} marked absent with sha256",
+                    entry.file_name
+                ));
+            }
+            loaded.push((entry.file_name.clone(), None));
+        }
+    }
+    Ok(loaded)
+}
+
+fn restore_state_ledger_from_snapshot(
+    paths: &ServicePaths,
+    snapshot_dir: &Path,
+    expected_files: &[LedgerFileSnapshotMeta],
+) -> Result<(), String> {
+    let loaded = validate_ledger_snapshot_metas(snapshot_dir, expected_files)?;
+    restore_state_ledger_in_memory(&paths.config_dir, &loaded)?;
+
+    // Post-verify every file matches exact presence and byte digest.
+    for (meta, (name, _)) in expected_files.iter().zip(loaded.iter()) {
+        let dest = paths.config_dir.join(name);
+        let actual = read_optional_bounded(&dest, MAX_LEDGER_FILE_BYTES)?;
+        match (meta.present, meta.sha256.as_deref(), actual) {
+            (true, Some(expected_sha), Some(bytes)) if sha256_bytes(&bytes) == expected_sha => {}
+            (false, None, None) => {}
+            _ => {
+                return Err(format!(
+                    "restored state ledger file {} failed post-restore byte verification",
+                    dest.display()
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+fn cleanup_tx_snapshot_dir(paths: &ServicePaths, tx_id: &str, dir_name: &str) {
+    if valid_app_tx_id(tx_id) && dir_name == tx_snapshot_dir_name(tx_id) {
+        let snapshot_dir = app_transactions_dir(paths).join(dir_name);
+        if fs::symlink_metadata(&snapshot_dir).is_ok() {
+            let _ = fs::remove_dir_all(&snapshot_dir);
+            let _ = sync_dir(&app_transactions_dir(paths));
+        }
+    }
+}
+
+pub(super) fn has_active_app_transaction_file(config_dir: &Path) -> bool {
+    let tx_dir = config_dir.join("runtime").join(APP_TRANSACTIONS_DIR);
+    match fs::symlink_metadata(&tx_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return true,
+    }
+    !matches!(
+        fs::symlink_metadata(tx_dir.join(ACTIVE_APP_TX_FILE)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn format_recovery_blocked_error(
+    status: &str,
+    tx_id: Option<&str>,
+    stage: Option<AppBundleRenameStage>,
+    detail: &str,
+    next_step: &str,
+) -> String {
+    let mut msg = format!("app bundle transaction blocked (status={status}");
+    if let Some(tx_id) = tx_id {
+        msg.push_str(&format!(", transaction_id={tx_id}"));
+    }
+    if let Some(stage) = stage {
+        msg.push_str(&format!(", rename_stage={stage:?}"));
+    }
+    msg.push_str(&format!("): {detail}; next_step={next_step}"));
+    msg
+}
+
+fn ensure_no_blocked_app_transaction(paths: &ServicePaths) -> Result<(), String> {
+    match read_active_app_transaction(paths) {
+        Ok(None) => Ok(()),
+        Ok(Some(active)) => match active.state {
+            AppTransactionState::Committed if active.cutover_committed => Ok(()),
+            AppTransactionState::RolledBack if !active.cutover_committed => Ok(()),
+            AppTransactionState::Committed | AppTransactionState::RolledBack => {
+                Err(format_recovery_blocked_error(
+                    "journal_corrupt",
+                    Some(&active.transaction_id),
+                    Some(active.app_bundle.rename_stage),
+                    "contradictory terminal transaction state and cutover_committed flag",
+                    RECOVERY_FAILED_NEXT_STEP,
+                ))
+            }
+            AppTransactionState::RecoveryFailed => Err(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&active.transaction_id),
+                Some(active.app_bundle.rename_stage),
+                active.detail.as_deref().unwrap_or("prior recovery failed"),
+                active
+                    .next_step
+                    .as_deref()
+                    .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+            )),
+            _ => Err(format_recovery_blocked_error(
+                "unfinished_transaction",
+                Some(&active.transaction_id),
+                Some(active.app_bundle.rename_stage),
+                active
+                    .detail
+                    .as_deref()
+                    .unwrap_or("unfinished app bundle transaction on disk"),
+                "run 'herdr-mcp service restart' (or another service mutation) from an independent terminal to complete crash recovery",
+            )),
+        },
+        Err(error) => Err(format_recovery_blocked_error(
+            "journal_corrupt",
+            None,
+            None,
+            &error,
+            RECOVERY_FAILED_NEXT_STEP,
+        )),
+    }
+}
+
+/// Read-only inspection of `active.json` for `service status`.
+pub(super) fn inspect_app_transaction_status(paths: &ServicePaths) -> Option<Value> {
+    match read_active_app_transaction(paths) {
+        Ok(None) => None,
+        Ok(Some(active)) => match active.state {
+            AppTransactionState::Committed if active.cutover_committed => None,
+            AppTransactionState::RolledBack if !active.cutover_committed => None,
+            AppTransactionState::RecoveryFailed => Some(json!({
+                "status": "recovery_failed",
+                "transaction_id": active.transaction_id,
+                "kind": active.kind,
+                "rename_stage": active.app_bundle.rename_stage,
+                "cutover_committed": active.cutover_committed,
+                "detail": active.detail,
+                "next_step": active.next_step.unwrap_or_else(|| RECOVERY_FAILED_NEXT_STEP.to_owned()),
+            })),
+            AppTransactionState::Committed | AppTransactionState::RolledBack => Some(json!({
+                "status": "journal_corrupt",
+                "transaction_id": active.transaction_id,
+                "kind": active.kind,
+                "rename_stage": active.app_bundle.rename_stage,
+                "cutover_committed": active.cutover_committed,
+                "detail": "contradictory terminal state and cutover_committed flag",
+                "next_step": RECOVERY_FAILED_NEXT_STEP,
+            })),
+            _ => Some(json!({
+                "status": if active.cutover_committed { "unfinished_post_commit" } else { "unfinished_pre_commit" },
+                "transaction_id": active.transaction_id,
+                "kind": active.kind,
+                "state": active.state,
+                "rename_stage": active.app_bundle.rename_stage,
+                "cutover_committed": active.cutover_committed,
+                "detail": active.detail,
+                "next_step": active.next_step.unwrap_or_else(|| {
+                    "run 'herdr-mcp service restart' from an independent terminal to complete crash recovery".to_owned()
+                }),
+            })),
+        },
+        Err(error) => Some(json!({
+            "status": "journal_corrupt",
+            "detail": error,
+            "next_step": RECOVERY_FAILED_NEXT_STEP,
+        })),
+    }
 }
 
 /// Return any generation IDs referenced by an uncommitted/failed app bundle
@@ -704,6 +1140,7 @@ pub(super) fn stage_app_bundle_update(
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<StagedHostAppUpdate, String> {
+    ensure_no_blocked_app_transaction(paths)?;
     ensure_applications_dir(paths)?;
     let expected_identity = ops.expected_identity(&paths.config_dir)?;
     let tx_id = new_app_tx_id()?;
@@ -845,7 +1282,816 @@ struct PreparedAppUpdate {
     new_plist: Vec<u8>,
     rollback_id: String,
     tx_id: String,
-    prev_marker_bytes: Option<Vec<u8>>,
+    recovery: AppTransactionRecoveryContext,
+}
+
+fn verify_stable_app_absence_or_reject(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(format!(
+            "stable app bundle {} still exists after pre-commit cleanup",
+            path.display()
+        )),
+        Err(error) => Err(format!(
+            "cannot inspect stable app bundle {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn restore_bundle_state_for_pre_commit(
+    paths: &ServicePaths,
+    journal: &AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+    was_in_progress: bool,
+) -> Result<(), String> {
+    let stable_meta = fs::symlink_metadata(&paths.stable_app_bundle);
+    if let Ok(meta) = &stable_meta
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err("stable app bundle must be a real non-symlink directory".to_owned());
+    }
+    let stable_exists = match &stable_meta {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect stable app bundle {}: {error}",
+                paths.stable_app_bundle.display()
+            ));
+        }
+    };
+
+    let expected_backup = sibling_backup_path(paths, &journal.transaction_id);
+    if let Some(recorded_backup) = journal.app_bundle.backup_path.as_deref()
+        && recorded_backup != expected_backup.to_string_lossy().as_ref()
+    {
+        return Err(format!(
+            "journal backup_path {recorded_backup} does not match expected sibling backup"
+        ));
+    }
+    let backup_meta = fs::symlink_metadata(&expected_backup);
+    if let Ok(meta) = &backup_meta
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err("sibling backup app bundle must be a real non-symlink directory".to_owned());
+    }
+    let backup_exists = match &backup_meta {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect sibling backup {}: {error}",
+                expected_backup.display()
+            ));
+        }
+    };
+
+    let expected_staging = sibling_staging_path(paths, &journal.transaction_id);
+    if let Some(recorded_staging) = journal.app_bundle.staging_path.as_deref()
+        && recorded_staging != expected_staging.to_string_lossy().as_ref()
+    {
+        return Err(format!(
+            "journal staging_path {recorded_staging} does not match expected sibling staging"
+        ));
+    }
+    let staging_exists = match fs::symlink_metadata(&expected_staging) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "sibling staging app bundle must be a real non-symlink directory".to_owned(),
+                );
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect sibling staging {}: {error}",
+                expected_staging.display()
+            ));
+        }
+    };
+
+    if was_in_progress {
+        match journal.app_bundle.rename_stage {
+            AppBundleRenameStage::Staged | AppBundleRenameStage::OldHostStopped => {
+                if backup_exists {
+                    return Err(format!(
+                        "unexpected sibling backup {} present at stage {:?}",
+                        expected_backup.display(),
+                        journal.app_bundle.rename_stage
+                    ));
+                }
+            }
+            AppBundleRenameStage::PlistAndCurrentUpdated | AppBundleRenameStage::Bootstrapped => {
+                if !stable_exists {
+                    return Err(format!(
+                        "stable app bundle {} missing at stage {:?}",
+                        paths.stable_app_bundle.display(),
+                        journal.app_bundle.rename_stage
+                    ));
+                }
+                if journal.app_bundle.old_bundle_sha256.is_some() && !backup_exists {
+                    return Err(format!(
+                        "sibling backup {} missing at stage {:?}",
+                        expected_backup.display(),
+                        journal.app_bundle.rename_stage
+                    ));
+                }
+            }
+            AppBundleRenameStage::OldMovedToBackup
+            | AppBundleRenameStage::NewMovedToStable
+            | AppBundleRenameStage::Committed
+            | AppBundleRenameStage::RestoredOld => {}
+        }
+    }
+
+    match journal.app_bundle.old_bundle_sha256.as_deref() {
+        Some(expected_old_hash) => {
+            if stable_exists && !backup_exists {
+                let stable_hash = bundle_manifest_sha256(&paths.stable_app_bundle)?;
+                if stable_hash != expected_old_hash {
+                    return Err(
+                        "stable app bundle manifest hash does not match previous generation"
+                            .to_owned(),
+                    );
+                }
+            } else if stable_exists && backup_exists {
+                let stable_hash = bundle_manifest_sha256(&paths.stable_app_bundle)?;
+                if stable_hash != journal.app_bundle.new_bundle_sha256 {
+                    return Err(
+                        "stable app bundle hash matches neither old nor candidate generation"
+                            .to_owned(),
+                    );
+                }
+                let backup_hash = bundle_manifest_sha256(&expected_backup)?;
+                if backup_hash != expected_old_hash {
+                    return Err(
+                        "backup app bundle manifest hash does not match previous generation"
+                            .to_owned(),
+                    );
+                }
+                if staging_exists {
+                    return Err(format!(
+                        "ambiguous bundle state: stable, backup, and staging {} all exist",
+                        expected_staging.display()
+                    ));
+                }
+                ops.rename_path(&paths.stable_app_bundle, &expected_staging)?;
+                sync_dir(&paths.applications_dir)?;
+                ops.rename_path(&expected_backup, &paths.stable_app_bundle)?;
+                sync_dir(&paths.applications_dir)?;
+            } else if !stable_exists && backup_exists {
+                let backup_hash = bundle_manifest_sha256(&expected_backup)?;
+                if backup_hash != expected_old_hash {
+                    return Err(
+                        "backup app bundle manifest hash does not match previous generation"
+                            .to_owned(),
+                    );
+                }
+                ops.rename_path(&expected_backup, &paths.stable_app_bundle)?;
+                sync_dir(&paths.applications_dir)?;
+            } else {
+                return Err(
+                    "neither stable app bundle nor sibling backup exists to restore old generation"
+                        .to_owned(),
+                );
+            }
+
+            let restored_hash = bundle_manifest_sha256(&paths.stable_app_bundle)?;
+            if restored_hash != expected_old_hash {
+                return Err(
+                    "restored stable app bundle manifest hash does not match previous generation"
+                        .to_owned(),
+                );
+            }
+        }
+        None => {
+            if backup_exists {
+                return Err(format!(
+                    "unexpected backup bundle {} present when prior layout had no stable app",
+                    expected_backup.display()
+                ));
+            }
+            if stable_exists {
+                let stable_hash = bundle_manifest_sha256(&paths.stable_app_bundle)?;
+                if stable_hash != journal.app_bundle.new_bundle_sha256 {
+                    return Err(
+                        "stable app bundle present under prior bare layout does not match candidate"
+                            .to_owned(),
+                    );
+                }
+                if !staging_exists {
+                    ops.rename_path(&paths.stable_app_bundle, &expected_staging)?;
+                } else {
+                    fs::remove_dir_all(&paths.stable_app_bundle).map_err(|error| {
+                        format!(
+                            "cannot remove uncommitted stable app {}: {error}",
+                            paths.stable_app_bundle.display()
+                        )
+                    })?;
+                }
+                sync_dir(&paths.applications_dir)?;
+            }
+            verify_stable_app_absence_or_reject(&paths.stable_app_bundle)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_pre_commit_from_journal(
+    paths: &ServicePaths,
+    journal: &mut AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+    reason: &str,
+    self_host_running_old: bool,
+) -> Result<AppTxRecoveryOutcome, String> {
+    if journal.cutover_committed
+        || journal.app_bundle.rename_stage == AppBundleRenameStage::Committed
+    {
+        return Err("refusing pre-commit recovery on committed app transaction".to_owned());
+    }
+    let was_in_progress = journal.state != AppTransactionState::RollingBack;
+    journal.state = AppTransactionState::RollingBack;
+    journal.updated_at_ms = now_ms_u64();
+    journal.detail = Some(format!("pre-commit recovery started: {reason}"));
+    journal.next_step = None;
+    let _ = write_app_transaction_journal(paths, journal);
+
+    let recovery_result = (|| -> Result<Option<String>, String> {
+        ensure_applications_dir(paths)?;
+        if journal.app_bundle.app_path != paths.stable_app_bundle.to_string_lossy().as_ref() {
+            return Err(format!(
+                "journal app_path {} does not match expected {}",
+                journal.app_bundle.app_path,
+                paths.stable_app_bundle.display()
+            ));
+        }
+        let recovery = journal
+            .recovery
+            .as_ref()
+            .ok_or_else(|| "app transaction journal missing durable recovery context".to_owned())?
+            .clone();
+        let snapshot_dir =
+            resolve_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir)?;
+
+        let old_plist_bytes =
+            read_optional_bounded(&snapshot_dir.join("plist.bak"), 256 * 1024)?
+                .ok_or_else(|| "app transaction snapshot plist.bak is missing".to_owned())?;
+        if sha256_bytes(&old_plist_bytes) != recovery.plist_snapshot_sha256 {
+            return Err("app transaction snapshot plist.bak sha256 mismatch".to_owned());
+        }
+        let old_generation_id = journal
+            .app_bundle
+            .old_generation_id
+            .as_deref()
+            .ok_or_else(|| "journal missing old_generation_id".to_owned())?;
+
+        let old_marker_bytes = match recovery.marker_snapshot_sha256.as_deref() {
+            Some(expected_marker_sha) => {
+                let bytes = read_optional_bounded(
+                    &snapshot_dir.join("app-layout.json.bak"),
+                    MAX_APP_JSON_BYTES,
+                )?
+                .ok_or_else(|| "snapshot app-layout.json.bak is missing".to_owned())?;
+                if sha256_bytes(&bytes) != expected_marker_sha {
+                    return Err("snapshot app-layout.json.bak sha256 mismatch".to_owned());
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+
+        let previous_current = PathBuf::from(&recovery.previous_current_target);
+        if !is_owned_generation_target(&previous_current)
+            || generation_id_from_target(&previous_current) != Some(old_generation_id)
+        {
+            return Err(
+                "snapshot previous_current_target is invalid for old_generation_id".to_owned(),
+            );
+        }
+
+        // Pre-validate all ledger snapshot files before modifying live disk state.
+        let _ = validate_ledger_snapshot_metas(&snapshot_dir, &recovery.ledger_files)?;
+
+        if !self_host_running_old {
+            match ops.label_loaded_state(&paths.service_label) {
+                Some(true) => {
+                    let pid = ops.service_pid(&paths.service_label);
+                    ops.stop_and_prove_exit(&paths.service_label, pid)?;
+                }
+                Some(false) => {}
+                None => {
+                    return Err(format!(
+                        "cannot determine launchd state for {} during pre-commit recovery",
+                        paths.service_label
+                    ));
+                }
+            }
+        }
+
+        restore_bundle_state_for_pre_commit(paths, journal, ops, was_in_progress)?;
+        // Validate old_descriptor after bundle restoration because `describe_service`
+        // requires the stable app bundle to exist on disk for `SingleHostAppV1`.
+        let old_descriptor = describe_service(Some(&old_plist_bytes), paths)?;
+        if old_descriptor.kind != ServiceKind::Rust
+            || old_descriptor.layout.map(ServiceLayout::as_str)
+                != Some(journal.from_layout.as_str())
+        {
+            return Err("snapshot plist.bak layout disagrees with journal from_layout".to_owned());
+        }
+        if old_descriptor
+            .env
+            .get("HERDR_MCP_RUNTIME_GENERATION")
+            .map(String::as_str)
+            != Some(old_generation_id)
+        {
+            return Err(
+                "snapshot plist.bak generation disagrees with old_generation_id".to_owned(),
+            );
+        }
+        atomic_write_fsynced(&paths.plist, &old_plist_bytes, 0o600)?;
+        restore_current(paths, Some(&previous_current))?;
+        restore_app_layout_marker_bytes(paths, old_marker_bytes.as_deref())?;
+        restore_state_ledger_from_snapshot(paths, &snapshot_dir, &recovery.ledger_files)?;
+
+        if recovery.previous_was_loaded && !self_host_running_old {
+            ops.bootstrap(&paths.plist, &paths.service_label)?;
+            ops.verify_running_host(
+                &old_descriptor,
+                paths.port,
+                &paths.service_label,
+                old_generation_id,
+            )?;
+        }
+
+        let staging_path = sibling_staging_path(paths, &journal.transaction_id);
+        if fs::symlink_metadata(&staging_path).is_ok() {
+            fs::remove_dir_all(&staging_path).map_err(|error| {
+                format!(
+                    "cannot remove leftover sibling staging {}: {error}",
+                    staging_path.display()
+                )
+            })?;
+            sync_dir(&paths.applications_dir)?;
+        }
+        if journal.kind == AppTransactionKind::Update
+            && let Some(backup_name) = recovery.server_backup_file.as_deref()
+        {
+            validate_single_component_name(backup_name, "server backup file")?;
+            remove_regular_file(&paths.backups_dir.join(backup_name))?;
+        }
+        cleanup_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir);
+        Ok(Some(old_generation_id.to_owned()))
+    })();
+
+    match recovery_result {
+        Ok(restored_generation) => {
+            journal.app_bundle.rename_stage = AppBundleRenameStage::RestoredOld;
+            journal.state = AppTransactionState::RolledBack;
+            journal.next_step = None;
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail = Some(format!("restored previous layout after: {reason}"));
+            write_app_transaction_journal(paths, journal)?;
+            Ok(AppTxRecoveryOutcome::RestoredOld {
+                transaction_id: journal.transaction_id.clone(),
+                restored_generation,
+            })
+        }
+        Err(recovery_error) => {
+            journal.state = AppTransactionState::RecoveryFailed;
+            journal.next_step = Some(RECOVERY_FAILED_NEXT_STEP.to_owned());
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail = Some(format!(
+                "pre-commit recovery failed after ({reason}): {recovery_error}"
+            ));
+            let _ = write_app_transaction_journal(paths, journal);
+            Err(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                &format!("{reason}; recovery failed: {recovery_error}"),
+                RECOVERY_FAILED_NEXT_STEP,
+            ))
+        }
+    }
+}
+
+fn recover_post_commit_forward(
+    paths: &ServicePaths,
+    journal: &mut AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+    self_host_starting: bool,
+) -> Result<AppTxRecoveryOutcome, String> {
+    if !journal.cutover_committed {
+        return Err(
+            "refusing post-commit forward recovery on uncommitted app transaction".to_owned(),
+        );
+    }
+    let finish_result = (|| -> Result<(), String> {
+        ensure_applications_dir(paths)?;
+        let recovery = journal
+            .recovery
+            .as_ref()
+            .ok_or_else(|| "committed app transaction journal missing recovery context".to_owned())?
+            .clone();
+        let snapshot_dir =
+            resolve_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir)?;
+        let new_generation_id = journal.app_bundle.new_generation_id.clone();
+
+        let expected_identity = ops.expected_identity(&paths.config_dir)?;
+        if compare_requirements(
+            Some(&expected_identity.designated_requirement),
+            Some(&journal.app_bundle.signing_designated_requirement),
+        ) != IdentityContinuity::Same
+        {
+            return Err(
+                "configured signing identity disagrees with committed transaction identity"
+                    .to_owned(),
+            );
+        }
+
+        let verified_stable = ops.verify_bundle(
+            &paths.stable_app_bundle,
+            &expected_identity,
+            Some(&journal.app_bundle.new_bundle_sha256),
+            Some(&recovery.new_executable_sha256),
+        )?;
+
+        let archived_gen_dir = paths.generation_dir(&new_generation_id);
+        let gen_meta = fs::symlink_metadata(&archived_gen_dir).map_err(|error| {
+            format!(
+                "committed generation archive {} missing: {error}",
+                archived_gen_dir.display()
+            )
+        })?;
+        if gen_meta.file_type().is_symlink() || !gen_meta.is_dir() {
+            return Err("committed generation archive must be a real directory".to_owned());
+        }
+
+        let plist_valid = read_optional_bounded(&paths.plist, 256 * 1024)?
+            .and_then(|bytes| {
+                describe_service(Some(&bytes), paths)
+                    .ok()
+                    .map(|d| (bytes, d))
+            })
+            .filter(|(_, d)| {
+                d.kind == ServiceKind::Rust
+                    && d.layout == Some(ServiceLayout::SingleHostAppV1)
+                    && d.env
+                        .get("HERDR_MCP_RUNTIME_GENERATION")
+                        .map(String::as_str)
+                        == Some(new_generation_id.as_str())
+            });
+        let (_, new_descriptor) = match plist_valid {
+            Some(valid) => valid,
+            None => {
+                let new_plist_sha =
+                    recovery
+                        .new_plist_snapshot_sha256
+                        .as_deref()
+                        .ok_or_else(|| {
+                            "committed transaction missing new_plist_snapshot_sha256".to_owned()
+                        })?;
+                let new_plist_bytes =
+                    read_optional_bounded(&snapshot_dir.join("new-plist.bak"), 256 * 1024)?
+                        .ok_or_else(|| "snapshot new-plist.bak is missing".to_owned())?;
+                if sha256_bytes(&new_plist_bytes) != new_plist_sha {
+                    return Err("snapshot new-plist.bak sha256 mismatch".to_owned());
+                }
+                let descriptor = describe_service(Some(&new_plist_bytes), paths)?;
+                if descriptor.kind != ServiceKind::Rust
+                    || descriptor.layout != Some(ServiceLayout::SingleHostAppV1)
+                    || descriptor
+                        .env
+                        .get("HERDR_MCP_RUNTIME_GENERATION")
+                        .map(String::as_str)
+                        != Some(new_generation_id.as_str())
+                {
+                    return Err(
+                        "snapshot new-plist.bak failed single_host_app_v1 validation".to_owned(),
+                    );
+                }
+                atomic_write_fsynced(&paths.plist, &new_plist_bytes, 0o600)?;
+                (new_plist_bytes, descriptor)
+            }
+        };
+
+        let expected_target = PathBuf::from("generations").join(&new_generation_id);
+        if current_target(paths)?.as_ref() != Some(&expected_target) {
+            switch_current_generation_id(paths, &new_generation_id)?;
+        }
+
+        let marker_ok = read_app_layout_marker(paths)?.is_some_and(|marker| {
+            marker.generation_id == new_generation_id
+                && marker.manifest_sha256 == journal.app_bundle.new_bundle_sha256
+        });
+        if !marker_ok {
+            let marker = layout_marker_from_verified(paths, &new_generation_id, &verified_stable);
+            write_app_layout_marker(paths, &marker)?;
+        }
+
+        {
+            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let active_gen = store
+                .active_runtime_generation()?
+                .map(|record| record.generation_id);
+            if active_gen.as_deref() != Some(new_generation_id.as_str()) {
+                return Err(format!(
+                    "state ledger active generation {:?} does not match committed {new_generation_id}",
+                    active_gen
+                ));
+            }
+        }
+
+        ops.verify_single_owner_sidecars_absent(paths)?;
+        if recovery.new_was_loaded && !self_host_starting {
+            match ops.label_loaded_state(&paths.service_label) {
+                Some(false) => {
+                    ops.bootstrap(&paths.plist, &paths.service_label)?;
+                }
+                Some(true) => {}
+                None => {
+                    return Err(format!(
+                        "cannot determine launchd state for {} during forward recovery",
+                        paths.service_label
+                    ));
+                }
+            }
+            let pid = ops.verify_running_host(
+                &new_descriptor,
+                paths.port,
+                &paths.service_label,
+                &new_generation_id,
+            )?;
+            journal.app_bundle.new_owner_pid = Some(pid);
+        }
+
+        let backup_bundle_path = sibling_backup_path(paths, &journal.transaction_id);
+        if fs::symlink_metadata(&backup_bundle_path).is_ok() {
+            let _ = fs::remove_dir_all(&backup_bundle_path);
+            let _ = sync_dir(&paths.applications_dir);
+        }
+        let staging_bundle_path = sibling_staging_path(paths, &journal.transaction_id);
+        if fs::symlink_metadata(&staging_bundle_path).is_ok() {
+            let _ = fs::remove_dir_all(&staging_bundle_path);
+            let _ = sync_dir(&paths.applications_dir);
+        }
+        cleanup_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir);
+        if journal.kind == AppTransactionKind::Update {
+            let _ = prune_obsolete_generations(paths);
+        }
+        Ok(())
+    })();
+
+    match finish_result {
+        Ok(()) => {
+            journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
+            journal.state = AppTransactionState::Committed;
+            journal.next_step = None;
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail =
+                Some("post-commit app bundle transaction completed forward".to_owned());
+            write_app_transaction_journal(paths, journal)?;
+            Ok(AppTxRecoveryOutcome::CompletedForward {
+                transaction_id: journal.transaction_id.clone(),
+                active_generation: journal.app_bundle.new_generation_id.clone(),
+            })
+        }
+        Err(error) => {
+            journal.state = AppTransactionState::RecoveryFailed;
+            journal.next_step = Some(RECOVERY_FAILED_NEXT_STEP.to_owned());
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail = Some(format!("post-commit forward recovery failed: {error}"));
+            let _ = write_app_transaction_journal(paths, journal);
+            Err(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                &error,
+                RECOVERY_FAILED_NEXT_STEP,
+            ))
+        }
+    }
+}
+
+/// Recover any unfinished app transaction on the next service mutation while
+/// holding the exclusive `ServiceMutationLease`.
+pub(super) fn recover_unfinished_app_transaction_if_needed(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    ops: &dyn AppTransactionOps,
+) -> Result<AppTxRecoveryOutcome, String> {
+    verify_lease_matches(lease, paths)?;
+    let Some(mut journal) = read_active_app_transaction(paths).map_err(|error| {
+        format_recovery_blocked_error(
+            "journal_corrupt",
+            None,
+            None,
+            &error,
+            RECOVERY_FAILED_NEXT_STEP,
+        )
+    })?
+    else {
+        return Ok(AppTxRecoveryOutcome::Clean);
+    };
+
+    match journal.state {
+        AppTransactionState::Committed if journal.cutover_committed => {
+            Ok(AppTxRecoveryOutcome::Clean)
+        }
+        AppTransactionState::RolledBack if !journal.cutover_committed => {
+            Ok(AppTxRecoveryOutcome::Clean)
+        }
+        AppTransactionState::Committed | AppTransactionState::RolledBack => {
+            Err(format_recovery_blocked_error(
+                "journal_corrupt",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "contradictory terminal state and cutover_committed flag",
+                RECOVERY_FAILED_NEXT_STEP,
+            ))
+        }
+        AppTransactionState::RecoveryFailed => Err(format_recovery_blocked_error(
+            "recovery_failed",
+            Some(&journal.transaction_id),
+            Some(journal.app_bundle.rename_stage),
+            journal.detail.as_deref().unwrap_or("prior recovery failed"),
+            journal
+                .next_step
+                .as_deref()
+                .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+        )),
+        AppTransactionState::Staged
+        | AppTransactionState::InProgress
+        | AppTransactionState::RollingBack => {
+            if journal.cutover_committed {
+                recover_post_commit_forward(paths, &mut journal, ops, false)
+            } else {
+                recover_pre_commit_from_journal(
+                    paths,
+                    &mut journal,
+                    ops,
+                    "crash recovery on next service mutation",
+                    false,
+                )
+            }
+        }
+    }
+}
+
+/// Recover any unfinished app transaction during `host run` startup.
+pub(super) fn recover_app_transaction_on_host_start_in(
+    paths: &ServicePaths,
+    ops: &dyn AppTransactionOps,
+    self_pid: u64,
+    self_env_generation: Option<&str>,
+) -> Result<HostStartRecoveryAction, String> {
+    let Some(mut journal) = read_active_app_transaction(paths).map_err(|error| {
+        format_recovery_blocked_error(
+            "journal_corrupt",
+            None,
+            None,
+            &error,
+            RECOVERY_FAILED_NEXT_STEP,
+        )
+    })?
+    else {
+        return Ok(HostStartRecoveryAction::Proceed);
+    };
+
+    match journal.state {
+        AppTransactionState::Committed if journal.cutover_committed => {
+            return Ok(HostStartRecoveryAction::Proceed);
+        }
+        AppTransactionState::RolledBack if !journal.cutover_committed => {
+            return Ok(HostStartRecoveryAction::Proceed);
+        }
+        AppTransactionState::Committed | AppTransactionState::RolledBack => {
+            return Err(format_recovery_blocked_error(
+                "journal_corrupt",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "contradictory terminal state and cutover_committed flag",
+                RECOVERY_FAILED_NEXT_STEP,
+            ));
+        }
+        AppTransactionState::RecoveryFailed => {
+            return Err(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                journal.detail.as_deref().unwrap_or("prior recovery failed"),
+                journal
+                    .next_step
+                    .as_deref()
+                    .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+            ));
+        }
+        AppTransactionState::Staged
+        | AppTransactionState::InProgress
+        | AppTransactionState::RollingBack => {}
+    }
+
+    let lease = match ServiceMutationLease::acquire(&paths.config_dir) {
+        Ok(lease) => lease,
+        Err(lock_err) => {
+            // A live updater/rollback process holds the mutation lease. If it has
+            // already bootstrapped this host (or is recovering pre-commit), let
+            // this host boot so `/health` succeeds; otherwise fail closed.
+            if (journal.state == AppTransactionState::InProgress
+                && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped)
+                || journal.state == AppTransactionState::RollingBack
+                || journal.cutover_committed
+            {
+                return Ok(HostStartRecoveryAction::Proceed);
+            }
+            return Err(format_recovery_blocked_error(
+                "transaction_in_progress",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                &lock_err,
+                "wait for the active service mutation to finish or run 'herdr-mcp service status'",
+            ));
+        }
+    };
+
+    let running_as_launchd_owner = ops.service_pid(&paths.service_label) == Some(self_pid);
+    if journal.cutover_committed {
+        if running_as_launchd_owner {
+            if self_env_generation == Some(journal.app_bundle.new_generation_id.as_str()) {
+                let _ = recover_post_commit_forward(paths, &mut journal, ops, true)?;
+                drop(lease);
+                return Ok(HostStartRecoveryAction::Proceed);
+            }
+            let next_step = "run 'herdr-mcp service restart' from an independent terminal to reload the committed generation";
+            journal.next_step = Some(next_step.to_owned());
+            journal.updated_at_ms = now_ms_u64();
+            let _ = write_app_transaction_journal(paths, &journal);
+            drop(lease);
+            return Err(format_recovery_blocked_error(
+                "recovery_reload_required",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                "launchd host started with stale generation after committed cutover",
+                next_step,
+            ));
+        }
+        let _ = recover_post_commit_forward(paths, &mut journal, ops, false)?;
+        drop(lease);
+        return Ok(
+            if ops.label_loaded_state(&paths.service_label) == Some(true) {
+                HostStartRecoveryAction::HandedOffToService
+            } else {
+                HostStartRecoveryAction::Proceed
+            },
+        );
+    }
+
+    if running_as_launchd_owner {
+        if self_env_generation.is_some()
+            && self_env_generation == journal.app_bundle.old_generation_id.as_deref()
+        {
+            let _ = recover_pre_commit_from_journal(
+                paths,
+                &mut journal,
+                ops,
+                "crash recovery on host start",
+                true,
+            )?;
+            drop(lease);
+            return Ok(HostStartRecoveryAction::Proceed);
+        }
+        let next_step = "run 'herdr-mcp service restart' from an independent terminal to stop the wrong-generation host and restore the previous generation";
+        journal.next_step = Some(next_step.to_owned());
+        journal.updated_at_ms = now_ms_u64();
+        let _ = write_app_transaction_journal(paths, &journal);
+        drop(lease);
+        return Err(format_recovery_blocked_error(
+            "recovery_reload_required",
+            Some(&journal.transaction_id),
+            Some(journal.app_bundle.rename_stage),
+            "launchd host started under uncommitted new generation; cannot self-bootout",
+            next_step,
+        ));
+    }
+
+    let _ = recover_pre_commit_from_journal(
+        paths,
+        &mut journal,
+        ops,
+        "crash recovery on host start",
+        false,
+    )?;
+    drop(lease);
+    Ok(
+        if ops.label_loaded_state(&paths.service_label) == Some(true) {
+            HostStartRecoveryAction::HandedOffToService
+        } else {
+            HostStartRecoveryAction::Proceed
+        },
+    )
 }
 
 /// Commit a staged, signed `StagedHostAppUpdate` into `~/Applications/Herdr MCP.app`
@@ -857,14 +2103,22 @@ pub(super) fn commit_staged_app_bundle_update(
     staged: StagedHostAppUpdate,
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
-    if let Err(error) =
-        verify_lease_matches(lease, paths).and_then(|()| ensure_no_blocked_app_transaction(paths))
+    if let Err(error) = verify_lease_matches(lease, paths)
+        .and_then(|()| recover_unfinished_app_transaction_if_needed(paths, lease, ops).map(|_| ()))
     {
         let staging = staged.staging_bundle_path.clone();
         staged.cleanup();
         let _ = fs::remove_dir_all(staging);
         return Err(error);
     }
+
+    let ledger_snapshot = match capture_state_ledger_in_memory(&paths.config_dir) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            staged.cleanup();
+            return Err(error);
+        }
+    };
 
     let preflight = (|| -> Result<UpdatePreflightState, String> {
         let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
@@ -892,12 +2146,16 @@ pub(super) fn commit_staged_app_bundle_update(
         {
             return Err("service plist generation does not match runtime/current".to_owned());
         }
-        let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-        let active_gen = store
-            .active_runtime_generation()?
-            .map(|record| record.generation_id);
-        if active_gen.as_deref() != Some(previous_generation.as_str()) {
-            return Err("single-host generation ledger does not match runtime/current".to_owned());
+        {
+            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let active_gen = store
+                .active_runtime_generation()?
+                .map(|record| record.generation_id);
+            if active_gen.as_deref() != Some(previous_generation.as_str()) {
+                return Err(
+                    "single-host generation ledger does not match runtime/current".to_owned(),
+                );
+            }
         }
         let old_pid = ops
             .service_pid(&paths.service_label)
@@ -933,6 +2191,7 @@ pub(super) fn commit_staged_app_bundle_update(
     } = match preflight {
         Ok(ok) => ok,
         Err(error) => {
+            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
             staged.cleanup();
             return Err(error);
         }
@@ -942,6 +2201,7 @@ pub(super) fn commit_staged_app_bundle_update(
         && existing.layout == Some(ServiceLayout::SingleHostAppV1)
     {
         let generation_id = staged.generation_id.clone();
+        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
         staged.cleanup();
         return Ok(json!({
             "ok": true,
@@ -966,42 +2226,72 @@ pub(super) fn commit_staged_app_bundle_update(
             ops,
         )?;
         let now = now_ms_i64();
-        let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-        let archived_exec = paths.generation_app_executable(&staged.generation_id);
-        store.stage_runtime_generation(
-            &staged.generation_id,
-            &archived_exec.to_string_lossy(),
-            &re_verified.manifest_sha256,
-            "host-app-update",
-            now,
-        )?;
         let new_plist = build_updated_app_plist(paths, &existing, &staged.generation_id)?;
         let server_backup = backup_bytes(paths, "rust-server", &existing_bytes)?;
+        let server_backup_file = Path::new(&server_backup)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(str::to_owned);
         let rollback_id = format!(
             "rb-{}-rust-{}",
             now,
             re_verified.manifest_sha256.get(..8).unwrap_or("generation")
         );
-        store.prepare_service_rollback(&ServiceRollbackRecord {
-            rollback_id: rollback_id.clone(),
-            source_kind: "rust".to_owned(),
-            activated_generation_id: staged.generation_id.clone(),
-            server_plist_backup: Some(server_backup),
-            watchdog_plist_backup: None,
-            previous_current_target: Some(previous_current.to_string_lossy().into_owned()),
-            server_was_loaded: true,
-            watchdog_was_loaded: false,
-            created_at: now,
-            state: "prepared".to_owned(),
-        })?;
         let prev_marker_bytes =
             read_optional_bounded(&app_layout_marker_path(paths), MAX_APP_JSON_BYTES)?;
+        let recovery = persist_tx_snapshot(
+            paths,
+            &staged.tx_id,
+            &existing_bytes,
+            &new_plist,
+            prev_marker_bytes.as_deref(),
+            &previous_current,
+            true,
+            true,
+            &ledger_snapshot,
+            &re_verified.executable_sha256,
+            Some(&rollback_id),
+            server_backup_file.as_deref(),
+        )?;
+
+        let store_res = (|| -> Result<(), String> {
+            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let archived_exec = paths.generation_app_executable(&staged.generation_id);
+            store.stage_runtime_generation(
+                &staged.generation_id,
+                &archived_exec.to_string_lossy(),
+                &re_verified.manifest_sha256,
+                "host-app-update",
+                now,
+            )?;
+            store.prepare_service_rollback(&ServiceRollbackRecord {
+                rollback_id: rollback_id.clone(),
+                source_kind: "rust".to_owned(),
+                activated_generation_id: staged.generation_id.clone(),
+                server_plist_backup: Some(server_backup),
+                watchdog_plist_backup: None,
+                previous_current_target: Some(previous_current.to_string_lossy().into_owned()),
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: now,
+                state: "prepared".to_owned(),
+            })
+        })();
+        if let Err(error) = store_res {
+            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
+            if let Some(backup_name) = server_backup_file.as_deref() {
+                let _ = remove_regular_file(&paths.backups_dir.join(backup_name));
+            }
+            cleanup_tx_snapshot_dir(paths, &staged.tx_id, &recovery.snapshot_dir);
+            return Err(error);
+        }
+
         Ok(PreparedAppUpdate {
             verified: re_verified,
             new_plist,
             rollback_id,
             tx_id: staged.tx_id.clone(),
-            prev_marker_bytes,
+            recovery,
         })
     })();
 
@@ -1010,10 +2300,11 @@ pub(super) fn commit_staged_app_bundle_update(
         new_plist,
         rollback_id,
         tx_id,
-        prev_marker_bytes,
+        recovery,
     } = match prep {
         Ok(ok) => ok,
         Err(error) => {
+            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
             staged.cleanup();
             return Err(error);
         }
@@ -1021,10 +2312,12 @@ pub(super) fn commit_staged_app_bundle_update(
 
     let backup_bundle_path = sibling_backup_path(paths, &tx_id);
     if fs::symlink_metadata(&backup_bundle_path).is_ok() {
+        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
+        if let Some(backup_name) = recovery.server_backup_file.as_deref() {
+            let _ = remove_regular_file(&paths.backups_dir.join(backup_name));
+        }
+        cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
         staged.cleanup();
-        let _ = StateStore::open_in_dir(&paths.config_dir, "state").and_then(|store| {
-            store.mark_prepared_service_rollback(&rollback_id, "aborted", now_ms_i64())
-        });
         return Err(format!(
             "sibling backup bundle path already exists: {}",
             backup_bundle_path.display()
@@ -1061,15 +2354,19 @@ pub(super) fn commit_staged_app_bundle_update(
             new_owner_pid: None,
             owner_launch_id: Some(paths.service_label.clone()),
         },
+        recovery: Some(recovery.clone()),
         created_at_ms: created_ms,
         updated_at_ms: created_ms,
         detail: Some("staged sibling bundle verified; beginning host cutover".to_owned()),
+        next_step: None,
     };
     if let Err(error) = write_app_transaction_journal(paths, &journal) {
+        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
+        if let Some(backup_name) = recovery.server_backup_file.as_deref() {
+            let _ = remove_regular_file(&paths.backups_dir.join(backup_name));
+        }
+        cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
         staged.cleanup();
-        let _ = StateStore::open_in_dir(&paths.config_dir, "state").and_then(|store| {
-            store.mark_prepared_service_rollback(&rollback_id, "aborted", now_ms_i64())
-        });
         return Err(error);
     }
 
@@ -1095,36 +2392,31 @@ pub(super) fn commit_staged_app_bundle_update(
         None
     };
 
-    let mut old_stopped = false;
-    let mut old_moved_to_backup = false;
-    let mut new_moved_to_stable = false;
-    let mut bootstrapped = false;
-
     let activation = (|| -> Result<u64, String> {
-        ops.stop_and_prove_exit(&paths.service_label, Some(old_pid))?;
-        old_stopped = true;
         journal.app_bundle.rename_stage = AppBundleRenameStage::OldHostStopped;
         journal.updated_at_ms = now_ms_u64();
         write_app_transaction_journal(paths, &journal)?;
+        ops.stop_and_prove_exit(&paths.service_label, Some(old_pid))?;
 
         if old_bundle_sha256.is_some() {
-            ops.checkpoint(AppTxFailurePoint::RenameOldToBackup)?;
-            ops.rename_path(&paths.stable_app_bundle, &backup_bundle_path)?;
-            sync_dir(&paths.applications_dir)?;
-            old_moved_to_backup = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::OldMovedToBackup;
             journal.updated_at_ms = now_ms_u64();
             write_app_transaction_journal(paths, &journal)?;
+            ops.checkpoint(AppTxFailurePoint::RenameOldToBackup)?;
+            ops.rename_path(&paths.stable_app_bundle, &backup_bundle_path)?;
+            sync_dir(&paths.applications_dir)?;
         }
 
-        ops.checkpoint(AppTxFailurePoint::RenameNewToStable)?;
-        ops.rename_path(&staged.staging_bundle_path, &paths.stable_app_bundle)?;
-        sync_dir(&paths.applications_dir)?;
-        new_moved_to_stable = true;
         journal.app_bundle.rename_stage = AppBundleRenameStage::NewMovedToStable;
         journal.updated_at_ms = now_ms_u64();
         write_app_transaction_journal(paths, &journal)?;
+        ops.checkpoint(AppTxFailurePoint::RenameNewToStable)?;
+        ops.rename_path(&staged.staging_bundle_path, &paths.stable_app_bundle)?;
+        sync_dir(&paths.applications_dir)?;
 
+        journal.app_bundle.rename_stage = AppBundleRenameStage::PlistAndCurrentUpdated;
+        journal.updated_at_ms = now_ms_u64();
+        write_app_transaction_journal(paths, &journal)?;
         ops.checkpoint(AppTxFailurePoint::Plist)?;
         atomic_write_fsynced(&paths.plist, &new_plist, 0o600)?;
         switch_current_generation_id(paths, &staged.generation_id)?;
@@ -1136,16 +2428,12 @@ pub(super) fn commit_staged_app_bundle_update(
         {
             return Err("updated plist failed single_host_app_v1 validation".to_owned());
         }
-        journal.app_bundle.rename_stage = AppBundleRenameStage::PlistAndCurrentUpdated;
-        journal.updated_at_ms = now_ms_u64();
-        write_app_transaction_journal(paths, &journal)?;
 
-        ops.checkpoint(AppTxFailurePoint::Start)?;
-        ops.bootstrap(&paths.plist, &paths.service_label)?;
-        bootstrapped = true;
         journal.app_bundle.rename_stage = AppBundleRenameStage::Bootstrapped;
         journal.updated_at_ms = now_ms_u64();
         write_app_transaction_journal(paths, &journal)?;
+        ops.checkpoint(AppTxFailurePoint::Start)?;
+        ops.bootstrap(&paths.plist, &paths.service_label)?;
 
         ops.checkpoint(AppTxFailurePoint::Health)?;
         ops.verify_bundle(
@@ -1178,27 +2466,30 @@ pub(super) fn commit_staged_app_bundle_update(
         }
 
         ops.checkpoint(AppTxFailurePoint::Commit)?;
-        let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-        let transition = GenerationTransitionRecord {
-            timestamp_ms: now_ms_i64(),
-            previous_generation: Some(previous_generation.clone()),
-            new_generation: Some(staged.generation_id.clone()),
-            previous_source_commit: previous_source_commit.clone(),
-            new_source_commit: new_source_commit.clone(),
-            trigger: crate::qualification::generation_trigger("service_install"),
-        };
-        store.activate_runtime_generation_with_transition(
-            &staged.generation_id,
-            Some(&rollback_id),
-            transition.timestamp_ms,
-            &transition,
-        )?;
+        {
+            let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let transition = GenerationTransitionRecord {
+                timestamp_ms: now_ms_i64(),
+                previous_generation: Some(previous_generation.clone()),
+                new_generation: Some(staged.generation_id.clone()),
+                previous_source_commit: previous_source_commit.clone(),
+                new_source_commit: new_source_commit.clone(),
+                trigger: crate::qualification::generation_trigger("service_install"),
+            };
+            store.activate_runtime_generation_with_transition(
+                &staged.generation_id,
+                Some(&rollback_id),
+                transition.timestamp_ms,
+                &transition,
+            )?;
+        }
         journal.app_bundle.new_owner_pid = Some(new_pid);
         journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
-        journal.state = AppTransactionState::Committed;
+        journal.state = AppTransactionState::InProgress;
         journal.cutover_committed = true;
         journal.updated_at_ms = now_ms_u64();
-        journal.detail = Some("app bundle update verified and committed".to_owned());
+        journal.detail =
+            Some("app bundle update committed; running post-commit finalization".to_owned());
         write_app_transaction_journal(paths, &journal)?;
         Ok(new_pid)
     })();
@@ -1206,105 +2497,26 @@ pub(super) fn commit_staged_app_bundle_update(
     let new_pid = match activation {
         Ok(pid) => pid,
         Err(error) => {
-            journal.state = AppTransactionState::RollingBack;
-            journal.updated_at_ms = now_ms_u64();
-            journal.detail = Some(format!("pre-commit recovery started after: {error}"));
-            let _ = write_app_transaction_journal(paths, &journal);
-
-            let recovery_result = (|| -> Result<(), String> {
-                if bootstrapped || ops.label_loaded_state(&paths.service_label) == Some(true) {
-                    let pid = ops.service_pid(&paths.service_label);
-                    ops.stop_and_prove_exit(&paths.service_label, pid)?;
-                }
-                if new_moved_to_stable && fs::symlink_metadata(&paths.stable_app_bundle).is_ok() {
-                    fs::rename(&paths.stable_app_bundle, &staged.staging_bundle_path).map_err(
-                        |rename_err| {
-                            format!("cannot move failed stable app back to staging: {rename_err}")
-                        },
-                    )?;
-                }
-                if old_moved_to_backup {
-                    fs::rename(&backup_bundle_path, &paths.stable_app_bundle).map_err(
-                        |rename_err| {
-                            format!("cannot restore old stable app from backup: {rename_err}")
-                        },
-                    )?;
-                    sync_dir(&paths.applications_dir)?;
-                }
-                if let Some(expected_old_hash) = old_bundle_sha256.as_deref() {
-                    let restored_hash = bundle_manifest_sha256(&paths.stable_app_bundle)?;
-                    if restored_hash != expected_old_hash {
-                        return Err(
-                            "restored stable app bundle manifest hash does not match previous generation"
-                                .to_owned(),
-                        );
-                    }
-                }
-                atomic_write_fsynced(&paths.plist, &existing_bytes, 0o600)?;
-                restore_current(paths, Some(&previous_current))?;
-                restore_app_layout_marker_bytes(paths, prev_marker_bytes.as_deref())?;
-                if old_stopped || ops.label_loaded_state(&paths.service_label) != Some(true) {
-                    ops.bootstrap(&paths.plist, &paths.service_label)?;
-                }
-                ops.verify_running_host(
-                    &existing,
-                    paths.port,
-                    &paths.service_label,
-                    &previous_generation,
-                )?;
-                if fs::symlink_metadata(&staged.staging_bundle_path).is_ok() {
-                    let _ = fs::remove_dir_all(&staged.staging_bundle_path);
-                }
-                Ok(())
-            })();
-
-            let _ = StateStore::open_in_dir(&paths.config_dir, "state").and_then(|store| {
-                store.mark_prepared_service_rollback(
-                    &rollback_id,
-                    if recovery_result.is_ok() {
-                        "auto_rolled_back"
-                    } else {
-                        "rollback_failed"
-                    },
-                    now_ms_i64(),
-                )
-            });
-
-            match recovery_result {
-                Ok(()) => {
-                    journal.app_bundle.rename_stage = AppBundleRenameStage::RestoredOld;
-                    journal.state = AppTransactionState::RolledBack;
-                    journal.updated_at_ms = now_ms_u64();
-                    journal.detail = Some(format!("restored previous layout after: {error}"));
-                    let _ = write_app_transaction_journal(paths, &journal);
-                    return Err(format!(
-                        "Herdr MCP.app activation failed and previous generation was restored: {error}"
-                    ));
-                }
-                Err(recovery_error) => {
-                    journal.state = AppTransactionState::RecoveryFailed;
-                    journal.updated_at_ms = now_ms_u64();
-                    journal.detail = Some(format!(
-                        "activation failed ({error}); recovery failed ({recovery_error})"
-                    ));
-                    let _ = write_app_transaction_journal(paths, &journal);
-                    return Err(format!(
-                        "Herdr MCP.app activation failed ({error}); recovery also failed: {recovery_error}"
-                    ));
-                }
-            }
+            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false)?;
+            return Err(format!(
+                "Herdr MCP.app activation failed and previous generation was restored: {error}"
+            ));
         }
     };
 
     // Deferred GC only runs after durable commit; GC failure never reverts a committed update.
     let mut backup_gc_ok = true;
-    if old_moved_to_backup
+    if old_bundle_sha256.is_some()
         && fs::symlink_metadata(&backup_bundle_path).is_ok()
         && (fs::remove_dir_all(&backup_bundle_path).is_err()
             || sync_dir(&paths.applications_dir).is_err())
     {
         backup_gc_ok = false;
     }
+    if fs::symlink_metadata(&staged.staging_bundle_path).is_ok() {
+        let _ = fs::remove_dir_all(&staged.staging_bundle_path);
+    }
+    cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
     let gen_gc = prune_obsolete_generations(paths);
     let store = StateStore::open_in_dir(&paths.config_dir, "state");
     if let Ok(store) = store {
@@ -1316,6 +2528,10 @@ pub(super) fn commit_staged_app_bundle_update(
             Some("single_host_app_v1"),
         );
     }
+    journal.state = AppTransactionState::Committed;
+    journal.updated_at_ms = now_ms_u64();
+    journal.detail = Some("app bundle update verified and committed".to_owned());
+    let _ = write_app_transaction_journal(paths, &journal);
 
     let mut result = json!({
         "ok": true,
@@ -1348,6 +2564,8 @@ pub(super) fn run_app_bundle_update(
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
+    verify_lease_matches(lease, paths)?;
+    recover_unfinished_app_transaction_if_needed(paths, lease, ops)?;
     let staged = stage_app_bundle_update(paths, payload, version, ops)?;
     commit_staged_app_bundle_update(paths, lease, staged, ops)
 }
@@ -1361,7 +2579,7 @@ pub(super) fn rollback_app_bundle(
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
     verify_lease_matches(lease, paths)?;
-    ensure_no_blocked_app_transaction(paths)?;
+    recover_unfinished_app_transaction_if_needed(paths, lease, ops)?;
     ensure_applications_dir(paths)?;
 
     let transition_trigger = crate::qualification::generation_trigger("service_rollback");
@@ -1372,137 +2590,213 @@ pub(super) fn rollback_app_bundle(
         )?;
     }
 
-    let current_source_commit = running_source_commit(paths.port);
-    let current_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
-        .ok_or_else(|| "Rust service plist is missing".to_owned())?;
-    let current = describe_service(Some(&current_bytes), paths)?;
-    if current.kind != ServiceKind::Rust || current.layout != Some(ServiceLayout::SingleHostAppV1) {
-        return Err("app bundle rollback requires an active single_host_app_v1 service".to_owned());
-    }
-    let current_generation = current
-        .env
-        .get("HERDR_MCP_RUNTIME_GENERATION")
-        .cloned()
-        .ok_or_else(|| "Rust service generation identity is missing".to_owned())?;
-    let current_target_val = current_target(paths)?
-        .ok_or_else(|| "Rust service runtime/current pointer is missing".to_owned())?;
-    if !is_owned_generation_target(&current_target_val) {
-        return Err("Rust service runtime/current pointer is not managed".to_owned());
-    }
-    if generation_id_from_target(&current_target_val) != Some(current_generation.as_str()) {
-        return Err("service plist generation does not match runtime/current".to_owned());
-    }
-    let current_bundle_sha256 = bundle_manifest_sha256(&paths.stable_app_bundle)?;
-    let current_marker_bytes =
-        read_optional_bounded(&app_layout_marker_path(paths), MAX_APP_JSON_BYTES)?;
+    let ledger_snapshot = capture_state_ledger_in_memory(&paths.config_dir)?;
+    let rollback_setup = (|| -> Result<_, String> {
+        let current_source_commit = running_source_commit(paths.port);
+        let current_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
+            .ok_or_else(|| "Rust service plist is missing".to_owned())?;
+        let current = describe_service(Some(&current_bytes), paths)?;
+        if current.kind != ServiceKind::Rust
+            || current.layout != Some(ServiceLayout::SingleHostAppV1)
+        {
+            return Err(
+                "app bundle rollback requires an active single_host_app_v1 service".to_owned(),
+            );
+        }
+        let current_generation = current
+            .env
+            .get("HERDR_MCP_RUNTIME_GENERATION")
+            .cloned()
+            .ok_or_else(|| "Rust service generation identity is missing".to_owned())?;
+        let current_target_val = current_target(paths)?
+            .ok_or_else(|| "Rust service runtime/current pointer is missing".to_owned())?;
+        if !is_owned_generation_target(&current_target_val) {
+            return Err("Rust service runtime/current pointer is not managed".to_owned());
+        }
+        if generation_id_from_target(&current_target_val) != Some(current_generation.as_str()) {
+            return Err("service plist generation does not match runtime/current".to_owned());
+        }
+        let current_bundle_sha256 = bundle_manifest_sha256(&paths.stable_app_bundle)?;
+        let current_marker_bytes =
+            read_optional_bounded(&app_layout_marker_path(paths), MAX_APP_JSON_BYTES)?;
 
-    let current_was_loaded = ops.label_loaded_state(&paths.service_label) == Some(true);
-    let current_host_pid = if current_was_loaded {
-        Some(
-            ops.service_pid(&paths.service_label)
-                .ok_or_else(|| "cannot verify the running host PID for rollback".to_owned())?,
-        )
-    } else {
-        None
-    };
+        let current_was_loaded = ops.label_loaded_state(&paths.service_label) == Some(true);
+        let current_host_pid = if current_was_loaded {
+            Some(
+                ops.service_pid(&paths.service_label)
+                    .ok_or_else(|| "cannot verify the running host PID for rollback".to_owned())?,
+            )
+        } else {
+            None
+        };
 
-    let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-    let active_generation = store.active_runtime_generation()?;
-    if active_generation
-        .as_ref()
-        .map(|gen_rec| gen_rec.generation_id.as_str())
-        != Some(current_generation.as_str())
-    {
-        return Err(format!(
-            "runtime generation ledger is not aligned with current service generation {current_generation}"
-        ));
-    }
-
-    let rollback = store
-        .latest_ready_service_rollback()?
-        .ok_or_else(|| "no ready service rollback is available".to_owned())?;
-    if rollback.activated_generation_id != current_generation {
-        return Err(format!(
-            "ready rollback {} targets generation {}, but current service is {}",
-            rollback.rollback_id, rollback.activated_generation_id, current_generation
-        ));
-    }
-    let server_backup = rollback.server_plist_backup.as_deref().ok_or_else(|| {
-        format!(
-            "rollback {} has no server plist backup",
-            rollback.rollback_id
-        )
-    })?;
-    let source_bytes = read_owned_backup(paths, server_backup)?;
-    let source_descriptor = describe_service(Some(&source_bytes), paths)?;
-    if source_descriptor.kind != ServiceKind::Rust
-        || source_descriptor.layout != Some(ServiceLayout::SingleHostAppV1)
-    {
-        return Err(
-            "returning from single host to split or non-app layout requires an explicit migration"
-                .to_owned(),
-        );
-    }
-
-    let previous_target = rollback
-        .previous_current_target
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|target| is_owned_generation_target(target))
-        .ok_or_else(|| {
-            "Rust rollback source has no managed previous generation target".to_owned()
+        let rollback = {
+            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            let active_generation = store.active_runtime_generation()?;
+            if active_generation
+                .as_ref()
+                .map(|gen_rec| gen_rec.generation_id.as_str())
+                != Some(current_generation.as_str())
+            {
+                return Err(format!(
+                    "runtime generation ledger is not aligned with current service generation {current_generation}"
+                ));
+            }
+            store
+                .latest_ready_service_rollback()?
+                .ok_or_else(|| "no ready service rollback is available".to_owned())?
+        };
+        if rollback.activated_generation_id != current_generation {
+            return Err(format!(
+                "ready rollback {} targets generation {}, but current service is {}",
+                rollback.rollback_id, rollback.activated_generation_id, current_generation
+            ));
+        }
+        let server_backup = rollback.server_plist_backup.as_deref().ok_or_else(|| {
+            format!(
+                "rollback {} has no server plist backup",
+                rollback.rollback_id
+            )
         })?;
-    let previous_generation_id = generation_id_from_target(&previous_target)
-        .ok_or_else(|| "Rust rollback source has no managed previous generation id".to_owned())?
-        .to_owned();
+        let source_bytes = read_owned_backup(paths, server_backup)?;
+        let source_descriptor = describe_service(Some(&source_bytes), paths)?;
+        if source_descriptor.kind != ServiceKind::Rust
+            || source_descriptor.layout != Some(ServiceLayout::SingleHostAppV1)
+        {
+            return Err(
+                "returning from single host to split or non-app layout requires an explicit migration"
+                    .to_owned(),
+            );
+        }
 
-    let expected_identity = ops.expected_identity(&paths.config_dir)?;
-    let previous_meta = read_app_bundle_metadata(paths, &previous_generation_id)?;
-    if compare_requirements(
-        Some(&previous_meta.designated_requirement),
-        Some(&expected_identity.designated_requirement),
-    ) != IdentityContinuity::Same
-    {
-        return Err(format!(
-            "archived rollback generation {previous_generation_id} was signed by a different identity"
-        ));
-    }
+        let previous_target = rollback
+            .previous_current_target
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|target| is_owned_generation_target(target))
+            .ok_or_else(|| {
+                "Rust rollback source has no managed previous generation target".to_owned()
+            })?;
+        let previous_generation_id = generation_id_from_target(&previous_target)
+            .ok_or_else(|| "Rust rollback source has no managed previous generation id".to_owned())?
+            .to_owned();
 
-    let archived_bundle = paths.generation_app_bundle(&previous_generation_id);
-    // Verify the archived bundle before mutating any state or claiming rollback.
-    let verified_archive = ops.verify_bundle(
-        &archived_bundle,
-        &expected_identity,
-        Some(&previous_meta.manifest_sha256),
-        Some(&previous_meta.executable_sha256),
-    )?;
+        let expected_identity = ops.expected_identity(&paths.config_dir)?;
+        let previous_meta = read_app_bundle_metadata(paths, &previous_generation_id)?;
+        if compare_requirements(
+            Some(&previous_meta.designated_requirement),
+            Some(&expected_identity.designated_requirement),
+        ) != IdentityContinuity::Same
+        {
+            return Err(format!(
+                "archived rollback generation {previous_generation_id} was signed by a different identity"
+            ));
+        }
 
-    let tx_id = new_app_tx_id()?;
-    let staging_bundle_path = sibling_staging_path(paths, &tx_id);
-    let backup_bundle_path = sibling_backup_path(paths, &tx_id);
-    if fs::symlink_metadata(&staging_bundle_path).is_ok()
-        || fs::symlink_metadata(&backup_bundle_path).is_ok()
-    {
-        return Err("sibling rollback staging or backup path already exists".to_owned());
-    }
+        let archived_bundle = paths.generation_app_bundle(&previous_generation_id);
+        // Verify the archived bundle before mutating any state or claiming rollback.
+        let verified_archive = ops.verify_bundle(
+            &archived_bundle,
+            &expected_identity,
+            Some(&previous_meta.manifest_sha256),
+            Some(&previous_meta.executable_sha256),
+        )?;
 
-    ops.checkpoint(AppTxFailurePoint::Staging)?;
-    copy_app_bundle_dir(&archived_bundle, &staging_bundle_path)?;
-    if let Err(error) = ops.verify_bundle(
-        &staging_bundle_path,
-        &expected_identity,
-        Some(&verified_archive.manifest_sha256),
-        Some(&verified_archive.executable_sha256),
-    ) {
-        let _ = fs::remove_dir_all(&staging_bundle_path);
-        return Err(error);
-    }
+        let tx_id = new_app_tx_id()?;
+        let staging_bundle_path = sibling_staging_path(paths, &tx_id);
+        let backup_bundle_path = sibling_backup_path(paths, &tx_id);
+        if fs::symlink_metadata(&staging_bundle_path).is_ok()
+            || fs::symlink_metadata(&backup_bundle_path).is_ok()
+        {
+            return Err("sibling rollback staging or backup path already exists".to_owned());
+        }
 
-    let rollback = match store.claim_service_rollback(&rollback.rollback_id) {
-        Ok(claimed) => claimed,
-        Err(error) => {
+        ops.checkpoint(AppTxFailurePoint::Staging)?;
+        copy_app_bundle_dir(&archived_bundle, &staging_bundle_path)?;
+        if let Err(error) = ops.verify_bundle(
+            &staging_bundle_path,
+            &expected_identity,
+            Some(&verified_archive.manifest_sha256),
+            Some(&verified_archive.executable_sha256),
+        ) {
             let _ = fs::remove_dir_all(&staging_bundle_path);
-            return Err(format!("service rollback could not be claimed: {error}"));
+            return Err(error);
+        }
+
+        let recovery = match persist_tx_snapshot(
+            paths,
+            &tx_id,
+            &current_bytes,
+            &source_bytes,
+            current_marker_bytes.as_deref(),
+            &current_target_val,
+            current_was_loaded,
+            rollback.server_was_loaded,
+            &ledger_snapshot,
+            &verified_archive.executable_sha256,
+            Some(&rollback.rollback_id),
+            None,
+        ) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging_bundle_path);
+                return Err(error);
+            }
+        };
+
+        let claimed_rollback = {
+            let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            store.claim_service_rollback(&rollback.rollback_id)
+        };
+        let rollback = match claimed_rollback {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging_bundle_path);
+                cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
+                return Err(format!("service rollback could not be claimed: {error}"));
+            }
+        };
+
+        Ok((
+            current_source_commit,
+            current_generation,
+            current_target_val,
+            current_bundle_sha256,
+            current_was_loaded,
+            current_host_pid,
+            rollback,
+            source_bytes,
+            previous_target,
+            previous_generation_id,
+            verified_archive,
+            tx_id,
+            staging_bundle_path,
+            backup_bundle_path,
+            recovery,
+        ))
+    })();
+
+    let (
+        current_source_commit,
+        current_generation,
+        _current_target_val,
+        current_bundle_sha256,
+        current_was_loaded,
+        current_host_pid,
+        rollback,
+        source_bytes,
+        previous_target,
+        previous_generation_id,
+        verified_archive,
+        tx_id,
+        staging_bundle_path,
+        backup_bundle_path,
+        recovery,
+    ) = match rollback_setup {
+        Ok(ok) => ok,
+        Err(error) => {
+            let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
+            return Err(error);
         }
     };
 
@@ -1536,46 +2830,44 @@ pub(super) fn rollback_app_bundle(
             new_owner_pid: None,
             owner_launch_id: Some(paths.service_label.clone()),
         },
+        recovery: Some(recovery.clone()),
         created_at_ms: created_ms,
         updated_at_ms: created_ms,
         detail: Some("verified archived bundle staged for rollback".to_owned()),
+        next_step: None,
     };
     if let Err(error) = write_app_transaction_journal(paths, &journal) {
+        let _ = restore_state_ledger_in_memory(&paths.config_dir, &ledger_snapshot);
         let _ = fs::remove_dir_all(&staging_bundle_path);
-        let _ = store.finish_service_rollback(&rollback.rollback_id, "ready", now_ms_i64());
+        cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
         return Err(error);
     }
 
-    let mut old_stopped = false;
-    let mut old_moved_to_backup = false;
-    let mut new_moved_to_stable = false;
-    let mut bootstrapped = false;
-
     let apply = (|| -> Result<Option<u64>, String> {
         if current_was_loaded {
-            ops.stop_and_prove_exit(&paths.service_label, current_host_pid)?;
-            old_stopped = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::OldHostStopped;
             journal.updated_at_ms = now_ms_u64();
             write_app_transaction_journal(paths, &journal)?;
+            ops.stop_and_prove_exit(&paths.service_label, current_host_pid)?;
         }
 
-        ops.checkpoint(AppTxFailurePoint::RenameOldToBackup)?;
-        ops.rename_path(&paths.stable_app_bundle, &backup_bundle_path)?;
-        sync_dir(&paths.applications_dir)?;
-        old_moved_to_backup = true;
         journal.app_bundle.rename_stage = AppBundleRenameStage::OldMovedToBackup;
         journal.updated_at_ms = now_ms_u64();
         write_app_transaction_journal(paths, &journal)?;
-
-        ops.checkpoint(AppTxFailurePoint::RenameNewToStable)?;
-        ops.rename_path(&staging_bundle_path, &paths.stable_app_bundle)?;
+        ops.checkpoint(AppTxFailurePoint::RenameOldToBackup)?;
+        ops.rename_path(&paths.stable_app_bundle, &backup_bundle_path)?;
         sync_dir(&paths.applications_dir)?;
-        new_moved_to_stable = true;
+
         journal.app_bundle.rename_stage = AppBundleRenameStage::NewMovedToStable;
         journal.updated_at_ms = now_ms_u64();
         write_app_transaction_journal(paths, &journal)?;
+        ops.checkpoint(AppTxFailurePoint::RenameNewToStable)?;
+        ops.rename_path(&staging_bundle_path, &paths.stable_app_bundle)?;
+        sync_dir(&paths.applications_dir)?;
 
+        journal.app_bundle.rename_stage = AppBundleRenameStage::PlistAndCurrentUpdated;
+        journal.updated_at_ms = now_ms_u64();
+        write_app_transaction_journal(paths, &journal)?;
         ops.checkpoint(AppTxFailurePoint::Plist)?;
         atomic_write_fsynced(&paths.plist, &source_bytes, 0o600)?;
         restore_current(paths, Some(&previous_target))?;
@@ -1588,17 +2880,13 @@ pub(super) fn rollback_app_bundle(
         {
             return Err("restored rollback plist failed single_host_app_v1 validation".to_owned());
         }
-        journal.app_bundle.rename_stage = AppBundleRenameStage::PlistAndCurrentUpdated;
-        journal.updated_at_ms = now_ms_u64();
-        write_app_transaction_journal(paths, &journal)?;
 
         let new_pid = if rollback.server_was_loaded {
-            ops.checkpoint(AppTxFailurePoint::Start)?;
-            ops.bootstrap(&paths.plist, &paths.service_label)?;
-            bootstrapped = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::Bootstrapped;
             journal.updated_at_ms = now_ms_u64();
             write_app_transaction_journal(paths, &journal)?;
+            ops.checkpoint(AppTxFailurePoint::Start)?;
+            ops.bootstrap(&paths.plist, &paths.service_label)?;
 
             ops.checkpoint(AppTxFailurePoint::Health)?;
             ops.verify_bundle(
@@ -1627,18 +2915,31 @@ pub(super) fn rollback_app_bundle(
         };
 
         ops.checkpoint(AppTxFailurePoint::Commit)?;
-        store.complete_service_rollback(
-            &rollback.rollback_id,
-            &rollback.activated_generation_id,
-            Some(&previous_generation_id),
-            now_ms_i64(),
-        )?;
+        {
+            let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+            store.complete_service_rollback(
+                &rollback.rollback_id,
+                &rollback.activated_generation_id,
+                Some(&previous_generation_id),
+                now_ms_i64(),
+            )?;
+            let transition = GenerationTransitionRecord {
+                timestamp_ms: now_ms_i64(),
+                previous_generation: Some(current_generation.clone()),
+                new_generation: Some(previous_generation_id.clone()),
+                previous_source_commit: current_source_commit,
+                new_source_commit: running_source_commit(paths.port),
+                trigger: transition_trigger,
+            };
+            store.record_generation_transition(&transition)?;
+        }
         journal.app_bundle.new_owner_pid = new_pid;
         journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
-        journal.state = AppTransactionState::Committed;
+        journal.state = AppTransactionState::InProgress;
         journal.cutover_committed = true;
         journal.updated_at_ms = now_ms_u64();
-        journal.detail = Some("app bundle rollback verified and committed".to_owned());
+        journal.detail =
+            Some("app bundle rollback committed; running post-commit finalization".to_owned());
         write_app_transaction_journal(paths, &journal)?;
         Ok(new_pid)
     })();
@@ -1646,117 +2947,37 @@ pub(super) fn rollback_app_bundle(
     let new_pid = match apply {
         Ok(pid) => pid,
         Err(error) => {
-            journal.state = AppTransactionState::RollingBack;
-            journal.updated_at_ms = now_ms_u64();
-            journal.detail = Some(format!("rollback failure recovery started after: {error}"));
-            let _ = write_app_transaction_journal(paths, &journal);
-
-            let restore_result = (|| -> Result<(), String> {
-                if bootstrapped || ops.label_loaded_state(&paths.service_label) == Some(true) {
-                    let pid = ops.service_pid(&paths.service_label);
-                    ops.stop_and_prove_exit(&paths.service_label, pid)?;
-                }
-                if new_moved_to_stable && fs::symlink_metadata(&paths.stable_app_bundle).is_ok() {
-                    fs::rename(&paths.stable_app_bundle, &staging_bundle_path).map_err(
-                        |rename_err| {
-                            format!("cannot move failed rollback stable app back to staging: {rename_err}")
-                        },
-                    )?;
-                }
-                if old_moved_to_backup {
-                    fs::rename(&backup_bundle_path, &paths.stable_app_bundle).map_err(
-                        |rename_err| {
-                            format!("cannot restore current stable app from backup: {rename_err}")
-                        },
-                    )?;
-                    sync_dir(&paths.applications_dir)?;
-                }
-                let restored_hash = bundle_manifest_sha256(&paths.stable_app_bundle)?;
-                if restored_hash != current_bundle_sha256 {
-                    return Err(
-                        "restored stable app bundle hash after rollback failure does not match current generation"
-                            .to_owned(),
-                    );
-                }
-                atomic_write_fsynced(&paths.plist, &current_bytes, 0o600)?;
-                restore_current(paths, Some(&current_target_val))?;
-                restore_app_layout_marker_bytes(paths, current_marker_bytes.as_deref())?;
-                if current_was_loaded
-                    && (old_stopped || ops.label_loaded_state(&paths.service_label) != Some(true))
-                {
-                    ops.bootstrap(&paths.plist, &paths.service_label)?;
-                    ops.verify_running_host(
-                        &current,
-                        paths.port,
-                        &paths.service_label,
-                        &current_generation,
-                    )?;
-                }
-                if fs::symlink_metadata(&staging_bundle_path).is_ok() {
-                    let _ = fs::remove_dir_all(&staging_bundle_path);
-                }
-                Ok(())
-            })();
-
-            let rollback_state = if restore_result.is_ok() {
-                "ready"
-            } else {
-                "rollback_failed"
-            };
-            let _ =
-                store.finish_service_rollback(&rollback.rollback_id, rollback_state, now_ms_i64());
-
-            match restore_result {
-                Ok(()) => {
-                    journal.app_bundle.rename_stage = AppBundleRenameStage::RestoredOld;
-                    journal.state = AppTransactionState::RolledBack;
-                    journal.updated_at_ms = now_ms_u64();
-                    journal.detail = Some(format!(
-                        "restored current app after rollback failure: {error}"
-                    ));
-                    let _ = write_app_transaction_journal(paths, &journal);
-                    return Err(format!(
-                        "app bundle rollback failed and current generation was restored: {error}"
-                    ));
-                }
-                Err(restore_error) => {
-                    journal.state = AppTransactionState::RecoveryFailed;
-                    journal.updated_at_ms = now_ms_u64();
-                    journal.detail = Some(format!(
-                        "rollback failed ({error}); restore failed ({restore_error})"
-                    ));
-                    let _ = write_app_transaction_journal(paths, &journal);
-                    return Err(format!(
-                        "app bundle rollback failed ({error}); restoring current generation also failed: {restore_error}"
-                    ));
-                }
-            }
+            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false)?;
+            return Err(format!(
+                "app bundle rollback failed and current generation was restored: {error}"
+            ));
         }
     };
 
-    if old_moved_to_backup && fs::symlink_metadata(&backup_bundle_path).is_ok() {
+    if fs::symlink_metadata(&backup_bundle_path).is_ok() {
         let _ = fs::remove_dir_all(&backup_bundle_path);
         let _ = sync_dir(&paths.applications_dir);
     }
+    if fs::symlink_metadata(&staging_bundle_path).is_ok() {
+        let _ = fs::remove_dir_all(&staging_bundle_path);
+    }
+    cleanup_tx_snapshot_dir(paths, &tx_id, &recovery.snapshot_dir);
 
-    let transition = GenerationTransitionRecord {
-        timestamp_ms: now_ms_i64(),
-        previous_generation: Some(current_generation.clone()),
-        new_generation: Some(previous_generation_id.clone()),
-        previous_source_commit: current_source_commit,
-        new_source_commit: running_source_commit(paths.port),
-        trigger: transition_trigger,
-    };
-    store.record_generation_transition(&transition)?;
-    let evidence_recorded = store
-        .record_service_event(
-            "rollback",
-            "ok",
-            Some(&rollback.activated_generation_id),
-            now_ms_i64(),
-            Some("restored-single_host_app_v1"),
-        )
+    let evidence_recorded = StateStore::open_in_dir(&paths.config_dir, "state")
+        .and_then(|store| {
+            store.record_service_event(
+                "rollback",
+                "ok",
+                Some(&rollback.activated_generation_id),
+                now_ms_i64(),
+                Some("restored-single_host_app_v1"),
+            )
+        })
         .is_ok();
+    journal.state = AppTransactionState::Committed;
+    journal.updated_at_ms = now_ms_u64();
+    journal.detail = Some("app bundle rollback verified and committed".to_owned());
+    let _ = write_app_transaction_journal(paths, &journal);
 
     Ok(json!({
         "ok": true,
@@ -2011,22 +3232,25 @@ mod tests {
         }
     }
 
+    struct RootCleanup(PathBuf);
+
+    impl Drop for RootCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct TestEnv {
         root: PathBuf,
         paths: ServicePaths,
         lease: ServiceMutationLease,
+        _cleanup: RootCleanup,
         ops: FakeAppTransactionOps,
         bin_b: PathBuf,
         gen_a: String,
         manifest_a: String,
         plist_a: Vec<u8>,
         marker_a: Vec<u8>,
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
     }
 
     fn setup_active_app_env(tag: &str) -> TestEnv {
@@ -2101,10 +3325,12 @@ mod tests {
         ops.state.lock().unwrap().sign_calls = 0;
 
         let lease = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let cleanup = RootCleanup(root.clone());
         TestEnv {
             root,
             paths,
             lease,
+            _cleanup: cleanup,
             ops,
             bin_b,
             gen_a,
@@ -2122,6 +3348,423 @@ mod tests {
                 (name.starts_with(&format!(".{APP_BUNDLE_NAME}."))).then_some(name)
             })
             .collect()
+    }
+
+    fn snapshot_dir_bytes(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let mut entries: Vec<_> = fs::read_dir(cur)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                assert!(
+                    !meta.file_type().is_symlink(),
+                    "unexpected symlink in bundle {}",
+                    path.display()
+                );
+                if meta.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn snapshot_ledger_bytes(config_dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        STATE_LEDGER_FILES
+            .iter()
+            .map(|name| {
+                let path = config_dir.join(name);
+                let bytes = match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        assert!(!meta.file_type().is_symlink() && meta.is_file());
+                        Some(fs::read(&path).unwrap())
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("cannot inspect {}: {error}", path.display()),
+                };
+                ((*name).to_owned(), bytes)
+            })
+            .collect()
+    }
+
+    struct CrashedUpdateSeed {
+        env: TestEnv,
+        bundle_a_bytes: BTreeMap<PathBuf, Vec<u8>>,
+        ledger_a_bytes: BTreeMap<String, Option<Vec<u8>>>,
+        bundle_b_bytes: BTreeMap<PathBuf, Vec<u8>>,
+        plist_b: Vec<u8>,
+        marker_b: Vec<u8>,
+        gen_b: String,
+        manifest_b: String,
+        tx_id: String,
+        fresh_ops: FakeAppTransactionOps,
+    }
+
+    /// Execute the real update transaction steps up to `target_stage` (persisting
+    /// `active.json` before acting, and optionally executing that stage's action
+    /// if `after_action` is true), then abandon the process without running
+    /// in-process recovery, returning a fresh `FakeAppTransactionOps` reflecting the
+    /// crashed launchd state.
+    fn seed_crashed_update(
+        tag: &str,
+        target_stage: AppBundleRenameStage,
+        after_action: bool,
+    ) -> CrashedUpdateSeed {
+        let env = setup_active_app_env(tag);
+        let bundle_a_bytes = snapshot_dir_bytes(&env.paths.stable_app_bundle);
+        let ledger_a_bytes = snapshot_ledger_bytes(&env.paths.config_dir);
+        let ledger_snapshot = capture_state_ledger_in_memory(&env.paths.config_dir).unwrap();
+        let existing_bytes = fs::read(&env.paths.plist).unwrap();
+        let existing = describe_service(Some(&existing_bytes), &env.paths).unwrap();
+        let previous_current = current_target(&env.paths).unwrap().unwrap();
+        let old_pid = env.ops.service_pid(&env.paths.service_label).unwrap();
+
+        let staged = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let gen_b = staged.generation_id.clone();
+        let manifest_b = staged.verified.manifest_sha256.clone();
+        let bundle_b_bytes = snapshot_dir_bytes(&staged.staging_bundle_path);
+        archive_app_bundle_generation(
+            &env.paths,
+            &gen_b,
+            &staged.staging_bundle_path,
+            &staged.verified,
+            &staged.tx_id,
+            &env.ops,
+        )
+        .unwrap();
+
+        let now = now_ms_i64();
+        let new_plist = build_updated_app_plist(&env.paths, &existing, &gen_b).unwrap();
+        let new_marker = layout_marker_from_verified(&env.paths, &gen_b, &staged.verified);
+        let mut marker_b = serde_json::to_vec_pretty(&new_marker).unwrap();
+        marker_b.push(b'\n');
+        let server_backup = backup_bytes(&env.paths, "rust-server", &existing_bytes).unwrap();
+        let server_backup_file = Path::new(&server_backup)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let rollback_id = format!("rb-{now}-rust-crash");
+        let recovery = persist_tx_snapshot(
+            &env.paths,
+            &staged.tx_id,
+            &existing_bytes,
+            &new_plist,
+            Some(&env.marker_a),
+            &previous_current,
+            true,
+            true,
+            &ledger_snapshot,
+            &staged.verified.executable_sha256,
+            Some(&rollback_id),
+            Some(&server_backup_file),
+        )
+        .unwrap();
+        {
+            let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+            let archived_exec = env.paths.generation_app_executable(&gen_b);
+            store
+                .stage_runtime_generation(
+                    &gen_b,
+                    &archived_exec.to_string_lossy(),
+                    &manifest_b,
+                    "host-app-update",
+                    now,
+                )
+                .unwrap();
+            store
+                .prepare_service_rollback(&ServiceRollbackRecord {
+                    rollback_id: rollback_id.clone(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: gen_b.clone(),
+                    server_plist_backup: Some(server_backup),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some(previous_current.to_string_lossy().into_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: now,
+                    state: "prepared".to_owned(),
+                })
+                .unwrap();
+        }
+
+        let backup_bundle_path = sibling_backup_path(&env.paths, &staged.tx_id);
+        let created_ms = now_ms_u64();
+        let mut journal = AppTransactionJournal {
+            schema_version: APP_METADATA_SCHEMA_VERSION,
+            transaction_id: staged.tx_id.clone(),
+            kind: AppTransactionKind::Update,
+            state: AppTransactionState::InProgress,
+            cutover_committed: false,
+            from_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+            to_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+            app_bundle: AppBundleJournalState {
+                app_path: env.paths.stable_app_bundle.to_string_lossy().into_owned(),
+                staging_path: Some(staged.staging_bundle_path.to_string_lossy().into_owned()),
+                backup_path: Some(backup_bundle_path.to_string_lossy().into_owned()),
+                old_bundle_sha256: Some(env.manifest_a.clone()),
+                new_bundle_sha256: manifest_b.clone(),
+                old_generation_id: Some(env.gen_a.clone()),
+                new_generation_id: gen_b.clone(),
+                signing_certificate_fingerprint: staged
+                    .verified
+                    .identity
+                    .certificate_fingerprint
+                    .clone(),
+                signing_designated_requirement: staged
+                    .verified
+                    .identity
+                    .designated_requirement
+                    .clone(),
+                rename_stage: AppBundleRenameStage::Staged,
+                previous_owner_pid: Some(old_pid),
+                new_owner_pid: None,
+                owner_launch_id: Some(env.paths.service_label.clone()),
+            },
+            recovery: Some(recovery),
+            created_at_ms: created_ms,
+            updated_at_ms: created_ms,
+            detail: Some("simulated crash seed".to_owned()),
+            next_step: None,
+        };
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+
+        let fresh_ops = FakeAppTransactionOps::new(fake_identity("AA"));
+        {
+            let mut guard = fresh_ops.state.lock().unwrap();
+            guard.loaded = true;
+            guard.pid = Some(old_pid);
+            guard.next_pid = 2000;
+            guard.running_generation = Some(env.gen_a.clone());
+        }
+
+        let stop_if_done = |ops: &FakeAppTransactionOps| {
+            let mut guard = ops.state.lock().unwrap();
+            guard.loaded = false;
+            guard.pid = None;
+            guard.running_generation = None;
+        };
+
+        if target_stage == AppBundleRenameStage::Staged {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::OldHostStopped;
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+        if target_stage == AppBundleRenameStage::OldHostStopped {
+            if after_action {
+                stop_if_done(&fresh_ops);
+            }
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+        stop_if_done(&fresh_ops);
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::OldMovedToBackup;
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+        if target_stage == AppBundleRenameStage::OldMovedToBackup && !after_action {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+        fs::rename(&env.paths.stable_app_bundle, &backup_bundle_path).unwrap();
+        if target_stage == AppBundleRenameStage::OldMovedToBackup {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::NewMovedToStable;
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+        if target_stage == AppBundleRenameStage::NewMovedToStable && !after_action {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+        fs::rename(&staged.staging_bundle_path, &env.paths.stable_app_bundle).unwrap();
+        if target_stage == AppBundleRenameStage::NewMovedToStable {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::PlistAndCurrentUpdated;
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+        if target_stage == AppBundleRenameStage::PlistAndCurrentUpdated && !after_action {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+        atomic_write_fsynced(&env.paths.plist, &new_plist, 0o600).unwrap();
+        switch_current_generation_id(&env.paths, &gen_b).unwrap();
+        write_app_layout_marker(&env.paths, &new_marker).unwrap();
+        if target_stage == AppBundleRenameStage::PlistAndCurrentUpdated {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::Bootstrapped;
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+        if target_stage == AppBundleRenameStage::Bootstrapped && !after_action {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+        fresh_ops
+            .bootstrap(&env.paths.plist, &env.paths.service_label)
+            .unwrap();
+        if target_stage == AppBundleRenameStage::Bootstrapped {
+            return CrashedUpdateSeed {
+                env,
+                bundle_a_bytes,
+                ledger_a_bytes,
+                bundle_b_bytes,
+                plist_b: new_plist,
+                marker_b,
+                gen_b,
+                manifest_b,
+                tx_id: staged.tx_id,
+                fresh_ops,
+            };
+        }
+
+        // Committed (post-commit, before deferred GC & terminal Committed state).
+        {
+            let mut store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+            let transition = GenerationTransitionRecord {
+                timestamp_ms: now_ms_i64(),
+                previous_generation: Some(env.gen_a.clone()),
+                new_generation: Some(gen_b.clone()),
+                previous_source_commit: None,
+                new_source_commit: None,
+                trigger: crate::qualification::generation_trigger("service_install"),
+            };
+            store
+                .activate_runtime_generation_with_transition(
+                    &gen_b,
+                    Some(&rollback_id),
+                    transition.timestamp_ms,
+                    &transition,
+                )
+                .unwrap();
+        }
+        journal.app_bundle.new_owner_pid = fresh_ops.service_pid(&env.paths.service_label);
+        journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
+        journal.state = AppTransactionState::InProgress;
+        journal.cutover_committed = true;
+        write_app_transaction_journal(&env.paths, &journal).unwrap();
+        if !after_action {
+            // Simulate host also dying right after commit so recovery must bootstrap B.
+            stop_if_done(&fresh_ops);
+        }
+
+        CrashedUpdateSeed {
+            env,
+            bundle_a_bytes,
+            ledger_a_bytes,
+            bundle_b_bytes,
+            plist_b: new_plist,
+            marker_b,
+            gen_b,
+            manifest_b,
+            tx_id: staged.tx_id,
+            fresh_ops,
+        }
     }
 
     #[test]
@@ -2366,6 +4009,8 @@ mod tests {
         ];
         for point in all_points {
             let env = setup_active_app_env(&format!("fail-{point:?}"));
+            let bundle_a_bytes = snapshot_dir_bytes(&env.paths.stable_app_bundle);
+            let ledger_a_bytes = snapshot_ledger_bytes(&env.paths.config_dir);
             env.ops.state.lock().unwrap().fail_at = Some(point);
             let err = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops)
                 .unwrap_err();
@@ -2377,6 +4022,16 @@ mod tests {
                 bundle_manifest_sha256(&env.paths.stable_app_bundle).unwrap(),
                 env.manifest_a,
                 "bundle mismatch after failure at {point:?}"
+            );
+            assert_eq!(
+                snapshot_dir_bytes(&env.paths.stable_app_bundle),
+                bundle_a_bytes,
+                "full app bundle bytes mismatch after failure at {point:?}"
+            );
+            assert_eq!(
+                snapshot_ledger_bytes(&env.paths.config_dir),
+                ledger_a_bytes,
+                "state ledger bytes mismatch after failure at {point:?}"
             );
             assert_eq!(
                 fs::read(&env.paths.plist).unwrap(),
@@ -2428,6 +4083,8 @@ mod tests {
         let gen_b = update_res["generation"].as_str().unwrap().to_owned();
         let manifest_b = update_res["sha256"].as_str().unwrap().to_owned();
         let plist_b = fs::read(&env.paths.plist).unwrap();
+        let bundle_b_bytes = snapshot_dir_bytes(&env.paths.stable_app_bundle);
+        let ledger_b_bytes = snapshot_ledger_bytes(&env.paths.config_dir);
 
         env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Health);
         let rb_err = rollback_app_bundle(&env.paths, &env.lease, &env.ops).unwrap_err();
@@ -2435,6 +4092,16 @@ mod tests {
         assert_eq!(
             bundle_manifest_sha256(&env.paths.stable_app_bundle).unwrap(),
             manifest_b
+        );
+        assert_eq!(
+            snapshot_dir_bytes(&env.paths.stable_app_bundle),
+            bundle_b_bytes,
+            "full app bundle bytes mismatch after rollback failure"
+        );
+        assert_eq!(
+            snapshot_ledger_bytes(&env.paths.config_dir),
+            ledger_b_bytes,
+            "state ledger bytes mismatch after rollback failure"
         );
         assert_eq!(fs::read(&env.paths.plist).unwrap(), plist_b);
         assert_eq!(
@@ -2462,5 +4129,406 @@ mod tests {
             journal.app_bundle.rename_stage,
             AppBundleRenameStage::RestoredOld
         );
+    }
+
+    #[test]
+    fn user_recovers_crashed_app_transaction_at_every_rename_stage() {
+        let pre_commit_cases = [
+            ("staged", AppBundleRenameStage::Staged, false),
+            (
+                "stopped-before",
+                AppBundleRenameStage::OldHostStopped,
+                false,
+            ),
+            ("stopped-after", AppBundleRenameStage::OldHostStopped, true),
+            (
+                "oldbak-before",
+                AppBundleRenameStage::OldMovedToBackup,
+                false,
+            ),
+            ("oldbak-after", AppBundleRenameStage::OldMovedToBackup, true),
+            (
+                "newstable-before",
+                AppBundleRenameStage::NewMovedToStable,
+                false,
+            ),
+            (
+                "newstable-after",
+                AppBundleRenameStage::NewMovedToStable,
+                true,
+            ),
+            (
+                "plist-before",
+                AppBundleRenameStage::PlistAndCurrentUpdated,
+                false,
+            ),
+            (
+                "plist-after",
+                AppBundleRenameStage::PlistAndCurrentUpdated,
+                true,
+            ),
+            ("boot-before", AppBundleRenameStage::Bootstrapped, false),
+            ("boot-after", AppBundleRenameStage::Bootstrapped, true),
+        ];
+
+        for (label, stage, after_action) in pre_commit_cases {
+            let seed = seed_crashed_update(&format!("crash-{label}"), stage, after_action);
+            let outcome = recover_unfinished_app_transaction_if_needed(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.fresh_ops,
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                AppTxRecoveryOutcome::RestoredOld {
+                    transaction_id: seed.tx_id.clone(),
+                    restored_generation: Some(seed.env.gen_a.clone()),
+                },
+                "unexpected outcome at {label}"
+            );
+            assert_eq!(
+                snapshot_dir_bytes(&seed.env.paths.stable_app_bundle),
+                seed.bundle_a_bytes,
+                "stable bundle bytes not identical after crash recovery at {label}"
+            );
+            assert_eq!(
+                snapshot_ledger_bytes(&seed.env.paths.config_dir),
+                seed.ledger_a_bytes,
+                "state ledger bytes not identical after crash recovery at {label}"
+            );
+            assert_eq!(fs::read(&seed.env.paths.plist).unwrap(), seed.env.plist_a);
+            assert_eq!(
+                fs::read(app_layout_marker_path(&seed.env.paths)).unwrap(),
+                seed.env.marker_a
+            );
+            assert_eq!(
+                current_target(&seed.env.paths).unwrap().unwrap(),
+                PathBuf::from("generations").join(&seed.env.gen_a)
+            );
+            assert_eq!(
+                seed.fresh_ops
+                    .state
+                    .lock()
+                    .unwrap()
+                    .running_generation
+                    .as_deref(),
+                Some(seed.env.gen_a.as_str())
+            );
+            assert!(sibling_temp_entries(&seed.env.paths.applications_dir).is_empty());
+            assert!(
+                !app_transactions_dir(&seed.env.paths)
+                    .join(tx_snapshot_dir_name(&seed.tx_id))
+                    .exists()
+            );
+            let journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            assert_eq!(journal.state, AppTransactionState::RolledBack);
+            assert_eq!(
+                journal.app_bundle.rename_stage,
+                AppBundleRenameStage::RestoredOld
+            );
+            assert!(!journal.cutover_committed);
+        }
+
+        // Crashed mid-recovery (`RollingBack`) resumes and restores byte-identical A.
+        {
+            let seed = seed_crashed_update(
+                "crash-rolling-back",
+                AppBundleRenameStage::NewMovedToStable,
+                true,
+            );
+            let mut journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            journal.state = AppTransactionState::RollingBack;
+            write_app_transaction_journal(&seed.env.paths, &journal).unwrap();
+            fs::rename(
+                &seed.env.paths.stable_app_bundle,
+                sibling_staging_path(&seed.env.paths, &seed.tx_id),
+            )
+            .unwrap();
+            let outcome = recover_unfinished_app_transaction_if_needed(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.fresh_ops,
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                AppTxRecoveryOutcome::RestoredOld {
+                    transaction_id: seed.tx_id.clone(),
+                    restored_generation: Some(seed.env.gen_a.clone()),
+                }
+            );
+            assert_eq!(
+                snapshot_dir_bytes(&seed.env.paths.stable_app_bundle),
+                seed.bundle_a_bytes
+            );
+            assert_eq!(
+                snapshot_ledger_bytes(&seed.env.paths.config_dir),
+                seed.ledger_a_bytes
+            );
+        }
+
+        // Crashed right after durable commit (`cutover_committed = true`) finishes forward
+        // with zero return to A or split topology.
+        {
+            let seed =
+                seed_crashed_update("crash-committed", AppBundleRenameStage::Committed, false);
+            let outcome = recover_unfinished_app_transaction_if_needed(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.fresh_ops,
+            )
+            .unwrap();
+            assert_eq!(
+                outcome,
+                AppTxRecoveryOutcome::CompletedForward {
+                    transaction_id: seed.tx_id.clone(),
+                    active_generation: seed.gen_b.clone(),
+                }
+            );
+            assert_eq!(
+                snapshot_dir_bytes(&seed.env.paths.stable_app_bundle),
+                seed.bundle_b_bytes
+            );
+            assert_eq!(fs::read(&seed.env.paths.plist).unwrap(), seed.plist_b);
+            assert_eq!(
+                fs::read(app_layout_marker_path(&seed.env.paths)).unwrap(),
+                seed.marker_b
+            );
+            assert_eq!(
+                current_target(&seed.env.paths).unwrap().unwrap(),
+                PathBuf::from("generations").join(&seed.gen_b)
+            );
+            assert_eq!(
+                seed.fresh_ops
+                    .state
+                    .lock()
+                    .unwrap()
+                    .running_generation
+                    .as_deref(),
+                Some(seed.gen_b.as_str())
+            );
+            assert!(sibling_temp_entries(&seed.env.paths.applications_dir).is_empty());
+            let store = StateStore::open_in_dir(&seed.env.paths.config_dir, "state").unwrap();
+            assert_eq!(
+                store
+                    .active_runtime_generation()
+                    .unwrap()
+                    .unwrap()
+                    .generation_id,
+                seed.gen_b
+            );
+            let journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            assert_eq!(journal.state, AppTransactionState::Committed);
+            assert!(journal.cutover_committed);
+        }
+
+        // Host start recovery scenarios:
+        // 1. Live lease held at Bootstrapped -> Proceed (does not disrupt active updater).
+        {
+            let seed =
+                seed_crashed_update("host-live-lease", AppBundleRenameStage::Bootstrapped, true);
+            let action = recover_app_transaction_on_host_start_in(
+                &seed.env.paths,
+                &seed.fresh_ops,
+                seed.fresh_ops
+                    .service_pid(&seed.env.paths.service_label)
+                    .unwrap(),
+                Some(&seed.gen_b),
+            )
+            .unwrap();
+            assert_eq!(action, HostStartRecoveryAction::Proceed);
+        }
+
+        // 2. External host start after pre-commit crash (lease dropped) recovers A and hands off.
+        {
+            let seed = seed_crashed_update(
+                "host-external-precommit",
+                AppBundleRenameStage::PlistAndCurrentUpdated,
+                true,
+            );
+            drop(seed.env.lease);
+            let action = recover_app_transaction_on_host_start_in(
+                &seed.env.paths,
+                &seed.fresh_ops,
+                999_999,
+                None,
+            )
+            .unwrap();
+            assert_eq!(action, HostStartRecoveryAction::HandedOffToService);
+            assert_eq!(
+                snapshot_dir_bytes(&seed.env.paths.stable_app_bundle),
+                seed.bundle_a_bytes
+            );
+            assert_eq!(
+                snapshot_ledger_bytes(&seed.env.paths.config_dir),
+                seed.ledger_a_bytes
+            );
+            // Re-acquire lease so TestEnv drops cleanly.
+            let _lease = ServiceMutationLease::acquire(&seed.env.paths.config_dir).unwrap();
+            let _ = seed.manifest_b;
+        }
+
+        // 3. Launchd owner starting under post-commit new generation finishes forward -> Proceed.
+        {
+            let seed = seed_crashed_update(
+                "host-launchd-postcommit",
+                AppBundleRenameStage::Committed,
+                true,
+            );
+            drop(seed.env.lease);
+            let pid_b = seed
+                .fresh_ops
+                .service_pid(&seed.env.paths.service_label)
+                .unwrap();
+            let action = recover_app_transaction_on_host_start_in(
+                &seed.env.paths,
+                &seed.fresh_ops,
+                pid_b,
+                Some(&seed.gen_b),
+            )
+            .unwrap();
+            assert_eq!(action, HostStartRecoveryAction::Proceed);
+            assert!(sibling_temp_entries(&seed.env.paths.applications_dir).is_empty());
+            let journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            assert_eq!(journal.state, AppTransactionState::Committed);
+        }
+
+        // 4. Launchd owner starting under uncommitted new generation refuses to silently serve.
+        {
+            let seed = seed_crashed_update(
+                "host-launchd-wrong-gen",
+                AppBundleRenameStage::Bootstrapped,
+                true,
+            );
+            drop(seed.env.lease);
+            let pid_b = seed
+                .fresh_ops
+                .service_pid(&seed.env.paths.service_label)
+                .unwrap();
+            let err = recover_app_transaction_on_host_start_in(
+                &seed.env.paths,
+                &seed.fresh_ops,
+                pid_b,
+                Some(&seed.gen_b),
+            )
+            .unwrap_err();
+            assert!(err.contains("status=recovery_reload_required"), "{err}");
+            assert!(err.contains("next_step="), "{err}");
+
+            // Next service mutation recovers A cleanly.
+            let lease = ServiceMutationLease::acquire(&seed.env.paths.config_dir).unwrap();
+            let res = run_app_bundle_update(
+                &seed.env.paths,
+                &lease,
+                &seed.env.bin_b,
+                "1.5.1",
+                &seed.fresh_ops,
+            )
+            .unwrap();
+            assert_eq!(res["ok"], json!(true));
+            assert_eq!(res["generation"], json!(seed.gen_b));
+        }
+    }
+
+    #[test]
+    fn user_fails_closed_when_app_transaction_recovery_cannot_be_proven() {
+        // Case 1: Missing backup makes pre-commit recovery unprovable -> RecoveryFailed + clear next_step.
+        {
+            let seed = seed_crashed_update(
+                "unprovable-missing-backup",
+                AppBundleRenameStage::NewMovedToStable,
+                true,
+            );
+            fs::remove_dir_all(sibling_backup_path(&seed.env.paths, &seed.tx_id)).unwrap();
+            let err = recover_unfinished_app_transaction_if_needed(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.fresh_ops,
+            )
+            .unwrap_err();
+            assert!(err.contains("status=recovery_failed"), "{err}");
+            assert!(err.contains("next_step="), "{err}");
+
+            let journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            assert_eq!(journal.state, AppTransactionState::RecoveryFailed);
+            assert!(journal.next_step.is_some());
+
+            // Subsequent host start, update, and rollback all refuse safely; status reports it.
+            let start_err = recover_app_transaction_on_host_start_in(
+                &seed.env.paths,
+                &seed.fresh_ops,
+                999_999,
+                None,
+            )
+            .unwrap_err();
+            assert!(start_err.contains("status=recovery_failed"), "{start_err}");
+            assert!(start_err.contains("next_step="), "{start_err}");
+
+            let update_err = run_app_bundle_update(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.env.bin_b,
+                "1.5.1",
+                &seed.fresh_ops,
+            )
+            .unwrap_err();
+            assert!(
+                update_err.contains("status=recovery_failed"),
+                "{update_err}"
+            );
+
+            let rb_err =
+                rollback_app_bundle(&seed.env.paths, &seed.env.lease, &seed.fresh_ops).unwrap_err();
+            assert!(rb_err.contains("status=recovery_failed"), "{rb_err}");
+
+            let status = status_with(
+                &seed.env.paths,
+                || false,
+                || false,
+                || false,
+                |_desc, _loaded| false,
+            )
+            .unwrap();
+            assert_eq!(status["ok"], json!(false));
+            assert_eq!(
+                status["app_transaction"]["status"],
+                json!("recovery_failed")
+            );
+            assert!(status["app_transaction"]["next_step"].is_string());
+        }
+
+        // Case 2: Corrupted ledger snapshot fails pre-validation before touching live files.
+        {
+            let seed = seed_crashed_update(
+                "unprovable-corrupt-ledger-snap",
+                AppBundleRenameStage::NewMovedToStable,
+                true,
+            );
+            let snap_db = app_transactions_dir(&seed.env.paths)
+                .join(tx_snapshot_dir_name(&seed.tx_id))
+                .join("ledger")
+                .join("state.db");
+            fs::write(&snap_db, b"corrupted-snapshot-bytes").unwrap();
+            let err = recover_unfinished_app_transaction_if_needed(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.fresh_ops,
+            )
+            .unwrap_err();
+            assert!(err.contains("status=recovery_failed"), "{err}");
+            assert!(err.contains("sha256 mismatch"), "{err}");
+            assert!(!seed.fresh_ops.state.lock().unwrap().loaded);
+        }
     }
 }
