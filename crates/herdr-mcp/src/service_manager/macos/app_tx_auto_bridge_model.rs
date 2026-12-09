@@ -42,7 +42,7 @@ mod auto_bridge_model {
         RepairSourceLayout,
         RepairTargetLayout,
         HealthOnly,
-        AdmitTarget,
+        VerifyRunningTarget,
     }
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     enum Refusal {
@@ -87,8 +87,16 @@ mod auto_bridge_model {
             Phase::Staged | Phase::Aborted => Plan::RepairSourceLayout,
             Phase::Chosen | Phase::Admitted if !new_image || !new_plist => Plan::RepairTargetLayout,
             Phase::Chosen => Plan::HealthOnly,
-            Phase::Admitted => Plan::AdmitTarget,
+            Phase::Admitted => Plan::VerifyRunningTarget,
         })
+    }
+    // A disk plist does NOT say what launchd cached or which executable is running.
+    // The caller must have observed the registered job, its actual executable generation
+    // and the launch descriptor used by that instance. This fixture supplies observations;
+    // an actual macOS attestor and an application-side admission gate are still missing.
+    fn can_serve(record: &Record, disk: &Owner, running: Option<&Owner>) -> bool {
+        plan(record, disk) == Ok(Plan::VerifyRunningTarget)
+            && running == Some(&record.binding.target)
     }
     fn advance(record: &Record, observed: &Owner, next: Phase) -> Result<Record, Refusal> {
         let current = plan(record, observed)?;
@@ -120,7 +128,7 @@ mod auto_bridge_model {
             install: identity(&p.config_dir),
             store: identity(&p.config_dir.join("state.db")),
             source: owner(&s.env.gen_a, old_plist),
-            target: owner(&s.gen_b, &target_plist(&s, old_plist)),
+            target: owner(&s.gen_b, &target_plist(s, old_plist)),
         }
     }
     fn target_plist(s: &CrashedUpdateSeed, source: &[u8]) -> Vec<u8> {
@@ -206,7 +214,7 @@ mod auto_bridge_model {
                 &admitted,
                 Plan::RepairTargetLayout,
                 Plan::RepairTargetLayout,
-                Plan::AdmitTarget,
+                Plan::VerifyRunningTarget,
             ),
         ] {
             persist(&file, head);
@@ -223,6 +231,77 @@ mod auto_bridge_model {
         }
         assert!(snapshot_ledger_bytes(&p.config_dir) == ledger);
         assert_eq!(observed_owner(&s), mixed);
+    }
+
+    #[test]
+    fn auto_bridge_real_disk_crash_prefixes_in_both_orders_do_not_imply_launchd_reloaded() {
+        let s = seed_crashed_update(
+            "auto-bridge-orders",
+            AppBundleRenameStage::Bootstrapped,
+            false,
+        );
+        let p = &s.env.paths;
+        let (_listener, _, source) = write_mixed_legacy_plist(p, &s.env.gen_a, true);
+        let target = target_plist(&s, &source);
+        let pair = fixture(&s, &source);
+        let file = s.env.root.join("install-intent.json");
+        let ledger = snapshot_ledger_bytes(&p.config_dir);
+        let stale_cached = Owner {
+            plist: pair.source.plist.clone(),
+            ..pair.target.clone()
+        };
+        for phase in [
+            Phase::Staged,
+            Phase::Chosen,
+            Phase::Admitted,
+            Phase::Aborted,
+        ] {
+            let head = Record {
+                binding: pair.clone(),
+                phase,
+            };
+            persist(&file, &head);
+            for pointer_first in [true, false] {
+                switch_current_generation_id(p, &s.env.gen_a).unwrap();
+                atomic_write_fsynced(&p.plist, &source, 0o600).unwrap();
+                for prefix in 0..=2 {
+                    if prefix > 0 {
+                        if (prefix == 1) == pointer_first {
+                            switch_current_generation_id(p, &s.gen_b).unwrap();
+                        } else {
+                            atomic_write_fsynced(&p.plist, &target, 0o600).unwrap();
+                        }
+                    }
+                    let bytes = fs::read(&file).unwrap();
+                    let cold = checked(Some(&pair), Some(&head), &bytes).unwrap();
+                    let disk = observed_owner(&s);
+                    let want = match (phase, prefix) {
+                        (Phase::Staged | Phase::Aborted, 0) => Plan::KeepSource,
+                        (Phase::Staged | Phase::Aborted, _) => Plan::RepairSourceLayout,
+                        (Phase::Chosen, 2) => Plan::HealthOnly,
+                        (Phase::Admitted, 2) => Plan::VerifyRunningTarget,
+                        _ => Plan::RepairTargetLayout,
+                    };
+                    assert_eq!(
+                        plan(cold, &disk),
+                        Ok(want),
+                        "{phase:?} pointer_first={pointer_first} prefix={prefix}"
+                    );
+                    for cached in [
+                        None,
+                        Some(&pair.source),
+                        Some(&stale_cached),
+                        Some(&pair.target),
+                    ] {
+                        assert_eq!(
+                            can_serve(cold, &disk, cached),
+                            phase == Phase::Admitted && prefix == 2 && cached == Some(&pair.target)
+                        );
+                    }
+                }
+            }
+        }
+        assert!(snapshot_ledger_bytes(&p.config_dir) == ledger);
     }
 
     #[test]
@@ -323,7 +402,9 @@ mod auto_bridge_model {
         atomic_write_fsynced(&p.plist, &target_plist(&s, &legacy), 0o600).unwrap();
         let actual = observed_owner(&s);
         assert_eq!(actual, pair.target);
-        assert_eq!(plan(resumed, &actual), Ok(Plan::AdmitTarget));
+        assert_eq!(plan(resumed, &actual), Ok(Plan::VerifyRunningTarget));
+        assert!(!can_serve(resumed, &actual, None));
+        assert!(can_serve(resumed, &actual, Some(&pair.target)));
         assert!(after_ack == snapshot_ledger_bytes(&p.config_dir));
         let mut later = FenceProbe::start(p, "external");
         later.channel.write_all(b"G").unwrap();
