@@ -3,7 +3,7 @@
 //! In production, no out-of-band release/platform provider is wired yet (`selected` passes
 //! `None`), so any bridge-declared or split-layout job fails closed before opening the
 //! writable `UpdateStore` or touching `GenericInstall`.
-#![allow(dead_code)]
+#![cfg_attr(not(test), allow(dead_code))]
 
 use super::{
     legacy_pair::{self, VerifiedPair},

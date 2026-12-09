@@ -185,25 +185,66 @@ impl Authority {
     // not claimed to form one atomic commit. If interrupted after rename, re-entry finishes
     // in the forward direction and fsyncs the parent even if the target already matches.
     fn apply(&self, l: &Lease, i: &ObservedInstall, after_rename: impl FnOnce()) -> C<Effect> {
+        self.apply_generations(
+            l,
+            i,
+            Path::new("generations/a"),
+            Path::new("generations/b"),
+            after_rename,
+        )
+    }
+    fn apply_generations(
+        &self,
+        l: &Lease,
+        i: &ObservedInstall,
+        source_target: &Path,
+        target_target: &Path,
+        after_rename: impl FnOnce(),
+    ) -> C<Effect> {
         i.present()?;
         if l.install != i.id {
             return Err(Deny::WrongInstall);
         }
-        self.txn(|t|{
-          let phase:Option<String>=t.query_row("SELECT phase FROM active WHERE install=?1 AND job=?2 AND epoch=?3 AND pair=?4 AND owner=?5 AND serial=?6",
-            params![i.id,l.key.job,l.key.epoch,l.key.pair,l.owner,l.serial],|r|r.get(0)).optional().map_err(|_|Deny::Failure)?;
-          let phase=phase.ok_or(Deny::WrongOwner)?;if !matches!(&phase[..],"spent"|"applied"){return Err(Deny::WrongOwner)}
-          let ptr=i.root.join("current");let actual=fs::read_link(&ptr).map_err(|_|Deny::UnknownLayout)?;
-          let result=if actual==Path::new("generations/b"){Effect::AlreadySelected}
-          else if actual==Path::new("generations/a") && phase=="spent"{
-              let next=i.root.join(format!(".next-{}",l.serial));symlink("generations/b",&next).map_err(|_|Deny::Failure)?;
-              fs::rename(next,&ptr).map_err(|_|Deny::Failure)?;after_rename();Effect::SelectTarget
-          }else{return Err(Deny::UnknownLayout)};
-          i.dir.sync_all().map_err(|_|Deny::Failure)?;
-          if phase!="applied"{
-              t.execute("UPDATE active SET phase='applied' WHERE install=?1",[&i.id]).map_err(|_|Deny::Failure)?;
-              t.execute("INSERT INTO audit(install,epoch,event) VALUES(?1,?2,'apply')",params![i.id,l.key.epoch]).map_err(|_|Deny::Failure)?;
-          }Ok(result)
+        self.txn(|t| {
+            let phase: Option<String> = t
+                .query_row(
+                    "SELECT phase FROM active WHERE install=?1 AND job=?2 AND epoch=?3 AND pair=?4 AND owner=?5 AND serial=?6",
+                    params![i.id, l.key.job, l.key.epoch, l.key.pair, l.owner, l.serial],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| Deny::Failure)?;
+            let phase = phase.ok_or(Deny::WrongOwner)?;
+            if !matches!(&phase[..], "spent" | "applied") {
+                return Err(Deny::WrongOwner);
+            }
+            let ptr = i.root.join("current");
+            let actual = fs::read_link(&ptr).map_err(|_| Deny::UnknownLayout)?;
+            let result = if actual == target_target {
+                Effect::AlreadySelected
+            } else if actual == source_target && phase == "spent" {
+                let next = i.root.join(format!(".next-{}", l.serial));
+                symlink(target_target, &next).map_err(|_| Deny::Failure)?;
+                fs::rename(next, &ptr).map_err(|_| Deny::Failure)?;
+                after_rename();
+                Effect::SelectTarget
+            } else {
+                return Err(Deny::UnknownLayout);
+            };
+            i.dir.sync_all().map_err(|_| Deny::Failure)?;
+            if phase != "applied" {
+                t.execute(
+                    "UPDATE active SET phase='applied' WHERE install=?1",
+                    [&i.id],
+                )
+                .map_err(|_| Deny::Failure)?;
+                t.execute(
+                    "INSERT INTO audit(install,epoch,event) VALUES(?1,?2,'apply')",
+                    params![i.id, l.key.epoch],
+                )
+                .map_err(|_| Deny::Failure)?;
+            }
+            Ok(result)
         })
     }
 }
@@ -465,4 +506,681 @@ fn legacy_consume_process_exit_after_spend_before_first_file_change() {
 #[test]
 fn legacy_consume_process_exit_after_rename_before_durable_finish() {
     crash_and_reenter("after-rename", 74)
+}
+
+pub(super) mod joined {
+    use super::*;
+    use crate::updater::{
+        legacy_pair::{
+            ActiveAttempt, Envelope, LiveAttempt, OnDisk, Refusal, VerifiedPair,
+            verify_after_sigstore_for_test, verify_claimed,
+        },
+        legacy_worker::{self, Choice, LayoutTransaction, ProofSource},
+        sha256_bytes,
+    };
+    use crate::updater_store::UpdateStore;
+    use serde_json::{Value, json};
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::ExitCode;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const SOURCE_BYTES: &[u8] = b"isolated-stock-1.4.1-artifact";
+    const TARGET_BYTES: &[u8] = b"isolated-bridge-1.5.0-artifact";
+    const PLATFORM: &str = "aarch64-apple-darwin";
+    const STOCK_COMMIT: &str = "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum WorkerCase {
+        VerifiedBridge,
+        MissingAttestation,
+        ConflictingQualification,
+        ProvenNotChosen,
+        UncertainCommit,
+        UnclaimedJob,
+    }
+
+    struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &std::ffi::OsStr)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(key, val)| {
+                    let prev = std::env::var_os(key);
+                    unsafe { std::env::set_var(key, val) };
+                    (*key, prev)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in self.0.drain(..).rev() {
+                unsafe {
+                    match prev {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    struct JoinedRig {
+        root: PathBuf,
+        config: PathBuf,
+        plist: PathBuf,
+        plist_bytes: Vec<u8>,
+        gen_a: String,
+        gen_b: String,
+        job_id: String,
+        auth: Authority,
+        install: ObservedInstall,
+        writer: crate::state_store::StateStore,
+        _env: EnvGuard,
+    }
+    impl Drop for JoinedRig {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn test_manifest(version: &str, commit: &str, bytes: &[u8]) -> Value {
+        let c = crate::contract::identity().unwrap();
+        let tag = format!("v{version}");
+        let name = format!("herdr-mcp-{version}-{PLATFORM}");
+        json!({
+            "schema_version": crate::release_trust::MANIFEST_SCHEMA_VERSION,
+            "product": "herdr-mcp",
+            "state_schema": crate::state_store::SCHEMA_VERSION,
+            "version": version,
+            "tag": tag,
+            "release_identity": {
+                "tag": tag,
+                "source_commit": commit,
+                "source_ref": format!("refs/tags/{tag}"),
+            },
+            "repository_identity": {
+                "repository": crate::release_trust::RELEASE_REPOSITORY,
+                "repository_id": crate::release_trust::RELEASE_REPOSITORY_ID,
+            },
+            "provenance": {
+                "predicate_type": crate::release_trust::SLSA_PROVENANCE_V1,
+                "attestation": crate::release_trust::GITHUB_ARTIFACT_ATTESTATION,
+                "bundle_media_type": crate::release_trust::SIGSTORE_BUNDLE_V03,
+                "workflow": crate::release_trust::RELEASE_WORKFLOW,
+                "workflow_name": crate::release_trust::RELEASE_WORKFLOW_NAME,
+                "issuer": crate::release_trust::RELEASE_ISSUER,
+                "runner_environment": crate::release_trust::RELEASE_RUNNER_ENVIRONMENT,
+            },
+            "contract": { "epoch": c.epoch, "hash": c.hash, "tool_count": c.tool_count },
+            "assets": [{
+                "name": name,
+                "target": PLATFORM,
+                "size": bytes.len(),
+                "sha256": sha256_bytes(bytes),
+                "url": format!(
+                    "https://github.com/{}/releases/download/{tag}/{name}",
+                    crate::release_trust::RELEASE_REPOSITORY
+                ),
+            }]
+        })
+    }
+
+    fn ledger_snapshot(config: &Path) -> [Option<Vec<u8>>; 4] {
+        [
+            "state.db",
+            "state.db-wal",
+            "state.db-shm",
+            "state.db-journal",
+        ]
+        .map(|name| fs::read(config.join(name)).ok())
+    }
+
+    fn ack_count(config: &Path, marker: &str) -> i64 {
+        let conn = Connection::open_with_flags(
+            config.join("state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM service_events WHERE action='joined_bridge_ack' AND outcome=?1",
+            [marker],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    impl JoinedRig {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "h3-worker-joined-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let home = root.join("home");
+            let config = root.join("config");
+            fs::create_dir_all(home.join("Library/LaunchAgents")).unwrap();
+            fs::create_dir_all(&config).unwrap();
+            let instance = "joined-test";
+            let gen_a = format!("rust-{}", &sha256_bytes(SOURCE_BYTES)[..16]);
+            let gen_b = format!("rust-{}", &sha256_bytes(TARGET_BYTES)[..16]);
+            let gen_a_bin = config
+                .join("runtime/generations")
+                .join(&gen_a)
+                .join("herdr-mcp");
+            let gen_b_bin = config
+                .join("runtime/generations")
+                .join(&gen_b)
+                .join("herdr-mcp");
+            fs::create_dir_all(gen_a_bin.parent().unwrap()).unwrap();
+            fs::create_dir_all(gen_b_bin.parent().unwrap()).unwrap();
+            fs::write(&gen_a_bin, SOURCE_BYTES).unwrap();
+            fs::write(&gen_b_bin, TARGET_BYTES).unwrap();
+            fs::set_permissions(&gen_a_bin, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&gen_b_bin, fs::Permissions::from_mode(0o700)).unwrap();
+            symlink(
+                Path::new("generations").join(&gen_a),
+                config.join("runtime/current"),
+            )
+            .unwrap();
+
+            // Authentic markerless v1.4.1 SplitCandidateV1 LaunchAgent plist.
+            let label = format!("dev.herdr-mcp.{instance}");
+            let plist = home
+                .join("Library/LaunchAgents")
+                .join(format!("{label}.plist"));
+            let current_bin = config.join("runtime/current/herdr-mcp");
+            let plist_xml = format!(
+                concat!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                    "<plist version=\"1.0\"><dict>\n",
+                    "<key>Label</key><string>{}</string>\n",
+                    "<key>ProgramArguments</key><array><string>{}</string><string>candidate</string><string>--port</string><string>45871</string></array>\n",
+                    "<key>EnvironmentVariables</key><dict>\n",
+                    "<key>HERDR_MCP_SERVICE_IMPL</key><string>rust</string>\n",
+                    "<key>HERDR_MCP_RUNTIME_GENERATION</key><string>{}</string>\n",
+                    "<key>HERDR_MCP_CONFIG_DIR</key><string>{}</string>\n",
+                    "<key>HERDR_MCP_STATE_DIR</key><string>{}</string>\n",
+                    "<key>HERDR_MCP_TCC_BROKER</key><string>1</string>\n",
+                    "</dict>\n",
+                    "</dict></plist>\n"
+                ),
+                label,
+                current_bin.display(),
+                gen_a,
+                config.display(),
+                config.display()
+            );
+            let plist_bytes = plist_xml.into_bytes();
+            fs::write(&plist, &plist_bytes).unwrap();
+
+            // Independent real SQLite/WAL business DB writer open across the worker route.
+            let writer = crate::state_store::StateStore::open_in_dir(&config, "state").unwrap();
+            writer
+                .record_service_event("joined_bridge_ack", "pre-worker", None, 100, Some("v141"))
+                .unwrap();
+
+            let target_sha = sha256_bytes(TARGET_BYTES);
+            let job_id = format!("upd-1000-100-{}", &target_sha[..8]);
+            let staged_bin = config
+                .join("update/jobs")
+                .join(&job_id)
+                .join("herdr-mcp-candidate");
+            fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+            fs::write(&staged_bin, TARGET_BYTES).unwrap();
+            fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let env_guard = EnvGuard::set(&[
+                ("HOME", home.as_os_str()),
+                ("HERDR_MCP_CONFIG_DIR", config.as_os_str()),
+                ("HERDR_MCP_INSTANCE", std::ffi::OsStr::new(instance)),
+                ("HERDR_MCP_STATE_DIR", config.as_os_str()),
+                ("HERDR_MCP_DEV_STATE_DIR", root.join("dev").as_os_str()),
+                ("HERDR_SOCKET_PATH", root.join("herdr.sock").as_os_str()),
+            ]);
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let schema = crate::state_store::SCHEMA_VERSION;
+            UpdateStore::open(&paths)
+                .unwrap()
+                .create_update_job(&crate::updater_store::UpdateJobRecord {
+                    job_id: job_id.clone(),
+                    version: "1.5.0".into(),
+                    target: PLATFORM.into(),
+                    asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                    sha256: target_sha,
+                    binary_path: staged_bin.to_string_lossy().into_owned(),
+                    state_schema_source: schema,
+                    state_schema_target: schema,
+                    state: "queued".into(),
+                    detail: Some("verified candidate staged".into()),
+                    worker_pid: None,
+                    created_at: 1000,
+                    updated_at: 1000,
+                })
+                .unwrap();
+
+            let install = ObservedInstall::inspect(&config.join("runtime")).unwrap();
+            let auth = Authority(root.join("external-authority.db"));
+            let c = Connection::open(&auth.0).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+                 CREATE TABLE active(install TEXT PRIMARY KEY,job TEXT NOT NULL,epoch INTEGER NOT NULL,pair TEXT NOT NULL,phase TEXT NOT NULL,owner TEXT,serial INTEGER NOT NULL);
+                 CREATE TABLE audit(install TEXT,epoch INTEGER,event TEXT);
+                 CREATE UNIQUE INDEX one_spend ON audit(install,epoch) WHERE event='consume';",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO active VALUES(?1,?2,12,?3,'issued',NULL,0)",
+                params![install.id, job_id, "bridge-pair"],
+            )
+            .unwrap();
+
+            Self {
+                root,
+                config,
+                plist,
+                plist_bytes,
+                gen_a,
+                gen_b,
+                job_id,
+                auth,
+                install,
+                writer,
+                _env: env_guard,
+            }
+        }
+
+        fn count_audit(&self, event: &str) -> i64 {
+            self.auth
+                .connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM audit WHERE event=?1", [event], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        }
+    }
+
+    struct OpenHandles {
+        cfg: File,
+        store: File,
+        installed: File,
+        staged: File,
+        live: LiveAttempt,
+        active: ActiveAttempt,
+    }
+
+    struct LabProofSource {
+        case: WorkerCase,
+        claimed_job_id: String,
+        config: PathBuf,
+        instance: String,
+        gen_a: String,
+        gen_b: String,
+        auth: Authority,
+        install: ObservedInstall,
+        restored: Rc<AtomicBool>,
+        source_manifest: Vec<u8>,
+        target_manifest: Vec<u8>,
+        qualification: Vec<u8>,
+        _open_handles: std::cell::RefCell<Option<OpenHandles>>,
+    }
+
+    impl LabProofSource {
+        fn new(rig: &JoinedRig, case: WorkerCase, restored: Rc<AtomicBool>) -> Self {
+            let s = test_manifest("1.4.1", STOCK_COMMIT, SOURCE_BYTES);
+            let mut t = test_manifest("1.5.0", &"b".repeat(40), TARGET_BYTES);
+            let mut q = json!({
+                "profile": "stock-1.4.1-split-v1",
+                "platform": PLATFORM,
+                "source_sha256": sha256_bytes(SOURCE_BYTES),
+                "target_sha256": sha256_bytes(TARGET_BYTES),
+                "state_schema": crate::state_store::SCHEMA_VERSION,
+                "control_hash": crate::contract::identity().unwrap().hash,
+                "data": "bidirectional-same-store-no-rewind",
+                "auth": "existing-broker-identity-no-prompt",
+                "layout": "split-candidate-no-host-migration",
+                "link": "preserve-existing-owner-and-credentials"
+            });
+            if case == WorkerCase::ConflictingQualification {
+                q["auth"] = json!("prompt-required");
+            }
+            let q_bytes = serde_json::to_vec(&q).unwrap();
+            t["legacy_compatible_pairs"] = json!([{
+                "platform": PLATFORM,
+                "source_commit": STOCK_COMMIT,
+                "source_sha256": sha256_bytes(SOURCE_BYTES),
+                "target_sha256": sha256_bytes(TARGET_BYTES),
+                "qualification_sha256": sha256_bytes(&q_bytes)
+            }]);
+            let qualifier = sha256_bytes(&q_bytes);
+            rig.auth
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE active SET pair=?1 WHERE install=?2",
+                    params![qualifier, rig.install.id],
+                )
+                .unwrap();
+            let claimed_job_id = if case == WorkerCase::UnclaimedJob {
+                "upd-other-job-00000000".to_owned()
+            } else {
+                rig.job_id.clone()
+            };
+            Self {
+                case,
+                claimed_job_id,
+                config: rig.config.clone(),
+                instance: "joined-test".to_owned(),
+                gen_a: rig.gen_a.clone(),
+                gen_b: rig.gen_b.clone(),
+                auth: Authority(rig.auth.0.clone()),
+                install: ObservedInstall::inspect(&rig.config.join("runtime")).unwrap(),
+                restored,
+                source_manifest: serde_json::to_vec(&s).unwrap(),
+                target_manifest: serde_json::to_vec(&t).unwrap(),
+                qualification: q_bytes,
+                _open_handles: std::cell::RefCell::new(None),
+            }
+        }
+    }
+
+    struct LabTx {
+        case: WorkerCase,
+        auth: Authority,
+        lease: Lease,
+        install: ObservedInstall,
+        source_target: PathBuf,
+        target_target: PathBuf,
+        restored: Rc<AtomicBool>,
+    }
+
+    impl LayoutTransaction for LabTx {
+        fn choose(&self) -> Result<Choice, String> {
+            match self.case {
+                WorkerCase::VerifiedBridge => {
+                    self.auth
+                        .apply_generations(
+                            &self.lease,
+                            &self.install,
+                            &self.source_target,
+                            &self.target_target,
+                            || {},
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                    Ok(Choice::DurablePendingOwner)
+                }
+                WorkerCase::ProvenNotChosen => Ok(Choice::ProvenNotChosen),
+                WorkerCase::UncertainCommit => Err("indeterminate_commit_state".to_owned()),
+                _ => unreachable!("non-executable case should fail in verify"),
+            }
+        }
+        fn restore_program_selection(&self) -> Result<(), String> {
+            let tmp = self.install.root.join(".restore-current");
+            let _ = fs::remove_file(&tmp);
+            symlink(&self.source_target, &tmp).map_err(|e| e.to_string())?;
+            fs::rename(&tmp, self.install.root.join("current")).map_err(|e| e.to_string())?;
+            self.install.dir.sync_all().map_err(|e| e.to_string())?;
+            self.restored.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl ProofSource for LabProofSource {
+        fn claimed_job(&self) -> &str {
+            &self.claimed_job_id
+        }
+        fn verify<'a>(
+            &'a self,
+            paths: &crate::paths::RuntimePaths,
+            job: &'a crate::updater_store::UpdateJobRecord,
+        ) -> Result<VerifiedPair<'a>, Refusal> {
+            let cfg_file = File::open(&paths.config_dir).map_err(|_| Refusal::LocalIdentity)?;
+            let store_file = File::open(paths.config_dir.join("state.db"))
+                .map_err(|_| Refusal::LocalIdentity)?;
+            let installed_path = paths
+                .config_dir
+                .join("runtime/generations")
+                .join(&self.gen_a)
+                .join("herdr-mcp");
+            let installed_file = File::open(&installed_path).map_err(|_| Refusal::LocalIdentity)?;
+            let staged_file = File::open(&job.binary_path).map_err(|_| Refusal::LocalIdentity)?;
+            let live = LiveAttempt::for_test(
+                job.job_id.clone(),
+                self.instance.clone(),
+                paths.config_dir.clone(),
+                &cfg_file,
+                &store_file,
+                802,
+                sha256_bytes(SOURCE_BYTES),
+                File::open(&installed_path).map_err(|_| Refusal::LocalIdentity)?,
+                923,
+                sha256_bytes(TARGET_BYTES),
+                File::open(&job.binary_path).map_err(|_| Refusal::LocalIdentity)?,
+                crate::service_manager::ServiceLayout::SplitCandidateV1,
+                self.gen_a.clone(),
+                12,
+            )?;
+            let active = ActiveAttempt::for_test(job.job_id.clone(), &cfg_file, 12)?;
+            *self._open_handles.borrow_mut() = Some(OpenHandles {
+                cfg: cfg_file,
+                store: store_file,
+                installed: installed_file,
+                staged: staged_file,
+                live,
+                active,
+            });
+            let borrow = self._open_handles.borrow();
+            let h = borrow.as_ref().unwrap();
+            let disk = OnDisk {
+                instance: &self.instance,
+                config_path: &paths.config_dir,
+                config: &h.cfg,
+                business_store: &h.store,
+                installed: &h.installed,
+                staged: &h.staged,
+                layout: crate::service_manager::ServiceLayout::SplitCandidateV1,
+                generation: &self.gen_a,
+            };
+            // SAFETY: h.live lives inside self._open_handles for the duration of &'a self.
+            let live_ref: &'a LiveAttempt = unsafe { &*(&h.live as *const LiveAttempt) };
+            match self.case {
+                WorkerCase::MissingAttestation => {
+                    let unrelated = include_bytes!("../../testdata/github-attestation-alpha3.json");
+                    verify_claimed(
+                        Envelope {
+                            bytes: &self.source_manifest,
+                            manifest_attestation: b"",
+                            binary_attestation: unrelated,
+                        },
+                        Envelope {
+                            bytes: &self.target_manifest,
+                            manifest_attestation: unrelated,
+                            binary_attestation: unrelated,
+                        },
+                        &self.qualification,
+                        Some(live_ref),
+                        Some(&h.active),
+                        &disk,
+                        job,
+                    )
+                }
+                _ => verify_after_sigstore_for_test(
+                    &self.source_manifest,
+                    &self.target_manifest,
+                    &self.qualification,
+                    Some(live_ref),
+                    Some(&h.active),
+                    &disk,
+                    job,
+                ),
+            }
+        }
+        fn consume<'a>(
+            &'a self,
+            proof: &VerifiedPair<'_>,
+        ) -> Result<Box<dyn LayoutTransaction + 'a>, String> {
+            assert_eq!(proof.qualifier_sha256(), sha256_bytes(&self.qualification));
+            let receipt = self
+                .auth
+                .receipt(&self.install)
+                .map_err(|e| format!("{e:?}"))?;
+            let owner = Owner(format!("worker-{}", proof.job_id()));
+            let lease = self
+                .auth
+                .claim(Some(&receipt), Some(&self.install), &owner)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(Box::new(LabTx {
+                case: self.case,
+                auth: Authority(self.auth.0.clone()),
+                lease,
+                install: ObservedInstall::inspect(&self.config.join("runtime"))
+                    .map_err(|e| format!("{e:?}"))?,
+                source_target: PathBuf::from("generations").join(&self.gen_a),
+                target_target: PathBuf::from("generations").join(&self.gen_b),
+                restored: Rc::clone(&self.restored),
+            }))
+        }
+    }
+
+    pub(crate) fn run_joined_public(case: WorkerCase) {
+        let _guard = crate::test_env::lock();
+        let rig = JoinedRig::new();
+        let restored = Rc::new(AtomicBool::new(false));
+        let source = Rc::new(LabProofSource::new(&rig, case, Rc::clone(&restored)));
+        let before_ledger = ledger_snapshot(&rig.config);
+        let result = legacy_worker::with_lab(source.clone(), || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        });
+        assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+        assert!(before_ledger == ledger_snapshot(&rig.config));
+        assert_eq!(ack_count(&rig.config, "pre-worker"), 1);
+
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let job_after = UpdateStore::read_existing_job(&paths, &rig.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_after.state, "queued");
+        assert_eq!(job_after.worker_pid, None);
+
+        match case {
+            WorkerCase::VerifiedBridge => {
+                assert_eq!(result.unwrap(), ExitCode::from(75));
+                assert_eq!(
+                    fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                    Path::new("generations").join(&rig.gen_b)
+                );
+                assert_eq!(rig.count_audit("consume"), 1);
+                assert_eq!(rig.count_audit("apply"), 1);
+                assert!(!restored.load(Ordering::SeqCst));
+
+                // Independent open WAL writer ACKs after program selection while DB bytes
+                // were untouched by the worker; both pre- and post-worker ACKs are readable.
+                rig.writer
+                    .record_service_event(
+                        "joined_bridge_ack",
+                        "post-choice",
+                        None,
+                        200,
+                        Some("v141"),
+                    )
+                    .unwrap();
+                assert_eq!(ack_count(&rig.config, "pre-worker"), 1);
+                assert_eq!(ack_count(&rig.config, "post-choice"), 1);
+
+                // Replay of the exact same job is refused fail-closed (`local_identity` because
+                // `runtime/current` already switched, and CAS `claim` rejects `Spent`) with no mutation.
+                let replay_ledger = ledger_snapshot(&rig.config);
+                let replay = legacy_worker::with_lab(source, || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                });
+                assert_eq!(replay.unwrap_err(), "legacy_bridge_refused:local_identity");
+                let receipt = rig.auth.receipt(&rig.install).unwrap();
+                assert!(matches!(
+                    rig.auth
+                        .claim(Some(&receipt), Some(&rig.install), &Owner("replay".into())),
+                    Err(Deny::Spent)
+                ));
+                assert!(replay_ledger == ledger_snapshot(&rig.config));
+                assert_eq!(rig.count_audit("consume"), 1);
+            }
+            WorkerCase::MissingAttestation => {
+                assert_eq!(result.unwrap_err(), "legacy_bridge_refused:release_trust");
+                assert_eq!(rig.count_audit("consume"), 0);
+                assert_eq!(
+                    fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                    Path::new("generations").join(&rig.gen_a)
+                );
+            }
+            WorkerCase::ConflictingQualification => {
+                assert_eq!(result.unwrap_err(), "legacy_bridge_refused:qualification");
+                assert_eq!(rig.count_audit("consume"), 0);
+                assert_eq!(
+                    fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                    Path::new("generations").join(&rig.gen_a)
+                );
+            }
+            WorkerCase::ProvenNotChosen => {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "legacy_bridge_refused:not_chosen_program_restored"
+                );
+                assert!(restored.load(Ordering::SeqCst));
+                assert_eq!(
+                    fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                    Path::new("generations").join(&rig.gen_a)
+                );
+            }
+            WorkerCase::UncertainCommit => {
+                let err = result.unwrap_err();
+                assert!(
+                    err.starts_with("legacy_bridge_refused:uncertain_commit:"),
+                    "{err}"
+                );
+                assert!(!restored.load(Ordering::SeqCst));
+            }
+            WorkerCase::UnclaimedJob => {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "legacy_worker_unqualified_before_activation"
+                );
+                assert_eq!(rig.count_audit("consume"), 0);
+                assert_eq!(
+                    fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                    Path::new("generations").join(&rig.gen_a)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_worker_public_entry_bridge_verified_chooses_program_only_and_rejects_replay() {
+        run_joined_public(WorkerCase::VerifiedBridge);
+    }
+
+    #[test]
+    fn legacy_worker_public_entry_bridge_refuses_unproven_conflicting_and_non_chosen_without_data_mutation()
+     {
+        for case in [
+            WorkerCase::MissingAttestation,
+            WorkerCase::ConflictingQualification,
+            WorkerCase::ProvenNotChosen,
+            WorkerCase::UncertainCommit,
+            WorkerCase::UnclaimedJob,
+        ] {
+            run_joined_public(case);
+        }
+    }
 }
