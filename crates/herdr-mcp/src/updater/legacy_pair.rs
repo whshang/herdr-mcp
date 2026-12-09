@@ -230,14 +230,22 @@ fn verify_image(f: &File, expected: &str) -> Check<()> {
 /// bind real registered owner/process launch identity and open image descriptors, plus a
 /// still-current unique install attempt. It does NOT exist in production yet. Tests fabricate
 /// only this boundary. No claim that an open vnode alone identifies the executed mapping.
+// Authenticated, running process image—not the hash of a file looked up by path.
+// A real provider must derive this from process lifetime + code identity bound to the
+// release's exact artifact, or return unknown.
+struct RunningImage {
+    process_lifetime_id: u64,
+    loaded_artifact_sha256: String,
+    vnode: File,
+}
 pub(super) struct LiveAttempt {
     job_id: String,
     instance: String,
     config_path: PathBuf,
     install: Object,
     store: Object,
-    source_process: File,
-    worker_process: File,
+    source_process: RunningImage,
+    worker_process: RunningImage,
     launch_layout: crate::service_manager::ServiceLayout,
     launched_generation: String,
     epoch: u64,
@@ -308,8 +316,13 @@ fn bind<'a>(
         || live.launch_layout != disk.layout
         || object(disk.config)? != live.install
         || object(disk.business_store)? != live.store
-        || object(disk.installed)? != object(&live.source_process)?
-        || object(disk.staged)? != object(&live.worker_process)?
+        || live.source_process.process_lifetime_id == 0
+        || live.worker_process.process_lifetime_id == 0
+        || live.source_process.process_lifetime_id == live.worker_process.process_lifetime_id
+        || live.source_process.loaded_artifact_sha256 != pair.source
+        || live.worker_process.loaded_artifact_sha256 != pair.target
+        || object(disk.installed)? != object(&live.source_process.vnode)?
+        || object(disk.staged)? != object(&live.worker_process.vnode)?
     {
         return Err(Refusal::LocalIdentity);
     }
@@ -542,8 +555,16 @@ mod tests {
             config_path: base.clone(),
             install: object(&cfg).unwrap(),
             store: object(&store).unwrap(),
-            source_process: File::open(&old).unwrap(),
-            worker_process: File::open(&stage).unwrap(),
+            source_process: RunningImage {
+                process_lifetime_id: 802,
+                loaded_artifact_sha256: sha256_bytes(A),
+                vnode: File::open(&old).unwrap(),
+            },
+            worker_process: RunningImage {
+                process_lifetime_id: 923,
+                loaded_artifact_sha256: sha256_bytes(B),
+                vnode: File::open(&stage).unwrap(),
+            },
             launch_layout: split,
             launched_generation: generation.clone(),
             epoch: 12,
@@ -593,6 +614,12 @@ mod tests {
             bind(c.pair().unwrap(), Some(&live), None, &disk, &job),
             Err(Refusal::Attempt)
         ));
+        live.worker_process.loaded_artifact_sha256 = sha256_bytes(A);
+        assert!(matches!(run!(), Err(Refusal::LocalIdentity)));
+        live.worker_process.loaded_artifact_sha256 = sha256_bytes(B);
+        live.source_process.process_lifetime_id = 923;
+        assert!(matches!(run!(), Err(Refusal::LocalIdentity)));
+        live.source_process.process_lifetime_id = 802;
         active.epoch += 1;
         assert!(matches!(run!(), Err(Refusal::Attempt)));
         active.epoch -= 1;
