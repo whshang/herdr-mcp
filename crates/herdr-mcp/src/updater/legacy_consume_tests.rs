@@ -526,7 +526,6 @@ pub(super) mod joined {
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
-    use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::process::ExitCode;
     use std::rc::Rc;
@@ -852,38 +851,6 @@ pub(super) mod joined {
         out
     }
 
-    fn capture_stdout<T>(run: impl FnOnce() -> T) -> (T, String) {
-        let _ = std::io::stdout().flush();
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let saved_stdout = unsafe { libc::dup(1) };
-        assert!(saved_stdout >= 0);
-        assert_eq!(unsafe { libc::dup2(fds[1], 1) }, 1);
-        unsafe { libc::close(fds[1]) };
-        let read_file = unsafe { File::from_raw_fd(fds[0]) };
-        let reader = std::thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = read_file;
-            let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
-            buf
-        });
-        struct RestoreStdout(i32);
-        impl Drop for RestoreStdout {
-            fn drop(&mut self) {
-                let _ = std::io::stdout().flush();
-                unsafe {
-                    libc::dup2(self.0, 1);
-                    libc::close(self.0);
-                }
-            }
-        }
-        let _restore = RestoreStdout(saved_stdout);
-        let result = run();
-        drop(_restore);
-        let captured = reader.join().unwrap();
-        (result, captured)
-    }
-
     fn parse_bridge_json(stdout: &str) -> Value {
         let mut search_from = 0;
         while let Some(offset) = stdout[search_from..].find('{') {
@@ -1131,7 +1098,7 @@ pub(super) mod joined {
         let source = Rc::new(LabProofSource::new(&rig, case, Rc::clone(&restored)));
         let before_ledger = ledger_snapshot(&rig.config);
         let before_update = snapshot_dir_tree(&rig.config.join("update"));
-        let (result, stdout) = capture_stdout(|| {
+        let (result, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_lab(source.clone(), || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
@@ -1676,7 +1643,7 @@ pub(super) mod joined {
         let before_ledger = ledger_snapshot(&rig.config);
         let before_update = snapshot_dir_tree(&rig.config.join("update"));
 
-        let (result, stdout) = capture_stdout(|| {
+        let (result, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_lab(source.clone(), || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
@@ -1766,7 +1733,7 @@ pub(super) mod joined {
         // Attempt 2: re-enters with same job/epoch/pair; Edge grants idempotently (same serial=1),
         // choose() switches current to target, and Edge transitions to completed.
         source.crash_before_choose.store(false, Ordering::SeqCst);
-        let (reentry, stdout) = capture_stdout(|| {
+        let (reentry, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_lab(source.clone(), || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
@@ -1832,7 +1799,7 @@ pub(super) mod joined {
         let source = Rc::new(EdgeProofSource::new(&rig, client, false));
         let before_update = snapshot_dir_tree(&rig.config.join("update"));
 
-        let (result, stdout) = capture_stdout(|| {
+        let (result, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_lab(source, || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
@@ -2825,7 +2792,7 @@ pub(super) mod joined {
         }
         let (verified, material) = rig.build_release_material(None);
         let trace = Arc::new(Mutex::new(Vec::new()));
-        let (result, stdout) = capture_stdout(|| {
+        let (result, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
                     target_manifest: verified,
@@ -3009,7 +2976,7 @@ pub(super) mod joined {
             // worker completes claim, journal, program choice, and Edge complete -> exit 75.
             let (verified_2, material_2) = rig.build_release_material(None);
             let trace_2 = Arc::new(Mutex::new(Vec::new()));
-            let (res_2, stdout_2) = capture_stdout(|| {
+            let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified_2,
@@ -3135,7 +3102,7 @@ pub(super) mod joined {
             // skips DB re-claim, finishes choice + Edge complete -> exit 75.
             let (verified_2, material_2) = rig.build_release_material(None);
             let trace_2 = Arc::new(Mutex::new(Vec::new()));
-            let (res_2, stdout_2) = capture_stdout(|| {
+            let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified_2,
@@ -3232,7 +3199,7 @@ pub(super) mod joined {
             // Re-enter directly on the real post-choice-started state WITHOUT restoring anything.
             let (verified_2, material_2) = rig.build_release_material(None);
             let trace_2 = Arc::new(Mutex::new(Vec::new()));
-            let (res_2, stdout_2) = capture_stdout(|| {
+            let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified_2,
@@ -3363,7 +3330,7 @@ pub(super) mod joined {
                 .set_update_worker_pid(&rig.job_id, std::process::id(), rig.job_created_at + 2)
                 .unwrap();
             let (verified_2, material_2) = rig.build_release_material(None);
-            let (res_2, stdout_2) = capture_stdout(|| {
+            let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified_2,
@@ -3674,7 +3641,7 @@ pub(super) mod joined {
         //    ProcessGone, performs its OWN conditional DB claim, and completes program choice.
         let (verified, material) = rig.build_release_material(None);
         let trace = Arc::new(Mutex::new(Vec::new()));
-        let (res, stdout) = capture_stdout(|| {
+        let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
                     target_manifest: verified,
@@ -3896,7 +3863,7 @@ pub(super) mod joined {
             let hook_child_pid = Arc::clone(&child_a_pid_slot);
 
             let (verified_b, material_b) = rig.build_release_material(None);
-            let (res_b, stdout_b) = capture_stdout(|| {
+            let (res_b, stdout_b) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified_b,
@@ -4030,7 +3997,7 @@ pub(super) mod joined {
 
             let syncs = Arc::new(Mutex::new(Vec::new()));
             let (verified, material) = rig.build_release_material(None);
-            let (res, _) = capture_stdout(|| {
+            let (res, _) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified,
@@ -4115,7 +4082,7 @@ pub(super) mod joined {
 
             let syncs = Arc::new(Mutex::new(Vec::new()));
             let (verified, material) = rig.build_release_material(None);
-            let (res, _) = capture_stdout(|| {
+            let (res, _) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified,
@@ -4575,7 +4542,7 @@ pub(super) mod joined {
             };
 
         let read_update_status_json = || -> Value {
-            let (res, stdout) = capture_stdout(|| {
+            let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
                 crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(()))
             });
             assert_eq!(res.unwrap(), ExitCode::SUCCESS);
@@ -4624,7 +4591,7 @@ pub(super) mod joined {
                 "sec_edge_test_credential".to_owned(),
             )
             .unwrap();
-            let (res_j2, stdout_j2) = capture_stdout(|| {
+            let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified,
@@ -4736,7 +4703,7 @@ pub(super) mod joined {
                 "sec_edge_test_credential".to_owned(),
             )
             .unwrap();
-            let (res_j2, stdout_j2) = capture_stdout(|| {
+            let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified,
@@ -4814,7 +4781,7 @@ pub(super) mod joined {
                 "sec_edge_test_credential".to_owned(),
             )
             .unwrap();
-            let (res_j2, stdout_j2) = capture_stdout(|| {
+            let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified,
@@ -4914,7 +4881,7 @@ pub(super) mod joined {
 
             simulate_stock_v141_recovery(&paths, &rig.job_id, &j2_id, &rig.target_bytes, true);
 
-            let (res_j2, stdout_j2) = capture_stdout(|| {
+            let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &j2_id].map(str::to_owned),
                     |_| Ok(()),
@@ -4995,7 +4962,7 @@ pub(super) mod joined {
             )
             .unwrap();
             let (verified, material) = rig.build_release_material(None);
-            let (res_retry, stdout_retry) = capture_stdout(|| {
+            let (res_retry, stdout_retry) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified.clone(),
@@ -5050,7 +5017,7 @@ pub(super) mod joined {
             .unwrap();
             let j2_id = format!("{}-retry", rig.job_id);
             simulate_stock_v141_recovery(&paths, &rig.job_id, &j2_id, &rig.target_bytes, true);
-            let (res_j2, stdout_j2) = capture_stdout(|| {
+            let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
                         target_manifest: verified,
@@ -5266,7 +5233,7 @@ pub(super) mod joined {
         let _guard = crate::test_env::lock();
 
         let read_update_status_json = || -> Value {
-            let (res, stdout) = capture_stdout(|| {
+            let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
                 crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(()))
             });
             assert_eq!(res.unwrap(), ExitCode::SUCCESS);
@@ -5314,12 +5281,13 @@ pub(super) mod joined {
             let current_before = fs::symlink_metadata(rig.config.join("runtime/current")).unwrap();
             let plist_before = fs::metadata(&rig.plist).unwrap();
 
-            let (res_reentry, stdout_reentry) = capture_stdout(|| {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
-            });
+            let (res_reentry, stdout_reentry) =
+                crate::updater::capture_json_output_for_test(|| {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                });
             assert_eq!(res_reentry.unwrap(), ExitCode::from(75));
             let parsed = parse_bridge_json(&stdout_reentry);
             assert_eq!(parsed["job"], rig.job_id);
@@ -5404,7 +5372,7 @@ pub(super) mod joined {
             );
 
             let mut store = UpdateStore::open(&paths).unwrap();
-            let (recovery, _) = capture_stdout(|| {
+            let (recovery, _) = crate::updater::capture_json_output_for_test(|| {
                 crate::updater::recover_or_reject_active_update(&mut store, &paths)
             });
             assert_eq!(
@@ -5511,7 +5479,7 @@ pub(super) mod joined {
                 .unwrap();
             drop(db_conn);
 
-            let (res_rerun, stdout_rerun) = capture_stdout(|| {
+            let (res_rerun, stdout_rerun) = crate::updater::capture_json_output_for_test(|| {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
                     |_| Ok(()),
@@ -5649,12 +5617,13 @@ pub(super) mod joined {
                 .unwrap();
             drop(db_conn);
 
-            let (res_j2_clean, stdout_j2_clean) = capture_stdout(|| {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
-            });
+            let (res_j2_clean, stdout_j2_clean) =
+                crate::updater::capture_json_output_for_test(|| {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                });
             assert_eq!(res_j2_clean.unwrap(), ExitCode::from(75));
             assert_eq!(parse_bridge_json(&stdout_j2_clean)["job"], j2_id);
             assert_eq!(state.lock().unwrap().consume_calls, 2);
@@ -5772,12 +5741,13 @@ pub(super) mod joined {
                 .unwrap();
             drop(db_conn);
 
-            let (res_converge, stdout_converge) = capture_stdout(|| {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
-            });
+            let (res_converge, stdout_converge) =
+                crate::updater::capture_json_output_for_test(|| {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                });
             assert_eq!(res_converge.unwrap(), ExitCode::from(75));
             assert_eq!(parse_bridge_json(&stdout_converge)["job"], rig.job_id);
             assert_eq!(state.lock().unwrap().consume_calls, 1);

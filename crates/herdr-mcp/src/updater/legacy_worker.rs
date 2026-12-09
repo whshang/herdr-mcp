@@ -3607,6 +3607,10 @@ fn write_bridge_pending_json(id: &str, grant_completion: &str) -> Result<(), Str
         "business_admitted": false,
         "edge_cas_completion": grant_completion
     });
+    #[cfg(test)]
+    if let Some(result) = super::try_capture_json_output_for_test(&payload) {
+        return result;
+    }
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut stdout, &payload)
         .map_err(|error| format!("cannot encode bridge worker result: {error}"))?;

@@ -3582,17 +3582,17 @@ type WorkerTimeoutArgs = (
 );
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-static TIMEOUT_CLEANUP_TEST_DELAY: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 type TimeoutStderrHook = Box<dyn FnOnce(&str) + Send>;
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-static TIMEOUT_STDERR_TEST_HOOK: std::sync::Mutex<Option<TimeoutStderrHook>> =
-    std::sync::Mutex::new(None);
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 type TimeoutJournalCheckHook = std::sync::Arc<dyn Fn(&RuntimePaths) -> bool + Send + Sync>;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-static TIMEOUT_JOURNAL_CHECK_TEST_HOOK: std::sync::Mutex<Option<TimeoutJournalCheckHook>> =
-    std::sync::Mutex::new(None);
+#[derive(Default)]
+struct WorkerTimeoutTestHooks {
+    cleanup_delay: Option<Duration>,
+    stderr_hook: Option<TimeoutStderrHook>,
+    journal_check_hook: Option<TimeoutJournalCheckHook>,
+    cleanup_done_tx: Option<std::sync::mpsc::Sender<()>>,
+}
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 thread_local! {
@@ -4159,13 +4159,9 @@ fn has_bridge_journal_or_corrupt_for_platform(paths: &RuntimePaths) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn emit_worker_timeout_stderr(reason: &str) {
+fn emit_worker_timeout_stderr(reason: &str, #[cfg(test)] hook: Option<TimeoutStderrHook>) {
     #[cfg(test)]
-    if let Some(hook) = TIMEOUT_STDERR_TEST_HOOK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take()
-    {
+    if let Some(hook) = hook {
         hook(reason);
         return;
     }
@@ -4173,16 +4169,13 @@ fn emit_worker_timeout_stderr(reason: &str) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn timeout_has_bridge_journal_or_corrupt(paths: &RuntimePaths) -> bool {
+fn timeout_has_bridge_journal_or_corrupt(
+    paths: &RuntimePaths,
+    #[cfg(test)] hook: Option<&TimeoutJournalCheckHook>,
+) -> bool {
     #[cfg(test)]
-    {
-        let hook = TIMEOUT_JOURNAL_CHECK_TEST_HOOK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        if let Some(hook) = hook {
-            return hook(paths);
-        }
+    if let Some(hook) = hook {
+        return hook(paths);
     }
     has_bridge_journal_or_corrupt_for_platform(paths)
 }
@@ -4198,6 +4191,7 @@ enum WorkerTimeoutOwnership {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 fn handle_worker_hard_timeout(
     paths: &RuntimePaths,
     job_id: &str,
@@ -4205,6 +4199,7 @@ fn handle_worker_hard_timeout(
     timeout: Duration,
     cleanup_bound: Duration,
     now_ms: i64,
+    #[cfg(test)] test_hooks: WorkerTimeoutTestHooks,
 ) {
     let reason = worker_timeout_reason(timeout);
     let mode = ownership
@@ -4218,21 +4213,32 @@ fn handle_worker_hard_timeout(
         .name("update-worker-timeout-cleanup".to_owned())
         .spawn(move || {
             #[cfg(test)]
-            if let Some(delay) = TIMEOUT_CLEANUP_TEST_DELAY
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-            {
+            let WorkerTimeoutTestHooks {
+                cleanup_delay,
+                stderr_hook,
+                journal_check_hook,
+                cleanup_done_tx,
+            } = test_hooks;
+            #[cfg(test)]
+            if let Some(delay) = cleanup_delay {
                 std::thread::sleep(delay);
             }
             if let WorkerTimeoutOwnership::OwnedActive { self_pid, binary } = mode
-                && !timeout_has_bridge_journal_or_corrupt(&paths_owned)
+                && !timeout_has_bridge_journal_or_corrupt(
+                    &paths_owned,
+                    #[cfg(test)]
+                    journal_check_hook.as_ref(),
+                )
                 && let Ok(mut store) =
                     UpdateStore::open_with_busy_timeout(&paths_owned, Duration::from_millis(250))
             {
                 let transitioned = store
                     .fail_owned_active_update_job(&job_id_owned, self_pid, &reason, now_ms, || {
-                        Ok(!timeout_has_bridge_journal_or_corrupt(&paths_owned))
+                        Ok(!timeout_has_bridge_journal_or_corrupt(
+                            &paths_owned,
+                            #[cfg(test)]
+                            journal_check_hook.as_ref(),
+                        ))
                     })
                     .unwrap_or(false);
                 drop(store);
@@ -4240,8 +4246,16 @@ fn handle_worker_hard_timeout(
                     cleanup_staging(&paths_owned, &binary, &job_id_owned);
                 }
             }
-            emit_worker_timeout_stderr(&reason);
+            emit_worker_timeout_stderr(
+                &reason,
+                #[cfg(test)]
+                stderr_hook,
+            );
             let _ = done_tx.send(());
+            #[cfg(test)]
+            if let Some(tx) = cleanup_done_tx {
+                let _ = tx.send(());
+            }
         })
         .is_ok()
     {
@@ -4317,6 +4331,60 @@ impl WorkerHardTimeoutGuard {
     where
         F: FnOnce(i32) + Send + 'static,
     {
+        Self::start_with_ownership_inner(
+            paths,
+            job_id,
+            initial_ownership,
+            timeout,
+            cleanup_bound,
+            signal,
+            on_timeout_exit,
+            #[cfg(test)]
+            WorkerTimeoutTestHooks::default(),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_ownership_with_test_hooks<F>(
+        paths: RuntimePaths,
+        job_id: String,
+        initial_ownership: WorkerTimeoutOwnership,
+        timeout: Duration,
+        cleanup_bound: Duration,
+        signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+        on_timeout_exit: F,
+        test_hooks: WorkerTimeoutTestHooks,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
+        Self::start_with_ownership_inner(
+            paths,
+            job_id,
+            initial_ownership,
+            timeout,
+            cleanup_bound,
+            signal,
+            on_timeout_exit,
+            test_hooks,
+        )
+    }
+
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
+    fn start_with_ownership_inner<F>(
+        paths: RuntimePaths,
+        job_id: String,
+        initial_ownership: WorkerTimeoutOwnership,
+        timeout: Duration,
+        cleanup_bound: Duration,
+        signal: std::sync::Arc<dyn WorkerTimeoutSignal>,
+        on_timeout_exit: F,
+        #[cfg(test)] test_hooks: WorkerTimeoutTestHooks,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(i32) + Send + 'static,
+    {
         #[cfg(test)]
         if FORCE_WATCHDOG_SPAWN_FAILURE.with(|slot| slot.replace(false)) {
             return Err(
@@ -4337,6 +4405,8 @@ impl WorkerHardTimeoutGuard {
                         timeout,
                         cleanup_bound,
                         thread_signal.now_ms(),
+                        #[cfg(test)]
+                        test_hooks,
                     );
                     on_timeout_exit(WORKER_HARD_TIMEOUT_EXIT_CODE);
                 }
@@ -5359,7 +5429,47 @@ fn print_json_to<W: Write>(writer: &mut W, value: &Value) -> Result<(), String> 
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static TEST_JSON_STDOUT_CAPTURE: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn capture_json_output_for_test<T>(run: impl FnOnce() -> T) -> (T, String) {
+    struct Restore(Option<Vec<u8>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            TEST_JSON_STDOUT_CAPTURE.with(|slot| {
+                *slot.borrow_mut() = previous;
+            });
+        }
+    }
+    let previous = TEST_JSON_STDOUT_CAPTURE.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let restore = Restore(previous);
+    let result = run();
+    let captured = TEST_JSON_STDOUT_CAPTURE
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    drop(restore);
+    (result, String::from_utf8(captured).unwrap())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn try_capture_json_output_for_test(value: &Value) -> Option<Result<(), String>> {
+    TEST_JSON_STDOUT_CAPTURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let buf = guard.as_mut()?;
+        Some(print_json_to(buf, value))
+    })
+}
+
 fn print_json(value: &Value) -> Result<(), String> {
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(result) = try_capture_json_output_for_test(value) {
+        return result;
+    }
     let mut stdout = std::io::stdout().lock();
     print_json_to(&mut stdout, value)
 }
@@ -9031,17 +9141,20 @@ mod tests {
 
         // Case C: Timeout action is bounded even if cleanup thread stalls beyond bound.
         {
+            let case_c_root = root.join("case-c");
+            fs::create_dir_all(&case_c_root).unwrap();
+            let case_c_paths = test_runtime_paths(&case_c_root);
             let job_id = "upd-timeout-bounded-action";
-            let job_dir = root.join("update/jobs").join(job_id);
+            let job_dir = case_c_root.join("update/jobs").join(job_id);
             fs::create_dir_all(&job_dir).unwrap();
             let binary = job_dir.join("herdr-mcp-candidate");
             fs::write(&binary, b"staged-binary").unwrap();
-            *TIMEOUT_CLEANUP_TEST_DELAY.lock().unwrap() = Some(Duration::from_millis(600));
+            let (cleanup_done_tx, cleanup_done_rx) = std::sync::mpsc::channel();
             let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
             let (exit_tx, exit_rx) = std::sync::mpsc::channel();
             let started = Instant::now();
-            let guard = WorkerHardTimeoutGuard::start_with_ownership(
-                paths.clone(),
+            let guard = WorkerHardTimeoutGuard::start_with_ownership_with_test_hooks(
+                case_c_paths,
                 job_id.to_owned(),
                 WorkerTimeoutOwnership::OwnedActive {
                     self_pid,
@@ -9053,6 +9166,11 @@ mod tests {
                 move |code| {
                     let _ = exit_tx.send(code);
                 },
+                WorkerTimeoutTestHooks {
+                    cleanup_delay: Some(Duration::from_millis(600)),
+                    cleanup_done_tx: Some(cleanup_done_tx),
+                    ..Default::default()
+                },
             )
             .unwrap();
             clock.wait_until_armed();
@@ -9061,6 +9179,9 @@ mod tests {
             assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
             assert!(started.elapsed() < Duration::from_millis(450));
             drop(guard);
+            cleanup_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("case C cleanup thread must finish");
         }
 
         // Case D: Public entry refuses before snapshot/manifest/network if watchdog spawn fails,
@@ -9138,27 +9259,23 @@ mod tests {
             now_ms_i64()
         ));
         fs::create_dir_all(&root).unwrap();
-        let paths = test_runtime_paths(&root);
         let start_ms = 1_760_000_000_000i64;
         let self_pid = std::process::id();
 
         // 1. Blocked stderr in Unleased mode must not block watchdog exit(124).
         {
+            let seg_root = root.join("seg1");
+            fs::create_dir_all(&seg_root).unwrap();
+            let paths = test_runtime_paths(&seg_root);
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let release_rx = std::sync::Mutex::new(release_rx);
-            *TIMEOUT_STDERR_TEST_HOOK.lock().unwrap() = Some(Box::new(move |_reason| {
-                let _ = entered_tx.send(());
-                let _ = release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(2));
-            }));
+            let (cleanup_done_tx, cleanup_done_rx) = std::sync::mpsc::channel();
             let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
             let (exit_tx, exit_rx) = std::sync::mpsc::channel();
             let started = Instant::now();
-            let guard = WorkerHardTimeoutGuard::start_with_ownership(
-                paths.clone(),
+            let guard = WorkerHardTimeoutGuard::start_with_ownership_with_test_hooks(
+                paths,
                 "upd-block-stderr-unleased".to_owned(),
                 WorkerTimeoutOwnership::Unleased,
                 WORKER_HARD_TIMEOUT,
@@ -9166,6 +9283,17 @@ mod tests {
                 clock.clone(),
                 move |code| {
                     let _ = exit_tx.send(code);
+                },
+                WorkerTimeoutTestHooks {
+                    stderr_hook: Some(Box::new(move |_reason| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2));
+                    })),
+                    cleanup_done_tx: Some(cleanup_done_tx),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -9178,36 +9306,32 @@ mod tests {
             assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
             assert!(started.elapsed() < Duration::from_millis(450));
             let _ = release_tx.send(());
+            cleanup_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("segment 1 cleanup thread must finish after hook release");
             drop(guard);
         }
 
         // 2. Blocked journal check in OwnedActive mode must not block watchdog exit(124).
         {
+            let seg_root = root.join("seg2");
+            fs::create_dir_all(&seg_root).unwrap();
+            let paths = test_runtime_paths(&seg_root);
             let job_id = "upd-block-journal-owned";
-            let job_dir = root.join("update/jobs").join(job_id);
+            let job_dir = seg_root.join("update/jobs").join(job_id);
             fs::create_dir_all(&job_dir).unwrap();
             let binary = job_dir.join("herdr-mcp-candidate");
             fs::write(&binary, b"staged-binary").unwrap();
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let release_rx = std::sync::Mutex::new(release_rx);
+            let release_rx = std::sync::Mutex::new(Some(release_rx));
             let entered_tx = std::sync::Mutex::new(Some(entered_tx));
-            *TIMEOUT_JOURNAL_CHECK_TEST_HOOK.lock().unwrap() =
-                Some(std::sync::Arc::new(move |_| {
-                    if let Some(tx) = entered_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    let _ = release_rx
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2));
-                    false
-                }));
+            let (cleanup_done_tx, cleanup_done_rx) = std::sync::mpsc::channel();
             let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
             let (exit_tx, exit_rx) = std::sync::mpsc::channel();
             let started = Instant::now();
-            let guard = WorkerHardTimeoutGuard::start_with_ownership(
-                paths.clone(),
+            let guard = WorkerHardTimeoutGuard::start_with_ownership_with_test_hooks(
+                paths,
                 job_id.to_owned(),
                 WorkerTimeoutOwnership::OwnedActive {
                     self_pid,
@@ -9218,6 +9342,19 @@ mod tests {
                 clock.clone(),
                 move |code| {
                     let _ = exit_tx.send(code);
+                },
+                WorkerTimeoutTestHooks {
+                    journal_check_hook: Some(std::sync::Arc::new(move |_| {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(2));
+                        }
+                        false
+                    })),
+                    cleanup_done_tx: Some(cleanup_done_tx),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -9230,14 +9367,19 @@ mod tests {
             assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
             assert!(started.elapsed() < Duration::from_millis(450));
             let _ = release_tx.send(());
-            *TIMEOUT_JOURNAL_CHECK_TEST_HOOK.lock().unwrap() = None;
+            cleanup_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("segment 2 cleanup thread must finish after hook release");
             drop(guard);
         }
 
         // 3. Blocked stderr in OwnedActive mode still exits within bound AND completes DB cleanup.
         {
+            let seg_root = root.join("seg3");
+            fs::create_dir_all(&seg_root).unwrap();
+            let paths = test_runtime_paths(&seg_root);
             let job_id = "upd-block-stderr-owned";
-            let job_dir = root.join("update/jobs").join(job_id);
+            let job_dir = seg_root.join("update/jobs").join(job_id);
             fs::create_dir_all(&job_dir).unwrap();
             let binary = job_dir.join("herdr-mcp-candidate");
             fs::write(&binary, b"staged-binary").unwrap();
@@ -9264,16 +9406,10 @@ mod tests {
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let release_rx = std::sync::Mutex::new(release_rx);
-            *TIMEOUT_STDERR_TEST_HOOK.lock().unwrap() = Some(Box::new(move |_reason| {
-                let _ = entered_tx.send(());
-                let _ = release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(2));
-            }));
+            let (cleanup_done_tx, cleanup_done_rx) = std::sync::mpsc::channel();
             let clock = std::sync::Arc::new(VirtualWorkerTimeoutSignal::new(start_ms));
             let (exit_tx, exit_rx) = std::sync::mpsc::channel();
-            let guard = WorkerHardTimeoutGuard::start_with_ownership(
+            let guard = WorkerHardTimeoutGuard::start_with_ownership_with_test_hooks(
                 paths.clone(),
                 job_id.to_owned(),
                 WorkerTimeoutOwnership::OwnedActive {
@@ -9286,6 +9422,17 @@ mod tests {
                 move |code| {
                     let _ = exit_tx.send(code);
                 },
+                WorkerTimeoutTestHooks {
+                    stderr_hook: Some(Box::new(move |_reason| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2));
+                    })),
+                    cleanup_done_tx: Some(cleanup_done_tx),
+                    ..Default::default()
+                },
             )
             .unwrap();
             clock.wait_until_armed();
@@ -9296,6 +9443,9 @@ mod tests {
                 .expect("watchdog must exit within bound when OwnedActive stderr blocks");
             assert_eq!(code, WORKER_HARD_TIMEOUT_EXIT_CODE);
             let _ = release_tx.send(());
+            cleanup_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("segment 3 cleanup thread must finish after hook release");
             drop(guard);
 
             let store = UpdateStore::open(&paths).unwrap();
