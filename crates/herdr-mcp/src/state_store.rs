@@ -32,11 +32,10 @@ pub use mutation_leases::{
 use work_journal::ensure_work_journal_auxiliary_schema;
 
 use schema::{
-    FIRST_OPEN_BUSY_BUDGET_MS, FIRST_OPEN_BUSY_RETRY_MS, META_SCHEMA_VERSION, db_file_name,
-    ensure_agent_tasks_auxiliary_schema, ensure_browser_archive_auxiliary_schema,
-    ensure_browser_dispatch_auxiliary_schema, ensure_browser_source_turn_auxiliary_schema,
-    ensure_parent_dirs, is_transient_lock_error, migrate, open_connection, prepare_db_file,
-    reject_symlink,
+    FirstOpenFailure, META_SCHEMA_VERSION, db_file_name, ensure_agent_tasks_auxiliary_schema,
+    ensure_browser_archive_auxiliary_schema, ensure_browser_dispatch_auxiliary_schema,
+    ensure_browser_source_turn_auxiliary_schema, ensure_parent_dirs, first_open_deadline, migrate,
+    open_connection_until, prepare_db_file, reject_symlink,
 };
 #[cfg(unix)]
 use schema::{secure_dir, set_mode};
@@ -876,30 +875,41 @@ struct UnregisteredSourceTurn {
 /// duplicate-column errors.
 ///
 /// A peer's whole bootstrap can outlast this connection's `busy_timeout`, so the
-/// chain is retried inside [`FIRST_OPEN_BUSY_BUDGET_MS`] instead of failing the
-/// open: every step is idempotent (the schema version is re-read under the write
-/// lock), which is exactly the state a later peer finds after the first one
-/// commits.
-fn run_first_open_schema_chain(conn: &mut Connection) -> Result<(), String> {
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(FIRST_OPEN_BUSY_BUDGET_MS);
-    loop {
-        match run_first_open_schema_chain_once(conn) {
-            Err(error)
-                if is_transient_lock_error(&error) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(FIRST_OPEN_BUSY_RETRY_MS));
-            }
-            result => return result,
-        }
-    }
+/// chain is retried inside the open's single contention deadline instead of
+/// failing the open: every step is idempotent (the schema version is re-read
+/// under the write lock), which is exactly the state a later peer finds after
+/// the first one commits. Only a typed `SQLITE_BUSY` / `SQLITE_LOCKED` failure is
+/// retried; a permanent failure such as an invalid `schema_version` returns at
+/// once, and the whole open cannot outlast the deadline.
+fn run_first_open_schema_chain(
+    conn: &mut Connection,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    // Zero per-statement wait: the chain has many statements, and letting each
+    // of them spend `busy_timeout` would multiply the budget. The outer loop
+    // paces the retries instead.
+    schema::retry_first_open_step(
+        conn,
+        deadline,
+        std::time::Duration::ZERO,
+        run_first_open_schema_chain_once,
+    )?;
+    // The attempts above capped the wait to what the budget had left;
+    // statements after the open keep the normal busy timeout.
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+        .map_err(|error| format!("cannot set busy_timeout: {error}"))
 }
 
-fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), String> {
+fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), FirstOpenFailure> {
     migrate(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| format!("cannot begin auxiliary schema transaction: {error}"))?;
+        .map_err(|error| {
+            FirstOpenFailure::from_sqlite("cannot begin auxiliary schema transaction", error)
+        })?;
+    // Every `ensure_*` step below is probe-then-ALTER on tables this transaction
+    // already holds the write lock for, so it cannot lose a lock race here; any
+    // error it reports is permanent and surfaces immediately.
     ensure_browser_archive_auxiliary_schema(&tx)?;
     ensure_browser_dispatch_auxiliary_schema(&tx)?;
     ensure_browser_source_turn_auxiliary_schema(&tx)?;
@@ -909,8 +919,9 @@ fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), String>
     // Durable residue from an account identity change is cleaned before this
     // process serves any canonical-URL lookup.
     retire_stale_browser_session_locators_in(&tx)?;
-    tx.commit()
-        .map_err(|error| format!("cannot commit auxiliary schema transaction: {error}"))?;
+    tx.commit().map_err(|error| {
+        FirstOpenFailure::from_sqlite("cannot commit auxiliary schema transaction", error)
+    })?;
     Ok(())
 }
 
@@ -922,9 +933,12 @@ impl StateStore {
     /// in-memory database (no WAL, no file, no permissions).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
+        // One contention deadline for the whole open: the WAL switch and the
+        // schema chain share it instead of each waiting out its own window.
+        let deadline = first_open_deadline();
         if path.as_os_str() == ":memory:" {
-            let mut conn = open_connection(None)?;
-            run_first_open_schema_chain(&mut conn)?;
+            let mut conn = open_connection_until(None, deadline)?;
+            run_first_open_schema_chain(&mut conn, deadline)?;
             return Ok(Self {
                 path: None,
                 conn,
@@ -936,10 +950,10 @@ impl StateStore {
 
         ensure_parent_dirs(path)?;
         prepare_db_file(path)?;
-        let mut conn = open_connection(Some(path))?;
+        let mut conn = open_connection_until(Some(path), deadline)?;
         #[cfg(unix)]
         set_mode(path, 0o600)?;
-        run_first_open_schema_chain(&mut conn)?;
+        run_first_open_schema_chain(&mut conn, deadline)?;
         Ok(Self {
             path: Some(path.to_path_buf()),
             conn,
@@ -1038,10 +1052,11 @@ impl StateStore {
         let file_name = db_file_name(db_name)?;
         let path = dir.join(file_name);
         prepare_db_file(&path)?;
-        let mut conn = open_connection(Some(&path))?;
+        let deadline = first_open_deadline();
+        let mut conn = open_connection_until(Some(&path), deadline)?;
         #[cfg(unix)]
         set_mode(&path, 0o600)?;
-        run_first_open_schema_chain(&mut conn)?;
+        run_first_open_schema_chain(&mut conn, deadline)?;
         Ok(Self {
             path: Some(path),
             conn,
@@ -10396,7 +10411,10 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
-    use super::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATIONS, migrate_to};
+    use super::schema::{
+        FirstOpenEvent, MIGRATION_V1, MIGRATION_V2, MIGRATIONS, migrate_to, open_connection,
+        watch_first_open_events,
+    };
     use super::*;
     use std::env;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -11350,6 +11368,7 @@ mod tests {
         }
         let mut schema_eight_connection = open_connection(Some(&path)).unwrap();
         let error = migrate_to(&mut schema_eight_connection, 8, &MIGRATIONS[..8]).unwrap_err();
+        let error = error.to_string();
         assert!(error.contains("newer than this binary supports (8)"));
         assert!(error.contains("schema-8 database backup"));
         assert!(error.contains(&format!("schema-{SCHEMA_VERSION}-capable binary")));
@@ -12654,7 +12673,7 @@ mod tests {
         // and use a pre-migration backup rather than silently bypass a gate.
         let mut old_binary_conn = open_connection(Some(&path)).unwrap();
         let error = migrate_to(&mut old_binary_conn, 15, &MIGRATIONS[..15]).unwrap_err();
-        assert!(error.contains("newer"), "{error}");
+        assert!(error.to_string().contains("newer"), "{error}");
         drop(old_binary_conn);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
@@ -17614,40 +17633,110 @@ mod tests {
         // on Windows), and the peer then releases the lock. The bootstrap chain
         // is idempotent, so the open must converge inside its own budget
         // instead of failing with `database is locked`.
+        //
+        // The holder is released only after the opener has reported its first
+        // typed lock conflict, so the test cannot pass without an actual retry,
+        // and it needs no wall-clock sleep.
         let path = temp_db_path();
         drop(StateStore::open(&path).unwrap());
 
-        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder = {
             let path = path.clone();
-            let held = std::sync::Arc::clone(&held);
             std::thread::spawn(move || {
                 let peer = open_connection(Some(&path)).unwrap();
                 peer.execute_batch("BEGIN IMMEDIATE;").unwrap();
-                held.store(true, std::sync::atomic::Ordering::SeqCst);
-                // Bounded hold: several times the opener's 50ms busy_timeout,
-                // far below the first-open convergence budget.
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                held_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("opener releases the lock holder");
                 peer.execute_batch("COMMIT;").unwrap();
             })
         };
-        let acquire_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !held.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(
-                std::time::Instant::now() < acquire_deadline,
-                "peer never took the write lock"
-            );
-            std::thread::yield_now();
-        }
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("peer takes the write lock");
 
-        let mut conn = open_connection(Some(&path)).unwrap();
-        conn.busy_timeout(std::time::Duration::from_millis(50))
-            .unwrap();
-        let converged = run_first_open_schema_chain(&mut conn);
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let opener = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut conn = open_connection(Some(&path)).unwrap();
+                watch_first_open_events(Some(events_tx));
+                let converged = run_first_open_schema_chain(&mut conn, first_open_deadline());
+                watch_first_open_events(None);
+                (converged, conn)
+            })
+        };
+        let mut attempts = 0;
+        let mut retries = 0;
+        loop {
+            match events_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(FirstOpenEvent::Attempt) => attempts += 1,
+                Ok(FirstOpenEvent::Busy) => {
+                    retries += 1;
+                    break;
+                }
+                Err(error) => panic!("opener never hit the peer's lock: {error}"),
+            }
+        }
+        release_tx.send(()).unwrap();
+        let (converged, _conn) = opener.join().expect("opener joins");
         holder.join().expect("holder joins");
+        for event in events_rx.try_iter() {
+            match event {
+                FirstOpenEvent::Attempt => attempts += 1,
+                FirstOpenEvent::Busy => retries += 1,
+            }
+        }
+        assert!(
+            retries >= 1 && attempts >= 2,
+            "the open must retry after the peer's lock (attempts={attempts}, retries={retries})"
+        );
         if let Err(error) = converged {
             panic!("concurrent first-open must converge, not fail: {error}");
         }
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn corrupt_schema_version_text_that_reads_like_a_lock_error_is_not_retried() {
+        // The retry decision uses the SQLite error code, never the message text:
+        // a corrupted schema_version whose value is the literal text
+        // `database is locked` is permanent damage, so the open must fail on its
+        // first attempt instead of waiting out the contention budget.
+        let path = temp_db_path();
+        drop(StateStore::open(&path).unwrap());
+        let corrupt = open_connection(Some(&path)).unwrap();
+        corrupt
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = ?2",
+                rusqlite::params!["database is locked", META_SCHEMA_VERSION],
+            )
+            .unwrap();
+        drop(corrupt);
+
+        let mut conn = open_connection(Some(&path)).unwrap();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        watch_first_open_events(Some(events_tx));
+        let opened = run_first_open_schema_chain(&mut conn, first_open_deadline());
+        watch_first_open_events(None);
+        let events: Vec<_> = events_rx.try_iter().collect();
+
+        let error = opened.expect_err("a corrupt schema version must fail closed");
+        assert!(
+            error.contains("invalid meta schema_version"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            events,
+            vec![FirstOpenEvent::Attempt],
+            "a permanent error must not be retried"
+        );
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
