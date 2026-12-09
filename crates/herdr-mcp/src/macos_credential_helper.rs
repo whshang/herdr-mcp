@@ -541,7 +541,79 @@ fn call_in(
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err("credential helper is not a regular file".to_owned());
     }
-    let mut child = Command::new(&helper)
+    run_helper(&helper, &request)
+}
+
+/// Why the installed-only read mode could not return a secret.
+///
+/// Every variant means nothing was changed: this mode never installs or updates
+/// the helper, never writes its executable or metadata, and never unlocks or
+/// authorizes anything.
+// Exposed for the legacy-bridge wiring, which lands in a separate change: the
+// installed-only read must not gain an in-tree caller before that integration owns it.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledReadUnavailable {
+    /// No helper executable at the stable path.
+    Missing,
+    /// The requested credential key, or the installed helper's identity
+    /// (regular file plus compatible metadata), does not verify.
+    Mismatched,
+    /// The verified helper did not return a secret (locked Keychain, error, timeout).
+    Locked,
+}
+
+/// The already installed helper, verified without installing or updating anything.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+fn verified_installed_helper(config: &Path) -> Result<PathBuf, InstalledReadUnavailable> {
+    let helper = helper_path(config);
+    let metadata = std::fs::symlink_metadata(&helper).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => InstalledReadUnavailable::Missing,
+        _ => InstalledReadUnavailable::Mismatched,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    if installed_revision(config) != Some(COMPAT_REVISION) {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    Ok(helper)
+}
+
+/// Read a secret through the already installed helper only.
+///
+/// Unlike [`load_in`] this never calls `preserve_or_install`: no helper
+/// executable or metadata is written, no runtime update is applied, and nothing
+/// is unlocked or newly authorized. Whether the installed helper's own Keychain
+/// read can still prompt depends on whether its stable identity is already
+/// authorized for that item, which is integration evidence rather than something
+/// this caller can establish. A caller that cannot tolerate those side effects
+/// must treat every [`InstalledReadUnavailable`] as "keep the current layout
+/// unchanged".
+///
+/// The verified identity is the stable-path regular file plus its compatibility
+/// metadata, which is the only identity evidence an installed helper carries: a
+/// per-build digest would have to be written into that metadata first, which is
+/// exactly the write this mode must not perform.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn load_installed_in(
+    config: &Path,
+    service: &str,
+    account: &str,
+) -> Result<String, InstalledReadUnavailable> {
+    let helper = verified_installed_helper(config)?;
+    let request = json!({"protocol":"herdr-keychain-helper","version":PROTOCOL_VERSION,"op":"load","service":service,"account":account});
+    run_helper(&helper, &request)
+        .map_err(|_| InstalledReadUnavailable::Locked)?
+        .ok_or(InstalledReadUnavailable::Locked)
+}
+
+#[cfg(target_os = "macos")]
+fn run_helper(helper: &Path, request: &Value) -> Result<Option<String>, String> {
+    let mut child = Command::new(helper)
         .arg("__credential-helper")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -554,7 +626,7 @@ fn call_in(
         .ok_or_else(|| "credential helper stdin unavailable".to_owned())?;
     input
         .write_all(
-            &serde_json::to_vec(&request)
+            &serde_json::to_vec(request)
                 .map_err(|e| format!("cannot encode credential request: {e}"))?,
         )
         .map_err(|e| format!("cannot send credential request: {e}"))?;
@@ -783,6 +855,103 @@ mod tests {
         symlink(&target, helper_path(&dir)).unwrap();
         assert!(preserve_or_install_from(&dir, &source).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_fake_installed_helper(config: &Path, launch_marker: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let helper = helper_path(config);
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\n: > '{}'\nprintf '%s' '{{\"ok\":true,\"secret\":\"s3cret\"}}'\n",
+            launch_marker.display()
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(metadata_path(config), metadata_bytes()).unwrap();
+        let _ = std::fs::set_permissions(
+            metadata_path(config),
+            std::fs::Permissions::from_mode(0o600),
+        );
+        helper
+    }
+
+    #[cfg(target_os = "macos")]
+    fn snapshot(dir: &Path) -> Vec<(String, u64)> {
+        let mut entries = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.metadata().unwrap().len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_verified_helper_reads_without_installing_or_writing() {
+        let config = test_dir();
+        let marker_dir = test_dir();
+        let marker = marker_dir.join("launched");
+        let helper = install_fake_installed_helper(&config, &marker);
+        let helper_bytes = std::fs::read(&helper).unwrap();
+        let before = snapshot(&config);
+
+        let secret = load_installed_in(&config, "herdr-edge-link-test", "tester")
+            .expect("a verified installed helper must serve the read-only load");
+
+        assert_eq!(secret, "s3cret");
+        assert!(marker.exists(), "the installed helper process must be used");
+        assert_eq!(
+            snapshot(&config),
+            before,
+            "read mode must not create, replace or resize helper files"
+        );
+        assert_eq!(std::fs::read(&helper).unwrap(), helper_bytes);
+        let _ = std::fs::remove_dir_all(config);
+        let _ = std::fs::remove_dir_all(marker_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn absent_or_mismatched_helper_is_unavailable_without_side_effects() {
+        let config = test_dir();
+        let empty = snapshot(&config);
+        assert_eq!(
+            load_installed_in(&config, "herdr-edge-link-test", "tester").err(),
+            Some(InstalledReadUnavailable::Missing)
+        );
+        assert_eq!(snapshot(&config), empty, "a missed read must not write");
+        assert!(
+            !helper_path(&config).exists() && !metadata_path(&config).exists(),
+            "read mode must never install a helper"
+        );
+
+        let marker_dir = test_dir();
+        let marker = marker_dir.join("launched");
+        install_fake_installed_helper(&config, &marker);
+        std::fs::write(
+            metadata_path(&config),
+            b"{\"schema_version\":1,\"compat_revision\":999}",
+        )
+        .unwrap();
+        let before = snapshot(&config);
+        assert_eq!(
+            load_installed_in(&config, "herdr-edge-link-test", "tester").err(),
+            Some(InstalledReadUnavailable::Mismatched)
+        );
+        assert!(
+            !marker.exists(),
+            "a helper whose identity does not verify must not be launched"
+        );
+        assert_eq!(snapshot(&config), before);
+        let _ = std::fs::remove_dir_all(config);
+        let _ = std::fs::remove_dir_all(marker_dir);
     }
 
     #[test]
