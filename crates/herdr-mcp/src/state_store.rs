@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod bridge_open;
 pub(crate) mod decision_gates;
 pub mod mutation_leases;
 mod schema;
@@ -7990,8 +7992,9 @@ fn decode_browser_dispatch(stored: StoredBrowserDispatch) -> Result<BrowserDispa
 /// several current-generation sessions keeps every locator. Endpoints and
 /// providers are never crossed: the same URL on another browser profile or
 /// adapter is independent state.
-const RETIRE_STALE_BROWSER_SESSION_LOCATORS_SQL: &str = r#"
-DELETE FROM browser_resource_locators
+macro_rules! stale_locator_condition {
+    () => {
+        r#"
 WHERE EXISTS (
     SELECT 1
     FROM browser_resources stale
@@ -8018,7 +8021,19 @@ WHERE EXISTS (
             AND current_session.observation_generation = p.observation_generation
       )
 )
-"#;
+"#
+    };
+}
+const RETIRE_STALE_BROWSER_SESSION_LOCATORS_SQL: &str = concat!(
+    "DELETE FROM browser_resource_locators ",
+    stale_locator_condition!()
+);
+#[cfg(target_os = "macos")]
+const HAS_STALE_BROWSER_SESSION_LOCATORS_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM browser_resource_locators ",
+    stale_locator_condition!(),
+    ")"
+);
 
 /// Retire same-generation locators of the *same* conversation observed under a
 /// different parent (#740). Parameters: `?1` the just-written session ref,
@@ -10417,6 +10432,7 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    include!("state_store/bridge_open_tests.rs");
     use super::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATIONS, migrate_to};
     use super::*;
     use std::env;

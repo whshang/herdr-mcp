@@ -415,6 +415,31 @@ pub(crate) async fn prepare_candidate_server(
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
 ) -> Result<PreparedCandidateServer, String> {
+    prepare_candidate_server_with_store(port, runtime_backend, host_status, |dir| {
+        StateStore::open_in_dir(dir, "state")
+    })
+    .await
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // No production constructor for the witness; do not route regular CLI here.
+pub(crate) async fn prepare_admitted_compat_candidate(
+    port: u16,
+    runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    proof: &crate::state_store::bridge_open::BridgeStoreWitness,
+) -> Result<PreparedCandidateServer, String> {
+    prepare_candidate_server_with_store(port, runtime_backend, None, |dir| {
+        crate::state_store::bridge_open::open_existing_for_admitted_bridge(dir, proof)
+    })
+    .await
+}
+
+async fn prepare_candidate_server_with_store(
+    port: u16,
+    runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
+    open_store: impl FnOnce(&std::path::Path) -> Result<StateStore, String>,
+) -> Result<PreparedCandidateServer, String> {
     let token = env::var("HERDR_MCP_TOKEN")
         .ok()
         .filter(|value| !value.is_empty())
@@ -448,10 +473,7 @@ pub(crate) async fn prepare_candidate_server(
     if host_status.is_none() {
         crate::service_manager::precheck_standalone_candidate(&paths.config_dir, &exec_state_dir)?;
     }
-    let state_store = Arc::new(Mutex::new(StateStore::open_in_dir(
-        &exec_state_dir,
-        "state",
-    )?));
+    let state_store = Arc::new(Mutex::new(open_store(&exec_state_dir)?));
     runtime_started_at_ms();
     let (cache, exec, prompt) = candidate_workers(
         worker_plan,
