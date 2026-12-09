@@ -17,7 +17,7 @@ const PLATFORM: &str = "aarch64-apple-darwin";
 const STOCK: &str = "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03";
 const MANIFEST: &str = "runtime-manifest.json";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Refusal {
     ReleaseTrust,
     MissingPair,
@@ -27,6 +27,20 @@ pub(super) enum Refusal {
     Attempt,
     LocalIdentity,
     ImageChanged,
+}
+impl Refusal {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::ReleaseTrust => "release_trust",
+            Self::MissingPair => "missing_pair",
+            Self::Incompatible => "incompatible",
+            Self::Qualification => "qualification",
+            Self::UnknownOwner => "unknown_owner",
+            Self::Attempt => "attempt",
+            Self::LocalIdentity => "local_identity",
+            Self::ImageChanged => "image_changed",
+        }
+    }
 }
 type Check<T> = Result<T, Refusal>;
 
@@ -274,6 +288,109 @@ pub(super) struct VerifiedPair<'a> {
     live: &'a LiveAttempt,
     install: Object,
     job: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> VerifiedPair<'a> {
+    pub(super) fn job_id(&self) -> &str {
+        self.job
+    }
+    pub(super) fn source_sha256(&self) -> &str {
+        &self.pair.source
+    }
+    pub(super) fn target_sha256(&self) -> &str {
+        &self.pair.target
+    }
+    pub(super) fn qualifier_sha256(&self) -> &str {
+        &self.pair.qualifier
+    }
+    pub(super) fn install_id(&self) -> String {
+        format!("{}:{}", self.install.0, self.install.1)
+    }
+    pub(super) fn epoch(&self) -> u64 {
+        self.live.epoch
+    }
+}
+
+#[cfg(test)]
+impl LiveAttempt {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn for_test(
+        job_id: String,
+        instance: String,
+        config_path: PathBuf,
+        config_file: &File,
+        business_store_file: &File,
+        source_lifetime_id: u64,
+        source_sha256: String,
+        source_vnode: File,
+        worker_lifetime_id: u64,
+        worker_sha256: String,
+        worker_vnode: File,
+        launch_layout: crate::service_manager::ServiceLayout,
+        launched_generation: String,
+        epoch: u64,
+    ) -> Check<Self> {
+        Ok(Self {
+            job_id,
+            instance,
+            config_path,
+            install: object(config_file)?,
+            store: object(business_store_file)?,
+            source_process: RunningImage {
+                process_lifetime_id: source_lifetime_id,
+                loaded_artifact_sha256: source_sha256,
+                vnode: source_vnode,
+            },
+            worker_process: RunningImage {
+                process_lifetime_id: worker_lifetime_id,
+                loaded_artifact_sha256: worker_sha256,
+                vnode: worker_vnode,
+            },
+            launch_layout,
+            launched_generation,
+            epoch,
+        })
+    }
+}
+
+#[cfg(test)]
+impl ActiveAttempt {
+    pub(super) fn for_test(job_id: String, config_file: &File, epoch: u64) -> Check<Self> {
+        Ok(Self {
+            job_id,
+            install: object(config_file)?,
+            epoch,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn verify_after_sigstore_for_test<'a>(
+    source_manifest: &[u8],
+    target_manifest: &[u8],
+    qualification: &[u8],
+    live: Option<&'a LiveAttempt>,
+    active: Option<&ActiveAttempt>,
+    disk: &OnDisk<'_>,
+    job: &'a UpdateJobRecord,
+) -> Check<VerifiedPair<'a>> {
+    let parse = |bytes: &[u8], tag: &str| -> Check<AuthenticRelease> {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| Refusal::ReleaseTrust)?;
+        let plan = parse_release_plan(&value, PLATFORM).map_err(|_| Refusal::ReleaseTrust)?;
+        if plan.tag != tag {
+            return Err(Refusal::ReleaseTrust);
+        }
+        Ok(AuthenticRelease {
+            plan,
+            value,
+            manifest_digest: sha256_bytes(bytes),
+        })
+    };
+    let s = parse(source_manifest, "v1.4.1")?;
+    let t = parse(target_manifest, "v1.5.0")?;
+    bind(qualify(&s, &t, qualification)?, live, active, disk, job)
 }
 
 fn bind<'a>(

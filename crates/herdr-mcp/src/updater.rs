@@ -60,6 +60,8 @@ use std::os::unix::process::CommandExt;
 mod legacy_consume_tests;
 #[cfg(target_os = "macos")]
 mod legacy_pair;
+#[cfg(target_os = "macos")]
+mod legacy_worker;
 mod release_plan;
 
 use release_plan::{
@@ -3249,6 +3251,8 @@ fn activate_single_host_update(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerInstallRoute {
     SingleHost,
+    #[cfg(target_os = "macos")]
+    UnqualifiedSplitLegacy,
     GenericInstall {
         layout: Option<crate::service_manager::ServiceLayout>,
     },
@@ -3256,17 +3260,49 @@ enum WorkerInstallRoute {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn worker_install_route(paths: &RuntimePaths) -> WorkerInstallRoute {
-    let layout = std::env::var_os("HOME").and_then(|home| {
-        crate::service_manager::installed_service_layout(
-            Path::new(&home),
-            &paths.config_dir,
-            &paths.instance,
-        )
-    });
-    if layout.is_some_and(crate::service_manager::ServiceLayout::is_single_host) {
-        WorkerInstallRoute::SingleHost
-    } else {
-        WorkerInstallRoute::GenericInstall { layout }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let snap = crate::service_manager::inspect_service_artifacts(
+                Path::new(&home),
+                &paths.config_dir,
+                &paths.instance,
+            );
+            if snap
+                .service_layout
+                .is_some_and(crate::service_manager::ServiceLayout::is_single_host)
+            {
+                return WorkerInstallRoute::SingleHost;
+            }
+            if snap.service_layout == Some(crate::service_manager::ServiceLayout::SplitCandidateV1)
+                || snap.plist_error.is_some()
+                || snap.current_target_present
+                || snap.implementation != "missing"
+            {
+                return WorkerInstallRoute::UnqualifiedSplitLegacy;
+            }
+            return WorkerInstallRoute::GenericInstall { layout: None };
+        }
+        if fs::symlink_metadata(paths.config_dir.join("runtime/current")).is_ok() {
+            WorkerInstallRoute::UnqualifiedSplitLegacy
+        } else {
+            WorkerInstallRoute::GenericInstall { layout: None }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let layout = std::env::var_os("HOME").and_then(|home| {
+            crate::service_manager::installed_service_layout(
+                Path::new(&home),
+                &paths.config_dir,
+                &paths.instance,
+            )
+        });
+        if layout.is_some_and(crate::service_manager::ServiceLayout::is_single_host) {
+            WorkerInstallRoute::SingleHost
+        } else {
+            WorkerInstallRoute::GenericInstall { layout }
+        }
     }
 }
 
@@ -3310,6 +3346,17 @@ pub(crate) fn worker_before_mutation(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let paths = RuntimePaths::discover()?;
+        #[cfg(target_os = "macos")]
+        if let Some(handled) = legacy_worker::selected(&paths, job_id) {
+            return handled;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            worker_install_route(&paths),
+            WorkerInstallRoute::UnqualifiedSplitLegacy
+        ) {
+            return Err("legacy_worker_unqualified_before_activation".to_owned());
+        }
         let store = UpdateStore::open(&paths)?;
         let job = store
             .update_job(job_id)?
@@ -3374,6 +3421,10 @@ pub(crate) fn worker_before_mutation(
         }
 
         let route = worker_install_route(&paths);
+        #[cfg(target_os = "macos")]
+        if matches!(route, WorkerInstallRoute::UnqualifiedSplitLegacy) {
+            return Err("legacy_worker_unqualified_before_activation".to_owned());
+        }
         let host_update = matches!(route, WorkerInstallRoute::SingleHost);
         #[cfg(all(test, target_os = "macos"))]
         if STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false)) {

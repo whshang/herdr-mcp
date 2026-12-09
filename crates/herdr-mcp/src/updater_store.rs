@@ -104,7 +104,11 @@ impl UpdateStore {
     }
 
     fn job_query(&self, filter: &str) -> Result<String, String> {
-        let version = read_schema_version(&self.conn)?;
+        Self::job_query_on(&self.conn, filter)
+    }
+
+    fn job_query_on(conn: &Connection, filter: &str) -> Result<String, String> {
+        let version = read_schema_version(conn)?;
         let source = if version >= 3 {
             "state_schema_source"
         } else {
@@ -267,6 +271,58 @@ impl UpdateStore {
             )
             .optional()
             .map_err(|error| format!("cannot read update job: {error}"))
+    }
+
+    /// Read an existing update job without acquiring `maintenance.lock`, creating/chmodding/migrating
+    /// `update/state.db`, or opening the business `state.db`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read_existing_job(
+        paths: &RuntimePaths,
+        job_id: &str,
+    ) -> Result<Option<UpdateJobRecord>, String> {
+        let update_dir = paths.config_dir.join("update");
+        for dir in [&paths.config_dir, &update_dir] {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|error| format!("cannot inspect update state directory: {error}"))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("update state path is not a real directory".to_owned());
+            }
+        }
+        let db_path = update_dir.join("state.db");
+        match fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("update state database is not a real file".to_owned());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!("cannot inspect update state database: {error}"));
+            }
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open update state database read-only: {error}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("cannot configure update state timeout: {error}"))?;
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|error| format!("cannot enforce read-only update state query: {error}"))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| format!("cannot start read-only update transaction: {error}"))?;
+        let version = read_schema_version(&tx)?;
+        if !(1..=UPDATE_STORE_SCHEMA_VERSION).contains(&version) {
+            return Err("unsupported update schema".to_owned());
+        }
+        tx.query_row(
+            &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+            [job_id],
+            decode_update_job,
+        )
+        .optional()
+        .map_err(|error| format!("cannot read update job: {error}"))
     }
 
     pub fn latest_update_job(&self) -> Result<Option<UpdateJobRecord>, String> {

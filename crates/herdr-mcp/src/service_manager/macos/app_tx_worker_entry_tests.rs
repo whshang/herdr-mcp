@@ -31,7 +31,6 @@ fn stock_worker_route_helper() {
 }
 
 #[test]
-#[ignore = "known red: unauthenticated v1.4.1-shaped worker must not fall into generic install"]
 fn stock_worker_public_entry_unqualified_split_must_not_enter_generic_install() {
     use crate::updater_store::{UpdateJobRecord, UpdateStore};
     let root = isolated_root("worker-route");
@@ -170,6 +169,8 @@ fn stock_worker_public_entry_unqualified_split_must_not_enter_generic_install() 
         .update_job(&id)
         .unwrap()
         .unwrap();
+    assert_eq!(final_job.state, "queued");
+    assert_eq!(final_job.worker_pid, None);
     eprintln!(
         "WORKER_ROUTE probe=version_ok staged_bytes_sha256={digest} source_generation={} current_exe_sha256={source_hash} old_and_new_schema={schema} job_state={} select={actual}",
         old_generation, final_job.state
