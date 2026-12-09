@@ -6065,4 +6065,239 @@ pub(super) mod joined {
             }
         }
     }
+
+    #[test]
+    fn legacy_worker_convergence_refuses_unrelated_same_version_different_digest_job() {
+        let _guard = crate::test_env::lock();
+
+        // Part 1: Valid Chosen J1 journal + unrelated ordinary queued jobs (same 1.5.0 version).
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (_j1_pid, status) =
+                spawn_and_wait_bridge_crash_child(&rig, owner_pid, &origin, "run_to_completion");
+            assert_eq!(status.code(), Some(75));
+
+            let journal_path = rig.config.join("update/bridge-tx/active.json");
+            let journal_before = fs::read(&journal_path).unwrap();
+            let journal_json: Value = serde_json::from_slice(&journal_before).unwrap();
+            assert_eq!(journal_json["phase"], "chosen");
+            assert_eq!(journal_json["edge_complete_confirmed"], true);
+            let current_before = fs::read_link(rig.config.join("runtime/current")).unwrap();
+            let plist_before = fs::read(&rig.plist).unwrap();
+            let target_sha = sha256_bytes(&rig.target_bytes);
+            let expected_asset = format!("herdr-mcp-1.5.0-{PLATFORM}");
+            let store = UpdateStore::open(&paths).unwrap();
+            let j1_before = store.update_job(&rig.job_id).unwrap().unwrap();
+            assert_eq!(j1_before.state, "program_chosen_pending_new_owner");
+
+            let alt_bytes = b"ordinary-unrelated-candidate-binary-v1.5.0";
+            let alt_sha = sha256_bytes(alt_bytes);
+            assert_ne!(alt_sha, target_sha);
+
+            let cases = [
+                (
+                    "different_digest",
+                    alt_sha.clone(),
+                    expected_asset.clone(),
+                    alt_bytes.as_slice(),
+                ),
+                (
+                    "mismatched_staged_bytes",
+                    target_sha.clone(),
+                    expected_asset.clone(),
+                    alt_bytes.as_slice(),
+                ),
+                (
+                    "different_asset_name",
+                    target_sha.clone(),
+                    format!("herdr-mcp-1.5.0-alt-{PLATFORM}"),
+                    rig.target_bytes.as_slice(),
+                ),
+            ];
+            for (idx, (label, row_sha, row_asset, staged_bytes)) in cases.into_iter().enumerate() {
+                let ord_id = format!("upd-17000001{idx:02}-101-{}", &row_sha[..8]);
+                let ord_staged = paths
+                    .config_dir
+                    .join("update/jobs")
+                    .join(&ord_id)
+                    .join("herdr-mcp-candidate");
+                fs::create_dir_all(ord_staged.parent().unwrap()).unwrap();
+                fs::write(&ord_staged, staged_bytes).unwrap();
+                fs::set_permissions(&ord_staged, fs::Permissions::from_mode(0o700)).unwrap();
+                store
+                    .create_update_job(&crate::updater_store::UpdateJobRecord {
+                        job_id: ord_id.clone(),
+                        version: "1.5.0".to_owned(),
+                        target: PLATFORM.to_owned(),
+                        asset_name: row_asset.clone(),
+                        sha256: row_sha.clone(),
+                        binary_path: ord_staged.to_string_lossy().into_owned(),
+                        state_schema_source: crate::state_store::SCHEMA_VERSION,
+                        state_schema_target: crate::state_store::SCHEMA_VERSION,
+                        state: "queued".to_owned(),
+                        detail: Some("verified candidate staged".to_owned()),
+                        worker_pid: None,
+                        created_at: j1_before.created_at + 10 + idx as i64,
+                        updated_at: j1_before.created_at + 10 + idx as i64,
+                    })
+                    .unwrap();
+
+                let err = crate::run_public_argv(
+                    ["update", "worker", "--job", &ord_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+                assert_eq!(err, "legacy_bridge_refused:conflicting_journal", "{label}");
+
+                let mut rec_store = UpdateStore::open(&paths).unwrap();
+                let rec_err =
+                    crate::updater::recover_or_reject_active_update(&mut rec_store, &paths)
+                        .unwrap_err();
+                assert_eq!(
+                    rec_err, "legacy_bridge_refused:conflicting_journal",
+                    "{label}"
+                );
+                drop(rec_store);
+
+                let ord_row = store.update_job(&ord_id).unwrap().unwrap();
+                assert_eq!(ord_row.state, "queued", "{label}");
+                assert_eq!(ord_row.worker_pid, None, "{label}");
+                assert_eq!(ord_row.sha256, row_sha, "{label}");
+                assert_eq!(ord_row.asset_name, row_asset, "{label}");
+                assert!(ord_staged.is_file(), "{label}");
+                assert_eq!(fs::read(&ord_staged).unwrap(), staged_bytes, "{label}");
+
+                // Clean up this case's queued row before creating the next independent queued row.
+                store
+                    .update_update_job(
+                        &ord_id,
+                        "cancelled",
+                        Some("test cleanup"),
+                        None,
+                        ord_row.updated_at + 1,
+                    )
+                    .unwrap();
+            }
+
+            assert_eq!(store.update_job(&rig.job_id).unwrap().unwrap(), j1_before);
+            assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                current_before
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), plist_before);
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+        }
+
+        // Part 2: Claimed-after-switch J1 journal + unrelated ordinary queued job (same 1.5.0 version).
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (_j1_pid, status) =
+                spawn_and_wait_bridge_crash_child(&rig, owner_pid, &origin, "exit_after_current");
+            assert_eq!(status.code(), Some(77));
+
+            let journal_path = rig.config.join("update/bridge-tx/active.json");
+            let journal_before = fs::read(&journal_path).unwrap();
+            let journal_json: Value = serde_json::from_slice(&journal_before).unwrap();
+            assert_eq!(journal_json["phase"], "claimed");
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_b)
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+
+            let alt_bytes = b"ordinary-unrelated-candidate-binary-after-switch";
+            let alt_sha = sha256_bytes(alt_bytes);
+            let ord_id = format!("upd-1700000200-101-{}", &alt_sha[..8]);
+            let ord_staged = paths
+                .config_dir
+                .join("update/jobs")
+                .join(&ord_id)
+                .join("herdr-mcp-candidate");
+            fs::create_dir_all(ord_staged.parent().unwrap()).unwrap();
+            fs::write(&ord_staged, alt_bytes).unwrap();
+            fs::set_permissions(&ord_staged, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let mut store = UpdateStore::open(&paths).unwrap();
+            let j1_initial = store.update_job(&rig.job_id).unwrap().unwrap();
+            store
+                .update_update_job(
+                    &j1_initial.job_id,
+                    "failed",
+                    Some("previous update worker is no longer running"),
+                    None,
+                    j1_initial.updated_at + 1,
+                )
+                .unwrap();
+            let j1_before = store.update_job(&rig.job_id).unwrap().unwrap();
+            store
+                .create_update_job(&crate::updater_store::UpdateJobRecord {
+                    job_id: ord_id.clone(),
+                    version: "1.5.0".to_owned(),
+                    target: PLATFORM.to_owned(),
+                    asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                    sha256: alt_sha.clone(),
+                    binary_path: ord_staged.to_string_lossy().into_owned(),
+                    state_schema_source: crate::state_store::SCHEMA_VERSION,
+                    state_schema_target: crate::state_store::SCHEMA_VERSION,
+                    state: "queued".to_owned(),
+                    detail: Some("verified candidate staged".to_owned()),
+                    worker_pid: None,
+                    created_at: j1_before.created_at + 10,
+                    updated_at: j1_before.created_at + 10,
+                })
+                .unwrap();
+
+            let err = crate::run_public_argv(
+                ["update", "worker", "--job", &ord_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:conflicting_journal");
+
+            let rec_err =
+                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            assert_eq!(rec_err, "legacy_bridge_refused:conflicting_journal");
+
+            let ord_row = store.update_job(&ord_id).unwrap().unwrap();
+            assert_eq!(ord_row.state, "queued");
+            assert_eq!(ord_row.worker_pid, None);
+            assert!(ord_staged.is_file());
+            assert_eq!(fs::read(&ord_staged).unwrap(), alt_bytes);
+            assert_eq!(store.update_job(&rig.job_id).unwrap().unwrap(), j1_before);
+            assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 0);
+        }
+    }
 }

@@ -4382,20 +4382,14 @@ pub(crate) fn recover_or_reject_active_update(
     paths: &RuntimePaths,
 ) -> Result<ActiveUpdateRecovery, String> {
     #[cfg(target_os = "macos")]
-    if let Some(journal_job_id) = legacy_worker::read_bridge_journal_job_id(paths)? {
-        let dispatch_job_id = match store.active_update_job()? {
-            Some(active) if active.job_id != journal_job_id && active.state == "queued" => {
-                active.job_id
-            }
-            _ => journal_job_id,
-        };
-        let snapshot = UpdateStore::read_existing_job_snapshot(paths, &dispatch_job_id)?;
-        return legacy_worker::handoff_existing_bridge_journal(
+    if legacy_worker::has_bridge_journal_or_corrupt(paths) {
+        let active_for_bridge = store.active_update_job()?;
+        if let Some(code) = legacy_worker::handoff_existing_bridge_journal_for_active_recovery(
             paths,
-            &dispatch_job_id,
-            snapshot.as_ref(),
-        )
-        .map(ActiveUpdateRecovery::BridgeHandled);
+            active_for_bridge.as_ref(),
+        )? {
+            return Ok(ActiveUpdateRecovery::BridgeHandled(code));
+        }
     }
 
     let Some(active) = store.active_update_job()? else {
@@ -4420,20 +4414,14 @@ pub(crate) fn recover_or_reject_active_update(
     )?;
     if !transitioned {
         #[cfg(target_os = "macos")]
-        if let Some(journal_job_id) = legacy_worker::read_bridge_journal_job_id(paths)? {
-            let dispatch_job_id = match store.active_update_job()? {
-                Some(active) if active.job_id != journal_job_id && active.state == "queued" => {
-                    active.job_id
-                }
-                _ => journal_job_id,
-            };
-            let snapshot = UpdateStore::read_existing_job_snapshot(paths, &dispatch_job_id)?;
-            return legacy_worker::handoff_existing_bridge_journal(
+        if legacy_worker::has_bridge_journal_or_corrupt(paths) {
+            let active_for_bridge = store.active_update_job()?;
+            if let Some(code) = legacy_worker::handoff_existing_bridge_journal_for_active_recovery(
                 paths,
-                &dispatch_job_id,
-                snapshot.as_ref(),
-            )
-            .map(ActiveUpdateRecovery::BridgeHandled);
+                active_for_bridge.as_ref(),
+            )? {
+                return Ok(ActiveUpdateRecovery::BridgeHandled(code));
+            }
         }
         return Err("update job changed concurrently during active update recovery".to_owned());
     }

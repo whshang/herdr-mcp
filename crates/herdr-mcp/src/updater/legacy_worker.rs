@@ -114,6 +114,12 @@ struct BridgeProgramTxJournal {
     pair_digest: String,
     source_sha256: String,
     target_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_asset_name: Option<String>,
     source_generation: String,
     target_generation: String,
     install_dev: u64,
@@ -236,8 +242,23 @@ pub(super) fn has_bridge_journal_or_corrupt(paths: &RuntimePaths) -> bool {
     !matches!(read_existing_bridge_journal(&paths.config_dir), Ok(None))
 }
 
-pub(super) fn read_bridge_journal_job_id(paths: &RuntimePaths) -> Result<Option<String>, String> {
-    Ok(read_existing_bridge_journal(&paths.config_dir)?.map(|journal| journal.job_id))
+pub(super) fn handoff_existing_bridge_journal_for_active_recovery(
+    paths: &RuntimePaths,
+    active_job: Option<&UpdateJobRecord>,
+) -> Result<Option<ExitCode>, String> {
+    let Some(journal) = read_existing_bridge_journal(&paths.config_dir)? else {
+        return Ok(None);
+    };
+    let dispatch_job_id = match active_job {
+        Some(active) if active.job_id != journal.job_id && active.state == "queued" => {
+            validate_journal_invariants(paths, &journal)?;
+            verify_job_matches_journal_target_identity(paths, active, &journal)?;
+            active.job_id.clone()
+        }
+        _ => journal.job_id.clone(),
+    };
+    let snapshot = UpdateStore::read_existing_job_snapshot(paths, &dispatch_job_id)?;
+    handoff_existing_bridge_journal(paths, &dispatch_job_id, snapshot.as_ref()).map(Some)
 }
 
 pub(super) fn handoff_existing_bridge_journal(
@@ -567,6 +588,9 @@ fn run_declared_bridge(
         pair_digest: summary.qualifier_sha256().to_owned(),
         source_sha256: decl.source_sha256.clone(),
         target_sha256: decl.target_sha256.clone(),
+        target_version: Some(job.version.clone()),
+        target_platform: Some(decl.target.clone()),
+        target_asset_name: Some(job.asset_name.clone()),
         source_generation: source_generation.clone(),
         target_generation: target_generation.clone(),
         install_dev: pinned.install_identity.dev,
@@ -853,6 +877,10 @@ fn reconcile_chosen_job_row(
         || existing.version != "1.5.0"
         || existing.target != target_platform
         || existing.sha256 != journal.target_sha256
+        || journal
+            .target_asset_name
+            .as_deref()
+            .is_some_and(|asset| existing.asset_name != asset)
         || u64::try_from(existing.created_at).ok() != Some(journal.epoch)
     {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
@@ -945,6 +973,18 @@ fn validate_journal_invariants(
         || !valid_sha256(&journal.target_sha256)
         || !valid_sha256(&journal.source_plist_sha256)
         || !valid_sha256(&journal.target_plist_sha256)
+        || journal
+            .target_version
+            .as_deref()
+            .is_some_and(|version| version != "1.5.0")
+        || journal
+            .target_platform
+            .as_deref()
+            .is_some_and(|platform| super::current_target().ok() != Some(platform))
+        || journal
+            .target_asset_name
+            .as_deref()
+            .is_some_and(|asset| !super::valid_asset_name(asset))
     {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
@@ -1002,6 +1042,10 @@ fn continue_bridge_from_journal(
         || job.version != "1.5.0"
         || job.target != target_platform
         || job.sha256 != journal.target_sha256
+        || journal
+            .target_asset_name
+            .as_deref()
+            .is_some_and(|asset| job.asset_name != asset)
         || u64::try_from(job.created_at).ok() != Some(journal.epoch)
     {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
@@ -1118,6 +1162,8 @@ fn continue_bridge_from_journal(
             {
                 return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
             }
+            let j2_staged_identity =
+                verify_job_matches_journal_target_identity(paths, &j2_now.job, &existing_journal)?;
             let expected_dead_j2_pid = match j2_now.job.worker_pid {
                 Some(0) => return Err("legacy_bridge_refused:attempt".to_owned()),
                 Some(pid) if pid != std::process::id() => {
@@ -1126,7 +1172,7 @@ fn continue_bridge_from_journal(
                 }
                 _ => None,
             };
-            Some((j2_now, expected_dead_j2_pid))
+            Some((j2_now, expected_dead_j2_pid, j2_staged_identity))
         }
         None => None,
     };
@@ -1137,7 +1183,7 @@ fn continue_bridge_from_journal(
         paths,
         &under_lease_snapshot.job,
         &journal,
-        under_lease_j2.as_ref().map(|(s, _)| &s.job),
+        under_lease_j2.as_ref().map(|(s, _, _)| &s.job),
         test_harness,
     )?;
     if !pinned.same_object_identities(&under_lease_pinned) {
@@ -1289,7 +1335,7 @@ fn continue_bridge_from_journal(
         std::process::exit(80);
     }
     reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
-    if let Some((j2_now, expected_dead_j2_pid)) = under_lease_j2.as_ref() {
+    if let Some((j2_now, expected_dead_j2_pid, j2_staged_identity)) = under_lease_j2.as_ref() {
         let supersede_detail = format!(
             "superseded by bridged program choice for {}",
             final_journal.job_id
@@ -1311,6 +1357,10 @@ fn continue_bridge_from_journal(
                     }
                     if let Some(dead_pid) = *expected_dead_j2_pid
                         && prove_previous_executor_gone(dead_pid).is_err()
+                    {
+                        return Ok(false);
+                    }
+                    if j2_staged_file_identity(paths, &j2_now.job).ok() != Some(*j2_staged_identity)
                     {
                         return Ok(false);
                     }
@@ -1559,10 +1609,105 @@ fn validate_convergence_job_pid(worker_pid: Option<u32>) -> Result<(), String> {
     }
 }
 
+fn verify_j2_staged_file_matches_journal(
+    paths: &RuntimePaths,
+    job: &UpdateJobRecord,
+    journal: &BridgeProgramTxJournal,
+) -> Result<FileObjectIdentity, String> {
+    let staged_path = Path::new(&job.binary_path);
+    if !super::binary_is_confined(paths, staged_path, &job.job_id) {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    let update_dir = paths.config_dir.join("update");
+    let jobs_dir = update_dir.join("jobs");
+    let job_dir = jobs_dir.join(&job.job_id);
+    for dir in [
+        paths.config_dir.as_path(),
+        update_dir.as_path(),
+        jobs_dir.as_path(),
+        job_dir.as_path(),
+    ] {
+        ensure_real_dir(dir).map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    }
+    ensure_real_regular_file(staged_path)
+        .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(staged_path)
+        .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    verify_open_file_sha256(&file, &journal.target_sha256)
+        .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    file_object_identity(&file).map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())
+}
+
+fn j2_staged_file_identity(
+    paths: &RuntimePaths,
+    job: &UpdateJobRecord,
+) -> Result<FileObjectIdentity, String> {
+    let staged_path = Path::new(&job.binary_path);
+    if !super::binary_is_confined(paths, staged_path, &job.job_id) {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    ensure_real_regular_file(staged_path)
+        .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(staged_path)
+        .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    file_object_identity(&file).map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())
+}
+
+fn verify_job_matches_journal_target_identity(
+    paths: &RuntimePaths,
+    job: &UpdateJobRecord,
+    journal: &BridgeProgramTxJournal,
+) -> Result<FileObjectIdentity, String> {
+    let target_platform = super::current_target()
+        .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    let expected_platform = journal
+        .target_platform
+        .as_deref()
+        .unwrap_or(target_platform);
+    let expected_version = journal.target_version.as_deref().unwrap_or("1.5.0");
+    let expected_asset_name = match journal.target_asset_name.as_deref() {
+        Some(asset) => asset.to_owned(),
+        None => {
+            let j1 = UpdateStore::read_existing_job_snapshot(paths, &journal.job_id)
+                .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?
+                .ok_or_else(|| "legacy_bridge_refused:conflicting_journal".to_owned())?
+                .job;
+            if j1.version != expected_version
+                || j1.target != expected_platform
+                || j1.sha256 != journal.target_sha256
+                || !super::valid_asset_name(&j1.asset_name)
+            {
+                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+            }
+            j1.asset_name
+        }
+    };
+    if job.target != target_platform
+        || job.target != expected_platform
+        || job.version != "1.5.0"
+        || job.version != expected_version
+        || !super::valid_asset_name(&job.asset_name)
+        || job.asset_name != expected_asset_name
+        || !valid_sha256(&job.sha256)
+        || job.sha256 != journal.target_sha256
+    {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    verify_j2_staged_file_matches_journal(paths, job, journal)
+}
+
 fn validate_j2_for_convergence<'a>(
+    paths: &RuntimePaths,
     job_id: &str,
     snapshot: Option<&'a UpdateJobSnapshot>,
-    allow_dead_worker_pid: bool,
+    journal: &BridgeProgramTxJournal,
+    is_post_switch_convergence: bool,
 ) -> Result<&'a UpdateJobSnapshot, String> {
     let j2_snapshot =
         snapshot.ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
@@ -1583,12 +1728,15 @@ fn validate_j2_for_convergence<'a>(
     {
         return Err("legacy_bridge_refused:incompatible".to_owned());
     }
+    if is_post_switch_convergence {
+        verify_job_matches_journal_target_identity(paths, j2, journal)?;
+    }
     let j2_epoch = u64::try_from(j2.created_at)
         .ok()
         .filter(|&value| value > 0)
         .ok_or_else(|| "legacy_bridge_refused:attempt".to_owned())?;
     let _ = j2_epoch;
-    if allow_dead_worker_pid {
+    if is_post_switch_convergence {
         validate_convergence_job_pid(j2.worker_pid)?;
     } else {
         validate_fresh_job_pid(j2.worker_pid)?;
@@ -1628,9 +1776,15 @@ fn converge_different_job_with_existing_journal(
     if let Err(err) = ensure_no_conflicting_app_tx(&paths.config_dir) {
         return Some(PreMutationDecision::Handled(Err(err)));
     }
-    let allow_dead_j2_pid = journal.phase == BridgeTxPhase::Chosen
+    let is_post_switch_convergence = journal.phase == BridgeTxPhase::Chosen
         || (journal.phase == BridgeTxPhase::Claimed && current_points_to_target(paths, &journal));
-    let j2_snapshot = match validate_j2_for_convergence(job_id, snapshot, allow_dead_j2_pid) {
+    let j2_snapshot = match validate_j2_for_convergence(
+        paths,
+        job_id,
+        snapshot,
+        &journal,
+        is_post_switch_convergence,
+    ) {
         Ok(snap) => snap,
         Err(err) => return Some(PreMutationDecision::Handled(Err(err))),
     };
@@ -1701,6 +1855,8 @@ fn converge_j2_onto_chosen_j1(
     {
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
+    let j2_staged_identity =
+        verify_job_matches_journal_target_identity(paths, &under_lease_j2.job, &existing_journal)?;
     let expected_dead_j2_pid = match under_lease_j2.job.worker_pid {
         Some(0) => return Err("legacy_bridge_refused:attempt".to_owned()),
         Some(pid) if pid != std::process::id() => {
@@ -1776,6 +1932,11 @@ fn converge_j2_onto_chosen_j1(
                 }
                 if let Some(dead_pid) = expected_dead_j2_pid
                     && prove_previous_executor_gone(dead_pid).is_err()
+                {
+                    return Ok(false);
+                }
+                if j2_staged_file_identity(paths, &under_lease_j2.job).ok()
+                    != Some(j2_staged_identity)
                 {
                     return Ok(false);
                 }
