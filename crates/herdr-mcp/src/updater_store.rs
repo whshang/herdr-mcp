@@ -56,6 +56,7 @@ pub struct UpdateJobRecord {
 pub use crate::state_store::ro_snapshot::FileObjectIdentity;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreObjectIdentity {
     pub config_dir: FileObjectIdentity,
@@ -64,10 +65,10 @@ pub struct StoreObjectIdentity {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateJobSnapshot {
     pub job: UpdateJobRecord,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub store_identity: StoreObjectIdentity,
 }
 
@@ -295,7 +296,7 @@ impl UpdateStore {
     /// Read an existing update job without acquiring `maintenance.lock`, creating/chmodding/migrating
     /// `update/state.db`, or creating `-wal`/`-shm` sidecars in `update/`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read_existing_job(
         paths: &RuntimePaths,
         job_id: &str,
@@ -425,7 +426,6 @@ impl UpdateStore {
     /// the single queued job in one short `BEGIN IMMEDIATE` transaction. Refuses without creating
     /// a store or marking any other job failed on zero rows or identity mismatch.
     #[cfg(target_os = "macos")]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_and_claim_queued_job(
         paths: &RuntimePaths,
         expected: &UpdateJobSnapshot,
@@ -471,7 +471,6 @@ impl UpdateStore {
     /// transaction after re-verifying store identity, optional staged binary identity, and every
     /// field of `expected.job`. Never modifies other jobs when zero rows match.
     #[cfg(target_os = "macos")]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn claim_queued_job(
         &mut self,
         paths: &RuntimePaths,

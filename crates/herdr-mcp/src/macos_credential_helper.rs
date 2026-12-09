@@ -581,10 +581,7 @@ const SHIPPED_HELPER_SHA256: [&str; 7] = [
 /// Every variant means nothing was changed: this mode never installs or updates
 /// the helper, never writes its executable or metadata, and never unlocks or
 /// authorizes anything.
-// Exposed for the legacy-bridge wiring, which lands in a separate change: the
-// installed-only read must not gain an in-tree caller before that integration owns it.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstalledReadUnavailable {
     /// No helper executable at the stable path.
@@ -652,7 +649,6 @@ fn helper_digest(file: &std::fs::File) -> Result<String, InstalledReadUnavailabl
 /// digest must equal one of `allowlist` (shipped helper builds) before anything is
 /// spawned.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 fn verified_installed_helper(
     config: &Path,
     allowlist: &[&str],
@@ -696,7 +692,6 @@ fn verified_installed_helper(
 
 /// Re-check the helper object identity immediately before the spawn.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 fn recheck_helper_identity(
     helper: &Path,
     expected: HelperIdentity,
@@ -736,7 +731,6 @@ fn recheck_helper_identity(
 /// spawned by path, so a same-user process that swaps the helper between the final
 /// re-check and the exec is not covered by this check.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 pub fn load_installed_in(
     config: &Path,
     service: &str,
@@ -752,7 +746,6 @@ pub fn load_installed_in(
 }
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 fn load_installed_in_with(
     config: &Path,
     service: &str,

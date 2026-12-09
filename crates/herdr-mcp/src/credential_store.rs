@@ -100,7 +100,6 @@ pub fn load_in_config_dir(
 /// [`crate::macos_credential_helper::InstalledReadUnavailable`] and nothing on
 /// disk is changed.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // exposed for the legacy-bridge wiring, which lands separately
 pub fn load_installed_in_config_dir(
     config_dir: &Path,
     service: &str,

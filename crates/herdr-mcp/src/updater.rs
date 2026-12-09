@@ -3585,15 +3585,16 @@ pub(crate) fn worker_before_mutation(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let paths = RuntimePaths::discover()?;
+        let preflight_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
         #[cfg(target_os = "macos")]
-        let bridge_decision = legacy_worker::evaluate_pre_mutation(&paths, job_id);
+        let bridge_decision =
+            legacy_worker::evaluate_pre_mutation(&paths, job_id, preflight_snapshot.as_ref());
         #[cfg(target_os = "macos")]
         let declaration_verified_absent = match bridge_decision {
             legacy_worker::PreMutationDecision::Handled(result) => return result,
             legacy_worker::PreMutationDecision::NoDeclarationVerified { .. } => true,
             legacy_worker::PreMutationDecision::UnverifiedManifest => false,
         };
-        let preflight_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
         if let Some(snapshot) = preflight_snapshot.as_ref()
             && snapshot.job.state_schema_source != snapshot.job.state_schema_target
         {
