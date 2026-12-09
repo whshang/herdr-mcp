@@ -3,8 +3,6 @@ use crate::paths::RuntimePaths;
 use rusqlite::params;
 use rusqlite::{Connection, OptionalExtension};
 use std::fs::{self, OpenOptions};
-#[cfg(target_os = "macos")]
-use std::io::Read;
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
@@ -52,6 +50,29 @@ pub struct UpdateJobRecord {
     pub worker_pid: Option<u32>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileObjectIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreObjectIdentity {
+    pub config_dir: FileObjectIdentity,
+    pub update_dir: FileObjectIdentity,
+    pub db_file: FileObjectIdentity,
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateJobSnapshot {
+    pub job: UpdateJobRecord,
+    pub store_identity: StoreObjectIdentity,
 }
 
 #[derive(Debug)]
@@ -282,151 +303,107 @@ impl UpdateStore {
         paths: &RuntimePaths,
         job_id: &str,
     ) -> Result<Option<UpdateJobRecord>, String> {
-        const MAX_READ_DB_BYTES: u64 = 16 * 1024 * 1024;
-        const MAX_READ_WAL_BYTES: u64 = 32 * 1024 * 1024;
+        Ok(Self::read_existing_job_snapshot(paths, job_id)?.map(|snapshot| snapshot.job))
+    }
 
-        struct TempSnapshotDir(PathBuf);
-        impl Drop for TempSnapshotDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
+    /// Read a point-in-time snapshot of an existing update job without creating or mutating
+    /// `update/state.db` or any sidecar (`-wal`/`-shm`/`-journal`), pinning path components and
+    /// verifying store object identity before and after the read transaction.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read_existing_job_snapshot(
+        paths: &RuntimePaths,
+        job_id: &str,
+    ) -> Result<Option<UpdateJobSnapshot>, String> {
+        for attempt in 0..2 {
+            let Some(pinned) = macos_snapshot::pin_existing_store(paths)? else {
+                return Ok(None);
+            };
+            let journal = macos_snapshot::inspect_optional_regular_at(
+                &pinned.update_fd,
+                "state.db-journal",
+                "update state journal",
+            )?;
+            if journal.is_some_and(|st| st.st_size > 0) {
+                return Err("update state database has an active rollback journal".to_owned());
             }
-        }
+            let has_wal = macos_snapshot::inspect_optional_regular_at(
+                &pinned.update_fd,
+                "state.db-wal",
+                "update state WAL",
+            )?
+            .is_some();
+            let has_shm = macos_snapshot::inspect_optional_regular_at(
+                &pinned.update_fd,
+                "state.db-shm",
+                "update state SHM",
+            )?
+            .is_some();
 
-        fn copy_regular_nofollow(
-            src: &Path,
-            dst: &Path,
-            max_bytes: u64,
-            label: &str,
-        ) -> Result<bool, String> {
-            match fs::symlink_metadata(src) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(format!("{label} is not a real file"));
+            if !has_wal && has_shm {
+                return Err("update state database has -shm without -wal".to_owned());
+            }
+
+            let job = if has_wal && has_shm {
+                match macos_snapshot::read_job_via_strict_ro_vfs(&pinned.db_path, |conn| {
+                    Self::read_job_in_single_ro_tx(conn, job_id)
+                }) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        let wal_now = macos_snapshot::inspect_optional_regular_at(
+                            &pinned.update_fd,
+                            "state.db-wal",
+                            "update state WAL",
+                        )?
+                        .is_some();
+                        let shm_now = macos_snapshot::inspect_optional_regular_at(
+                            &pinned.update_fd,
+                            "state.db-shm",
+                            "update state SHM",
+                        )?
+                        .is_some();
+                        if attempt == 0 && (!wal_now || !shm_now) {
+                            continue;
+                        }
+                        return Err(error);
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(format!("cannot inspect {label}: {error}")),
-            }
-            let mut reader = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(src)
-                .map_err(|error| format!("cannot open {label}: {error}"))?;
-            let meta = reader
-                .metadata()
-                .map_err(|error| format!("cannot inspect opened {label}: {error}"))?;
-            if !meta.is_file() {
-                return Err(format!("{label} is not a real file"));
-            }
-            if meta.len() > max_bytes {
-                return Err(format!("{label} exceeds maximum size"));
-            }
-            let mut bytes = Vec::with_capacity(meta.len() as usize);
-            (&mut reader)
-                .take(max_bytes + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| format!("cannot read {label}: {error}"))?;
-            if bytes.len() as u64 > max_bytes {
-                return Err(format!("{label} exceeds maximum size"));
-            }
-            let mut writer = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(dst)
-                .map_err(|error| format!("cannot stage {label} snapshot: {error}"))?;
-            std::io::Write::write_all(&mut writer, &bytes)
-                .map_err(|error| format!("cannot write {label} snapshot: {error}"))?;
-            Ok(true)
-        }
-
-        fn sqlite_file_uri(path: &Path) -> Result<String, String> {
-            use std::fmt::Write;
-            let raw = path
-                .to_str()
-                .ok_or_else(|| "snapshot path is not valid UTF-8".to_owned())?;
-            let mut out = String::from("file:");
-            for byte in raw.as_bytes() {
-                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'~')
-                {
-                    out.push(*byte as char);
-                } else {
-                    let _ = write!(out, "%{byte:02X}");
+            } else {
+                match macos_snapshot::read_job_under_sqlite_exclusive_lock(
+                    paths,
+                    &pinned,
+                    has_wal,
+                    |conn| Self::read_job_in_single_ro_tx(conn, job_id),
+                ) {
+                    Ok(job) => job,
+                    Err(macos_snapshot::LockedSnapshotOutcome::RetryLiveWal) if attempt == 0 => {
+                        continue;
+                    }
+                    Err(macos_snapshot::LockedSnapshotOutcome::RetryLiveWal) => {
+                        return Err(
+                            "update state database transitioned concurrently during read"
+                                .to_owned(),
+                        );
+                    }
+                    Err(macos_snapshot::LockedSnapshotOutcome::Fatal(error)) => {
+                        return Err(error);
+                    }
                 }
-            }
-            out.push_str("?immutable=1");
-            Ok(out)
-        }
+            };
 
-        let update_dir = paths.config_dir.join("update");
-        for dir in [&paths.config_dir, &update_dir] {
-            let meta = fs::symlink_metadata(dir)
-                .map_err(|error| format!("cannot inspect update state directory: {error}"))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err("update state path is not a real directory".to_owned());
-            }
+            macos_snapshot::verify_store_identity(paths, pinned.identity)?;
+            return Ok(job.map(|job| UpdateJobSnapshot {
+                job,
+                store_identity: pinned.identity,
+            }));
         }
-        let db_path = update_dir.join("state.db");
-        match fs::symlink_metadata(&db_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err("update state database is not a real file".to_owned());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(format!("cannot inspect update state database: {error}"));
-            }
-        }
+        Err("update state database changed concurrently during read".to_owned())
+    }
 
-        static SNAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp_root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let seq = SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let snap_dir = temp_root.join(format!(
-            "herdr-update-ro-{}-{seq}-{}",
-            std::process::id(),
-            crate::updater::now_ms_i64()
-        ));
-        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
-            .create(&snap_dir)
-            .map_err(|error| format!("cannot create read-only snapshot directory: {error}"))?;
-        let _guard = TempSnapshotDir(snap_dir.clone());
-
-        let snap_db = snap_dir.join("state.db");
-        if !copy_regular_nofollow(
-            &db_path,
-            &snap_db,
-            MAX_READ_DB_BYTES,
-            "update state database",
-        )? {
-            return Ok(None);
-        }
-        let has_wal = copy_regular_nofollow(
-            &update_dir.join("state.db-wal"),
-            &snap_dir.join("state.db-wal"),
-            MAX_READ_WAL_BYTES,
-            "update state WAL",
-        )?;
-
-        let conn = if has_wal {
-            Connection::open_with_flags(
-                &snap_db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-        } else {
-            let uri = sqlite_file_uri(&snap_db)?;
-            Connection::open_with_flags(
-                uri,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-        }
-        .map_err(|error| format!("cannot open update state database snapshot: {error}"))?;
+    #[cfg(target_os = "macos")]
+    fn read_job_in_single_ro_tx(
+        conn: &Connection,
+        job_id: &str,
+    ) -> Result<Option<UpdateJobRecord>, String> {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|error| format!("cannot configure update state timeout: {error}"))?;
         conn.execute_batch("PRAGMA query_only = ON;")
@@ -445,6 +422,186 @@ impl UpdateStore {
         )
         .optional()
         .map_err(|error| format!("cannot read update job: {error}"))
+    }
+
+    /// Open an existing `UpdateStore` matching `expected.store_identity` and conditionally claim
+    /// the single queued job in one short `BEGIN IMMEDIATE` transaction. Refuses without creating
+    /// a store or marking any other job failed on zero rows or identity mismatch.
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_and_claim_queued_job(
+        paths: &RuntimePaths,
+        expected: &UpdateJobSnapshot,
+        staged_identity: Option<FileObjectIdentity>,
+        worker_pid: u32,
+        now_ms: i64,
+    ) -> Result<(Self, UpdateJobRecord), String> {
+        if expected.job.state != "queued" {
+            return Err(format!(
+                "update job {} is {}, expected queued",
+                expected.job.job_id, expected.job.state
+            ));
+        }
+        if worker_pid == 0 {
+            return Err("invalid update worker pid".to_owned());
+        }
+        let pinned = macos_snapshot::pin_existing_store(paths)?
+            .ok_or_else(|| "update state database is missing".to_owned())?;
+        if pinned.identity != expected.store_identity {
+            return Err("update state store identity changed before claim".to_owned());
+        }
+        let guard = maintenance_lock(paths, false)?;
+        let conn = Connection::open_with_flags(
+            &pinned.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open update state database for claim: {error}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("cannot configure update state timeout: {error}"))?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")
+            .map_err(|error| format!("cannot configure update state database: {error}"))?;
+        macos_snapshot::verify_store_identity(paths, expected.store_identity)?;
+        let mut store = Self {
+            conn,
+            _guard: guard,
+        };
+        let claimed =
+            store.claim_queued_job(paths, expected, staged_identity, worker_pid, now_ms)?;
+        Ok((store, claimed))
+    }
+
+    /// Conditionally claim the single queued `expected.job` in one short `BEGIN IMMEDIATE`
+    /// transaction after re-verifying store identity, optional staged binary identity, and every
+    /// field of `expected.job`. Never modifies other jobs when zero rows match.
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn claim_queued_job(
+        &mut self,
+        paths: &RuntimePaths,
+        expected: &UpdateJobSnapshot,
+        staged_identity: Option<FileObjectIdentity>,
+        worker_pid: u32,
+        now_ms: i64,
+    ) -> Result<UpdateJobRecord, String> {
+        if expected.job.state != "queued" {
+            return Err(format!(
+                "update job {} is {}, expected queued",
+                expected.job.job_id, expected.job.state
+            ));
+        }
+        if worker_pid == 0 {
+            return Err("invalid update worker pid".to_owned());
+        }
+        if expected.job.worker_pid.is_some_and(|pid| pid != worker_pid) {
+            return Err(format!(
+                "update job {} already belongs to worker pid {:?}",
+                expected.job.job_id, expected.job.worker_pid
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start update claim transaction: {error}"))?;
+        macos_snapshot::verify_store_identity(paths, expected.store_identity)?;
+        if let Some(expected_staged) = staged_identity {
+            macos_snapshot::verify_regular_file_identity(
+                Path::new(&expected.job.binary_path),
+                expected_staged,
+                "staged update binary",
+            )?;
+        }
+
+        let version = read_schema_version(&tx)?;
+        if !(1..=UPDATE_STORE_SCHEMA_VERSION).contains(&version) {
+            return Err(format!(
+                "update state schema version {version} is unsupported for claim"
+            ));
+        }
+        let active_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM update_jobs WHERE state IN ('queued', 'installing')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("cannot count active update jobs: {error}"))?;
+        if active_count != 1 {
+            return Err(format!(
+                "expected 1 active update job before claim, found {active_count}"
+            ));
+        }
+
+        let current = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job.job_id.as_str()],
+                decode_update_job,
+            )
+            .optional()
+            .map_err(|error| format!("cannot read update job for claim: {error}"))?
+            .ok_or_else(|| {
+                format!(
+                    "update job {} missing before conditional claim",
+                    expected.job.job_id
+                )
+            })?;
+
+        if !job_matches_for_claim(&expected.job, &current, worker_pid) {
+            return Err(format!(
+                "update job {} changed between snapshot read and claim",
+                expected.job.job_id
+            ));
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE update_jobs
+                 SET worker_pid = ?2, updated_at = ?3
+                 WHERE job_id = ?1
+                   AND state = 'queued'
+                   AND version = ?4
+                   AND target = ?5
+                   AND asset_name = ?6
+                   AND sha256 = ?7
+                   AND binary_path = ?8
+                   AND created_at = ?9
+                   AND detail IS ?10
+                   AND (
+                       (worker_pid IS NULL AND updated_at = ?11)
+                       OR (worker_pid = ?2 AND updated_at >= ?11)
+                   )",
+                params![
+                    expected.job.job_id,
+                    i64::from(worker_pid),
+                    now_ms,
+                    expected.job.version,
+                    expected.job.target,
+                    expected.job.asset_name,
+                    expected.job.sha256,
+                    expected.job.binary_path,
+                    expected.job.created_at,
+                    expected.job.detail,
+                    expected.job.updated_at,
+                ],
+            )
+            .map_err(|error| format!("cannot conditionally claim update job: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "conditional update job claim updated {changed} rows; refusing without mutating store"
+            ));
+        }
+
+        macos_snapshot::verify_store_identity(paths, expected.store_identity)?;
+        let claimed = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job.job_id.as_str()],
+                decode_update_job,
+            )
+            .map_err(|error| format!("cannot re-read claimed update job: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit conditional update job claim: {error}"))?;
+        Ok(claimed)
     }
 
     pub fn latest_update_job(&self) -> Result<Option<UpdateJobRecord>, String> {
@@ -711,6 +868,954 @@ fn bounded_detail(value: Option<&str>) -> Option<String> {
         }
         text
     })
+}
+
+#[cfg(target_os = "macos")]
+fn job_matches_for_claim(
+    expected: &UpdateJobRecord,
+    current: &UpdateJobRecord,
+    worker_pid: u32,
+) -> bool {
+    let common_match = current.job_id == expected.job_id
+        && current.version == expected.version
+        && current.target == expected.target
+        && current.asset_name == expected.asset_name
+        && current.sha256 == expected.sha256
+        && current.binary_path == expected.binary_path
+        && current.state_schema_source == expected.state_schema_source
+        && current.state_schema_target == expected.state_schema_target
+        && current.state == "queued"
+        && current.detail == expected.detail
+        && current.created_at == expected.created_at;
+    if !common_match {
+        return false;
+    }
+    match (expected.worker_pid, current.worker_pid) {
+        (None, None) => current.updated_at == expected.updated_at,
+        (None, Some(pid)) => pid == worker_pid && current.updated_at >= expected.updated_at,
+        (Some(exp_pid), Some(cur_pid)) => {
+            exp_pid == worker_pid
+                && cur_pid == worker_pid
+                && current.updated_at == expected.updated_at
+        }
+        (Some(_), None) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_snapshot {
+    use super::{FileObjectIdentity, RuntimePaths, StoreObjectIdentity};
+    use rusqlite::{Connection, ffi};
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, openat, statat};
+    use std::ffi::{c_int, c_void};
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Path, PathBuf};
+    use std::ptr;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const MAX_READ_DB_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_READ_WAL_BYTES: u64 = 32 * 1024 * 1024;
+    const SQLITE_PENDING_BYTE: libc::off_t = 0x4000_0000;
+    const SQLITE_PENDING_LEN: libc::off_t = 512;
+    const STRICT_RO_VFS_NAME: &str = "herdr_strict_ro_unix";
+
+    pub(super) struct PinnedStore {
+        _config_fd: fs::File,
+        pub(super) update_fd: fs::File,
+        _db_fd: fs::File,
+        pub(super) db_path: PathBuf,
+        pub(super) identity: StoreObjectIdentity,
+    }
+
+    pub(super) enum LockedSnapshotOutcome {
+        RetryLiveWal,
+        Fatal(String),
+    }
+
+    struct TempSnapshotDir(PathBuf);
+    impl Drop for TempSnapshotDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct PendingByteWriteLock(fs::File);
+    impl Drop for PendingByteWriteLock {
+        fn drop(&mut self) {
+            let fl = libc::flock {
+                l_start: SQLITE_PENDING_BYTE,
+                l_len: SQLITE_PENDING_LEN,
+                l_pid: 0,
+                l_type: libc::F_UNLCK as libc::c_short,
+                l_whence: libc::SEEK_SET as libc::c_short,
+            };
+            unsafe {
+                let _ = libc::fcntl(self.0.as_raw_fd(), libc::F_SETLK, &fl);
+            }
+        }
+    }
+
+    fn identity_from_meta(meta: &fs::Metadata) -> FileObjectIdentity {
+        FileObjectIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn identity_from_stat(st: &Stat) -> FileObjectIdentity {
+        FileObjectIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino,
+        }
+    }
+
+    fn validate_clean_absolute_path(path: &Path, label: &str) -> Result<(), String> {
+        if !path.is_absolute() {
+            return Err(format!("{label} must be an absolute path"));
+        }
+        for component in path.components() {
+            if matches!(component, Component::ParentDir) {
+                return Err(format!("{label} must not contain '..'"));
+            }
+        }
+        Ok(())
+    }
+
+    fn open_pinned_dir_tree(real_dir: &Path, label: &str) -> Result<fs::File, String> {
+        let mut dir = fs::File::from(
+            openat(
+                rustix::fs::CWD,
+                "/",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| format!("cannot open root for {label}: {error}"))?,
+        );
+        for component in real_dir.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    let next = openat(
+                        &dir,
+                        name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "cannot pin directory component {} for {label}: {error}",
+                            name.to_string_lossy()
+                        )
+                    })?;
+                    dir = fs::File::from(next);
+                }
+                _ => return Err(format!("{label} contains invalid path component")),
+            }
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn pin_existing_store(paths: &RuntimePaths) -> Result<Option<PinnedStore>, String> {
+        validate_clean_absolute_path(&paths.config_dir, "config directory")?;
+        let config_meta = match fs::symlink_metadata(&paths.config_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err("update state path is not a real directory".to_owned());
+                }
+                meta
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!("cannot inspect update state directory: {error}"));
+            }
+        };
+        let expected_config_id = identity_from_meta(&config_meta);
+        let config_real = fs::canonicalize(&paths.config_dir)
+            .map_err(|error| format!("cannot canonicalize config directory: {error}"))?;
+        let real_meta = fs::symlink_metadata(&config_real)
+            .map_err(|error| format!("cannot inspect canonical config directory: {error}"))?;
+        if real_meta.file_type().is_symlink()
+            || !real_meta.is_dir()
+            || identity_from_meta(&real_meta) != expected_config_id
+        {
+            return Err("update state path changed during resolution".to_owned());
+        }
+        let config_fd = open_pinned_dir_tree(&config_real, "config directory")?;
+        let config_stat = fstat(&config_fd)
+            .map_err(|error| format!("cannot stat pinned config directory: {error}"))?;
+        let config_id = identity_from_stat(&config_stat);
+        if config_id != expected_config_id {
+            return Err("config directory identity mismatch".to_owned());
+        }
+
+        let update_fd = match openat(
+            &config_fd,
+            "update",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+            Err(error)
+                if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR =>
+            {
+                return Err("update state path is not a real directory".to_owned());
+            }
+            Err(error) => {
+                return Err(format!("cannot open update state directory: {error}"));
+            }
+        };
+        let update_stat = fstat(&update_fd)
+            .map_err(|error| format!("cannot stat update state directory: {error}"))?;
+        if FileType::from_raw_mode(update_stat.st_mode) != FileType::Directory {
+            return Err("update state path is not a real directory".to_owned());
+        }
+
+        let db_fd = match openat(
+            &update_fd,
+            "state.db",
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+            Err(error) if error == rustix::io::Errno::LOOP => {
+                return Err("update state database is not a real file".to_owned());
+            }
+            Err(error) => {
+                return Err(format!("cannot open update state database: {error}"));
+            }
+        };
+        let db_stat =
+            fstat(&db_fd).map_err(|error| format!("cannot stat update state database: {error}"))?;
+        if FileType::from_raw_mode(db_stat.st_mode) != FileType::RegularFile {
+            return Err("update state database is not a real file".to_owned());
+        }
+
+        Ok(Some(PinnedStore {
+            _config_fd: config_fd,
+            update_fd,
+            _db_fd: db_fd,
+            db_path: config_real.join("update").join("state.db"),
+            identity: StoreObjectIdentity {
+                config_dir: config_id,
+                update_dir: identity_from_stat(&update_stat),
+                db_file: identity_from_stat(&db_stat),
+            },
+        }))
+    }
+
+    pub(super) fn verify_store_identity(
+        paths: &RuntimePaths,
+        expected: StoreObjectIdentity,
+    ) -> Result<(), String> {
+        let current = pin_existing_store(paths)?
+            .ok_or_else(|| "update state store disappeared".to_owned())?;
+        if current.identity != expected {
+            return Err("update state store object identity changed".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_regular_file_identity(
+        path: &Path,
+        expected: FileObjectIdentity,
+        label: &str,
+    ) -> Result<(), String> {
+        validate_clean_absolute_path(path, label)?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|error| format!("cannot inspect {label}: {error}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{label} is not a real file"));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("{label} has no parent directory"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("{label} has no file name"))?;
+        let parent_meta = fs::symlink_metadata(parent)
+            .map_err(|error| format!("cannot inspect {label} parent directory: {error}"))?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err(format!("{label} parent is not a real directory"));
+        }
+        let parent_real = fs::canonicalize(parent)
+            .map_err(|error| format!("cannot canonicalize {label} parent directory: {error}"))?;
+        let parent_real_meta = fs::symlink_metadata(&parent_real)
+            .map_err(|error| format!("cannot inspect canonical {label} parent: {error}"))?;
+        if identity_from_meta(&parent_real_meta) != identity_from_meta(&parent_meta) {
+            return Err(format!("{label} parent changed during resolution"));
+        }
+        let parent_fd = open_pinned_dir_tree(&parent_real, label)?;
+        let fd = fs::File::from(
+            openat(
+                &parent_fd,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| format!("cannot open {label}: {error}"))?,
+        );
+        let st = fstat(&fd).map_err(|error| format!("cannot stat {label}: {error}"))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(format!("{label} is not a real file"));
+        }
+        if identity_from_stat(&st) != expected {
+            return Err(format!("{label} object identity changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn inspect_optional_regular_at(
+        dir_fd: &fs::File,
+        name: &str,
+        label: &str,
+    ) -> Result<Option<Stat>, String> {
+        match statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                    return Err(format!("{label} is not a real file"));
+                }
+                Ok(Some(st))
+            }
+            Err(error) if error == rustix::io::Errno::NOENT => Ok(None),
+            Err(error) => Err(format!("cannot inspect {label}: {error}")),
+        }
+    }
+
+    fn sqlite_file_uri(path: &Path, query: &str) -> Result<String, String> {
+        use std::fmt::Write;
+        let raw = path
+            .to_str()
+            .ok_or_else(|| "database path is not valid UTF-8".to_owned())?;
+        let mut out = String::from("file:");
+        for byte in raw.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'~') {
+                out.push(*byte as char);
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+        if !query.is_empty() {
+            out.push('?');
+            out.push_str(query);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn read_job_via_strict_ro_vfs<T>(
+        db_path: &Path,
+        read_fn: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        ensure_strict_ro_vfs_registered()?;
+        let uri = sqlite_file_uri(db_path, "mode=ro&readonly_shm=1")?;
+        let conn = Connection::open_with_flags_and_vfs(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            STRICT_RO_VFS_NAME,
+        )
+        .map_err(|error| format!("cannot open update state database read-only: {error}"))?;
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .map_err(|error| format!("cannot disable close checkpoint on read-only open: {error}"))?;
+        read_fn(&conn)
+    }
+
+    pub(super) fn read_job_under_sqlite_exclusive_lock<T>(
+        paths: &RuntimePaths,
+        pinned: &PinnedStore,
+        has_wal: bool,
+        read_fn: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, LockedSnapshotOutcome> {
+        let lock_fd = fs::File::from(
+            openat(
+                &pinned.update_fd,
+                "state.db",
+                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| {
+                LockedSnapshotOutcome::Fatal(format!(
+                    "cannot open update state database for exclusive read probe: {error}"
+                ))
+            })?,
+        );
+        let lock_stat = fstat(&lock_fd).map_err(|error| {
+            LockedSnapshotOutcome::Fatal(format!("cannot stat update state database: {error}"))
+        })?;
+        if identity_from_stat(&lock_stat) != pinned.identity.db_file {
+            return Err(LockedSnapshotOutcome::Fatal(
+                "update state database changed before exclusive lock".to_owned(),
+            ));
+        }
+
+        let fl = libc::flock {
+            l_start: SQLITE_PENDING_BYTE,
+            l_len: SQLITE_PENDING_LEN,
+            l_pid: 0,
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+        };
+        let lock_rc = unsafe { libc::fcntl(lock_fd.as_raw_fd(), libc::F_SETLK, &fl) };
+        if lock_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if matches!(raw, Some(libc::EAGAIN | libc::EACCES)) {
+                let wal_now = inspect_optional_regular_at(
+                    &pinned.update_fd,
+                    "state.db-wal",
+                    "update state WAL",
+                )
+                .map_err(LockedSnapshotOutcome::Fatal)?
+                .is_some();
+                let shm_now = inspect_optional_regular_at(
+                    &pinned.update_fd,
+                    "state.db-shm",
+                    "update state SHM",
+                )
+                .map_err(LockedSnapshotOutcome::Fatal)?
+                .is_some();
+                if wal_now && shm_now {
+                    return Err(LockedSnapshotOutcome::RetryLiveWal);
+                }
+                return Err(LockedSnapshotOutcome::Fatal(
+                    "update state database is locked by an active connection without WAL SHM"
+                        .to_owned(),
+                ));
+            }
+            return Err(LockedSnapshotOutcome::Fatal(format!(
+                "cannot acquire exclusive read lock on update state database: {err}"
+            )));
+        }
+        let mut locked = PendingByteWriteLock(lock_fd);
+
+        verify_store_identity(paths, pinned.identity).map_err(LockedSnapshotOutcome::Fatal)?;
+        let shm_now =
+            inspect_optional_regular_at(&pinned.update_fd, "state.db-shm", "update state SHM")
+                .map_err(LockedSnapshotOutcome::Fatal)?
+                .is_some();
+        if shm_now {
+            drop(locked);
+            return Err(LockedSnapshotOutcome::RetryLiveWal);
+        }
+        let journal_now = inspect_optional_regular_at(
+            &pinned.update_fd,
+            "state.db-journal",
+            "update state journal",
+        )
+        .map_err(LockedSnapshotOutcome::Fatal)?;
+        if journal_now.is_some_and(|st| st.st_size > 0) {
+            return Err(LockedSnapshotOutcome::Fatal(
+                "update state database has an active rollback journal".to_owned(),
+            ));
+        }
+
+        static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp_root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let snap_dir = temp_root.join(format!(
+            "herdr-update-ro-{}-{seq}-{}",
+            std::process::id(),
+            crate::updater::now_ms_i64()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&snap_dir)
+            .map_err(|error| {
+                LockedSnapshotOutcome::Fatal(format!(
+                    "cannot create read-only snapshot directory: {error}"
+                ))
+            })?;
+        let _temp_guard = TempSnapshotDir(snap_dir.clone());
+
+        let snap_db = snap_dir.join("state.db");
+        copy_locked_file_to_private(
+            &mut locked.0,
+            &snap_db,
+            MAX_READ_DB_BYTES,
+            "update state database",
+        )
+        .map_err(LockedSnapshotOutcome::Fatal)?;
+
+        let copied_wal = if has_wal {
+            match openat(
+                &pinned.update_fd,
+                "state.db-wal",
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let mut wal_file = fs::File::from(fd);
+                    copy_locked_file_to_private(
+                        &mut wal_file,
+                        &snap_dir.join("state.db-wal"),
+                        MAX_READ_WAL_BYTES,
+                        "update state WAL",
+                    )
+                    .map_err(LockedSnapshotOutcome::Fatal)?;
+                    true
+                }
+                Err(error) if error == rustix::io::Errno::NOENT => false,
+                Err(error) => {
+                    return Err(LockedSnapshotOutcome::Fatal(format!(
+                        "cannot open update state WAL: {error}"
+                    )));
+                }
+            }
+        } else {
+            false
+        };
+
+        drop(locked);
+
+        let conn = if copied_wal {
+            Connection::open_with_flags(
+                &snap_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        } else {
+            let uri =
+                sqlite_file_uri(&snap_db, "immutable=1").map_err(LockedSnapshotOutcome::Fatal)?;
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        }
+        .map_err(|error| {
+            LockedSnapshotOutcome::Fatal(format!(
+                "cannot open update state database snapshot: {error}"
+            ))
+        })?;
+        read_fn(&conn).map_err(LockedSnapshotOutcome::Fatal)
+    }
+
+    fn copy_locked_file_to_private(
+        reader: &mut fs::File,
+        dst: &Path,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<(), String> {
+        let meta = reader
+            .metadata()
+            .map_err(|error| format!("cannot inspect opened {label}: {error}"))?;
+        if !meta.is_file() {
+            return Err(format!("{label} is not a real file"));
+        }
+        if meta.len() > max_bytes {
+            return Err(format!("{label} exceeds maximum size"));
+        }
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| format!("cannot seek {label}: {error}"))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        reader
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read {label}: {error}"))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!("{label} exceeds maximum size"));
+        }
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)
+            .map_err(|error| format!("cannot stage {label} snapshot: {error}"))?;
+        writer
+            .write_all(&bytes)
+            .map_err(|error| format!("cannot write {label} snapshot: {error}"))?;
+        Ok(())
+    }
+
+    #[repr(C)]
+    struct StrictRoFile {
+        base: ffi::sqlite3_file,
+        real: *mut ffi::sqlite3_file,
+    }
+
+    static BASE_UNIX_VFS: OnceLock<usize> = OnceLock::new();
+    static STRICT_RO_VFS_REG: OnceLock<Result<(), String>> = OnceLock::new();
+
+    const fn make_ro_io_methods(version: c_int) -> ffi::sqlite3_io_methods {
+        ffi::sqlite3_io_methods {
+            iVersion: version,
+            xClose: Some(ro_io_close),
+            xRead: Some(ro_io_read),
+            xWrite: Some(ro_io_write),
+            xTruncate: Some(ro_io_truncate),
+            xSync: Some(ro_io_sync),
+            xFileSize: Some(ro_io_file_size),
+            xLock: Some(ro_io_lock),
+            xUnlock: Some(ro_io_unlock),
+            xCheckReservedLock: Some(ro_io_check_reserved_lock),
+            xFileControl: Some(ro_io_file_control),
+            xSectorSize: Some(ro_io_sector_size),
+            xDeviceCharacteristics: Some(ro_io_device_characteristics),
+            xShmMap: if version >= 2 {
+                Some(ro_io_shm_map)
+            } else {
+                None
+            },
+            xShmLock: if version >= 2 {
+                Some(ro_io_shm_lock)
+            } else {
+                None
+            },
+            xShmBarrier: if version >= 2 {
+                Some(ro_io_shm_barrier)
+            } else {
+                None
+            },
+            xShmUnmap: if version >= 2 {
+                Some(ro_io_shm_unmap)
+            } else {
+                None
+            },
+            xFetch: if version >= 3 {
+                Some(ro_io_fetch)
+            } else {
+                None
+            },
+            xUnfetch: if version >= 3 {
+                Some(ro_io_unfetch)
+            } else {
+                None
+            },
+        }
+    }
+
+    static RO_IO_METHODS_V1: ffi::sqlite3_io_methods = make_ro_io_methods(1);
+    static RO_IO_METHODS_V2: ffi::sqlite3_io_methods = make_ro_io_methods(2);
+    static RO_IO_METHODS_V3: ffi::sqlite3_io_methods = make_ro_io_methods(3);
+
+    fn ensure_strict_ro_vfs_registered() -> Result<(), String> {
+        STRICT_RO_VFS_REG
+            .get_or_init(|| {
+                let base = unsafe { ffi::sqlite3_vfs_find(c"unix".as_ptr()) };
+                if base.is_null() {
+                    return Err("SQLite unix VFS is unavailable".to_owned());
+                }
+                let _ = BASE_UNIX_VFS.set(base as usize);
+                let mut vfs = unsafe { *base };
+                vfs.szOsFile = std::mem::size_of::<StrictRoFile>() as c_int;
+                vfs.zName = c"herdr_strict_ro_unix".as_ptr();
+                vfs.pNext = ptr::null_mut();
+                vfs.xOpen = Some(ro_vfs_open);
+                vfs.xDelete = Some(ro_vfs_delete);
+                let vfs_ptr = Box::into_raw(Box::new(vfs));
+                let rc = unsafe { ffi::sqlite3_vfs_register(vfs_ptr, 0) };
+                if rc != ffi::SQLITE_OK {
+                    unsafe {
+                        drop(Box::from_raw(vfs_ptr));
+                    }
+                    return Err(format!("cannot register strict read-only VFS: rc={rc}"));
+                }
+                Ok(())
+            })
+            .clone()
+    }
+
+    unsafe extern "C" fn ro_vfs_open(
+        _vfs: *mut ffi::sqlite3_vfs,
+        z_name: ffi::sqlite3_filename,
+        file: *mut ffi::sqlite3_file,
+        flags: c_int,
+        out_flags: *mut c_int,
+    ) -> c_int {
+        if z_name.is_null() || file.is_null() {
+            return ffi::SQLITE_CANTOPEN;
+        }
+        let Some(&base_addr) = BASE_UNIX_VFS.get() else {
+            return ffi::SQLITE_CANTOPEN;
+        };
+        let base = base_addr as *mut ffi::sqlite3_vfs;
+        let Some(base_open) = (unsafe { (*base).xOpen }) else {
+            return ffi::SQLITE_CANTOPEN;
+        };
+        let stripped = (flags
+            & !(ffi::SQLITE_OPEN_READWRITE
+                | ffi::SQLITE_OPEN_CREATE
+                | ffi::SQLITE_OPEN_EXCLUSIVE
+                | ffi::SQLITE_OPEN_DELETEONCLOSE))
+            | ffi::SQLITE_OPEN_READONLY;
+
+        let sz = unsafe { (*base).szOsFile };
+        let real = unsafe { ffi::sqlite3_malloc(sz) } as *mut ffi::sqlite3_file;
+        if real.is_null() {
+            return ffi::SQLITE_NOMEM;
+        }
+        unsafe {
+            ptr::write_bytes(real as *mut u8, 0, sz as usize);
+        }
+
+        let mut base_out_flags: c_int = 0;
+        let rc = unsafe { base_open(base, z_name, real, stripped, &mut base_out_flags) };
+        if rc != ffi::SQLITE_OK {
+            unsafe {
+                ffi::sqlite3_free(real.cast());
+            }
+            return rc;
+        }
+        if !out_flags.is_null() {
+            unsafe {
+                *out_flags = base_out_flags;
+            }
+        }
+
+        let rf = file.cast::<StrictRoFile>();
+        unsafe {
+            (*rf).base.pMethods = ptr::null();
+            (*rf).real = real;
+            let real_methods = (*real).pMethods;
+            if !real_methods.is_null() {
+                (*rf).base.pMethods = match (*real_methods).iVersion {
+                    v if v >= 3 => &RO_IO_METHODS_V3,
+                    2 => &RO_IO_METHODS_V2,
+                    _ => &RO_IO_METHODS_V1,
+                };
+            }
+        }
+        ffi::SQLITE_OK
+    }
+
+    unsafe extern "C" fn ro_vfs_delete(
+        _vfs: *mut ffi::sqlite3_vfs,
+        _z_name: *const std::ffi::c_char,
+        _sync_dir: c_int,
+    ) -> c_int {
+        ffi::SQLITE_READONLY
+    }
+
+    unsafe fn real_file(file: *mut ffi::sqlite3_file) -> *mut ffi::sqlite3_file {
+        unsafe { (*file.cast::<StrictRoFile>()).real }
+    }
+
+    unsafe extern "C" fn ro_io_close(file: *mut ffi::sqlite3_file) -> c_int {
+        let rf = file.cast::<StrictRoFile>();
+        let real = unsafe { (*rf).real };
+        if real.is_null() {
+            return ffi::SQLITE_OK;
+        }
+        let rc = match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xClose) } {
+            Some(f) => unsafe { f(real) },
+            None => ffi::SQLITE_OK,
+        };
+        unsafe {
+            (*rf).real = ptr::null_mut();
+            ffi::sqlite3_free(real.cast());
+        }
+        rc
+    }
+
+    unsafe extern "C" fn ro_io_read(
+        file: *mut ffi::sqlite3_file,
+        buf: *mut c_void,
+        amt: c_int,
+        ofst: ffi::sqlite3_int64,
+    ) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xRead) } {
+            Some(f) => unsafe { f(real, buf, amt, ofst) },
+            None => ffi::SQLITE_IOERR_READ,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_write(
+        _file: *mut ffi::sqlite3_file,
+        _buf: *const c_void,
+        _amt: c_int,
+        _ofst: ffi::sqlite3_int64,
+    ) -> c_int {
+        ffi::SQLITE_READONLY
+    }
+
+    unsafe extern "C" fn ro_io_truncate(
+        _file: *mut ffi::sqlite3_file,
+        _size: ffi::sqlite3_int64,
+    ) -> c_int {
+        ffi::SQLITE_READONLY
+    }
+
+    unsafe extern "C" fn ro_io_sync(_file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
+        ffi::SQLITE_OK
+    }
+
+    unsafe extern "C" fn ro_io_file_size(
+        file: *mut ffi::sqlite3_file,
+        size: *mut ffi::sqlite3_int64,
+    ) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xFileSize) } {
+            Some(f) => unsafe { f(real, size) },
+            None => ffi::SQLITE_IOERR_FSTAT,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xLock) } {
+            Some(f) => unsafe { f(real, level) },
+            None => ffi::SQLITE_IOERR_LOCK,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_unlock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xUnlock) } {
+            Some(f) => unsafe { f(real, level) },
+            None => ffi::SQLITE_IOERR_UNLOCK,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_check_reserved_lock(
+        file: *mut ffi::sqlite3_file,
+        res_out: *mut c_int,
+    ) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xCheckReservedLock) } {
+            Some(f) => unsafe { f(real, res_out) },
+            None => ffi::SQLITE_IOERR_CHECKRESERVEDLOCK,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_file_control(
+        file: *mut ffi::sqlite3_file,
+        op: c_int,
+        arg: *mut c_void,
+    ) -> c_int {
+        if op == ffi::SQLITE_FCNTL_SIZE_HINT {
+            return ffi::SQLITE_NOTFOUND;
+        }
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xFileControl) } {
+            Some(f) => unsafe { f(real, op, arg) },
+            None => ffi::SQLITE_NOTFOUND,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xSectorSize) } {
+            Some(f) => unsafe { f(real) },
+            None => 4096,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_device_characteristics(file: *mut ffi::sqlite3_file) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe {
+            (*real)
+                .pMethods
+                .as_ref()
+                .and_then(|m| m.xDeviceCharacteristics)
+        } {
+            Some(f) => unsafe { f(real) },
+            None => 0,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_shm_map(
+        file: *mut ffi::sqlite3_file,
+        pg: c_int,
+        pgsz: c_int,
+        extend: c_int,
+        pp: *mut *mut c_void,
+    ) -> c_int {
+        if extend != 0 {
+            return ffi::SQLITE_READONLY;
+        }
+        let real = unsafe { real_file(file) };
+        let Some(f) = (unsafe { (*real).pMethods.as_ref().and_then(|m| m.xShmMap) }) else {
+            return ffi::SQLITE_IOERR_SHMMAP;
+        };
+        let rc = unsafe { f(real, pg, pgsz, 0, pp) };
+        // Force WAL_SHM_RDONLY even if an RW connection in the same process already mapped pShmNode.
+        if rc == ffi::SQLITE_OK {
+            ffi::SQLITE_READONLY
+        } else {
+            rc
+        }
+    }
+
+    unsafe extern "C" fn ro_io_shm_lock(
+        file: *mut ffi::sqlite3_file,
+        offset: c_int,
+        n: c_int,
+        flags: c_int,
+    ) -> c_int {
+        if (flags & ffi::SQLITE_SHM_LOCK) != 0 && (flags & ffi::SQLITE_SHM_EXCLUSIVE) != 0 {
+            return ffi::SQLITE_READONLY;
+        }
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xShmLock) } {
+            Some(f) => unsafe { f(real, offset, n, flags) },
+            None => ffi::SQLITE_IOERR_SHMLOCK,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_shm_barrier(file: *mut ffi::sqlite3_file) {
+        let real = unsafe { real_file(file) };
+        if let Some(f) = unsafe { (*real).pMethods.as_ref().and_then(|m| m.xShmBarrier) } {
+            unsafe { f(real) };
+        }
+    }
+
+    unsafe extern "C" fn ro_io_shm_unmap(
+        file: *mut ffi::sqlite3_file,
+        _delete_flag: c_int,
+    ) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xShmUnmap) } {
+            Some(f) => unsafe { f(real, 0) },
+            None => ffi::SQLITE_OK,
+        }
+    }
+
+    unsafe extern "C" fn ro_io_fetch(
+        file: *mut ffi::sqlite3_file,
+        ofst: ffi::sqlite3_int64,
+        amt: c_int,
+        pp: *mut *mut c_void,
+    ) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xFetch) } {
+            Some(f) => unsafe { f(real, ofst, amt, pp) },
+            None => {
+                if !pp.is_null() {
+                    unsafe {
+                        *pp = ptr::null_mut();
+                    }
+                }
+                ffi::SQLITE_OK
+            }
+        }
+    }
+
+    unsafe extern "C" fn ro_io_unfetch(
+        file: *mut ffi::sqlite3_file,
+        ofst: ffi::sqlite3_int64,
+        p: *mut c_void,
+    ) -> c_int {
+        let real = unsafe { real_file(file) };
+        match unsafe { (*real).pMethods.as_ref().and_then(|m| m.xUnfetch) } {
+            Some(f) => unsafe { f(real, ofst, p) },
+            None => ffi::SQLITE_OK,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1055,5 +2160,395 @@ mod tests {
 
         drop(store);
         fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[derive(Debug, PartialEq, Eq)]
+    struct DirEntrySnapshot {
+        name: String,
+        dev: u64,
+        ino: u64,
+        len: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+        sha256: String,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn backdate_dir_mtimes(dir: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        let ts = [
+            libc::timespec {
+                tv_sec: now - 10,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: now - 10,
+                tv_nsec: 0,
+            },
+        ];
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let cpath = CString::new(entry.path().as_os_str().as_bytes()).unwrap();
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    cpath.as_ptr(),
+                    ts.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(rc, 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update_dir_full_snapshot(dir: &Path) -> Vec<DirEntrySnapshot> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+
+        let mut entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let bytes = fs::read(&path).unwrap();
+                DirEntrySnapshot {
+                    name,
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    len: meta.len(),
+                    mtime_sec: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                }
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries
+    }
+
+    #[cfg(target_os = "macos")]
+    fn paths_for_root(root: &Path) -> RuntimePaths {
+        let config_dir = root.join("config");
+        RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_file: config_dir.join("config.json"),
+            dev_state_dir: root.join("dev"),
+            herdr_socket: Some(root.join("herdr.sock")),
+            config_dir,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn staged_file_identity(path: &Path) -> FileObjectIdentity {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).unwrap();
+        FileObjectIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clean_store_snapshot_and_conditional_claim_succeeds_without_side_effects() {
+        let (root, paths) = fixture();
+        fs::create_dir_all(&root).unwrap();
+        let staged = root.join("candidate-bin");
+        fs::write(&staged, b"candidate-bytes").unwrap();
+        let staged_id = staged_file_identity(&staged);
+
+        {
+            let store = UpdateStore::open(&paths).unwrap();
+            let mut rec = job("upd-clean-claim", "queued", 100);
+            rec.binary_path = staged.to_string_lossy().into_owned();
+            store.create_update_job(&rec).unwrap();
+        }
+
+        let update_dir = paths.config_dir.join("update");
+        assert!(!update_dir.join("state.db-wal").exists());
+        assert!(!update_dir.join("state.db-shm").exists());
+        backdate_dir_mtimes(&update_dir);
+        let before = update_dir_full_snapshot(&update_dir);
+
+        let snap = UpdateStore::read_existing_job_snapshot(&paths, "upd-clean-claim")
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.job.job_id, "upd-clean-claim");
+        assert_eq!(snap.job.state, "queued");
+        assert_eq!(snap.job.worker_pid, None);
+        assert_eq!(update_dir_full_snapshot(&update_dir), before);
+        assert!(!update_dir.join("state.db-wal").exists());
+        assert!(!update_dir.join("state.db-shm").exists());
+
+        let (store, claimed) =
+            UpdateStore::open_and_claim_queued_job(&paths, &snap, Some(staged_id), 4321, 150)
+                .unwrap();
+        assert_eq!(claimed.worker_pid, Some(4321));
+        assert_eq!(claimed.updated_at, 150);
+        assert_eq!(claimed.state, "queued");
+        assert_eq!(
+            store.update_job("upd-clean-claim").unwrap().unwrap(),
+            claimed
+        );
+
+        drop(store);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_wal_concurrent_writer_snapshot_and_claim_leaves_no_side_effects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        if let Ok(child_root) = std::env::var("HERDR_STORE_TEST_CHILD_ROOT") {
+            let paths = paths_for_root(Path::new(&child_root));
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .create_update_job(&job("upd-live-1", "queued", 100))
+                .unwrap();
+            println!("HERDR_CHILD_READY_1");
+            std::io::stdout().flush().unwrap();
+
+            let mut lines = BufReader::new(std::io::stdin()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "NEXT");
+
+            store
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            store
+                .update_update_job("upd-live-1", "failed", Some("superseded"), None, 150)
+                .unwrap();
+            store
+                .create_update_job(&job("upd-live-2", "queued", 200))
+                .unwrap();
+            println!("HERDR_CHILD_READY_2");
+            std::io::stdout().flush().unwrap();
+
+            assert_eq!(lines.next().unwrap().unwrap(), "DONE");
+            let current = store.update_job("upd-live-2").unwrap().unwrap();
+            println!("HERDR_CHILD_CLAIMED:{}", current.worker_pid.unwrap_or(0));
+            std::io::stdout().flush().unwrap();
+            return;
+        }
+
+        fn wait_child_signal(out: &mut BufReader<std::process::ChildStdout>, expected: &str) {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = out.read_line(&mut line).unwrap();
+                assert!(n > 0, "child exited before sending {expected}");
+                if line.trim_end() == expected {
+                    return;
+                }
+            }
+        }
+
+        let (root, paths) = fixture();
+        fs::create_dir_all(&root).unwrap();
+        let test_path = format!(
+            "{}::live_wal_concurrent_writer_snapshot_and_claim_leaves_no_side_effects",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, rest)| rest)
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(&test_path)
+            .arg("--nocapture")
+            .env("HERDR_STORE_TEST_CHILD_ROOT", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut child_in = child.stdin.take().unwrap();
+        let mut child_out = BufReader::new(child.stdout.take().unwrap());
+        wait_child_signal(&mut child_out, "HERDR_CHILD_READY_1");
+
+        let update_dir = paths.config_dir.join("update");
+        assert!(update_dir.join("state.db-wal").exists());
+        assert!(update_dir.join("state.db-shm").exists());
+        backdate_dir_mtimes(&update_dir);
+        let before_1 = update_dir_full_snapshot(&update_dir);
+
+        let snap_1 = UpdateStore::read_existing_job_snapshot(&paths, "upd-live-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_1.job.job_id, "upd-live-1");
+        assert_eq!(snap_1.job.state, "queued");
+        assert_eq!(update_dir_full_snapshot(&update_dir), before_1);
+
+        writeln!(child_in, "NEXT").unwrap();
+        child_in.flush().unwrap();
+        wait_child_signal(&mut child_out, "HERDR_CHILD_READY_2");
+
+        backdate_dir_mtimes(&update_dir);
+        let before_2 = update_dir_full_snapshot(&update_dir);
+        let snap_2 = UpdateStore::read_existing_job_snapshot(&paths, "upd-live-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_2.job.job_id, "upd-live-2");
+        assert_eq!(snap_2.job.state, "queued");
+        assert_eq!(snap_2.job.worker_pid, None);
+        assert_eq!(update_dir_full_snapshot(&update_dir), before_2);
+
+        let (claimed_store, claimed) =
+            UpdateStore::open_and_claim_queued_job(&paths, &snap_2, None, 7777, 305).unwrap();
+        assert_eq!(claimed.job_id, "upd-live-2");
+        assert_eq!(claimed.worker_pid, Some(7777));
+        assert_eq!(claimed.updated_at, 305);
+        drop(claimed_store);
+
+        writeln!(child_in, "DONE").unwrap();
+        child_in.flush().unwrap();
+        wait_child_signal(&mut child_out, "HERDR_CHILD_CLAIMED:7777");
+        assert!(child.wait().unwrap().success());
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn conditional_claim_refuses_when_job_store_or_staged_replaced_without_failing_other_jobs() {
+        // Subcase A: original job replaced with another queued job between read and claim.
+        {
+            let (root, paths) = fixture();
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .create_update_job(&job("upd-orig", "queued", 100))
+                .unwrap();
+            drop(store);
+
+            let snap = UpdateStore::read_existing_job_snapshot(&paths, "upd-orig")
+                .unwrap()
+                .unwrap();
+
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .update_update_job("upd-orig", "failed", Some("replaced"), None, 110)
+                .unwrap();
+            store
+                .create_update_job(&job("upd-other", "queued", 120))
+                .unwrap();
+            drop(store);
+
+            assert!(
+                UpdateStore::open_and_claim_queued_job(&paths, &snap, None, 8888, 130).is_err()
+            );
+            let verify = UpdateStore::open(&paths).unwrap();
+            let other = verify.update_job("upd-other").unwrap().unwrap();
+            assert_eq!(other.state, "queued");
+            assert_eq!(other.worker_pid, None);
+            drop(verify);
+            fs::remove_dir_all(root).ok();
+        }
+
+        // Subcase B: same job_id mutated (already claimed by another PID) between read and claim.
+        {
+            let (root, paths) = fixture();
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .create_update_job(&job("upd-raced", "queued", 200))
+                .unwrap();
+            drop(store);
+
+            let snap = UpdateStore::read_existing_job_snapshot(&paths, "upd-raced")
+                .unwrap()
+                .unwrap();
+
+            let store = UpdateStore::open(&paths).unwrap();
+            store.set_update_worker_pid("upd-raced", 1111, 210).unwrap();
+            drop(store);
+
+            assert!(
+                UpdateStore::open_and_claim_queued_job(&paths, &snap, None, 2222, 220).is_err()
+            );
+            let verify = UpdateStore::open(&paths).unwrap();
+            let current = verify.update_job("upd-raced").unwrap().unwrap();
+            assert_eq!(current.state, "queued");
+            assert_eq!(current.worker_pid, Some(1111));
+            drop(verify);
+            fs::remove_dir_all(root).ok();
+        }
+
+        // Subcase C: state.db file replaced via rename between read and claim.
+        {
+            let (root, paths) = fixture();
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .create_update_job(&job("upd-swap-db", "queued", 300))
+                .unwrap();
+            drop(store);
+
+            let snap = UpdateStore::read_existing_job_snapshot(&paths, "upd-swap-db")
+                .unwrap()
+                .unwrap();
+
+            let alt_root = root.join("alt");
+            let alt_paths = paths_for_root(&alt_root);
+            let alt_store = UpdateStore::open(&alt_paths).unwrap();
+            alt_store
+                .create_update_job(&job("upd-swap-db", "queued", 300))
+                .unwrap();
+            drop(alt_store);
+            fs::rename(
+                alt_paths.config_dir.join("update/state.db"),
+                paths.config_dir.join("update/state.db"),
+            )
+            .unwrap();
+
+            assert!(
+                UpdateStore::open_and_claim_queued_job(&paths, &snap, None, 3333, 310).is_err()
+            );
+            let verify = UpdateStore::open(&paths).unwrap();
+            let current = verify.update_job("upd-swap-db").unwrap().unwrap();
+            assert_eq!(current.state, "queued");
+            assert_eq!(current.worker_pid, None);
+            drop(verify);
+            fs::remove_dir_all(root).ok();
+        }
+
+        // Subcase D: staged binary file replaced via rename between read and claim.
+        {
+            let (root, paths) = fixture();
+            fs::create_dir_all(&root).unwrap();
+            let staged = root.join("candidate-bin");
+            fs::write(&staged, b"v1").unwrap();
+            let staged_id = staged_file_identity(&staged);
+
+            let store = UpdateStore::open(&paths).unwrap();
+            let mut rec = job("upd-swap-bin", "queued", 400);
+            rec.binary_path = staged.to_string_lossy().into_owned();
+            store.create_update_job(&rec).unwrap();
+            drop(store);
+
+            let snap = UpdateStore::read_existing_job_snapshot(&paths, "upd-swap-bin")
+                .unwrap()
+                .unwrap();
+
+            let staged_alt = root.join("candidate-bin.alt");
+            fs::write(&staged_alt, b"v2").unwrap();
+            fs::rename(&staged_alt, &staged).unwrap();
+
+            assert!(
+                UpdateStore::open_and_claim_queued_job(&paths, &snap, Some(staged_id), 4444, 410)
+                    .is_err()
+            );
+            let verify = UpdateStore::open(&paths).unwrap();
+            let current = verify.update_job("upd-swap-bin").unwrap().unwrap();
+            assert_eq!(current.state, "queued");
+            assert_eq!(current.worker_pid, None);
+            drop(verify);
+            fs::remove_dir_all(root).ok();
+        }
     }
 }
