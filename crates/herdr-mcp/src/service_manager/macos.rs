@@ -1602,7 +1602,13 @@ fn install(
 
 pub(crate) fn recover_app_transaction_on_host_start() -> Result<HostStartRecoveryAction, String> {
     let runtime = RuntimePaths::discover()?;
-    if !app_tx::has_active_app_transaction_file(&runtime.config_dir) {
+    recover_app_transaction_on_host_start_for(&runtime.config_dir)
+}
+
+fn recover_app_transaction_on_host_start_for(
+    config_dir: &Path,
+) -> Result<HostStartRecoveryAction, String> {
+    if !app_tx::has_active_app_transaction_file(config_dir)? {
         return Ok(HostStartRecoveryAction::Proceed);
     }
     let paths = ServicePaths::discover_for_app_recovery()?;

@@ -1900,28 +1900,17 @@ fn restore_state_ledger_from_snapshot(
     Ok(())
 }
 
-pub(super) fn has_active_app_transaction_file(config_dir: &Path) -> bool {
+/// Host-start fast path: is there any app transaction evidence worth the full
+/// admission path?
+///
+/// This deliberately delegates to the same strict snapshot reader the admission
+/// itself uses, so an unreadable entry, an invalid journal name, a symlinked or
+/// non-directory `app-transactions` path is an error instead of a silent
+/// "nothing found". A directory that is provably empty of active transactions
+/// still returns `Ok(false)` and lets the host start proceed.
+pub(super) fn has_active_app_transaction_file(config_dir: &Path) -> Result<bool, String> {
     let tx_dir = config_dir.join("runtime").join(APP_TRANSACTIONS_DIR);
-    match fs::symlink_metadata(&tx_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
-        _ => return true,
-    }
-    if !matches!(
-        fs::symlink_metadata(tx_dir.join(ACTIVE_APP_TX_FILE)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    ) {
-        return true;
-    }
-    match fs::read_dir(&tx_dir) {
-        Ok(entries) => entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("aptx-") && name.ends_with(".json"))
-        }),
-        Err(_) => true,
-    }
+    Ok(read_active_app_transaction_snapshot_in(&tx_dir)?.is_some())
 }
 
 fn format_recovery_blocked_error(
@@ -3220,13 +3209,16 @@ pub(super) fn recover_app_transaction_on_host_start_in(
     }
     let _ = recover_post_commit_forward(paths, &mut journal, ops, None)?;
     drop(lease);
-    Ok(
-        if ops.label_loaded_state(&paths.service_label) == Some(true) {
-            HostStartRecoveryAction::HandedOffToService
-        } else {
-            HostStartRecoveryAction::Proceed
-        },
-    )
+    // This process is not the launchd service PID, so forward recovery may finish a
+    // transaction whose new host was never loaded (`recovery.new_was_loaded == false`).
+    // Launchd is then the only authority on whether another owner already serves the
+    // recovered generation. Only a confirmed absent label proves nobody took over;
+    // an unknown label state is not evidence of absence, so the host must not start a
+    // second business owner and hands off instead.
+    Ok(match ops.label_loaded_state(&paths.service_label) {
+        Some(false) => HostStartRecoveryAction::Proceed,
+        Some(true) | None => HostStartRecoveryAction::HandedOffToService,
+    })
 }
 
 /// Commit a staged, signed `StagedHostAppUpdate` into `~/Applications/Herdr MCP.app`
@@ -4291,6 +4283,8 @@ mod tests {
         next_pid: u64,
         running_generation: Option<String>,
         sidecars_present: bool,
+        /// Simulates `launchctl print` being unavailable, so the label state is unknown.
+        loaded_unknown: bool,
         fail_at: Option<AppTxFailurePoint>,
         stop_calls: Vec<(String, Option<u64>)>,
         bootstrap_calls: Vec<String>,
@@ -4376,6 +4370,7 @@ mod tests {
                     next_pid: 1000,
                     running_generation: None,
                     sidecars_present: false,
+                    loaded_unknown: false,
                     fail_at: None,
                     stop_calls: Vec::new(),
                     bootstrap_calls: Vec::new(),
@@ -4435,7 +4430,12 @@ mod tests {
         }
 
         fn label_loaded_state(&self, _label: &str) -> Option<bool> {
-            Some(self.state.lock().unwrap().loaded)
+            let guard = self.state.lock().unwrap();
+            if guard.loaded_unknown {
+                None
+            } else {
+                Some(guard.loaded)
+            }
         }
 
         fn service_pid(&self, _label: &str) -> Option<u64> {
@@ -6798,7 +6798,7 @@ mod tests {
 
         let tx_dir = app_transactions_dir(&e.paths);
         assert!(!tx_dir.join(ACTIVE_APP_TX_FILE).exists());
-        assert!(has_active_app_transaction_file(&e.paths.config_dir));
+        assert!(has_active_app_transaction_file(&e.paths.config_dir).unwrap());
         let unpointed = read_active_app_transaction(&e.paths)
             .unwrap()
             .expect("unpointed InProgress journal must be discovered");
@@ -7537,6 +7537,135 @@ mod tests {
             serde_json::from_slice(&fs::read(tx_dir.join(ACTIVE_APP_TX_FILE)).unwrap()).unwrap();
         assert!(final_ptr.cutover_committed);
         assert_eq!(final_ptr.committed_owner_pid, Some(self_pid));
+    }
+
+    /// Crash a rollback whose recorded `server_was_loaded` is `false` right after the
+    /// state ledger commit, so the on-disk journal is uncommitted but the DB proves the
+    /// commit and forward recovery never starts a host of its own.
+    fn seed_crashed_unloaded_rollback(tag: &str) -> TestEnv {
+        let e = setup_active_app_env(tag);
+        let updated = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+        let gen_b = updated["generation"].as_str().unwrap().to_owned();
+        let server_backup = backup_bytes(&e.paths, "rust-server", &e.plist_a).unwrap();
+        let rollback_id = "rb-unloaded-rollback".to_owned();
+        let mut store = StateStore::open_in_dir(&e.paths.config_dir, "state").unwrap();
+        store
+            .prepare_service_rollback(&ServiceRollbackRecord {
+                rollback_id: rollback_id.clone(),
+                source_kind: "rust".to_owned(),
+                activated_generation_id: gen_b,
+                server_plist_backup: Some(server_backup),
+                watchdog_plist_backup: None,
+                previous_current_target: Some(format!("generations/{}", e.gen_a)),
+                server_was_loaded: false,
+                watchdog_was_loaded: false,
+                created_at: now_ms_i64(),
+                state: "prepared".to_owned(),
+            })
+            .unwrap();
+        store.mark_service_rollback_ready(&rollback_id).unwrap();
+        {
+            let mut guard = e.ops.state.lock().unwrap();
+            guard.loaded = false;
+            guard.pid = None;
+            guard.running_generation = None;
+            guard.fail_at = Some(AppTxFailurePoint::AfterDbCommitBeforeJournal);
+        }
+        let err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+        assert!(err.contains("AfterDbCommitBeforeJournal"), "{err}");
+        e.ops.state.lock().unwrap().fail_at = None;
+        let journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+        assert_eq!(journal.kind, AppTransactionKind::Rollback);
+        assert!(!journal.cutover_committed);
+        assert_eq!(
+            journal.app_bundle.rename_stage,
+            AppBundleRenameStage::PlistAndCurrentUpdated
+        );
+        assert!(!journal.recovery.as_ref().unwrap().new_was_loaded);
+        e
+    }
+
+    #[test]
+    fn user_hands_off_when_launchd_label_state_is_unknown_after_forward_recovery() {
+        // The recovered transaction recorded that no host was loaded, so forward
+        // recovery finishes the cutover without starting one and only the launchd
+        // label can prove whether an owner now serves the recovered generation.
+        {
+            let e = seed_crashed_unloaded_rollback("forward-unknown-label");
+            e.ops.state.lock().unwrap().loaded_unknown = true;
+            drop(e.lease);
+            let action =
+                recover_app_transaction_on_host_start_in(&e.paths, &e.ops, 999_999, Some(&e.gen_a))
+                    .unwrap();
+            assert_eq!(action, HostStartRecoveryAction::HandedOffToService);
+            // The cutover itself did complete forward; only business serving was withheld.
+            let journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+            assert_eq!(journal.state, AppTransactionState::Committed);
+            assert!(journal.cutover_committed);
+        }
+
+        // A confirmed absent label is the only proof that no owner took over.
+        {
+            let e = seed_crashed_unloaded_rollback("forward-absent-label");
+            drop(e.lease);
+            let action =
+                recover_app_transaction_on_host_start_in(&e.paths, &e.ops, 999_999, Some(&e.gen_a))
+                    .unwrap();
+            assert_eq!(action, HostStartRecoveryAction::Proceed);
+        }
+    }
+
+    #[test]
+    fn user_fails_closed_when_app_transactions_directory_cannot_be_proven_clean() {
+        let clean = isolated_root("tx-dir-clean");
+        fs::create_dir_all(clean.join("runtime").join(APP_TRANSACTIONS_DIR)).unwrap();
+        // A provably clean transactions directory still admits the host.
+        assert!(!has_active_app_transaction_file(&clean).unwrap());
+        assert_eq!(
+            crate::service_manager::macos::recover_app_transaction_on_host_start_for(&clean)
+                .unwrap(),
+            HostStartRecoveryAction::Proceed
+        );
+        let _ = fs::remove_dir_all(&clean);
+
+        // A path that is not a real directory can never be proven clean.
+        let not_dir = isolated_root("tx-dir-not-dir");
+        let file_tx_dir = not_dir.join("runtime").join(APP_TRANSACTIONS_DIR);
+        fs::create_dir_all(file_tx_dir.parent().unwrap()).unwrap();
+        fs::write(&file_tx_dir, b"not-a-directory").unwrap();
+        let err = has_active_app_transaction_file(&not_dir).unwrap_err();
+        assert!(err.contains("app-transactions"), "{err}");
+        let host_err =
+            crate::service_manager::macos::recover_app_transaction_on_host_start_for(&not_dir)
+                .unwrap_err();
+        assert!(host_err.contains("app-transactions"), "{host_err}");
+        let _ = fs::remove_dir_all(&not_dir);
+
+        // An unlistable directory is an error rather than "no transaction found".
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = isolated_root("tx-dir-unreadable");
+            let tx_dir = unreadable.join("runtime").join(APP_TRANSACTIONS_DIR);
+            fs::create_dir_all(&tx_dir).unwrap();
+            fs::set_permissions(&tx_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let listing_failed = fs::read_dir(&tx_dir).is_err();
+            let probed = has_active_app_transaction_file(&unreadable);
+            let host = crate::service_manager::macos::recover_app_transaction_on_host_start_for(
+                &unreadable,
+            );
+            fs::set_permissions(&tx_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&unreadable);
+            assert!(
+                listing_failed,
+                "this case requires a directory whose entries cannot be listed forever"
+            );
+            let err = probed.unwrap_err();
+            assert!(err.contains("app-transactions"), "{err}");
+            assert!(
+                host.is_err(),
+                "host start must refuse an unreadable transactions directory: {host:?}"
+            );
+        }
     }
 
     #[test]
