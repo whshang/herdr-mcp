@@ -1272,6 +1272,7 @@ pub(super) mod joined {
         records: HashMap<String, (String, u64, String, bool, u64)>,
         consume_calls: usize,
         complete_calls: usize,
+        mismatch_complete_echo: bool,
     }
 
     fn spawn_fake_edge_cas_server(
@@ -1425,6 +1426,13 @@ pub(super) mod joined {
                                 instance.clone(),
                                 (existing.0, existing.1, existing.2, true, existing.4),
                             );
+                            // Echo the attempt identity, or a mismatched one to exercise the
+                            // client-side identity validation of the completion phase.
+                            let echoed_attempt = if guard.mismatch_complete_echo {
+                                "upd-mismatched-echo".to_owned()
+                            } else {
+                                attempt_id.clone()
+                            };
                             (
                                 200,
                                 json!({
@@ -1432,6 +1440,10 @@ pub(super) mod joined {
                                     "outcome": "spent",
                                     "idempotent_replay": false,
                                     "serial": existing.4,
+                                    "attempt_id": echoed_attempt,
+                                    "instance": instance,
+                                    "epoch": epoch,
+                                    "pair_digest": pair_digest,
                                 }),
                             )
                         }
@@ -1615,6 +1627,7 @@ pub(super) mod joined {
             records: HashMap::new(),
             consume_calls: 0,
             complete_calls: 0,
+            mismatch_complete_echo: false,
         }));
         let origin = spawn_fake_edge_cas_server(
             Arc::clone(&state),
@@ -1644,6 +1657,7 @@ pub(super) mod joined {
         assert_eq!(parsed["job"], rig.job_id);
         assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
         assert_eq!(parsed["business_admitted"], false);
+        assert_eq!(parsed["edge_cas_completion"], "confirmed");
         assert_eq!(
             fs::read_link(rig.config.join("runtime/current")).unwrap(),
             Path::new("generations").join(&rig.gen_b)
@@ -1682,6 +1696,7 @@ pub(super) mod joined {
             records: HashMap::new(),
             consume_calls: 0,
             complete_calls: 0,
+            mismatch_complete_echo: false,
         }));
         let origin = spawn_fake_edge_cas_server(
             Arc::clone(&state),
@@ -1757,6 +1772,52 @@ pub(super) mod joined {
             )
         });
         assert_eq!(replay.unwrap_err(), "legacy_bridge_refused:consume:spent");
+    }
+
+    #[test]
+    fn legacy_worker_complete_echo_mismatch_reports_unconfirmed_grant_closure() {
+        let _guard = crate::test_env::lock();
+        let rig = JoinedRig::new();
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: true,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+        let source = Rc::new(EdgeProofSource::new(&rig, client, false));
+        let before_update = snapshot_dir_tree(&rig.config.join("update"));
+
+        let (result, stdout) = capture_stdout(|| {
+            legacy_worker::with_lab(source, || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+        });
+        assert_eq!(result.unwrap(), ExitCode::from(75));
+        let parsed = parse_bridge_json(&stdout);
+        assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
+        assert_eq!(parsed["business_admitted"], false);
+        assert_eq!(parsed["edge_cas_completion"], "unconfirmed");
+        // Program selection stays durable even though grant closure was never confirmed.
+        assert_eq!(
+            fs::read_link(rig.config.join("runtime/current")).unwrap(),
+            Path::new("generations").join(&rig.gen_b)
+        );
+        assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+        assert_eq!(state.lock().unwrap().complete_calls, 1);
     }
 
     fn setup_probeable_candidate(rig: &JoinedRig, extra_script: &str) -> (String, String) {

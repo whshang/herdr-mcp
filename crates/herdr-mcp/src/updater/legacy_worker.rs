@@ -452,11 +452,12 @@ fn fetch_github_attestation(
     Ok(bytes)
 }
 
-fn write_bridge_pending_json(id: &str) -> Result<(), String> {
+fn write_bridge_pending_json(id: &str, grant_completion: &str) -> Result<(), String> {
     let payload = json!({
         "job": id,
         "state": "program_chosen_pending_new_owner",
-        "business_admitted": false
+        "business_admitted": false,
+        "edge_cas_completion": grant_completion
     });
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut stdout, &payload)
@@ -488,12 +489,17 @@ pub(super) fn route(
             .map_err(|error| format!("legacy_bridge_refused:consume:{error}"))?;
         match transaction.choose() {
             Ok(Choice::DurablePendingOwner) => {
-                if let Err(error) = transaction.complete() {
-                    eprintln!(
-                        "[herdr-mcp update] bridge program selection persisted, but Edge CAS completion failed: {error}"
-                    );
-                }
-                write_bridge_pending_json(id)?;
+                // Report the real state: an unconfirmed completion does not close the Edge grant.
+                let grant_completion = match transaction.complete() {
+                    Ok(()) => "confirmed",
+                    Err(error) => {
+                        eprintln!(
+                            "[herdr-mcp update] bridge program selection persisted, but Edge CAS completion was not confirmed: {error}"
+                        );
+                        "unconfirmed"
+                    }
+                };
+                write_bridge_pending_json(id, grant_completion)?;
                 // Distinct non-zero exit: program selection persisted, business remains unadmitted
                 // until the new owner takes over and passes live health.
                 Ok(ExitCode::from(75))
