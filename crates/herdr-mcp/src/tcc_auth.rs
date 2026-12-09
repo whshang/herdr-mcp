@@ -2956,7 +2956,9 @@ mod tests {
         assert!(status_line.contains("team=TEAM123456"));
         assert!(!status_line.starts_with("OK"));
 
-        // `doctor --json` single_host section keeps tcc unknown and subsystem not ready.
+        // `doctor --json` single_host section keeps tcc not ready and subsystem not ready.
+        // The classifier is platform-gated: macOS reports `unknown` here, while a
+        // non-macOS host has no TCC at all and reports `not_applicable`.
         let probes = SingleHostLiveProbes {
             runtime_tcc_auth: Some(&auth_unknown),
             ..SingleHostLiveProbes::default()
@@ -2970,7 +2972,11 @@ mod tests {
         );
         assert_eq!(
             single_host.tcc.authorization_state,
-            TccAuthorizationState::Unknown
+            if cfg!(target_os = "macos") {
+                TccAuthorizationState::Unknown
+            } else {
+                TccAuthorizationState::NotApplicable
+            }
         );
         assert!(!single_host.tcc.ready);
         assert_eq!(
@@ -3096,8 +3102,10 @@ mod tests {
     /// Main path (injected host probe + fake clock, zero real TCC changes):
     /// 1. LaunchServices bundle validation rejects `/tmp` and accepts `~/Applications/Herdr MCP.app`.
     /// 2. Host starts unauthorized -> `/health`, `single_host`, and status project `ready=false`,
-    ///    `scope="protected_roots"`, `next_step`; protected-root exec refuses with
-    ///    `protected_root_authorization_required` and `delivery_state=not_delivered` with zero sessions.
+    ///    `scope="protected_roots"`. The platform classifier decides the state: macOS
+    ///    `required` with `next_step`; non-macOS `not_applicable` with no next step. On macOS,
+    ///    protected-root exec refuses with `protected_root_authorization_required` and
+    ///    `delivery_state=not_delivered` with zero sessions.
     /// 3. `mark_pending_verification` keeps `pending_verification` (`ready=false`) while denied.
     /// 4. Injected probe grants -> `verify_now()` becomes `granted` (`ready=true`); same-certificate
     ///    re-sign across generations (new cdhash, same DR) keeps `granted` when probe still passes.
@@ -3201,7 +3209,31 @@ mod tests {
         );
         assert!(!inv.tcc.ready);
         assert_eq!(inv.tcc.scope.as_deref(), Some("protected_roots"));
-        assert!(inv.tcc.next_step.is_some());
+        // The injected probe carries macOS semantics (hence `scope`), but the
+        // inventory classifier is platform-gated: macOS stays `required` with a
+        // next step, while a non-macOS host reports `not_applicable` and no step.
+        assert_eq!(
+            inv.tcc.authorization_state,
+            if cfg!(target_os = "macos") {
+                TccAuthorizationState::Required
+            } else {
+                TccAuthorizationState::NotApplicable
+            }
+        );
+        assert_eq!(inv.tcc.next_step.is_some(), cfg!(target_os = "macos"));
+        // Non-macOS has no TCC gate at all: protected paths are not refused by TCC
+        // (containment stays with the managed-roots checks).
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            gate_protected_root_fs_request(
+                false,
+                "fs_patch",
+                &json!({ "root": protected_repo.to_string_lossy() }),
+                &home,
+                &initial,
+            )
+            .is_none()
+        );
 
         #[cfg(target_os = "macos")]
         let mut projects = BTreeMap::new();
