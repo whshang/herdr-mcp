@@ -92,14 +92,26 @@ impl UpdateStore {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_with_busy_timeout(
+        paths: &RuntimePaths,
+        busy_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::open_inner(paths, busy_timeout)
+    }
+
     pub fn open(paths: &RuntimePaths) -> Result<Self, String> {
+        Self::open_inner(paths, Duration::from_secs(5))
+    }
+
+    fn open_inner(paths: &RuntimePaths, busy_timeout: Duration) -> Result<Self, String> {
         let guard = maintenance_lock(paths, false)?;
         let dir = paths.config_dir.join("update");
         let path = dir.join("state.db");
         prepare_database_file(&path)?;
         let mut conn = Connection::open(&path)
             .map_err(|error| format!("cannot open update state database: {error}"))?;
-        conn.busy_timeout(Duration::from_secs(5))
+        conn.busy_timeout(busy_timeout)
             .map_err(|error| format!("cannot configure update state timeout: {error}"))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(|error| format!("cannot configure update state database: {error}"))?;
@@ -281,8 +293,8 @@ impl UpdateStore {
         Ok(changed == 1)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub fn fail_queued_job_if_unchanged(
+    #[cfg(target_os = "macos")]
+    pub fn supersede_queued_job_if_unchanged(
         &mut self,
         expected: &UpdateJobRecord,
         self_pid: u32,
@@ -303,32 +315,56 @@ impl UpdateStore {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| {
-                format!("cannot start conditional queued job fail transaction: {error}")
-            })?;
+            .map_err(|error| format!("cannot start supersede queued job transaction: {error}"))?;
         if !before_write()? {
             return Ok(false);
         }
+        let schema_version = read_schema_version(&tx)?;
+        let Some(current) = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job_id.as_str()],
+                decode_update_job,
+            )
+            .optional()
+            .map_err(|error| format!("cannot read queued job for supersede: {error}"))?
+        else {
+            return Ok(false);
+        };
+        if current.state_schema_source != expected.state_schema_source
+            || current.state_schema_target != expected.state_schema_target
+        {
+            return Ok(false);
+        }
+        let schema_where = schema_columns_where_clause(schema_version, 15, 16);
         let changed = tx
             .execute(
-                "UPDATE update_jobs
-                 SET state = 'failed', detail = ?2, updated_at = ?3
-                 WHERE job_id = ?1
-                   AND state = 'queued'
-                   AND version = ?4
-                   AND target = ?5
-                   AND asset_name = ?6
-                   AND sha256 = ?7
-                   AND binary_path = ?8
-                   AND created_at = ?9
-                   AND updated_at = ?10
-                   AND detail IS ?11
-                   AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
-                   AND worker_pid IS ?13
-                   AND (worker_pid IS NULL OR worker_pid = ?14)",
+                &format!(
+                    "UPDATE update_jobs
+                     SET state = 'superseded',
+                         detail = ?2,
+                         worker_pid = ?3,
+                         updated_at = ?4
+                     WHERE job_id = ?1
+                       AND state = 'queued'
+                       AND version = ?5
+                       AND target = ?6
+                       AND asset_name = ?7
+                       AND sha256 = ?8
+                       AND binary_path = ?9
+                       AND created_at = ?10
+                       AND detail IS ?11
+                       AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
+                       AND (
+                           (worker_pid IS ?13 AND updated_at = ?14 AND (worker_pid IS NULL OR worker_pid = ?3))
+                           OR (?13 IS NULL AND worker_pid = ?3 AND updated_at >= ?14)
+                       )
+                       AND {schema_where}"
+                ),
                 params![
                     expected.job_id,
                     bounded_detail(Some(detail)),
+                    i64::from(self_pid),
                     now_ms,
                     expected.version,
                     expected.target,
@@ -336,16 +372,17 @@ impl UpdateStore {
                     expected.sha256,
                     expected.binary_path,
                     expected.created_at,
-                    expected.updated_at,
                     expected.detail,
                     BRIDGE_CLAIM_DETAIL_PREFIX,
                     expected.worker_pid.map(i64::from),
-                    i64::from(self_pid),
+                    expected.updated_at,
+                    expected.state_schema_source,
+                    expected.state_schema_target,
                 ],
             )
-            .map_err(|error| format!("cannot conditionally fail queued update job: {error}"))?;
+            .map_err(|error| format!("cannot supersede queued update job: {error}"))?;
         tx.commit()
-            .map_err(|error| format!("cannot commit conditional queued job failure: {error}"))?;
+            .map_err(|error| format!("cannot commit superseded update job: {error}"))?;
         Ok(changed == 1)
     }
 
@@ -374,24 +411,45 @@ impl UpdateStore {
         if !before_write()? {
             return Ok(None);
         }
+        let schema_version = read_schema_version(&tx)?;
+        let Some(current) = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job_id.as_str()],
+                decode_update_job,
+            )
+            .optional()
+            .map_err(|error| format!("cannot read ordinary job for claim: {error}"))?
+        else {
+            return Ok(None);
+        };
+        if current.state_schema_source != expected.state_schema_source
+            || current.state_schema_target != expected.state_schema_target
+        {
+            return Ok(None);
+        }
+        let schema_where = schema_columns_where_clause(schema_version, 14, 15);
         let next_updated_at = now_ms.max(expected.updated_at.saturating_add(1));
         let changed = tx
             .execute(
-                "UPDATE update_jobs
-                 SET worker_pid = ?2, updated_at = ?3
-                 WHERE job_id = ?1
-                   AND state = 'queued'
-                   AND version = ?4
-                   AND target = ?5
-                   AND asset_name = ?6
-                   AND sha256 = ?7
-                   AND binary_path = ?8
-                   AND created_at = ?9
-                   AND updated_at = ?10
-                   AND detail IS ?11
-                   AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
-                   AND worker_pid IS ?13
-                   AND (worker_pid IS NULL OR worker_pid = ?2)",
+                &format!(
+                    "UPDATE update_jobs
+                     SET worker_pid = ?2, updated_at = ?3
+                     WHERE job_id = ?1
+                       AND state = 'queued'
+                       AND version = ?4
+                       AND target = ?5
+                       AND asset_name = ?6
+                       AND sha256 = ?7
+                       AND binary_path = ?8
+                       AND created_at = ?9
+                       AND updated_at = ?10
+                       AND detail IS ?11
+                       AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
+                       AND worker_pid IS ?13
+                       AND (worker_pid IS NULL OR worker_pid = ?2)
+                       AND {schema_where}"
+                ),
                 params![
                     expected.job_id,
                     i64::from(worker_pid),
@@ -406,6 +464,8 @@ impl UpdateStore {
                     expected.detail,
                     BRIDGE_CLAIM_DETAIL_PREFIX,
                     expected.worker_pid.map(i64::from),
+                    expected.state_schema_source,
+                    expected.state_schema_target,
                 ],
             )
             .map_err(|error| format!("cannot conditionally claim ordinary update job: {error}"))?;
@@ -447,22 +507,43 @@ impl UpdateStore {
         if !before_write()? {
             return Ok(false);
         }
+        let schema_version = read_schema_version(&tx)?;
+        let Some(current) = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job_id.as_str()],
+                decode_update_job,
+            )
+            .optional()
+            .map_err(|error| format!("cannot read stale active job: {error}"))?
+        else {
+            return Ok(false);
+        };
+        if current.state_schema_source != expected.state_schema_source
+            || current.state_schema_target != expected.state_schema_target
+        {
+            return Ok(false);
+        }
+        let schema_where = schema_columns_where_clause(schema_version, 15, 16);
         let changed = tx
             .execute(
-                "UPDATE update_jobs
-                 SET state = 'failed', detail = ?2, updated_at = ?3
-                 WHERE job_id = ?1
-                   AND state = ?4
-                   AND version = ?5
-                   AND target = ?6
-                   AND asset_name = ?7
-                   AND sha256 = ?8
-                   AND binary_path = ?9
-                   AND created_at = ?10
-                   AND updated_at = ?11
-                   AND detail IS ?12
-                   AND (detail IS NULL OR substr(detail, 1, length(?13)) != ?13)
-                   AND worker_pid IS ?14",
+                &format!(
+                    "UPDATE update_jobs
+                     SET state = 'failed', detail = ?2, updated_at = ?3
+                     WHERE job_id = ?1
+                       AND state = ?4
+                       AND version = ?5
+                       AND target = ?6
+                       AND asset_name = ?7
+                       AND sha256 = ?8
+                       AND binary_path = ?9
+                       AND created_at = ?10
+                       AND updated_at = ?11
+                       AND detail IS ?12
+                       AND (detail IS NULL OR substr(detail, 1, length(?13)) != ?13)
+                       AND worker_pid IS ?14
+                       AND {schema_where}"
+                ),
                 params![
                     expected.job_id,
                     bounded_detail(Some(detail)),
@@ -478,6 +559,8 @@ impl UpdateStore {
                     expected.detail,
                     BRIDGE_CLAIM_DETAIL_PREFIX,
                     expected.worker_pid.map(i64::from),
+                    expected.state_schema_source,
+                    expected.state_schema_target,
                 ],
             )
             .map_err(|error| format!("cannot fail stale non-bridge active job: {error}"))?;
@@ -864,26 +947,30 @@ impl UpdateStore {
             .filter(|pid| expected_dead_worker_pid == Some(*pid))
             .map(i64::from);
         let next_detail = bounded_detail(claim_detail);
+        let schema_where = schema_columns_where_clause(version, 14, 15);
         let changed = tx
             .execute(
-                "UPDATE update_jobs
-                 SET worker_pid = ?2,
-                     updated_at = ?3,
-                     detail = COALESCE(?12, detail)
-                 WHERE job_id = ?1
-                   AND state = 'queued'
-                   AND version = ?4
-                   AND target = ?5
-                   AND asset_name = ?6
-                   AND sha256 = ?7
-                   AND binary_path = ?8
-                   AND created_at = ?9
-                   AND detail IS ?10
-                   AND (
-                       (worker_pid IS NULL AND updated_at = ?11)
-                       OR (worker_pid = ?2 AND updated_at >= ?11)
-                       OR (?13 IS NOT NULL AND worker_pid = ?13 AND updated_at = ?11)
-                   )",
+                &format!(
+                    "UPDATE update_jobs
+                     SET worker_pid = ?2,
+                         updated_at = ?3,
+                         detail = COALESCE(?12, detail)
+                     WHERE job_id = ?1
+                       AND state = 'queued'
+                       AND version = ?4
+                       AND target = ?5
+                       AND asset_name = ?6
+                       AND sha256 = ?7
+                       AND binary_path = ?8
+                       AND created_at = ?9
+                       AND detail IS ?10
+                       AND (
+                           (worker_pid IS NULL AND updated_at = ?11)
+                           OR (worker_pid = ?2 AND updated_at >= ?11)
+                           OR (?13 IS NOT NULL AND worker_pid = ?13 AND updated_at = ?11)
+                       )
+                       AND {schema_where}"
+                ),
                 params![
                     expected.job.job_id,
                     i64::from(worker_pid),
@@ -898,6 +985,8 @@ impl UpdateStore {
                     expected.job.updated_at,
                     next_detail,
                     sql_dead_pid,
+                    expected.job.state_schema_source,
+                    expected.job.state_schema_target,
                 ],
             )
             .map_err(|error| format!("cannot conditionally claim update job: {error}"))?;
@@ -1184,6 +1273,23 @@ fn bounded_detail(value: Option<&str>) -> Option<String> {
         }
         text
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn schema_columns_where_clause(
+    schema_version: i64,
+    source_param: usize,
+    target_param: usize,
+) -> String {
+    match schema_version {
+        ..=1 => format!("?{source_param} IS NOT NULL AND ?{target_param} IS NOT NULL"),
+        2 => format!("?{source_param} IS NOT NULL AND state_schema_target = ?{target_param}"),
+        _ => {
+            format!(
+                "state_schema_source = ?{source_param} AND state_schema_target = ?{target_param}"
+            )
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2234,6 +2340,106 @@ mod tests {
             assert_eq!(current.state, "queued");
             assert_eq!(current.worker_pid, None);
             drop(verify);
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn conditional_row_unchanged_updates_compare_schema_columns() {
+        for changed_col in ["source", "target", "none"] {
+            let (root, paths) = fixture();
+            let mut store = UpdateStore::open(&paths).unwrap();
+            let mut expected = job("upd-schema-cmp", "queued", 500);
+            expected.detail = Some("verified candidate staged".to_owned());
+            store.create_update_job(&expected).unwrap();
+            if changed_col == "source" {
+                store
+                    .conn
+                    .execute(
+                        "UPDATE update_jobs SET state_schema_source = state_schema_source + 1 WHERE job_id = ?1",
+                        [&expected.job_id],
+                    )
+                    .unwrap();
+            } else if changed_col == "target" {
+                store
+                    .conn
+                    .execute(
+                        "UPDATE update_jobs SET state_schema_target = state_schema_target + 1 WHERE job_id = ?1",
+                        [&expected.job_id],
+                    )
+                    .unwrap();
+            }
+
+            let pid = std::process::id();
+            if changed_col == "none" {
+                let claimed = store
+                    .claim_ordinary_queued_job_pid(&expected, pid, 510, || Ok(true))
+                    .unwrap();
+                assert!(claimed.is_some());
+                assert!(
+                    !store
+                        .supersede_queued_job_if_unchanged(
+                            &expected,
+                            pid + 1,
+                            "superseded",
+                            520,
+                            || Ok(true)
+                        )
+                        .unwrap()
+                );
+
+                let (root2, paths2) = fixture();
+                let mut store2 = UpdateStore::open(&paths2).unwrap();
+                store2.create_update_job(&expected).unwrap();
+                assert!(
+                    store2
+                        .supersede_queued_job_if_unchanged(
+                            &expected,
+                            pid,
+                            "superseded",
+                            520,
+                            || Ok(true)
+                        )
+                        .unwrap()
+                );
+                let row2 = store2.update_job(&expected.job_id).unwrap().unwrap();
+                assert_eq!(row2.state, "superseded");
+                assert_eq!(row2.worker_pid, Some(pid));
+                drop(store2);
+                fs::remove_dir_all(root2).ok();
+
+                let (root3, paths3) = fixture();
+                let mut store3 = UpdateStore::open(&paths3).unwrap();
+                store3.create_update_job(&expected).unwrap();
+                assert!(
+                    store3
+                        .fail_stale_non_bridge_active_job(&expected, "stale", 530, || Ok(true))
+                        .unwrap()
+                );
+                assert_eq!(
+                    store3.update_job(&expected.job_id).unwrap().unwrap().state,
+                    "failed"
+                );
+                drop(store3);
+                fs::remove_dir_all(root3).ok();
+            } else {
+                let claimed = store
+                    .claim_ordinary_queued_job_pid(&expected, pid, 510, || Ok(true))
+                    .unwrap();
+                let superseded = store
+                    .supersede_queued_job_if_unchanged(&expected, pid, "superseded", 520, || {
+                        Ok(true)
+                    })
+                    .unwrap();
+                let failed = store
+                    .fail_stale_non_bridge_active_job(&expected, "stale", 530, || Ok(true))
+                    .unwrap();
+                assert!(claimed.is_none(), "changed_col={changed_col}");
+                assert!(!superseded, "changed_col={changed_col}");
+                assert!(!failed, "changed_col={changed_col}");
+            }
+            drop(store);
             fs::remove_dir_all(root).ok();
         }
     }
