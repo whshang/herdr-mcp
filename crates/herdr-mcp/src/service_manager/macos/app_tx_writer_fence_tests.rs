@@ -521,3 +521,72 @@ fn maintenance_litmus_successful_downgrade_preserves_postcommit_ack() {
 fn maintenance_litmus_failed_downgrade_restores_own_starting_bytes_and_ack() {
     downgrade_with_postcommit_ack(true)
 }
+
+#[test]
+fn quarantine_terminal_proof_committed_journal_pointer_split_still_reaps_without_relaunch() {
+    let s = seed_crashed_update("q-committed-pointer", AppBundleRenameStage::Committed, true);
+    let p = &s.env.paths;
+    let o = &s.fresh_ops;
+    let parent = app_transactions_dir(p);
+    let snap = parent.join(tx_snapshot_dir_name(&s.tx_id));
+    let ptr = fs::read(parent.join(ACTIVE_APP_TX_FILE)).unwrap();
+    o.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::TerminalBeforePointer);
+    let err = recover_unfinished_app_transaction_if_needed(p, &s.env.lease, o).unwrap_err();
+    assert!(err.contains("TerminalBeforePointer"), "{err}");
+    assert_eq!(
+        read_active_app_transaction(p).unwrap().unwrap().state,
+        AppTransactionState::Committed
+    );
+    assert_eq!(ptr, fs::read(parent.join(ACTIVE_APP_TX_FILE)).unwrap());
+    assert!(snap.exists());
+    let n = o.state.lock().unwrap().bootstrap_calls.len();
+    o.state.lock().unwrap().fail_at = None;
+    assert_eq!(
+        recover_unfinished_app_transaction_if_needed(p, &s.env.lease, o).unwrap(),
+        AppTxRecoveryOutcome::Clean
+    );
+    assert!(!snap.exists());
+    assert_eq!(n, o.state.lock().unwrap().bootstrap_calls.len());
+}
+
+#[test]
+fn quarantine_terminal_proof_owned_rollback_pointer_failure_and_terminal_gc_are_not_orphan_replay()
+{
+    let e = setup_active_app_env("q-rolledback-owned");
+    e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::RenameOldToBackup);
+    // Fail the same live coordinator's activation, then interrupt its in-process
+    // rollback after RolledBack is persisted and before the pointer write.
+    // Never ask a detached coordinator to manufacture this terminal state.
+    *e.ops.extra_inprocess_fault.lock().unwrap() = Some(AppTxFailurePoint::TerminalBeforePointer);
+    let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+    assert!(err.contains("TerminalBeforePointer"), "{err}");
+    let j = read_active_app_transaction(&e.paths).unwrap().unwrap();
+    assert_eq!(j.state, AppTransactionState::RolledBack);
+    assert!(!j.cutover_committed);
+    let parent = app_transactions_dir(&e.paths);
+    let snap = parent.join(tx_snapshot_dir_name(&j.transaction_id));
+    assert!(snap.is_dir());
+    let n = e.ops.state.lock().unwrap().bootstrap_calls.len();
+    let ledger = snapshot_ledger_bytes(&e.paths.config_dir);
+    e.ops.state.lock().unwrap().fail_at = None;
+    *e.ops.extra_inprocess_fault.lock().unwrap() = None;
+    set_terminal_sync_fault(
+        &e.ops,
+        AppTransactionKind::Update,
+        AppTransactionState::RolledBack,
+        &parent,
+    );
+    for _ in 0..2 {
+        let err =
+            recover_unfinished_app_transaction_if_needed(&e.paths, &e.lease, &e.ops).unwrap_err();
+        assert!(err.contains("injected cleanup fsync"), "{err}");
+        assert!(!snap.exists());
+    }
+    *e.ops.cleanup_sync_fault.lock().unwrap() = None;
+    assert_eq!(
+        recover_unfinished_app_transaction_if_needed(&e.paths, &e.lease, &e.ops).unwrap(),
+        AppTxRecoveryOutcome::Clean
+    );
+    assert_eq!(n, e.ops.state.lock().unwrap().bootstrap_calls.len());
+    assert!(ledger == snapshot_ledger_bytes(&e.paths.config_dir));
+}

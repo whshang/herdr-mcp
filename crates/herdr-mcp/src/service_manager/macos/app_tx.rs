@@ -3177,6 +3177,7 @@ mod tests {
     struct FakeAppTransactionOps {
         state: Mutex<FakeState>,
         fence_probe: Mutex<Option<FenceProbe>>,
+        extra_inprocess_fault: Mutex<Option<AppTxFailurePoint>>,
         cleanup_sync_fault: Mutex<Option<(AppTransactionKind, AppTransactionState, PathBuf)>>,
         preflight_probe: Mutex<Option<(&'static str, rusqlite::Connection)>>,
     }
@@ -3206,6 +3207,7 @@ mod tests {
                 cleanup_sync_fault: Mutex::new(None),
                 preflight_probe: Mutex::new(None),
                 fence_probe: Mutex::new(None),
+                extra_inprocess_fault: Mutex::new(None),
                 state: Mutex::new(FakeState {
                     expected_identity: identity.clone(),
                     signer_identity: identity,
@@ -3401,7 +3403,9 @@ mod tests {
                 );
                 p.reach("candidate", None, true);
             }
-            if self.state.lock().unwrap().fail_at == Some(point) {
+            if self.state.lock().unwrap().fail_at == Some(point)
+                || *self.extra_inprocess_fault.lock().unwrap() == Some(point)
+            {
                 return Err(format!("injected failure at {point:?}"));
             }
             Ok(())
