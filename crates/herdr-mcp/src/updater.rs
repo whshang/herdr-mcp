@@ -57,6 +57,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 
 mod release_plan;
+#[cfg(target_os = "macos")]
+mod legacy_pair;
 
 use release_plan::{
     DiscoveredRelease, MANIFEST_CACHE_MAX_AGE_SECS, ManifestSource, OlderReleasePolicy,

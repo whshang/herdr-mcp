@@ -1056,7 +1056,7 @@ fn select_release_tag(
     Ok(best.map(|(_, tag)| tag))
 }
 
-fn parse_release_plan(value: &Value, target: &str) -> Result<ReleasePlan, String> {
+pub(super) fn parse_release_plan(value: &Value, target: &str) -> Result<ReleasePlan, String> {
     if value.get("schema_version").and_then(Value::as_u64)
         != Some(release_trust::MANIFEST_SCHEMA_VERSION)
     {
