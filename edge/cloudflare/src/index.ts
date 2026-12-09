@@ -48,6 +48,7 @@ import { DeviceRegistryDO } from "./device-registry-do.js";
 import {
   authenticateDeviceCredential,
   authenticateDeviceCredentialForDirectSync,
+  consumeDeviceUpgradeBridge,
   consumePairingSession,
   createPairingSession,
   ensureLegacyDeviceRegistration,
@@ -1238,6 +1239,41 @@ export default {
         snapshot,
         public_keys: loaded.keyring.publicKeys,
       });
+    }
+
+    if (request.method === "POST" && url.pathname === "/devices/upgrade-bridge/consume") {
+      const deviceAuth = await authenticateStrictDevice(request, env);
+      if (!deviceAuth.ok) {
+        return noStoreJsonResponse({ ok: false, code: deviceAuth.code }, deviceAuth.status);
+      }
+      const parsed = await readBodyBounded(request, 4 * 1024);
+      if (!parsed.ok || !isRecord(parsed.value)) {
+        const code = parsed.ok ? "bad_request" : parsed.code;
+        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      }
+      const allowedKeys = new Set(["attempt_id", "instance", "epoch", "pair_digest", "phase"]);
+      for (const key of Object.keys(parsed.value)) {
+        if (!allowedKeys.has(key)) return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+      }
+      if (
+        typeof parsed.value.attempt_id !== "string"
+        || typeof parsed.value.instance !== "string"
+        || typeof parsed.value.epoch !== "number"
+        || typeof parsed.value.pair_digest !== "string"
+        || (parsed.value.phase !== undefined && parsed.value.phase !== "consume" && parsed.value.phase !== "complete")
+      ) {
+        return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
+      }
+      const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
+      const consumed = await consumeDeviceUpgradeBridge(registry, {
+        device_id: deviceAuth.device_id,
+        attempt_id: parsed.value.attempt_id,
+        instance: parsed.value.instance,
+        epoch: parsed.value.epoch,
+        pair_digest: parsed.value.pair_digest,
+        ...(parsed.value.phase !== undefined ? { phase: parsed.value.phase } : {}),
+      });
+      return noStoreJsonResponse(consumed.body, consumed.status);
     }
 
     // ---- /status/:workstationId — dev presence via DO.

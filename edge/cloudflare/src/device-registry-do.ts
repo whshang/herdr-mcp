@@ -43,6 +43,7 @@ const PAIRING_PREFIX = "pairing:";
 const CREDENTIAL_PREFIX = "credential:";
 const TAILNET_PREFIX = "tailnet:";
 const DIRECT_TOKEN_PREFIX = "dtok:";
+const UPGRADE_BRIDGE_CAS_PREFIX = "bridge_cas:";
 const DIRECT_REVOCATION_SEQ_KEY = "direct_revocation_seq";
 const DEFAULT_PAIRING_TTL_MS = 10 * 60 * 1000;
 const MIN_PAIRING_TTL_MS = 60 * 1000;
@@ -145,6 +146,18 @@ interface DirectTokenRecord {
   iat_ms: number;
   exp_ms: number;
   revoked_at_ms: number | null;
+}
+
+interface UpgradeBridgeCasRecord {
+  device_id: string;
+  instance: string;
+  attempt_id: string;
+  epoch: number;
+  pair_digest: string;
+  state: "granted" | "completed";
+  serial: number;
+  consumed_at_ms: number;
+  completed_at_ms: number | null;
 }
 
 function json(payload: unknown, status = 200): Response {
@@ -291,6 +304,9 @@ export class DeviceRegistryDO {
     }
     if (request.method === "GET" && url.pathname === "/internal/devices/direct-tokens/sync") {
       return this.syncDirectTokens(url);
+    }
+    if (request.method === "POST" && url.pathname === "/internal/devices/upgrade-bridge/consume") {
+      return this.consumeUpgradeBridge(request);
     }
 
     const match = /^\/internal\/devices\/([^/]+)$/.exec(url.pathname);
@@ -1281,6 +1297,250 @@ export class DeviceRegistryDO {
       },
     });
   }
+
+  private async consumeUpgradeBridge(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (!isRecord(body)) return json({ ok: false, code: "bad_request" }, 400);
+    const deviceId = typeof body.device_id === "string" ? normalizeDeviceId(body.device_id) : null;
+    if (deviceId === null || deviceId !== body.device_id) {
+      return json({ ok: false, code: "invalid_device_id" }, 400);
+    }
+    const attemptId = typeof body.attempt_id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(body.attempt_id)
+      ? body.attempt_id
+      : null;
+    const instance = typeof body.instance === "string" && /^[A-Za-z0-9._:/-]{1,128}$/.test(body.instance)
+      ? body.instance
+      : null;
+    const epoch = typeof body.epoch === "number" && Number.isSafeInteger(body.epoch) && body.epoch >= 1
+      ? body.epoch
+      : null;
+    const pairDigest = typeof body.pair_digest === "string" && /^[0-9a-f]{64}$/.test(body.pair_digest)
+      ? body.pair_digest
+      : null;
+    const phase = body.phase === undefined ? "consume" : body.phase;
+    if (
+      attemptId === null
+      || instance === null
+      || epoch === null
+      || pairDigest === null
+      || (phase !== "consume" && phase !== "complete")
+    ) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+
+    const storageKey = `${UPGRADE_BRIDGE_CAS_PREFIX}${deviceId}:${await sha256Hex(instance)}`;
+    const now = Date.now();
+    const outcome = await this.state.storage.transaction(async (tx) => {
+      const device = parseDeviceRecord(await tx.get<DeviceRecord>(DEVICE_PREFIX + deviceId));
+      if (!device) return { status: 404, payload: { ok: false, code: "device_not_found" } };
+      if (device.authorization === "revoked") return { status: 403, payload: { ok: false, code: "device_revoked" } };
+      if (device.authorization === "suspended") return { status: 403, payload: { ok: false, code: "device_suspended" } };
+      if (device.authorization !== "active") return { status: 403, payload: { ok: false, code: "device_unavailable" } };
+
+      const rawExisting = await tx.get<UpgradeBridgeCasRecord>(storageKey);
+      const existing = parseUpgradeBridgeCasRecord(rawExisting);
+      if (rawExisting !== undefined && existing === null) {
+        return { status: 409, payload: { ok: false, code: "upgrade_bridge_cas_corrupt" } };
+      }
+
+      if (phase === "consume") {
+        if (!existing || epoch > existing.epoch) {
+          const serial = (existing?.serial ?? 0) + 1;
+          const record: UpgradeBridgeCasRecord = {
+            device_id: deviceId,
+            instance,
+            attempt_id: attemptId,
+            epoch,
+            pair_digest: pairDigest,
+            state: "granted",
+            serial,
+            consumed_at_ms: now,
+            completed_at_ms: null,
+          };
+          await tx.put(storageKey, record);
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              outcome: "granted",
+              idempotent_replay: false,
+              serial,
+              attempt_id: attemptId,
+              instance,
+              epoch,
+              pair_digest: pairDigest,
+            },
+          };
+        }
+        if (epoch < existing.epoch) {
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              outcome: "stale",
+              code: "upgrade_bridge_stale",
+              current_epoch: existing.epoch,
+              instance,
+            },
+          };
+        }
+        if (
+          existing.state === "granted"
+          && existing.attempt_id === attemptId
+          && existing.pair_digest === pairDigest
+        ) {
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              outcome: "granted",
+              idempotent_replay: true,
+              serial: existing.serial,
+              attempt_id: attemptId,
+              instance,
+              epoch,
+              pair_digest: pairDigest,
+            },
+          };
+        }
+        return {
+          status: 409,
+          payload: {
+            ok: false,
+            outcome: "spent",
+            code: "upgrade_bridge_spent",
+            idempotent_replay: false,
+            serial: existing.serial,
+            attempt_id: existing.attempt_id,
+            instance,
+            epoch: existing.epoch,
+          },
+        };
+      }
+
+      // phase === "complete"
+      if (!existing) {
+        return {
+          status: 409,
+          payload: {
+            ok: false,
+            outcome: "stale",
+            code: "upgrade_bridge_stale",
+            current_epoch: 0,
+            instance,
+          },
+        };
+      }
+      if (epoch < existing.epoch) {
+        return {
+          status: 409,
+          payload: {
+            ok: false,
+            outcome: "stale",
+            code: "upgrade_bridge_stale",
+            current_epoch: existing.epoch,
+            instance,
+          },
+        };
+      }
+      if (
+        epoch === existing.epoch
+        && existing.attempt_id === attemptId
+        && existing.pair_digest === pairDigest
+      ) {
+        if (existing.state === "completed") {
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              outcome: "spent",
+              idempotent_replay: true,
+              serial: existing.serial,
+              attempt_id: attemptId,
+              instance,
+              epoch,
+              pair_digest: pairDigest,
+            },
+          };
+        }
+        const completed: UpgradeBridgeCasRecord = {
+          ...existing,
+          state: "completed",
+          completed_at_ms: now,
+        };
+        await tx.put(storageKey, completed);
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            outcome: "spent",
+            idempotent_replay: false,
+            serial: existing.serial,
+            attempt_id: attemptId,
+            instance,
+            epoch,
+            pair_digest: pairDigest,
+          },
+        };
+      }
+      return {
+        status: 409,
+        payload: {
+          ok: false,
+          outcome: "spent",
+          code: "upgrade_bridge_spent",
+          idempotent_replay: false,
+          serial: existing.serial,
+          attempt_id: existing.attempt_id,
+          instance,
+          epoch: existing.epoch,
+        },
+      };
+    });
+    return json(outcome.payload, outcome.status);
+  }
+}
+
+function parseUpgradeBridgeCasRecord(value: unknown): UpgradeBridgeCasRecord | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.device_id !== "string"
+    || normalizeDeviceId(value.device_id) !== value.device_id
+    || typeof value.instance !== "string"
+    || !/^[A-Za-z0-9._:/-]{1,128}$/.test(value.instance)
+    || typeof value.attempt_id !== "string"
+    || !/^[A-Za-z0-9._-]{1,128}$/.test(value.attempt_id)
+    || typeof value.epoch !== "number"
+    || !Number.isSafeInteger(value.epoch)
+    || value.epoch < 1
+    || typeof value.pair_digest !== "string"
+    || !/^[0-9a-f]{64}$/.test(value.pair_digest)
+    || (value.state !== "granted" && value.state !== "completed")
+    || typeof value.serial !== "number"
+    || !Number.isSafeInteger(value.serial)
+    || value.serial < 1
+    || typeof value.consumed_at_ms !== "number"
+    || !Number.isSafeInteger(value.consumed_at_ms)
+    || (value.completed_at_ms !== null && (typeof value.completed_at_ms !== "number" || !Number.isSafeInteger(value.completed_at_ms)))
+  ) {
+    return null;
+  }
+  return {
+    device_id: value.device_id,
+    instance: value.instance,
+    attempt_id: value.attempt_id,
+    epoch: value.epoch,
+    pair_digest: value.pair_digest,
+    state: value.state,
+    serial: value.serial,
+    consumed_at_ms: value.consumed_at_ms,
+    completed_at_ms: value.completed_at_ms,
+  };
 }
 
 function normalizeSeq(value: unknown): number {
