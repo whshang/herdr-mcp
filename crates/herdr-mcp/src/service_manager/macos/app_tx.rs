@@ -1038,6 +1038,65 @@ fn pointer_durably_admits_host(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppTxTerminalConsistency {
+    /// Terminal `Committed` with `cutover_committed == true`, `rename_stage == Committed`,
+    /// and durable `pointer.cutover_committed == true`.
+    CleanCommitted,
+    /// Terminal `RolledBack` with `cutover_committed == false`, `rename_stage == RestoredOld`,
+    /// and `!pointer.cutover_committed`.
+    CleanRolledBack,
+    /// Terminal `Committed` with `cutover_committed == true` and `rename_stage == Committed`,
+    /// but `active.json` has not yet durably synced `cutover_committed == true`.
+    CommittedPointerUnsynced,
+    /// Terminal `Committed` or `RolledBack` with contradictory `cutover_committed` flag.
+    ContradictoryCommitFlag,
+    /// Terminal `Committed` or `RolledBack` with contradictory `rename_stage`.
+    ContradictoryRenameStage,
+    /// Terminal `RolledBack` with a `cutover_committed == true` active pointer.
+    ContradictoryPointer,
+    /// Non-terminal state (`Staged`, `InProgress`, `RollingBack`, `RecoveryFailed`).
+    NonTerminal,
+}
+
+fn classify_app_tx_terminal_consistency(
+    snapshot: &ActiveAppTransactionSnapshot,
+) -> AppTxTerminalConsistency {
+    let journal = &snapshot.journal;
+    let pointer_committed = snapshot
+        .pointer
+        .as_ref()
+        .is_some_and(|ptr| ptr.cutover_committed);
+    match journal.state {
+        AppTransactionState::Committed => {
+            if !journal.cutover_committed {
+                AppTxTerminalConsistency::ContradictoryCommitFlag
+            } else if journal.app_bundle.rename_stage != AppBundleRenameStage::Committed {
+                AppTxTerminalConsistency::ContradictoryRenameStage
+            } else if pointer_committed {
+                AppTxTerminalConsistency::CleanCommitted
+            } else {
+                AppTxTerminalConsistency::CommittedPointerUnsynced
+            }
+        }
+        AppTransactionState::RolledBack => {
+            if journal.cutover_committed {
+                AppTxTerminalConsistency::ContradictoryCommitFlag
+            } else if pointer_committed {
+                AppTxTerminalConsistency::ContradictoryPointer
+            } else if journal.app_bundle.rename_stage != AppBundleRenameStage::RestoredOld {
+                AppTxTerminalConsistency::ContradictoryRenameStage
+            } else {
+                AppTxTerminalConsistency::CleanRolledBack
+            }
+        }
+        AppTransactionState::Staged
+        | AppTransactionState::InProgress
+        | AppTransactionState::RollingBack
+        | AppTransactionState::RecoveryFailed => AppTxTerminalConsistency::NonTerminal,
+    }
+}
+
 fn evaluate_host_tx_admission(
     snapshot: Option<&ActiveAppTransactionSnapshot>,
     config: &Path,
@@ -1069,8 +1128,9 @@ fn evaluate_host_tx_admission(
         }
     };
     let journal = &snapshot.journal;
-    match journal.state {
-        AppTransactionState::Committed if !journal.cutover_committed => {
+    let terminal_consistency = classify_app_tx_terminal_consistency(snapshot);
+    match terminal_consistency {
+        AppTxTerminalConsistency::ContradictoryCommitFlag => {
             return HostTxAdmission::Refuse(format_recovery_blocked_error(
                 "journal_corrupt",
                 Some(&journal.transaction_id),
@@ -1079,36 +1139,38 @@ fn evaluate_host_tx_admission(
                 RECOVERY_FAILED_NEXT_STEP,
             ));
         }
-        AppTransactionState::RolledBack if journal.cutover_committed => {
+        AppTxTerminalConsistency::ContradictoryPointer => {
             return HostTxAdmission::Refuse(format_recovery_blocked_error(
                 "journal_corrupt",
                 Some(&journal.transaction_id),
                 Some(journal.app_bundle.rename_stage),
-                "contradictory terminal state and cutover_committed flag",
+                "rolled-back transaction has cutover_committed pointer",
                 RECOVERY_FAILED_NEXT_STEP,
             ));
         }
-        AppTransactionState::RecoveryFailed => {
-            return HostTxAdmission::Refuse(format_recovery_blocked_error(
-                "recovery_failed",
-                Some(&journal.transaction_id),
-                Some(journal.app_bundle.rename_stage),
-                journal.detail.as_deref().unwrap_or("prior recovery failed"),
-                journal
-                    .next_step
-                    .as_deref()
-                    .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
-            ));
-        }
-        AppTransactionState::RolledBack => {
-            if journal.app_bundle.rename_stage == AppBundleRenameStage::RestoredOld
-                && is_expected_old_host(
-                    journal,
-                    self_pid,
-                    self_env_generation,
-                    expected_service_pid,
-                )
-            {
+        AppTxTerminalConsistency::ContradictoryRenameStage => match journal.state {
+            AppTransactionState::Committed => {
+                return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                    "journal_corrupt",
+                    Some(&journal.transaction_id),
+                    Some(journal.app_bundle.rename_stage),
+                    "cutover_committed set on non-committed journal state or stage",
+                    RECOVERY_FAILED_NEXT_STEP,
+                ));
+            }
+            AppTransactionState::RolledBack => {
+                return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                    "precommit_candidate_not_admitted",
+                    Some(&journal.transaction_id),
+                    Some(journal.app_bundle.rename_stage),
+                    "host does not match expected old generation or service PID after rollback",
+                    "leave the restored old host intact; do not admit an unauthorized host",
+                ));
+            }
+            _ => unreachable!(),
+        },
+        AppTxTerminalConsistency::CleanRolledBack => {
+            if is_expected_old_host(journal, self_pid, self_env_generation, expected_service_pid) {
                 return HostTxAdmission::AdmitOldHost;
             }
             return HostTxAdmission::Refuse(format_recovery_blocked_error(
@@ -1119,10 +1181,22 @@ fn evaluate_host_tx_admission(
                 "leave the restored old host intact; do not admit an unauthorized host",
             ));
         }
-        AppTransactionState::Committed
-        | AppTransactionState::Staged
-        | AppTransactionState::InProgress
-        | AppTransactionState::RollingBack => {}
+        AppTxTerminalConsistency::CleanCommitted
+        | AppTxTerminalConsistency::CommittedPointerUnsynced => {}
+        AppTxTerminalConsistency::NonTerminal => {
+            if journal.state == AppTransactionState::RecoveryFailed {
+                return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                    "recovery_failed",
+                    Some(&journal.transaction_id),
+                    Some(journal.app_bundle.rename_stage),
+                    journal.detail.as_deref().unwrap_or("prior recovery failed"),
+                    journal
+                        .next_step
+                        .as_deref()
+                        .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+                ));
+            }
+        }
     }
 
     if journal.cutover_committed {
@@ -1152,12 +1226,7 @@ fn evaluate_host_tx_admission(
             }
             return HostTxAdmission::NeedsPostCommitRecovery;
         }
-        if journal.state == AppTransactionState::Committed
-            && snapshot
-                .pointer
-                .as_ref()
-                .is_some_and(|ptr| ptr.cutover_committed)
-        {
+        if terminal_consistency == AppTxTerminalConsistency::CleanCommitted {
             if !other_mutator_holds_lock
                 || self_env_generation
                     .is_none_or(|gen_id| gen_id == journal.app_bundle.new_generation_id.as_str())
@@ -2026,79 +2095,63 @@ pub(crate) fn ensure_no_conflicting_app_transaction(config_dir: &Path) -> Result
     };
 
     let active = &snapshot.journal;
-    match active.state {
-        AppTransactionState::Committed if active.cutover_committed => {
-            if active.app_bundle.rename_stage != AppBundleRenameStage::Committed {
-                return Err(format_recovery_blocked_error(
-                    "journal_corrupt",
-                    Some(&active.transaction_id),
-                    Some(active.app_bundle.rename_stage),
-                    "committed transaction has non-committed rename stage",
-                    RECOVERY_FAILED_NEXT_STEP,
-                ));
-            }
-            if !snapshot
-                .pointer
-                .as_ref()
-                .is_some_and(|ptr| ptr.cutover_committed)
-            {
-                return Err(format_recovery_blocked_error(
-                    "unfinished_transaction",
-                    Some(&active.transaction_id),
-                    Some(active.app_bundle.rename_stage),
-                    "committed transaction pointer is not yet durably synced",
-                    "run 'herdr-mcp service restart' (or another service mutation) from an independent terminal to complete crash recovery",
-                ));
-            }
+    match classify_app_tx_terminal_consistency(&snapshot) {
+        AppTxTerminalConsistency::CleanCommitted | AppTxTerminalConsistency::CleanRolledBack => {
             Ok(())
         }
-        AppTransactionState::RolledBack if !active.cutover_committed => {
-            if snapshot
-                .pointer
-                .as_ref()
-                .is_some_and(|ptr| ptr.cutover_committed)
-            {
-                return Err(format_recovery_blocked_error(
-                    "journal_corrupt",
-                    Some(&active.transaction_id),
-                    Some(active.app_bundle.rename_stage),
-                    "rolled-back transaction has cutover_committed pointer",
-                    RECOVERY_FAILED_NEXT_STEP,
-                ));
-            }
-            Ok(())
-        }
-        AppTransactionState::Committed | AppTransactionState::RolledBack => {
-            Err(format_recovery_blocked_error(
-                "journal_corrupt",
-                Some(&active.transaction_id),
-                Some(active.app_bundle.rename_stage),
-                "contradictory terminal transaction state and cutover_committed flag",
-                RECOVERY_FAILED_NEXT_STEP,
-            ))
-        }
-        AppTransactionState::RecoveryFailed => Err(format_recovery_blocked_error(
-            "recovery_failed",
-            Some(&active.transaction_id),
-            Some(active.app_bundle.rename_stage),
-            active.detail.as_deref().unwrap_or("prior recovery failed"),
-            active
-                .next_step
-                .as_deref()
-                .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
-        )),
-        AppTransactionState::Staged
-        | AppTransactionState::InProgress
-        | AppTransactionState::RollingBack => Err(format_recovery_blocked_error(
+        AppTxTerminalConsistency::CommittedPointerUnsynced => Err(format_recovery_blocked_error(
             "unfinished_transaction",
             Some(&active.transaction_id),
             Some(active.app_bundle.rename_stage),
-            active
-                .detail
-                .as_deref()
-                .unwrap_or("unfinished app bundle transaction on disk"),
+            "committed transaction pointer is not yet durably synced",
             "run 'herdr-mcp service restart' (or another service mutation) from an independent terminal to complete crash recovery",
         )),
+        AppTxTerminalConsistency::ContradictoryCommitFlag => Err(format_recovery_blocked_error(
+            "journal_corrupt",
+            Some(&active.transaction_id),
+            Some(active.app_bundle.rename_stage),
+            "contradictory terminal transaction state and cutover_committed flag",
+            RECOVERY_FAILED_NEXT_STEP,
+        )),
+        AppTxTerminalConsistency::ContradictoryRenameStage => Err(format_recovery_blocked_error(
+            "journal_corrupt",
+            Some(&active.transaction_id),
+            Some(active.app_bundle.rename_stage),
+            "contradictory terminal transaction state and rename stage",
+            RECOVERY_FAILED_NEXT_STEP,
+        )),
+        AppTxTerminalConsistency::ContradictoryPointer => Err(format_recovery_blocked_error(
+            "journal_corrupt",
+            Some(&active.transaction_id),
+            Some(active.app_bundle.rename_stage),
+            "rolled-back transaction has cutover_committed pointer",
+            RECOVERY_FAILED_NEXT_STEP,
+        )),
+        AppTxTerminalConsistency::NonTerminal => match active.state {
+            AppTransactionState::RecoveryFailed => Err(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&active.transaction_id),
+                Some(active.app_bundle.rename_stage),
+                active.detail.as_deref().unwrap_or("prior recovery failed"),
+                active
+                    .next_step
+                    .as_deref()
+                    .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+            )),
+            AppTransactionState::Staged
+            | AppTransactionState::InProgress
+            | AppTransactionState::RollingBack => Err(format_recovery_blocked_error(
+                "unfinished_transaction",
+                Some(&active.transaction_id),
+                Some(active.app_bundle.rename_stage),
+                active
+                    .detail
+                    .as_deref()
+                    .unwrap_or("unfinished app bundle transaction on disk"),
+                "run 'herdr-mcp service restart' (or another service mutation) from an independent terminal to complete crash recovery",
+            )),
+            AppTransactionState::Committed | AppTransactionState::RolledBack => unreachable!(),
+        },
     }
 }
 
@@ -8342,6 +8395,415 @@ mod tests {
             symlink(&real_rt, cfg_sym_rt.join("runtime")).unwrap();
             assert!(ensure_no_conflicting_app_transaction(&cfg_sym_rt).is_err());
             let _ = fs::remove_dir_all(&cfg_sym_rt);
+        }
+    }
+
+    #[test]
+    fn rolled_back_wrong_rename_stage_refused_by_both_host_admission_and_bridge() {
+        let cfg = isolated_root("rolledback-wrong-stage-drift");
+        let tx_dir = cfg.join("runtime").join(APP_TRANSACTIONS_DIR);
+        fs::create_dir_all(&tx_dir).unwrap();
+        let old_gen = "rust-bbbbbbbbbbbbbbbb";
+        let tx_id = "aptx-1700000000-3001";
+        let journal = AppTransactionJournal {
+            schema_version: APP_METADATA_SCHEMA_VERSION,
+            transaction_id: tx_id.to_owned(),
+            kind: AppTransactionKind::Update,
+            state: AppTransactionState::RolledBack,
+            cutover_committed: false,
+            from_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+            to_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+            app_bundle: AppBundleJournalState {
+                app_path: "/tmp/Herdr MCP.app".to_owned(),
+                staging_path: None,
+                backup_path: None,
+                old_bundle_sha256: None,
+                new_bundle_sha256: "a".repeat(64),
+                old_generation_id: Some(old_gen.to_owned()),
+                new_generation_id: "rust-aaaaaaaaaaaaaaaa".to_owned(),
+                signing_certificate_fingerprint: "b".repeat(64),
+                signing_designated_requirement: "identifier \"dev.herdr.mcp\"".to_owned(),
+                rename_stage: AppBundleRenameStage::Bootstrapped,
+                previous_owner_pid: None,
+                new_owner_pid: None,
+                owner_launch_id: None,
+            },
+            recovery: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            detail: None,
+            next_step: None,
+        };
+        let jfile = app_tx_journal_filename(tx_id);
+        fs::write(
+            tx_dir.join(&jfile),
+            serde_json::to_vec_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+        let ptr = ActiveAppTransactionPointer {
+            schema_version: APP_METADATA_SCHEMA_VERSION,
+            transaction_id: tx_id.to_owned(),
+            journal_file: jfile,
+            cutover_committed: false,
+            committed_owner_pid: None,
+        };
+        fs::write(
+            tx_dir.join(ACTIVE_APP_TX_FILE),
+            serde_json::to_vec_pretty(&ptr).unwrap(),
+        )
+        .unwrap();
+
+        let snapshot = read_active_app_transaction_snapshot_in(&tx_dir)
+            .unwrap()
+            .unwrap();
+        let admission = evaluate_host_tx_admission(
+            Some(&snapshot),
+            &cfg,
+            42,
+            Some(old_gen),
+            Some(42),
+            HostAdmissionContext::UnderOwnLease,
+        );
+        assert!(
+            matches!(admission, HostTxAdmission::Refuse(_)),
+            "expected host admission refusal, got {admission:?}"
+        );
+
+        let err = ensure_no_conflicting_app_transaction(&cfg).unwrap_err();
+        assert!(
+            err.contains("status=journal_corrupt"),
+            "expected status=journal_corrupt, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn host_admission_and_bridge_agree_on_terminal_consistency_table() {
+        struct Case(
+            &'static str,
+            AppTransactionState,
+            bool,
+            AppBundleRenameStage,
+            Option<bool>,
+            bool,
+        );
+        let old_gen = "rust-bbbbbbbbbbbbbbbb";
+        let new_gen = "rust-aaaaaaaaaaaaaaaa";
+        let cases = [
+            // Clean terminals
+            Case(
+                "clean_committed",
+                AppTransactionState::Committed,
+                true,
+                AppBundleRenameStage::Committed,
+                Some(true),
+                true,
+            ),
+            Case(
+                "clean_rolled_back",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::RestoredOld,
+                Some(false),
+                true,
+            ),
+            // Committed non-clean
+            Case(
+                "committed_unsynced_pointer",
+                AppTransactionState::Committed,
+                true,
+                AppBundleRenameStage::Committed,
+                Some(false),
+                false,
+            ),
+            Case(
+                "committed_contradictory_flag",
+                AppTransactionState::Committed,
+                false,
+                AppBundleRenameStage::Committed,
+                Some(false),
+                false,
+            ),
+            Case(
+                "committed_contradictory_flag_and_stage",
+                AppTransactionState::Committed,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                Some(false),
+                false,
+            ),
+            Case(
+                "committed_contradictory_stage_bootstrapped",
+                AppTransactionState::Committed,
+                true,
+                AppBundleRenameStage::Bootstrapped,
+                Some(true),
+                false,
+            ),
+            Case(
+                "committed_contradictory_stage_restored_old",
+                AppTransactionState::Committed,
+                true,
+                AppBundleRenameStage::RestoredOld,
+                Some(true),
+                false,
+            ),
+            Case(
+                "committed_contradictory_stage_unsynced_pointer",
+                AppTransactionState::Committed,
+                true,
+                AppBundleRenameStage::Bootstrapped,
+                Some(false),
+                false,
+            ),
+            // RolledBack non-clean
+            Case(
+                "rolled_back_bootstrapped_drift",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                Some(false),
+                false,
+            ),
+            Case(
+                "rolled_back_committed_stage",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::Committed,
+                Some(false),
+                false,
+            ),
+            Case(
+                "rolled_back_staged_stage",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::Staged,
+                Some(false),
+                false,
+            ),
+            Case(
+                "rolled_back_contradictory_flag_ptr_true",
+                AppTransactionState::RolledBack,
+                true,
+                AppBundleRenameStage::RestoredOld,
+                Some(true),
+                false,
+            ),
+            Case(
+                "rolled_back_contradictory_flag_ptr_false",
+                AppTransactionState::RolledBack,
+                true,
+                AppBundleRenameStage::RestoredOld,
+                Some(false),
+                false,
+            ),
+            Case(
+                "rolled_back_contradictory_flag_and_stage",
+                AppTransactionState::RolledBack,
+                true,
+                AppBundleRenameStage::Bootstrapped,
+                Some(false),
+                false,
+            ),
+            Case(
+                "rolled_back_contradictory_pointer",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::RestoredOld,
+                Some(true),
+                false,
+            ),
+            Case(
+                "rolled_back_contradictory_pointer_and_stage",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                Some(true),
+                false,
+            ),
+            // Non-terminal pointered & pointer-less
+            Case(
+                "staged_pointered",
+                AppTransactionState::Staged,
+                false,
+                AppBundleRenameStage::Staged,
+                Some(false),
+                false,
+            ),
+            Case(
+                "in_progress_precommit_pointered",
+                AppTransactionState::InProgress,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                Some(false),
+                false,
+            ),
+            Case(
+                "in_progress_postcommit_pointered",
+                AppTransactionState::InProgress,
+                true,
+                AppBundleRenameStage::Committed,
+                Some(true),
+                false,
+            ),
+            Case(
+                "rolling_back_pointered",
+                AppTransactionState::RollingBack,
+                false,
+                AppBundleRenameStage::OldMovedToBackup,
+                Some(false),
+                false,
+            ),
+            Case(
+                "recovery_failed_ptr_false",
+                AppTransactionState::RecoveryFailed,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                Some(false),
+                false,
+            ),
+            Case(
+                "recovery_failed_ptr_true",
+                AppTransactionState::RecoveryFailed,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                Some(true),
+                false,
+            ),
+            Case(
+                "in_progress_pointerless",
+                AppTransactionState::InProgress,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                None,
+                false,
+            ),
+            Case(
+                "recovery_failed_pointerless",
+                AppTransactionState::RecoveryFailed,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+                None,
+                false,
+            ),
+            Case(
+                "committed_contradictory_pointerless",
+                AppTransactionState::Committed,
+                false,
+                AppBundleRenameStage::Committed,
+                None,
+                false,
+            ),
+            Case(
+                "rolled_back_contradictory_pointerless",
+                AppTransactionState::RolledBack,
+                true,
+                AppBundleRenameStage::RestoredOld,
+                None,
+                false,
+            ),
+        ];
+
+        for (
+            idx,
+            Case(label, state, cutover_committed, rename_stage, pointer_cutover, expected_clean),
+        ) in cases.into_iter().enumerate()
+        {
+            let cfg = isolated_root(&format!("terminal-table-{idx}"));
+            let tx_dir = cfg.join("runtime").join(APP_TRANSACTIONS_DIR);
+            fs::create_dir_all(&tx_dir).unwrap();
+            let tx_id = format!("aptx-1700000000-4{idx:03}");
+            let jfile = app_tx_journal_filename(&tx_id);
+            let journal = AppTransactionJournal {
+                schema_version: APP_METADATA_SCHEMA_VERSION,
+                transaction_id: tx_id.clone(),
+                kind: AppTransactionKind::Update,
+                state,
+                cutover_committed,
+                from_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+                to_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+                app_bundle: AppBundleJournalState {
+                    app_path: "/tmp/Herdr MCP.app".to_owned(),
+                    staging_path: None,
+                    backup_path: None,
+                    old_bundle_sha256: None,
+                    new_bundle_sha256: "a".repeat(64),
+                    old_generation_id: Some(old_gen.to_owned()),
+                    new_generation_id: new_gen.to_owned(),
+                    signing_certificate_fingerprint: "b".repeat(64),
+                    signing_designated_requirement: "identifier \"dev.herdr.mcp\"".to_owned(),
+                    rename_stage,
+                    previous_owner_pid: None,
+                    new_owner_pid: None,
+                    owner_launch_id: None,
+                },
+                recovery: None,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+                detail: None,
+                next_step: None,
+            };
+            fs::write(
+                tx_dir.join(&jfile),
+                serde_json::to_vec_pretty(&journal).unwrap(),
+            )
+            .unwrap();
+            if let Some(ptr_committed) = pointer_cutover {
+                let ptr = ActiveAppTransactionPointer {
+                    schema_version: APP_METADATA_SCHEMA_VERSION,
+                    transaction_id: tx_id,
+                    journal_file: jfile,
+                    cutover_committed: ptr_committed,
+                    committed_owner_pid: None,
+                };
+                fs::write(
+                    tx_dir.join(ACTIVE_APP_TX_FILE),
+                    serde_json::to_vec_pretty(&ptr).unwrap(),
+                )
+                .unwrap();
+            }
+
+            let snapshot = read_active_app_transaction_snapshot_in(&tx_dir).unwrap();
+            let host_gen = if state == AppTransactionState::RolledBack {
+                old_gen
+            } else {
+                new_gen
+            };
+            let bridge_clean = ensure_no_conflicting_app_transaction(&cfg).is_ok();
+            assert_eq!(
+                bridge_clean, expected_clean,
+                "bridge cleanliness mismatch for row {label}"
+            );
+
+            for context in [
+                HostAdmissionContext::Preflight,
+                HostAdmissionContext::UnderOwnLease,
+            ] {
+                let admission = evaluate_host_tx_admission(
+                    snapshot.as_ref(),
+                    &cfg,
+                    42,
+                    Some(host_gen),
+                    Some(42),
+                    context,
+                );
+                let host_clean = matches!(
+                    admission,
+                    HostTxAdmission::NoActiveTransaction
+                        | HostTxAdmission::AdmitTerminalCommitted
+                        | HostTxAdmission::AdmitOldHost
+                );
+                assert_eq!(
+                    host_clean, expected_clean,
+                    "host admission cleanliness mismatch for row {label} ({context:?}): {admission:?}"
+                );
+                assert_eq!(
+                    host_clean, bridge_clean,
+                    "host admission vs bridge mismatch for row {label} ({context:?}): admission={admission:?}"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&cfg);
         }
     }
 }
