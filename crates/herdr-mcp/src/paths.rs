@@ -12,6 +12,11 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
+    /// Shared default used by standalone candidate HTTP, CLI and Core writers.
+    pub(crate) fn default_candidate_state_dir(&self) -> PathBuf {
+        self.dev_state_dir.join("candidate")
+    }
+
     pub fn discover() -> Result<Self, String> {
         let home = home_dir().ok_or_else(|| "cannot determine user home directory".to_owned())?;
         let instance = InstanceId::discover()?;

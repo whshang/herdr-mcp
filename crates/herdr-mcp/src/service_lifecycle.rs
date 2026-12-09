@@ -213,15 +213,14 @@ fn install_before_mutation(
     };
     #[cfg(not(target_os = "macos"))]
     let explicit: Option<std::path::PathBuf> = None;
+    if let Some(payload) = explicit {
+        return payload_before_mutation(adopt_node, &payload, observe);
+    }
     observe(
         service_manager::lifecycle_probe::LifecycleRequest::DirectInstall {
-            override_payload: explicit.as_deref(),
+            override_payload: None,
         },
     )?;
-    #[cfg(target_os = "macos")]
-    if let Some(payload) = explicit {
-        return run_install_from_payload(adopt_node, Path::new(&payload));
-    }
 
     let herdr_plan = ensure_install_config_and_plan()?;
     if herdr_plan.prepare_herdr_cli {
@@ -320,6 +319,19 @@ pub(crate) fn run_install_from_payload(
     adopt_node: bool,
     payload_binary: &Path,
 ) -> Result<ExitCode, String> {
+    payload_before_mutation(adopt_node, payload_binary, |_| Ok(()))
+}
+
+fn payload_before_mutation(
+    adopt_node: bool,
+    payload_binary: &Path,
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    observe(
+        service_manager::lifecycle_probe::LifecycleRequest::DirectInstall {
+            override_payload: Some(payload_binary),
+        },
+    )?;
     refuse_sidecar_mutation_inside_managed_exec()?;
     #[cfg(target_os = "macos")]
     if let Some(code) = maybe_delegate_ssh_service_mutation_to_gui_domain(
@@ -2005,6 +2017,7 @@ fn lifecycle_intent_real_worker_install_rollback_stop_before_any_mutation() {
             &instance,
             Path::new("/usr/bin/true"),
             None,
+            &root.join("standalone-candidate"),
         )
     };
     let stop = || Err("read-only probe finished".to_owned());
@@ -2038,4 +2051,24 @@ fn lifecycle_intent_real_worker_install_rollback_stop_before_any_mutation() {
     );
     std::fs::remove_dir(root.join("home")).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn lifecycle_public_resolved_payload_seam_stops_before_delegation() {
+    use service_manager::lifecycle_probe::LifecycleRequest as R;
+    let p = Path::new("/unresolved/deliberately-absent-payload");
+    let mut n = 0;
+    let err = payload_before_mutation(false, p, |r| {
+        n += 1;
+        assert_eq!(
+            r,
+            R::DirectInstall {
+                override_payload: Some(p)
+            }
+        );
+        Err("stop before GUI or lock".into())
+    })
+    .unwrap_err();
+    assert_eq!(err, "stop before GUI or lock");
+    assert_eq!(n, 1);
 }

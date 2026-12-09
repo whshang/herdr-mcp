@@ -1015,7 +1015,7 @@ impl HmLocalCoreContext {
             return Ok(PathBuf::from(dir));
         }
         let paths = RuntimePaths::discover()?;
-        Ok(paths.dev_state_dir.join("candidate"))
+        Ok(paths.default_candidate_state_dir())
     }
 
     pub(crate) fn open_state_store(&self) -> Result<StateStore, String> {

@@ -6667,6 +6667,7 @@ pub(super) fn project_lifecycle(
     instance: &InstanceId,
     executable: &Path,
     caller_state: Option<&Path>,
+    default_candidate: &Path,
 ) -> super::lifecycle_probe::LifecycleIntent {
     let p = ServicePaths::for_values(
         instance.clone(),
@@ -6676,5 +6677,5 @@ pub(super) fn project_lifecycle(
         executable.into(),
         config.join("herdr.sock"),
     );
-    app_tx::lifecycle_intent::project_with_root(&p, req, caller_state)
+    app_tx::lifecycle_intent::project_with_roots(&p, req, caller_state, default_candidate)
 }

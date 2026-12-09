@@ -113,28 +113,47 @@ pub(in crate::service_manager) fn project_in(p: &ServicePaths, request: R<'_>) -
     project_with_root(p, request, None)
 }
 
+#[cfg(test)]
 pub(in crate::service_manager) fn project_with_root(
     p: &ServicePaths,
     request: R<'_>,
     caller_state: Option<&Path>,
 ) -> I {
-    match project(p, request, caller_state) {
+    project_with_roots(
+        p,
+        request,
+        caller_state,
+        &p.config_dir.join("standalone-fixture"),
+    )
+}
+
+pub(in crate::service_manager) fn project_with_roots(
+    p: &ServicePaths,
+    request: R<'_>,
+    caller_state: Option<&Path>,
+    default_candidate: &Path,
+) -> I {
+    match project(p, request, caller_state, default_candidate) {
         Ok(intent) => intent,
         Err(why) => I::Unknown(why),
     }
 }
 
-fn inspect_other_root(root: &Path, lifecycle_root: &Path) -> Result<(), &'static str> {
-    if root == lifecycle_root {
-        return Ok(());
-    }
+fn other_root_has_ledger(root: &Path) -> Result<bool, &'static str> {
     let mut present = false;
     for name in STATE_LEDGER_FILES {
         let p = root.join(name);
         real_ancestors(&p)?;
         present |= exists(&p)?;
     }
-    Err(if present {
+    Ok(present)
+}
+
+fn inspect_other_root(root: &Path, lifecycle_root: &Path) -> Result<(), &'static str> {
+    if root == lifecycle_root {
+        return Ok(());
+    }
+    Err(if other_root_has_ledger(root)? {
         "another_state_root_contains_ledger_or_sidecar"
     } else {
         "distinct_state_root_not_bound"
@@ -161,7 +180,12 @@ fn has_app_tx_sibling(dir: &Path) -> Result<bool, &'static str> {
     Ok(false)
 }
 
-fn project(p: &ServicePaths, req: R<'_>, caller_state: Option<&Path>) -> Result<I, &'static str> {
+fn project(
+    p: &ServicePaths,
+    req: R<'_>,
+    caller_state: Option<&Path>,
+    default_candidate: &Path,
+) -> Result<I, &'static str> {
     if req == R::ObserveOnly {
         return Ok(I::NoTransition(N::ObserveOnly));
     }
@@ -174,8 +198,14 @@ fn project(p: &ServicePaths, req: R<'_>, caller_state: Option<&Path>) -> Result<
     ] {
         real_ancestors(path)?;
     }
+    if default_candidate != p.config_dir && other_root_has_ledger(default_candidate)? {
+        return Err("standalone_candidate_contains_ledger_or_sidecar");
+    }
     if let Some(alt) = caller_state {
         inspect_other_root(alt, &p.config_dir)?;
+    }
+    if matches!(req, R::Pending(_)) {
+        return Err("public_target_not_yet_resolved");
     }
     let plist_bytes = read_optional_bounded(&p.plist, 256 * 1024).map_err(|_| "invalid_plist")?;
     if let Some(bytes) = plist_bytes.as_deref() {

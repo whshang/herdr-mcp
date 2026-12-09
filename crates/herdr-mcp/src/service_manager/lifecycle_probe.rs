@@ -3,11 +3,53 @@ use std::path::Path;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum LifecycleRequest<'a> {
+    Pending(PendingOperation),
     Worker { job_id: &'a str },
     DirectInstall { override_payload: Option<&'a Path> },
     DirectRollback,
     CleanupOnly,
     ObserveOnly,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum PendingOperation {
+    UpdateApply,
+    AutoUpdate,
+    MajorApply,
+    MajorRollback,
+    ArchiveMajorBackup,
+    RepairUpdateStore,
+    DevRollback,
+    DevSync,
+    ServiceInstall,
+    HostMigrate,
+}
+
+impl<'a> LifecycleRequest<'a> {
+    // The argv shape identifies the operation, not the resolved update manifest,
+    // pinned rollback payload, durable worker job, or maintenance authority.
+    pub(crate) fn from_public(cmd: &'a crate::cli::Command) -> Option<Self> {
+        use crate::cli::{
+            Command as C, DevCommand as D, HostCommand as H, ServiceCommand as S,
+            UpdateCommand as U,
+        };
+        use PendingOperation as P;
+        Some(match cmd {
+            C::Update(U::Apply { .. }) => Self::Pending(P::UpdateApply),
+            C::Update(U::Auto) => Self::Pending(P::AutoUpdate),
+            C::Update(U::MajorApply) => Self::Pending(P::MajorApply),
+            C::Update(U::MajorRollback) => Self::Pending(P::MajorRollback),
+            C::Update(U::CleanupMajorBackup { .. }) => Self::Pending(P::ArchiveMajorBackup),
+            C::Update(U::Repair) => Self::Pending(P::RepairUpdateStore),
+            C::Update(U::Worker { job_id }) => Self::Worker { job_id },
+            C::Dev(D::Rollback) => Self::Pending(P::DevRollback),
+            C::Dev(D::Sync { dry_run: false, .. }) => Self::Pending(P::DevSync),
+            C::Host(H::Migrate { execute: true, .. }) => Self::Pending(P::HostMigrate),
+            C::Service(S::Install { .. }) => Self::Pending(P::ServiceInstall),
+            C::Service(S::Rollback) => Self::DirectRollback,
+            _ => return None, // Unmapped is not a safety classification.
+        })
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -54,6 +96,7 @@ impl LifecycleRequest<'_> {
             &paths.instance,
             &exe,
             state.as_deref(),
+            &paths.default_candidate_state_dir(),
         )
     }
 
@@ -64,7 +107,16 @@ impl LifecycleRequest<'_> {
         instance: &crate::instance::InstanceId,
         executable: &Path,
         caller_state: Option<&Path>,
+        default_candidate: &Path,
     ) -> LifecycleIntent {
-        super::macos::project_lifecycle(self, home, config, instance, executable, caller_state)
+        super::macos::project_lifecycle(
+            self,
+            home,
+            config,
+            instance,
+            executable,
+            caller_state,
+            default_candidate,
+        )
     }
 }

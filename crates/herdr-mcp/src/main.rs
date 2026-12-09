@@ -190,10 +190,22 @@ fn run() -> Result<ExitCode, String> {
             .collect::<Vec<_>>();
         return Ok(hm::run(&hm_args, std::io::stdout().is_terminal()));
     }
-    let parsed = cli::parse(std::env::args().skip(1))?;
+    run_public_argv(std::env::args().skip(1), |_| Ok(()))
+}
+
+fn run_public_argv(
+    argv: impl IntoIterator<Item = String>,
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    let parsed = cli::parse(argv)?;
     if let Some(name) = parsed.instance.as_deref() {
         // SSOT for path/label/port discovery in this process.
         unsafe { std::env::set_var("HERDR_MCP_INSTANCE", name) };
+    }
+    if let Some(request) =
+        service_manager::lifecycle_probe::LifecycleRequest::from_public(&parsed.command)
+    {
+        observe(request)?;
     }
     let language = locale::resolve(parsed.lang);
     match parsed.command {
@@ -694,5 +706,209 @@ mod broken_pipe_tests {
         let ordinary = "ordinary panic".to_owned();
         assert!(panic_payload_is_broken_pipe(&broken));
         assert!(!panic_payload_is_broken_pipe(&ordinary));
+    }
+}
+#[cfg(all(test, target_os = "macos"))]
+fn lifecycle_test_home(tag: &str) -> std::path::PathBuf {
+    let h = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    assert_eq!(h.parent(), Some(tmp.as_path()));
+    assert!(
+        h.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("h3-public-{tag}-"))
+    );
+    assert_eq!(std::fs::canonicalize(&h).unwrap(), h);
+    assert_eq!(
+        std::env::var_os("HERDR_MCP_CONFIG_DIR").as_deref(),
+        Some(h.join("primary").as_os_str())
+    );
+    assert!(std::env::var_os("HERDR_MCP_STATE_DIR").is_none());
+    h
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn lifecycle_public_child(test: &str, tag: &str, redirect: bool, material: &str) {
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "h3-public-{tag}-{}-{}-{material}",
+            std::process::id(),
+            redirect
+        ));
+    assert!(!root.exists());
+    std::fs::create_dir(&root).unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture"])
+        .env("H3_PUBLIC_CASE", material)
+        .env("HOME", &root)
+        .env("HERDR_MCP_CONFIG_DIR", root.join("primary"))
+        .env_remove("HERDR_MCP_STATE_DIR")
+        .env_remove("HERDR_MCP_INSTANCE")
+        .env(
+            "HERDR_MCP_GUI_WORKER_RESULT_FILE",
+            root.join("gui-result.json"),
+        )
+        .env("HERDR_MCP_EXEC_ID", "test-no-service")
+        .env("HERDR_MCP_GENERATION_TRIGGER", "original-attribution")
+        .env_remove("HERDR_MCP_DEV_STATE_DIR");
+    if redirect {
+        cmd.env("HERDR_MCP_DEV_STATE_DIR", root.join("redirected-devstate"));
+    }
+    let result = cmd.output().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "child filter must run the real named test"
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn lifecycle_public_parent_default_candidate_existing_ledger_is_not_fresh() {
+    use service_manager::lifecycle_probe::{LifecycleIntent as I, LifecycleRequest as R};
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(case) = std::env::var("H3_PUBLIC_CASE") else {
+        for redirected in [false, true] {
+            for material in ["state.db", "state.db-wal", "fresh"] {
+                lifecycle_public_child(
+                    "lifecycle_public_parent_default_candidate_existing_ledger_is_not_fresh",
+                    "candidate",
+                    redirected,
+                    material,
+                );
+            }
+        }
+        return;
+    };
+    let home = lifecycle_test_home("candidate");
+    let source = std::env::var_os("HERDR_MCP_DEV_STATE_DIR").map(std::path::PathBuf::from);
+    assert!(
+        source
+            .as_ref()
+            .is_none_or(|s| s == &home.join("redirected-devstate"))
+    );
+    let alt = source
+        .unwrap_or_else(|| home.join(".config/herdr-mcp-dev"))
+        .join("candidate");
+    assert!(["state.db", "state.db-wal", "fresh"].contains(&case.as_str()));
+    let file = alt.join(&case);
+    if case != "fresh" {
+        std::fs::create_dir_all(&alt).unwrap();
+        std::fs::write(&file, b"standalone candidate bytes").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let observed = R::DirectInstall {
+        override_payload: Some(std::path::Path::new("/usr/bin/true")),
+    }
+    .project();
+    if case == "fresh" {
+        assert!(matches!(observed, I::FreshOnDisk { .. }), "{observed:?}");
+        assert!(!alt.exists());
+    } else {
+        assert_eq!(
+            observed,
+            I::Unknown("standalone_candidate_contains_ledger_or_sidecar")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"standalone candidate bytes");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let names: Vec<_> = std::fs::read_dir(alt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(case)]);
+    }
+    assert!(!home.join("primary").exists());
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn lifecycle_public_update_apply_and_dev_rollback_stop_before_public_dispatch() {
+    use service_manager::lifecycle_probe::{
+        LifecycleIntent as I, LifecycleRequest as R, PendingOperation as P,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("H3_PUBLIC_CASE").is_none() {
+        for receipts in ["none", "existing"] {
+            lifecycle_public_child(
+                "lifecycle_public_update_apply_and_dev_rollback_stop_before_public_dispatch",
+                "argv",
+                false,
+                receipts,
+            );
+        }
+        return;
+    }
+    let home = lifecycle_test_home("argv");
+    let config = home.join("primary");
+    std::fs::create_dir_all(config.join("update")).unwrap();
+    std::fs::create_dir(config.join("qualification")).unwrap();
+    // Independent tripwire: never attempt a download if the public observer regresses.
+    std::fs::write(
+        config.join("qualification/lock.json"),
+        b"invalid qualification sentinel",
+    )
+    .unwrap();
+    let receipts = std::env::var("H3_PUBLIC_CASE").unwrap();
+    assert!(["none", "existing"].contains(&receipts.as_str()));
+    let jobs = config.join("update/jobs");
+    let gui = home.join("gui-result.json");
+    let staged = jobs.join("previous-job/payload");
+    let mut files = vec![config.join("state.db"), config.join("update/state.db")];
+    if receipts == "existing" {
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        files.extend([staged.clone(), gui.clone()]);
+    }
+    for file in &files {
+        std::fs::write(file, b"untouched fixture bytes").unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    for (argv, kind) in [
+        (&["update", "apply", "--force"][..], P::UpdateApply),
+        (&["dev", "rollback"][..], P::DevRollback),
+    ] {
+        let mut seen = 0;
+        let result = run_public_argv(argv.iter().map(|s| s.to_string()), |r| {
+            seen += 1;
+            assert_eq!(r, R::Pending(kind));
+            assert_eq!(r.project(), I::Unknown("public_target_not_yet_resolved"));
+            Err("stopped by read-only observer".to_owned())
+        });
+        assert_eq!(result.unwrap_err(), "stopped by read-only observer");
+        assert_eq!(seen, 1);
+        assert_eq!(
+            std::env::var("HERDR_MCP_GENERATION_TRIGGER").unwrap(),
+            "original-attribution"
+        );
+        for file in &files {
+            assert_eq!(std::fs::read(file).unwrap(), b"untouched fixture bytes");
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(!std::path::PathBuf::from(format!("{}{suffix}", file.display())).exists());
+            }
+        }
+        if receipts == "existing" {
+            let entries: Vec<_> = std::fs::read_dir(&jobs)
+                .unwrap()
+                .map(|x| x.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, vec![std::ffi::OsString::from("previous-job")]);
+        } else {
+            assert!(!jobs.exists() && !gui.exists());
+        }
+        assert!(!config.join("runtime").exists() && !home.join("Library/LaunchAgents").exists());
+        assert!(!home.join("Applications").exists());
     }
 }
