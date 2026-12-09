@@ -433,10 +433,14 @@ where
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
 enum PrecommitWaitResult {
     AdmitBusiness(u16),
     Shutdown,
 }
+
+#[cfg(target_os = "macos")]
+const PRECOMMIT_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "macos")]
 async fn run_precommit_health_only(
@@ -444,7 +448,27 @@ async fn run_precommit_health_only(
     transaction_id: &str,
     generation_id: &str,
     config_dir: &Path,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<PrecommitWaitResult, String> {
+    run_precommit_health_only_with_stop_timeout(
+        port,
+        transaction_id,
+        generation_id,
+        config_dir,
+        shutdown_rx,
+        PRECOMMIT_GRACEFUL_STOP_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+async fn run_precommit_health_only_with_stop_timeout(
+    port: u16,
+    transaction_id: &str,
+    generation_id: &str,
+    config_dir: &Path,
     mut shutdown_rx: watch::Receiver<bool>,
+    graceful_stop_timeout: Duration,
 ) -> Result<PrecommitWaitResult, String> {
     use axum::http::StatusCode;
     use axum::routing::get;
@@ -562,7 +586,14 @@ async fn run_precommit_health_only(
     };
 
     let _ = server_stop_tx.send(true);
-    let _ = server_handle.await;
+    let mut server_handle = server_handle;
+    if tokio::time::timeout(graceful_stop_timeout, &mut server_handle)
+        .await
+        .is_err()
+    {
+        server_handle.abort();
+        let _ = server_handle.await;
+    }
     outcome
 }
 
@@ -3257,5 +3288,68 @@ pub(crate) mod tests {
         });
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn precommit_health_only_graceful_stop_is_bounded_by_timeout() {
+        use std::io::Write as _;
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let dir = unique_temp_dir("herdr-precommit-stop-timeout");
+        fs::create_dir_all(&dir).unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let dir_clone = dir.clone();
+            let handle = tokio::spawn(async move {
+                run_precommit_health_only_with_stop_timeout(
+                    port,
+                    "aptx-test-stop-timeout",
+                    "gen-test-stop",
+                    &dir_clone,
+                    shutdown_rx,
+                    Duration::from_millis(120),
+                )
+                .await
+            });
+
+            // Wait until the precommit /health listener is accepting TCP connections.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut held_conn = loop {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(stream) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(error) => panic!("precommit listener failed to bind: {error}"),
+                }
+            };
+            // Hold a keep-alive / incomplete HTTP request open so graceful shutdown stalls.
+            held_conn
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .unwrap();
+
+            let started = std::time::Instant::now();
+            shutdown_tx.send(true).unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("precommit health-only stop must not hang on stalled connection")
+                .expect("precommit task must not panic");
+            assert_eq!(res.unwrap(), PrecommitWaitResult::Shutdown);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            drop(held_conn);
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -174,12 +174,17 @@ struct ActiveAppTransactionPointer {
     schema_version: u32,
     transaction_id: String,
     journal_file: String,
+    #[serde(default)]
+    cutover_committed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed_owner_pid: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AppTxFailurePoint {
     Staging,
     Sign,
+    SnapshotFirstFileParentSync,
     SnapshotAfterFirstFile,
     InitialJournal,
     InitialBeforePointer,
@@ -769,7 +774,85 @@ fn an_existing_mutator_holds_lock(config: &Path) -> bool {
     rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
-fn db_proves_bootstrapped_commit(config_dir: &Path, journal: &AppTransactionJournal) -> bool {
+fn check_tx_commit_ownership_in(
+    conn: &rusqlite::Connection,
+    journal: &AppTransactionJournal,
+) -> Result<Result<(), String>, String> {
+    let expected_kind = match journal.kind {
+        AppTransactionKind::Update => "update",
+        AppTransactionKind::Rollback => "rollback",
+    };
+    let Some(expected_rb) = journal
+        .recovery
+        .as_ref()
+        .and_then(|r| r.rollback_id.as_deref())
+    else {
+        return Ok(Err(format!(
+            "app transaction {} is missing rollback_id commit evidence",
+            journal.transaction_id
+        )));
+    };
+    let active_gen = crate::state_store::read_active_runtime_generation_in(conn)?
+        .map(|record| record.generation_id);
+    if active_gen.as_deref() != Some(journal.app_bundle.new_generation_id.as_str()) {
+        return Ok(Err(format!(
+            "state ledger active generation {:?} does not match target {}",
+            active_gen, journal.app_bundle.new_generation_id
+        )));
+    }
+    let Some(ownership) = crate::state_store::read_app_tx_commit_ownership_in(conn)? else {
+        return Ok(Err(format!(
+            "state ledger is missing commit ownership for transaction {}",
+            journal.transaction_id
+        )));
+    };
+    if ownership.transaction_id != journal.transaction_id
+        || ownership.kind != expected_kind
+        || ownership.generation_id != journal.app_bundle.new_generation_id
+        || ownership.rollback_id.as_deref() != Some(expected_rb)
+    {
+        return Ok(Err(format!(
+            "state ledger commit ownership {:?} does not match transaction {}",
+            ownership.transaction_id, journal.transaction_id
+        )));
+    }
+    match journal.kind {
+        AppTransactionKind::Update => {
+            let ready_rb = crate::state_store::read_latest_ready_service_rollback_in(conn)?;
+            if !ready_rb.is_some_and(|rb| {
+                rb.rollback_id == expected_rb
+                    && rb.activated_generation_id == journal.app_bundle.new_generation_id
+            }) {
+                return Ok(Err(format!(
+                    "ready service rollback {expected_rb} does not match committed generation {}",
+                    journal.app_bundle.new_generation_id
+                )));
+            }
+        }
+        AppTransactionKind::Rollback => {
+            let rb_state = crate::state_store::read_service_rollback_state_in(conn, expected_rb)?;
+            if rb_state.as_deref() != Some("consumed") {
+                return Ok(Err(format!(
+                    "service rollback {expected_rb} state {:?} is not consumed",
+                    rb_state
+                )));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn require_tx_commit_ownership_in(
+    conn: &rusqlite::Connection,
+    journal: &AppTransactionJournal,
+) -> Result<(), String> {
+    check_tx_commit_ownership_in(conn, journal)?
+}
+
+fn db_proves_bootstrapped_commit(
+    config_dir: &Path,
+    journal: &AppTransactionJournal,
+) -> Result<bool, String> {
     let at_commit_stage = journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped
         || (journal.kind == AppTransactionKind::Rollback
             && journal.recovery.as_ref().is_some_and(|r| !r.new_was_loaded)
@@ -778,44 +861,27 @@ fn db_proves_bootstrapped_commit(config_dir: &Path, journal: &AppTransactionJour
         || journal.state != AppTransactionState::InProgress
         || !at_commit_stage
     {
-        return false;
+        return Ok(false);
     }
     if journal.app_bundle.old_generation_id.as_deref()
         == Some(journal.app_bundle.new_generation_id.as_str())
     {
-        return false;
+        return Ok(false);
     }
-    let Ok(store) = StateStore::open_existing_for_service_preflight(config_dir) else {
-        return false;
-    };
-    let active_matches = store
-        .active_runtime_generation()
-        .ok()
-        .flatten()
-        .is_some_and(|gen_rec| gen_rec.generation_id == journal.app_bundle.new_generation_id);
-    if !active_matches {
-        return false;
-    }
-    let recorded_rb = journal
-        .recovery
-        .as_ref()
-        .and_then(|r| r.rollback_id.as_deref());
-    match (journal.kind, recorded_rb) {
-        (AppTransactionKind::Update, Some(expected_rb)) => store
-            .latest_ready_service_rollback()
-            .ok()
-            .flatten()
-            .is_some_and(|rb| {
-                rb.rollback_id == expected_rb
-                    && rb.activated_generation_id == journal.app_bundle.new_generation_id
-            }),
-        (AppTransactionKind::Rollback, Some(consumed_rb)) => store
-            .latest_ready_service_rollback()
-            .ok()
-            .flatten()
-            .is_none_or(|rb| rb.rollback_id != consumed_rb),
-        _ => true,
-    }
+    let verdict = crate::state_store::read_existing_service_preflight(config_dir, |tx| {
+        check_tx_commit_ownership_in(tx, journal)
+    })?;
+    Ok(verdict.is_ok())
+}
+
+fn commit_proof_read_error(j: &AppTransactionJournal, error: &str) -> String {
+    format_recovery_blocked_error(
+        "recovery_failed",
+        Some(&j.transaction_id),
+        Some(j.app_bundle.rename_stage),
+        &format!("cannot verify live ledger commit ownership: {error}"),
+        RECOVERY_FAILED_NEXT_STEP,
+    )
 }
 
 fn check_precommit_host_disposition(
@@ -895,7 +961,10 @@ pub(crate) fn precheck_app_journal_before_host_reap_disposition(
     let Some(j) = j else {
         return Ok(None);
     };
-    if uncommitted_replay(&j) && !db_proves_bootstrapped_commit(config, &j) {
+    if uncommitted_replay(&j)
+        && !db_proves_bootstrapped_commit(config, &j)
+            .map_err(|error| commit_proof_read_error(&j, &error))?
+    {
         if !an_existing_mutator_holds_lock(config) {
             return Err(orphan_blocked(&j));
         }
@@ -962,15 +1031,55 @@ pub(crate) fn poll_precommit_candidate_status(
         );
     }
     if journal.cutover_committed {
-        return if journal
-            .app_bundle
-            .new_owner_pid
-            .is_none_or(|pid| pid == self_pid)
-        {
-            PrecommitPollOutcome::Committed
-        } else {
-            PrecommitPollOutcome::Aborted("cutover committed to a different host PID".to_owned())
+        if journal.app_bundle.new_owner_pid != Some(self_pid) {
+            return PrecommitPollOutcome::Aborted(
+                "cutover committed without matching host PID".to_owned(),
+            );
+        }
+        let pointer_path = config_dir
+            .join("runtime")
+            .join(APP_TRANSACTIONS_DIR)
+            .join(ACTIVE_APP_TX_FILE);
+        let ptr = match read_optional_bounded(&pointer_path, MAX_APP_JSON_BYTES) {
+            Ok(Some(bytes)) => {
+                match serde_json::from_slice::<ActiveAppTransactionPointer>(&bytes) {
+                    Ok(ptr) => Some(ptr),
+                    Err(error) => {
+                        return PrecommitPollOutcome::Aborted(format!(
+                            "invalid active app transaction pointer: {error}"
+                        ));
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(error) => return PrecommitPollOutcome::Aborted(error),
         };
+        if let Some(ptr) = ptr {
+            if ptr.schema_version != APP_METADATA_SCHEMA_VERSION
+                || ptr.transaction_id != transaction_id
+                || ptr.journal_file != app_tx_journal_filename(transaction_id)
+            {
+                return PrecommitPollOutcome::Aborted(
+                    "active app transaction pointer identity mismatch".to_owned(),
+                );
+            }
+            if let Some(committed_pid) = ptr.committed_owner_pid
+                && committed_pid != self_pid
+            {
+                return PrecommitPollOutcome::Aborted(
+                    "cutover pointer committed to a different host PID".to_owned(),
+                );
+            }
+            if ptr.cutover_committed && ptr.committed_owner_pid == Some(self_pid) {
+                return PrecommitPollOutcome::Committed;
+            }
+        }
+        if an_existing_mutator_holds_lock(config_dir) {
+            return PrecommitPollOutcome::Wait;
+        }
+        return PrecommitPollOutcome::Aborted(
+            "cutover journal was not durably synced before coordinator exited".to_owned(),
+        );
     }
     let at_precommit_stage = journal.state == AppTransactionState::InProgress
         && (journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped
@@ -1002,7 +1111,10 @@ pub(in crate::service_manager) fn precheck_orphan_before_lease(
     else {
         return Ok(());
     };
-    if uncommitted_replay(&j) && !db_proves_bootstrapped_commit(config, &j) {
+    if uncommitted_replay(&j)
+        && !db_proves_bootstrapped_commit(config, &j)
+            .map_err(|error| commit_proof_read_error(&j, &error))?
+    {
         if an_existing_mutator_holds_lock(config) {
             return Err(format_recovery_blocked_error(
                 "transaction_in_progress",
@@ -1043,6 +1155,12 @@ fn write_app_transaction_journal_with_pointer_boundary(
         schema_version: APP_METADATA_SCHEMA_VERSION,
         transaction_id: journal.transaction_id.clone(),
         journal_file: file_name,
+        cutover_committed: journal.cutover_committed,
+        committed_owner_pid: if journal.cutover_committed {
+            journal.app_bundle.new_owner_pid
+        } else {
+            None
+        },
     };
     let mut ptr_bytes = serde_json::to_vec_pretty(&pointer)
         .map_err(|error| format!("cannot encode active app transaction pointer: {error}"))?;
@@ -1313,8 +1431,18 @@ fn persist_tx_snapshot(
     let build_res = (|| -> Result<AppTransactionRecoveryContext, String> {
         ensure_secure_dir(&snapshot_dir)?;
 
-        atomic_write_fsynced(&snapshot_dir.join("plist.bak"), old_plist_bytes, 0o600)?;
-        any_file_fsynced = true;
+        atomic_write_fsynced_with_parent_sync(
+            &snapshot_dir.join("plist.bak"),
+            old_plist_bytes,
+            0o600,
+            || {
+                any_file_fsynced = true;
+            },
+            |parent| {
+                ops.checkpoint(AppTxFailurePoint::SnapshotFirstFileParentSync)?;
+                sync_dir(parent)
+            },
+        )?;
         ops.checkpoint(AppTxFailurePoint::SnapshotAfterFirstFile)?;
         atomic_write_fsynced(&snapshot_dir.join("new-plist.bak"), new_plist_bytes, 0o600)?;
         let marker_snapshot_sha256 = match prev_marker_bytes {
@@ -2363,6 +2491,12 @@ fn recover_post_commit_forward(
             return Err("committed generation archive must be a real directory".to_owned());
         }
 
+        // Verify live-ledger commit ownership for this exact transaction before
+        // touching plist, runtime/current, or app-layout.json.
+        crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+            require_tx_commit_ownership_in(tx, journal)
+        })?;
+
         let plist_valid = read_optional_bounded(&paths.plist, 256 * 1024)?
             .and_then(|bytes| {
                 describe_service(Some(&bytes), paths)
@@ -2423,19 +2557,6 @@ fn recover_post_commit_forward(
         if !marker_ok {
             let marker = layout_marker_from_verified(paths, &new_generation_id, &verified_stable);
             write_app_layout_marker(paths, &marker)?;
-        }
-
-        {
-            let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-            let active_gen = store
-                .active_runtime_generation()?
-                .map(|record| record.generation_id);
-            if active_gen.as_deref() != Some(new_generation_id.as_str()) {
-                return Err(format!(
-                    "state ledger active generation {:?} does not match committed {new_generation_id}",
-                    active_gen
-                ));
-            }
         }
 
         ops.verify_single_owner_sidecars_absent(paths)?;
@@ -2529,7 +2650,9 @@ pub(super) fn recover_unfinished_app_transaction_if_needed(
     // could flip `cutover_committed` in the journal, treat the DB generation +
     // rollback row as authoritative and finish forward instead of rewinding.
     if uncommitted_replay(&journal) {
-        if db_proves_bootstrapped_commit(&paths.config_dir, &journal) {
+        if db_proves_bootstrapped_commit(&paths.config_dir, &journal)
+            .map_err(|error| commit_proof_read_error(&journal, &error))?
+        {
             journal.cutover_committed = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
             return recover_post_commit_forward(paths, &mut journal, ops, false);
@@ -2629,7 +2752,9 @@ pub(super) fn recover_app_transaction_on_host_start_in(
     }
 
     if uncommitted_replay(&journal) {
-        if db_proves_bootstrapped_commit(&paths.config_dir, &journal) {
+        if db_proves_bootstrapped_commit(&paths.config_dir, &journal)
+            .map_err(|error| commit_proof_read_error(&journal, &error))?
+        {
             journal.cutover_committed = true;
             journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
         } else {
@@ -2739,10 +2864,11 @@ pub(super) fn commit_staged_app_bundle_update(
             return Err("service plist generation does not match runtime/current".to_owned());
         }
         {
-            let store = StateStore::open_existing_for_service_preflight(&paths.config_dir)?;
-            let active_gen = store
-                .active_runtime_generation()?
-                .map(|record| record.generation_id);
+            let active_gen =
+                crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+                    crate::state_store::read_active_runtime_generation_in(tx)
+                        .map(|maybe_rec| maybe_rec.map(|record| record.generation_id))
+                })?;
             if active_gen.as_deref() != Some(previous_generation.as_str()) {
                 return Err(
                     "single-host generation ledger does not match runtime/current".to_owned(),
@@ -3091,6 +3217,7 @@ pub(super) fn commit_staged_app_bundle_update(
                     &rollback_record,
                     transition.timestamp_ms,
                     &transition,
+                    &tx_id,
                 )
                 .map_err(ActivationError::PreCommit)?;
         }
@@ -3242,22 +3369,23 @@ pub(super) fn rollback_app_bundle(
             None
         };
 
-        let rollback = {
-            let store = StateStore::open_existing_for_service_preflight(&paths.config_dir)?;
-            let active_generation = store.active_runtime_generation()?;
-            if active_generation
-                .as_ref()
-                .map(|gen_rec| gen_rec.generation_id.as_str())
-                != Some(current_generation.as_str())
-            {
-                return Err(format!(
-                    "runtime generation ledger is not aligned with current service generation {current_generation}"
-                ));
-            }
-            store
-                .latest_ready_service_rollback()?
-                .ok_or_else(|| "no ready service rollback is available".to_owned())?
-        };
+        let rollback = crate::state_store::read_existing_service_preflight(
+            &paths.config_dir,
+            |tx| {
+                let active_generation = crate::state_store::read_active_runtime_generation_in(tx)?;
+                if active_generation
+                    .as_ref()
+                    .map(|gen_rec| gen_rec.generation_id.as_str())
+                    != Some(current_generation.as_str())
+                {
+                    return Err(format!(
+                        "runtime generation ledger is not aligned with current service generation {current_generation}"
+                    ));
+                }
+                crate::state_store::read_latest_ready_service_rollback_in(tx)?
+                    .ok_or_else(|| "no ready service rollback is available".to_owned())
+            },
+        )?;
         if rollback.activated_generation_id != current_generation {
             return Err(format!(
                 "ready rollback {} targets generation {}, but current service is {}",
@@ -3558,6 +3686,7 @@ pub(super) fn rollback_app_bundle(
                     Some(&previous_generation_id),
                     transition.timestamp_ms,
                     &transition,
+                    &tx_id,
                 )
                 .map_err(RollbackApplyError::PreCommit)?;
         }
@@ -4697,6 +4826,16 @@ mod tests {
                     &transition,
                 )
                 .unwrap();
+            store
+                .record_app_tx_commit_ownership_for_test(
+                    &crate::state_store::AppTxCommitOwnershipRecord {
+                        transaction_id: staged.tx_id.clone(),
+                        kind: "update".to_owned(),
+                        generation_id: gen_b.clone(),
+                        rollback_id: Some(rollback_id.clone()),
+                    },
+                )
+                .unwrap();
         }
         journal.app_bundle.new_owner_pid = fresh_ops.service_pid(&env.paths.service_label);
         journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
@@ -5446,6 +5585,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.contains("offline_maintenance_required"), "{err}");
+            assert!(err.contains("next_step="), "{err}");
 
             let online_err = ServiceMutationLease::acquire(&seed.env.paths.config_dir)
                 .err()
@@ -5454,6 +5594,7 @@ mod tests {
                 online_err.contains("offline_maintenance_required"),
                 "{online_err}"
             );
+            assert!(online_err.contains("next_step="), "{online_err}");
 
             let mut journal = read_active_app_transaction(&seed.env.paths)
                 .unwrap()
@@ -5853,6 +5994,24 @@ mod tests {
     fn journal2_rolled_back_retries_parent_fsync_for_already_absent_snapshot() {
         let e = setup_active_app_env("journal2-rolledback");
         let parent = app_transactions_dir(&e.paths);
+        let saw_snapshot_precondition =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let hook_paths = e.paths.clone();
+            let hook_parent = parent.clone();
+            let saw_flag = saw_snapshot_precondition.clone();
+            *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |_ops, point| {
+                if point == AppTxFailurePoint::RenameOldToBackup {
+                    let j = read_active_app_transaction(&hook_paths).unwrap().unwrap();
+                    let snapshot = hook_parent.join(tx_snapshot_dir_name(&j.transaction_id));
+                    assert!(
+                        snapshot.is_dir(),
+                        "snapshot directory must exist before cleanup sync fault"
+                    );
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+            }));
+        }
         e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::RenameOldToBackup);
         set_terminal_sync_fault(
             &e.ops,
@@ -5862,6 +6021,10 @@ mod tests {
         );
         let e1 = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
         assert!(e1.contains("injected cleanup fsync"), "{e1}");
+        assert!(
+            saw_snapshot_precondition.load(Ordering::SeqCst),
+            "precondition snapshot.is_dir() must be observed before fault"
+        );
         let j = read_active_app_transaction(&e.paths).unwrap().unwrap();
         let snapshot = parent.join(tx_snapshot_dir_name(&j.transaction_id));
         assert!(
@@ -5869,6 +6032,7 @@ mod tests {
             "fault must occur after directory removal"
         );
         assert_eq!(j.state, AppTransactionState::RolledBack);
+        *e.ops.checkpoint_hook.lock().unwrap() = None;
         e.ops.state.lock().unwrap().fail_at = None;
         let boots = e.ops.state.lock().unwrap().bootstrap_calls.len();
         let e2 =
@@ -5916,18 +6080,37 @@ mod tests {
         {
             let e = setup_active_app_env("journal2-pointer-rollback");
             let parent = app_transactions_dir(&e.paths);
+            let pre_fault_state = std::sync::Arc::new(Mutex::new(None::<(String, Vec<u8>)>));
+            {
+                let hook_paths = e.paths.clone();
+                let hook_parent = parent.clone();
+                let slot = pre_fault_state.clone();
+                *e.ops.checkpoint_hook.lock().unwrap() = Some(Box::new(move |_ops, point| {
+                    if point == AppTxFailurePoint::RenameOldToBackup {
+                        let ptr_bytes = fs::read(hook_parent.join(ACTIVE_APP_TX_FILE)).unwrap();
+                        let j = read_active_app_transaction(&hook_paths).unwrap().unwrap();
+                        *slot.lock().unwrap() = Some((j.transaction_id, ptr_bytes));
+                    }
+                }));
+            }
             e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::RenameOldToBackup);
             *e.ops.extra_inprocess_fault.lock().unwrap() =
                 Some(AppTxFailurePoint::TerminalBeforePointer);
             let err =
                 run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
             assert!(err.contains("TerminalBeforePointer"), "{err}");
-            let old_ptr = fs::read(parent.join(ACTIVE_APP_TX_FILE)).unwrap();
+            let (failing_tx_id, old_ptr) = pre_fault_state
+                .lock()
+                .unwrap()
+                .take()
+                .expect("pre-fault pointer and tx id must be captured before fault");
             let j = read_active_app_transaction(&e.paths).unwrap().unwrap();
+            assert_eq!(j.transaction_id, failing_tx_id);
             assert_eq!(j.state, AppTransactionState::RolledBack);
             let snapshot = parent.join(tx_snapshot_dir_name(&j.transaction_id));
             assert!(snapshot.is_dir());
             assert_eq!(fs::read(parent.join(ACTIVE_APP_TX_FILE)).unwrap(), old_ptr);
+            *e.ops.checkpoint_hook.lock().unwrap() = None;
             e.ops.state.lock().unwrap().fail_at = None;
             *e.ops.extra_inprocess_fault.lock().unwrap() = None;
             let boots = e.ops.state.lock().unwrap().bootstrap_calls.len();
@@ -6225,39 +6408,50 @@ mod tests {
 
     #[test]
     fn snapshot_midwrite_failure_preserves_fsynced_evidence_dir() {
-        // Update path: failure after plist.bak is fsynced leaves snapshot dir intact.
-        {
-            let e = setup_active_app_env("snapshot-midwrite-update");
-            e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::SnapshotAfterFirstFile);
-            let err =
-                run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
-            assert!(err.contains("SnapshotAfterFirstFile"), "{err}");
-            let tx_dir = app_transactions_dir(&e.paths);
-            let snap_dirs: Vec<_> = fs::read_dir(&tx_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".snapshot"))
-                .collect();
-            assert_eq!(snap_dirs.len(), 1);
-            assert!(snap_dirs[0].path().join("plist.bak").is_file());
-        }
+        for (fault_point, label) in [
+            (
+                AppTxFailurePoint::SnapshotFirstFileParentSync,
+                "SnapshotFirstFileParentSync",
+            ),
+            (
+                AppTxFailurePoint::SnapshotAfterFirstFile,
+                "SnapshotAfterFirstFile",
+            ),
+        ] {
+            // Update path: failure after plist.bak rename leaves snapshot dir intact.
+            {
+                let e = setup_active_app_env(&format!("snapshot-midwrite-update-{label}"));
+                e.ops.state.lock().unwrap().fail_at = Some(fault_point);
+                let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops)
+                    .unwrap_err();
+                assert!(err.contains(label), "{err}");
+                let tx_dir = app_transactions_dir(&e.paths);
+                let snap_dirs: Vec<_> = fs::read_dir(&tx_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".snapshot"))
+                    .collect();
+                assert_eq!(snap_dirs.len(), 1);
+                assert!(snap_dirs[0].path().join("plist.bak").is_file());
+            }
 
-        // Rollback path: failure after plist.bak is fsynced leaves snapshot dir and staging intact.
-        {
-            let e = setup_active_app_env("snapshot-midwrite-rollback");
-            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
-            e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::SnapshotAfterFirstFile);
-            let err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
-            assert!(err.contains("SnapshotAfterFirstFile"), "{err}");
-            let tx_dir = app_transactions_dir(&e.paths);
-            let snap_dirs: Vec<_> = fs::read_dir(&tx_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".snapshot"))
-                .collect();
-            assert_eq!(snap_dirs.len(), 1);
-            assert!(snap_dirs[0].path().join("plist.bak").is_file());
-            assert!(!sibling_temp_entries(&e.paths.applications_dir).is_empty());
+            // Rollback path: failure after plist.bak rename leaves snapshot dir and staging intact.
+            {
+                let e = setup_active_app_env(&format!("snapshot-midwrite-rollback-{label}"));
+                run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+                e.ops.state.lock().unwrap().fail_at = Some(fault_point);
+                let err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+                assert!(err.contains(label), "{err}");
+                let tx_dir = app_transactions_dir(&e.paths);
+                let snap_dirs: Vec<_> = fs::read_dir(&tx_dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".snapshot"))
+                    .collect();
+                assert_eq!(snap_dirs.len(), 1);
+                assert!(snap_dirs[0].path().join("plist.bak").is_file());
+                assert!(!sibling_temp_entries(&e.paths.applications_dir).is_empty());
+            }
         }
     }
 
@@ -6723,5 +6917,204 @@ mod tests {
                 .state,
             AppTransactionState::RolledBack
         );
+    }
+
+    #[test]
+    fn precommit_poll_requires_matching_pid_and_post_fsync_pointer_marker() {
+        let seed = seed_crashed_update("poll-post-fsync", AppBundleRenameStage::Bootstrapped, true);
+        let self_pid = 4242u64;
+        let mut journal = read_active_app_transaction(&seed.env.paths)
+            .unwrap()
+            .unwrap();
+        let tx_dir = app_transactions_dir(&seed.env.paths);
+        let journal_path = tx_dir.join(app_tx_journal_filename(&journal.transaction_id));
+
+        // Missing new_owner_pid must abort even when cutover_committed=true.
+        journal.cutover_committed = true;
+        journal.app_bundle.new_owner_pid = None;
+        atomic_write_fsynced(&journal_path, &serde_json::to_vec(&journal).unwrap(), 0o600).unwrap();
+        assert!(matches!(
+            poll_precommit_candidate_status(
+                &seed.env.paths.config_dir,
+                &seed.tx_id,
+                &seed.gen_b,
+                self_pid,
+            ),
+            PrecommitPollOutcome::Aborted(_)
+        ));
+
+        // Matching new_owner_pid in <tx>.json while active.json still lacks
+        // post-fsync cutover_committed=true must Wait while lock is held, then Abort if dropped.
+        journal.app_bundle.new_owner_pid = Some(self_pid);
+        atomic_write_fsynced(&journal_path, &serde_json::to_vec(&journal).unwrap(), 0o600).unwrap();
+        assert_eq!(
+            poll_precommit_candidate_status(
+                &seed.env.paths.config_dir,
+                &seed.tx_id,
+                &seed.gen_b,
+                self_pid,
+            ),
+            PrecommitPollOutcome::Wait
+        );
+
+        let lease = seed.env.lease;
+        drop(lease);
+        assert!(matches!(
+            poll_precommit_candidate_status(
+                &seed.env.paths.config_dir,
+                &seed.tx_id,
+                &seed.gen_b,
+                self_pid,
+            ),
+            PrecommitPollOutcome::Aborted(_)
+        ));
+
+        // Once write_app_transaction_journal syncs <tx>.json + dir and writes active.json,
+        // poll_precommit_candidate_status returns Committed.
+        write_app_transaction_journal(&seed.env.paths, &journal).unwrap();
+        assert_eq!(
+            poll_precommit_candidate_status(
+                &seed.env.paths.config_dir,
+                &seed.tx_id,
+                &seed.gen_b,
+                self_pid,
+            ),
+            PrecommitPollOutcome::Committed
+        );
+    }
+
+    #[test]
+    fn commit_ownership_proof_and_forward_recovery_fail_closed() {
+        // 1. Missing rollback_id or mismatched transaction_id must NOT prove commit.
+        {
+            let seed = seed_crashed_update(
+                "ownership-mismatch",
+                AppBundleRenameStage::Bootstrapped,
+                true,
+            );
+            let mut journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            let rb_id = journal
+                .recovery
+                .as_ref()
+                .unwrap()
+                .rollback_id
+                .clone()
+                .unwrap();
+
+            // Flip DB generation under a DIFFERENT transaction id.
+            let mut store = StateStore::open_in_dir(&seed.env.paths.config_dir, "state").unwrap();
+            let transition = GenerationTransitionRecord {
+                timestamp_ms: now_ms_i64(),
+                previous_generation: Some(seed.env.gen_a.clone()),
+                new_generation: Some(seed.gen_b.clone()),
+                previous_source_commit: None,
+                new_source_commit: None,
+                trigger: crate::qualification::generation_trigger("service_install"),
+            };
+            store
+                .activate_runtime_generation_with_transition(
+                    &seed.gen_b,
+                    Some(&rb_id),
+                    transition.timestamp_ms,
+                    &transition,
+                )
+                .unwrap();
+            store
+                .record_app_tx_commit_ownership_for_test(
+                    &crate::state_store::AppTxCommitOwnershipRecord {
+                        transaction_id: "aptx-other-tx-999".to_owned(),
+                        kind: "update".to_owned(),
+                        generation_id: seed.gen_b.clone(),
+                        rollback_id: Some(rb_id.clone()),
+                    },
+                )
+                .unwrap();
+            drop(store);
+
+            assert!(!db_proves_bootstrapped_commit(&seed.env.paths.config_dir, &journal).unwrap());
+
+            // Missing rollback_id on journal must also return false (never true).
+            let mut missing_rb = journal.clone();
+            missing_rb.recovery.as_mut().unwrap().rollback_id = None;
+            assert!(
+                !db_proves_bootstrapped_commit(&seed.env.paths.config_dir, &missing_rb).unwrap()
+            );
+
+            // Forward recovery with mismatched tx id must fail BEFORE touching plist/current/marker.
+            let plist_before = fs::read(&seed.env.paths.plist).unwrap();
+            let current_before = current_target(&seed.env.paths).unwrap();
+            let marker_before = fs::read(app_layout_marker_path(&seed.env.paths)).unwrap();
+            fs::write(&seed.env.paths.plist, b"sentinel-plist-untouched").unwrap();
+            let plist_sentinel = fs::read(&seed.env.paths.plist).unwrap();
+            journal.cutover_committed = true;
+            journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
+            let err =
+                recover_post_commit_forward(&seed.env.paths, &mut journal, &seed.fresh_ops, false)
+                    .unwrap_err();
+            assert!(err.contains("status=recovery_failed"), "{err}");
+            assert_eq!(fs::read(&seed.env.paths.plist).unwrap(), plist_sentinel);
+            assert_eq!(current_target(&seed.env.paths).unwrap(), current_before);
+            assert_eq!(
+                fs::read(app_layout_marker_path(&seed.env.paths)).unwrap(),
+                marker_before
+            );
+            let _ = plist_before;
+        }
+
+        // 2. Corrupt DB / ownership JSON must stop recovery with an error (never ok().flatten()).
+        {
+            let seed = seed_crashed_update(
+                "ownership-corrupt-read",
+                AppBundleRenameStage::Bootstrapped,
+                true,
+            );
+            let mut store = StateStore::open_in_dir(&seed.env.paths.config_dir, "state").unwrap();
+            let rb_id = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap()
+                .recovery
+                .unwrap()
+                .rollback_id
+                .unwrap();
+            let transition = GenerationTransitionRecord {
+                timestamp_ms: now_ms_i64(),
+                previous_generation: Some(seed.env.gen_a.clone()),
+                new_generation: Some(seed.gen_b.clone()),
+                previous_source_commit: None,
+                new_source_commit: None,
+                trigger: crate::qualification::generation_trigger("service_install"),
+            };
+            store
+                .activate_runtime_generation_with_transition(
+                    &seed.gen_b,
+                    Some(&rb_id),
+                    transition.timestamp_ms,
+                    &transition,
+                )
+                .unwrap();
+            drop(store);
+            let conn =
+                rusqlite::Connection::open(seed.env.paths.config_dir.join("state.db")).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('app_tx_commit_ownership', '{corrupt-json')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            let journal = read_active_app_transaction(&seed.env.paths)
+                .unwrap()
+                .unwrap();
+            assert!(db_proves_bootstrapped_commit(&seed.env.paths.config_dir, &journal).is_err());
+            let err = recover_unfinished_app_transaction_if_needed(
+                &seed.env.paths,
+                &seed.env.lease,
+                &seed.fresh_ops,
+            )
+            .unwrap_err();
+            assert!(err.contains("status=recovery_failed"), "{err}");
+        }
     }
 }

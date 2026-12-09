@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 pub(crate) mod bridge_open;
 pub(crate) mod decision_gates;
 pub mod mutation_leases;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod ro_snapshot;
 mod schema;
 pub(crate) mod work_journal;
 use mutation_leases::ensure_mutation_leases_auxiliary_schema;
@@ -847,7 +849,7 @@ pub struct StateStore {
     path: Option<PathBuf>,
     conn: Connection,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    _temp_snapshot: Option<TempSnapshotDir>,
+    _temp_snapshot: Option<ro_snapshot::TempSnapshotDir>,
     /// #771: turns the extension delivered while their conversation had no
     /// session row yet (a brand-new chat). Memory only: it is diagnostic
     /// evidence for one `parent_session.reason`, never binding authority, and
@@ -872,244 +874,109 @@ struct UnregisteredSourceTurn {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[derive(Debug)]
-pub(crate) struct TempSnapshotDir(PathBuf);
+const MAX_SNAPSHOT_DB_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_SNAPSHOT_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl Drop for TempSnapshotDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+fn resolve_snapshot_db_path(db_path: &Path) -> Result<PathBuf, String> {
+    if db_path.is_absolute() {
+        Ok(db_path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|error| format!("cannot resolve current directory: {error}"))?
+            .join(db_path))
     }
 }
 
+/// Read an existing SQLite database at `db_path` inside a single read
+/// transaction using the strict read-only VFS (when `-wal` + `-shm` exist) or a
+/// `PENDING_BYTE` lock-proven private snapshot (when `-shm` is absent). Never
+/// creates sidecars or opens a live mutable file with `immutable=1`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sidecar_path_with_suffix(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut raw = db_path.as_os_str().to_os_string();
-    raw.push(suffix);
-    PathBuf::from(raw)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn copy_regular_file_nofollow_bounded(
-    src: &Path,
-    dst: &Path,
-    max_bytes: u64,
-    label: &str,
-) -> Result<bool, String> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-
-    match std::fs::symlink_metadata(src) {
+pub(crate) fn read_existing_sqlite_snapshot<T>(
+    db_path: &Path,
+    read_fn: impl FnMut(&Connection) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match std::fs::symlink_metadata(db_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("{label} is not a real file"));
+                return Err(format!(
+                    "state database {} must be a regular file",
+                    db_path.display()
+                ));
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(format!("cannot inspect {label}: {error}")),
-    }
-
-    let mut reader = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(src)
-        .map_err(|error| format!("cannot open {label}: {error}"))?;
-    let meta = reader
-        .metadata()
-        .map_err(|error| format!("cannot inspect opened {label}: {error}"))?;
-    if !meta.is_file() {
-        return Err(format!("{label} is not a real file"));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!("{label} exceeds maximum size"));
-    }
-
-    let mut writer = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dst)
-        .map_err(|error| format!("cannot stage {label} snapshot: {error}"))?;
-
-    let mut total = 0u64;
-    let mut buf = [0u8; 65536];
-    let mut limited = (&mut reader).take(max_bytes.saturating_add(1));
-    loop {
-        let n = limited
-            .read(&mut buf)
-            .map_err(|error| format!("cannot read {label}: {error}"))?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > max_bytes {
-            return Err(format!("{label} exceeds maximum size"));
-        }
-        writer
-            .write_all(&buf[..n])
-            .map_err(|error| format!("cannot write {label} snapshot: {error}"))?;
-    }
-    Ok(true)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sqlite_immutable_file_uri(path: &Path) -> Result<String, String> {
-    use std::fmt::Write;
-    let raw = path
-        .to_str()
-        .ok_or_else(|| "snapshot path is not valid UTF-8".to_owned())?;
-    let mut out = String::from("file:");
-    for byte in raw.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'~') {
-            out.push(*byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect state database {}: {error}",
+                db_path.display()
+            ));
         }
     }
-    out.push_str("?immutable=1");
-    Ok(out)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn stage_temp_sqlite_snapshot(db_path: &Path) -> Result<(PathBuf, bool, TempSnapshotDir), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
-    static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(0);
-
-    reject_symlink(db_path, "database file")?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        reject_symlink(
-            &sidecar_path_with_suffix(db_path, suffix),
-            "database sidecar",
-        )?;
-    }
-
-    let temp_root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let snap_dir = temp_root.join(format!(
-        "herdr-sqlite-ro-{}-{}",
-        std::process::id(),
-        NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&snap_dir)
-        .map_err(|error| format!("cannot create read-only snapshot directory: {error}"))?;
-    let temp_dir = TempSnapshotDir(snap_dir.clone());
-
-    let snap_db = snap_dir.join("state.db");
-    let snap_wal = snap_dir.join("state.db-wal");
-    let snap_journal = snap_dir.join("state.db-journal");
-
-    for _attempt in 0..3 {
-        let _ = std::fs::remove_file(&snap_db);
-        let _ = std::fs::remove_file(&snap_wal);
-        let _ = std::fs::remove_file(&snap_journal);
-
-        let before = std::fs::symlink_metadata(db_path)
-            .map_err(|error| format!("cannot inspect {}: {error}", db_path.display()))?;
-        if before.file_type().is_symlink() || !before.is_file() {
-            return Err(format!("{} must be a regular file", db_path.display()));
-        }
-        let fingerprint_before = (
-            before.dev(),
-            before.ino(),
-            before.len(),
-            before.modified().ok(),
-        );
-
-        if !copy_regular_file_nofollow_bounded(db_path, &snap_db, MAX_SNAPSHOT_BYTES, "database")? {
-            return Err(format!("database {} does not exist", db_path.display()));
-        }
-        let has_wal = copy_regular_file_nofollow_bounded(
-            &sidecar_path_with_suffix(db_path, "-wal"),
-            &snap_wal,
-            MAX_SNAPSHOT_BYTES,
-            "database WAL",
-        )?;
-        let has_journal = copy_regular_file_nofollow_bounded(
-            &sidecar_path_with_suffix(db_path, "-journal"),
-            &snap_journal,
-            MAX_SNAPSHOT_BYTES,
-            "database journal",
-        )?;
-
-        let after = std::fs::symlink_metadata(db_path)
-            .map_err(|error| format!("cannot re-inspect {}: {error}", db_path.display()))?;
-        let fingerprint_after = (after.dev(), after.ino(), after.len(), after.modified().ok());
-        if fingerprint_before == fingerprint_after {
-            return Ok((snap_db, has_wal || has_journal, temp_dir));
-        }
-    }
-
-    Err(format!(
-        "database {} changed repeatedly while staging read-only snapshot",
-        db_path.display()
-    ))
-}
-
-/// Stage a private copy of `db_path` (plus any `-wal`/`-journal` sidecar) and
-/// open it read-only without ever writing, locking, or creating sidecars in the
-/// source directory or opening a live mutable file with `immutable=1`.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn open_readonly_temp_snapshot(
-    db_path: &Path,
-) -> Result<(Connection, TempSnapshotDir), String> {
-    use rusqlite::OpenFlags;
-
-    let (snap_db, has_sidecar, temp_dir) = stage_temp_sqlite_snapshot(db_path)?;
-    let conn = if has_sidecar {
-        let conn = Connection::open_with_flags(
-            &snap_db,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    let abs_path = resolve_snapshot_db_path(db_path)?;
+    let parent = abs_path.parent().ok_or_else(|| {
+        format!(
+            "state database {} has no parent directory",
+            abs_path.display()
         )
-        .map_err(|error| format!("cannot open database snapshot: {error}"))?;
-        // Materialize WAL/journal recovery strictly inside the private snapshot
-        // directory before switching the connection to query_only.
-        conn.query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .optional()
-        .map_err(|error| format!("cannot replay database snapshot sidecar: {error}"))?;
-        conn
+    })?;
+    let file_name = abs_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("state database {} has invalid filename", abs_path.display()))?;
+    ro_snapshot::read_existing_db_in_single_ro_tx(
+        parent,
+        file_name,
+        MAX_SNAPSHOT_DB_BYTES,
+        MAX_SNAPSHOT_WAL_BYTES,
+        "state database",
+        read_fn,
+    )
+}
+
+/// Execute a single-read-transaction preflight query against `<dir>/state.db`
+/// using the strict read-only VFS / `PENDING_BYTE` lock protocol.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_existing_service_preflight<T>(
+    dir: &Path,
+    read_fn: impl FnMut(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    reject_symlink(dir, "state dir")?;
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
     } else {
-        let uri = sqlite_immutable_file_uri(&snap_db)?;
-        Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| format!("cannot open immutable database snapshot: {error}"))?
+        std::env::current_dir()
+            .map_err(|error| format!("cannot resolve current directory: {error}"))?
+            .join(dir)
     };
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
-        .map_err(|error| format!("cannot configure snapshot timeout: {error}"))?;
-    conn.execute_batch("PRAGMA query_only = ON;")
-        .map_err(|error| format!("cannot enforce query_only on snapshot: {error}"))?;
-    Ok((conn, temp_dir))
+    ro_snapshot::read_existing_db_in_single_ro_tx(
+        &abs_dir,
+        "state.db",
+        MAX_SNAPSHOT_DB_BYTES,
+        MAX_SNAPSHOT_WAL_BYTES,
+        "service state database",
+        read_fn,
+    )?
+    .ok_or_else(|| "service state database is missing".to_owned())
 }
 
-/// Stage a private writable copy of `db_path` (plus any `-wal`/`-journal`) for
-/// `VACUUM INTO` without opening or creating sidecars on the source file.
+/// Stage a private writable copy of `db_path` (plus any `-wal`) under an
+/// exclusive `PENDING_BYTE` lock proof for `VACUUM INTO` without opening or
+/// creating sidecars on the source file.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn open_temp_snapshot_for_vacuum(
     db_path: &Path,
-) -> Result<(Connection, TempSnapshotDir), String> {
-    use rusqlite::OpenFlags;
-
-    let (snap_db, _, temp_dir) = stage_temp_sqlite_snapshot(db_path)?;
-    let conn = Connection::open_with_flags(
-        &snap_db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+) -> Result<(Connection, ro_snapshot::TempSnapshotDir), String> {
+    reject_symlink(db_path, "database file")?;
+    let abs_path = resolve_snapshot_db_path(db_path)?;
+    ro_snapshot::open_existing_db_for_vacuum(
+        &abs_path,
+        MAX_SNAPSHOT_DB_BYTES,
+        MAX_SNAPSHOT_WAL_BYTES,
+        "state database",
     )
-    .map_err(|error| format!("cannot open database snapshot for vacuum: {error}"))?;
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
-        .map_err(|error| format!("cannot configure vacuum snapshot timeout: {error}"))?;
-    Ok((conn, temp_dir))
 }
 
 /// Numbered migrations plus the additive auxiliary schema chain executed on
@@ -1282,22 +1149,32 @@ impl StateStore {
 
     /// Existing host-app ledger only: no directory creation, chmod, schema
     /// migrations, WAL-mode transition, sidecar creation, or application writes
-    /// during preflight. Reads a private temp snapshot so committed WAL frames
-    /// are visible without ever opening a live mutable file with `immutable=1`.
+    /// during preflight. Uses the strict read-only VFS when `-wal` + `-shm`
+    /// exist, or a `PENDING_BYTE`-locked private snapshot when `-shm` is absent.
     #[cfg(target_os = "macos")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_existing_for_service_preflight(dir: &Path) -> Result<Self, String> {
         reject_symlink(dir, "state dir")?;
-        // macOS exposes TMPDIR through the system /var -> /private/var alias.
-        // Resolve existing ancestor aliases after rejecting a symlink at the
-        // configured directory itself; NOFOLLOW still pins the final path.
-        let dir = std::fs::canonicalize(dir)
+        let abs_dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("cannot resolve current directory: {error}"))?
+                .join(dir)
+        };
+        let (conn, temp_snapshot) = ro_snapshot::open_existing_db_readonly_connection(
+            &abs_dir,
+            "state.db",
+            MAX_SNAPSHOT_DB_BYTES,
+            MAX_SNAPSHOT_WAL_BYTES,
+            "service state database",
+        )?;
+        let canonical = std::fs::canonicalize(&abs_dir)
             .map_err(|e| format!("cannot resolve existing service ledger directory: {e}"))?;
-        let path = dir.join("state.db");
-        let (conn, temp_snapshot) = open_readonly_temp_snapshot(&path)?;
         Ok(Self {
-            path: Some(path),
+            path: Some(canonical.join("state.db")),
             conn,
-            _temp_snapshot: Some(temp_snapshot),
+            _temp_snapshot: temp_snapshot,
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
             durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -9335,6 +9212,113 @@ pub struct ServiceRollbackRecord {
     pub state: String,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const META_APP_TX_COMMIT_OWNERSHIP: &str = "app_tx_commit_ownership";
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AppTxCommitOwnershipRecord {
+    pub transaction_id: String,
+    pub kind: String,
+    pub generation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_id: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn upsert_app_tx_commit_ownership(
+    tx: &rusqlite::Transaction<'_>,
+    record: &AppTxCommitOwnershipRecord,
+) -> Result<(), String> {
+    let value = serde_json::to_string(record)
+        .map_err(|error| format!("cannot encode app transaction commit ownership: {error}"))?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_APP_TX_COMMIT_OWNERSHIP, value],
+    )
+    .map_err(|error| format!("cannot record app transaction commit ownership: {error}"))?;
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_app_tx_commit_ownership_in(
+    conn: &Connection,
+) -> Result<Option<AppTxCommitOwnershipRecord>, String> {
+    let raw = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [META_APP_TX_COMMIT_OWNERSHIP],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("cannot read app transaction commit ownership: {error}"))?;
+    raw.map(|value| {
+        serde_json::from_str::<AppTxCommitOwnershipRecord>(&value)
+            .map_err(|error| format!("cannot decode app transaction commit ownership: {error}"))
+    })
+    .transpose()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_active_runtime_generation_in(
+    conn: &Connection,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    conn.query_row(
+        "SELECT generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+         FROM runtime_generations WHERE state = 'active'",
+        [],
+        |row| {
+            Ok(RuntimeGenerationRecord {
+                generation_id: row.get(0)?,
+                runtime_path: row.get(1)?,
+                sha256: row.get(2)?,
+                source: row.get(3)?,
+                state: row.get(4)?,
+                installed_at: row.get(5)?,
+                activated_at: row.get(6)?,
+                deactivated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| format!("cannot read active runtime generation: {error}"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_latest_ready_service_rollback_in(
+    conn: &Connection,
+) -> Result<Option<ServiceRollbackRecord>, String> {
+    conn.query_row(
+        "SELECT rollback_id, source_kind, activated_generation_id,
+                server_plist_backup, watchdog_plist_backup,
+                previous_current_target, server_was_loaded,
+                watchdog_was_loaded, created_at, state
+         FROM service_rollbacks
+         WHERE state = 'ready'
+         ORDER BY created_at DESC LIMIT 1",
+        [],
+        decode_service_rollback,
+    )
+    .optional()
+    .map_err(|error| format!("cannot read ready service rollback: {error}"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_service_rollback_state_in(
+    conn: &Connection,
+    rollback_id: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT state FROM service_rollbacks WHERE rollback_id = ?1",
+        [rollback_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| format!("cannot read service rollback state: {error}"))
+}
+
 impl StateStore {
     pub fn record_exec_running(
         &self,
@@ -10094,6 +10078,11 @@ impl StateStore {
             )
             .map_err(|error| format!("cannot record generation transition: {error}"))?;
         }
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            [META_APP_TX_COMMIT_OWNERSHIP],
+        )
+        .map_err(|error| format!("cannot clear app transaction commit ownership: {error}"))?;
         tx.commit()
             .map_err(|error| format!("cannot commit generation activation: {error}"))
     }
@@ -10132,27 +10121,23 @@ impl StateStore {
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn active_runtime_generation(&self) -> Result<Option<RuntimeGenerationRecord>, String> {
+        read_active_runtime_generation_in(&self.conn)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn record_app_tx_commit_ownership_for_test(
+        &self,
+        record: &AppTxCommitOwnershipRecord,
+    ) -> Result<(), String> {
+        let value = serde_json::to_string(record).map_err(|error| error.to_string())?;
         self.conn
-            .query_row(
-                "SELECT generation_id, runtime_path, sha256, source, state,
-                        installed_at, activated_at, deactivated_at
-                 FROM runtime_generations WHERE state = 'active'",
-                [],
-                |row| {
-                    Ok(RuntimeGenerationRecord {
-                        generation_id: row.get(0)?,
-                        runtime_path: row.get(1)?,
-                        sha256: row.get(2)?,
-                        source: row.get(3)?,
-                        state: row.get(4)?,
-                        installed_at: row.get(5)?,
-                        activated_at: row.get(6)?,
-                        deactivated_at: row.get(7)?,
-                    })
-                },
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_APP_TX_COMMIT_OWNERSHIP, value],
             )
-            .optional()
-            .map_err(|error| format!("cannot read active runtime generation: {error}"))
+            .map_err(|error| format!("cannot record test app transaction ownership: {error}"))?;
+        Ok(())
     }
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service path
@@ -10296,20 +10281,7 @@ impl StateStore {
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn latest_ready_service_rollback(&self) -> Result<Option<ServiceRollbackRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT rollback_id, source_kind, activated_generation_id,
-                        server_plist_backup, watchdog_plist_backup,
-                        previous_current_target, server_was_loaded,
-                        watchdog_was_loaded, created_at, state
-                 FROM service_rollbacks
-                 WHERE state = 'ready'
-                 ORDER BY created_at DESC LIMIT 1",
-                [],
-                decode_service_rollback,
-            )
-            .optional()
-            .map_err(|error| format!("cannot read ready service rollback: {error}"))
+        read_latest_ready_service_rollback_in(&self.conn)
     }
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS runtime-generation / service-rollback path
@@ -10557,6 +10529,7 @@ impl StateStore {
         rollback: &ServiceRollbackRecord,
         now_ms: i64,
         transition: &GenerationTransitionRecord,
+        transaction_id: &str,
     ) -> Result<(), String> {
         if transition.new_generation.as_deref() != Some(generation_id) {
             return Err(format!(
@@ -10651,6 +10624,15 @@ impl StateStore {
             params![generation_id, transition.timestamp_ms, detail],
         )
         .map_err(|error| format!("cannot record generation transition: {error}"))?;
+        upsert_app_tx_commit_ownership(
+            &tx,
+            &AppTxCommitOwnershipRecord {
+                transaction_id: transaction_id.to_owned(),
+                kind: "update".to_owned(),
+                generation_id: generation_id.to_owned(),
+                rollback_id: Some(rollback.rollback_id.clone()),
+            },
+        )?;
         tx.commit()
             .map_err(|error| format!("cannot commit app bundle generation activation: {error}"))
     }
@@ -10663,6 +10645,7 @@ impl StateStore {
         previous_generation_id: Option<&str>,
         at_ms: i64,
         transition: &GenerationTransitionRecord,
+        transaction_id: &str,
     ) -> Result<(), String> {
         let detail = serde_json::to_string(transition)
             .map_err(|error| format!("cannot encode generation transition: {error}"))?;
@@ -10746,6 +10729,17 @@ impl StateStore {
             ],
         )
         .map_err(|error| format!("cannot record generation transition: {error}"))?;
+        upsert_app_tx_commit_ownership(
+            &tx,
+            &AppTxCommitOwnershipRecord {
+                transaction_id: transaction_id.to_owned(),
+                kind: "rollback".to_owned(),
+                generation_id: previous_generation_id
+                    .unwrap_or(activated_generation_id)
+                    .to_owned(),
+                rollback_id: Some(rollback_id.to_owned()),
+            },
+        )?;
         tx.commit()
             .map_err(|error| format!("cannot commit ready service rollback: {error}"))
     }
@@ -18136,6 +18130,99 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("state.db")).unwrap(), db_before);
 
         drop(writer);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_preflight_pending_byte_lock_refuses_live_writer_without_shm() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-preflight-pending-byte-{}-{}",
+            std::process::id(),
+            crate::tcc_auth::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("gen-a", "/tmp/a", &"a".repeat(64), "test", 100)
+            .unwrap();
+        store.activate_runtime_generation("gen-a", 100).unwrap();
+        drop(store);
+
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        // Hold SQLite's PENDING_BYTE write lock in a child process without -shm.
+        let db_path = dir.join("state.db");
+        let (parent_sock, child_sock) = UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = UnixStream::pair().unwrap();
+        let child_sock_fd = child_sock.as_raw_fd();
+        let parent_sock_fd = parent_sock.as_raw_fd();
+        let ready_tx_fd = ready_tx.as_raw_fd();
+        let ready_rx_fd = ready_rx.as_raw_fd();
+        let db_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let db_fd = db_file.as_raw_fd();
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(parent_sock_fd);
+                libc::close(ready_rx_fd);
+                let fl = libc::flock {
+                    l_start: 0x4000_0000,
+                    l_len: 512,
+                    l_pid: 0,
+                    l_type: libc::F_WRLCK as libc::c_short,
+                    l_whence: libc::SEEK_SET as libc::c_short,
+                };
+                if libc::fcntl(db_fd, libc::F_SETLK, &fl) != 0 {
+                    libc::_exit(2);
+                }
+                let ok = [1u8];
+                let _ = libc::write(ready_tx_fd, ok.as_ptr().cast(), 1);
+                let mut buf = [0u8; 1];
+                let _ = libc::read(child_sock_fd, buf.as_mut_ptr().cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        drop(child_sock);
+        drop(ready_tx);
+        drop(db_file);
+
+        let mut ready = [0u8; 1];
+        use std::io::Read as _;
+        let mut ready_reader = ready_rx;
+        ready_reader.read_exact(&mut ready).unwrap();
+        assert_eq!(ready[0], 1);
+
+        let err =
+            read_existing_service_preflight(&dir, read_active_runtime_generation_in).unwrap_err();
+        assert!(
+            err.contains("locked by an active connection"),
+            "unexpected error: {err}"
+        );
+
+        let _ = parent_sock.shutdown(std::net::Shutdown::Write);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+
+        // Once the writer lock clears, the single-tx preflight succeeds cleanly without sidecars.
+        let gen_record = read_existing_service_preflight(&dir, read_active_runtime_generation_in)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen_record.generation_id, "gen-a");
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -194,6 +194,20 @@ pub(crate) fn atomic_write_fsynced(
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), String> {
+    atomic_write_fsynced_with_parent_sync(path, bytes, mode, || {}, sync_dir)
+}
+
+/// Durable artifact write that runs `on_renamed` immediately after `rename`
+/// makes `path` visible on disk, before `sync_parent` completes. Callers that
+/// persist recovery evidence use `on_renamed` to mark the file as durable
+/// evidence so a subsequent `sync_parent` failure never deletes the snapshot.
+pub(crate) fn atomic_write_fsynced_with_parent_sync(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: u32,
+    on_renamed: impl FnOnce(),
+    sync_parent: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
     use std::io::Write;
 
     let parent = path
@@ -265,7 +279,8 @@ pub(crate) fn atomic_write_fsynced(
         let _ = std::fs::remove_file(&temp);
         return Err(format!("cannot replace {}: {error}", path.display()));
     }
-    sync_dir(parent)
+    on_renamed();
+    sync_parent(parent)
 }
 
 pub(crate) fn run_with_mutation_lock(

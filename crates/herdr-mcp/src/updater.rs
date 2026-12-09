@@ -2221,32 +2221,18 @@ fn active_runtime_binary(paths: &RuntimePaths) -> Result<PathBuf, String> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_raw_state_schema(path: &Path) -> Result<Option<i64>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "state database {} must be a regular file",
-                    path.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect state database {}: {error}",
-                path.display()
-            ));
-        }
-    }
-    let (conn, _temp_snapshot) = crate::state_store::open_readonly_temp_snapshot(path)?;
-    let value = conn
-        .query_row(
+    let Some(value) = crate::state_store::read_existing_sqlite_snapshot(path, |conn| {
+        conn.query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
             [],
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .map_err(|error| format!("cannot read state schema {}: {error}", path.display()))?;
+        .map_err(|error| format!("cannot read state schema {}: {error}", path.display()))
+    })?
+    else {
+        return Ok(None);
+    };
     value
         .map(|value| {
             value.parse::<i64>().map_err(|_| {
@@ -3607,12 +3593,30 @@ pub(crate) fn worker_before_mutation(
             legacy_worker::PreMutationDecision::NoDeclarationVerified { .. } => true,
             legacy_worker::PreMutationDecision::UnverifiedManifest => false,
         };
+        let preflight_snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+        if let Some(snapshot) = preflight_snapshot.as_ref()
+            && snapshot.job.state_schema_source != snapshot.job.state_schema_target
+        {
+            return Err(cross_schema_offline_maintenance_error(
+                snapshot.job.state_schema_source,
+                snapshot.job.state_schema_target,
+            ));
+        }
         #[cfg(target_os = "macos")]
         if matches!(
             worker_install_route(&paths, declaration_verified_absent),
             WorkerInstallRoute::UnqualifiedSplitLegacy
         ) {
             return Err("legacy_worker_unqualified_before_activation".to_owned());
+        }
+        let Some(preflight_snapshot) = preflight_snapshot else {
+            return Err("update job not found".to_owned());
+        };
+        if preflight_snapshot.job.state != "queued" {
+            return Err(format!(
+                "update job {job_id} is {}, expected queued",
+                preflight_snapshot.job.state
+            ));
         }
         let store = UpdateStore::open(&paths)?;
         let job = store
@@ -3622,6 +3626,12 @@ pub(crate) fn worker_before_mutation(
             return Err(format!(
                 "update job {job_id} is {}, expected queued",
                 job.state
+            ));
+        }
+        if job.state_schema_source != job.state_schema_target {
+            return Err(cross_schema_offline_maintenance_error(
+                job.state_schema_source,
+                job.state_schema_target,
             ));
         }
         let _ = store.set_update_worker_pid(job_id, std::process::id(), now_ms_i64());
@@ -3635,22 +3645,6 @@ pub(crate) fn worker_before_mutation(
                 now_ms_i64(),
             )?;
             return Err("staged update binary is outside its job directory".to_owned());
-        }
-        if job.state_schema_source != job.state_schema_target {
-            let reason = cross_schema_offline_maintenance_error(
-                job.state_schema_source,
-                job.state_schema_target,
-            );
-            return fail_worker_before_activation(
-                &paths,
-                &store,
-                &job,
-                &binary,
-                &reason,
-                reason.clone(),
-                #[cfg(target_os = "macos")]
-                None,
-            );
         }
         let _hard_timeout = WorkerHardTimeoutGuard::start(
             paths.clone(),
@@ -8269,6 +8263,129 @@ mod tests {
         assert!(major_upgrade_record_path(&paths).is_file());
         assert!(backup.is_file());
         assert!(source_binary.is_file());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn worker_refuses_queued_cross_schema_job_before_update_store_open_or_pid_write() {
+        let _guard = crate::test_env::lock();
+        let root = env::temp_dir().join(format!(
+            "herdr-worker-cross-schema-ro-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
+        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
+        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
+        unsafe {
+            env::set_var("HERDR_MCP_CONFIG_DIR", &root);
+            env::remove_var("HERDR_MCP_EXEC_ID");
+            env::set_var("HERDR_MCP_INSTANCE", format!("wx-{}", std::process::id()));
+        }
+
+        let paths = test_runtime_paths(&root);
+        let dir = major_upgrade_dir(&paths);
+        fs::create_dir_all(&dir).unwrap();
+        let source_binary = major_upgrade_source_binary_path(&paths);
+        write_test_executable(
+            &source_binary,
+            "#!/bin/sh\n: > \"$HERDR_MCP_CONFIG_DIR/service_mutated\"\nexit 0\n",
+        );
+        let state = root.join("state.db");
+        write_test_state(&state, 15, "before-migration");
+        let backup = schema_upgrade_backup_path(&paths, 15, 16);
+        write_test_state(&backup, 15, "before-migration");
+        let job_id = "upd-cross-schema-ro-1";
+        let record = MajorUpgradeRecord {
+            record_version: MAJOR_UPGRADE_RECORD_VERSION,
+            job_id: Some(job_id.to_owned()),
+            source_state_schema: 15,
+            target_state_schema: 16,
+            source_binary: source_binary.to_string_lossy().into_owned(),
+            source_binary_sha256: sha256_file(&source_binary, BINARY_MAX_BYTES).unwrap(),
+            state_backup: backup.to_string_lossy().into_owned(),
+            state_backup_sha256: sha256_file(&backup, MAJOR_BACKUP_MAX_BYTES).unwrap(),
+            created_at_ms: now_ms_i64(),
+            writer_fence_proven: false,
+        };
+        write_major_upgrade_record(&paths, &record).unwrap();
+
+        let job_dir = root.join("update/jobs").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let staged_bin = job_dir.join("herdr-mcp-candidate");
+        fs::write(&staged_bin, b"staged-candidate-bytes").unwrap();
+        let store = UpdateStore::open(&paths).unwrap();
+        let job = UpdateJobRecord {
+            job_id: job_id.to_owned(),
+            version: "9.9.9".to_owned(),
+            target: current_target().unwrap().to_owned(),
+            asset_name: "candidate".to_owned(),
+            sha256: "a".repeat(64),
+            binary_path: staged_bin.to_string_lossy().into_owned(),
+            state_schema_source: 15,
+            state_schema_target: 16,
+            state: "queued".to_owned(),
+            detail: Some("queued cross-schema job".to_owned()),
+            worker_pid: None,
+            created_at: now_ms_i64(),
+            updated_at: now_ms_i64(),
+        };
+        store.create_update_job(&job).unwrap();
+        drop(store);
+
+        // Consolidate update store so update/ has only state.db + jobs/ and no maintenance.lock.
+        let update_db_path = root.join("update/state.db");
+        let conn = Connection::open(&update_db_path).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+        let _ = fs::remove_file(root.join("update/maintenance.lock"));
+        let _ = fs::remove_file(root.join("update/state.db-wal"));
+        let _ = fs::remove_file(root.join("update/state.db-shm"));
+
+        let update_db_bytes_before = fs::read(&update_db_path).unwrap();
+        let mut entries_before: Vec<_> = fs::read_dir(root.join("update"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_before.sort();
+
+        let err = worker_before_mutation(job_id, |_| Ok(())).unwrap_err();
+        assert!(err.contains("offline_maintenance_required"), "{err}");
+
+        // Must refuse without creating maintenance.lock, WAL/SHM sidecars,
+        // writing worker_pid/failed, deleting staging, or restarting service.
+        let mut entries_after: Vec<_> = fs::read_dir(root.join("update"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries_after.sort();
+        assert_eq!(entries_after, entries_before);
+        assert_eq!(fs::read(&update_db_path).unwrap(), update_db_bytes_before);
+        assert_eq!(fs::read(&staged_bin).unwrap(), b"staged-candidate-bytes");
+        assert!(!root.join("service_mutated").exists());
+        let read_job = UpdateStore::read_existing_job(&paths, job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_job.state, "queued");
+        assert_eq!(read_job.worker_pid, None);
+
+        unsafe {
+            match previous_config {
+                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
+                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+            match previous_exec {
+                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
+                None => env::remove_var("HERDR_MCP_EXEC_ID"),
+            }
+            match previous_instance {
+                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
+                None => env::remove_var("HERDR_MCP_INSTANCE"),
+            }
+        }
         fs::remove_dir_all(root).ok();
     }
 }
