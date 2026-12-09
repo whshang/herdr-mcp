@@ -425,6 +425,18 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
     // 5. Oversized qualification file (>128 KiB) must be refused.
     await writeFile(armQualPath, " ".repeat(LEGACY_QUALIFICATION_MAX_BYTES + 1));
     await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification asset size/);
+
+    // 6. A one-element array holding an otherwise valid source digest must be refused on type.
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, source_sha256: [validPayload.source_sha256] }));
+    await assert.rejects(buildRustReleaseManifest(options), /legacy qualification source_sha256 must be a JSON string/);
+
+    // 7. A one-element array holding the otherwise valid profile name must be refused on type.
+    await writeFile(armQualPath, JSON.stringify({ ...validPayload, profile: [validPayload.profile] }));
+    await assert.rejects(buildRustReleaseManifest(options), /legacy qualification profile must be a JSON string/);
+
+    // 8. A float literal for the i64 state_schema must be refused (Rust refuses `16.0`).
+    await writeFile(armQualPath, JSON.stringify(validPayload).replace('"state_schema":16', '"state_schema":16.0'));
+    await assert.rejects(buildRustReleaseManifest(options), /legacy qualification state_schema must be a JSON integer/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

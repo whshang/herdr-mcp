@@ -61,18 +61,27 @@ export const LEGACY_BRIDGE_PROFILES = Object.freeze({
     link: "preserve-existing-owner-and-credentials",
   }),
 });
-const LEGACY_QUALIFICATION_KEYS = Object.freeze([
-  "profile",
-  "platform",
-  "source_sha256",
-  "target_sha256",
-  "state_schema",
-  "control_hash",
-  "data",
-  "auth",
-  "layout",
-  "link",
-]);
+// Mirrors the Rust `updater::legacy_pair::Qualification` struct: every field is a JSON string
+// except the i64 `state_schema`. The exact JSON type is checked before any whitelist, format
+// or equality check, because the Rust deserializer refuses anything else.
+const LEGACY_QUALIFICATION_FIELD_TYPES = Object.freeze({
+  profile: "string",
+  platform: "string",
+  source_sha256: "string",
+  target_sha256: "string",
+  state_schema: "integer",
+  control_hash: "string",
+  data: "string",
+  auth: "string",
+  layout: "string",
+  link: "string",
+});
+const LEGACY_QUALIFICATION_KEYS = Object.freeze(Object.keys(LEGACY_QUALIFICATION_FIELD_TYPES));
+
+function hasExactJsonType(value, expected) {
+  if (expected === "integer") return typeof value === "number" && Number.isInteger(value);
+  return typeof value === expected;
+}
 
 export function releaseAssetName(version, target) {
   if (!RUST_RELEASE_TARGETS.includes(target)) throw new Error(`unsupported Rust release target: ${target}`);
@@ -224,8 +233,14 @@ export async function buildRustReleaseManifest({
     const qualBytes = await readFile(qualPath);
     const qualSha256 = createHash("sha256").update(qualBytes).digest("hex");
     let parsed;
+    const rawNumberSources = new Map();
     try {
-      parsed = JSON.parse(qualBytes.toString("utf8"));
+      parsed = JSON.parse(qualBytes.toString("utf8"), (key, value, context) => {
+        if (typeof value === "number" && typeof context?.source === "string") {
+          rawNumberSources.set(key, context.source);
+        }
+        return value;
+      });
     } catch (error) {
       throw new Error(`invalid legacy qualification JSON (${fileName}): ${error.message}`);
     }
@@ -239,6 +254,15 @@ export async function buildRustReleaseManifest({
     ) {
       throw new Error(`legacy qualification has missing or unexpected fields: ${fileName}`);
     }
+    for (const key of LEGACY_QUALIFICATION_KEYS) {
+      const expected = LEGACY_QUALIFICATION_FIELD_TYPES[key];
+      const rawNumber = rawNumberSources.get(key);
+      // Rust `i64` refuses float literals such as 16.0 that JSON.parse folds into 16.
+      const integerLiteral = typeof rawNumber !== "string" || rawNumber === String(parsed[key]);
+      if (!hasExactJsonType(parsed[key], expected) || (expected === "integer" && !integerLiteral)) {
+        throw new Error(`legacy qualification ${key} must be a JSON ${expected}: ${fileName}`);
+      }
+    }
     if (!Object.hasOwn(LEGACY_BRIDGE_PROFILES, parsed.profile)) {
       throw new Error(`unsupported legacy qualification profile: ${parsed.profile}`);
     }
@@ -246,7 +270,7 @@ export async function buildRustReleaseManifest({
     if (parsed.platform !== target) {
       throw new Error(`legacy qualification platform mismatch: ${parsed.platform} !== ${target}`);
     }
-    if (!/^[a-f0-9]{64}$/.test(String(parsed.source_sha256 || ""))) {
+    if (!/^[a-f0-9]{64}$/.test(parsed.source_sha256)) {
       throw new Error(`invalid legacy qualification source_sha256: ${fileName}`);
     }
     if (parsed.target_sha256 !== targetAsset.sha256 || parsed.source_sha256 === parsed.target_sha256) {
@@ -255,7 +279,7 @@ export async function buildRustReleaseManifest({
     if (parsed.state_schema !== stateSchema) {
       throw new Error(`legacy qualification state_schema mismatch: ${fileName}`);
     }
-    if (!/^sha256:[a-f0-9]{64}$/.test(String(parsed.control_hash || "")) || parsed.control_hash !== contract.contract_hash) {
+    if (!/^sha256:[a-f0-9]{64}$/.test(parsed.control_hash) || parsed.control_hash !== contract.contract_hash) {
       throw new Error(`legacy qualification control_hash mismatch: ${fileName}`);
     }
     if (
