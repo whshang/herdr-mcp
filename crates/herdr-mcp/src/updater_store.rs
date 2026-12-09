@@ -3,6 +3,8 @@ use crate::paths::RuntimePaths;
 use rusqlite::params;
 use rusqlite::{Connection, OptionalExtension};
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "macos")]
+use std::io::Read;
 use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
@@ -274,12 +276,89 @@ impl UpdateStore {
     }
 
     /// Read an existing update job without acquiring `maintenance.lock`, creating/chmodding/migrating
-    /// `update/state.db`, or opening the business `state.db`.
+    /// `update/state.db`, or creating `-wal`/`-shm` sidecars in `update/`.
     #[cfg(target_os = "macos")]
     pub(crate) fn read_existing_job(
         paths: &RuntimePaths,
         job_id: &str,
     ) -> Result<Option<UpdateJobRecord>, String> {
+        const MAX_READ_DB_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_READ_WAL_BYTES: u64 = 32 * 1024 * 1024;
+
+        struct TempSnapshotDir(PathBuf);
+        impl Drop for TempSnapshotDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn copy_regular_nofollow(
+            src: &Path,
+            dst: &Path,
+            max_bytes: u64,
+            label: &str,
+        ) -> Result<bool, String> {
+            match fs::symlink_metadata(src) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(format!("{label} is not a real file"));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(format!("cannot inspect {label}: {error}")),
+            }
+            let mut reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(src)
+                .map_err(|error| format!("cannot open {label}: {error}"))?;
+            let meta = reader
+                .metadata()
+                .map_err(|error| format!("cannot inspect opened {label}: {error}"))?;
+            if !meta.is_file() {
+                return Err(format!("{label} is not a real file"));
+            }
+            if meta.len() > max_bytes {
+                return Err(format!("{label} exceeds maximum size"));
+            }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            (&mut reader)
+                .take(max_bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("cannot read {label}: {error}"))?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(format!("{label} exceeds maximum size"));
+            }
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dst)
+                .map_err(|error| format!("cannot stage {label} snapshot: {error}"))?;
+            std::io::Write::write_all(&mut writer, &bytes)
+                .map_err(|error| format!("cannot write {label} snapshot: {error}"))?;
+            Ok(true)
+        }
+
+        fn sqlite_file_uri(path: &Path) -> Result<String, String> {
+            use std::fmt::Write;
+            let raw = path
+                .to_str()
+                .ok_or_else(|| "snapshot path is not valid UTF-8".to_owned())?;
+            let mut out = String::from("file:");
+            for byte in raw.as_bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'~')
+                {
+                    out.push(*byte as char);
+                } else {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+            out.push_str("?immutable=1");
+            Ok(out)
+        }
+
         let update_dir = paths.config_dir.join("update");
         for dir in [&paths.config_dir, &update_dir] {
             let meta = fs::symlink_metadata(dir)
@@ -300,11 +379,54 @@ impl UpdateStore {
                 return Err(format!("cannot inspect update state database: {error}"));
             }
         }
-        let conn = Connection::open_with_flags(
+
+        static SNAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp_root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let seq = SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let snap_dir = temp_root.join(format!(
+            "herdr-update-ro-{}-{seq}-{}",
+            std::process::id(),
+            crate::updater::now_ms_i64()
+        ));
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&snap_dir)
+            .map_err(|error| format!("cannot create read-only snapshot directory: {error}"))?;
+        let _guard = TempSnapshotDir(snap_dir.clone());
+
+        let snap_db = snap_dir.join("state.db");
+        if !copy_regular_nofollow(
             &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| format!("cannot open update state database read-only: {error}"))?;
+            &snap_db,
+            MAX_READ_DB_BYTES,
+            "update state database",
+        )? {
+            return Ok(None);
+        }
+        let has_wal = copy_regular_nofollow(
+            &update_dir.join("state.db-wal"),
+            &snap_dir.join("state.db-wal"),
+            MAX_READ_WAL_BYTES,
+            "update state WAL",
+        )?;
+
+        let conn = if has_wal {
+            Connection::open_with_flags(
+                &snap_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        } else {
+            let uri = sqlite_file_uri(&snap_db)?;
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+        }
+        .map_err(|error| format!("cannot open update state database snapshot: {error}"))?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|error| format!("cannot configure update state timeout: {error}"))?;
         conn.execute_batch("PRAGMA query_only = ON;")
@@ -860,6 +982,78 @@ mod tests {
         fs::write(&outside, b"not sqlite").unwrap();
         symlink(&outside, paths.config_dir.join("update/state.db")).unwrap();
         assert!(UpdateStore::open(&paths).is_err());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update_dir_digest_listing(dir: &Path) -> Vec<(String, String)> {
+        use sha2::{Digest, Sha256};
+
+        let mut entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let bytes = fs::read(entry.path()).unwrap();
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                (name, digest)
+            })
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_existing_job_leaves_update_dir_byte_identical_without_wal_or_shm() {
+        let (root, paths) = fixture();
+        let store = UpdateStore::open(&paths).unwrap();
+        let record = job("upd-zero-write-clean", "queued", 100);
+        store.create_update_job(&record).unwrap();
+        drop(store);
+
+        let update_dir = paths.config_dir.join("update");
+        assert!(!update_dir.join("state.db-wal").exists());
+        assert!(!update_dir.join("state.db-shm").exists());
+        let before = update_dir_digest_listing(&update_dir);
+
+        let read = UpdateStore::read_existing_job(&paths, "upd-zero-write-clean")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.job_id, "upd-zero-write-clean");
+        assert_eq!(read.state, "queued");
+        assert!(
+            UpdateStore::read_existing_job(&paths, "upd-missing")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(update_dir_digest_listing(&update_dir), before);
+        assert!(!update_dir.join("state.db-wal").exists());
+        assert!(!update_dir.join("state.db-shm").exists());
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_existing_job_reads_uncheckpointed_wal_without_mutating_update_dir() {
+        let (root, paths) = fixture();
+        let store = UpdateStore::open(&paths).unwrap();
+        let record = job("upd-zero-write-wal", "queued", 200);
+        store.create_update_job(&record).unwrap();
+
+        let update_dir = paths.config_dir.join("update");
+        assert!(update_dir.join("state.db-wal").exists());
+        let before = update_dir_digest_listing(&update_dir);
+
+        let read = UpdateStore::read_existing_job(&paths, "upd-zero-write-wal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.job_id, "upd-zero-write-wal");
+        assert_eq!(read.state, "queued");
+        assert_eq!(update_dir_digest_listing(&update_dir), before);
+
+        drop(store);
         fs::remove_dir_all(root).ok();
     }
 }
