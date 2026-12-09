@@ -8,14 +8,69 @@ use super::{
 use crate::{release_trust, updater_store::UpdateJobRecord};
 use serde::Deserialize;
 use std::{
+    collections::HashSet,
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
-const PLATFORM: &str = "aarch64-apple-darwin";
+const QUALIFIED_BRIDGE_PLATFORMS: &[&str] = &["aarch64-apple-darwin"];
 const STOCK: &str = "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03";
 const MANIFEST: &str = "runtime-manifest.json";
+const LEGACY_MANIFEST: &str = "release-manifest.json";
+const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
+pub(super) const QUALIFICATION_MAX_BYTES: usize = 128 * 1024;
+
+pub(super) fn is_bridge_qualified_platform(platform: &str) -> bool {
+    QUALIFIED_BRIDGE_PLATFORMS.contains(&platform)
+}
+
+pub(super) fn qualification_asset_name(version: &str, platform: &str) -> String {
+    format!("legacy-pair-qualification-{version}-{platform}.json")
+}
+
+pub(super) fn qualification_asset_url(
+    identity: &release_trust::ReleaseIdentity,
+    asset_name: &str,
+) -> Check<url::Url> {
+    if !super::valid_asset_name(asset_name) {
+        return Err(Refusal::Qualification);
+    }
+    url::Url::parse(&format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        identity.repository, identity.tag, asset_name
+    ))
+    .map_err(|_| Refusal::Qualification)
+}
+
+pub(super) fn verify_qualification_bytes(bytes: &[u8], expected_sha256: &str) -> Check<()> {
+    if bytes.is_empty()
+        || bytes.len() > QUALIFICATION_MAX_BYTES
+        || !valid_sha256(expected_sha256)
+        || sha256_bytes(bytes) != expected_sha256
+    {
+        return Err(Refusal::Qualification);
+    }
+    Ok(())
+}
+
+fn valid_git_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_platform_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.contains('-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(super) enum Refusal {
@@ -44,6 +99,13 @@ impl Refusal {
 }
 type Check<T> = Result<T, Refusal>;
 
+/// Exact manifest bytes + attestation for read-only bridge classification; never authorizes a bridge.
+pub(super) struct ManifestEnvelope<'a> {
+    pub(super) manifest_name: &'a str,
+    pub(super) bytes: &'a [u8],
+    pub(super) manifest_attestation: &'a [u8],
+}
+
 /// Exact bytes and GitHub responses; this input is never an authorization.
 pub(super) struct Envelope<'a> {
     pub(super) bytes: &'a [u8],
@@ -55,9 +117,10 @@ struct AuthenticRelease {
     value: serde_json::Value,
     manifest_digest: String,
 }
-fn authenticate(e: &Envelope<'_>, tag: &str) -> Check<AuthenticRelease> {
-    if e.bytes.is_empty()
-        || e.bytes.len() > 1024 * 1024
+fn authenticate(e: &Envelope<'_>, platform: &str, tag: &str) -> Check<AuthenticRelease> {
+    if !valid_platform_name(platform)
+        || e.bytes.is_empty()
+        || e.bytes.len() > MANIFEST_MAX_BYTES
         || [e.manifest_attestation, e.binary_attestation]
             .iter()
             .any(|a| a.is_empty() || a.len() > ATTESTATION_MAX_BYTES)
@@ -65,8 +128,8 @@ fn authenticate(e: &Envelope<'_>, tag: &str) -> Check<AuthenticRelease> {
         return Err(Refusal::ReleaseTrust);
     }
     let value = serde_json::from_slice(e.bytes).map_err(|_| Refusal::ReleaseTrust)?;
-    let plan = parse_release_plan(&value, PLATFORM).map_err(|_| Refusal::ReleaseTrust)?;
-    if plan.tag != tag {
+    let plan = parse_release_plan(&value, platform).map_err(|_| Refusal::ReleaseTrust)?;
+    if plan.tag != tag || plan.asset.target != platform {
         return Err(Refusal::ReleaseTrust);
     }
     let digest = sha256_bytes(e.bytes);
@@ -97,7 +160,75 @@ struct Declaration {
     source_commit: String,
     source_sha256: String,
     target_sha256: String,
+    #[serde(default)]
+    qualification_asset: Option<String>,
     qualification_sha256: String,
+}
+struct ValidatedDeclaration {
+    platform: String,
+    source_commit: String,
+    source_sha256: String,
+    target_sha256: String,
+    qualification_asset: String,
+    qualification_sha256: String,
+}
+fn parse_declarations(
+    manifest_value: &serde_json::Value,
+    manifest_version: &str,
+) -> Check<Option<Vec<ValidatedDeclaration>>> {
+    let Some(raw_pairs) = manifest_value.get("legacy_compatible_pairs") else {
+        return Ok(None);
+    };
+    let Some(rows) = raw_pairs.as_array() else {
+        return Err(Refusal::MissingPair);
+    };
+    let mut validated = Vec::with_capacity(rows.len());
+    let mut seen_commits = HashSet::new();
+    let mut seen_sources = HashSet::new();
+    for row in rows {
+        let Some(obj) = row.as_object() else {
+            return Err(Refusal::MissingPair);
+        };
+        if let Some(asset_val) = obj.get("qualification_asset")
+            && !asset_val.is_string()
+        {
+            return Err(Refusal::MissingPair);
+        }
+        let decl: Declaration =
+            serde_json::from_value(row.clone()).map_err(|_| Refusal::MissingPair)?;
+        if !valid_platform_name(&decl.platform)
+            || !valid_git_sha(&decl.source_commit)
+            || !valid_sha256(&decl.source_sha256)
+            || !valid_sha256(&decl.target_sha256)
+            || !valid_sha256(&decl.qualification_sha256)
+        {
+            return Err(Refusal::MissingPair);
+        }
+        let expected_asset = qualification_asset_name(manifest_version, &decl.platform);
+        let qualification_asset = match decl.qualification_asset {
+            Some(asset) => {
+                if asset != expected_asset || !super::valid_asset_name(&asset) {
+                    return Err(Refusal::MissingPair);
+                }
+                asset
+            }
+            None => expected_asset,
+        };
+        if !seen_commits.insert((decl.platform.clone(), decl.source_commit.clone()))
+            || !seen_sources.insert((decl.platform.clone(), decl.source_sha256.clone()))
+        {
+            return Err(Refusal::MissingPair);
+        }
+        validated.push(ValidatedDeclaration {
+            platform: decl.platform,
+            source_commit: decl.source_commit,
+            source_sha256: decl.source_sha256,
+            target_sha256: decl.target_sha256,
+            qualification_asset,
+            qualification_sha256: decl.qualification_sha256,
+        });
+    }
+    Ok(Some(validated))
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,20 +246,23 @@ struct Qualification {
 }
 /// Non-Deserialize, private construction; retained manifest digests identify both exact releases.
 struct QualifiedPair {
+    platform: String,
     source: String,
     target: String,
     source_manifest: String,
     target_manifest: String,
     asset_name: String,
+    qualification_asset: String,
     qualifier: String,
     schema: i64,
 }
 fn qualify(s: &AuthenticRelease, t: &AuthenticRelease, evidence: &[u8]) -> Check<QualifiedPair> {
+    let platform = s.plan.asset.target.as_str();
     if s.plan.tag != "v1.4.1"
         || s.plan.identity.source_commit != STOCK
         || t.plan.tag != "v1.5.0"
-        || s.plan.asset.target != PLATFORM
-        || t.plan.asset.target != PLATFORM
+        || !valid_platform_name(platform)
+        || t.plan.asset.target != platform
         || s.plan.asset.sha256 == t.plan.asset.sha256
         || s.plan.state_schema_migration.is_some()
         || t.plan.state_schema_migration.is_some()
@@ -139,33 +273,25 @@ fn qualify(s: &AuthenticRelease, t: &AuthenticRelease, evidence: &[u8]) -> Check
     {
         return Err(Refusal::Incompatible);
     }
-    let rows = t
-        .value
-        .get("legacy_compatible_pairs")
-        .and_then(|v| v.as_array())
-        .ok_or(Refusal::MissingPair)?;
-    let mut rows = rows.iter().filter(|r| {
-        r["platform"].as_str() == Some(PLATFORM) && r["source_commit"].as_str() == Some(STOCK)
-    });
-    let row = rows.next().ok_or(Refusal::MissingPair)?;
-    if rows.next().is_some() {
+    let rows =
+        parse_declarations(&t.value, &t.plan.version.to_string())?.ok_or(Refusal::MissingPair)?;
+    let mut matching = rows
+        .into_iter()
+        .filter(|r| r.platform == platform && r.source_commit == STOCK);
+    let row = matching.next().ok_or(Refusal::MissingPair)?;
+    if matching.next().is_some() {
         return Err(Refusal::MissingPair);
     }
-    let row: Declaration = serde_json::from_value(row.clone()).map_err(|_| Refusal::MissingPair)?;
-    if row.platform != PLATFORM
-        || row.source_commit != STOCK
+    if !is_bridge_qualified_platform(platform)
         || row.source_sha256 != s.plan.asset.sha256
         || row.target_sha256 != t.plan.asset.sha256
-        || !valid_sha256(&row.qualification_sha256)
-        || evidence.is_empty()
-        || evidence.len() > 128 * 1024
-        || sha256_bytes(evidence) != row.qualification_sha256
     {
         return Err(Refusal::Qualification);
     }
+    verify_qualification_bytes(evidence, &row.qualification_sha256)?;
     let q: Qualification = serde_json::from_slice(evidence).map_err(|_| Refusal::Qualification)?;
     if q.profile != "stock-1.4.1-split-v1"
-        || q.platform != PLATFORM
+        || q.platform != platform
         || q.source_sha256 != row.source_sha256
         || q.target_sha256 != row.target_sha256
         || q.state_schema != crate::state_store::SCHEMA_VERSION
@@ -178,11 +304,13 @@ fn qualify(s: &AuthenticRelease, t: &AuthenticRelease, evidence: &[u8]) -> Check
         return Err(Refusal::Qualification);
     }
     Ok(QualifiedPair {
+        platform: platform.to_owned(),
         source: row.source_sha256,
         target: row.target_sha256,
         source_manifest: s.manifest_digest.clone(),
         target_manifest: t.manifest_digest.clone(),
         asset_name: t.plan.asset.name.clone(),
+        qualification_asset: row.qualification_asset,
         qualifier: row.qualification_sha256,
         schema: q.state_schema,
     })
@@ -297,18 +425,169 @@ pub(super) enum TargetBridgeDeclaration {
         source_commit: String,
         source_sha256: String,
         target_sha256: String,
+        qualification_asset: String,
         qualification_sha256: String,
     },
     DeclaredInvalid(Refusal),
     NotDeclared,
 }
 
-pub(super) fn authenticate_target_manifest(
+fn bind_classification_manifest(
+    value: serde_json::Value,
+    manifest_digest: String,
+    platform: &str,
+    expected_tag: &str,
+    expected_asset_name: &str,
+    expected_target_sha256: &str,
+    expected_size: Option<u64>,
+) -> Check<VerifiedTargetManifest> {
+    if !valid_platform_name(platform)
+        || !super::valid_asset_name(expected_asset_name)
+        || !valid_sha256(expected_target_sha256)
+    {
+        return Err(Refusal::ReleaseTrust);
+    }
+    let plan = parse_release_plan(&value, platform).map_err(|_| Refusal::ReleaseTrust)?;
+    if plan.tag != expected_tag
+        || plan.asset.target != platform
+        || plan.asset.name != expected_asset_name
+        || plan.asset.sha256 != expected_target_sha256
+        || expected_size.is_some_and(|size| plan.asset.size != size)
+    {
+        return Err(Refusal::ReleaseTrust);
+    }
+    Ok(VerifiedTargetManifest {
+        value,
+        plan,
+        manifest_digest,
+    })
+}
+
+pub(super) fn authenticate_manifest_for_classification_with<Verify>(
+    e: &ManifestEnvelope<'_>,
+    platform: &str,
+    expected_tag: &str,
+    expected_asset_name: &str,
+    expected_target_sha256: &str,
+    expected_size: Option<u64>,
+    verify_attestation: Verify,
+) -> Check<VerifiedTargetManifest>
+where
+    Verify: Fn(&[u8], &str, &str, &release_trust::ReleaseIdentity) -> Result<(), String>,
+{
+    if (e.manifest_name != MANIFEST && e.manifest_name != LEGACY_MANIFEST)
+        || e.bytes.is_empty()
+        || e.bytes.len() > MANIFEST_MAX_BYTES
+        || e.manifest_attestation.is_empty()
+        || e.manifest_attestation.len() > ATTESTATION_MAX_BYTES
+    {
+        return Err(Refusal::ReleaseTrust);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(e.bytes).map_err(|_| Refusal::ReleaseTrust)?;
+    let digest = sha256_bytes(e.bytes);
+    let verified = bind_classification_manifest(
+        value,
+        digest,
+        platform,
+        expected_tag,
+        expected_asset_name,
+        expected_target_sha256,
+        expected_size,
+    )?;
+    verify_attestation(
+        e.manifest_attestation,
+        e.manifest_name,
+        &verified.manifest_digest,
+        &verified.plan.identity,
+    )
+    .map_err(|_| Refusal::ReleaseTrust)?;
+    Ok(verified)
+}
+
+pub(super) fn authenticate_manifest_for_classification(
+    e: &ManifestEnvelope<'_>,
+    platform: &str,
+    expected_tag: &str,
+    expected_asset_name: &str,
+    expected_target_sha256: &str,
+    expected_size: Option<u64>,
+) -> Check<VerifiedTargetManifest> {
+    authenticate_manifest_for_classification_with(
+        e,
+        platform,
+        expected_tag,
+        expected_asset_name,
+        expected_target_sha256,
+        expected_size,
+        release_trust::verify_github_attestations,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_cached_target_manifest_for_classification_with<Verify>(
+    config_dir: &Path,
+    platform: &str,
+    expected_tag: &str,
+    expected_asset_name: &str,
+    expected_target_sha256: &str,
+    expected_size: Option<u64>,
+    now_secs: i64,
+    verify_attestation: Verify,
+) -> Check<VerifiedTargetManifest>
+where
+    Verify: Fn(&[u8], &str, &str, &release_trust::ReleaseIdentity) -> Result<(), String>,
+{
+    let cached = super::release_plan::load_verified_cached_manifest_for_tag_with(
+        config_dir,
+        expected_tag,
+        now_secs,
+        verify_attestation,
+    )
+    .map_err(|_| Refusal::ReleaseTrust)?;
+    let verified = bind_classification_manifest(
+        cached.value,
+        cached.manifest_sha256,
+        platform,
+        expected_tag,
+        expected_asset_name,
+        expected_target_sha256,
+        expected_size,
+    )?;
+    if verified.plan.identity != cached.identity {
+        return Err(Refusal::ReleaseTrust);
+    }
+    Ok(verified)
+}
+
+pub(super) fn load_cached_target_manifest_for_classification(
+    config_dir: &Path,
+    platform: &str,
+    expected_tag: &str,
+    expected_asset_name: &str,
+    expected_target_sha256: &str,
+    expected_size: Option<u64>,
+    now_secs: i64,
+) -> Check<VerifiedTargetManifest> {
+    load_cached_target_manifest_for_classification_with(
+        config_dir,
+        platform,
+        expected_tag,
+        expected_asset_name,
+        expected_target_sha256,
+        expected_size,
+        now_secs,
+        release_trust::verify_github_attestations,
+    )
+}
+
+pub(super) fn authenticate_target_manifest_for_platform(
     e: &Envelope<'_>,
+    platform: &str,
     expected_tag: &str,
     expected_target_sha256: &str,
 ) -> Check<VerifiedTargetManifest> {
-    let auth = authenticate(e, expected_tag)?;
+    let auth = authenticate(e, platform, expected_tag)?;
     if auth.plan.asset.sha256 != expected_target_sha256 {
         return Err(Refusal::ReleaseTrust);
     }
@@ -319,16 +598,32 @@ pub(super) fn authenticate_target_manifest(
     })
 }
 
-#[cfg(test)]
-pub(super) fn verified_target_manifest_after_sigstore_for_test(
-    bytes: &[u8],
+pub(super) fn authenticate_target_manifest(
+    e: &Envelope<'_>,
     expected_tag: &str,
     expected_target_sha256: &str,
 ) -> Check<VerifiedTargetManifest> {
+    let platform = super::current_target().map_err(|_| Refusal::ReleaseTrust)?;
+    authenticate_target_manifest_for_platform(e, platform, expected_tag, expected_target_sha256)
+}
+
+#[cfg(test)]
+pub(super) fn verified_target_manifest_after_sigstore_for_platform_for_test(
+    bytes: &[u8],
+    platform: &str,
+    expected_tag: &str,
+    expected_target_sha256: &str,
+) -> Check<VerifiedTargetManifest> {
+    if !valid_platform_name(platform) || bytes.is_empty() || bytes.len() > MANIFEST_MAX_BYTES {
+        return Err(Refusal::ReleaseTrust);
+    }
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| Refusal::ReleaseTrust)?;
-    let plan = parse_release_plan(&value, PLATFORM).map_err(|_| Refusal::ReleaseTrust)?;
-    if plan.tag != expected_tag || plan.asset.sha256 != expected_target_sha256 {
+    let plan = parse_release_plan(&value, platform).map_err(|_| Refusal::ReleaseTrust)?;
+    if plan.tag != expected_tag
+        || plan.asset.target != platform
+        || plan.asset.sha256 != expected_target_sha256
+    {
         return Err(Refusal::ReleaseTrust);
     }
     Ok(VerifiedTargetManifest {
@@ -338,43 +633,59 @@ pub(super) fn verified_target_manifest_after_sigstore_for_test(
     })
 }
 
+#[cfg(test)]
+pub(super) fn verified_target_manifest_after_sigstore_for_test(
+    bytes: &[u8],
+    expected_tag: &str,
+    expected_target_sha256: &str,
+) -> Check<VerifiedTargetManifest> {
+    let platform = super::current_target().map_err(|_| Refusal::ReleaseTrust)?;
+    verified_target_manifest_after_sigstore_for_platform_for_test(
+        bytes,
+        platform,
+        expected_tag,
+        expected_target_sha256,
+    )
+}
+
 pub(super) fn inspect_target_declaration(
     manifest: &VerifiedTargetManifest,
     expected_platform: &str,
     local_source_sha256: Option<&str>,
 ) -> TargetBridgeDeclaration {
-    let Some(raw_pairs) = manifest.value.get("legacy_compatible_pairs") else {
+    if !valid_platform_name(expected_platform) || manifest.plan.asset.target != expected_platform {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::ReleaseTrust);
+    }
+    let rows = match parse_declarations(&manifest.value, &manifest.plan.version.to_string()) {
+        Ok(Some(rows)) => rows,
+        Ok(None) => return TargetBridgeDeclaration::NotDeclared,
+        Err(refusal) => return TargetBridgeDeclaration::DeclaredInvalid(refusal),
+    };
+    let platform_rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.platform == expected_platform)
+        .collect();
+    if platform_rows.is_empty() {
         return TargetBridgeDeclaration::NotDeclared;
+    }
+    if platform_rows.iter().any(|row| {
+        row.target_sha256 != manifest.plan.asset.sha256 || row.source_sha256 == row.target_sha256
+    }) {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::Qualification);
+    }
+    let Some(source_sha) = local_source_sha256.filter(|sha| valid_sha256(sha)) else {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::LocalIdentity);
     };
-    let Some(rows) = raw_pairs.as_array() else {
-        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair);
-    };
-    let Some(source_sha) = local_source_sha256 else {
-        return TargetBridgeDeclaration::NotDeclared;
-    };
-    let mut matching = rows.iter().filter(|row| {
-        row.get("platform").and_then(|v| v.as_str()) == Some(expected_platform)
-            && match row.get("source_sha256").and_then(|v| v.as_str()) {
-                Some(declared_src) => declared_src == source_sha,
-                None => true,
-            }
-    });
-    let Some(first) = matching.next() else {
+    let mut matching = platform_rows
+        .into_iter()
+        .filter(|row| row.source_sha256 == source_sha);
+    let Some(row) = matching.next() else {
         return TargetBridgeDeclaration::NotDeclared;
     };
     if matching.next().is_some() {
         return TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair);
     }
-    let Ok(row) = serde_json::from_value::<Declaration>(first.clone()) else {
-        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair);
-    };
-    if row.platform != expected_platform
-        || row.source_sha256 != source_sha
-        || row.target_sha256 != manifest.plan.asset.sha256
-        || !valid_sha256(&row.source_sha256)
-        || !valid_sha256(&row.target_sha256)
-        || !valid_sha256(&row.qualification_sha256)
-    {
+    if !is_bridge_qualified_platform(&row.platform) {
         return TargetBridgeDeclaration::DeclaredInvalid(Refusal::Qualification);
     }
     TargetBridgeDeclaration::Declared {
@@ -382,6 +693,7 @@ pub(super) fn inspect_target_declaration(
         source_commit: row.source_commit,
         source_sha256: row.source_sha256,
         target_sha256: row.target_sha256,
+        qualification_asset: row.qualification_asset,
         qualification_sha256: row.qualification_sha256,
     }
 }
@@ -513,7 +825,9 @@ impl ActiveAttempt {
 }
 
 #[cfg(test)]
-pub(super) fn verify_after_sigstore_for_test<'a>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_after_sigstore_for_platform_for_test<'a>(
+    platform: &str,
     source_manifest: &[u8],
     target_manifest: &[u8],
     qualification: &[u8],
@@ -522,11 +836,14 @@ pub(super) fn verify_after_sigstore_for_test<'a>(
     disk: &OnDisk<'_>,
     job: &'a UpdateJobRecord,
 ) -> Check<VerifiedPair<'a>> {
+    if !valid_platform_name(platform) {
+        return Err(Refusal::ReleaseTrust);
+    }
     let parse = |bytes: &[u8], tag: &str| -> Check<AuthenticRelease> {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| Refusal::ReleaseTrust)?;
-        let plan = parse_release_plan(&value, PLATFORM).map_err(|_| Refusal::ReleaseTrust)?;
-        if plan.tag != tag {
+        let plan = parse_release_plan(&value, platform).map_err(|_| Refusal::ReleaseTrust)?;
+        if plan.tag != tag || plan.asset.target != platform {
             return Err(Refusal::ReleaseTrust);
         }
         Ok(AuthenticRelease {
@@ -538,6 +855,29 @@ pub(super) fn verify_after_sigstore_for_test<'a>(
     let s = parse(source_manifest, "v1.4.1")?;
     let t = parse(target_manifest, "v1.5.0")?;
     bind(qualify(&s, &t, qualification)?, live, active, disk, job)
+}
+
+#[cfg(test)]
+pub(super) fn verify_after_sigstore_for_test<'a>(
+    source_manifest: &[u8],
+    target_manifest: &[u8],
+    qualification: &[u8],
+    live: Option<&'a LiveAttempt>,
+    active: Option<&ActiveAttempt>,
+    disk: &OnDisk<'_>,
+    job: &'a UpdateJobRecord,
+) -> Check<VerifiedPair<'a>> {
+    let platform = super::current_target().map_err(|_| Refusal::ReleaseTrust)?;
+    verify_after_sigstore_for_platform_for_test(
+        platform,
+        source_manifest,
+        target_manifest,
+        qualification,
+        live,
+        active,
+        disk,
+        job,
+    )
 }
 
 fn bind<'a>(
@@ -557,7 +897,7 @@ fn bind<'a>(
         || live.epoch == 0
         || job.state != "queued"
         || job.version != "1.5.0"
-        || job.target != PLATFORM
+        || job.target != pair.platform
         || job.asset_name != pair.asset_name
         || job.sha256 != pair.target
         || job.state_schema_source != pair.schema
@@ -621,6 +961,22 @@ fn bind<'a>(
 }
 /// Claimed-bridge verifier: failure can yield only a refusal, never generic install.
 /// Not wired into the legacy production worker.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_claimed_for_platform<'a>(
+    platform: &str,
+    s: Envelope<'_>,
+    t: Envelope<'_>,
+    qualification: &[u8],
+    live: Option<&'a LiveAttempt>,
+    active: Option<&ActiveAttempt>,
+    disk: &OnDisk<'_>,
+    job: &'a UpdateJobRecord,
+) -> Check<VerifiedPair<'a>> {
+    let s = authenticate(&s, platform, "v1.4.1")?;
+    let t = authenticate(&t, platform, "v1.5.0")?;
+    bind(qualify(&s, &t, qualification)?, live, active, disk, job)
+}
+
 pub(super) fn verify_claimed<'a>(
     s: Envelope<'_>,
     t: Envelope<'_>,
@@ -630,9 +986,8 @@ pub(super) fn verify_claimed<'a>(
     disk: &OnDisk<'_>,
     job: &'a UpdateJobRecord,
 ) -> Check<VerifiedPair<'a>> {
-    let s = authenticate(&s, "v1.4.1")?;
-    let t = authenticate(&t, "v1.5.0")?;
-    bind(qualify(&s, &t, qualification)?, live, active, disk, job)
+    let platform = super::current_target().map_err(|_| Refusal::ReleaseTrust)?;
+    verify_claimed_for_platform(platform, s, t, qualification, live, active, disk, job)
 }
 
 #[cfg(test)]
@@ -642,24 +997,81 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    fn manifest(version: &str, commit: &str, bytes: &[u8]) -> Value {
+    const TEST_ARM64: &str = "aarch64-apple-darwin";
+    const TEST_INTEL: &str = "x86_64-apple-darwin";
+
+    fn manifest_for_platforms(version: &str, commit: &str, platforms: &[(&str, &[u8])]) -> Value {
         let c = crate::contract::identity().unwrap();
         let tag = format!("v{version}");
-        let name = format!("herdr-mcp-{version}-{PLATFORM}");
-        json!({"schema_version": release_trust::MANIFEST_SCHEMA_VERSION,
-          "product":"herdr-mcp","state_schema":crate::state_store::SCHEMA_VERSION,"version":version,"tag":tag,
-          "release_identity":{"tag":tag,"source_commit":commit,"source_ref":format!("refs/tags/{tag}")},
-          "repository_identity":{"repository":release_trust::RELEASE_REPOSITORY,"repository_id":release_trust::RELEASE_REPOSITORY_ID},
-          "provenance":{"predicate_type":release_trust::SLSA_PROVENANCE_V1,"attestation":release_trust::GITHUB_ARTIFACT_ATTESTATION,
-              "bundle_media_type":release_trust::SIGSTORE_BUNDLE_V03,"workflow":release_trust::RELEASE_WORKFLOW,
-              "workflow_name":release_trust::RELEASE_WORKFLOW_NAME,"issuer":release_trust::RELEASE_ISSUER,"runner_environment":release_trust::RELEASE_RUNNER_ENVIRONMENT},
-          "contract":{"epoch":c.epoch,"hash":c.hash,"tool_count":c.tool_count},
-          "assets":[{"name":name,"target":PLATFORM,"size":bytes.len(),"sha256":sha256_bytes(bytes),
-              "url":format!("https://github.com/{}/releases/download/{tag}/{name}",release_trust::RELEASE_REPOSITORY)}]
+        let assets: Vec<Value> = platforms
+            .iter()
+            .map(|(platform, bytes)| {
+                let name = format!("herdr-mcp-{version}-{platform}");
+                json!({
+                    "name": name,
+                    "target": platform,
+                    "size": bytes.len(),
+                    "sha256": sha256_bytes(bytes),
+                    "url": format!(
+                        "https://github.com/{}/releases/download/{tag}/{name}",
+                        release_trust::RELEASE_REPOSITORY
+                    )
+                })
+            })
+            .collect();
+        json!({
+            "schema_version": release_trust::MANIFEST_SCHEMA_VERSION,
+            "product": "herdr-mcp",
+            "state_schema": crate::state_store::SCHEMA_VERSION,
+            "version": version,
+            "tag": tag,
+            "release_identity": {
+                "tag": tag,
+                "source_commit": commit,
+                "source_ref": format!("refs/tags/{tag}")
+            },
+            "repository_identity": {
+                "repository": release_trust::RELEASE_REPOSITORY,
+                "repository_id": release_trust::RELEASE_REPOSITORY_ID
+            },
+            "provenance": {
+                "predicate_type": release_trust::SLSA_PROVENANCE_V1,
+                "attestation": release_trust::GITHUB_ARTIFACT_ATTESTATION,
+                "bundle_media_type": release_trust::SIGSTORE_BUNDLE_V03,
+                "workflow": release_trust::RELEASE_WORKFLOW,
+                "workflow_name": release_trust::RELEASE_WORKFLOW_NAME,
+                "issuer": release_trust::RELEASE_ISSUER,
+                "runner_environment": release_trust::RELEASE_RUNNER_ENVIRONMENT
+            },
+            "contract": {"epoch": c.epoch, "hash": c.hash, "tool_count": c.tool_count},
+            "assets": assets
         })
     }
+
+    fn manifest(version: &str, commit: &str, bytes: &[u8]) -> Value {
+        manifest_for_platforms(version, commit, &[(TEST_ARM64, bytes)])
+    }
+
+    fn qualification_json(platform: &str, source_bytes: &[u8], target_bytes: &[u8]) -> Value {
+        json!({
+            "profile": "stock-1.4.1-split-v1",
+            "platform": platform,
+            "source_sha256": sha256_bytes(source_bytes),
+            "target_sha256": sha256_bytes(target_bytes),
+            "state_schema": crate::state_store::SCHEMA_VERSION,
+            "control_hash": crate::contract::identity().unwrap().hash,
+            "data": "bidirectional-same-store-no-rewind",
+            "auth": "existing-broker-identity-no-prompt",
+            "layout": "split-candidate-no-host-migration",
+            "link": "preserve-existing-owner-and-credentials"
+        })
+    }
+
     const A: &[u8] = b"isolated old artifact";
     const B: &[u8] = b"isolated new artifact";
+    const INTEL_A: &[u8] = b"isolated old intel artifact";
+    const INTEL_B: &[u8] = b"isolated new intel artifact";
+
     struct Claims {
         s: Value,
         t: Value,
@@ -669,26 +1081,29 @@ mod tests {
         fn new() -> Self {
             let s = manifest("1.4.1", STOCK, A);
             let mut t = manifest("1.5.0", &"b".repeat(40), B);
-            let q = json!({"profile":"stock-1.4.1-split-v1","platform":PLATFORM,"source_sha256":sha256_bytes(A),"target_sha256":sha256_bytes(B),
-                "state_schema":crate::state_store::SCHEMA_VERSION,"control_hash":crate::contract::identity().unwrap().hash,
-                "data":"bidirectional-same-store-no-rewind","auth":"existing-broker-identity-no-prompt","layout":"split-candidate-no-host-migration",
-                "link":"preserve-existing-owner-and-credentials"});
-            t["legacy_compatible_pairs"] = json!([{"platform":PLATFORM,"source_commit":STOCK,"source_sha256":sha256_bytes(A),"target_sha256":sha256_bytes(B),
-                "qualification_sha256":sha256_bytes(&serde_json::to_vec(&q).unwrap())}]);
+            let q = qualification_json(TEST_ARM64, A, B);
+            t["legacy_compatible_pairs"] = json!([{
+                "platform": TEST_ARM64,
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(A),
+                "target_sha256": sha256_bytes(B),
+                "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+                "qualification_sha256": sha256_bytes(&serde_json::to_vec(&q).unwrap())
+            }]);
             Self { s, t, q }
         }
         // Only test-only constructor bypasses external cryptography. Production has no such API.
-        fn fixture_verified(v: &Value) -> AuthenticRelease {
+        fn fixture_verified(v: &Value, platform: &str) -> AuthenticRelease {
             AuthenticRelease {
-                plan: parse_release_plan(v, PLATFORM).unwrap(),
+                plan: parse_release_plan(v, platform).unwrap(),
                 value: v.clone(),
                 manifest_digest: sha256_bytes(&serde_json::to_vec(v).unwrap()),
             }
         }
         fn pair(&self) -> Check<QualifiedPair> {
             qualify(
-                &Self::fixture_verified(&self.s),
-                &Self::fixture_verified(&self.t),
+                &Self::fixture_verified(&self.s, TEST_ARM64),
+                &Self::fixture_verified(&self.t, TEST_ARM64),
                 &serde_json::to_vec(&self.q).unwrap(),
             )
         }
@@ -709,6 +1124,7 @@ mod tests {
                         manifest_attestation: ma,
                         binary_attestation: ba
                     },
+                    TEST_ARM64,
                     "v1.5.0"
                 ),
                 Err(Refusal::ReleaseTrust)
@@ -841,7 +1257,7 @@ mod tests {
         let mut job = UpdateJobRecord {
             job_id: id.into(),
             version: "1.5.0".into(),
-            target: PLATFORM.into(),
+            target: TEST_ARM64.into(),
             asset_name: c.pair().unwrap().asset_name,
             sha256: sha256_bytes(B),
             binary_path: stage.to_str().unwrap().into(),
@@ -934,5 +1350,409 @@ mod tests {
             fs::read_link(base.join("runtime/current")).unwrap(),
             Path::new("generations").join(generation)
         );
+    }
+
+    #[test]
+    fn legacy_pair_intel_selects_intel_asset_and_refuses_unqualified_bridge() {
+        let arm_q = qualification_json(TEST_ARM64, A, B);
+        let arm_q_bytes = serde_json::to_vec(&arm_q).unwrap();
+        let intel_q = qualification_json(TEST_INTEL, INTEL_A, INTEL_B);
+        let intel_q_bytes = serde_json::to_vec(&intel_q).unwrap();
+
+        let source_multi =
+            manifest_for_platforms("1.4.1", STOCK, &[(TEST_ARM64, A), (TEST_INTEL, INTEL_A)]);
+        let mut target_arm_only = manifest_for_platforms(
+            "1.5.0",
+            &"b".repeat(40),
+            &[(TEST_ARM64, B), (TEST_INTEL, INTEL_B)],
+        );
+        target_arm_only["legacy_compatible_pairs"] = json!([{
+            "platform": TEST_ARM64,
+            "source_commit": STOCK,
+            "source_sha256": sha256_bytes(A),
+            "target_sha256": sha256_bytes(B),
+            "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+            "qualification_sha256": sha256_bytes(&arm_q_bytes)
+        }]);
+        let target_bytes = serde_json::to_vec(&target_arm_only).unwrap();
+
+        let intel_verified = authenticate_manifest_for_classification_with(
+            &ManifestEnvelope {
+                manifest_name: MANIFEST,
+                bytes: &target_bytes,
+                manifest_attestation: br#"{"attestations":[{"bundle":"fixture"}]}"#,
+            },
+            TEST_INTEL,
+            "v1.5.0",
+            "herdr-mcp-1.5.0-x86_64-apple-darwin",
+            &sha256_bytes(INTEL_B),
+            Some(INTEL_B.len() as u64),
+            |_, name, sha, _| {
+                assert_eq!(name, MANIFEST);
+                assert_eq!(sha, sha256_bytes(&target_bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(intel_verified.plan.asset.target, TEST_INTEL);
+        assert_eq!(intel_verified.plan.asset.sha256, sha256_bytes(INTEL_B));
+        assert_eq!(
+            inspect_target_declaration(&intel_verified, TEST_INTEL, Some(&sha256_bytes(INTEL_A)),),
+            TargetBridgeDeclaration::NotDeclared
+        );
+
+        // Passing the ARM64 binary digest/asset for an Intel host must fail asset binding.
+        assert!(matches!(
+            authenticate_manifest_for_classification_with(
+                &ManifestEnvelope {
+                    manifest_name: MANIFEST,
+                    bytes: &target_bytes,
+                    manifest_attestation: br#"{"attestations":[{"bundle":"fixture"}]}"#,
+                },
+                TEST_INTEL,
+                "v1.5.0",
+                "herdr-mcp-1.5.0-aarch64-apple-darwin",
+                &sha256_bytes(B),
+                Some(B.len() as u64),
+                |_, _, _, _| Ok(()),
+            ),
+            Err(Refusal::ReleaseTrust)
+        ));
+
+        // Even a signed Intel bridge declaration must be refused when x86_64-apple-darwin lacks qualification.
+        let mut target_with_intel_bridge = target_arm_only.clone();
+        target_with_intel_bridge["legacy_compatible_pairs"] = json!([
+            {
+                "platform": TEST_ARM64,
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(A),
+                "target_sha256": sha256_bytes(B),
+                "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+                "qualification_sha256": sha256_bytes(&arm_q_bytes)
+            },
+            {
+                "platform": TEST_INTEL,
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(INTEL_A),
+                "target_sha256": sha256_bytes(INTEL_B),
+                "qualification_asset": qualification_asset_name("1.5.0", TEST_INTEL),
+                "qualification_sha256": sha256_bytes(&intel_q_bytes)
+            }
+        ]);
+        let intel_bridge_bytes = serde_json::to_vec(&target_with_intel_bridge).unwrap();
+        let intel_bridge_verified = verified_target_manifest_after_sigstore_for_platform_for_test(
+            &intel_bridge_bytes,
+            TEST_INTEL,
+            "v1.5.0",
+            &sha256_bytes(INTEL_B),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_target_declaration(
+                &intel_bridge_verified,
+                TEST_INTEL,
+                Some(&sha256_bytes(INTEL_A)),
+            ),
+            TargetBridgeDeclaration::DeclaredInvalid(Refusal::Qualification)
+        );
+        assert!(matches!(
+            qualify(
+                &Claims::fixture_verified(&source_multi, TEST_INTEL),
+                &Claims::fixture_verified(&target_with_intel_bridge, TEST_INTEL),
+                &intel_q_bytes,
+            ),
+            Err(Refusal::Qualification)
+        ));
+        // Borrowing ARM64 qualification evidence for Intel must also be rejected.
+        assert!(matches!(
+            qualify(
+                &Claims::fixture_verified(&source_multi, TEST_INTEL),
+                &Claims::fixture_verified(&target_with_intel_bridge, TEST_INTEL),
+                &arm_q_bytes,
+            ),
+            Err(Refusal::Qualification)
+        ));
+    }
+
+    #[test]
+    fn legacy_pair_malformed_declaration_row_refused_not_filtered_to_not_declared() {
+        let base_q = qualification_json(TEST_ARM64, A, B);
+        let q_bytes = serde_json::to_vec(&base_q).unwrap();
+        let q_sha = sha256_bytes(&q_bytes);
+        let valid_arm_row = json!({
+            "platform": TEST_ARM64,
+            "source_commit": STOCK,
+            "source_sha256": sha256_bytes(A),
+            "target_sha256": sha256_bytes(B),
+            "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+            "qualification_sha256": q_sha
+        });
+
+        let malformed_cases = [
+            // Missing platform must fail array validation rather than being filtered out.
+            json!([{
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(A),
+                "target_sha256": sha256_bytes(B),
+                "qualification_sha256": q_sha
+            }]),
+            // Invalid hex in source_sha256 must fail rather than mismatching local source.
+            json!([{
+                "platform": TEST_ARM64,
+                "source_commit": STOCK,
+                "source_sha256": "not-a-sha256",
+                "target_sha256": sha256_bytes(B),
+                "qualification_sha256": q_sha
+            }]),
+            // Extra unknown field on a row must be rejected.
+            json!([{
+                "platform": TEST_ARM64,
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(A),
+                "target_sha256": sha256_bytes(B),
+                "qualification_sha256": q_sha,
+                "unexpected": true
+            }]),
+            // Explicit null or mismatched qualification_asset must be rejected.
+            json!([{
+                "platform": TEST_ARM64,
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(A),
+                "target_sha256": sha256_bytes(B),
+                "qualification_asset": Value::Null,
+                "qualification_sha256": q_sha
+            }]),
+            json!([{
+                "platform": TEST_ARM64,
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(A),
+                "target_sha256": sha256_bytes(B),
+                "qualification_asset": "wrong-qualification-asset.json",
+                "qualification_sha256": q_sha
+            }]),
+            // A malformed row for another platform must still reject the array as a whole.
+            json!([
+                valid_arm_row,
+                {
+                    "platform": TEST_INTEL,
+                    "source_sha256": sha256_bytes(INTEL_A),
+                    "target_sha256": sha256_bytes(INTEL_B),
+                    "qualification_sha256": q_sha
+                }
+            ]),
+        ];
+
+        for (idx, pairs) in malformed_cases.into_iter().enumerate() {
+            let mut t = manifest("1.5.0", &"b".repeat(40), B);
+            t["legacy_compatible_pairs"] = pairs;
+            let bytes = serde_json::to_vec(&t).unwrap();
+            let verified = verified_target_manifest_after_sigstore_for_platform_for_test(
+                &bytes,
+                TEST_ARM64,
+                "v1.5.0",
+                &sha256_bytes(B),
+            )
+            .unwrap();
+            assert_eq!(
+                inspect_target_declaration(&verified, TEST_ARM64, Some(&sha256_bytes(b"ordinary"))),
+                TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair),
+                "malformed case {idx} must not collapse into NotDeclared"
+            );
+        }
+
+        // Valid ARM64 bridge declaration with unknown local source must refuse LocalIdentity, not NotDeclared.
+        let valid_claims = Claims::new();
+        let valid_bytes = serde_json::to_vec(&valid_claims.t).unwrap();
+        let valid_verified = verified_target_manifest_after_sigstore_for_platform_for_test(
+            &valid_bytes,
+            TEST_ARM64,
+            "v1.5.0",
+            &sha256_bytes(B),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_target_declaration(&valid_verified, TEST_ARM64, None),
+            TargetBridgeDeclaration::DeclaredInvalid(Refusal::LocalIdentity)
+        );
+
+        // Full qualify also refuses an extra malformed row alongside a valid matching row.
+        let mut t_mixed = valid_claims.t.clone();
+        t_mixed["legacy_compatible_pairs"] = json!([
+            valid_arm_row,
+            {
+                "source_commit": STOCK,
+                "source_sha256": sha256_bytes(INTEL_A),
+                "target_sha256": sha256_bytes(INTEL_B),
+                "qualification_sha256": q_sha
+            }
+        ]);
+        assert!(matches!(
+            qualify(
+                &Claims::fixture_verified(&valid_claims.s, TEST_ARM64),
+                &Claims::fixture_verified(&t_mixed, TEST_ARM64),
+                &q_bytes,
+            ),
+            Err(Refusal::MissingPair)
+        ));
+    }
+
+    #[test]
+    fn legacy_pair_cached_manifest_classifies_offline_without_binary_attestation() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-legacy-pair-cache-{}-{}",
+            std::process::id(),
+            super::super::now_ms_i64()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Root(root.clone());
+
+        let arm_q = qualification_json(TEST_ARM64, A, B);
+        let arm_q_bytes = serde_json::to_vec(&arm_q).unwrap();
+        let mut target_manifest = manifest_for_platforms(
+            "1.5.0",
+            &"b".repeat(40),
+            &[(TEST_ARM64, B), (TEST_INTEL, INTEL_B)],
+        );
+        target_manifest["legacy_compatible_pairs"] = json!([{
+            "platform": TEST_ARM64,
+            "source_commit": STOCK,
+            "source_sha256": sha256_bytes(A),
+            "target_sha256": sha256_bytes(B),
+            "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+            "qualification_sha256": sha256_bytes(&arm_q_bytes)
+        }]);
+        let manifest_bytes = serde_json::to_vec(&target_manifest).unwrap();
+        let manifest_sha = sha256_bytes(&manifest_bytes);
+        let expected_identity =
+            release_trust::parse_manifest_identity(&target_manifest, "v1.5.0").unwrap();
+        let fake_attestation = br#"{"attestations":[{"bundle":"cached-manifest-fixture"}]}"#;
+        let fetched_at = 1_760_000_000;
+        let now = fetched_at + 300;
+
+        super::super::release_plan::save_verified_manifest_cache(
+            &root,
+            crate::config::UpdateChannel::Stable,
+            MANIFEST,
+            "v1.5.0",
+            &manifest_bytes,
+            fake_attestation,
+            fetched_at,
+        )
+        .unwrap();
+
+        for (platform, asset_bytes) in [(TEST_ARM64, B), (TEST_INTEL, INTEL_B)] {
+            let asset_name = format!("herdr-mcp-1.5.0-{platform}");
+            let asset_sha = sha256_bytes(asset_bytes);
+            let verified_calls = std::cell::Cell::new(0usize);
+            let verified = load_cached_target_manifest_for_classification_with(
+                &root,
+                platform,
+                "v1.5.0",
+                &asset_name,
+                &asset_sha,
+                Some(asset_bytes.len() as u64),
+                now,
+                |attestation, name, sha, identity| {
+                    verified_calls.set(verified_calls.get() + 1);
+                    assert_eq!(attestation, fake_attestation);
+                    assert_eq!(name, MANIFEST);
+                    assert_eq!(sha, manifest_sha);
+                    assert_eq!(identity, &expected_identity);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(verified_calls.get(), 1);
+            assert_eq!(verified.plan.asset.target, platform);
+            assert_eq!(verified.plan.asset.name, asset_name);
+            assert_eq!(verified.plan.asset.sha256, asset_sha);
+            assert_eq!(
+                inspect_target_declaration(
+                    &verified,
+                    platform,
+                    Some(&sha256_bytes(b"ordinary-1.4.2")),
+                ),
+                TargetBridgeDeclaration::NotDeclared
+            );
+        }
+
+        // Stale cache, mismatched target digest/size/name, and missing tag fail closed.
+        assert!(matches!(
+            load_cached_target_manifest_for_classification_with(
+                &root,
+                TEST_ARM64,
+                "v1.5.0",
+                "herdr-mcp-1.5.0-aarch64-apple-darwin",
+                &sha256_bytes(B),
+                Some(B.len() as u64),
+                fetched_at + super::super::release_plan::MANIFEST_CACHE_MAX_AGE_SECS + 1,
+                |_, _, _, _| Ok(()),
+            ),
+            Err(Refusal::ReleaseTrust)
+        ));
+        assert!(matches!(
+            load_cached_target_manifest_for_classification_with(
+                &root,
+                TEST_ARM64,
+                "v1.5.0",
+                "herdr-mcp-1.5.0-aarch64-apple-darwin",
+                &sha256_bytes(A),
+                Some(B.len() as u64),
+                now,
+                |_, _, _, _| Ok(()),
+            ),
+            Err(Refusal::ReleaseTrust)
+        ));
+        assert!(matches!(
+            load_cached_target_manifest_for_classification_with(
+                &root,
+                TEST_ARM64,
+                "v1.5.0",
+                "herdr-mcp-1.5.0-aarch64-apple-darwin",
+                &sha256_bytes(B),
+                Some(B.len() as u64 + 1),
+                now,
+                |_, _, _, _| Ok(()),
+            ),
+            Err(Refusal::ReleaseTrust)
+        ));
+        assert!(matches!(
+            load_cached_target_manifest_for_classification_with(
+                &root,
+                TEST_ARM64,
+                "v1.5.1",
+                "herdr-mcp-1.5.1-aarch64-apple-darwin",
+                &sha256_bytes(B),
+                Some(B.len() as u64),
+                now,
+                |_, _, _, _| Ok(()),
+            ),
+            Err(Refusal::ReleaseTrust)
+        ));
+
+        // Real release_trust::verify_github_attestations refuses a mismatched Sigstore bundle in cache.
+        let wrong_bundle = include_bytes!("../../testdata/github-attestation-alpha3.json");
+        super::super::release_plan::save_verified_manifest_cache(
+            &root,
+            crate::config::UpdateChannel::Stable,
+            MANIFEST,
+            "v1.5.0",
+            &manifest_bytes,
+            wrong_bundle,
+            fetched_at,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_cached_target_manifest_for_classification(
+                &root,
+                TEST_ARM64,
+                "v1.5.0",
+                "herdr-mcp-1.5.0-aarch64-apple-darwin",
+                &sha256_bytes(B),
+                Some(B.len() as u64),
+                now,
+            ),
+            Err(Refusal::ReleaseTrust)
+        ));
     }
 }

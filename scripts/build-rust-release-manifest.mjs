@@ -50,10 +50,39 @@ export function parseRustStateSchema(text) {
   return parsed;
 }
 
+export const LEGACY_QUALIFICATION_MAX_BYTES = 128 * 1024;
+export const LEGACY_BRIDGE_QUALIFIED_PLATFORMS = Object.freeze(["aarch64-apple-darwin"]);
+export const LEGACY_BRIDGE_PROFILES = Object.freeze({
+  "stock-1.4.1-split-v1": Object.freeze({
+    sourceCommit: "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03",
+    data: "bidirectional-same-store-no-rewind",
+    auth: "existing-broker-identity-no-prompt",
+    layout: "split-candidate-no-host-migration",
+    link: "preserve-existing-owner-and-credentials",
+  }),
+});
+const LEGACY_QUALIFICATION_KEYS = Object.freeze([
+  "profile",
+  "platform",
+  "source_sha256",
+  "target_sha256",
+  "state_schema",
+  "control_hash",
+  "data",
+  "auth",
+  "layout",
+  "link",
+]);
+
 export function releaseAssetName(version, target) {
   if (!RUST_RELEASE_TARGETS.includes(target)) throw new Error(`unsupported Rust release target: ${target}`);
   const suffix = target.includes("windows") ? ".exe" : "";
   return `herdr-mcp-${version}-${target}${suffix}`;
+}
+
+export function legacyQualificationAssetName(version, target) {
+  if (!RUST_RELEASE_TARGETS.includes(target)) throw new Error(`unsupported Rust release target: ${target}`);
+  return `legacy-pair-qualification-${version}-${target}.json`;
 }
 
 export function edgeReleaseAssetName(version) {
@@ -168,6 +197,85 @@ export async function buildRustReleaseManifest({
     }
     : undefined;
 
+  const qualificationFiles = [...names]
+    .filter((name) => /^legacy-pair-qualification-.*\.json$/.test(name))
+    .sort();
+  const legacyCompatiblePairs = [];
+  if (qualificationFiles.length > 0 && stateSchemaMigration) {
+    throw new Error("legacy bridge qualification refuses state schema migrations");
+  }
+  const assetsByTarget = new Map(assets.map((asset) => [asset.target, asset]));
+  for (const fileName of qualificationFiles) {
+    const target = LEGACY_BRIDGE_QUALIFIED_PLATFORMS.find(
+      (candidate) => legacyQualificationAssetName(version, candidate) === fileName,
+    );
+    if (!target) {
+      throw new Error(`unqualified or mismatched legacy qualification asset: ${fileName}`);
+    }
+    const targetAsset = assetsByTarget.get(target);
+    if (!targetAsset) {
+      throw new Error(`missing target release asset for legacy qualification: ${target}`);
+    }
+    const qualPath = join(assetsDir, fileName);
+    const qualInfo = await stat(qualPath);
+    if (!qualInfo.isFile() || qualInfo.size <= 0 || qualInfo.size > LEGACY_QUALIFICATION_MAX_BYTES) {
+      throw new Error(`invalid legacy qualification asset size: ${fileName}`);
+    }
+    const qualBytes = await readFile(qualPath);
+    const qualSha256 = createHash("sha256").update(qualBytes).digest("hex");
+    let parsed;
+    try {
+      parsed = JSON.parse(qualBytes.toString("utf8"));
+    } catch (error) {
+      throw new Error(`invalid legacy qualification JSON (${fileName}): ${error.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`legacy qualification must be a JSON object: ${fileName}`);
+    }
+    const keys = Object.keys(parsed);
+    if (
+      keys.length !== LEGACY_QUALIFICATION_KEYS.length
+      || LEGACY_QUALIFICATION_KEYS.some((key) => !Object.hasOwn(parsed, key))
+    ) {
+      throw new Error(`legacy qualification has missing or unexpected fields: ${fileName}`);
+    }
+    if (!Object.hasOwn(LEGACY_BRIDGE_PROFILES, parsed.profile)) {
+      throw new Error(`unsupported legacy qualification profile: ${parsed.profile}`);
+    }
+    const profile = LEGACY_BRIDGE_PROFILES[parsed.profile];
+    if (parsed.platform !== target) {
+      throw new Error(`legacy qualification platform mismatch: ${parsed.platform} !== ${target}`);
+    }
+    if (!/^[a-f0-9]{64}$/.test(String(parsed.source_sha256 || ""))) {
+      throw new Error(`invalid legacy qualification source_sha256: ${fileName}`);
+    }
+    if (parsed.target_sha256 !== targetAsset.sha256 || parsed.source_sha256 === parsed.target_sha256) {
+      throw new Error(`legacy qualification target_sha256 mismatch: ${fileName}`);
+    }
+    if (parsed.state_schema !== stateSchema) {
+      throw new Error(`legacy qualification state_schema mismatch: ${fileName}`);
+    }
+    if (!/^sha256:[a-f0-9]{64}$/.test(String(parsed.control_hash || "")) || parsed.control_hash !== contract.contract_hash) {
+      throw new Error(`legacy qualification control_hash mismatch: ${fileName}`);
+    }
+    if (
+      parsed.data !== profile.data
+      || parsed.auth !== profile.auth
+      || parsed.layout !== profile.layout
+      || parsed.link !== profile.link
+    ) {
+      throw new Error(`legacy qualification contract constraints mismatch: ${fileName}`);
+    }
+    legacyCompatiblePairs.push({
+      platform: target,
+      source_commit: profile.sourceCommit,
+      source_sha256: parsed.source_sha256,
+      target_sha256: parsed.target_sha256,
+      qualification_asset: fileName,
+      qualification_sha256: qualSha256,
+    });
+  }
+
   return {
     schema_version: 2,
     product: "herdr-mcp",
@@ -199,6 +307,7 @@ export async function buildRustReleaseManifest({
       tool_count: contract.tool_count,
     },
     ...(contractMigration ? { contract_migration: contractMigration } : {}),
+    ...(legacyCompatiblePairs.length > 0 ? { legacy_compatible_pairs: legacyCompatiblePairs } : {}),
     edge,
     assets,
   };
