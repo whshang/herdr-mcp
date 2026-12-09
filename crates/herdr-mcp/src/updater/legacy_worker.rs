@@ -93,6 +93,7 @@ pub(super) enum PreMutationDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum BridgeTxPhase {
+    Claiming,
     Claimed,
     Chosen,
 }
@@ -177,11 +178,15 @@ pub(super) fn evaluate_edge_cas_consume(
 
 pub(super) fn evaluate_pre_mutation(
     paths: &RuntimePaths,
-    _job_id: &str,
+    job_id: &str,
     snapshot: Option<&UpdateJobSnapshot>,
 ) -> PreMutationDecision {
     #[cfg(test)]
-    if let Some(decision) = evaluate_lab_pre_mutation(paths, _job_id, snapshot) {
+    if let Some(decision) = evaluate_lab_pre_mutation(paths, job_id, snapshot) {
+        return decision;
+    }
+
+    if let Some(decision) = try_handle_existing_bridge_journal(paths, job_id, snapshot, None) {
         return decision;
     }
 
@@ -221,6 +226,9 @@ pub(super) fn recheck_under_lock(
     paths: &RuntimePaths,
     decision: &PreMutationDecision,
 ) -> Result<(), String> {
+    if read_existing_bridge_journal(&paths.config_dir)?.is_some() {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
     let PreMutationDecision::NoDeclarationVerified {
         target_manifest,
         target_platform,
@@ -243,6 +251,30 @@ pub(super) fn recheck_under_lock(
             Err(format!("legacy_bridge_refused:{}", refusal.code()))
         }
     }
+}
+
+fn try_handle_existing_bridge_journal(
+    paths: &RuntimePaths,
+    job_id: &str,
+    snapshot: Option<&UpdateJobSnapshot>,
+    test_harness: Option<&DeclaredBridgeTestContext>,
+) -> Option<PreMutationDecision> {
+    let journal = match read_existing_bridge_journal(&paths.config_dir) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => return None,
+        Err(error) => return Some(PreMutationDecision::Handled(Err(error))),
+    };
+    if journal.job_id != job_id {
+        return Some(PreMutationDecision::Handled(Err(
+            "legacy_bridge_refused:conflicting_journal".to_owned(),
+        )));
+    }
+    Some(PreMutationDecision::Handled(continue_bridge_from_journal(
+        paths,
+        snapshot,
+        journal,
+        test_harness,
+    )))
 }
 
 fn evaluate_verified_manifest(
@@ -347,11 +379,14 @@ fn run_declared_bridge(
     }
 
     let preflight_existing_journal = read_existing_bridge_journal(&paths.config_dir)?;
-    validate_job_pid_vs_journal(job.worker_pid, preflight_existing_journal.as_ref())?;
+    if preflight_existing_journal.is_some() {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    validate_fresh_job_pid(job.worker_pid)?;
 
     let pinned = pin_local_split_state(paths, job, &decl, &source_generation, &target_generation)?;
 
-    let owner_pid = resolve_running_owner_pid(&pinned.service_label, test_harness)?;
+    let owner_pid = resolve_running_owner_pid(&pinned.service_label, test_harness, false)?;
     let owner_s1 = observe_owner_pid(owner_pid)?;
     let worker_s1 = observe_worker_self(&pinned.staged_file, test_harness)?;
     let owner_s2 = observe_owner_pid(owner_pid)?;
@@ -494,47 +529,20 @@ fn run_declared_bridge(
         source_plist_sha256: pinned.source_plist_sha256.clone(),
         target_plist_sha256: pinned.target_plist_sha256.clone(),
         claimed_worker_pid: std::process::id(),
-        phase: BridgeTxPhase::Claimed,
+        phase: BridgeTxPhase::Claiming,
         business_admitted: false,
     };
 
-    let existing_journal = read_existing_bridge_journal(&pinned.config_path)?;
-    let (must_claim, durable_claimed_pid) = match existing_journal {
-        Some(existing) => {
-            if !journals_match_binding(&expected_journal, &existing) {
-                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
-            }
-            match existing.phase {
-                BridgeTxPhase::Chosen => {
-                    return Err(
-                        "legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned(),
-                    );
-                }
-                BridgeTxPhase::Claimed => match under_lease_snapshot.job.worker_pid {
-                    Some(prev_pid) if prev_pid != std::process::id() => {
-                        if prev_pid != existing.claimed_worker_pid {
-                            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
-                        }
-                        prove_previous_executor_gone(prev_pid)?;
-                        (false, prev_pid)
-                    }
-                    Some(same_pid) => {
-                        if same_pid != existing.claimed_worker_pid {
-                            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
-                        }
-                        (true, same_pid)
-                    }
-                    None => (true, std::process::id()),
-                },
-            }
-        }
-        None => {
-            if under_lease_snapshot.job.worker_pid.is_some() {
-                return Err("legacy_bridge_refused:attempt".to_owned());
-            }
-            (true, std::process::id())
-        }
-    };
+    if read_existing_bridge_journal(&pinned.config_path)?.is_some() {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    if under_lease_snapshot
+        .job
+        .worker_pid
+        .is_some_and(|pid| pid != std::process::id())
+    {
+        return Err("legacy_bridge_refused:attempt".to_owned());
+    }
 
     let under_lease_pinned = pin_local_split_state(
         paths,
@@ -547,7 +555,12 @@ fn run_declared_bridge(
         return Err("legacy_bridge_refused:local_identity".to_owned());
     }
 
-    let owner_recheck = observe_owner_pid(owner_pid)?;
+    let under_lease_owner_pid =
+        resolve_running_owner_pid(&under_lease_pinned.service_label, test_harness, true)?;
+    if under_lease_owner_pid != owner_pid {
+        return Err("legacy_bridge_refused:unknown_owner".to_owned());
+    }
+    let owner_recheck = observe_owner_pid(under_lease_owner_pid)?;
     let worker_recheck = observe_worker_self(&under_lease_pinned.staged_file, test_harness)?;
     if owner_recheck.lifetime != owner_s1.lifetime
         || owner_recheck.text_vnode != owner_s1.text_vnode
@@ -609,24 +622,8 @@ fn run_declared_bridge(
         return Err("legacy_bridge_refused:qualification".to_owned());
     }
 
-    let final_claimed_pid = if must_claim {
-        record_step("claim_job");
-        let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
-            paths,
-            &under_lease_snapshot,
-            Some(under_lease_pinned.staged_identity),
-            std::process::id(),
-            super::now_ms_i64(),
-        )
-        .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
-        drop(claimed_store);
-        claimed_job.worker_pid.unwrap_or_else(std::process::id)
-    } else {
-        durable_claimed_pid
-    };
-
-    // Step 6: Persist local program-transaction journal (fsync) and immutable target generation.
-    record_step("journal_persist");
+    // Step 6a: Persist source plist backup and `Claiming` journal BEFORE conditional DB claim.
+    record_step("journal_claiming");
     let tx_dir = under_lease_pinned.config_path.join("update/bridge-tx");
     service_manager::ensure_secure_dir(&tx_dir)
         .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
@@ -641,13 +638,37 @@ fn run_declared_bridge(
         service_manager::sync_dir,
     )
     .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
+    let journal_path = tx_dir.join("active.json");
+    write_bridge_journal(&journal_path, &expected_journal)
+        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
 
+    // Step 6b: Conditionally claim the queued job in UpdateStore.
+    record_step("claim_job");
+    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
+        paths,
+        &under_lease_snapshot,
+        Some(under_lease_pinned.staged_identity),
+        std::process::id(),
+        super::now_ms_i64(),
+    )
+    .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
+    drop(claimed_store);
+    let final_claimed_pid = claimed_job.worker_pid.unwrap_or_else(std::process::id);
+
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_claim_before_claimed_journal()
+    {
+        std::process::exit(76);
+    }
+
+    // Step 6c: Persist `Claimed` journal (fsync) and immutable target generation.
+    record_step("journal_persist");
     let claimed_journal = BridgeProgramTxJournal {
         claimed_worker_pid: final_claimed_pid,
         phase: BridgeTxPhase::Claimed,
         ..expected_journal
     };
-    let journal_path = tx_dir.join("active.json");
     write_bridge_journal(&journal_path, &claimed_journal)
         .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
 
@@ -675,12 +696,14 @@ fn run_declared_bridge(
         &target_generation,
         &journal_path,
         &claimed_journal,
+        false,
+        test_harness,
     )
     .map_err(|error| format!("legacy_bridge_refused:uncertain_commit:{error}"))?;
 
     // Step 8: Edge complete only AFTER program choice is durable; exit 75 with business_admitted=false.
     record_step("edge_complete");
-    let grant_completion = match cas_client.complete(&cas_req) {
+    let grant_completion = match cas_client.complete(&cas_req, edge_serial) {
         Ok(()) => "confirmed",
         Err(error) => {
             eprintln!(
@@ -710,23 +733,349 @@ fn ensure_no_conflicting_app_tx(config_dir: &Path) -> Result<(), String> {
     }
 }
 
-fn validate_job_pid_vs_journal(
-    worker_pid: Option<u32>,
-    existing_journal: Option<&BridgeProgramTxJournal>,
-) -> Result<(), String> {
-    let Some(prev_pid) = worker_pid else {
-        return Ok(());
-    };
-    if prev_pid == std::process::id() {
-        return Ok(());
+fn validate_fresh_job_pid(worker_pid: Option<u32>) -> Result<(), String> {
+    match worker_pid {
+        None => Ok(()),
+        Some(pid) if pid == std::process::id() => Ok(()),
+        Some(_) => Err("legacy_bridge_refused:attempt".to_owned()),
     }
-    let Some(journal) = existing_journal else {
-        return Err("legacy_bridge_refused:attempt".to_owned());
-    };
-    if journal.phase != BridgeTxPhase::Claimed || journal.claimed_worker_pid != prev_pid {
+}
+
+fn validate_journal_invariants(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
+    let instance_key = paths.instance.name().unwrap_or("default");
+    if journal.schema_version != 1
+        || journal.business_admitted
+        || !super::valid_job_id(&journal.job_id)
+        || journal.instance != instance_key
+        || journal.epoch == 0
+        || journal.edge_serial == 0
+        || journal.claimed_worker_pid == 0
+        || journal.service_label.is_empty()
+        || !valid_sha256(&journal.pair_digest)
+        || !valid_sha256(&journal.source_sha256)
+        || !valid_sha256(&journal.target_sha256)
+        || !valid_sha256(&journal.source_plist_sha256)
+        || !valid_sha256(&journal.target_plist_sha256)
+    {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
-    prove_previous_executor_gone(prev_pid)
+    let expected_source_gen = format!("rust-{}", &journal.source_sha256[..16]);
+    let expected_target_gen = format!("rust-{}", &journal.target_sha256[..16]);
+    if journal.source_generation != expected_source_gen
+        || journal.target_generation != expected_target_gen
+        || journal.source_generation == journal.target_generation
+    {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    Ok(())
+}
+
+fn continue_bridge_from_journal(
+    paths: &RuntimePaths,
+    preflight_snapshot: Option<&UpdateJobSnapshot>,
+    journal: BridgeProgramTxJournal,
+    test_harness: Option<&DeclaredBridgeTestContext>,
+) -> Result<ExitCode, String> {
+    let record_step = |_step: &'static str| {
+        #[cfg(test)]
+        if let Some(harness) = test_harness {
+            harness.record_step(_step);
+        }
+    };
+
+    let allow_named = test_harness.is_some_and(|h| {
+        #[cfg(test)]
+        {
+            h.allow_named_instance
+        }
+        #[cfg(not(test))]
+        match *h {}
+    });
+    if !paths.instance.is_default() && !allow_named {
+        return Err("legacy_bridge_refused:unknown_owner".to_owned());
+    }
+    validate_journal_invariants(paths, &journal)?;
+
+    if journal.phase == BridgeTxPhase::Chosen {
+        return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
+    }
+
+    record_step("journal_reentry");
+    let preflight_snapshot =
+        preflight_snapshot.ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
+    let job = &preflight_snapshot.job;
+    let target_platform =
+        super::current_target().map_err(|_| "legacy_bridge_refused:incompatible".to_owned())?;
+    if job.job_id != journal.job_id
+        || job.state != "queued"
+        || job.version != "1.5.0"
+        || job.target != target_platform
+        || job.sha256 != journal.target_sha256
+        || u64::try_from(job.created_at).ok() != Some(journal.epoch)
+    {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    if job.state_schema_source != crate::state_store::SCHEMA_VERSION
+        || job.state_schema_target != crate::state_store::SCHEMA_VERSION
+    {
+        return Err("legacy_bridge_refused:incompatible".to_owned());
+    }
+
+    crate::update_scheduler::ensure_updates_allowed()
+        .map_err(|error| format!("legacy_bridge_refused:updates_disabled:{error}"))?;
+    ensure_no_conflicting_app_tx(&paths.config_dir)?;
+
+    validate_resume_pid_vs_journal(job.worker_pid, &journal)?;
+
+    record_step("local_observe");
+    let pinned = pin_local_split_state_for_resume(paths, job, &journal)?;
+    let owner_pid = resolve_running_owner_pid(&pinned.service_label, test_harness, false)?;
+    let owner_s1 = observe_owner_pid(owner_pid)?;
+    let worker_s1 = observe_worker_self(&pinned.staged_file, test_harness)?;
+    let owner_s2 = observe_owner_pid(owner_pid)?;
+    let worker_s2 = observe_worker_self(&pinned.staged_file, test_harness)?;
+
+    let _live = LiveAttempt::from_platform_observations(
+        job.job_id.clone(),
+        pinned.instance_key.clone(),
+        pinned.config_path.clone(),
+        &pinned.config_file,
+        &pinned.business_store_file,
+        &owner_s1,
+        &owner_s2,
+        journal.source_sha256.clone(),
+        &pinned.installed_file,
+        &worker_s1,
+        &worker_s2,
+        journal.target_sha256.clone(),
+        &pinned.staged_file,
+        ServiceLayout::SplitCandidateV1,
+        journal.source_generation.clone(),
+        journal.epoch,
+    )
+    .map_err(|refusal| format!("legacy_bridge_refused:{}", refusal.code()))?;
+
+    record_step("credential_read");
+    let cas_override = test_harness.and_then(|h| {
+        #[cfg(test)]
+        {
+            h.cas_client_override.clone()
+        }
+        #[cfg(not(test))]
+        match *h {}
+    });
+    let cas_client = match cas_override {
+        Some(client) => client,
+        None => EdgeCasClient::from_paths(paths)
+            .map_err(|error| format!("legacy_bridge_refused:{}", error.code()))?,
+    };
+
+    record_step("edge_consume");
+    let cas_req = EdgeCasRequest {
+        attempt_id: journal.job_id.clone(),
+        instance: journal.instance.clone(),
+        epoch: journal.epoch,
+        pair_digest: journal.pair_digest.clone(),
+    };
+    let (edge_serial, _idempotent_replay) = evaluate_edge_cas_consume(&cas_client, &cas_req)
+        .map_err(|error| format!("legacy_bridge_refused:consume:{error}"))?;
+    if edge_serial != journal.edge_serial {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+
+    let _lease = ServiceMutationLease::acquire(&pinned.config_path)
+        .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
+    record_step("lease_recheck");
+
+    crate::update_scheduler::ensure_updates_allowed()
+        .map_err(|error| format!("legacy_bridge_refused:updates_disabled:{error}"))?;
+    ensure_no_conflicting_app_tx(&pinned.config_path)?;
+
+    let existing_journal = read_existing_bridge_journal(&pinned.config_path)?
+        .ok_or_else(|| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    if existing_journal != journal {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+
+    let under_lease_snapshot = UpdateStore::read_existing_job_snapshot(paths, &job.job_id)
+        .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
+        .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
+    if under_lease_snapshot.store_identity != preflight_snapshot.store_identity
+        || !immutable_job_fields_match(job, &under_lease_snapshot.job)
+    {
+        return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
+    }
+    validate_resume_pid_vs_journal(under_lease_snapshot.job.worker_pid, &journal)?;
+
+    let under_lease_pinned =
+        pin_local_split_state_for_resume(paths, &under_lease_snapshot.job, &journal)?;
+    if !pinned.same_object_identities(&under_lease_pinned) {
+        return Err("legacy_bridge_refused:local_identity".to_owned());
+    }
+
+    let under_lease_owner_pid =
+        resolve_running_owner_pid(&under_lease_pinned.service_label, test_harness, true)?;
+    if under_lease_owner_pid != owner_pid {
+        return Err("legacy_bridge_refused:unknown_owner".to_owned());
+    }
+    let owner_recheck = observe_owner_pid(under_lease_owner_pid)?;
+    let worker_recheck = observe_worker_self(&under_lease_pinned.staged_file, test_harness)?;
+    if owner_recheck.lifetime != owner_s1.lifetime
+        || owner_recheck.text_vnode != owner_s1.text_vnode
+        || worker_recheck.lifetime != worker_s1.lifetime
+        || worker_recheck.text_vnode != worker_s1.text_vnode
+    {
+        return Err("legacy_bridge_refused:unknown_owner".to_owned());
+    }
+    let _rechecked_live = LiveAttempt::from_platform_observations(
+        under_lease_snapshot.job.job_id.clone(),
+        under_lease_pinned.instance_key.clone(),
+        under_lease_pinned.config_path.clone(),
+        &under_lease_pinned.config_file,
+        &under_lease_pinned.business_store_file,
+        &owner_s1,
+        &owner_recheck,
+        journal.source_sha256.clone(),
+        &under_lease_pinned.installed_file,
+        &worker_s1,
+        &worker_recheck,
+        journal.target_sha256.clone(),
+        &under_lease_pinned.staged_file,
+        ServiceLayout::SplitCandidateV1,
+        journal.source_generation.clone(),
+        journal.epoch,
+    )
+    .map_err(|refusal| format!("legacy_bridge_refused:{}", refusal.code()))?;
+
+    let journal_path = under_lease_pinned
+        .config_path
+        .join("update/bridge-tx/active.json");
+    let claimed_journal = match journal.phase {
+        BridgeTxPhase::Chosen => unreachable!("handled before lease"),
+        BridgeTxPhase::Claiming => {
+            let claimed_pid = match under_lease_snapshot.job.worker_pid {
+                None => {
+                    let reclaiming_journal = BridgeProgramTxJournal {
+                        claimed_worker_pid: std::process::id(),
+                        phase: BridgeTxPhase::Claiming,
+                        ..journal.clone()
+                    };
+                    write_bridge_journal(&journal_path, &reclaiming_journal)
+                        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
+                    record_step("claim_job");
+                    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
+                        paths,
+                        &under_lease_snapshot,
+                        Some(under_lease_pinned.staged_identity),
+                        std::process::id(),
+                        super::now_ms_i64(),
+                    )
+                    .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
+                    drop(claimed_store);
+                    claimed_job.worker_pid.unwrap_or_else(std::process::id)
+                }
+                Some(pid) if pid == std::process::id() => {
+                    record_step("claim_job");
+                    let (claimed_store, claimed_job) = UpdateStore::open_and_claim_queued_job(
+                        paths,
+                        &under_lease_snapshot,
+                        Some(under_lease_pinned.staged_identity),
+                        std::process::id(),
+                        super::now_ms_i64(),
+                    )
+                    .map_err(|error| format!("legacy_bridge_refused:claim:{error}"))?;
+                    drop(claimed_store);
+                    claimed_job.worker_pid.unwrap_or(pid)
+                }
+                Some(dead_pid) => dead_pid,
+            };
+
+            #[cfg(test)]
+            if let Some(harness) = test_harness
+                && harness.exit_after_claim_before_claimed_journal()
+            {
+                std::process::exit(76);
+            }
+
+            record_step("journal_persist");
+            let updated = BridgeProgramTxJournal {
+                claimed_worker_pid: claimed_pid,
+                phase: BridgeTxPhase::Claimed,
+                ..journal.clone()
+            };
+            write_bridge_journal(&journal_path, &updated)
+                .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
+            updated
+        }
+        BridgeTxPhase::Claimed => journal.clone(),
+    };
+
+    install_immutable_target_generation(
+        &under_lease_pinned.config_path,
+        &claimed_journal.target_generation,
+        &under_lease_pinned.staged_file,
+        &claimed_journal.target_sha256,
+    )
+    .map_err(|error| format!("legacy_bridge_refused:stage_generation:{error}"))?;
+
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.crash_after_journal_before_choose()
+    {
+        return Err(
+            "legacy_bridge_refused:uncertain_commit:simulated_crash_before_choose".to_owned(),
+        );
+    }
+
+    record_step("choose_program");
+    commit_program_choice(
+        &under_lease_pinned,
+        &claimed_journal.target_generation,
+        &journal_path,
+        &claimed_journal,
+        matches!(journal.phase, BridgeTxPhase::Claimed),
+        test_harness,
+    )
+    .map_err(|error| format!("legacy_bridge_refused:uncertain_commit:{error}"))?;
+
+    record_step("edge_complete");
+    let grant_completion = match cas_client.complete(&cas_req, claimed_journal.edge_serial) {
+        Ok(()) => "confirmed",
+        Err(error) => {
+            eprintln!(
+                "[herdr-mcp update] bridge program selection persisted, but Edge CAS completion was not confirmed: {error}"
+            );
+            "unconfirmed"
+        }
+    };
+    write_bridge_pending_json(&job.job_id, grant_completion)?;
+    Ok(ExitCode::from(75))
+}
+
+fn validate_resume_pid_vs_journal(
+    worker_pid: Option<u32>,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
+    match (journal.phase, worker_pid) {
+        (BridgeTxPhase::Claiming, None) => {
+            if journal.claimed_worker_pid != std::process::id() {
+                prove_previous_executor_gone(journal.claimed_worker_pid)?;
+            }
+            Ok(())
+        }
+        (BridgeTxPhase::Claiming | BridgeTxPhase::Claimed, Some(pid))
+            if pid == journal.claimed_worker_pid =>
+        {
+            if pid != std::process::id() {
+                prove_previous_executor_gone(pid)?;
+            }
+            Ok(())
+        }
+        _ => Err("legacy_bridge_refused:conflicting_journal".to_owned()),
+    }
 }
 
 fn prove_previous_executor_gone(prev_pid: u32) -> Result<(), String> {
@@ -795,27 +1144,6 @@ fn write_bridge_journal(path: &Path, journal: &BridgeProgramTxJournal) -> Result
         || {},
         service_manager::sync_dir,
     )
-}
-
-fn journals_match_binding(a: &BridgeProgramTxJournal, b: &BridgeProgramTxJournal) -> bool {
-    a.schema_version == b.schema_version
-        && a.job_id == b.job_id
-        && a.instance == b.instance
-        && a.epoch == b.epoch
-        && a.edge_serial == b.edge_serial
-        && a.pair_digest == b.pair_digest
-        && a.source_sha256 == b.source_sha256
-        && a.target_sha256 == b.target_sha256
-        && a.source_generation == b.source_generation
-        && a.target_generation == b.target_generation
-        && a.install_dev == b.install_dev
-        && a.install_ino == b.install_ino
-        && a.store_dev == b.store_dev
-        && a.store_ino == b.store_ino
-        && a.service_label == b.service_label
-        && a.source_plist_sha256 == b.source_plist_sha256
-        && a.target_plist_sha256 == b.target_plist_sha256
-        && !b.business_admitted
 }
 
 fn immutable_job_fields_match(a: &UpdateJobRecord, b: &UpdateJobRecord) -> bool {
@@ -936,6 +1264,46 @@ fn build_target_split_plist(
     Ok(updated)
 }
 
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    ensure_real_regular_file(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("cannot open {label} {}: {error}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("cannot stat {label} {}: {error}", path.display()))?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "{label} {} exceeded size limit or is not a file",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {label} {}: {error}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{label} {} exceeded size limit", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn file_object_identity(file: &File) -> Result<FileObjectIdentity, String> {
+    let m = file
+        .metadata()
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    Ok(FileObjectIdentity {
+        dev: m.dev(),
+        ino: m.ino(),
+    })
+}
+
 fn pin_local_split_state(
     paths: &RuntimePaths,
     job: &UpdateJobRecord,
@@ -976,27 +1344,8 @@ fn pin_local_split_state(
         ensure_real_dir(dir).map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
     }
     let plist_path = launch_agents.join(format!("{}.plist", snap.label));
-    ensure_real_regular_file(&plist_path)
+    let source_plist_bytes = read_bounded_regular_file(&plist_path, PLIST_MAX_BYTES, "split plist")
         .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-    let plist_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&plist_path)
-        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-    let plist_meta = plist_file
-        .metadata()
-        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-    if !plist_meta.is_file() || plist_meta.len() > PLIST_MAX_BYTES as u64 {
-        return Err("legacy_bridge_refused:local_identity".to_owned());
-    }
-    let mut source_plist_bytes = Vec::new();
-    plist_file
-        .take(PLIST_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut source_plist_bytes)
-        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-    if source_plist_bytes.len() > PLIST_MAX_BYTES {
-        return Err("legacy_bridge_refused:local_identity".to_owned());
-    }
     let target_plist_bytes =
         build_target_split_plist(&source_plist_bytes, source_generation, target_generation)
             .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
@@ -1066,23 +1415,13 @@ fn pin_local_split_state(
     verify_open_file_sha256(&staged_file, &decl.target_sha256)
         .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
 
-    let file_id = |file: &File| -> Result<FileObjectIdentity, String> {
-        let m = file
-            .metadata()
-            .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
-        Ok(FileObjectIdentity {
-            dev: m.dev(),
-            ino: m.ino(),
-        })
-    };
-
     Ok(PinnedLocalSplitState {
         instance_key: paths.instance.name().unwrap_or("default").to_owned(),
         config_path: paths.config_dir.clone(),
-        install_identity: file_id(&config_file)?,
-        store_identity: file_id(&business_store_file)?,
-        installed_identity: file_id(&installed_file)?,
-        staged_identity: file_id(&staged_file)?,
+        install_identity: file_object_identity(&config_file)?,
+        store_identity: file_object_identity(&business_store_file)?,
+        installed_identity: file_object_identity(&installed_file)?,
+        staged_identity: file_object_identity(&staged_file)?,
         config_file,
         business_store_file,
         installed_file,
@@ -1093,6 +1432,212 @@ fn pin_local_split_state(
         source_plist_sha256,
         target_plist_bytes,
         target_plist_sha256,
+    })
+}
+
+fn pin_local_split_state_for_resume(
+    paths: &RuntimePaths,
+    job: &UpdateJobRecord,
+    journal: &BridgeProgramTxJournal,
+) -> Result<PinnedLocalSplitState, String> {
+    let home = crate::paths::home_dir()
+        .ok_or_else(|| "legacy_bridge_refused:local_identity".to_owned())?;
+    ensure_real_dir(&paths.config_dir)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    let canonical_config = fs::canonicalize(&paths.config_dir)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    if canonical_config != paths.config_dir {
+        return Err("legacy_bridge_refused:local_identity".to_owned());
+    }
+
+    let snap =
+        service_manager::inspect_service_artifacts(&home, &paths.config_dir, &paths.instance);
+    if snap.plist_error.is_some() || snap.current_target_error.is_some() {
+        return Err("legacy_bridge_refused:local_identity".to_owned());
+    }
+    if snap.service_layout != Some(ServiceLayout::SplitCandidateV1) {
+        return Err("legacy_bridge_refused:unknown_owner".to_owned());
+    }
+    if snap.label != journal.service_label {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+
+    let launch_agents = home.join("Library/LaunchAgents");
+    for dir in [
+        home.as_path(),
+        &home.join("Library"),
+        launch_agents.as_path(),
+    ] {
+        ensure_real_dir(dir).map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    }
+    let plist_path = launch_agents.join(format!("{}.plist", snap.label));
+
+    let store_path = paths.config_dir.join("state.db");
+    let runtime_dir = paths.config_dir.join("runtime");
+    let generations_dir = runtime_dir.join("generations");
+    let source_gen_dir = generations_dir.join(&journal.source_generation);
+    let installed_path = source_gen_dir.join("herdr-mcp");
+    let update_dir = paths.config_dir.join("update");
+    let jobs_dir = update_dir.join("jobs");
+    let job_dir = jobs_dir.join(&job.job_id);
+    let expected_staged_path = job_dir.join("herdr-mcp-candidate");
+    if Path::new(&job.binary_path) != expected_staged_path {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    let tx_dir = update_dir.join("bridge-tx");
+    let backup_plist_path = tx_dir.join(format!("source-plist-{}.bak", job.job_id));
+    for dir in [
+        runtime_dir.as_path(),
+        generations_dir.as_path(),
+        source_gen_dir.as_path(),
+        update_dir.as_path(),
+        jobs_dir.as_path(),
+        job_dir.as_path(),
+        tx_dir.as_path(),
+    ] {
+        ensure_real_dir(dir).map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    }
+
+    let source_plist_bytes =
+        read_bounded_regular_file(&backup_plist_path, PLIST_MAX_BYTES, "backup split plist")
+            .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    if sha256_bytes(&source_plist_bytes) != journal.source_plist_sha256 {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    let target_plist_bytes = build_target_split_plist(
+        &source_plist_bytes,
+        &journal.source_generation,
+        &journal.target_generation,
+    )
+    .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
+    if sha256_bytes(&target_plist_bytes) != journal.target_plist_sha256 {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+
+    let current_link = runtime_dir.join("current");
+    let current_meta = fs::symlink_metadata(&current_link).map_err(|_| {
+        "legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned()
+    })?;
+    if !current_meta.file_type().is_symlink() {
+        return Err("legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned());
+    }
+    let actual_rel_current = fs::read_link(&current_link).map_err(|_| {
+        "legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned()
+    })?;
+    let source_rel = PathBuf::from("generations").join(&journal.source_generation);
+    let target_rel = PathBuf::from("generations").join(&journal.target_generation);
+    let current_is_target = match journal.phase {
+        BridgeTxPhase::Claiming => {
+            if actual_rel_current != source_rel {
+                return Err(
+                    "legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned(),
+                );
+            }
+            false
+        }
+        BridgeTxPhase::Claimed => {
+            if actual_rel_current == source_rel {
+                false
+            } else if actual_rel_current == target_rel {
+                true
+            } else {
+                return Err(
+                    "legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned(),
+                );
+            }
+        }
+        BridgeTxPhase::Chosen => unreachable!("chosen phase handled before resume"),
+    };
+
+    let observed_plist_bytes =
+        read_bounded_regular_file(&plist_path, PLIST_MAX_BYTES, "split plist").map_err(|_| {
+            "legacy_bridge_refused:uncertain_commit:unexpected_plist_digest".to_owned()
+        })?;
+    let observed_plist_sha = sha256_bytes(&observed_plist_bytes);
+    let plist_allowed = if current_is_target {
+        observed_plist_sha == journal.source_plist_sha256
+            || observed_plist_sha == journal.target_plist_sha256
+    } else {
+        observed_plist_sha == journal.source_plist_sha256
+    };
+    if !plist_allowed {
+        return Err("legacy_bridge_refused:uncertain_commit:unexpected_plist_digest".to_owned());
+    }
+
+    ensure_real_regular_file(&store_path)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    ensure_real_regular_file(&installed_path)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    ensure_real_regular_file(&expected_staged_path)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+
+    let config_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&paths.config_dir)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    let business_store_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&store_path)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    let installed_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&installed_path)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+    let staged_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&expected_staged_path)
+        .map_err(|_| "legacy_bridge_refused:local_identity".to_owned())?;
+
+    let install_identity = file_object_identity(&config_file)?;
+    let store_identity = file_object_identity(&business_store_file)?;
+    if install_identity.dev != journal.install_dev
+        || install_identity.ino != journal.install_ino
+        || store_identity.dev != journal.store_dev
+        || store_identity.ino != journal.store_ino
+    {
+        return Err("legacy_bridge_refused:local_identity".to_owned());
+    }
+
+    verify_open_file_sha256(&installed_file, &journal.source_sha256)
+        .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
+    verify_open_file_sha256(&staged_file, &journal.target_sha256)
+        .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
+    if current_is_target {
+        let target_bin = generations_dir
+            .join(&journal.target_generation)
+            .join("herdr-mcp");
+        ensure_real_regular_file(&target_bin)
+            .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
+        let target_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&target_bin)
+            .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
+        verify_open_file_sha256(&target_file, &journal.target_sha256)
+            .map_err(|_| "legacy_bridge_refused:image_changed".to_owned())?;
+    }
+
+    Ok(PinnedLocalSplitState {
+        instance_key: paths.instance.name().unwrap_or("default").to_owned(),
+        config_path: paths.config_dir.clone(),
+        install_identity,
+        store_identity,
+        installed_identity: file_object_identity(&installed_file)?,
+        staged_identity: file_object_identity(&staged_file)?,
+        config_file,
+        business_store_file,
+        installed_file,
+        staged_file,
+        service_label: snap.label,
+        plist_path,
+        source_plist_bytes,
+        source_plist_sha256: journal.source_plist_sha256.clone(),
+        target_plist_bytes,
+        target_plist_sha256: journal.target_plist_sha256.clone(),
     })
 }
 
@@ -1120,17 +1665,25 @@ fn launchd_service_pid(label: &str) -> Option<libc::pid_t> {
 fn resolve_running_owner_pid(
     service_label: &str,
     test_harness: Option<&DeclaredBridgeTestContext>,
+    under_lease: bool,
 ) -> Result<libc::pid_t, String> {
     let pid = match test_harness {
         Some(harness) => {
             #[cfg(test)]
             {
-                harness.owner_pid
+                if under_lease {
+                    harness.owner_pid_under_lease.unwrap_or(harness.owner_pid)
+                } else {
+                    harness.owner_pid
+                }
             }
             #[cfg(not(test))]
             match *harness {}
         }
-        None => launchd_service_pid(service_label),
+        None => {
+            let _ = under_lease;
+            launchd_service_pid(service_label)
+        }
     };
     pid.filter(|pid| *pid > 0)
         .ok_or_else(|| "legacy_bridge_refused:unknown_owner".to_owned())
@@ -1403,17 +1956,21 @@ fn commit_program_choice(
     target_generation: &str,
     journal_path: &Path,
     claimed_journal: &BridgeProgramTxJournal,
+    allow_already_applied: bool,
+    test_harness: Option<&DeclaredBridgeTestContext>,
 ) -> Result<(), String> {
     let runtime_dir = pinned.config_path.join("runtime");
     let current_link = runtime_dir.join("current");
+    let source_rel = PathBuf::from("generations").join(&claimed_journal.source_generation);
     let target_rel = PathBuf::from("generations").join(target_generation);
-    let current_matches = fs::read_link(&current_link).ok().as_ref() == Some(&target_rel);
-    if !current_matches {
-        let existing_meta = fs::symlink_metadata(&current_link)
-            .map_err(|error| format!("cannot inspect runtime/current: {error}"))?;
-        if !existing_meta.file_type().is_symlink() {
-            return Err("runtime/current is not a symlink".to_owned());
-        }
+    let existing_meta = fs::symlink_metadata(&current_link)
+        .map_err(|error| format!("cannot inspect runtime/current: {error}"))?;
+    if !existing_meta.file_type().is_symlink() {
+        return Err("runtime/current is not a symlink".to_owned());
+    }
+    let observed_current = fs::read_link(&current_link)
+        .map_err(|error| format!("cannot read runtime/current: {error}"))?;
+    if observed_current == source_rel {
         let temp_link = runtime_dir.join(format!(
             ".current-bridge-{}-{}",
             std::process::id(),
@@ -1429,10 +1986,29 @@ fn commit_program_choice(
             return Err(format!("cannot switch runtime/current symlink: {error}"));
         }
         service_manager::sync_dir(&runtime_dir)?;
+    } else if !(allow_already_applied && observed_current == target_rel) {
+        return Err("runtime/current target does not match journal expected source".to_owned());
     }
 
-    let current_plist_bytes = fs::read(&pinned.plist_path).ok();
-    if current_plist_bytes.as_deref() != Some(pinned.target_plist_bytes.as_slice()) {
+    #[cfg(test)]
+    if let Some(harness) = test_harness {
+        if harness.exit_after_current_before_plist() {
+            std::process::exit(77);
+        }
+        if harness.tamper_plist_before_replace() {
+            let _ = fs::write(&pinned.plist_path, b"tampered-unexpected-plist");
+        }
+    }
+    #[cfg(not(test))]
+    let _ = test_harness;
+
+    let observed_plist_bytes =
+        read_bounded_regular_file(&pinned.plist_path, PLIST_MAX_BYTES, "split plist")?;
+    let observed_plist_sha256 = sha256_bytes(&observed_plist_bytes);
+    if observed_plist_sha256 == claimed_journal.source_plist_sha256 {
+        if sha256_bytes(&pinned.target_plist_bytes) != claimed_journal.target_plist_sha256 {
+            return Err("target split plist digest mismatch".to_owned());
+        }
         service_manager::atomic_write_fsynced_with_parent_sync(
             &pinned.plist_path,
             &pinned.target_plist_bytes,
@@ -1440,6 +2016,10 @@ fn commit_program_choice(
             || {},
             service_manager::sync_dir,
         )?;
+    } else if !(allow_already_applied
+        && observed_plist_sha256 == claimed_journal.target_plist_sha256)
+    {
+        return Err("split plist digest does not match journal expected source".to_owned());
     }
 
     if fs::read_link(&current_link)
@@ -1448,9 +2028,12 @@ fn commit_program_choice(
     {
         return Err("runtime/current verification failed after switch".to_owned());
     }
-    let observed_plist = fs::read(&pinned.plist_path)
-        .map_err(|error| format!("cannot re-read split plist after switch: {error}"))?;
-    if observed_plist != pinned.target_plist_bytes {
+    let final_plist_bytes = read_bounded_regular_file(
+        &pinned.plist_path,
+        PLIST_MAX_BYTES,
+        "split plist after switch",
+    )?;
+    if sha256_bytes(&final_plist_bytes) != claimed_journal.target_plist_sha256 {
         return Err("split plist verification failed after switch".to_owned());
     }
 
@@ -1669,7 +2252,10 @@ enum DeclaredBridgeTestContext {}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BridgeCrashPoint {
     AfterConsumeBeforeLease,
+    ExitAfterClaimBeforeClaimedJournal,
     AfterJournalBeforeChoose,
+    ExitAfterCurrentBeforePlist,
+    TamperPlistBeforeReplace,
 }
 
 #[cfg(test)]
@@ -1690,6 +2276,7 @@ pub(super) struct TestReleaseMaterial {
 pub(super) struct DeclaredBridgeTestContext {
     pub(super) target_manifest: VerifiedTargetManifest,
     pub(super) owner_pid: Option<libc::pid_t>,
+    pub(super) owner_pid_under_lease: Option<Option<libc::pid_t>>,
     pub(super) allow_named_instance: bool,
     pub(super) worker_vnode_from_staged: bool,
     pub(super) release_material: Option<TestReleaseMaterial>,
@@ -1708,8 +2295,20 @@ impl DeclaredBridgeTestContext {
         self.crash_point == Some(BridgeCrashPoint::AfterConsumeBeforeLease)
     }
 
+    fn exit_after_claim_before_claimed_journal(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterClaimBeforeClaimedJournal)
+    }
+
     fn crash_after_journal_before_choose(&self) -> bool {
         self.crash_point == Some(BridgeCrashPoint::AfterJournalBeforeChoose)
+    }
+
+    fn exit_after_current_before_plist(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterCurrentBeforePlist)
+    }
+
+    fn tamper_plist_before_replace(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::TamperPlistBeforeReplace)
     }
 }
 
@@ -1837,6 +2436,11 @@ fn evaluate_lab_pre_mutation(
             route(paths, job_id, Some(&*source)).map(PreMutationDecision::Handled)
         }
         LabOutcome::Manifest(manifest) => {
+            if let Some(decision) =
+                try_handle_existing_bridge_journal(paths, job_id, snapshot, None)
+            {
+                return Some(decision);
+            }
             let snapshot = snapshot?;
             let Ok(local_source_sha256) = read_local_current_binary_sha256(paths) else {
                 return Some(PreMutationDecision::UnverifiedManifest);
@@ -1855,6 +2459,11 @@ fn evaluate_lab_pre_mutation(
             ))
         }
         LabOutcome::Bridge(ctx) => {
+            if let Some(decision) =
+                try_handle_existing_bridge_journal(paths, job_id, snapshot, Some(&ctx))
+            {
+                return Some(decision);
+            }
             let snapshot = snapshot?;
             let Ok(local_source_sha256) = read_local_current_binary_sha256(paths) else {
                 return Some(PreMutationDecision::UnverifiedManifest);
