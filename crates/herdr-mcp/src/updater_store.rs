@@ -298,13 +298,17 @@ impl UpdateStore {
         &mut self,
         expected: &UpdateJobRecord,
         self_pid: u32,
+        expected_dead_worker_pid: Option<u32>,
         detail: &str,
         now_ms: i64,
         before_write: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         if self_pid == 0
+            || expected_dead_worker_pid == Some(0)
             || expected.state != "queued"
-            || expected.worker_pid.is_some_and(|pid| pid != self_pid)
+            || expected
+                .worker_pid
+                .is_some_and(|pid| pid != self_pid && expected_dead_worker_pid != Some(pid))
             || expected
                 .detail
                 .as_deref()
@@ -336,14 +340,14 @@ impl UpdateStore {
         {
             return Ok(false);
         }
-        let schema_where = schema_columns_where_clause(schema_version, 15, 16);
+        let schema_where = schema_columns_where_clause(schema_version, 16, 17);
         let changed = tx
             .execute(
                 &format!(
                     "UPDATE update_jobs
                      SET state = 'superseded',
                          detail = ?2,
-                         worker_pid = ?3,
+                         worker_pid = COALESCE(worker_pid, ?3),
                          updated_at = ?4
                      WHERE job_id = ?1
                        AND state = 'queued'
@@ -356,7 +360,7 @@ impl UpdateStore {
                        AND detail IS ?11
                        AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
                        AND (
-                           (worker_pid IS ?13 AND updated_at = ?14 AND (worker_pid IS NULL OR worker_pid = ?3))
+                           (worker_pid IS ?13 AND updated_at = ?14 AND (worker_pid IS NULL OR worker_pid = ?3 OR (?15 IS NOT NULL AND worker_pid = ?15)))
                            OR (?13 IS NULL AND worker_pid = ?3 AND updated_at >= ?14)
                        )
                        AND {schema_where}"
@@ -376,6 +380,7 @@ impl UpdateStore {
                     BRIDGE_CLAIM_DETAIL_PREFIX,
                     expected.worker_pid.map(i64::from),
                     expected.updated_at,
+                    expected_dead_worker_pid.map(i64::from),
                     expected.state_schema_source,
                     expected.state_schema_target,
                 ],
@@ -2459,6 +2464,7 @@ mod tests {
                         .supersede_queued_job_if_unchanged(
                             &expected,
                             pid + 1,
+                            None,
                             "superseded",
                             520,
                             || Ok(true)
@@ -2474,6 +2480,7 @@ mod tests {
                         .supersede_queued_job_if_unchanged(
                             &expected,
                             pid,
+                            None,
                             "superseded",
                             520,
                             || Ok(true)
@@ -2505,9 +2512,14 @@ mod tests {
                     .claim_ordinary_queued_job_pid(&expected, pid, 510, || Ok(true))
                     .unwrap();
                 let superseded = store
-                    .supersede_queued_job_if_unchanged(&expected, pid, "superseded", 520, || {
-                        Ok(true)
-                    })
+                    .supersede_queued_job_if_unchanged(
+                        &expected,
+                        pid,
+                        None,
+                        "superseded",
+                        520,
+                        || Ok(true),
+                    )
                     .unwrap();
                 let failed = store
                     .fail_stale_non_bridge_active_job(&expected, "stale", 530, || Ok(true))
@@ -2599,6 +2611,79 @@ mod tests {
             reconciled.detail.as_deref(),
             Some("legacy_bridge_chosen:epoch=500:serial=1:pair=abc:edge_complete=confirmed")
         );
+        drop(store);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn supersede_queued_job_if_unchanged_preserves_expected_dead_pid_and_rejects_unmatched_pid() {
+        let (root, paths) = fixture();
+        let mut store = UpdateStore::open(&paths).unwrap();
+        let dead_pid = std::process::id().saturating_add(10_000);
+        let mut expected = job("upd-supersede-dead-pid", "queued", 500);
+        expected.detail = Some("verified candidate staged".to_owned());
+        expected.worker_pid = Some(dead_pid);
+        store.create_update_job(&expected).unwrap();
+
+        let self_pid = std::process::id();
+        assert!(
+            !store
+                .supersede_queued_job_if_unchanged(
+                    &expected,
+                    self_pid,
+                    None,
+                    "superseded by j1",
+                    510,
+                    || Ok(true),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .supersede_queued_job_if_unchanged(
+                    &expected,
+                    self_pid,
+                    Some(dead_pid + 1),
+                    "superseded by j1",
+                    510,
+                    || Ok(true),
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .supersede_queued_job_if_unchanged(
+                    &expected,
+                    self_pid,
+                    Some(dead_pid),
+                    "superseded by j1",
+                    510,
+                    || Ok(false),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.update_job(&expected.job_id).unwrap().unwrap().state,
+            "queued"
+        );
+
+        assert!(
+            store
+                .supersede_queued_job_if_unchanged(
+                    &expected,
+                    self_pid,
+                    Some(dead_pid),
+                    "superseded by j1",
+                    520,
+                    || Ok(true),
+                )
+                .unwrap()
+        );
+        let row = store.update_job(&expected.job_id).unwrap().unwrap();
+        assert_eq!(row.state, "superseded");
+        assert_eq!(row.worker_pid, Some(dead_pid));
+        assert_eq!(row.updated_at, 520);
         drop(store);
         fs::remove_dir_all(root).ok();
     }

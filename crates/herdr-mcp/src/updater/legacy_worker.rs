@@ -876,8 +876,7 @@ fn reconcile_chosen_job_row(
             && existing.detail.as_deref() == Some(expected_unconfirmed.as_str()))
         || (existing.state == "failed"
             && existing.detail.as_deref() == Some(STOCK_DEAD_WORKER_RECOVERY_DETAIL)
-            && (existing.worker_pid.is_none()
-                || existing.worker_pid == Some(journal.claimed_worker_pid)));
+            && existing.worker_pid == Some(journal.claimed_worker_pid));
     if !eligible {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
@@ -1115,11 +1114,19 @@ fn continue_bridge_from_journal(
                 .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
                 .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
             if j2_now.store_identity != j2_preflight.store_identity
-                || !j2_matches_under_lease(&j2_preflight.job, &j2_now.job)
+                || !j2_matches_under_lease(&j2_preflight.job, &j2_now.job, true)
             {
                 return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
             }
-            Some(j2_now)
+            let expected_dead_j2_pid = match j2_now.job.worker_pid {
+                Some(0) => return Err("legacy_bridge_refused:attempt".to_owned()),
+                Some(pid) if pid != std::process::id() => {
+                    prove_previous_executor_gone(pid)?;
+                    Some(pid)
+                }
+                _ => None,
+            };
+            Some((j2_now, expected_dead_j2_pid))
         }
         None => None,
     };
@@ -1130,7 +1137,7 @@ fn continue_bridge_from_journal(
         paths,
         &under_lease_snapshot.job,
         &journal,
-        under_lease_j2.as_ref().map(|s| &s.job),
+        under_lease_j2.as_ref().map(|(s, _)| &s.job),
         test_harness,
     )?;
     if !pinned.same_object_identities(&under_lease_pinned) {
@@ -1282,7 +1289,7 @@ fn continue_bridge_from_journal(
         std::process::exit(80);
     }
     reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
-    if let Some(j2_now) = under_lease_j2.as_ref() {
+    if let Some((j2_now, expected_dead_j2_pid)) = under_lease_j2.as_ref() {
         let supersede_detail = format!(
             "superseded by bridged program choice for {}",
             final_journal.job_id
@@ -1293,9 +1300,22 @@ fn continue_bridge_from_journal(
             .supersede_queued_job_if_unchanged(
                 &j2_now.job,
                 std::process::id(),
+                *expected_dead_j2_pid,
                 &supersede_detail,
                 super::now_ms_i64(),
-                || Ok(true),
+                || {
+                    if read_existing_bridge_journal(&paths.config_dir)?.as_ref()
+                        != Some(&final_journal)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(dead_pid) = *expected_dead_j2_pid
+                        && prove_previous_executor_gone(dead_pid).is_err()
+                    {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
             )
             .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
         drop(store);
@@ -1496,7 +1516,11 @@ fn verify_chosen_on_disk_readonly(
     Ok(())
 }
 
-fn j2_matches_under_lease(preflight: &UpdateJobRecord, under_lease: &UpdateJobRecord) -> bool {
+fn j2_matches_under_lease(
+    preflight: &UpdateJobRecord,
+    under_lease: &UpdateJobRecord,
+    allow_dead_worker_pid: bool,
+) -> bool {
     let self_pid = std::process::id();
     let base_match = preflight.job_id == under_lease.job_id
         && preflight.version == under_lease.version
@@ -1517,15 +1541,28 @@ fn j2_matches_under_lease(preflight: &UpdateJobRecord, under_lease: &UpdateJobRe
         (None, None) => preflight.updated_at == under_lease.updated_at,
         (None, Some(pid)) => pid == self_pid && under_lease.updated_at >= preflight.updated_at,
         (Some(p1), Some(p2)) => {
-            p1 == self_pid && p2 == self_pid && preflight.updated_at == under_lease.updated_at
+            p1 == p2
+                && p1 != 0
+                && (allow_dead_worker_pid || p1 == self_pid)
+                && preflight.updated_at == under_lease.updated_at
         }
         (Some(_), None) => false,
+    }
+}
+
+fn validate_convergence_job_pid(worker_pid: Option<u32>) -> Result<(), String> {
+    match worker_pid {
+        None => Ok(()),
+        Some(0) => Err("legacy_bridge_refused:attempt".to_owned()),
+        Some(pid) if pid == std::process::id() => Ok(()),
+        Some(prev_pid) => prove_previous_executor_gone(prev_pid),
     }
 }
 
 fn validate_j2_for_convergence<'a>(
     job_id: &str,
     snapshot: Option<&'a UpdateJobSnapshot>,
+    allow_dead_worker_pid: bool,
 ) -> Result<&'a UpdateJobSnapshot, String> {
     let j2_snapshot =
         snapshot.ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
@@ -1551,7 +1588,11 @@ fn validate_j2_for_convergence<'a>(
         .filter(|&value| value > 0)
         .ok_or_else(|| "legacy_bridge_refused:attempt".to_owned())?;
     let _ = j2_epoch;
-    validate_fresh_job_pid(j2.worker_pid)?;
+    if allow_dead_worker_pid {
+        validate_convergence_job_pid(j2.worker_pid)?;
+    } else {
+        validate_fresh_job_pid(j2.worker_pid)?;
+    }
     Ok(j2_snapshot)
 }
 
@@ -1587,7 +1628,9 @@ fn converge_different_job_with_existing_journal(
     if let Err(err) = ensure_no_conflicting_app_tx(&paths.config_dir) {
         return Some(PreMutationDecision::Handled(Err(err)));
     }
-    let j2_snapshot = match validate_j2_for_convergence(job_id, snapshot) {
+    let allow_dead_j2_pid = journal.phase == BridgeTxPhase::Chosen
+        || (journal.phase == BridgeTxPhase::Claimed && current_points_to_target(paths, &journal));
+    let j2_snapshot = match validate_j2_for_convergence(job_id, snapshot, allow_dead_j2_pid) {
         Ok(snap) => snap,
         Err(err) => return Some(PreMutationDecision::Handled(Err(err))),
     };
@@ -1654,10 +1697,18 @@ fn converge_j2_onto_chosen_j1(
         .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
         .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
     if under_lease_j2.store_identity != j2_snapshot.store_identity
-        || !j2_matches_under_lease(&j2_snapshot.job, &under_lease_j2.job)
+        || !j2_matches_under_lease(&j2_snapshot.job, &under_lease_j2.job, true)
     {
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
+    let expected_dead_j2_pid = match under_lease_j2.job.worker_pid {
+        Some(0) => return Err("legacy_bridge_refused:attempt".to_owned()),
+        Some(pid) if pid != std::process::id() => {
+            prove_previous_executor_gone(pid)?;
+            Some(pid)
+        }
+        _ => None,
+    };
 
     verify_chosen_on_disk_readonly(paths, &existing_journal)?;
 
@@ -1715,9 +1766,21 @@ fn converge_j2_onto_chosen_j1(
         .supersede_queued_job_if_unchanged(
             &under_lease_j2.job,
             std::process::id(),
+            expected_dead_j2_pid,
             &supersede_detail,
             super::now_ms_i64(),
-            || Ok(true),
+            || {
+                if read_existing_bridge_journal(&paths.config_dir)?.as_ref() != Some(&final_journal)
+                {
+                    return Ok(false);
+                }
+                if let Some(dead_pid) = expected_dead_j2_pid
+                    && prove_previous_executor_gone(dead_pid).is_err()
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            },
         )
         .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
     drop(store);
@@ -1767,7 +1830,7 @@ fn retire_pre_switch_bridge_journal_for_j2(
         .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
         .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
     if under_lease_j2.store_identity != j2_snapshot.store_identity
-        || !j2_matches_under_lease(j2, &under_lease_j2.job)
+        || !j2_matches_under_lease(j2, &under_lease_j2.job, false)
     {
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
@@ -2050,6 +2113,9 @@ fn classify_resume_claim_state(
 }
 
 fn prove_previous_executor_gone(prev_pid: u32) -> Result<(), String> {
+    if prev_pid == 0 {
+        return Err("legacy_bridge_refused:attempt".to_owned());
+    }
     let Ok(pid) = libc::pid_t::try_from(prev_pid) else {
         return Err("legacy_bridge_refused:attempt".to_owned());
     };

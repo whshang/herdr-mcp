@@ -4383,10 +4383,16 @@ pub(crate) fn recover_or_reject_active_update(
 ) -> Result<ActiveUpdateRecovery, String> {
     #[cfg(target_os = "macos")]
     if let Some(journal_job_id) = legacy_worker::read_bridge_journal_job_id(paths)? {
-        let snapshot = UpdateStore::read_existing_job_snapshot(paths, &journal_job_id)?;
+        let dispatch_job_id = match store.active_update_job()? {
+            Some(active) if active.job_id != journal_job_id && active.state == "queued" => {
+                active.job_id
+            }
+            _ => journal_job_id,
+        };
+        let snapshot = UpdateStore::read_existing_job_snapshot(paths, &dispatch_job_id)?;
         return legacy_worker::handoff_existing_bridge_journal(
             paths,
-            &journal_job_id,
+            &dispatch_job_id,
             snapshot.as_ref(),
         )
         .map(ActiveUpdateRecovery::BridgeHandled);
@@ -4415,10 +4421,16 @@ pub(crate) fn recover_or_reject_active_update(
     if !transitioned {
         #[cfg(target_os = "macos")]
         if let Some(journal_job_id) = legacy_worker::read_bridge_journal_job_id(paths)? {
-            let snapshot = UpdateStore::read_existing_job_snapshot(paths, &journal_job_id)?;
+            let dispatch_job_id = match store.active_update_job()? {
+                Some(active) if active.job_id != journal_job_id && active.state == "queued" => {
+                    active.job_id
+                }
+                _ => journal_job_id,
+            };
+            let snapshot = UpdateStore::read_existing_job_snapshot(paths, &dispatch_job_id)?;
             return legacy_worker::handoff_existing_bridge_journal(
                 paths,
-                &journal_job_id,
+                &dispatch_job_id,
                 snapshot.as_ref(),
             )
             .map(ActiveUpdateRecovery::BridgeHandled);
