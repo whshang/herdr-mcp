@@ -438,6 +438,19 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
     await writeFile(armQualPath, JSON.stringify(validPayload).replace('"state_schema":16', '"state_schema":16.0'));
     await assert.rejects(buildRustReleaseManifest(options), /legacy qualification state_schema must be a JSON integer/);
 
+    // 8b. An exponent literal, a negative zero and an out-of-i64-range literal are folded by
+    // JSON.parse into an integer, but Rust `i64` refuses them; the raw literal must be checked so
+    // the result is the same on every Node version, including those whose reviver has no
+    // `context.source`.
+    for (const literal of ["1.6e1", "16e0", "-0", "9223372036854775808"]) {
+      await writeFile(armQualPath, JSON.stringify(validPayload).replace('"state_schema":16', `"state_schema":${literal}`));
+      await assert.rejects(
+        buildRustReleaseManifest(options),
+        /legacy qualification state_schema must be a JSON integer/,
+        `${literal} must be refused as a Rust i64 literal`,
+      );
+    }
+
     // 9. A duplicated top-level member must be refused before the fold. A boolean `profile` in
     // front of the valid one is folded away by JSON.parse (last wins), but Rust rejects duplicate
     // fields and refuses the wrong first type; the digest still covers the raw bytes.

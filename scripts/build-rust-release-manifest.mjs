@@ -83,15 +83,33 @@ function hasExactJsonType(value, expected) {
   return typeof value === expected;
 }
 
+const RUST_I64_MIN = -(2n ** 63n);
+const RUST_I64_MAX = 2n ** 63n - 1n;
+
+// Rust `i64` accepts only a plain, in-range integer literal. `JSON.parse` additionally accepts
+// `16.0`, `1.6e1`, `-0`, `007` and values beyond the `i64` range and folds the first three into the
+// integer 16, so the folded number cannot prove the literal was acceptable. The literal itself is
+// therefore checked, from the raw text, on every Node version.
+function isRustI64Literal(literal) {
+  if (typeof literal !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(literal)) return false;
+  const value = BigInt(literal);
+  return value >= RUST_I64_MIN && value <= RUST_I64_MAX;
+}
+
 // `JSON.parse` folds a duplicated member into its last value, so a reviver or `Object.keys` can no
 // longer see the first occurrence. Rust `serde` refuses the whole document instead (`duplicate
 // field`), and the release digest covers the raw bytes. The generator therefore walks the raw text
 // itself and refuses any duplicated member at any object level before the document is folded.
+// The same walk reports the raw spelling of every top-level numeric member. A reviver used to
+// report it, but `context.source` only exists from Node 21, so on older Node the literal was
+// silently unverifiable; reading the text keeps the result identical on every Node version.
 const STRICT_JSON_MAX_DEPTH = 64;
 const JSON_WHITESPACE = new Set(["\u0009", "\u000a", "\u000d", "\u0020"]);
 
-function rejectDuplicateJsonMembers(text) {
+function scanStrictJsonText(text) {
   const source = String(text);
+  const numberLiterals = new Map();
+  let rootMemberKey;
   let index = 0;
   const fail = (message, at = index) => {
     throw new Error(`${message} at offset ${at}`);
@@ -123,10 +141,16 @@ function rejectDuplicateJsonMembers(text) {
     }
     return fail("unterminated string", start);
   };
-  const readScalar = () => {
+  const readScalar = (depth) => {
     const match = source.slice(index).match(/^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/);
     if (!match) fail(`unexpected character ${JSON.stringify(source[index] ?? "<end of input>")}`);
-    index += match[0].length;
+    const literal = match[0];
+    index += literal.length;
+    // A top-level member's value sits one level below the root object; keep the exact spelling so
+    // the caller can refuse a literal that Rust `i64` would not accept.
+    if (depth === 1 && rootMemberKey !== undefined && /^-?\d/.test(literal)) {
+      numberLiterals.set(rootMemberKey, literal);
+    }
   };
   const parseValue = (depth) => {
     if (depth > STRICT_JSON_MAX_DEPTH) fail(`nesting deeper than ${STRICT_JSON_MAX_DEPTH} levels`);
@@ -138,7 +162,7 @@ function rejectDuplicateJsonMembers(text) {
       readString();
       return undefined;
     }
-    readScalar();
+    readScalar(depth);
     return undefined;
   };
   const parseArray = (depth) => {
@@ -180,6 +204,7 @@ function rejectDuplicateJsonMembers(text) {
       skipWhitespace();
       if (source[index] !== ":") fail("expected ':' after object key");
       index += 1;
+      if (depth === 0) rootMemberKey = key;
       parseValue(depth + 1);
       skipWhitespace();
       if (source[index] === ",") {
@@ -196,7 +221,7 @@ function rejectDuplicateJsonMembers(text) {
   parseValue(0);
   skipWhitespace();
   if (index !== source.length) fail("unexpected trailing content");
-  return undefined;
+  return numberLiterals;
 }
 
 export function releaseAssetName(version, target) {
@@ -349,16 +374,11 @@ export async function buildRustReleaseManifest({
     const qualBytes = await readFile(qualPath);
     const qualSha256 = createHash("sha256").update(qualBytes).digest("hex");
     let parsed;
+    let rawNumberLiterals;
     const qualText = qualBytes.toString("utf8");
-    const rawNumberSources = new Map();
     try {
-      rejectDuplicateJsonMembers(qualText);
-      parsed = JSON.parse(qualText, (key, value, context) => {
-        if (typeof value === "number" && typeof context?.source === "string") {
-          rawNumberSources.set(key, context.source);
-        }
-        return value;
-      });
+      rawNumberLiterals = scanStrictJsonText(qualText);
+      parsed = JSON.parse(qualText);
     } catch (error) {
       throw new Error(`invalid legacy qualification JSON (${fileName}): ${error.message}`);
     }
@@ -374,10 +394,10 @@ export async function buildRustReleaseManifest({
     }
     for (const key of LEGACY_QUALIFICATION_KEYS) {
       const expected = LEGACY_QUALIFICATION_FIELD_TYPES[key];
-      const rawNumber = rawNumberSources.get(key);
-      // Rust `i64` refuses float literals such as 16.0 that JSON.parse folds into 16.
-      const integerLiteral = typeof rawNumber !== "string" || rawNumber === String(parsed[key]);
-      if (!hasExactJsonType(parsed[key], expected) || (expected === "integer" && !integerLiteral)) {
+      // Rust `i64` refuses `16.0` (and `1.6e1`, `-0`, out-of-range literals) that `JSON.parse`
+      // folds into 16, so the raw literal is checked instead of the folded number.
+      if (!hasExactJsonType(parsed[key], expected)
+        || (expected === "integer" && !isRustI64Literal(rawNumberLiterals.get(key)))) {
         throw new Error(`legacy qualification ${key} must be a JSON ${expected}: ${fileName}`);
       }
     }
