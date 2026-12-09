@@ -95,7 +95,8 @@ pub fn load_in_config_dir(
 /// Read a device credential through an already installed macOS helper only.
 ///
 /// Unlike [`load_in_config_dir`] this never installs or updates the helper, so a
-/// missing, mismatched or unusable helper is reported as
+/// missing helper, a helper whose bytes are not a shipped helper build, and a
+/// locked default Keychain (detected before any spawn) are reported as
 /// [`crate::macos_credential_helper::InstalledReadUnavailable`] and nothing on
 /// disk is changed.
 #[cfg(target_os = "macos")]
