@@ -413,9 +413,10 @@ pub(crate) fn installed_service_layout(
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     HostStartRecoveryAction, PrecommitHostDisposition, PrecommitPollOutcome, activate_host_update,
-    activate_staged_host_app_update, poll_precommit_candidate_status,
-    precheck_app_journal_before_host_reap_disposition, precheck_standalone_candidate,
-    recover_app_transaction_on_host_start, run_host_migrate, stage_host_app_update,
+    activate_staged_host_app_update, ensure_no_conflicting_app_transaction,
+    poll_precommit_candidate_status, precheck_app_journal_before_host_reap_disposition,
+    precheck_standalone_candidate, recover_app_transaction_on_host_start, run_host_migrate,
+    stage_host_app_update,
 };
 
 #[cfg(target_os = "macos")]

@@ -922,20 +922,8 @@ fn reconcile_chosen_job_row(
 }
 
 fn ensure_no_conflicting_app_tx(config_dir: &Path) -> Result<(), String> {
-    let app_tx_dir = config_dir.join("app-transactions");
-    match fs::symlink_metadata(&app_tx_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err("legacy_bridge_refused:conflicting_transaction".to_owned());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("legacy_bridge_refused:conflicting_transaction".to_owned()),
-    }
-    match fs::symlink_metadata(app_tx_dir.join("active.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) | Err(_) => Err("legacy_bridge_refused:conflicting_transaction".to_owned()),
-    }
+    service_manager::ensure_no_conflicting_app_transaction(config_dir)
+        .map_err(|_| "legacy_bridge_refused:conflicting_transaction".to_owned())
 }
 
 pub(super) fn is_bridge_claim_detail(detail: Option<&str>) -> bool {
@@ -1388,6 +1376,7 @@ fn handle_chosen_direct_reentry(
     journal: &BridgeProgramTxJournal,
     test_harness: Option<&DeclaredBridgeTestContext>,
 ) -> Result<ExitCode, String> {
+    ensure_no_conflicting_app_tx(&paths.config_dir)?;
     if journal.edge_complete_confirmed {
         let row_snapshot = match preflight_snapshot {
             Some(snapshot) if snapshot.job.job_id == journal.job_id => Some(snapshot.job.clone()),
@@ -1405,6 +1394,7 @@ fn handle_chosen_direct_reentry(
 
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
+    ensure_no_conflicting_app_tx(&paths.config_dir)?;
     let current_journal = read_existing_bridge_journal(&paths.config_dir)?
         .ok_or_else(|| "legacy_bridge_refused:conflicting_journal".to_owned())?;
     if current_journal != *journal {
@@ -1841,6 +1831,7 @@ fn converge_j2_onto_chosen_j1(
 ) -> Result<ExitCode, String> {
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
+    ensure_no_conflicting_app_tx(&paths.config_dir)?;
     let existing_journal = read_existing_bridge_journal(&paths.config_dir)?
         .ok_or_else(|| "legacy_bridge_refused:conflicting_journal".to_owned())?;
     if existing_journal != journal || existing_journal.phase != BridgeTxPhase::Chosen {
@@ -1976,6 +1967,7 @@ fn retire_pre_switch_bridge_journal_for_j2(
 
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
+    ensure_no_conflicting_app_tx(&paths.config_dir)?;
     let existing_journal = read_existing_bridge_journal(&paths.config_dir)?
         .ok_or_else(|| "legacy_bridge_refused:conflicting_journal".to_owned())?;
     if existing_journal != *journal

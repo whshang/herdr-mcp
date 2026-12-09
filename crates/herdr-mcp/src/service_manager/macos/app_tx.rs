@@ -1977,6 +1977,131 @@ fn ensure_no_blocked_app_transaction(paths: &ServicePaths) -> Result<(), String>
     }
 }
 
+/// Shared read-only check for any conflicting or unreadable app-bundle transaction under
+/// `<config_dir>/runtime/app-transactions`.
+///
+/// Reuses `read_active_app_transaction_snapshot_in` so pointered, pointer-less, `RecoveryFailed`,
+/// unsynced-pointer, contradictory-terminal, and corrupt/unreadable transaction stores all refuse
+/// consistently without mutating the store.
+pub(crate) fn ensure_no_conflicting_app_transaction(config_dir: &Path) -> Result<(), String> {
+    let runtime_dir = config_dir.join("runtime");
+    match fs::symlink_metadata(&runtime_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format_recovery_blocked_error(
+                "journal_corrupt",
+                None,
+                None,
+                &format!(
+                    "cannot inspect runtime directory {}: {error}",
+                    runtime_dir.display()
+                ),
+                RECOVERY_FAILED_NEXT_STEP,
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format_recovery_blocked_error(
+                "journal_corrupt",
+                None,
+                None,
+                "runtime directory must not be a symlink",
+                RECOVERY_FAILED_NEXT_STEP,
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let tx_dir = runtime_dir.join(APP_TRANSACTIONS_DIR);
+    let Some(snapshot) = read_active_app_transaction_snapshot_in(&tx_dir).map_err(|error| {
+        format_recovery_blocked_error(
+            "journal_corrupt",
+            None,
+            None,
+            &error,
+            RECOVERY_FAILED_NEXT_STEP,
+        )
+    })?
+    else {
+        return Ok(());
+    };
+
+    let active = &snapshot.journal;
+    match active.state {
+        AppTransactionState::Committed if active.cutover_committed => {
+            if active.app_bundle.rename_stage != AppBundleRenameStage::Committed {
+                return Err(format_recovery_blocked_error(
+                    "journal_corrupt",
+                    Some(&active.transaction_id),
+                    Some(active.app_bundle.rename_stage),
+                    "committed transaction has non-committed rename stage",
+                    RECOVERY_FAILED_NEXT_STEP,
+                ));
+            }
+            if !snapshot
+                .pointer
+                .as_ref()
+                .is_some_and(|ptr| ptr.cutover_committed)
+            {
+                return Err(format_recovery_blocked_error(
+                    "unfinished_transaction",
+                    Some(&active.transaction_id),
+                    Some(active.app_bundle.rename_stage),
+                    "committed transaction pointer is not yet durably synced",
+                    "run 'herdr-mcp service restart' (or another service mutation) from an independent terminal to complete crash recovery",
+                ));
+            }
+            Ok(())
+        }
+        AppTransactionState::RolledBack if !active.cutover_committed => {
+            if snapshot
+                .pointer
+                .as_ref()
+                .is_some_and(|ptr| ptr.cutover_committed)
+            {
+                return Err(format_recovery_blocked_error(
+                    "journal_corrupt",
+                    Some(&active.transaction_id),
+                    Some(active.app_bundle.rename_stage),
+                    "rolled-back transaction has cutover_committed pointer",
+                    RECOVERY_FAILED_NEXT_STEP,
+                ));
+            }
+            Ok(())
+        }
+        AppTransactionState::Committed | AppTransactionState::RolledBack => {
+            Err(format_recovery_blocked_error(
+                "journal_corrupt",
+                Some(&active.transaction_id),
+                Some(active.app_bundle.rename_stage),
+                "contradictory terminal transaction state and cutover_committed flag",
+                RECOVERY_FAILED_NEXT_STEP,
+            ))
+        }
+        AppTransactionState::RecoveryFailed => Err(format_recovery_blocked_error(
+            "recovery_failed",
+            Some(&active.transaction_id),
+            Some(active.app_bundle.rename_stage),
+            active.detail.as_deref().unwrap_or("prior recovery failed"),
+            active
+                .next_step
+                .as_deref()
+                .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+        )),
+        AppTransactionState::Staged
+        | AppTransactionState::InProgress
+        | AppTransactionState::RollingBack => Err(format_recovery_blocked_error(
+            "unfinished_transaction",
+            Some(&active.transaction_id),
+            Some(active.app_bundle.rename_stage),
+            active
+                .detail
+                .as_deref()
+                .unwrap_or("unfinished app bundle transaction on disk"),
+            "run 'herdr-mcp service restart' (or another service mutation) from an independent terminal to complete crash recovery",
+        )),
+    }
+}
+
 /// Read-only inspection of `active.json` for `service status`.
 pub(super) fn inspect_app_transaction_status(paths: &ServicePaths) -> Option<Value> {
     match read_active_app_transaction(paths) {
@@ -7996,6 +8121,227 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.contains("status=recovery_failed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn ensure_no_conflicting_app_transaction_checks_runtime_store_strictly() {
+        let make_journal = |tx_id: &str,
+                            state: AppTransactionState,
+                            cutover_committed: bool,
+                            rename_stage: AppBundleRenameStage| {
+            AppTransactionJournal {
+                schema_version: APP_METADATA_SCHEMA_VERSION,
+                transaction_id: tx_id.to_owned(),
+                kind: AppTransactionKind::Update,
+                state,
+                cutover_committed,
+                from_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+                to_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+                app_bundle: AppBundleJournalState {
+                    app_path: "/tmp/Herdr MCP.app".to_owned(),
+                    staging_path: None,
+                    backup_path: None,
+                    old_bundle_sha256: None,
+                    new_bundle_sha256: "a".repeat(64),
+                    old_generation_id: None,
+                    new_generation_id: "rust-aaaaaaaaaaaaaaaa".to_owned(),
+                    signing_certificate_fingerprint: "b".repeat(64),
+                    signing_designated_requirement: "identifier \"dev.herdr.mcp\"".to_owned(),
+                    rename_stage,
+                    previous_owner_pid: None,
+                    new_owner_pid: None,
+                    owner_launch_id: None,
+                },
+                recovery: None,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+                detail: None,
+                next_step: None,
+            }
+        };
+        let write_entry =
+            |tx_dir: &Path, journal: &AppTransactionJournal, pointer_cutover: Option<bool>| {
+                fs::create_dir_all(tx_dir).unwrap();
+                let jfile = app_tx_journal_filename(&journal.transaction_id);
+                fs::write(
+                    tx_dir.join(&jfile),
+                    serde_json::to_vec_pretty(journal).unwrap(),
+                )
+                .unwrap();
+                if let Some(cutover_committed) = pointer_cutover {
+                    let ptr = ActiveAppTransactionPointer {
+                        schema_version: APP_METADATA_SCHEMA_VERSION,
+                        transaction_id: journal.transaction_id.clone(),
+                        journal_file: jfile,
+                        cutover_committed,
+                        committed_owner_pid: None,
+                    };
+                    fs::write(
+                        tx_dir.join(ACTIVE_APP_TX_FILE),
+                        serde_json::to_vec_pretty(&ptr).unwrap(),
+                    )
+                    .unwrap();
+                }
+            };
+
+        // Absent runtime/, absent app-transactions/, empty app-transactions/, and stray old config/app-transactions/active.json -> Ok.
+        {
+            let cfg = isolated_root("conflict-check-clean");
+            fs::create_dir_all(&cfg).unwrap();
+            ensure_no_conflicting_app_transaction(&cfg).unwrap();
+
+            fs::create_dir_all(cfg.join("runtime")).unwrap();
+            ensure_no_conflicting_app_transaction(&cfg).unwrap();
+
+            fs::create_dir_all(cfg.join("runtime").join(APP_TRANSACTIONS_DIR)).unwrap();
+            ensure_no_conflicting_app_transaction(&cfg).unwrap();
+
+            let stray = make_journal(
+                "aptx-1700000000-0001",
+                AppTransactionState::InProgress,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+            );
+            write_entry(&cfg.join(APP_TRANSACTIONS_DIR), &stray, Some(false));
+            ensure_no_conflicting_app_transaction(&cfg).unwrap();
+            let _ = fs::remove_dir_all(&cfg);
+        }
+
+        // Clean terminal Committed and RolledBack -> Ok.
+        {
+            let cfg = isolated_root("conflict-check-terminal");
+            let tx_dir = cfg.join("runtime").join(APP_TRANSACTIONS_DIR);
+            let committed = make_journal(
+                "aptx-1700000000-0002",
+                AppTransactionState::Committed,
+                true,
+                AppBundleRenameStage::Committed,
+            );
+            write_entry(&tx_dir, &committed, Some(true));
+            ensure_no_conflicting_app_transaction(&cfg).unwrap();
+
+            fs::remove_dir_all(&tx_dir).unwrap();
+            let rolled_back = make_journal(
+                "aptx-1700000000-0003",
+                AppTransactionState::RolledBack,
+                false,
+                AppBundleRenameStage::RestoredOld,
+            );
+            write_entry(&tx_dir, &rolled_back, Some(false));
+            ensure_no_conflicting_app_transaction(&cfg).unwrap();
+            let _ = fs::remove_dir_all(&cfg);
+        }
+
+        // Pointered Staged, InProgress, RollingBack, RecoveryFailed, and pointer-less InProgress/RecoveryFailed -> Err.
+        for (idx, (state, pointer_cutover)) in [
+            (AppTransactionState::Staged, Some(false)),
+            (AppTransactionState::InProgress, Some(false)),
+            (AppTransactionState::RollingBack, Some(false)),
+            (AppTransactionState::RecoveryFailed, Some(false)),
+            (AppTransactionState::InProgress, None),
+            (AppTransactionState::RecoveryFailed, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cfg = isolated_root(&format!("conflict-check-nonterm-{idx}"));
+            let tx_dir = cfg.join("runtime").join(APP_TRANSACTIONS_DIR);
+            let j = make_journal(
+                &format!("aptx-1700000000-100{idx}"),
+                state,
+                false,
+                AppBundleRenameStage::Bootstrapped,
+            );
+            write_entry(&tx_dir, &j, pointer_cutover);
+            assert!(
+                ensure_no_conflicting_app_transaction(&cfg).is_err(),
+                "expected refusal for {state:?} (pointer={pointer_cutover:?})"
+            );
+            let _ = fs::remove_dir_all(&cfg);
+        }
+
+        // Committed with unsynced pointer or wrong stage, and contradictory terminal flags -> Err.
+        {
+            let cfg = isolated_root("conflict-check-contradictory");
+            let tx_dir = cfg.join("runtime").join(APP_TRANSACTIONS_DIR);
+            let cases = [
+                (
+                    make_journal(
+                        "aptx-1700000000-2001",
+                        AppTransactionState::Committed,
+                        true,
+                        AppBundleRenameStage::Committed,
+                    ),
+                    Some(false),
+                ),
+                (
+                    make_journal(
+                        "aptx-1700000000-2002",
+                        AppTransactionState::Committed,
+                        false,
+                        AppBundleRenameStage::Committed,
+                    ),
+                    Some(false),
+                ),
+                (
+                    make_journal(
+                        "aptx-1700000000-2003",
+                        AppTransactionState::RolledBack,
+                        true,
+                        AppBundleRenameStage::RestoredOld,
+                    ),
+                    Some(true),
+                ),
+                (
+                    make_journal(
+                        "aptx-1700000000-2004",
+                        AppTransactionState::RolledBack,
+                        false,
+                        AppBundleRenameStage::RestoredOld,
+                    ),
+                    Some(true),
+                ),
+            ];
+            for (j, ptr) in cases {
+                let _ = fs::remove_dir_all(&tx_dir);
+                write_entry(&tx_dir, &j, ptr);
+                assert!(
+                    ensure_no_conflicting_app_transaction(&cfg).is_err(),
+                    "expected refusal for {}",
+                    j.transaction_id
+                );
+            }
+            let _ = fs::remove_dir_all(&cfg);
+        }
+
+        // Corrupt active.json, symlinked app-transactions, and symlinked runtime -> Err.
+        {
+            let cfg = isolated_root("conflict-check-corrupt");
+            let tx_dir = cfg.join("runtime").join(APP_TRANSACTIONS_DIR);
+            fs::create_dir_all(&tx_dir).unwrap();
+            fs::write(tx_dir.join(ACTIVE_APP_TX_FILE), b"{corrupt").unwrap();
+            assert!(ensure_no_conflicting_app_transaction(&cfg).is_err());
+            let _ = fs::remove_dir_all(&cfg);
+
+            let cfg_sym_tx = isolated_root("conflict-check-sym-tx");
+            let real_dir = cfg_sym_tx.join("target");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::create_dir_all(cfg_sym_tx.join("runtime")).unwrap();
+            symlink(
+                &real_dir,
+                cfg_sym_tx.join("runtime").join(APP_TRANSACTIONS_DIR),
+            )
+            .unwrap();
+            assert!(ensure_no_conflicting_app_transaction(&cfg_sym_tx).is_err());
+            let _ = fs::remove_dir_all(&cfg_sym_tx);
+
+            let cfg_sym_rt = isolated_root("conflict-check-sym-rt");
+            let real_rt = cfg_sym_rt.join("target-rt");
+            fs::create_dir_all(&real_rt).unwrap();
+            symlink(&real_rt, cfg_sym_rt.join("runtime")).unwrap();
+            assert!(ensure_no_conflicting_app_transaction(&cfg_sym_rt).is_err());
+            let _ = fs::remove_dir_all(&cfg_sym_rt);
         }
     }
 }

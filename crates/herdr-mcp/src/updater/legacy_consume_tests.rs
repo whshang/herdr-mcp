@@ -1243,10 +1243,21 @@ pub(super) mod joined {
         fail_complete: bool,
     }
 
+    type OnConsumeCallback = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
+
     fn spawn_fake_edge_cas_server(
         state: Arc<Mutex<FakeEdgeServerState>>,
         workstation_id: &'static str,
         bearer_secret: &'static str,
+    ) -> String {
+        spawn_fake_edge_cas_server_with_on_consume(state, workstation_id, bearer_secret, None)
+    }
+
+    fn spawn_fake_edge_cas_server_with_on_consume(
+        state: Arc<Mutex<FakeEdgeServerState>>,
+        workstation_id: &'static str,
+        bearer_secret: &'static str,
+        on_consume: Option<OnConsumeCallback>,
     ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1445,6 +1456,13 @@ pub(super) mod joined {
                         }
                     }
                 };
+                if status == 200
+                    && req["phase"].as_str().unwrap_or("consume") == "consume"
+                    && let Some(hook) = &on_consume
+                    && let Some(cb) = hook.lock().unwrap().as_mut()
+                {
+                    cb();
+                }
                 let body = serde_json::to_vec(&payload).unwrap();
                 let mut stream = reader.into_inner();
                 let _ = write!(
@@ -6398,5 +6416,367 @@ pub(super) mod joined {
             assert_eq!(state.lock().unwrap().consume_calls, 1);
             assert_eq!(state.lock().unwrap().complete_calls, 0);
         }
+    }
+
+    fn write_app_tx_fixture(
+        tx_dir: &Path,
+        tx_id: &str,
+        state: &str,
+        cutover_committed: bool,
+        rename_stage: &str,
+        write_pointer: bool,
+        pointer_cutover_committed: bool,
+    ) {
+        fs::create_dir_all(tx_dir).unwrap();
+        let journal_file = format!("{tx_id}.json");
+        let journal = json!({
+            "schema_version": 1,
+            "transaction_id": tx_id,
+            "kind": "update",
+            "state": state,
+            "cutover_committed": cutover_committed,
+            "from_layout": "single_host_app_v1",
+            "to_layout": "single_host_app_v1",
+            "app_bundle": {
+                "app_path": "/tmp/Herdr MCP.app",
+                "new_bundle_sha256": "a".repeat(64),
+                "new_generation_id": "rust-aaaaaaaaaaaaaaaa",
+                "signing_certificate_fingerprint": "b".repeat(64),
+                "signing_designated_requirement": "identifier \"dev.herdr.mcp\"",
+                "rename_stage": rename_stage,
+            },
+            "created_at_ms": 1_700_000_000_000_u64,
+            "updated_at_ms": 1_700_000_001_000_u64,
+        });
+        fs::write(
+            tx_dir.join(&journal_file),
+            serde_json::to_vec_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+        if write_pointer {
+            let pointer = json!({
+                "schema_version": 1,
+                "transaction_id": tx_id,
+                "journal_file": journal_file,
+                "cutover_committed": pointer_cutover_committed,
+            });
+            fs::write(
+                tx_dir.join("active.json"),
+                serde_json::to_vec_pretty(&pointer).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_worker_refuses_real_app_tx_before_consume_and_under_lease() {
+        let _guard = crate::test_env::lock();
+        let rig = ProductionBridgeRig::new();
+        let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: false,
+            fail_complete: false,
+        }));
+        let on_consume: OnConsumeCallback = Arc::new(Mutex::new(None));
+        let origin = spawn_fake_edge_cas_server_with_on_consume(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+            Some(Arc::clone(&on_consume)),
+        );
+        let cas_client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+
+        let real_tx_dir = rig.config.join("runtime/app-transactions");
+        let before_update = snapshot_dir_tree(&rig.config.join("update"));
+        let before_ledger = ledger_snapshot(&rig.config);
+
+        let run_bridge = |trace: Arc<Mutex<Vec<&'static str>>>| {
+            let (verified, material) = rig.build_release_material(None);
+            legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client.clone()),
+                    crash_point: None,
+                    step_trace: trace,
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+        };
+
+        // Subcase A: pointered in_progress app-tx under config/runtime/app-transactions refuses before consume.
+        {
+            write_app_tx_fixture(
+                &real_tx_dir,
+                "aptx-1700000000-0001",
+                "in_progress",
+                false,
+                "bootstrapped",
+                true,
+                false,
+            );
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let err = run_bridge(Arc::clone(&trace)).unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:conflicting_transaction");
+            assert_eq!(*trace.lock().unwrap(), vec!["local_observe"]);
+            assert_eq!(state.lock().unwrap().consume_calls, 0);
+            assert!(!rig.helper_marker.exists());
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_a)
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+            rig.assert_untouched_sidecars();
+        }
+
+        // Subcase B: pointer-less unfinished in_progress journal under config/runtime/app-transactions refuses before consume.
+        {
+            fs::remove_dir_all(&real_tx_dir).unwrap();
+            write_app_tx_fixture(
+                &real_tx_dir,
+                "aptx-1700000000-0002",
+                "in_progress",
+                false,
+                "bootstrapped",
+                false,
+                false,
+            );
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let err = run_bridge(Arc::clone(&trace)).unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:conflicting_transaction");
+            assert_eq!(*trace.lock().unwrap(), vec!["local_observe"]);
+            assert_eq!(state.lock().unwrap().consume_calls, 0);
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+        }
+
+        // Subcase C: released-lease recovery_failed journal + pointer under config/runtime/app-transactions refuses before consume.
+        {
+            fs::remove_dir_all(&real_tx_dir).unwrap();
+            write_app_tx_fixture(
+                &real_tx_dir,
+                "aptx-1700000000-0003",
+                "recovery_failed",
+                false,
+                "bootstrapped",
+                true,
+                false,
+            );
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let err = run_bridge(Arc::clone(&trace)).unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:conflicting_transaction");
+            assert_eq!(*trace.lock().unwrap(), vec!["local_observe"]);
+            assert_eq!(state.lock().unwrap().consume_calls, 0);
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+        }
+
+        // Subcase D: released-lease recovery_failed injected during edge_consume -> passes preflight and
+        // ServiceMutationLease::acquire's precheck_orphan_before_lease, must refuse under the lease.
+        {
+            fs::remove_dir_all(&real_tx_dir).unwrap();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.records.clear();
+                guard.consume_calls = 0;
+                guard.complete_calls = 0;
+            }
+            let tx_dir_hook = real_tx_dir.clone();
+            *on_consume.lock().unwrap() = Some(Box::new(move || {
+                write_app_tx_fixture(
+                    &tx_dir_hook,
+                    "aptx-1700000000-0004",
+                    "recovery_failed",
+                    false,
+                    "bootstrapped",
+                    true,
+                    false,
+                );
+            }));
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let err = run_bridge(Arc::clone(&trace)).unwrap_err();
+            *on_consume.lock().unwrap() = None;
+            assert_eq!(err, "legacy_bridge_refused:conflicting_transaction");
+            assert_eq!(
+                *trace.lock().unwrap(),
+                vec![
+                    "local_observe",
+                    "dual_qualify",
+                    "credential_read",
+                    "edge_consume",
+                    "lease_recheck",
+                ]
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 0);
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_a)
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+            rig.assert_untouched_sidecars();
+        }
+
+        // Subcase E: real pointered in_progress with cutover_committed=true (pointer_cutover_committed=false)
+        // injected during edge_consume -> passes precheck_orphan_before_lease, must refuse under the lease.
+        {
+            fs::remove_dir_all(&real_tx_dir).unwrap();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.records.clear();
+                guard.consume_calls = 0;
+                guard.complete_calls = 0;
+            }
+            let tx_dir_hook = real_tx_dir.clone();
+            *on_consume.lock().unwrap() = Some(Box::new(move || {
+                write_app_tx_fixture(
+                    &tx_dir_hook,
+                    "aptx-1700000000-0005",
+                    "in_progress",
+                    true,
+                    "committed",
+                    true,
+                    false,
+                );
+            }));
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let err = run_bridge(Arc::clone(&trace)).unwrap_err();
+            *on_consume.lock().unwrap() = None;
+            assert_eq!(err, "legacy_bridge_refused:conflicting_transaction");
+            assert_eq!(
+                *trace.lock().unwrap(),
+                vec![
+                    "local_observe",
+                    "dual_qualify",
+                    "credential_read",
+                    "edge_consume",
+                    "lease_recheck",
+                ]
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 0);
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_a)
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+            rig.assert_untouched_sidecars();
+        }
+
+        // Subcase F: corrupt active.json under config/runtime/app-transactions refuses before consume.
+        {
+            fs::remove_dir_all(&real_tx_dir).unwrap();
+            fs::create_dir_all(&real_tx_dir).unwrap();
+            fs::write(real_tx_dir.join("active.json"), b"{corrupt").unwrap();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.records.clear();
+                guard.consume_calls = 0;
+                guard.complete_calls = 0;
+            }
+            let trace = Arc::new(Mutex::new(Vec::new()));
+            let err = run_bridge(Arc::clone(&trace)).unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:conflicting_transaction");
+            assert_eq!(*trace.lock().unwrap(), vec!["local_observe"]);
+            assert_eq!(state.lock().unwrap().consume_calls, 0);
+            assert_eq!(snapshot_dir_tree(&rig.config.join("update")), before_update);
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+        }
+    }
+
+    #[test]
+    fn legacy_worker_ignores_stray_pointer_in_legacy_app_transactions_dir() {
+        let _guard = crate::test_env::lock();
+        let rig = ProductionBridgeRig::new();
+        let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: false,
+            fail_complete: false,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let cas_client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+
+        // Stray pointer + journal in the OLD wrong directory config/app-transactions;
+        // real config/runtime/app-transactions does not exist.
+        write_app_tx_fixture(
+            &rig.config.join("app-transactions"),
+            "aptx-1700000000-9999",
+            "in_progress",
+            false,
+            "bootstrapped",
+            true,
+            false,
+        );
+        assert!(!rig.config.join("runtime/app-transactions").exists());
+
+        let (verified, material) = rig.build_release_material(None);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let exit = legacy_worker::with_declared_bridge_context(
+            legacy_worker::DeclaredBridgeTestContext {
+                target_manifest: verified,
+                owner_pid: Some(owner_pid),
+                owner_pid_under_lease: None,
+                allow_named_instance: false,
+                worker_vnode_from_staged: true,
+                release_material: Some(material),
+                cas_client_override: Some(cas_client),
+                crash_point: None,
+                step_trace: Arc::clone(&trace),
+                after_no_journal_hook: None,
+                sync_events: None,
+            },
+            || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(exit, ExitCode::from(75));
+        assert_eq!(state.lock().unwrap().consume_calls, 1);
+        assert_eq!(state.lock().unwrap().complete_calls, 1);
+        assert_eq!(
+            fs::read_link(rig.config.join("runtime/current")).unwrap(),
+            Path::new("generations").join(&rig.gen_b)
+        );
+        rig.assert_untouched_sidecars();
     }
 }
