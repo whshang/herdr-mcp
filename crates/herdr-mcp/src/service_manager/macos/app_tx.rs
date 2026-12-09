@@ -3135,6 +3135,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     include!("app_tx_writer_fence_tests.rs");
+    include!("app_tx_auto_bridge_model.rs");
 
     static NEXT_TX_TEST: AtomicU64 = AtomicU64::new(0);
 

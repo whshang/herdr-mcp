@@ -1029,6 +1029,43 @@ fn real_standalone_gate_keeps_clean_and_valid_terminal_start_possible() {
     assert!(before == snapshot_ledger_bytes(&p.config_dir));
 }
 
+fn write_mixed_legacy_plist(
+    p: &ServicePaths,
+    previous_generation: &str,
+    broker: bool,
+) -> (std::net::TcpListener, ServicePaths, Vec<u8>) {
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut old = p.clone();
+    old.port = occupied.local_addr().unwrap().port();
+    let cfg = old.config_dir.display().to_string();
+    let mut env = BTreeMap::from([
+        ("HERDR_MCP_CONFIG_DIR".into(), cfg.clone()),
+        ("HERDR_MCP_STATE_DIR".into(), cfg),
+        ("HERDR_MCP_SERVICE_IMPL".into(), SERVICE_IMPL.into()),
+        (
+            "HERDR_MCP_RUNTIME_GENERATION".into(),
+            previous_generation.to_owned(),
+        ),
+        ("HERDR_MCP_RUNTIME_BACKEND".into(), "none".into()),
+        ("HERDR_MCP_TOKEN".into(), "test-only".into()),
+        (
+            "HERDR_MCP_INSTANCE".into(),
+            p.instance.name().unwrap().to_owned(),
+        ),
+        ("HERDR_MCP_CHILD_REGISTRY".into(), "0".into()),
+        ("HOME".into(), old.home.display().to_string()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+    ]);
+    if broker {
+        env.insert("HERDR_MCP_TCC_BROKER".into(), "1".into());
+    }
+    let legacy =
+        encode_service_plist_for_layout(&old, &env, ServiceLayout::SplitCandidateV1).unwrap();
+    atomic_write_fsynced(&p.plist, &legacy, 0o600).unwrap();
+    let bytes = fs::read(&p.plist).unwrap();
+    (occupied, old, bytes)
+}
+
 #[test]
 #[ignore = "requires the independently built candidate CLI and its exact SHA-256; mixed-owner release-gate receipt"]
 fn legacy_owner_launch_receipt_does_not_assume_standalone_or_admit_business() {
@@ -1076,29 +1113,7 @@ fn legacy_owner_launch_receipt_does_not_assume_standalone_or_admit_business() {
     assert_eq!(marker.executable_sha256, digest);
     // Explicitly construct the mixed field condition. This does not claim this
     // plist is produced by the normal forward App transaction, or by launchd.
-    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let mut old = p.clone();
-    old.port = occupied.local_addr().unwrap().port();
-    let cfg = old.config_dir.display().to_string();
-    let env = BTreeMap::from([
-        ("HERDR_MCP_CONFIG_DIR".into(), cfg.clone()),
-        ("HERDR_MCP_STATE_DIR".into(), cfg),
-        ("HERDR_MCP_SERVICE_IMPL".into(), SERVICE_IMPL.into()),
-        ("HERDR_MCP_RUNTIME_GENERATION".into(), s.env.gen_a.clone()),
-        ("HERDR_MCP_RUNTIME_BACKEND".into(), "none".into()),
-        ("HERDR_MCP_TOKEN".into(), "test-only".into()),
-        (
-            "HERDR_MCP_INSTANCE".into(),
-            p.instance.name().unwrap().to_owned(),
-        ),
-        ("HERDR_MCP_CHILD_REGISTRY".into(), "0".into()),
-        ("HOME".into(), old.home.display().to_string()),
-        ("PATH".into(), "/usr/bin:/bin".into()),
-    ]);
-    let legacy =
-        encode_service_plist_for_layout(&old, &env, ServiceLayout::SplitCandidateV1).unwrap();
-    atomic_write_fsynced(&p.plist, &legacy, 0o600).unwrap();
-    let bytes = fs::read(&p.plist).unwrap();
+    let (_occupied, old, bytes) = write_mixed_legacy_plist(p, &s.env.gen_a, false);
     let plist_hash = sha256_bytes(&bytes);
     let observed = describe_service(Some(&bytes), p).unwrap();
     assert_eq!(observed.layout, Some(ServiceLayout::SplitCandidateV1));
