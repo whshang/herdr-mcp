@@ -597,6 +597,37 @@ pub(super) const MIGRATIONS: &[&str] = &[
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Wall-clock budget for one first-open to converge against concurrent peers.
+///
+/// `busy_timeout` bounds a single statement, but a peer that holds the write
+/// lock across its whole bootstrap (cold WAL fsync, on-access antivirus scan on
+/// Windows) can outlast it; every waiter would then fail the open even though
+/// the peer releases the lock moments later. The bootstrap is idempotent, so it
+/// is retried inside this budget, which allows a few exhausted `busy_timeout`
+/// waits while still bounding a genuinely stuck lock.
+pub(super) const FIRST_OPEN_BUSY_BUDGET_MS: u64 = BUSY_TIMEOUT_MS as u64 * 6;
+/// Pause between two bootstrap attempts. Only reached after the previous
+/// attempt already spent its own `busy_timeout`, so it is not the retry clock.
+pub(super) const FIRST_OPEN_BUSY_RETRY_MS: u64 = 25;
+
+/// A concurrent writer conflict is transient and retryable; anything else must
+/// surface unchanged. SQLite reports it as `SQLITE_BUSY` ("database is
+/// locked") or `SQLITE_LOCKED` ("database table is locked").
+pub(super) fn is_transient_lock_error(error: &str) -> bool {
+    error.contains("database is locked") || error.contains("database table is locked")
+}
+
+fn is_transient_lock_failure(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, String> {
     let conn = match path {
         Some(path) => Connection::open(path)
@@ -614,28 +645,18 @@ pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, String>
         // busy handler does not retry through `PRAGMA journal_mode`, so a
         // concurrent first-open of the same fresh store can still return
         // `database is locked` despite the busy_timeout above. Retry the
-        // pragma within the busy-timeout budget; once any peer has committed
+        // pragma within the first-open budget; once any peer has committed
         // the transition the pragma is a no-op and converges immediately.
         let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+            std::time::Instant::now() + std::time::Duration::from_millis(FIRST_OPEN_BUSY_BUDGET_MS);
         loop {
             match conn.pragma_update(None, "journal_mode", "WAL") {
                 Ok(()) => break,
                 Err(error) => {
-                    let locked = matches!(
-                        error,
-                        rusqlite::Error::SqliteFailure(
-                            rusqlite::ffi::Error {
-                                code: rusqlite::ErrorCode::DatabaseBusy,
-                                ..
-                            },
-                            _
-                        )
-                    );
-                    if !locked || std::time::Instant::now() >= deadline {
+                    if !is_transient_lock_failure(&error) || std::time::Instant::now() >= deadline {
                         return Err(format!("cannot enable WAL: {error}"));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::thread::sleep(std::time::Duration::from_millis(FIRST_OPEN_BUSY_RETRY_MS));
                 }
             }
         }

@@ -32,10 +32,11 @@ pub use mutation_leases::{
 use work_journal::ensure_work_journal_auxiliary_schema;
 
 use schema::{
-    META_SCHEMA_VERSION, db_file_name, ensure_agent_tasks_auxiliary_schema,
-    ensure_browser_archive_auxiliary_schema, ensure_browser_dispatch_auxiliary_schema,
-    ensure_browser_source_turn_auxiliary_schema, ensure_parent_dirs, migrate, open_connection,
-    prepare_db_file, reject_symlink,
+    FIRST_OPEN_BUSY_BUDGET_MS, FIRST_OPEN_BUSY_RETRY_MS, META_SCHEMA_VERSION, db_file_name,
+    ensure_agent_tasks_auxiliary_schema, ensure_browser_archive_auxiliary_schema,
+    ensure_browser_dispatch_auxiliary_schema, ensure_browser_source_turn_auxiliary_schema,
+    ensure_parent_dirs, is_transient_lock_error, migrate, open_connection, prepare_db_file,
+    reject_symlink,
 };
 #[cfg(unix)]
 use schema::{secure_dir, set_mode};
@@ -873,7 +874,28 @@ struct UnregisteredSourceTurn {
 /// IMMEDIATE transaction here: concurrent first-opens of the same fresh store
 /// serialize at the write lock instead of racing the probe/ALTER window into
 /// duplicate-column errors.
+///
+/// A peer's whole bootstrap can outlast this connection's `busy_timeout`, so the
+/// chain is retried inside [`FIRST_OPEN_BUSY_BUDGET_MS`] instead of failing the
+/// open: every step is idempotent (the schema version is re-read under the write
+/// lock), which is exactly the state a later peer finds after the first one
+/// commits.
 fn run_first_open_schema_chain(conn: &mut Connection) -> Result<(), String> {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(FIRST_OPEN_BUSY_BUDGET_MS);
+    loop {
+        match run_first_open_schema_chain_once(conn) {
+            Err(error)
+                if is_transient_lock_error(&error) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(FIRST_OPEN_BUSY_RETRY_MS));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), String> {
     migrate(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -17583,5 +17605,52 @@ mod tests {
             std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
             std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
         }
+    }
+
+    #[test]
+    fn first_open_converges_after_a_peer_holds_the_write_lock_past_busy_timeout() {
+        // A peer's bootstrap can hold the write lock longer than this
+        // connection's busy_timeout (cold WAL fsync, on-access antivirus scan
+        // on Windows), and the peer then releases the lock. The bootstrap chain
+        // is idempotent, so the open must converge inside its own budget
+        // instead of failing with `database is locked`.
+        let path = temp_db_path();
+        drop(StateStore::open(&path).unwrap());
+
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = {
+            let path = path.clone();
+            let held = std::sync::Arc::clone(&held);
+            std::thread::spawn(move || {
+                let peer = open_connection(Some(&path)).unwrap();
+                peer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                held.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Bounded hold: several times the opener's 50ms busy_timeout,
+                // far below the first-open convergence budget.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                peer.execute_batch("COMMIT;").unwrap();
+            })
+        };
+        let acquire_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !held.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < acquire_deadline,
+                "peer never took the write lock"
+            );
+            std::thread::yield_now();
+        }
+
+        let mut conn = open_connection(Some(&path)).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let converged = run_first_open_schema_chain(&mut conn);
+        holder.join().expect("holder joins");
+        if let Err(error) = converged {
+            panic!("concurrent first-open must converge, not fail: {error}");
+        }
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 }
