@@ -628,3 +628,65 @@ fn cli_quarantine_precheck_does_not_reap_or_serve_a_known_orphan() {
         true,
     );
 }
+
+#[test]
+fn legacy_scope_boundary_fresh_cli_only_and_corrupt_plist() {
+    let root = isolated_root("legacy-scope");
+    let _cleanup = RootCleanup(root.clone());
+    let p = ServicePaths::for_values(
+        InstanceId::parse("legacy-scope").unwrap(),
+        root.join("home"),
+        root.join("config"),
+        root.join("src"),
+        root.join("orchestrator"),
+        root.join("socket"),
+    );
+    fs::create_dir_all(p.plist.parent().unwrap()).unwrap();
+    fs::create_dir_all(&p.config_dir).unwrap();
+    let observe =
+        || crate::service_manager::inspect_service_artifacts(&p.home, &p.config_dir, &p.instance);
+    let layout =
+        || crate::service_manager::installed_service_layout(&p.home, &p.config_dir, &p.instance);
+    let pristine = observe();
+    assert!(pristine.plist_error.is_none() && !pristine.current_target_present);
+    assert_eq!(layout(), None);
+    assert!(!p.config_dir.join("state.db").exists());
+    drop(StateStore::open_in_dir(&p.config_dir, "state").unwrap());
+    let before = fs::read(p.config_dir.join("state.db")).unwrap();
+    assert!(!before.is_empty());
+    assert_eq!(
+        observe(),
+        pristine,
+        "launch artifacts cannot establish a fresh data store"
+    );
+    assert_eq!(layout(), None);
+    // No pending signed-App journal, irrespective of the legacy ledger.
+    assert!(precheck_orphan_before_lease(&p.config_dir).is_ok());
+    fs::write(&p.plist, b"not a plist").unwrap();
+    assert_eq!(layout(), None);
+    assert!(
+        observe().plist_error.is_some(),
+        "richer inspection distinguishes damaged plist"
+    );
+    assert_eq!(fs::read(p.config_dir.join("state.db")).unwrap(), before);
+}
+
+#[test]
+fn legacy_scope_boundary_current_renderer_reuses_v141_markerless_shape() {
+    let e = setup_active_app_env("legacy-shape");
+    let p = &e.paths;
+    let layout =
+        || crate::service_manager::installed_service_layout(&p.home, &p.config_dir, &p.instance);
+    assert_eq!(layout(), Some(ServiceLayout::SingleHostAppV1));
+    let mut env = BTreeMap::new();
+    env.insert("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned());
+    env.insert("HERDR_MCP_RUNTIME_GENERATION".to_owned(), e.gen_a.clone());
+    let bytes = encode_service_plist_for_layout(p, &env, ServiceLayout::SplitCandidateV1).unwrap();
+    let desc = describe_service(Some(&bytes), p).unwrap();
+    assert!(!desc.env.contains_key(SERVICE_LAYOUT_ENV_KEY));
+    assert_eq!(desc.layout, Some(ServiceLayout::SplitCandidateV1));
+    fs::write(&p.plist, bytes).unwrap();
+    assert_eq!(layout(), Some(ServiceLayout::SplitCandidateV1));
+    assert!(!layout().unwrap().is_single_host());
+    assert!(precheck_orphan_before_lease(&p.config_dir).is_ok());
+}
