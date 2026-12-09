@@ -367,6 +367,18 @@ where
     Install: FnOnce(&service_manager::ServiceMutationLease) -> Result<ExitCode, String>,
 {
     let mutation_lock = service_manager::acquire_mutation_lock()?;
+    run_install_lifecycle_with_lease(&mutation_lock, language, sidecars, install)
+}
+
+fn run_install_lifecycle_with_lease<Install>(
+    mutation_lock: &service_manager::ServiceMutationLease,
+    language: Locale,
+    sidecars: PostCommitSidecarPolicy,
+    install: Install,
+) -> Result<ExitCode, String>
+where
+    Install: FnOnce(&service_manager::ServiceMutationLease) -> Result<ExitCode, String>,
+{
     #[cfg(target_os = "macos")]
     if service_manager::installed_single_host(&RuntimePaths::discover()?) {
         return Err("installed service uses the single-host layout; use update apply instead of service install".into());
@@ -387,15 +399,64 @@ where
             .map_err(|error| format!("macOS credential helper preflight failed: {error}"))?;
     }
 
-    let result = install(&mutation_lock)?;
+    let result = install(mutation_lock)?;
     finish_install_lifecycle(
         before_service,
         before_supervisor,
-        &mutation_lock,
+        mutation_lock,
         result,
         language,
         sidecars,
     )
+}
+
+/// Run the macOS worker install lifecycle under an already-held `ServiceMutationLease`
+/// so layout re-checking and installation remain atomic under one generation lock.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_worker_install_with_lease(
+    adopt_node: bool,
+    mutation_lock: &service_manager::ServiceMutationLease,
+) -> Result<ExitCode, String> {
+    let language = crate::locale::resolve(None);
+    let sidecars = PostCommitSidecarPolicy::Required;
+    let outcome = (|| {
+        if caller_is_non_gui_ssh_session() {
+            return Err(
+                "update worker cannot delegate to GUI domain while holding service mutation lock"
+                    .to_owned(),
+            );
+        }
+        let herdr_plan = ensure_install_config_and_plan()?;
+        if herdr_plan.prepare_herdr_cli {
+            herdr_dependency::prepare_for_service_install()?;
+        }
+        let result =
+            run_install_lifecycle_with_lease(mutation_lock, language, sidecars, |lease| {
+                service_manager::run_with_mutation_lock(
+                    ServiceCommand::Install { adopt_node },
+                    lease,
+                )
+            })?;
+        if result == ExitCode::SUCCESS
+            && let Err(error) = crate::dev::reconcile_after_public_prod_install()
+            && !keep_committed_runtime_on_sidecar_failure(
+                sidecars,
+                "DEV/PROD channel state reconcile",
+                &error,
+            )
+        {
+            return Err(error);
+        }
+        if result == ExitCode::SUCCESS && herdr_plan.ensure_herdr_ready {
+            apply_herdr_readiness_policy(
+                HerdrReadinessPolicy::Required,
+                herdr_dependency::ensure_server_ready_after_install(),
+            )?;
+        }
+        Ok(result)
+    })();
+    record_gui_worker_result(&outcome);
+    outcome
 }
 
 /// The lifecycle after the service commit itself, shared by the public install

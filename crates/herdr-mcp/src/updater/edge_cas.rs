@@ -1,0 +1,549 @@
+//! Production Edge external CAS client for one-shot compatibility-bridge consumption.
+
+use super::valid_sha256;
+use crate::config::{Config, normalize_device_id};
+use crate::paths::RuntimePaths;
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::net::IpAddr;
+use std::time::Duration;
+use url::Url;
+
+pub(super) const EDGE_UPGRADE_BRIDGE_CONSUME_PATH: &str = "/devices/upgrade-bridge/consume";
+const WORKSTATION_HEADER: &str = "X-Herdr-Workstation";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EdgeCasRequest {
+    pub(super) attempt_id: String,
+    pub(super) instance: String,
+    pub(super) epoch: u64,
+    pub(super) pair_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EdgeCasOutcome {
+    Granted {
+        serial: u64,
+        idempotent_replay: bool,
+    },
+    Spent {
+        serial: Option<u64>,
+        attempt_id: Option<String>,
+    },
+    Stale {
+        current_epoch: Option<u64>,
+    },
+}
+
+/// Authenticated HTTPS client for the Edge Worker's `POST /devices/upgrade-bridge/consume` CAS.
+#[derive(Clone)]
+pub(super) struct EdgeCasClient {
+    origin: Url,
+    workstation_id: String,
+    device_secret: String,
+    client: Client,
+}
+
+impl EdgeCasClient {
+    pub(super) fn new(
+        origin: Url,
+        workstation_id: String,
+        device_secret: String,
+    ) -> Result<Self, String> {
+        if !origin.username().is_empty() || origin.password().is_some() {
+            return Err("edge origin must not contain credentials".to_owned());
+        }
+        let host = origin
+            .host_str()
+            .ok_or_else(|| "edge origin is missing a host".to_owned())?;
+        let loopback = is_loopback_host(host);
+        match origin.scheme() {
+            "https" => {}
+            "http" if loopback => {}
+            other => {
+                return Err(format!("unsupported edge CAS origin scheme '{other}'"));
+            }
+        }
+        if workstation_id.is_empty()
+            || workstation_id.len() > 128
+            || workstation_id.chars().any(char::is_control)
+        {
+            return Err("edge CAS workstation id is invalid".to_owned());
+        }
+        if device_secret.is_empty()
+            || device_secret.len() > 4096
+            || device_secret.chars().any(char::is_control)
+        {
+            return Err("edge CAS device credential is invalid".to_owned());
+        }
+        let mut builder = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
+        if loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|_| "cannot construct edge CAS HTTP client".to_owned())?;
+        Ok(Self {
+            origin,
+            workstation_id,
+            device_secret,
+            client,
+        })
+    }
+
+    /// Build an `EdgeCasClient` from `config.json` and the stable macOS credential helper
+    /// without mutating config files or printing secrets.
+    pub(super) fn from_paths(paths: &RuntimePaths) -> Result<Self, String> {
+        let meta = std::fs::symlink_metadata(&paths.config_file)
+            .map_err(|_| "edge config.json unavailable for CAS".to_owned())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("edge config.json is not a regular file".to_owned());
+        }
+        let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+        let raw_origin = config
+            .link_upstream_origin()
+            .ok_or_else(|| "edge upstream origin is not configured".to_owned())?;
+        let origin = crate::tailnet_sync::derive_edge_http_origin(
+            raw_origin,
+            config.edge_link_upstream_origin.as_deref(),
+        )?;
+        let raw_device_id = config
+            .edge_device_id
+            .as_deref()
+            .ok_or_else(|| "edge device_id is not configured".to_owned())?;
+        let device_id = normalize_device_id(raw_device_id)?;
+        let service = config
+            .edge_link_keychain_service()
+            .ok_or_else(|| "edge device credential service is not configured".to_owned())?;
+        let account = crate::macos_credential_helper::current_account()
+            .ok_or_else(|| "cannot resolve user account for edge credential lookup".to_owned())?;
+        let secret =
+            crate::credential_store::load_in_config_dir(&paths.config_dir, &service, &account)
+                .map_err(|_| "edge device credential unavailable".to_owned())?;
+        Self::new(origin, device_id, secret)
+    }
+
+    pub(super) fn consume(&self, req: &EdgeCasRequest) -> Result<EdgeCasOutcome, String> {
+        let (status, value) = self.post_phase(req, "consume")?;
+        if status == 200 {
+            if value.get("ok").and_then(Value::as_bool) != Some(true)
+                || value.get("outcome").and_then(Value::as_str) != Some("granted")
+            {
+                return Err("edge CAS returned unexpected 200 payload".to_owned());
+            }
+            let serial = value
+                .get("serial")
+                .and_then(Value::as_u64)
+                .filter(|s| *s >= 1)
+                .ok_or_else(|| "edge CAS response missing valid serial".to_owned())?;
+            let idempotent_replay = value
+                .get("idempotent_replay")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "edge CAS response missing idempotent_replay".to_owned())?;
+            if value.get("attempt_id").and_then(Value::as_str) != Some(req.attempt_id.as_str())
+                || value.get("instance").and_then(Value::as_str) != Some(req.instance.as_str())
+                || value.get("epoch").and_then(Value::as_u64) != Some(req.epoch)
+                || value.get("pair_digest").and_then(Value::as_str)
+                    != Some(req.pair_digest.as_str())
+            {
+                return Err("edge CAS granted payload mismatched request key".to_owned());
+            }
+            return Ok(EdgeCasOutcome::Granted {
+                serial,
+                idempotent_replay,
+            });
+        }
+        if status == 409 {
+            return match value.get("outcome").and_then(Value::as_str) {
+                Some("spent") => Ok(EdgeCasOutcome::Spent {
+                    serial: value.get("serial").and_then(Value::as_u64),
+                    attempt_id: value
+                        .get("attempt_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }),
+                Some("stale") => Ok(EdgeCasOutcome::Stale {
+                    current_epoch: value.get("current_epoch").and_then(Value::as_u64),
+                }),
+                _ => {
+                    let code = extract_code(&value).unwrap_or("conflict");
+                    Err(format!("edge_cas_http_409_{code}"))
+                }
+            };
+        }
+        let code = extract_code(&value).unwrap_or("unexpected");
+        Err(format!("edge_cas_http_{status}_{code}"))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn complete(&self, req: &EdgeCasRequest) -> Result<(), String> {
+        let (status, value) = self.post_phase(req, "complete")?;
+        if status == 200
+            && value.get("ok").and_then(Value::as_bool) == Some(true)
+            && value.get("outcome").and_then(Value::as_str) == Some("spent")
+        {
+            return Ok(());
+        }
+        let code = extract_code(&value).unwrap_or("unexpected");
+        Err(format!("edge_cas_complete_http_{status}_{code}"))
+    }
+
+    fn post_phase(&self, req: &EdgeCasRequest, phase: &str) -> Result<(u16, Value), String> {
+        validate_request(req)?;
+        let url = self
+            .origin
+            .join(EDGE_UPGRADE_BRIDGE_CONSUME_PATH)
+            .map_err(|_| "cannot construct edge CAS URL".to_owned())?;
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.device_secret))
+            .map_err(|_| "invalid edge CAS credential header".to_owned())?;
+        bearer.set_sensitive(true);
+        let workstation = HeaderValue::from_str(&self.workstation_id)
+            .map_err(|_| "invalid edge CAS workstation header".to_owned())?;
+        let payload = serde_json::to_vec(&json!({
+            "attempt_id": req.attempt_id,
+            "instance": req.instance,
+            "epoch": req.epoch,
+            "pair_digest": req.pair_digest,
+            "phase": phase,
+        }))
+        .map_err(|_| "cannot encode edge CAS request".to_owned())?;
+
+        let response = self
+            .client
+            .post(url)
+            .header(AUTHORIZATION, bearer)
+            .header(WORKSTATION_HEADER, workstation)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .body(payload)
+            .send()
+            .map_err(|error| format!("edge CAS request failed: {}", super::error_kind(&error)))?;
+        let status = response.status().as_u16();
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err("edge CAS response exceeded size limit".to_owned());
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot read edge CAS response: {error}"))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err("edge CAS response exceeded size limit".to_owned());
+        }
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| format!("edge CAS returned malformed JSON (HTTP {status})"))?;
+        Ok((status, value))
+    }
+}
+
+fn validate_request(req: &EdgeCasRequest) -> Result<(), String> {
+    if req.attempt_id.is_empty()
+        || req.attempt_id.len() > 128
+        || !req
+            .attempt_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid edge CAS attempt_id".to_owned());
+    }
+    if req.instance.is_empty()
+        || req.instance.len() > 128
+        || !req
+            .instance
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err("invalid edge CAS instance".to_owned());
+    }
+    if req.epoch == 0 {
+        return Err("invalid edge CAS epoch".to_owned());
+    }
+    if !valid_sha256(&req.pair_digest) {
+        return Err("invalid edge CAS pair_digest".to_owned());
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn extract_code(value: &Value) -> Option<&str> {
+    value.get("code").and_then(Value::as_str).filter(|code| {
+        !code.is_empty()
+            && code.len() <= 64
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    struct CasState {
+        records: HashMap<String, (String, u64, String, bool, u64)>,
+        auth_token: String,
+        workstation: String,
+    }
+
+    fn spawn_fake_edge(state: Arc<Mutex<CasState>>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                let mut auth_header = String::new();
+                let mut ws_header = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    } else if let Some((_, v)) = line.split_once(':') {
+                        if lower.starts_with("authorization:") {
+                            auth_header = v.trim().to_owned();
+                        } else if lower.starts_with("x-herdr-workstation:") {
+                            ws_header = v.trim().to_owned();
+                        }
+                    }
+                }
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 {
+                    std::io::Read::read_exact(&mut reader, &mut body_buf).unwrap();
+                }
+                let req: Value = serde_json::from_slice(&body_buf).unwrap();
+                let (status, payload) = {
+                    let mut guard = state.lock().unwrap();
+                    if auth_header != format!("Bearer {}", guard.auth_token)
+                        || ws_header != guard.workstation
+                    {
+                        (401, json!({"ok": false, "code": "link_auth_failed"}))
+                    } else if !request_line.starts_with("POST /devices/upgrade-bridge/consume ") {
+                        (404, json!({"ok": false, "code": "not_found"}))
+                    } else {
+                        let attempt_id = req["attempt_id"].as_str().unwrap().to_owned();
+                        let instance = req["instance"].as_str().unwrap().to_owned();
+                        let epoch = req["epoch"].as_u64().unwrap();
+                        let pair_digest = req["pair_digest"].as_str().unwrap().to_owned();
+                        let phase = req["phase"].as_str().unwrap_or("consume");
+                        if phase == "consume" {
+                            if let Some(existing) = guard.records.get(&instance).cloned() {
+                                if epoch > existing.1 {
+                                    let serial = existing.4 + 1;
+                                    guard.records.insert(
+                                        instance.clone(),
+                                        (
+                                            attempt_id.clone(),
+                                            epoch,
+                                            pair_digest.clone(),
+                                            false,
+                                            serial,
+                                        ),
+                                    );
+                                    (
+                                        200,
+                                        json!({
+                                            "ok": true,
+                                            "outcome": "granted",
+                                            "idempotent_replay": false,
+                                            "serial": serial,
+                                            "attempt_id": attempt_id,
+                                            "instance": instance,
+                                            "epoch": epoch,
+                                            "pair_digest": pair_digest,
+                                        }),
+                                    )
+                                } else if epoch < existing.1 {
+                                    (
+                                        409,
+                                        json!({
+                                            "ok": false,
+                                            "outcome": "stale",
+                                            "code": "upgrade_bridge_stale",
+                                            "current_epoch": existing.1,
+                                            "instance": instance,
+                                        }),
+                                    )
+                                } else if !existing.3
+                                    && existing.0 == attempt_id
+                                    && existing.2 == pair_digest
+                                {
+                                    (
+                                        200,
+                                        json!({
+                                            "ok": true,
+                                            "outcome": "granted",
+                                            "idempotent_replay": true,
+                                            "serial": existing.4,
+                                            "attempt_id": attempt_id,
+                                            "instance": instance,
+                                            "epoch": epoch,
+                                            "pair_digest": pair_digest,
+                                        }),
+                                    )
+                                } else {
+                                    (
+                                        409,
+                                        json!({
+                                            "ok": false,
+                                            "outcome": "spent",
+                                            "code": "upgrade_bridge_spent",
+                                            "serial": existing.4,
+                                            "attempt_id": existing.0,
+                                            "instance": instance,
+                                            "epoch": existing.1,
+                                        }),
+                                    )
+                                }
+                            } else {
+                                guard.records.insert(
+                                    instance.clone(),
+                                    (attempt_id.clone(), epoch, pair_digest.clone(), false, 1),
+                                );
+                                (
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "outcome": "granted",
+                                        "idempotent_replay": false,
+                                        "serial": 1,
+                                        "attempt_id": attempt_id,
+                                        "instance": instance,
+                                        "epoch": epoch,
+                                        "pair_digest": pair_digest,
+                                    }),
+                                )
+                            }
+                        } else {
+                            // complete
+                            let existing = guard.records.get(&instance).cloned().unwrap();
+                            guard.records.insert(
+                                instance.clone(),
+                                (existing.0, existing.1, existing.2, true, existing.4),
+                            );
+                            (
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "outcome": "spent",
+                                    "idempotent_replay": false,
+                                    "serial": existing.4,
+                                }),
+                            )
+                        }
+                    }
+                };
+                let body = serde_json::to_vec(&payload).unwrap();
+                let mut stream = reader.into_inner();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+                if payload.get("stop").and_then(Value::as_bool) == Some(true) {
+                    break;
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn edge_cas_client_enforces_consume_idempotent_reentry_complete_spent_and_stale() {
+        let state = Arc::new(Mutex::new(CasState {
+            records: HashMap::new(),
+            auth_token: "sec_test_device".to_owned(),
+            workstation: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+        }));
+        let (origin, _handle) = spawn_fake_edge(state);
+        let client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_test_device".to_owned(),
+        )
+        .unwrap();
+        let req = EdgeCasRequest {
+            attempt_id: "upd-job-1".to_owned(),
+            instance: "default".to_owned(),
+            epoch: 12,
+            pair_digest: "a".repeat(64),
+        };
+        assert_eq!(
+            client.consume(&req).unwrap(),
+            EdgeCasOutcome::Granted {
+                serial: 1,
+                idempotent_replay: false
+            }
+        );
+        // Crash re-entry before completion returns same serial idempotently.
+        assert_eq!(
+            client.consume(&req).unwrap(),
+            EdgeCasOutcome::Granted {
+                serial: 1,
+                idempotent_replay: true
+            }
+        );
+        // Complete marks it spent.
+        client.complete(&req).unwrap();
+        assert!(matches!(
+            client.consume(&req).unwrap(),
+            EdgeCasOutcome::Spent {
+                serial: Some(1),
+                ..
+            }
+        ));
+        // Lower epoch returns Stale.
+        let stale_req = EdgeCasRequest {
+            epoch: 11,
+            ..req.clone()
+        };
+        assert_eq!(
+            client.consume(&stale_req).unwrap(),
+            EdgeCasOutcome::Stale {
+                current_epoch: Some(12)
+            }
+        );
+        // Non-loopback http is rejected.
+        assert!(
+            EdgeCasClient::new(
+                Url::parse("http://edge.example.invalid").unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_test_device".to_owned(),
+            )
+            .is_err()
+        );
+    }
+}

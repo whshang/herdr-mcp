@@ -283,11 +283,158 @@ pub(super) struct OnDisk<'a> {
 }
 /// Not a replayable promotion token. This is a scoped read-only verification result; an
 /// eventual admission/durable consume must re-establish the same evidence under ownership.
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedTargetManifest {
+    pub(super) value: serde_json::Value,
+    pub(super) plan: super::ReleasePlan,
+    pub(super) manifest_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TargetBridgeDeclaration {
+    Declared {
+        target: String,
+        source_commit: String,
+        source_sha256: String,
+        target_sha256: String,
+        qualification_sha256: String,
+    },
+    DeclaredInvalid(Refusal),
+    NotDeclared,
+}
+
+pub(super) fn authenticate_target_manifest(
+    e: &Envelope<'_>,
+    expected_tag: &str,
+    expected_target_sha256: &str,
+) -> Check<VerifiedTargetManifest> {
+    let auth = authenticate(e, expected_tag)?;
+    if auth.plan.asset.sha256 != expected_target_sha256 {
+        return Err(Refusal::ReleaseTrust);
+    }
+    Ok(VerifiedTargetManifest {
+        value: auth.value,
+        plan: auth.plan,
+        manifest_digest: auth.manifest_digest,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn verified_target_manifest_after_sigstore_for_test(
+    bytes: &[u8],
+    expected_tag: &str,
+    expected_target_sha256: &str,
+) -> Check<VerifiedTargetManifest> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Refusal::ReleaseTrust)?;
+    let plan = parse_release_plan(&value, PLATFORM).map_err(|_| Refusal::ReleaseTrust)?;
+    if plan.tag != expected_tag || plan.asset.sha256 != expected_target_sha256 {
+        return Err(Refusal::ReleaseTrust);
+    }
+    Ok(VerifiedTargetManifest {
+        value,
+        plan,
+        manifest_digest: sha256_bytes(bytes),
+    })
+}
+
+pub(super) fn inspect_target_declaration(
+    manifest: &VerifiedTargetManifest,
+    expected_platform: &str,
+    local_source_sha256: Option<&str>,
+) -> TargetBridgeDeclaration {
+    let Some(raw_pairs) = manifest.value.get("legacy_compatible_pairs") else {
+        return TargetBridgeDeclaration::NotDeclared;
+    };
+    let Some(rows) = raw_pairs.as_array() else {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair);
+    };
+    let Some(source_sha) = local_source_sha256 else {
+        return TargetBridgeDeclaration::NotDeclared;
+    };
+    let mut matching = rows.iter().filter(|row| {
+        row.get("platform").and_then(|v| v.as_str()) == Some(expected_platform)
+            && match row.get("source_sha256").and_then(|v| v.as_str()) {
+                Some(declared_src) => declared_src == source_sha,
+                None => true,
+            }
+    });
+    let Some(first) = matching.next() else {
+        return TargetBridgeDeclaration::NotDeclared;
+    };
+    if matching.next().is_some() {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair);
+    }
+    let Ok(row) = serde_json::from_value::<Declaration>(first.clone()) else {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::MissingPair);
+    };
+    if row.platform != expected_platform
+        || row.source_sha256 != source_sha
+        || row.target_sha256 != manifest.plan.asset.sha256
+        || !valid_sha256(&row.source_sha256)
+        || !valid_sha256(&row.target_sha256)
+        || !valid_sha256(&row.qualification_sha256)
+    {
+        return TargetBridgeDeclaration::DeclaredInvalid(Refusal::Qualification);
+    }
+    TargetBridgeDeclaration::Declared {
+        target: row.platform,
+        source_commit: row.source_commit,
+        source_sha256: row.source_sha256,
+        target_sha256: row.target_sha256,
+        qualification_sha256: row.qualification_sha256,
+    }
+}
+
 pub(super) struct VerifiedPair<'a> {
     pair: QualifiedPair,
     live: &'a LiveAttempt,
     install: Object,
     job: &'a str,
+}
+
+/// Non-Deserialize owned proof summary constructed exclusively from `&VerifiedPair<'_>`.
+pub(super) struct VerifiedProofSummary {
+    job_id: String,
+    source_sha256: String,
+    target_sha256: String,
+    qualifier_sha256: String,
+    install_id: String,
+    epoch: u64,
+}
+
+impl VerifiedProofSummary {
+    pub(super) fn job_id(&self) -> &str {
+        &self.job_id
+    }
+    pub(super) fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+    pub(super) fn target_sha256(&self) -> &str {
+        &self.target_sha256
+    }
+    pub(super) fn qualifier_sha256(&self) -> &str {
+        &self.qualifier_sha256
+    }
+    pub(super) fn install_id(&self) -> &str {
+        &self.install_id
+    }
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+impl<'a> VerifiedPair<'a> {
+    pub(super) fn summary(&self) -> VerifiedProofSummary {
+        VerifiedProofSummary {
+            job_id: self.job.to_owned(),
+            source_sha256: self.pair.source.clone(),
+            target_sha256: self.pair.target.clone(),
+            qualifier_sha256: self.pair.qualifier.clone(),
+            install_id: format!("{}:{}", self.install.0, self.install.1),
+            epoch: self.live.epoch,
+        }
+    }
 }
 
 #[cfg(test)]

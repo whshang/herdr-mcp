@@ -6,7 +6,7 @@
 //! worker. The worker reuses `service install`, which already owns generation
 //! staging, health verification, automatic rollback, and service evidence.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use crate::cli::ServiceCommand;
 use crate::cli::UpdateCommand;
 use crate::config::{Config, UpdateChannel};
@@ -56,6 +56,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::process::CommandExt;
 
+#[cfg(target_os = "macos")]
+mod edge_cas;
 #[cfg(all(test, target_os = "macos"))]
 mod legacy_consume_tests;
 #[cfg(target_os = "macos")]
@@ -3049,6 +3051,7 @@ fn activate_single_host_update(
     store: &UpdateStore,
     job: &UpdateJobRecord,
     binary: &Path,
+    lease: &crate::service_manager::ServiceMutationLease,
 ) -> Result<ExitCode, String> {
     use crate::tcc_auth::{self, RuntimeCodeIdentity, TccUpdateGateDecision};
 
@@ -3057,7 +3060,6 @@ fn activate_single_host_update(
             "single-host updates cannot combine activation with a state-schema migration".into(),
         );
     }
-    let lease = crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir)?;
     crate::update_scheduler::ensure_updates_allowed()?;
     let force = job.detail.as_deref() == Some(STAGED_FORCED_UPDATE);
     let is_auto = !force && job.detail.as_deref() != Some(STAGED_MANUAL_UPDATE);
@@ -3135,7 +3137,7 @@ fn activate_single_host_update(
             return Err(error);
         }
         let candidate_identity = tcc_auth::inspect_runtime_code_identity(staged.executable_path());
-        let result = crate::service_manager::activate_staged_host_app_update(staged, &lease)?;
+        let result = crate::service_manager::activate_staged_host_app_update(staged, lease)?;
         if let Some(reason) = forced_reason {
             let recorded = crate::macos_permissions::mark_authorization_required(&paths.config_dir)
                 .and_then(|()| {
@@ -3222,7 +3224,7 @@ fn activate_single_host_update(
         &crate::contract::identity()?,
         job.state_schema_target,
     )?;
-    let result = crate::service_manager::activate_host_update(candidate, &lease)?;
+    let result = crate::service_manager::activate_host_update(candidate, lease)?;
     if let Some(reason) = forced_reason {
         let recorded = crate::macos_permissions::mark_authorization_required(&paths.config_dir)
             .and_then(|()| {
@@ -3259,12 +3261,15 @@ enum WorkerInstallRoute {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn worker_install_route(paths: &RuntimePaths) -> WorkerInstallRoute {
+fn worker_install_route(
+    paths: &RuntimePaths,
+    declaration_verified_absent: bool,
+) -> WorkerInstallRoute {
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = crate::paths::home_dir() {
             let snap = crate::service_manager::inspect_service_artifacts(
-                Path::new(&home),
+                &home,
                 &paths.config_dir,
                 &paths.instance,
             );
@@ -3273,6 +3278,11 @@ fn worker_install_route(paths: &RuntimePaths) -> WorkerInstallRoute {
                 .is_some_and(crate::service_manager::ServiceLayout::is_single_host)
             {
                 return WorkerInstallRoute::SingleHost;
+            }
+            if declaration_verified_absent {
+                return WorkerInstallRoute::GenericInstall {
+                    layout: snap.service_layout,
+                };
             }
             if snap.service_layout == Some(crate::service_manager::ServiceLayout::SplitCandidateV1)
                 || snap.plist_error.is_some()
@@ -3283,17 +3293,25 @@ fn worker_install_route(paths: &RuntimePaths) -> WorkerInstallRoute {
             }
             return WorkerInstallRoute::GenericInstall { layout: None };
         }
-        if fs::symlink_metadata(paths.config_dir.join("runtime/current")).is_ok() {
-            WorkerInstallRoute::UnqualifiedSplitLegacy
-        } else {
-            WorkerInstallRoute::GenericInstall { layout: None }
+        match fs::symlink_metadata(paths.config_dir.join("runtime/current")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                WorkerInstallRoute::GenericInstall { layout: None }
+            }
+            Ok(_) | Err(_) => {
+                if declaration_verified_absent {
+                    WorkerInstallRoute::GenericInstall { layout: None }
+                } else {
+                    WorkerInstallRoute::UnqualifiedSplitLegacy
+                }
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let layout = std::env::var_os("HOME").and_then(|home| {
+        let _ = declaration_verified_absent;
+        let layout = crate::paths::home_dir().and_then(|home| {
             crate::service_manager::installed_service_layout(
-                Path::new(&home),
+                &home,
                 &paths.config_dir,
                 &paths.instance,
             )
@@ -3303,6 +3321,25 @@ fn worker_install_route(paths: &RuntimePaths) -> WorkerInstallRoute {
         } else {
             WorkerInstallRoute::GenericInstall { layout }
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn fail_worker_before_activation(
+    paths: &RuntimePaths,
+    store: &UpdateStore,
+    job: &UpdateJobRecord,
+    binary: &Path,
+    detail: &str,
+    error: String,
+) -> Result<ExitCode, String> {
+    store.update_update_job(&job.job_id, "failed", Some(detail), None, now_ms_i64())?;
+    cleanup_staging(binary);
+    match recover_failed_state_schema_migration(paths, job) {
+        Ok(()) => Err(error),
+        Err(recovery_error) => Err(format!(
+            "{error}; state-schema migration cleanup failed: {recovery_error}"
+        )),
     }
 }
 
@@ -3347,12 +3384,16 @@ pub(crate) fn worker_before_mutation(
     {
         let paths = RuntimePaths::discover()?;
         #[cfg(target_os = "macos")]
-        if let Some(handled) = legacy_worker::selected(&paths, job_id) {
-            return handled;
-        }
+        let bridge_decision = legacy_worker::evaluate_pre_mutation(&paths, job_id);
+        #[cfg(target_os = "macos")]
+        let declaration_verified_absent = match bridge_decision {
+            legacy_worker::PreMutationDecision::Handled(result) => return result,
+            legacy_worker::PreMutationDecision::NoDeclarationVerified { .. } => true,
+            legacy_worker::PreMutationDecision::UnverifiedManifest => false,
+        };
         #[cfg(target_os = "macos")]
         if matches!(
-            worker_install_route(&paths),
+            worker_install_route(&paths, declaration_verified_absent),
             WorkerInstallRoute::UnqualifiedSplitLegacy
         ) {
             return Err("legacy_worker_unqualified_before_activation".to_owned());
@@ -3404,41 +3445,76 @@ pub(crate) fn worker_before_mutation(
         )?;
 
         if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
-            store.update_update_job(
-                job_id,
-                "failed",
-                Some("service uninstall fence blocked update activation"),
-                None,
-                now_ms_i64(),
-            )?;
-            cleanup_staging(&binary);
-            return match recover_failed_state_schema_migration(&paths, &job) {
-                Ok(()) => Err(error),
-                Err(recovery_error) => Err(format!(
-                    "{error}; state-schema migration cleanup failed: {recovery_error}"
-                )),
-            };
+            return fail_worker_before_activation(
+                &paths,
+                &store,
+                &job,
+                &binary,
+                "service uninstall fence blocked update activation",
+                error,
+            );
         }
 
-        let route = worker_install_route(&paths);
         #[cfg(target_os = "macos")]
-        if matches!(route, WorkerInstallRoute::UnqualifiedSplitLegacy) {
-            return Err("legacy_worker_unqualified_before_activation".to_owned());
-        }
-        let host_update = matches!(route, WorkerInstallRoute::SingleHost);
-        #[cfg(all(test, target_os = "macos"))]
-        if STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false)) {
-            return Err(format!("stopped before selected worker install: {route:?}"));
-        }
-        let install = if host_update {
-            #[cfg(target_os = "macos")]
-            {
-                activate_single_host_update(&paths, &store, &job, &binary)
+        let (host_update, install) = {
+            let lease =
+                match crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        return fail_worker_before_activation(
+                            &paths,
+                            &store,
+                            &job,
+                            &binary,
+                            "service mutation lock unavailable before activation",
+                            error,
+                        );
+                    }
+                };
+            if let Err(error) = legacy_worker::recheck_under_lock(&paths, &bridge_decision) {
+                return fail_worker_before_activation(
+                    &paths,
+                    &store,
+                    &job,
+                    &binary,
+                    &error,
+                    error.clone(),
+                );
             }
-            #[cfg(not(target_os = "macos"))]
-            unreachable!()
-        } else {
-            crate::service_lifecycle::run(ServiceCommand::Install { adopt_node: false })
+            let route = worker_install_route(&paths, declaration_verified_absent);
+            if matches!(route, WorkerInstallRoute::UnqualifiedSplitLegacy) {
+                let code = "legacy_worker_unqualified_before_activation".to_owned();
+                return fail_worker_before_activation(
+                    &paths,
+                    &store,
+                    &job,
+                    &binary,
+                    &code,
+                    code.clone(),
+                );
+            }
+            let host_update = matches!(route, WorkerInstallRoute::SingleHost);
+            #[cfg(all(test, target_os = "macos"))]
+            if STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false)) {
+                return Err(format!("stopped before selected worker install: {route:?}"));
+            }
+            let install = if host_update {
+                activate_single_host_update(&paths, &store, &job, &binary, &lease)
+            } else {
+                crate::service_lifecycle::run_worker_install_with_lease(false, &lease)
+            };
+            (host_update, install)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (host_update, install) = {
+            let route = worker_install_route(&paths, false);
+            let host_update = matches!(route, WorkerInstallRoute::SingleHost);
+            let install = if host_update {
+                unreachable!()
+            } else {
+                crate::service_lifecycle::run(ServiceCommand::Install { adopt_node: false })
+            };
+            (host_update, install)
         };
         if host_update && install == Ok(ExitCode::from(2)) {
             cleanup_staging(&binary);

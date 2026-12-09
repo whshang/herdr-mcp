@@ -296,7 +296,7 @@ fn account_from_user_or_id(user: Option<&str>, id_output: Option<&[u8]>) -> Opti
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn current_account() -> Option<String> {
+pub(crate) fn current_account() -> Option<String> {
     let user = std::env::var("USER").ok();
     if let Some(account) = account_from_user_or_id(user.as_deref(), None) {
         return Some(account);
