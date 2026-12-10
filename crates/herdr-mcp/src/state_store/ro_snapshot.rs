@@ -1511,7 +1511,9 @@ mod tests {
                 16 * 1024 * 1024,
                 32 * 1024 * 1024,
                 "state database",
-                crate::state_store::schema::i64_schema_version,
+                |conn| {
+                    crate::state_store::schema::i64_schema_version(conn).map_err(|e| e.to_string())
+                },
             )
             .unwrap();
             assert_eq!(schema, Some(crate::state_store::SCHEMA_VERSION));

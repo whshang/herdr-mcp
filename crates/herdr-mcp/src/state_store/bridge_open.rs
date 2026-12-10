@@ -124,7 +124,7 @@ impl BridgeStoreWitness {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| e.to_string())?;
-        if schema::i64_schema_version(&inspect)? != SCHEMA_VERSION {
+        if schema::i64_schema_version(&inspect).map_err(|e| e.to_string())? != SCHEMA_VERSION {
             return Err("bridge incompatible numbered schema".into());
         }
         let expected = StateStore::open(":memory:")?;

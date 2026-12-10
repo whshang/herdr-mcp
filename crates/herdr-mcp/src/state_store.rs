@@ -1423,7 +1423,7 @@ impl StateStore {
             .map_err(|error| format!("cannot enable foreign_keys: {error}"))?;
         verify_dir_and_db()?;
 
-        let version = schema::i64_schema_version(&conn)?;
+        let version = schema::i64_schema_version(&conn).map_err(|error| error.to_string())?;
         if version != SCHEMA_VERSION {
             return Err(format!(
                 "bound state store schema version {version} does not match expected {SCHEMA_VERSION}"
@@ -1458,7 +1458,7 @@ impl StateStore {
                 }
             }
         }
-        run_first_open_schema_chain(&mut conn)?;
+        run_first_open_schema_chain(&mut conn, first_open_deadline())?;
         verify_dir_and_db()?;
 
         Ok(Self {
@@ -18748,113 +18748,6 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod bridge_binding_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-    use std::os::unix::fs::MetadataExt;
-
-    fn ids(path: &Path) -> (u64, u64) {
-        let metadata = std::fs::metadata(path).unwrap();
-        (metadata.dev(), metadata.ino())
-    }
-
-    /// Uses a local binding map, never the process registry, so moving the
-    /// bound dir cannot disturb stores opened by concurrent tests.
-    #[test]
-    fn bridge_binding_is_decided_by_identity_not_spelling() {
-        let root = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("bridge-binding-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("statecfg");
-        drop(StateStore::open_in_dir(&dir, "state").unwrap());
-        let mut bound = BTreeMap::new();
-        bound.insert(dir.clone(), (ids(&dir), ids(&dir.join("state.db"))));
-        let open = |path: PathBuf| governed_open_with(&bound, &path);
-
-        // Unrelated stores elsewhere stay ungoverned while the bound dir is intact.
-        assert!(open(root.join("other").join("state.db")).is_none());
-        // Spelling aliases of the intact dir resolve to the same identity.
-        assert!(matches!(open(dir.join("STATE.db")), Some(Ok(_))));
-        assert!(matches!(
-            open(root.join(".").join("statecfg").join("state.db")),
-            Some(Ok(_))
-        ));
-        let firmlink = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
-        if object_identity(&firmlink) == Some(ids(&dir)) {
-            assert!(matches!(open(firmlink.join("state.db")), Some(Ok(_))));
-        }
-        assert!(matches!(open(dir.join("other.db")), Some(Err(_))));
-        // A missing intermediate followed by `..` lands in the bound dir once
-        // the open creates it, so it is governed before anything is created.
-        let detour = dir.join("missing").join("..").join("state.db");
-        assert!(matches!(open(detour), Some(Ok(_))));
-        assert!(!dir.join("missing").exists(), "governance creates nothing");
-        assert!(matches!(
-            open(dir.join("missing").join("..").join("other.db")),
-            Some(Err(_))
-        ));
-
-        // Moved away: the same dir object refuses (bound open re-proves the
-        // canonical location), and so does every other spelling or location.
-        let moved = root.join("moved-away");
-        std::fs::rename(&dir, &moved).unwrap();
-        std::fs::remove_file(moved.join("state.db")).unwrap();
-        assert!(matches!(open(moved.join("state.db")), Some(Err(_))));
-        assert!(matches!(
-            open(root.join("\u{17f}tatecfg").join("state.db")),
-            Some(Err(_))
-        ));
-        assert!(matches!(
-            open(root.join("STATECFG").join("state.db")),
-            Some(Err(_))
-        ));
-        assert!(matches!(
-            open(root.join("anything").join("state.db")),
-            Some(Err(_))
-        ));
-        assert!(
-            !moved.join("state.db").exists(),
-            "never recreated in the moved dir"
-        );
-        assert!(!dir.exists(), "never recreated at the bound location");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bridge_binding_refuses_conflicting_rebind() {
-        let root = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("bridge-rebind-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        // The real dir identity keeps the registry consistent for concurrent
-        // tests; only the store identity differs between the two bindings.
-        let dir_id = ids(&root);
-        assert!(
-            bind_bridge_business_store(&root, (dir_id.0, dir_id.1 ^ 1), (dir_id.0, u64::MAX))
-                .is_err(),
-            "a binding must name the dir object it is registered for"
-        );
-        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
-        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
-        assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
-        // Another spelling of the same dir object (a firmlink when available,
-        // otherwise any path carrying the same dir identity) is the same binding.
-        let firmlink = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
-        let alias = if object_identity(&firmlink) == Some(dir_id) {
-            firmlink
-        } else {
-            std::env::temp_dir()
-        };
-        assert!(bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
-        bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
-        unbind_bridge_business_store_for_test(&root);
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn first_open_converges_after_a_peer_holds_the_write_lock_past_busy_timeout() {
@@ -18971,5 +18864,112 @@ mod bridge_binding_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod bridge_binding_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    fn ids(path: &Path) -> (u64, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// Uses a local binding map, never the process registry, so moving the
+    /// bound dir cannot disturb stores opened by concurrent tests.
+    #[test]
+    fn bridge_binding_is_decided_by_identity_not_spelling() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-binding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("statecfg");
+        drop(StateStore::open_in_dir(&dir, "state").unwrap());
+        let mut bound = BTreeMap::new();
+        bound.insert(dir.clone(), (ids(&dir), ids(&dir.join("state.db"))));
+        let open = |path: PathBuf| governed_open_with(&bound, &path);
+
+        // Unrelated stores elsewhere stay ungoverned while the bound dir is intact.
+        assert!(open(root.join("other").join("state.db")).is_none());
+        // Spelling aliases of the intact dir resolve to the same identity.
+        assert!(matches!(open(dir.join("STATE.db")), Some(Ok(_))));
+        assert!(matches!(
+            open(root.join(".").join("statecfg").join("state.db")),
+            Some(Ok(_))
+        ));
+        let firmlink = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
+        if object_identity(&firmlink) == Some(ids(&dir)) {
+            assert!(matches!(open(firmlink.join("state.db")), Some(Ok(_))));
+        }
+        assert!(matches!(open(dir.join("other.db")), Some(Err(_))));
+        // A missing intermediate followed by `..` lands in the bound dir once
+        // the open creates it, so it is governed before anything is created.
+        let detour = dir.join("missing").join("..").join("state.db");
+        assert!(matches!(open(detour), Some(Ok(_))));
+        assert!(!dir.join("missing").exists(), "governance creates nothing");
+        assert!(matches!(
+            open(dir.join("missing").join("..").join("other.db")),
+            Some(Err(_))
+        ));
+
+        // Moved away: the same dir object refuses (bound open re-proves the
+        // canonical location), and so does every other spelling or location.
+        let moved = root.join("moved-away");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::remove_file(moved.join("state.db")).unwrap();
+        assert!(matches!(open(moved.join("state.db")), Some(Err(_))));
+        assert!(matches!(
+            open(root.join("\u{17f}tatecfg").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("STATECFG").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("anything").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(
+            !moved.join("state.db").exists(),
+            "never recreated in the moved dir"
+        );
+        assert!(!dir.exists(), "never recreated at the bound location");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_binding_refuses_conflicting_rebind() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The real dir identity keeps the registry consistent for concurrent
+        // tests; only the store identity differs between the two bindings.
+        let dir_id = ids(&root);
+        assert!(
+            bind_bridge_business_store(&root, (dir_id.0, dir_id.1 ^ 1), (dir_id.0, u64::MAX))
+                .is_err(),
+            "a binding must name the dir object it is registered for"
+        );
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        // Another spelling of the same dir object (a firmlink when available,
+        // otherwise any path carrying the same dir identity) is the same binding.
+        let firmlink = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        let alias = if object_identity(&firmlink) == Some(dir_id) {
+            firmlink
+        } else {
+            std::env::temp_dir()
+        };
+        assert!(bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        unbind_bridge_business_store_for_test(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
