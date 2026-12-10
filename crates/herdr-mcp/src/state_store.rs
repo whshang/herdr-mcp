@@ -1032,6 +1032,9 @@ pub(crate) fn bind_bridge_business_store(
 ) -> Result<(), String> {
     let canonical = std::fs::canonicalize(state_dir)
         .map_err(|error| format!("cannot canonicalize bound state dir: {error}"))?;
+    if object_identity(&canonical) != Some(dir_id) {
+        return Err("bound state dir is not the proven dir object".to_owned());
+    }
     let mut bound = bridge_bound_stores()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1067,6 +1070,39 @@ fn object_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.dev(), metadata.ino()))
+}
+
+/// The directory `create_dir_all(dir)` would end in when `dir` does not resolve
+/// yet: the canonical nearest existing ancestor with the remaining components
+/// applied in order. Missing components cannot be symlinks, so `missing/..`
+/// collapses exactly as the kernel will once `missing` is created. The caller
+/// still decides by the identity of the resulting dir, never by its spelling.
+#[cfg(target_os = "macos")]
+fn dir_after_create(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut existing = dir;
+    let mut remainder = Vec::new();
+    let base = loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            break canonical;
+        }
+        remainder.push(existing.components().next_back()?);
+        existing = existing
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    };
+    let mut resolved = base;
+    for component in remainder.into_iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    Some(resolved)
 }
 
 #[cfg(target_os = "macos")]
@@ -1107,7 +1143,8 @@ fn governed_open_with(
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let target_dir = object_identity(parent);
+    let target_dir = object_identity(parent)
+        .or_else(|| dir_after_create(parent).and_then(|dir| object_identity(&dir)));
     let target_file = object_identity(path);
     for (bound_dir, &(dir_id, store_id)) in bound {
         let is_business_name = path
@@ -18710,6 +18747,15 @@ mod bridge_binding_tests {
             assert!(matches!(open(firmlink.join("state.db")), Some(Ok(_))));
         }
         assert!(matches!(open(dir.join("other.db")), Some(Err(_))));
+        // A missing intermediate followed by `..` lands in the bound dir once
+        // the open creates it, so it is governed before anything is created.
+        let detour = dir.join("missing").join("..").join("state.db");
+        assert!(matches!(open(detour), Some(Ok(_))));
+        assert!(!dir.join("missing").exists(), "governance creates nothing");
+        assert!(matches!(
+            open(dir.join("missing").join("..").join("other.db")),
+            Some(Err(_))
+        ));
 
         // Moved away: the same dir object refuses (bound open re-proves the
         // canonical location), and so does every other spelling or location.
@@ -18747,6 +18793,11 @@ mod bridge_binding_tests {
         // The real dir identity keeps the registry consistent for concurrent
         // tests; only the store identity differs between the two bindings.
         let dir_id = ids(&root);
+        assert!(
+            bind_bridge_business_store(&root, (dir_id.0, dir_id.1 ^ 1), (dir_id.0, u64::MAX))
+                .is_err(),
+            "a binding must name the dir object it is registered for"
+        );
         bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
         bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
         assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
