@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -134,6 +135,55 @@ export async function buildLegacyPairQualification({
   return { fileName, json, sha256, qualification };
 }
 
+// Source text cannot prove what Rust compiled: a cfg-gated or aliased `SCHEMA_VERSION` can differ
+// between the test build the gate runs and the release build users install. The release binary is
+// the authority, so on the qualified platform's own runner the build job runs it and refuses a
+// release whose compiled identity differs from the source the generator reads and the pinned stock.
+const COMPILED_IDENTITY_LINES = Object.freeze([
+  /^herdr-mcp (\S+)$/,
+  /^contract epoch (0|[1-9]\d*) \/ (0|[1-9]\d*) tools$/,
+  /^state schema (-?(?:0|[1-9]\d*))$/,
+  /^contract hash (\S+)$/,
+]);
+
+export async function verifyCompiledLegacyIdentity({
+  root,
+  versionOutput,
+  profile = DEFAULT_LEGACY_BRIDGE_PROFILE,
+}) {
+  if (!Object.hasOwn(LEGACY_BRIDGE_PROFILES, profile)) {
+    throw new Error(`unsupported legacy qualification profile: ${profile}`);
+  }
+  const profileSpec = LEGACY_BRIDGE_PROFILES[profile];
+  const lines = String(versionOutput).split("\n").map((line) => line.trimEnd()).filter(Boolean);
+  const matches = lines.map((line, index) => COMPILED_IDENTITY_LINES[index]?.exec(line));
+  if (lines.length !== COMPILED_IDENTITY_LINES.length || matches.some((match) => !match)) {
+    throw new Error("release binary --version output does not report a compiled identity");
+  }
+  const [[, version], [, epoch, toolCount], [, schema], [, hash]] = matches;
+  const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
+  const stateStore = await readFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "utf8");
+  const sourceVersion = parseCargoPackageVersion(cargo);
+  if (version !== sourceVersion) {
+    throw new Error(`compiled version ${version} does not match Cargo version ${sourceVersion}`);
+  }
+  const stateSchema = Number(schema);
+  const sourceSchema = parseRustStateSchema(stateStore);
+  if (stateSchema !== sourceSchema || stateSchema !== profileSpec.stateSchema) {
+    throw new Error(
+      `compiled state schema ${stateSchema} does not match source ${sourceSchema} and pinned stock ${profileSpec.stateSchema}`,
+    );
+  }
+  if (
+    Number(epoch) !== profileSpec.contract.epoch
+    || Number(toolCount) !== profileSpec.contract.tool_count
+    || hash !== profileSpec.contract.hash
+  ) {
+    throw new Error("compiled runtime contract does not match pinned stock contract");
+  }
+  return { version, stateSchema };
+}
+
 export async function verifyLegacyPairBundle({
   assetsDir,
   manifestPath = join(assetsDir, "runtime-manifest.json"),
@@ -245,6 +295,7 @@ function parseCliArgs(argv) {
     "--profile",
     "--version",
     "--manifest",
+    "--check-binary",
   ]);
   const options = new Map();
   const flags = new Set();
@@ -279,10 +330,10 @@ async function main() {
   const manifestPath = options.get("--manifest") || undefined;
   const if15 = flags.has("--if-1.5");
   const verifyBundle = flags.has("--verify-bundle");
-
-  if (!assetsDir) throw new Error("--assets-dir is required");
+  const checkBinary = options.get("--check-binary") || "";
 
   if (verifyBundle) {
+    if (!assetsDir) throw new Error("--assets-dir is required");
     const verified = await verifyLegacyPairBundle({ assetsDir, manifestPath });
     process.stdout.write(`verified ${verified.checkedPairs} legacy pair(s)\n`);
     return;
@@ -299,6 +350,18 @@ async function main() {
       return;
     }
   }
+
+  if (checkBinary) {
+    if (!LEGACY_BRIDGE_QUALIFIED_PLATFORMS.includes(target)) {
+      throw new Error(`unqualified legacy bridge target: ${target}`);
+    }
+    const versionOutput = execFileSync(checkBinary, ["--version"], { encoding: "utf8", timeout: 30_000 });
+    const compiled = await verifyCompiledLegacyIdentity({ root, versionOutput, profile });
+    process.stdout.write(`compiled identity ${compiled.version} state schema ${compiled.stateSchema} matches pinned stock\n`);
+    return;
+  }
+
+  if (!assetsDir) throw new Error("--assets-dir is required");
 
   const result = await buildLegacyPairQualification({
     root,

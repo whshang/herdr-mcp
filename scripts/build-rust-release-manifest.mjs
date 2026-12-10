@@ -42,9 +42,10 @@ export function parseCargoPackageVersion(text) {
   return version;
 }
 
-// Rust compiles exactly one `SCHEMA_VERSION`. Any second spelling (a commented-out or cfg-gated
+// Rust compiles exactly one `SCHEMA_VERSION`. A second `i64` spelling (for example a commented-out
 // declaration) could mask the compiled value, so the source must contain exactly one, at the start
-// of a line, and that one is read.
+// of a line, and that one is read. Text cannot see every cfg-gated or aliased declaration, so the
+// release build also checks the value the binary actually compiled (verifyCompiledLegacyIdentity).
 export function parseRustStateSchema(text) {
   const source = String(text);
   const declarations = source.match(/SCHEMA_VERSION\s*:\s*i64\s*=/g) || [];

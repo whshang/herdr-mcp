@@ -11,6 +11,7 @@ import {
   LEGACY_BRIDGE_SOURCE_SHA256,
   buildLegacyPairQualification,
   isLegacyBridgeTargetVersion,
+  verifyCompiledLegacyIdentity,
   verifyLegacyPairBundle,
 } from "../scripts/build-legacy-pair-qualification.mjs";
 import {
@@ -650,7 +651,7 @@ test("user release and recovery workflows bind legacy pair qualification | Given
   const recover = await readFile(new URL("../.github/workflows/rust-release-recover.yml", import.meta.url), "utf8");
 
   const manifestDownloadIdx = release.indexOf("name: edge-release");
-  const qualGenIdx = release.indexOf("scripts/build-legacy-pair-qualification.mjs");
+  const qualGenIdx = release.indexOf("scripts/build-legacy-pair-qualification.mjs", manifestDownloadIdx);
   const manifestBuildIdx = release.indexOf("node scripts/build-rust-release-manifest.mjs");
   assert.ok(manifestDownloadIdx > 0 && qualGenIdx > manifestDownloadIdx && manifestBuildIdx > qualGenIdx);
   assert.match(release, /--if-1\.5/);
@@ -661,6 +662,13 @@ test("user release and recovery workflows bind legacy pair qualification | Given
   assert.match(recover, /platform != "aarch64-apple-darwin"/);
   assert.match(recover, /scripts\/build-legacy-pair-qualification\.mjs/);
   assert.match(recover, /cmp -s "release-assets\/\$\{qual_name\}" "\$regen_out"/);
+
+  // The build job checks the compiled identity on the qualified platform's own runner, before upload.
+  const buildJob = release.slice(release.indexOf("\n  build:\n"), release.indexOf("\n  edge:\n"));
+  const checkBinaryIdx = buildJob.indexOf("--check-binary");
+  assert.ok(checkBinaryIdx > 0 && buildJob.indexOf("actions/upload-artifact") > checkBinaryIdx);
+  assert.deepEqual(LEGACY_BRIDGE_QUALIFIED_PLATFORMS, ["aarch64-apple-darwin"]);
+  assert.match(buildJob, /if: matrix\.target == 'aarch64-apple-darwin'\n\s+shell: bash\n\s+run: \|\n\s+set -euo pipefail[\s\S]*--check-binary/);
 
   // Defect 2: publish job must verify bundle content digests before gh release create.
   const publishJob = release.slice(release.indexOf("\n  publish:\n"));
@@ -816,6 +824,48 @@ test("user cannot qualify a drifted contract or arbitrary source digest | Given 
     await assert.rejects(buildLegacyPairQualification({ root, assetsDir }), /schema/);
     await assert.rejects(buildRustReleaseManifest(manifestOptions), /schema/);
     await writeFile(stateStorePath, currentStateStore);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user cannot release a binary whose compiled identity differs from the pinned stock | Given a 1.5.0 tree and release binary --version output | When the build job checks the compiled identity | Then only the matching schema, contract and version pass and the CLI fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-legacy-compiled-"));
+  try {
+    await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+    const stateStore = await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8");
+    await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), stateStore);
+    await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+    const pinned = LEGACY_BRIDGE_PROFILES[DEFAULT_LEGACY_BRIDGE_PROFILE];
+    const output = ({ version = "1.5.0", schema = pinned.stateSchema, hash = pinned.contract.hash } = {}) => [
+      `herdr-mcp ${version}`,
+      `contract epoch ${pinned.contract.epoch} / ${pinned.contract.tool_count} tools`,
+      `state schema ${schema}`,
+      `contract hash ${hash}`,
+      "",
+    ].join("\n");
+
+    assert.deepEqual(
+      await verifyCompiledLegacyIdentity({ root, versionOutput: output() }),
+      { version: "1.5.0", stateSchema: pinned.stateSchema },
+    );
+    // A cfg-gated declaration can compile a different schema than the source text shows.
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: output({ schema: pinned.stateSchema + 1 }) }), /compiled state schema/);
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: output({ hash: `sha256:${"e".repeat(64)}` }) }), /compiled runtime contract/);
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: output({ version: "1.5.1" }) }), /compiled version/);
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: "herdr-mcp 1.5.0\n" }), /compiled identity/);
+
+    const fakeBinary = join(root, "herdr-mcp");
+    const generatorCli = new URL("../scripts/build-legacy-pair-qualification.mjs", import.meta.url).pathname;
+    const runCheck = () => execFileSync(
+      process.execPath,
+      [generatorCli, "--if-1.5", "--root", root, "--check-binary", fakeBinary],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+    await writeFile(fakeBinary, `#!/bin/sh\ncat <<'OUT'\n${output()}OUT\n`, { mode: 0o755 });
+    assert.match(runCheck(), /matches pinned stock/);
+    await writeFile(fakeBinary, `#!/bin/sh\ncat <<'OUT'\n${output({ schema: pinned.stateSchema + 1 })}OUT\n`, { mode: 0o755 });
+    assert.throws(runCheck, /compiled state schema/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
