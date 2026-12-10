@@ -766,6 +766,17 @@ where
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        match crate::linux_service_manager::recover_interrupted_on_host_start()? {
+            crate::linux_service_manager::LinuxHostStartAction::Proceed => {}
+            crate::linux_service_manager::LinuxHostStartAction::ConvergedToBaseline => {
+                shutdown_task.abort();
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    }
+
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut prepared =
         mcp_http::prepare_candidate_server(listen_port, runtime_backend, Some(host_status.clone()))

@@ -3686,6 +3686,9 @@ pub(crate) fn worker_before_mutation(
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        #[cfg(target_os = "linux")]
+        crate::linux_service_manager::escape_managed_service_cgroup_if_needed("update worker")?;
+
         let paths = RuntimePaths::discover()?;
         let (timeout_duration, timeout_signal, timeout_exit): WorkerTimeoutArgs = {
             #[cfg(test)]
@@ -4937,29 +4940,30 @@ fn verify_candidate_identity(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn spawn_worker(
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn build_linux_worker_command(
     paths: &RuntimePaths,
     binary: &Path,
     job_id: &str,
-) -> Result<SpawnedUpdateWorker, String> {
-    #[cfg(target_os = "macos")]
-    if crate::service_lifecycle::caller_is_non_gui_ssh_session() {
-        let (label, plist_path, pid) =
-            crate::service_lifecycle::spawn_gui_domain_update_worker(paths, binary, job_id)?;
-        return Ok(SpawnedUpdateWorker::GuiLaunchAgent {
-            label,
-            plist_path,
-            pid,
-        });
-    }
-
-    let mut command = Command::new(binary);
+    in_service_cgroup: bool,
+) -> Command {
+    let mut command = if in_service_cgroup {
+        crate::linux_service_manager::build_systemd_run_scope_command(
+            binary,
+            &[
+                std::ffi::OsString::from("update"),
+                std::ffi::OsString::from("worker"),
+                std::ffi::OsString::from("--job"),
+                std::ffi::OsString::from(job_id),
+            ],
+            "Herdr MCP update worker",
+        )
+    } else {
+        let mut command = Command::new(binary);
+        command.arg("update").arg("worker").arg("--job").arg(job_id);
+        command
+    };
     command
-        .arg("update")
-        .arg("worker")
-        .arg("--job")
-        .arg(job_id)
         .env("HERDR_MCP_CONFIG_DIR", &paths.config_dir)
         .env_remove("HERDR_MCP_EXEC_ID")
         .stdin(Stdio::null())
@@ -4978,6 +4982,61 @@ fn spawn_worker(
             Ok(())
         });
     }
+    command
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn spawn_worker(
+    paths: &RuntimePaths,
+    binary: &Path,
+    job_id: &str,
+) -> Result<SpawnedUpdateWorker, String> {
+    #[cfg(target_os = "macos")]
+    if crate::service_lifecycle::caller_is_non_gui_ssh_session() {
+        let (label, plist_path, pid) =
+            crate::service_lifecycle::spawn_gui_domain_update_worker(paths, binary, job_id)?;
+        return Ok(SpawnedUpdateWorker::GuiLaunchAgent {
+            label,
+            plist_path,
+            pid,
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut command = build_linux_worker_command(
+        paths,
+        binary,
+        job_id,
+        crate::linux_service_manager::current_process_in_managed_service_cgroup(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let mut command = Command::new(binary);
+        command
+            .arg("update")
+            .arg("worker")
+            .arg("--job")
+            .arg(job_id)
+            .env("HERDR_MCP_CONFIG_DIR", &paths.config_dir)
+            .env_remove("HERDR_MCP_EXEC_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(name) = paths.instance.name() {
+            command.env("HERDR_MCP_INSTANCE", name);
+        } else {
+            command.env_remove("HERDR_MCP_INSTANCE");
+        }
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+    };
     retry_text_file_busy(EXEC_BUSY_ATTEMPTS, EXEC_BUSY_RETRY_DELAY, || {
         command.spawn()
     })
@@ -9621,5 +9680,66 @@ mod tests {
         let mut denied = FailWriter(std::io::ErrorKind::PermissionDenied);
         let err = print_json_to(&mut denied, &value).unwrap_err();
         assert!(err.contains("cannot write updater result"), "{err}");
+    }
+
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    #[test]
+    fn linux_worker_command_wraps_with_systemd_run_scope_when_inside_service_cgroup() {
+        let paths = RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_dir: PathBuf::from("/tmp/herdr-l2-test"),
+            config_file: PathBuf::from("/tmp/herdr-l2-test/config.json"),
+            dev_state_dir: PathBuf::from("/tmp/herdr-l2-test/dev"),
+            herdr_socket: Some(PathBuf::from("/tmp/herdr-l2-test/herdr.sock")),
+        };
+        let binary = Path::new("/tmp/herdr-l2-test/staged/herdr-mcp");
+
+        let escaped = build_linux_worker_command(&paths, binary, "job-v11", true);
+        assert_eq!(escaped.get_program(), "systemd-run");
+        let escaped_args: Vec<_> = escaped
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            escaped_args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--description=Herdr MCP update worker",
+                "--",
+                "/tmp/herdr-l2-test/staged/herdr-mcp",
+                "update",
+                "worker",
+                "--job",
+                "job-v11",
+            ]
+        );
+        let escaped_env = escaped
+            .get_envs()
+            .find(|(k, _)| *k == "HERDR_MCP_CGROUP_ESCAPED")
+            .and_then(|(_, v)| v)
+            .and_then(|v| v.to_str());
+        assert_eq!(escaped_env, Some("1"));
+        let exec_id_removed = escaped
+            .get_envs()
+            .find(|(k, _)| *k == "HERDR_MCP_EXEC_ID")
+            .is_some_and(|(_, v)| v.is_none());
+        assert!(exec_id_removed);
+        let config_dir_env = escaped
+            .get_envs()
+            .find(|(k, _)| *k == "HERDR_MCP_CONFIG_DIR")
+            .and_then(|(_, v)| v)
+            .and_then(|v| v.to_str());
+        assert_eq!(config_dir_env, Some(paths.config_dir.to_str().unwrap()));
+
+        let direct = build_linux_worker_command(&paths, binary, "job-v11", false);
+        assert_eq!(direct.get_program(), binary);
+        let direct_args: Vec<_> = direct
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(direct_args, vec!["update", "worker", "--job", "job-v11"]);
     }
 }

@@ -10,6 +10,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -27,6 +28,584 @@ const LINK_PROCESS_FILE: &str = "link-process.json";
 const SYSTEMD_BACKEND: &str = "rust-systemd-user";
 const PROCESS_BACKEND: &str = "rust-process-user";
 const WSL_UNSUPPORTED_IMPLEMENTATION: &str = "unsupported-wsl";
+const CGROUP_ESCAPED_ENV: &str = "HERDR_MCP_CGROUP_ESCAPED";
+const LINUX_GUARDIAN_IMMEDIATE_ENV: &str = "HERDR_MCP_LINUX_GUARDIAN_IMMEDIATE";
+const SYSTEMD_RUN_BIN: &str = "systemd-run";
+const LINUX_GUARDIAN_PIPE_FD: i32 = 3;
+const GUARDIAN_LEASE_WAIT_BUDGET: Duration = Duration::from_secs(2);
+
+pub(crate) fn cgroup_membership_contains_managed_service(proc_cgroup: &str) -> bool {
+    proc_cgroup.lines().any(|line| {
+        let Some(path) = line.splitn(3, ':').nth(2) else {
+            return false;
+        };
+        path.split('/')
+            .any(|segment| segment == SERVICE_UNIT || segment == LINK_UNIT)
+    })
+}
+
+pub(crate) fn current_process_in_managed_service_cgroup() -> bool {
+    fs::read_to_string("/proc/self/cgroup")
+        .map(|contents| cgroup_membership_contains_managed_service(&contents))
+        .unwrap_or(false)
+}
+
+pub(crate) fn build_systemd_run_scope_command(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    description: &str,
+) -> Command {
+    let mut command = Command::new(SYSTEMD_RUN_BIN);
+    command
+        .arg("--user")
+        .arg("--scope")
+        .arg("--quiet")
+        .arg("--collect")
+        .arg(format!("--description={description}"))
+        .arg("--")
+        .arg(program)
+        .args(args)
+        .env(CGROUP_ESCAPED_ENV, "1");
+    command
+}
+
+fn escape_managed_service_cgroup_for(
+    operation: &str,
+    in_service_cgroup: bool,
+    already_escaped: bool,
+) -> Result<bool, String> {
+    if !in_service_cgroup {
+        return Ok(false);
+    }
+    if already_escaped {
+        return Err(format!(
+            "refusing recursive systemd cgroup escape for {operation}: process is still inside managed service cgroup"
+        ));
+    }
+    Ok(true)
+}
+
+pub(crate) fn escape_managed_service_cgroup_if_needed(operation: &str) -> Result<(), String> {
+    if !escape_managed_service_cgroup_for(
+        operation,
+        current_process_in_managed_service_cgroup(),
+        env::var_os(CGROUP_ESCAPED_ENV).is_some(),
+    )? {
+        return Ok(());
+    }
+    let exe = env::current_exe().map_err(|error| {
+        format!("cannot resolve executable for cgroup escape during {operation}: {error}")
+    })?;
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let mut command =
+        build_systemd_run_scope_command(&exe, &args, "Herdr MCP detached service operation");
+    let error = command.exec();
+    Err(format!(
+        "cannot escape managed systemd service cgroup for {operation} via systemd-run --user --scope: {error}"
+    ))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxHostStartAction {
+    Proceed,
+    ConvergedToBaseline,
+}
+
+fn set_cloexec(fd: i32) -> Result<(), String> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(format!(
+            "cannot inspect pipe descriptor flags: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(format!(
+            "cannot mark pipe descriptor close-on-exec: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn relocate_pipe_fd_above(fd: i32, min_fd: i32) -> Result<i32, String> {
+    if fd != LINUX_GUARDIAN_PIPE_FD {
+        return Ok(fd);
+    }
+    let relocated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
+    let error = std::io::Error::last_os_error();
+    unsafe {
+        libc::close(fd);
+    }
+    if relocated == -1 {
+        return Err(format!("cannot relocate guardian pipe descriptor: {error}"));
+    }
+    Ok(relocated)
+}
+
+fn arm_real_cutover_guardian(migration_id: &str) -> Result<CutoverGuardianHandle, String> {
+    let exe = env::current_exe().map_err(|error| {
+        format!("cannot resolve executable for Linux cutover guardian: {error}")
+    })?;
+    let parent_pid = std::process::id().to_string();
+    let mut command = Command::new(&exe);
+    command
+        .args([
+            "service",
+            "__guardian",
+            "--transaction",
+            migration_id,
+            "--parent-pid",
+            &parent_pid,
+        ])
+        .env_remove("HERDR_MCP_EXEC_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    spawn_guardian_with_pipe(&mut command)
+}
+
+fn spawn_guardian_with_pipe(command: &mut Command) -> Result<CutoverGuardianHandle, String> {
+    let mut fds = [0_i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "cannot create Linux cutover guardian pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if let Err(error) = set_cloexec(fds[0]).and_then(|()| set_cloexec(fds[1])) {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(error);
+    }
+    let read_fd = match relocate_pipe_fd_above(fds[0], LINUX_GUARDIAN_PIPE_FD + 1) {
+        Ok(fd) => fd,
+        Err(error) => {
+            unsafe {
+                libc::close(fds[1]);
+            }
+            return Err(error);
+        }
+    };
+    let write_fd = match relocate_pipe_fd_above(fds[1], LINUX_GUARDIAN_PIPE_FD + 1) {
+        Ok(fd) => fd,
+        Err(error) => {
+            unsafe {
+                libc::close(read_fd);
+            }
+            return Err(error);
+        }
+    };
+    let read_file = unsafe { File::from_raw_fd(read_fd) };
+    let write_file = unsafe { File::from_raw_fd(write_fd) };
+
+    let child_read_fd = read_file.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            loop {
+                if libc::dup2(child_read_fd, LINUX_GUARDIAN_PIPE_FD) != -1 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
+                }
+            }
+            libc::close(child_read_fd);
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("cannot spawn Linux cutover guardian: {error}"))?;
+    drop(read_file);
+    Ok(CutoverGuardianHandle {
+        write_end: Some(write_file),
+        child: Some(child),
+    })
+}
+
+fn wait_for_pipe_eof(fd: i32) -> Result<(), String> {
+    let mut buf = [0_u8; 64];
+    loop {
+        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if read == 0 {
+            return Ok(());
+        }
+        if read < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!(
+                "Linux cutover guardian parent-death pipe failed: {error}"
+            ));
+        }
+    }
+}
+
+fn acquire_lease_for_guardian(
+    config_dir: &Path,
+    budget: Duration,
+) -> Result<ServiceMutationLease, String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match ServiceMutationLease::acquire(config_dir) {
+            Ok(lease) => return Ok(lease),
+            Err(error)
+                if error.contains("another service mutation is in progress")
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn run_cutover_guardian(
+    paths: &LinuxPaths,
+    transaction_id: &str,
+    _parent_pid: u32,
+) -> Result<(), String> {
+    if env::var_os(LINUX_GUARDIAN_IMMEDIATE_ENV).is_none() {
+        wait_for_pipe_eof(LINUX_GUARDIAN_PIPE_FD)?;
+    }
+    run_cutover_guardian_with(paths, transaction_id, &RealLinuxServiceOps)
+}
+
+pub(super) fn run_cutover_guardian_with(
+    paths: &LinuxPaths,
+    transaction_id: &str,
+    ops: &dyn LinuxServiceOps,
+) -> Result<(), String> {
+    use crate::migration_journal::{self, ResumeOutcome};
+
+    let initial = migration_journal::inspect_resume_state(&paths.config_dir);
+    if matches!(
+        initial.outcome,
+        ResumeOutcome::None | ResumeOutcome::RolledBack | ResumeOutcome::AlreadyCommitted
+    ) {
+        return Ok(());
+    }
+    if initial
+        .journal
+        .as_ref()
+        .is_some_and(|persisted| persisted.journal.migration_id != transaction_id)
+    {
+        return Ok(());
+    }
+
+    let lease = acquire_lease_for_guardian(&paths.config_dir, GUARDIAN_LEASE_WAIT_BUDGET)?;
+    let under_lease = migration_journal::inspect_resume_state(&paths.config_dir);
+    if matches!(
+        under_lease.outcome,
+        ResumeOutcome::None | ResumeOutcome::RolledBack | ResumeOutcome::AlreadyCommitted
+    ) {
+        return Ok(());
+    }
+    if under_lease
+        .journal
+        .as_ref()
+        .is_some_and(|persisted| persisted.journal.migration_id != transaction_id)
+    {
+        return Ok(());
+    }
+
+    migration::recover_interrupted_with(paths, &lease, ops)
+}
+
+fn spawn_real_out_of_cgroup_recovery(migration_id: &str) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|error| {
+        format!("cannot resolve executable for Linux out-of-cgroup recovery: {error}")
+    })?;
+    let self_pid = std::process::id().to_string();
+    let args = [
+        std::ffi::OsString::from("service"),
+        std::ffi::OsString::from("__guardian"),
+        std::ffi::OsString::from("--transaction"),
+        std::ffi::OsString::from(migration_id),
+        std::ffi::OsString::from("--parent-pid"),
+        std::ffi::OsString::from(self_pid),
+    ];
+    let mut command = build_systemd_run_scope_command(&exe, &args, "Herdr MCP cutover recovery");
+    command
+        .env(LINUX_GUARDIAN_IMMEDIATE_ENV, "1")
+        .env_remove("HERDR_MCP_EXEC_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = command
+        .status()
+        .map_err(|error| format!("cannot launch out-of-cgroup Linux cutover recovery: {error}"))?;
+    if !status.success() {
+        return Err(format!(
+            "out-of-cgroup Linux cutover recovery exited with {status}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn recover_interrupted_on_host_start() -> Result<LinuxHostStartAction, String> {
+    let paths = LinuxPaths::discover()?;
+    let managed_single_host = env::var(SERVICE_LAYOUT_ENV_KEY)
+        .ok()
+        .as_deref()
+        .and_then(ServiceLayout::parse)
+        == Some(ServiceLayout::SingleHostV1);
+    recover_interrupted_on_host_start_with(&paths, managed_single_host, &RealLinuxServiceOps)
+}
+
+pub(super) fn recover_interrupted_on_host_start_with(
+    paths: &LinuxPaths,
+    managed_single_host: bool,
+    ops: &dyn LinuxServiceOps,
+) -> Result<LinuxHostStartAction, String> {
+    use crate::migration_journal::{self, ResumeOutcome};
+    use crate::single_host::{HostOwnerMode, MigrationJournalState};
+
+    if !managed_single_host {
+        return Ok(LinuxHostStartAction::Proceed);
+    }
+    let initial = migration_journal::inspect_resume_state(&paths.config_dir);
+    if matches!(
+        initial.outcome,
+        ResumeOutcome::None | ResumeOutcome::RolledBack | ResumeOutcome::AlreadyCommitted
+    ) {
+        return Ok(LinuxHostStartAction::Proceed);
+    }
+    let lease = match ServiceMutationLease::acquire(&paths.config_dir) {
+        Ok(lease) => lease,
+        Err(error) if error.contains("another service mutation is in progress") => {
+            if initial
+                .journal
+                .as_ref()
+                .is_some_and(|p| p.journal.state == MigrationJournalState::RollingBack)
+            {
+                return Ok(LinuxHostStartAction::ConvergedToBaseline);
+            }
+            return Ok(LinuxHostStartAction::Proceed);
+        }
+        Err(error) => return Err(error),
+    };
+    let state = migration_journal::inspect_resume_state(&paths.config_dir);
+    if matches!(
+        state.outcome,
+        ResumeOutcome::None | ResumeOutcome::RolledBack | ResumeOutcome::AlreadyCommitted
+    ) {
+        return Ok(LinuxHostStartAction::Proceed);
+    }
+    let journal = state
+        .journal
+        .ok_or("Linux migration journal is unreadable; refusing to start half-migrated host")?
+        .journal;
+    if !matches!(journal.from_mode, HostOwnerMode::SeparateLinuxOwners)
+        && journal.to_mode != HostOwnerMode::SeparateLinuxOwners
+    {
+        return Err("active migration journal does not belong to the Linux service manager".into());
+    }
+    if ops.current_in_managed_service_cgroup() {
+        let migration_id = journal.migration_id;
+        drop(lease);
+        ops.spawn_out_of_cgroup_recovery(paths, &migration_id)?;
+    } else {
+        migration::recover_interrupted_with(paths, &lease, ops)?;
+    }
+    Ok(LinuxHostStartAction::ConvergedToBaseline)
+}
+
+pub(super) struct CutoverGuardianHandle {
+    write_end: Option<File>,
+    child: Option<std::process::Child>,
+}
+
+impl CutoverGuardianHandle {
+    pub(super) fn noop() -> Self {
+        Self {
+            write_end: None,
+            child: None,
+        }
+    }
+
+    pub(super) fn disarm_and_reap(mut self) {
+        self.write_end.take();
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) trait LinuxServiceOps {
+    fn systemctl(&self, args: &[&str]) -> Result<(), String>;
+    fn unit_owner(&self, paths: &LinuxPaths, link: bool) -> Result<(Option<u32>, bool), String>;
+    fn owner_pid(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        link: bool,
+    ) -> Result<Option<u32>, String>;
+    fn stop_owner(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        link: bool,
+    ) -> Result<(), String>;
+    fn start_owner(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        link: bool,
+    ) -> Result<(), String>;
+    fn wait_for_health(&self, paths: &LinuxPaths) -> Result<(), String>;
+    fn wait_for_unit_active(&self, unit: &str, budget: Duration) -> Result<(), String>;
+    fn verified_host(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        generation: &str,
+    ) -> Option<Value>;
+    fn wait_for_host(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        generation: &str,
+        link_required: bool,
+    ) -> Result<(), String>;
+    fn prove_external_link_absent(&self, paths: &LinuxPaths) -> Result<(), String>;
+    fn arm_cutover_guardian(
+        &self,
+        paths: &LinuxPaths,
+        migration_id: &str,
+    ) -> Result<CutoverGuardianHandle, String>;
+    fn current_in_managed_service_cgroup(&self) -> bool;
+    fn spawn_out_of_cgroup_recovery(
+        &self,
+        paths: &LinuxPaths,
+        migration_id: &str,
+    ) -> Result<(), String>;
+    #[cfg(test)]
+    fn simulated_crash(&self) -> bool {
+        false
+    }
+}
+
+pub(super) struct RealLinuxServiceOps;
+
+impl LinuxServiceOps for RealLinuxServiceOps {
+    fn systemctl(&self, args: &[&str]) -> Result<(), String> {
+        systemctl(args)
+    }
+
+    fn unit_owner(&self, paths: &LinuxPaths, link: bool) -> Result<(Option<u32>, bool), String> {
+        unit_owner(paths, link)
+    }
+
+    fn owner_pid(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        link: bool,
+    ) -> Result<Option<u32>, String> {
+        owner_pid(paths, backend, link)
+    }
+
+    fn stop_owner(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        link: bool,
+    ) -> Result<(), String> {
+        stop_owner(paths, backend, link)
+    }
+
+    fn start_owner(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        link: bool,
+    ) -> Result<(), String> {
+        start_owner(paths, backend, link)
+    }
+
+    fn wait_for_health(&self, paths: &LinuxPaths) -> Result<(), String> {
+        wait_for_health(paths)
+    }
+
+    fn wait_for_unit_active(&self, unit: &str, budget: Duration) -> Result<(), String> {
+        wait_for_unit_active(unit, budget)
+    }
+
+    fn verified_host(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        generation: &str,
+    ) -> Option<Value> {
+        verified_host(paths, backend, generation)
+    }
+
+    fn wait_for_host(
+        &self,
+        paths: &LinuxPaths,
+        backend: LinuxBackend,
+        generation: &str,
+        link_required: bool,
+    ) -> Result<(), String> {
+        wait_for_host(paths, backend, generation, link_required)
+    }
+
+    fn prove_external_link_absent(&self, paths: &LinuxPaths) -> Result<(), String> {
+        prove_external_link_absent(paths)
+    }
+
+    fn arm_cutover_guardian(
+        &self,
+        _paths: &LinuxPaths,
+        migration_id: &str,
+    ) -> Result<CutoverGuardianHandle, String> {
+        #[cfg(not(test))]
+        {
+            arm_real_cutover_guardian(migration_id)
+        }
+        #[cfg(test)]
+        {
+            let _ = migration_id;
+            Ok(CutoverGuardianHandle::noop())
+        }
+    }
+
+    fn current_in_managed_service_cgroup(&self) -> bool {
+        current_process_in_managed_service_cgroup()
+    }
+
+    fn spawn_out_of_cgroup_recovery(
+        &self,
+        _paths: &LinuxPaths,
+        migration_id: &str,
+    ) -> Result<(), String> {
+        spawn_real_out_of_cgroup_recovery(migration_id)
+    }
+}
 
 fn detect_wsl_environment(
     distro_name: Option<&str>,
@@ -77,7 +656,7 @@ fn unsupported_wsl_status_value() -> Value {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinuxBackend {
+pub(super) enum LinuxBackend {
     SystemdUser,
     DetachedProcess,
 }
@@ -92,7 +671,7 @@ impl LinuxBackend {
 }
 
 #[derive(Debug, Clone)]
-struct LinuxPaths {
+pub(super) struct LinuxPaths {
     home: PathBuf,
     config_dir: PathBuf,
     runtime_root: PathBuf,
@@ -158,11 +737,13 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
                 return Err("service install --adopt-node is only supported on macOS".to_owned());
             }
             ensure_supported_linux_workstation("service install")?;
+            escape_managed_service_cgroup_if_needed("service install")?;
             install()?;
         }
         ServiceCommand::Status => print_json(&status_value()?)?,
         ServiceCommand::Start => {
             ensure_supported_linux_workstation("service start")?;
+            escape_managed_service_cgroup_if_needed("service start")?;
             let paths = LinuxPaths::discover()?;
             let _lease = control_lease(&paths)?;
             let layout = installed_layout(&paths)?;
@@ -182,6 +763,7 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
             print_json(&status_value()?)?;
         }
         ServiceCommand::Stop => {
+            escape_managed_service_cgroup_if_needed("service stop")?;
             let paths = LinuxPaths::discover()?;
             let _lease = control_lease(&paths)?;
             let backend = backend_for_control(&paths)?;
@@ -191,6 +773,7 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
         }
         ServiceCommand::Restart => {
             ensure_supported_linux_workstation("service restart")?;
+            escape_managed_service_cgroup_if_needed("service restart")?;
             let paths = LinuxPaths::discover()?;
             let _lease = control_lease(&paths)?;
             let backend = backend_for_control(&paths)?;
@@ -213,21 +796,30 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
             }
             print_json(&status_value()?)?;
         }
-        ServiceCommand::Uninstall => uninstall()?,
+        ServiceCommand::Uninstall => {
+            escape_managed_service_cgroup_if_needed("service uninstall")?;
+            uninstall()?;
+        }
         ServiceCommand::Rollback => {
             ensure_supported_linux_workstation("service rollback")?;
+            escape_managed_service_cgroup_if_needed("service rollback")?;
             rollback()?;
         }
         #[cfg(target_os = "linux")]
         ServiceCommand::RestoreSplit => {
             ensure_supported_linux_workstation("service rollback --restore-split")?;
+            escape_managed_service_cgroup_if_needed("service rollback --restore-split")?;
             let paths = LinuxPaths::discover()?;
             let lease = control_lease(&paths)?;
             migration::reverse(&paths, &lease)?;
             print_json(&status_value()?)?;
         }
-        ServiceCommand::Guardian { .. } => {
-            return Err("service guardian is a macOS launchd recovery primitive".to_owned());
+        ServiceCommand::Guardian {
+            transaction_id,
+            parent_pid,
+        } => {
+            let paths = LinuxPaths::discover()?;
+            run_cutover_guardian(&paths, &transaction_id, parent_pid)?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -435,6 +1027,8 @@ fn linux_link_status_from_evidence(
 }
 
 pub fn ensure_link_installed() -> Result<(), String> {
+    ensure_supported_linux_workstation("Link activation")?;
+    escape_managed_service_cgroup_if_needed("link install")?;
     let paths = LinuxPaths::discover()?;
     let _lease = control_lease(&paths)?;
     if installed_layout(&paths)? == ServiceLayout::SingleHostV1 {
@@ -515,6 +1109,7 @@ fn require_link_enrollment(config: &Config) -> Result<(), String> {
 
 pub fn reconcile_link() -> Result<(), String> {
     ensure_supported_linux_workstation("Link reconcile")?;
+    escape_managed_service_cgroup_if_needed("link reconcile")?;
     let paths = LinuxPaths::discover()?;
     let _lease = control_lease(&paths)?;
     reconcile_link_inner(&paths)
@@ -570,6 +1165,7 @@ fn install() -> Result<(), String> {
 /// an explicit (pinned) payload path that is never executed as orchestrator.
 pub(crate) fn install_from_payload(payload: &Path) -> Result<ExitCode, String> {
     ensure_supported_linux_workstation("service install")?;
+    escape_managed_service_cgroup_if_needed("service install")?;
     install_from(payload)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -1245,6 +1841,9 @@ fn stop_managed_process(path: &Path, kind: &str) -> Result<(), String> {
     let Some((pid, start_time)) = read_process_record(path, kind)? else {
         return Ok(());
     };
+    if pid == std::process::id() {
+        return remove_regular_if_exists(path);
+    }
     if !process_alive_checked(pid, start_time)? {
         remove_regular_if_exists(path)?;
         return Ok(());
@@ -1573,9 +2172,18 @@ fn stop_owner(paths: &LinuxPaths, backend: LinuxBackend, link: bool) -> Result<(
     };
     match backend {
         LinuxBackend::SystemdUser => {
-            let pid = owner_pid(paths, backend, link)?
-                .map(|pid| process_start_time(pid).map(|start| (pid, start)))
-                .transpose()?;
+            let pid = match owner_pid(paths, backend, link) {
+                Ok(pid) => pid
+                    .map(|pid| process_start_time(pid).map(|start| (pid, start)))
+                    .transpose()?,
+                Err(error)
+                    if error.contains("Some(\"activating\")")
+                        || error.contains("Some(\"deactivating\")") =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             if migration::read_artifact(if link {
                 &paths.link_unit
             } else {
@@ -2252,6 +2860,127 @@ mod tests {
         stop_managed_process(&record, "test").unwrap();
         let _ = child.wait();
         assert!(!record.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgroup_parser_detects_only_managed_service_or_link_units() {
+        assert!(cgroup_membership_contains_managed_service(
+            "0::/user.slice/user-0.slice/user@0.service/app.slice/herdr-mcp.service\n"
+        ));
+        assert!(cgroup_membership_contains_managed_service(
+            "0::/user.slice/user-0.slice/user@0.service/app.slice/herdr-mcp.service/worker\n"
+        ));
+        assert!(cgroup_membership_contains_managed_service(
+            "0::/user.slice/user-0.slice/user@0.service/app.slice/herdr-mcp-link.service\n"
+        ));
+        assert!(cgroup_membership_contains_managed_service(
+            "1:name=systemd:/user.slice/user-0.slice/user@0.service/app.slice/herdr-mcp.service\n"
+        ));
+
+        assert!(!cgroup_membership_contains_managed_service(
+            "0::/user.slice/user-0.slice/session-58.scope\n"
+        ));
+        assert!(!cgroup_membership_contains_managed_service(
+            "0::/user.slice/user-0.slice/user@0.service/app.slice/run-r1234.scope\n"
+        ));
+        assert!(!cgroup_membership_contains_managed_service(
+            "0::/user.slice/user-0.slice/user@0.service/app.slice/herdr-mcp.service-other\n"
+        ));
+    }
+
+    #[test]
+    fn cgroup_escape_requires_service_cgroup_and_refuses_recursion() {
+        assert!(!escape_managed_service_cgroup_for("service install", false, false).unwrap());
+        assert!(!escape_managed_service_cgroup_for("service install", false, true).unwrap());
+        assert!(escape_managed_service_cgroup_for("service install", true, false).unwrap());
+        let err = escape_managed_service_cgroup_for("service install", true, true).unwrap_err();
+        assert!(
+            err.contains("refusing recursive systemd cgroup escape"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn systemd_run_scope_command_sets_escape_marker_and_scope_flags() {
+        let command = build_systemd_run_scope_command(
+            Path::new("/usr/local/bin/herdr-mcp"),
+            &[
+                std::ffi::OsString::from("service"),
+                std::ffi::OsString::from("install"),
+            ],
+            "Herdr MCP detached service operation",
+        );
+        assert_eq!(command.get_program(), "systemd-run");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--description=Herdr MCP detached service operation",
+                "--",
+                "/usr/local/bin/herdr-mcp",
+                "service",
+                "install",
+            ]
+        );
+        let escaped = command
+            .get_envs()
+            .find(|(key, _)| *key == CGROUP_ESCAPED_ENV)
+            .and_then(|(_, val)| val)
+            .and_then(|val| val.to_str());
+        assert_eq!(escaped, Some("1"));
+    }
+
+    #[test]
+    fn guardian_pipe_eof_unblocks_promptly_when_writer_closes() {
+        let mut fds = [0_i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_file = unsafe { File::from_raw_fd(fds[0]) };
+        let write_file = unsafe { File::from_raw_fd(fds[1]) };
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(write_file);
+        });
+        let started = Instant::now();
+        wait_for_pipe_eof(read_file.as_raw_fd()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn spawn_guardian_with_pipe_keeps_child_waiting_until_disarm_eof() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "herdr-linux-guardian-pipe-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("eof.marker");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "cat <&3 >/dev/null; printf eof > \"$MARKER\""])
+            .env("MARKER", &marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let handle = spawn_guardian_with_pipe(&mut command).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !marker.exists(),
+            "guardian child must remain blocked while parent pipe write-end is open"
+        );
+        handle.disarm_and_reap();
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "eof");
         let _ = fs::remove_dir_all(&dir);
     }
 }
