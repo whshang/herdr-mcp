@@ -234,10 +234,22 @@ fn start_with_mode_and_topology(
         Err(error) => return error,
     };
     let rendered = invocation.rendered();
+    let managed_host_tcc = crate::tcc_auth::is_managed_host_tcc_active();
     let protected_root =
         crate::macos_permissions::project_path_needs_protected_transport(Path::new(root));
-    if protected_root && (client.is_none() || crate::tcc_broker::in_process_readonly_enabled()) {
-        return protected_start_error_for_backend(backend, Path::new(root), &rendered);
+    if protected_root {
+        if managed_host_tcc {
+            if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                "herdr_exec_start",
+                None,
+                Path::new(root),
+                &rendered,
+            ) {
+                return refusal;
+            }
+        } else if client.is_none() {
+            return protected_start_error_for_backend(backend, Path::new(root), &rendered);
+        }
     }
     let derived_topology;
     let topology = match topology_override {
@@ -247,7 +259,7 @@ fn start_with_mode_and_topology(
             &derived_topology
         }
     };
-    let managed = match if protected_root {
+    let managed = match if protected_root && !managed_host_tcc {
         fs_security::validate_exact_validated_root_with_topology(topology, root)
     } else {
         fs_security::validate_existing_validated_with_topology(topology, root)
@@ -255,7 +267,7 @@ fn start_with_mode_and_topology(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if !protected_root {
+    if !protected_root || managed_host_tcc {
         if !managed.real.is_dir() {
             return json!({"ok": false, "reason": "not_a_directory", "root": managed.resolved.to_string_lossy()});
         }
@@ -268,11 +280,22 @@ fn start_with_mode_and_topology(
                 "project_root": managed.root.to_string_lossy(),
             });
         }
-        if (client.is_none() || crate::tcc_broker::in_process_readonly_enabled())
+        if (client.is_none() || managed_host_tcc)
             && (crate::macos_permissions::project_path_needs_protected_transport(&managed.real)
                 || crate::macos_permissions::project_path_needs_protected_transport(&managed.root))
         {
-            return protected_start_error_for_backend(backend, &managed.root, &rendered);
+            if managed_host_tcc {
+                if let Err(refusal) = crate::tcc_auth::verify_managed_host_protected_root_exec(
+                    "herdr_exec_start",
+                    None,
+                    &managed.root,
+                    &rendered,
+                ) {
+                    return refusal;
+                }
+            } else {
+                return protected_start_error_for_backend(backend, &managed.root, &rendered);
+            }
         }
     }
     let working =
@@ -283,13 +306,10 @@ fn start_with_mode_and_topology(
     let workspace_id = projects::workspaces_for_root(topology, &managed.root)
         .into_iter()
         .next();
-    let mut result = if protected_root {
+    let mut result = if protected_root && !managed_host_tcc {
         let Some(client) = client else {
             return protected_start_error_for_backend(backend, &managed.root, &rendered);
         };
-        if crate::tcc_broker::in_process_readonly_enabled() {
-            return single_host_protected_root_start_error(&managed.root, &rendered);
-        }
         let Some(workspace_id) = workspace_id.as_deref() else {
             return json!({
                 "ok": false,

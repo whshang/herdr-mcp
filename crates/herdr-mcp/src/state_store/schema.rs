@@ -597,8 +597,165 @@ pub(super) const MIGRATIONS: &[&str] = &[
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Contention budget shared by every step of one store open.
+///
+/// A peer that holds the write lock across its whole bootstrap (cold WAL fsync,
+/// on-access antivirus scan on Windows) can outlast this connection's
+/// `busy_timeout`, so the open retries. The budget is one wall-clock deadline
+/// for the entire open — WAL switch, migrations and the auxiliary schema chain —
+/// checked before every attempt, with SQLite's own wait capped to the time left
+/// (and to zero for the multi-statement schema attempt), so a stuck lock cannot
+/// be waited on twice as long as it is meant to, nor outlast the deadline. It
+/// bounds lock contention, not filesystem or scheduler latency.
+///
+/// 3× `BUSY_TIMEOUT_MS` leaves room for a few peers to take their whole
+/// bootstrap while a waiter keeps retrying, without turning a genuinely held
+/// store into a half-minute stall.
+pub(super) const FIRST_OPEN_BUSY_BUDGET_MS: u64 = BUSY_TIMEOUT_MS as u64 * 3;
+/// Pause between two attempts inside the budget; clamped to the time left.
+pub(super) const FIRST_OPEN_BUSY_RETRY_MS: u64 = 25;
+
+pub(super) fn first_open_deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_millis(FIRST_OPEN_BUSY_BUDGET_MS)
+}
+
+/// Failure of one first-open attempt, classified where the SQLite error code is
+/// still available, so the retry decision never depends on error text.
+#[derive(Debug)]
+pub(super) enum FirstOpenFailure {
+    /// `SQLITE_BUSY` / `SQLITE_LOCKED` from a concurrent peer: retryable.
+    Busy(String),
+    /// Permanent (invalid `schema_version`, IO error, ...): surface at once.
+    Fatal(String),
+}
+
+impl FirstOpenFailure {
+    /// Classify a raw SQLite error; only the busy/locked codes are retryable.
+    pub(super) fn from_sqlite(context: &str, error: rusqlite::Error) -> Self {
+        let busy = matches!(
+            error,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if matches!(
+                    inner.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        );
+        let message = format!("{context}: {error}");
+        if busy {
+            Self::Busy(message)
+        } else {
+            Self::Fatal(message)
+        }
+    }
+}
+
+impl From<String> for FirstOpenFailure {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+impl std::fmt::Display for FirstOpenFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(message) | Self::Fatal(message) => formatter.write_str(message),
+        }
+    }
+}
+
+/// Per-attempt observation of the first-open retry loop. Tests use it to drive a
+/// lock holder from the real observation instead of a wall-clock sleep.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum FirstOpenEvent {
+    Attempt,
+    Busy,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIRST_OPEN_EVENTS: std::cell::RefCell<
+        Option<std::sync::mpsc::Sender<FirstOpenEvent>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn watch_first_open_events(events: Option<std::sync::mpsc::Sender<FirstOpenEvent>>) {
+    FIRST_OPEN_EVENTS.with(|slot| *slot.borrow_mut() = events);
+}
+
+#[cfg(test)]
+fn notify_first_open(event: FirstOpenEvent) {
+    FIRST_OPEN_EVENTS.with(|slot| {
+        if let Some(events) = slot.borrow().as_ref() {
+            let _ = events.send(event);
+        }
+    });
+}
+
+/// Run one idempotent first-open step under the shared contention budget.
+///
+/// `attempt_timeout` is what one attempt may spend inside SQLite: the WAL pragma
+/// is a single statement and keeps the connection's `busy_timeout`, while the
+/// multi-statement schema chain uses zero and is paced by the outer loop (a
+/// per-statement wait would let every statement in the chain spend the budget
+/// again).
+pub(super) fn retry_first_open_step<T>(
+    conn: &mut Connection,
+    deadline: std::time::Instant,
+    attempt_timeout: std::time::Duration,
+    mut attempt: impl FnMut(&mut Connection) -> Result<T, FirstOpenFailure>,
+) -> Result<T, String> {
+    let mut last_lock = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(match last_lock {
+                Some(error) => format!(
+                    "first open did not converge within its {FIRST_OPEN_BUSY_BUDGET_MS} ms \
+                     contention budget: {error}"
+                ),
+                None => format!(
+                    "first open did not converge within its {FIRST_OPEN_BUSY_BUDGET_MS} ms \
+                     contention budget"
+                ),
+            });
+        }
+        conn.busy_timeout(attempt_timeout.min(remaining))
+            .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
+        #[cfg(test)]
+        notify_first_open(FirstOpenEvent::Attempt);
+        match attempt(conn) {
+            Ok(value) => return Ok(value),
+            Err(FirstOpenFailure::Fatal(message)) => return Err(message),
+            Err(FirstOpenFailure::Busy(message)) => {
+                #[cfg(test)]
+                notify_first_open(FirstOpenEvent::Busy);
+                last_lock = Some(message);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(
+                    remaining.min(std::time::Duration::from_millis(FIRST_OPEN_BUSY_RETRY_MS)),
+                );
+            }
+        }
+    }
+}
+
+/// Open a connection with a fresh first-open budget. Production opens go through
+/// [`open_connection_until`] so the WAL switch shares the store's deadline; this
+/// wrapper is used by the test fixtures.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, String> {
-    let conn = match path {
+    open_connection_until(path, first_open_deadline())
+}
+
+/// Open a connection and, for an on-disk store, switch it to WAL inside the
+/// caller's first-open budget.
+pub(super) fn open_connection_until(
+    path: Option<&Path>,
+    deadline: std::time::Instant,
+) -> Result<Connection, String> {
+    let mut conn = match path {
         Some(path) => Connection::open(path)
             .map_err(|error| format!("cannot open state store {}: {error}", path.display()))?,
         None => Connection::open_in_memory()
@@ -606,7 +763,8 @@ pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, String>
     };
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| format!("cannot enable foreign_keys: {error}"))?;
-    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+    let busy_timeout = std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+    conn.busy_timeout(busy_timeout)
         .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
     // WAL only for on-disk DBs; in-memory journals are inherently "memory".
     if path.is_some() {
@@ -614,38 +772,23 @@ pub(super) fn open_connection(path: Option<&Path>) -> Result<Connection, String>
         // busy handler does not retry through `PRAGMA journal_mode`, so a
         // concurrent first-open of the same fresh store can still return
         // `database is locked` despite the busy_timeout above. Retry the
-        // pragma within the busy-timeout budget; once any peer has committed
+        // pragma within the first-open budget; once any peer has committed
         // the transition the pragma is a no-op and converges immediately.
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
-        loop {
-            match conn.pragma_update(None, "journal_mode", "WAL") {
-                Ok(()) => break,
-                Err(error) => {
-                    let locked = matches!(
-                        error,
-                        rusqlite::Error::SqliteFailure(
-                            rusqlite::ffi::Error {
-                                code: rusqlite::ErrorCode::DatabaseBusy,
-                                ..
-                            },
-                            _
-                        )
-                    );
-                    if !locked || std::time::Instant::now() >= deadline {
-                        return Err(format!("cannot enable WAL: {error}"));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-            }
-        }
+        retry_first_open_step(&mut conn, deadline, busy_timeout, |conn| {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(|error| FirstOpenFailure::from_sqlite("cannot enable WAL", error))
+        })?;
+        // The attempts above may have shrunk the wait to the remaining budget;
+        // statements after the open keep the normal busy timeout.
+        conn.busy_timeout(busy_timeout)
+            .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
     }
     Ok(conn)
 }
 
 /// Ensure the `meta` key/value table exists, then run pending migrations and
 /// bump `schema_version`. Version higher than our maximum fails closed.
-pub(super) fn migrate(conn: &mut Connection) -> Result<(), String> {
+pub(super) fn migrate(conn: &mut Connection) -> Result<(), FirstOpenFailure> {
     migrate_to(conn, SCHEMA_VERSION, MIGRATIONS)
 }
 
@@ -784,19 +927,19 @@ pub(super) fn migrate_to(
     conn: &mut Connection,
     target: i64,
     migrations: &[&str],
-) -> Result<(), String> {
+) -> Result<(), FirstOpenFailure> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )
-    .map_err(|error| format!("cannot bootstrap meta table: {error}"))?;
+    .map_err(|error| FirstOpenFailure::from_sqlite("cannot bootstrap meta table", error))?;
 
     let current = i64_schema_version(conn)?;
     if current > target {
-        return Err(format!(
+        return Err(FirstOpenFailure::Fatal(format!(
             "state store schema version {current} is newer than this binary supports \
              ({target}); refusing to run (fail-closed, no silent downgrade); rollback \
              requires a schema-{target} database backup or a schema-{current}-capable binary"
-        ));
+        )));
     }
 
     for (index, migration) in migrations.iter().enumerate() {
@@ -811,42 +954,56 @@ pub(super) fn migrate_to(
         // waited makes this transaction a no-op, not a duplicate-column error.
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| format!("cannot begin migration transaction: {error}"))?;
+            .map_err(|error| {
+                FirstOpenFailure::from_sqlite("cannot begin migration transaction", error)
+            })?;
         let in_tx = i64_schema_version(&tx)?;
         if in_tx >= version {
-            tx.commit()
-                .map_err(|error| format!("cannot finish migration v{version} check: {error}"))?;
+            tx.commit().map_err(|error| {
+                FirstOpenFailure::from_sqlite(
+                    &format!("cannot finish migration v{version} check"),
+                    error,
+                )
+            })?;
             continue;
         }
-        tx.execute_batch(migration)
-            .map_err(|error| format!("migration v{version} failed: {error}"))?;
+        tx.execute_batch(migration).map_err(|error| {
+            FirstOpenFailure::from_sqlite(&format!("migration v{version} failed"), error)
+        })?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![META_SCHEMA_VERSION, version.to_string()],
         )
-        .map_err(|error| format!("cannot record schema version {version}: {error}"))?;
-        tx.commit()
-            .map_err(|error| format!("cannot commit migration v{version}: {error}"))?;
+        .map_err(|error| {
+            FirstOpenFailure::from_sqlite(&format!("cannot record schema version {version}"), error)
+        })?;
+        tx.commit().map_err(|error| {
+            FirstOpenFailure::from_sqlite(&format!("cannot commit migration v{version}"), error)
+        })?;
     }
     Ok(())
 }
 
-pub(super) fn i64_schema_version(conn: &Connection) -> Result<i64, String> {
+pub(super) fn i64_schema_version(conn: &Connection) -> Result<i64, FirstOpenFailure> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT value FROM meta WHERE key = '{META_SCHEMA_VERSION}'"
         ))
-        .map_err(|error| format!("cannot prepare meta read: {error}"))?;
+        .map_err(|error| FirstOpenFailure::from_sqlite("cannot prepare meta read", error))?;
     let version = stmt
         .query_row([], |row| row.get::<_, String>(0))
         .optional()
-        .map_err(|error| format!("cannot read meta schema_version: {error}"))?;
+        .map_err(|error| FirstOpenFailure::from_sqlite("cannot read meta schema_version", error))?;
     match version {
         None => Ok(0),
-        Some(value) => value
-            .parse::<i64>()
-            .map_err(|_| format!("invalid meta schema_version {value:?}; refusing to migrate")),
+        // A stored value — whatever its text, including "database is locked" —
+        // that is not a version number is permanent damage, never a lock.
+        Some(value) => value.parse::<i64>().map_err(|_| {
+            FirstOpenFailure::Fatal(format!(
+                "invalid meta schema_version {value:?}; refusing to migrate"
+            ))
+        }),
     }
 }
 

@@ -31,7 +31,7 @@ use crate::link::telemetry as link_telemetry;
 use crate::mcp_http::{self, PreparedCandidateServer};
 use crate::paths::RuntimePaths;
 use crate::runtime_adapter::{RuntimeBackend, RuntimeBackendSelection};
-use crate::single_host::SubsystemHealthState;
+use crate::single_host::{SubsystemHealthState, TccAuthorizationState};
 use crate::tcc_broker::{self, InProcessTccGuard};
 use futures_util::FutureExt as _;
 use serde_json::{Value, json};
@@ -237,6 +237,7 @@ pub(crate) struct HostRuntimeStatus {
     pub(crate) mcp: McpTaskStatus,
     pub(crate) link: LinkTaskStatus,
     pub(crate) supervisor: SupervisorTaskStatus,
+    pub(crate) tcc: Option<Arc<crate::tcc_auth::HostTccController>>,
 }
 
 /// Layout declared by the managed service plist that launched this process.
@@ -301,6 +302,7 @@ impl HostRuntimeStatus {
                 crash_loop: false,
                 reason: Some("supervisor_starting".to_owned()),
             },
+            tcc: None,
         }
     }
 
@@ -308,6 +310,43 @@ impl HostRuntimeStatus {
         let (tcc_requests_total, tcc_requests_denied) = tcc_broker::in_process_tcc_stats();
         let tcc_active = tcc_broker::in_process_readonly_enabled();
         let mode = host_health_mode(managed_service_layout());
+        let tcc_snapshot = self.tcc.as_ref().map(|controller| controller.snapshot());
+        let (tcc_state, protected_exec_refused, tcc_reason) = match tcc_snapshot.as_ref() {
+            Some(snapshot)
+                if snapshot.authorization_state == TccAuthorizationState::Granted
+                    && snapshot.ready =>
+            {
+                (SubsystemHealthState::Ready, false, None)
+            }
+            Some(snapshot) if snapshot.authorization_state.requires_authorization() => (
+                SubsystemHealthState::Degraded,
+                true,
+                snapshot
+                    .reason
+                    .clone()
+                    .or_else(|| Some("tcc_authorization_required".to_owned())),
+            ),
+            Some(snapshot) => (
+                SubsystemHealthState::Unknown,
+                true,
+                snapshot.reason.clone().or_else(|| {
+                    if tcc_active {
+                        Some("in_process_readonly_active_tcc_unverified".to_owned())
+                    } else {
+                        Some("in_process_readonly_inactive".to_owned())
+                    }
+                }),
+            ),
+            None => (
+                SubsystemHealthState::Unknown,
+                true,
+                if tcc_active {
+                    Some("in_process_readonly_active_tcc_unverified".to_owned())
+                } else {
+                    Some("in_process_readonly_inactive".to_owned())
+                },
+            ),
+        };
         json!({
             "schema_version": HOST_HEALTH_SCHEMA_VERSION,
             "pid": self.pid,
@@ -347,18 +386,18 @@ impl HostRuntimeStatus {
                     "reason": self.supervisor.reason,
                 },
                 "tcc": {
-                    "state": SubsystemHealthState::Unknown,
-                    "mode": "in_process_readonly",
+                    "state": tcc_state,
+                    "mode": if protected_exec_refused {
+                        "in_process_readonly"
+                    } else {
+                        "managed_host"
+                    },
                     "running": tcc_active,
                     "allowed_ops": tcc_broker::IN_PROCESS_READONLY_OPS,
-                    "protected_exec_refused": true,
+                    "protected_exec_refused": protected_exec_refused,
                     "requests_total": tcc_requests_total,
                     "requests_denied": tcc_requests_denied,
-                    "reason": if tcc_active {
-                        Some("in_process_readonly_active_tcc_unverified")
-                    } else {
-                        Some("in_process_readonly_inactive")
-                    },
+                    "reason": tcc_reason,
                 },
             }
         })
@@ -643,6 +682,18 @@ where
     let host_generation = std::env::current_exe()
         .map(|executable| crate::link::daemon::managed_host_generation(&executable))
         .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
+    let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
+        &RuntimePaths::discover()?,
+        &host_generation,
+    ));
+    let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
+    update_status(&host_status, |status| {
+        status.tcc = Some(host_tcc.clone());
+    });
+    let initial_tcc_probe = tokio::task::spawn_blocking({
+        let controller = host_tcc.clone();
+        move || controller.verify_now()
+    });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx_for_task = shutdown_tx.clone();
@@ -870,6 +921,7 @@ where
         }
     };
 
+    let _ = initial_tcc_probe.await;
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
     let _ = shutdown_tx.send(true);
     shutdown_task.abort();
@@ -880,12 +932,13 @@ where
     }
 
     // Ordered shutdown (P1-design §1): stop Link first (releasing LinkOwnerLock),
-    // drop in-process TCC guard, then stop Supervisor and wait bounded drain windows.
+    // drop host TCC guards, then stop Supervisor and wait bounded drain windows.
     let _ = link_stop_tx.send(true);
     if let Some(task) = link_task {
         await_bounded_task("link", task, LINK_SHUTDOWN_DRAIN).await;
     }
 
+    drop(host_tcc_guard);
     drop(tcc_guard);
 
     let _ = supervisor_stop_tx.send(true);
@@ -1995,7 +2048,7 @@ pub(crate) mod tests {
             assert_eq!(exec_refusal["ok"], false);
             assert_eq!(
                 exec_refusal["code"],
-                "single_host_protected_root_exec_refused"
+                "protected_root_authorization_required"
             );
             assert_eq!(exec_refusal["delivery_state"], "not_delivered");
 
@@ -2011,7 +2064,7 @@ pub(crate) mod tests {
             assert_eq!(start_refusal["ok"], false);
             assert_eq!(
                 start_refusal["code"],
-                "single_host_protected_root_exec_refused"
+                "protected_root_authorization_required"
             );
             assert_eq!(start_refusal["delivery_state"], "not_delivered");
         }
@@ -2074,7 +2127,11 @@ pub(crate) mod tests {
         // Fail-closed: unprobed TCC never reports Granted/Ready.
         assert_eq!(
             state.tcc.authorization_state,
-            TccAuthorizationState::Unknown
+            if cfg!(target_os = "macos") {
+                TccAuthorizationState::Unknown
+            } else {
+                TccAuthorizationState::NotApplicable
+            }
         );
         assert_eq!(state.subsystems.tcc.state, SubsystemHealthState::Unknown);
 
