@@ -515,6 +515,8 @@ impl OwnerRig {
             business_admitted: phase == BridgeTxPhase::OwnerConfirmed,
             handoff_completed: false,
             handoff_observed_owner_pid: None,
+            handoff_observed_owner_pids: Vec::new(),
+            handoff_source_owner_exit_proven: false,
             handoff_observed_owner_start_sec: None,
             handoff_observed_owner_start_usec: None,
             handoff_retry_reason: None,

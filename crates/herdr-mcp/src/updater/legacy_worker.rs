@@ -24,8 +24,8 @@ use crate::{
     service_manager::{self, ServiceLayout, ServiceMutationLease},
     state_store::{GenerationTransitionRecord, StateStore},
     updater_store::{
-        BRIDGE_CLAIM_DETAIL_PREFIX, FileObjectIdentity, FinishBridgeInstallOutcome,
-        UpdateJobRecord, UpdateJobSnapshot, UpdateStore,
+        BRIDGE_CHOSEN_DETAIL_PREFIX, BRIDGE_CLAIM_DETAIL_PREFIX, FileObjectIdentity,
+        FinishBridgeInstallOutcome, UpdateJobRecord, UpdateJobSnapshot, UpdateStore,
     },
 };
 use plist::Value as PlistValue;
@@ -57,7 +57,9 @@ const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(not(test))]
 const LAUNCHCTL_MAX_BYTES: usize = 64 * 1024;
 const STOCK_DEAD_WORKER_RECOVERY_DETAIL: &str = "previous update worker is no longer running";
-const BRIDGE_CHOSEN_DETAIL_PREFIX: &str = "legacy_bridge_chosen:";
+const HANDOFF_RECOVERY_START_INTERVAL_SECS: u64 = 15;
+const HANDOFF_RECOVERY_MAX_ATTEMPTS: u32 = 20;
+const HANDOFF_RECOVERY_STATE_SCHEMA_VERSION: u64 = 1;
 
 #[cfg(test)]
 pub(super) trait ProofSource {
@@ -107,6 +109,32 @@ pub(super) enum BridgeTxPhase {
     Claimed,
     Chosen,
     OwnerConfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ObservedOwnerIdentity {
+    pub(super) pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) start_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) start_usec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeHandoffRecoveryState {
+    schema_version: u64,
+    job_id: String,
+    label: String,
+    plist_path: String,
+    worker_binary: String,
+    target_sha256: String,
+    max_attempts: u32,
+    attempts: u32,
+    created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_attempt_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +190,10 @@ pub(super) struct BridgeProgramTxJournal {
     pub(super) handoff_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) handoff_observed_owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) handoff_observed_owner_pids: Vec<ObservedOwnerIdentity>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) handoff_source_owner_exit_proven: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) handoff_observed_owner_start_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,10 +346,23 @@ pub(super) fn has_bridge_journal_or_corrupt(paths: &RuntimePaths) -> bool {
     !matches!(read_existing_bridge_journal(&paths.config_dir), Ok(None))
 }
 
+fn journal_has_contradictory_handoff_flags(journal: &BridgeProgramTxJournal) -> bool {
+    journal.handoff_completed
+        && (journal.handoff_restore_reason.is_some()
+            || journal.handoff_retry_reason.is_some()
+            || matches!(
+                journal.phase,
+                BridgeTxPhase::Claiming | BridgeTxPhase::Claimed
+            ))
+}
+
 pub(super) fn has_pending_bridge_handoff_journal(paths: &RuntimePaths) -> Result<bool, String> {
     let Some(journal) = read_existing_bridge_journal(&paths.config_dir)? else {
         return Ok(false);
     };
+    if journal_has_contradictory_handoff_flags(&journal) {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
     Ok(journal.phase == BridgeTxPhase::Chosen
         && !journal.business_admitted
         && !journal.handoff_completed)
@@ -329,6 +374,9 @@ pub(super) fn recover_pending_bridge_handoff_before_release_check(
     let Some(journal) = read_existing_bridge_journal(&paths.config_dir)? else {
         return Ok(None);
     };
+    if journal_has_contradictory_handoff_flags(&journal) {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
     if journal.phase != BridgeTxPhase::Chosen
         || journal.business_admitted
         || journal.handoff_completed
@@ -780,6 +828,8 @@ fn run_declared_bridge(
         business_admitted: false,
         handoff_completed: false,
         handoff_observed_owner_pid: None,
+        handoff_observed_owner_pids: Vec::new(),
+        handoff_source_owner_exit_proven: false,
         handoff_observed_owner_start_sec: None,
         handoff_observed_owner_start_usec: None,
         handoff_retry_reason: None,
@@ -984,7 +1034,7 @@ fn run_declared_bridge(
     {
         std::process::exit(80);
     }
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
+    reconcile_handoff_in_progress_job_row(paths, &final_journal, grant_completion, bridge_version)?;
     #[cfg(test)]
     if let Some(harness) = test_harness
         && harness.exit_after_row_reconcile_before_handoff()
@@ -993,17 +1043,19 @@ fn run_declared_bridge(
     }
 
     // Perform the launchd handoff for the split server job while still holding
-    // `ServiceMutationLease`, then release the lease before exiting 75 so the newly
-    // bootstrapped 1.5 owner can acquire it immediately.
+    // `ServiceMutationLease`, then reconcile `program_chosen_pending_new_owner`
+    // and release the lease before exiting 75 so the newly bootstrapped 1.5 owner
+    // can acquire it immediately.
     record_step("launchd_handoff");
     let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
-    let _final_journal = handoff_launchd_owner(
+    let handoff_journal = handoff_launchd_owner(
         paths,
         &final_journal,
         grant_completion,
         launchd.as_ref(),
         test_harness,
     )?;
+    reconcile_chosen_job_row(paths, &handoff_journal, grant_completion, bridge_version)?;
     drop(lease);
 
     write_bridge_pending_json(&job.job_id, grant_completion)?;
@@ -1078,12 +1130,11 @@ fn chosen_row_already_reconciled(
                 && existing.detail.as_deref() == Some(confirmed_detail.as_str())))
 }
 
-fn reconcile_chosen_job_row(
+fn validate_chosen_reconcile_job_identity(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
-    grant_completion: &str,
     expected_target_version: &str,
-) -> Result<bool, String> {
+) -> Result<(UpdateStore, UpdateJobRecord), String> {
     let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
     else {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
@@ -1093,7 +1144,7 @@ fn reconcile_chosen_job_row(
     }
     let target_platform =
         super::current_target().map_err(|_| "legacy_bridge_refused:incompatible".to_owned())?;
-    let mut store = UpdateStore::open(paths)
+    let store = UpdateStore::open(paths)
         .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
     let existing = store
         .update_job(&journal.job_id)
@@ -1116,7 +1167,40 @@ fn reconcile_chosen_job_row(
     {
         return Err("legacy_bridge_refused:incompatible".to_owned());
     }
-    if chosen_row_already_reconciled(&existing, journal, grant_completion) {
+    Ok((store, existing))
+}
+
+fn handoff_in_progress_row_already_reconciled(
+    existing: &UpdateJobRecord,
+    journal: &BridgeProgramTxJournal,
+    grant_completion: &str,
+) -> bool {
+    let target_detail = bridge_chosen_detail_marker(journal, grant_completion);
+    let confirmed_detail = bridge_chosen_detail_marker(journal, "confirmed");
+    (existing.state == "installing"
+        && (existing.detail.as_deref() == Some(target_detail.as_str())
+            || (grant_completion == "unconfirmed"
+                && existing.detail.as_deref() == Some(confirmed_detail.as_str()))))
+        || (journal.handoff_completed
+            && chosen_row_already_reconciled(existing, journal, grant_completion))
+}
+
+fn reconcile_handoff_in_progress_job_row(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    grant_completion: &str,
+    expected_target_version: &str,
+) -> Result<bool, String> {
+    let (mut store, existing) =
+        validate_chosen_reconcile_job_identity(paths, journal, expected_target_version)?;
+    if store
+        .active_update_job()
+        .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
+        .is_some_and(|active| active.job_id != journal.job_id)
+    {
+        return Ok(false);
+    }
+    if handoff_in_progress_row_already_reconciled(&existing, journal, grant_completion) {
         return Ok(false);
     }
 
@@ -1130,6 +1214,62 @@ fn reconcile_chosen_job_row(
     let eligible = (existing.state == "queued"
         && existing.detail.as_deref() == Some(expected_claim.as_str())
         && existing.worker_pid == Some(journal.claimed_worker_pid))
+        || (matches!(
+            existing.state.as_str(),
+            "installing" | "program_chosen_pending_new_owner"
+        ) && (existing.detail.as_deref() == Some(expected_unconfirmed.as_str())
+            || existing.detail.as_deref() == Some(expected_wait_retry_confirmed.as_str())
+            || existing.detail.as_deref() == Some(expected_wait_retry_unconfirmed.as_str())))
+        || (existing.state == "failed"
+            && existing.detail.as_deref() == Some(STOCK_DEAD_WORKER_RECOVERY_DETAIL)
+            && existing.worker_pid == Some(journal.claimed_worker_pid));
+    if !eligible {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+
+    let target_detail = bridge_chosen_detail_marker(journal, grant_completion);
+    let reconciled = store
+        .reconcile_handoff_in_progress_job_if_unchanged(
+            &existing,
+            &target_detail,
+            super::now_ms_i64(),
+            || Ok(read_existing_bridge_journal(&paths.config_dir)?.as_ref() == Some(journal)),
+        )
+        .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
+    if !reconciled {
+        return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
+    }
+    Ok(true)
+}
+
+fn reconcile_chosen_job_row(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    grant_completion: &str,
+    expected_target_version: &str,
+) -> Result<bool, String> {
+    let (mut store, existing) =
+        validate_chosen_reconcile_job_identity(paths, journal, expected_target_version)?;
+    if chosen_row_already_reconciled(&existing, journal, grant_completion) {
+        return Ok(false);
+    }
+
+    let expected_claim =
+        bridge_claim_detail_marker(journal.epoch, journal.edge_serial, &journal.pair_digest);
+    let expected_confirmed = bridge_chosen_detail_marker(journal, "confirmed");
+    let expected_unconfirmed = bridge_chosen_detail_marker(journal, "unconfirmed");
+    let expected_wait_retry_confirmed =
+        bridge_chosen_wait_retry_detail_marker(journal, "confirmed");
+    let expected_wait_retry_unconfirmed =
+        bridge_chosen_wait_retry_detail_marker(journal, "unconfirmed");
+    let eligible = (existing.state == "installing"
+        && (existing.detail.as_deref() == Some(expected_confirmed.as_str())
+            || existing.detail.as_deref() == Some(expected_unconfirmed.as_str())
+            || existing.detail.as_deref() == Some(expected_wait_retry_confirmed.as_str())
+            || existing.detail.as_deref() == Some(expected_wait_retry_unconfirmed.as_str())))
+        || (existing.state == "queued"
+            && existing.detail.as_deref() == Some(expected_claim.as_str())
+            && existing.worker_pid == Some(journal.claimed_worker_pid))
         || (existing.state == "program_chosen_pending_new_owner"
             && (existing.detail.as_deref() == Some(expected_unconfirmed.as_str())
                 || existing.detail.as_deref() == Some(expected_wait_retry_confirmed.as_str())
@@ -1160,6 +1300,10 @@ fn ensure_no_conflicting_app_tx(config_dir: &Path) -> Result<(), String> {
 
 pub(super) fn is_bridge_claim_detail(detail: Option<&str>) -> bool {
     detail.is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+}
+
+pub(super) fn is_bridge_chosen_detail(detail: Option<&str>) -> bool {
+    detail.is_some_and(|value| value.starts_with(BRIDGE_CHOSEN_DETAIL_PREFIX))
 }
 
 pub(super) fn bridge_claim_detail_marker(
@@ -1202,13 +1346,11 @@ fn validate_journal_base_invariants(
             != journal.handoff_observed_owner_start_usec.is_some()
         || (journal.handoff_observed_owner_start_sec.is_some()
             && journal.handoff_observed_owner_pid.is_none())
-        || (journal.handoff_completed
-            && (journal.handoff_restore_reason.is_some()
-                || journal.handoff_retry_reason.is_some()
-                || matches!(
-                    journal.phase,
-                    BridgeTxPhase::Claiming | BridgeTxPhase::Claimed
-                )))
+        || journal
+            .handoff_observed_owner_pids
+            .iter()
+            .any(|ident| ident.pid == 0 || ident.start_sec.is_some() != ident.start_usec.is_some())
+        || journal_has_contradictory_handoff_flags(journal)
         || ((journal.handoff_restore_reason.is_some() || journal.handoff_retry_reason.is_some())
             && journal.phase != BridgeTxPhase::Chosen)
         || journal.service_label.is_empty()
@@ -1626,7 +1768,7 @@ fn continue_bridge_from_journal(
     {
         std::process::exit(80);
     }
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
+    reconcile_handoff_in_progress_job_row(paths, &final_journal, grant_completion, bridge_version)?;
     #[cfg(test)]
     if let Some(harness) = test_harness
         && harness.exit_after_row_reconcile_before_handoff()
@@ -1642,6 +1784,7 @@ fn continue_bridge_from_journal(
         launchd.as_ref(),
         test_harness,
     )?;
+    reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
     if let Some((j2_now, expected_dead_j2_pid, j2_staged_identity)) = under_lease_j2.as_ref() {
         let supersede_detail = format!(
             "superseded by bridged program choice for {}",
@@ -1793,20 +1936,26 @@ fn handle_chosen_direct_reentry(
             .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
         confirmed
     };
-    reconcile_chosen_job_row(paths, &confirmed, "confirmed", expected_target_version)?;
+    reconcile_handoff_in_progress_job_row(paths, &confirmed, "confirmed", expected_target_version)?;
     #[cfg(test)]
     if let Some(harness) = test_harness {
         harness.record_step("launchd_handoff");
     }
-    handoff_launchd_owner(
+    let handoff_journal = handoff_launchd_owner(
         paths,
         &confirmed,
         "confirmed",
         launchd.as_ref(),
         test_harness,
     )?;
+    reconcile_chosen_job_row(
+        paths,
+        &handoff_journal,
+        "confirmed",
+        expected_target_version,
+    )?;
     drop(lease);
-    write_bridge_pending_json(&confirmed.job_id, "confirmed")?;
+    write_bridge_pending_json(&handoff_journal.job_id, "confirmed")?;
     Ok(ExitCode::from(75))
 }
 
@@ -2336,7 +2485,7 @@ fn converge_j2_onto_chosen_j1(
         }
     };
 
-    reconcile_chosen_job_row(
+    reconcile_handoff_in_progress_job_row(
         paths,
         &final_journal,
         grant_completion,
@@ -2349,6 +2498,12 @@ fn converge_j2_onto_chosen_j1(
         grant_completion,
         launchd.as_ref(),
         test_harness,
+    )?;
+    reconcile_chosen_job_row(
+        paths,
+        &final_journal,
+        grant_completion,
+        expected_target_version,
     )?;
     let supersede_detail = format!(
         "superseded by bridged program choice for {}",
@@ -2806,6 +2961,18 @@ fn ensure_real_regular_file(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot inspect file {}: {error}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(())
+}
+
+fn ensure_executable_regular_file(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect file {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if (meta.mode() & 0o100) == 0 {
+        return Err(format!("{} is not executable", path.display()));
     }
     Ok(())
 }
@@ -3359,13 +3526,39 @@ fn pin_local_split_state_for_resume(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BridgeLaunchdJobState {
     pub(super) loaded: bool,
+    pub(super) running: bool,
     pub(super) pid: Option<libc::pid_t>,
     pub(super) loaded_generation: Option<String>,
 }
 
 pub(super) trait BridgeLaunchdOps: Send + Sync {
     fn inspect_job(&self, label: &str) -> Result<BridgeLaunchdJobState, String>;
-    fn bootout(&self, label: &str) -> Result<(), String>;
+    fn bootout(
+        &self,
+        label: &str,
+        on_observed_pid: &mut dyn FnMut(libc::pid_t) -> Result<(), String>,
+    ) -> Result<(), String>;
+    fn owner_is_live(&self, state: &BridgeLaunchdJobState) -> bool {
+        state.loaded && state.running && state.pid.is_some_and(|pid| pid > 0)
+    }
+    fn wait_owner_live(
+        &self,
+        label: &str,
+        expected_generation: &str,
+    ) -> Result<BridgeLaunchdJobState, String> {
+        let state = self.inspect_job(label)?;
+        if state.loaded
+            && state.loaded_generation.as_deref() == Some(expected_generation)
+            && self.owner_is_live(&state)
+        {
+            Ok(state)
+        } else {
+            Err(format!(
+                "launchd owner for {label} ({expected_generation}) is not loaded and live (loaded={}, running={}, pid={:?}, gen={:?})",
+                state.loaded, state.running, state.pid, state.loaded_generation
+            ))
+        }
+    }
     fn wait_owner_exited(
         &self,
         pid: u32,
@@ -3373,9 +3566,16 @@ pub(super) trait BridgeLaunchdOps: Send + Sync {
         start_usec: Option<u64>,
     ) -> Result<(), String>;
     fn bootstrap(&self, plist: &Path, label: &str) -> Result<(), String>;
+    fn schedule_recovery_worker(&self, _label: &str, _plist_path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn cancel_recovery_worker(&self, _label: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub(super) fn parse_launchd_print_job_state(stdout: &str) -> BridgeLaunchdJobState {
+    let running = stdout.lines().any(|line| line.trim() == "state = running");
     let pid = stdout.lines().find_map(|line| {
         let value = line.trim().strip_prefix("pid = ")?;
         value.parse::<libc::pid_t>().ok().filter(|pid| *pid > 0)
@@ -3386,31 +3586,23 @@ pub(super) fn parse_launchd_print_job_state(stdout: &str) -> BridgeLaunchdJobSta
     );
     BridgeLaunchdJobState {
         loaded: true,
+        running,
         pid,
         loaded_generation,
     }
 }
 
-pub(super) fn is_launchd_print_not_found_detail(detail: &str, label: &str, uid: u32) -> bool {
-    let prefix = format!("Could not find service \"{label}\" in domain for ");
-    let suffix = format!(": {uid}");
-    detail.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with(&prefix) && trimmed.ends_with(&suffix)
-    })
-}
-
-pub(super) fn is_launchd_bootout_not_found_detail(detail: &str, label: &str, uid: u32) -> bool {
-    is_launchd_print_not_found_detail(detail, label, uid)
-        || detail
-            .lines()
-            .any(|line| line.trim() == "Boot-out failed: 3: No such process")
-}
+#[cfg(test)]
+pub(super) use crate::service_lifecycle::{
+    is_launchd_bootout_not_found_detail, is_launchd_print_not_found_detail,
+};
 
 #[cfg(not(test))]
 const LAUNCHD_HANDOFF_BOOTOUT_BUDGET: Duration = Duration::from_secs(10);
 #[cfg(not(test))]
 const LAUNCHD_HANDOFF_ABSENT_BUDGET: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const LAUNCHD_HANDOFF_LIVE_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
 const LAUNCHD_HANDOFF_BOOTSTRAP_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(100),
@@ -3446,9 +3638,10 @@ impl BridgeLaunchdOps for RealBridgeLaunchd {
             String::from_utf8_lossy(&output.stderr).trim(),
             String::from_utf8_lossy(&output.stdout).trim()
         );
-        if is_launchd_print_not_found_detail(&detail, label, uid) {
+        if crate::service_lifecycle::is_launchd_print_not_found_detail(&detail, label, uid) {
             return Ok(BridgeLaunchdJobState {
                 loaded: false,
+                running: false,
                 pid: None,
                 loaded_generation: None,
             });
@@ -3459,8 +3652,48 @@ impl BridgeLaunchdOps for RealBridgeLaunchd {
         ))
     }
 
-    fn bootout(&self, label: &str) -> Result<(), String> {
-        if !self.inspect_job(label)?.loaded {
+    fn owner_is_live(&self, state: &BridgeLaunchdJobState) -> bool {
+        state.loaded
+            && state.running
+            && state
+                .pid
+                .is_some_and(|pid| pid > 0 && platform_observe_macos::observe_pid(pid).is_ok())
+    }
+
+    fn wait_owner_live(
+        &self,
+        label: &str,
+        expected_generation: &str,
+    ) -> Result<BridgeLaunchdJobState, String> {
+        let deadline = Instant::now() + LAUNCHD_HANDOFF_LIVE_BUDGET;
+        loop {
+            let state = self.inspect_job(label)?;
+            if state.loaded
+                && state.loaded_generation.as_deref() == Some(expected_generation)
+                && self.owner_is_live(&state)
+            {
+                return Ok(state);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "launchd owner for {label} ({expected_generation}) did not become live (loaded={}, running={}, pid={:?}, gen={:?})",
+                    state.loaded, state.running, state.pid, state.loaded_generation
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn bootout(
+        &self,
+        label: &str,
+        on_observed_pid: &mut dyn FnMut(libc::pid_t) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let initial = self.inspect_job(label)?;
+        if let Some(pid) = initial.pid {
+            on_observed_pid(pid)?;
+        }
+        if !initial.loaded {
             return Ok(());
         }
         let uid = unsafe { libc::getuid() };
@@ -3479,7 +3712,9 @@ impl BridgeLaunchdOps for RealBridgeLaunchd {
                     String::from_utf8_lossy(&output.stderr).trim(),
                     String::from_utf8_lossy(&output.stdout).trim()
                 );
-                if !is_launchd_bootout_not_found_detail(&detail, label, uid) {
+                if !crate::service_lifecycle::is_launchd_bootout_not_found_detail(
+                    &detail, label, uid,
+                ) {
                     return Err(format!(
                         "launchctl bootout failed for {label}: {}",
                         detail.trim()
@@ -3497,7 +3732,11 @@ impl BridgeLaunchdOps for RealBridgeLaunchd {
         }
         let deadline = Instant::now() + LAUNCHD_HANDOFF_BOOTOUT_BUDGET;
         loop {
-            if !self.inspect_job(label)?.loaded {
+            let state = self.inspect_job(label)?;
+            if let Some(pid) = state.pid {
+                on_observed_pid(pid)?;
+            }
+            if !state.loaded {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -3601,6 +3840,25 @@ impl BridgeLaunchdOps for RealBridgeLaunchd {
             LAUNCHD_HANDOFF_BOOTSTRAP_RETRY_DELAYS.len() + 1
         ))
     }
+
+    fn schedule_recovery_worker(&self, label: &str, plist_path: &Path) -> Result<(), String> {
+        crate::service_lifecycle::bootstrap_gui_worker_plist(plist_path, label).map(|_| ())
+    }
+
+    fn cancel_recovery_worker(&self, label: &str) -> Result<(), String> {
+        let uid = unsafe { libc::getuid() };
+        match crate::service_lifecycle::bootout_gui_worker_label(label) {
+            Ok(()) => Ok(()),
+            Err(detail)
+                if crate::service_lifecycle::is_launchd_bootout_not_found_detail(
+                    &detail, label, uid,
+                ) =>
+            {
+                Ok(())
+            }
+            Err(detail) => Err(detail),
+        }
+    }
 }
 
 fn resolve_bridge_launchd_ops(
@@ -3651,6 +3909,18 @@ fn pid_matches_owner_identity(
     }
 }
 
+fn owner_identity_matches_state(
+    state_pid: Option<libc::pid_t>,
+    ident: &ObservedOwnerIdentity,
+) -> bool {
+    pid_matches_owner_identity(
+        state_pid,
+        Some(ident.pid),
+        ident.start_sec,
+        ident.start_usec,
+    )
+}
+
 fn source_owner_still_holds_job(
     journal: &BridgeProgramTxJournal,
     state: &BridgeLaunchdJobState,
@@ -3668,7 +3938,10 @@ fn source_owner_still_holds_job(
         journal.handoff_observed_owner_pid,
         journal.handoff_observed_owner_start_sec,
         journal.handoff_observed_owner_start_usec,
-    )
+    ) || journal
+        .handoff_observed_owner_pids
+        .iter()
+        .any(|ident| owner_identity_matches_state(state.pid, ident))
 }
 
 fn launchd_handoff_already_completed(
@@ -3680,6 +3953,7 @@ fn launchd_handoff_already_completed(
     }
     let state = launchd.inspect_job(&journal.service_label)?;
     Ok(state.loaded
+        && launchd.owner_is_live(&state)
         && state.loaded_generation.as_deref() == Some(journal.target_generation.as_str())
         && !source_owner_still_holds_job(journal, &state))
 }
@@ -3722,51 +3996,163 @@ fn observe_pid_start_time_for_journal(
             journal.handoff_observed_owner_start_usec,
         );
     }
+    if let Some(found) = journal
+        .handoff_observed_owner_pids
+        .iter()
+        .find(|ident| ident.pid == pid && ident.start_sec.is_some() && ident.start_usec.is_some())
+    {
+        return (found.start_sec, found.start_usec);
+    }
     (None, None)
 }
 
-fn build_handoff_wait_targets(
-    journal: &BridgeProgramTxJournal,
-    observed_pids: &[Option<libc::pid_t>],
-) -> Vec<(u32, Option<u64>, Option<u64>)> {
-    let mut targets: Vec<(u32, Option<u64>, Option<u64>)> = Vec::new();
-    let mut push_target = |pid: u32, sec: Option<u64>, usec: Option<u64>| {
-        if pid == 0 {
+fn sync_legacy_observed_owner_slot(working_journal: &mut BridgeProgramTxJournal) {
+    if let Some(first) = working_journal.handoff_observed_owner_pids.first() {
+        working_journal.handoff_observed_owner_pid = Some(first.pid);
+        working_journal.handoff_observed_owner_start_sec = first.start_sec;
+        working_journal.handoff_observed_owner_start_usec = first.start_usec;
+    } else {
+        working_journal.handoff_observed_owner_pid = None;
+        working_journal.handoff_observed_owner_start_sec = None;
+        working_journal.handoff_observed_owner_start_usec = None;
+    }
+}
+
+fn same_owner_identity(a: &ObservedOwnerIdentity, b: &ObservedOwnerIdentity) -> bool {
+    if a.pid != b.pid {
+        return false;
+    }
+    match (a.start_sec, a.start_usec, b.start_sec, b.start_usec) {
+        (Some(sa), Some(ua), Some(sb), Some(ub)) => sa == sb && ua == ub,
+        _ => true,
+    }
+}
+
+fn record_observed_owner_pid(
+    journal_path: &Path,
+    working_journal: &mut BridgeProgramTxJournal,
+    pid: u32,
+) -> Result<(), String> {
+    if pid == 0 {
+        return Ok(());
+    }
+    let (sec, usec) = observe_pid_start_time_for_journal(pid, working_journal);
+    let candidate = ObservedOwnerIdentity {
+        pid,
+        start_sec: sec,
+        start_usec: usec,
+    };
+    let mut changed = false;
+    if let Some(existing) = working_journal
+        .handoff_observed_owner_pids
+        .iter_mut()
+        .find(|existing| same_owner_identity(existing, &candidate))
+    {
+        if existing.start_sec.is_none() && sec.is_some() && usec.is_some() {
+            existing.start_sec = sec;
+            existing.start_usec = usec;
+            changed = true;
+        }
+    } else {
+        working_journal.handoff_observed_owner_pids.push(candidate);
+        changed = true;
+    }
+    if working_journal.handoff_observed_owner_pid != Some(pid)
+        || (working_journal.handoff_observed_owner_start_sec.is_none()
+            && sec.is_some()
+            && usec.is_some())
+    {
+        working_journal.handoff_observed_owner_pid = Some(pid);
+        working_journal.handoff_observed_owner_start_sec = sec;
+        working_journal.handoff_observed_owner_start_usec = usec;
+        changed = true;
+    }
+    if changed {
+        write_bridge_journal(journal_path, working_journal)?;
+    }
+    Ok(())
+}
+
+fn pending_old_owner_identities(journal: &BridgeProgramTxJournal) -> Vec<ObservedOwnerIdentity> {
+    let mut targets: Vec<ObservedOwnerIdentity> = Vec::new();
+    let mut push_identity = |candidate: ObservedOwnerIdentity| {
+        if candidate.pid == 0 {
             return;
         }
-        if let Some(existing) = targets.iter_mut().find(|(p, _, _)| *p == pid) {
-            if existing.1.is_none() && sec.is_some() && usec.is_some() {
-                existing.1 = sec;
-                existing.2 = usec;
+        if let Some(existing) = targets
+            .iter_mut()
+            .find(|existing| same_owner_identity(existing, &candidate))
+        {
+            if existing.start_sec.is_none()
+                && candidate.start_sec.is_some()
+                && candidate.start_usec.is_some()
+            {
+                existing.start_sec = candidate.start_sec;
+                existing.start_usec = candidate.start_usec;
             }
             return;
         }
-        targets.push((pid, sec, usec));
+        targets.push(candidate);
     };
 
-    for maybe_pid in observed_pids.iter().copied().flatten() {
-        if let Ok(pid_u32) = u32::try_from(maybe_pid)
-            && pid_u32 > 0
-        {
-            let (sec, usec) = observe_pid_start_time_for_journal(pid_u32, journal);
-            push_target(pid_u32, sec, usec);
-        }
+    if !journal.handoff_source_owner_exit_proven
+        && let Some(pid) = journal.source_owner_pid
+    {
+        push_identity(ObservedOwnerIdentity {
+            pid,
+            start_sec: journal.source_owner_start_sec,
+            start_usec: journal.source_owner_start_usec,
+        });
+    }
+    for ident in &journal.handoff_observed_owner_pids {
+        push_identity(ident.clone());
     }
     if let Some(pid) = journal.handoff_observed_owner_pid {
-        push_target(
+        push_identity(ObservedOwnerIdentity {
             pid,
-            journal.handoff_observed_owner_start_sec,
-            journal.handoff_observed_owner_start_usec,
-        );
-    }
-    if let Some(pid) = journal.source_owner_pid {
-        push_target(
-            pid,
-            journal.source_owner_start_sec,
-            journal.source_owner_start_usec,
-        );
+            start_sec: journal.handoff_observed_owner_start_sec,
+            start_usec: journal.handoff_observed_owner_start_usec,
+        });
     }
     targets
+}
+
+fn remove_proven_owner_identity(
+    working_journal: &mut BridgeProgramTxJournal,
+    proven: &ObservedOwnerIdentity,
+) {
+    working_journal
+        .handoff_observed_owner_pids
+        .retain(|existing| !same_owner_identity(existing, proven));
+    if let Some(source_pid) = working_journal.source_owner_pid {
+        let source_ident = ObservedOwnerIdentity {
+            pid: source_pid,
+            start_sec: working_journal.source_owner_start_sec,
+            start_usec: working_journal.source_owner_start_usec,
+        };
+        if same_owner_identity(&source_ident, proven) {
+            working_journal.handoff_source_owner_exit_proven = true;
+        }
+    }
+    sync_legacy_observed_owner_slot(working_journal);
+}
+
+fn wait_and_prune_observed_owners_inner(
+    journal_path: &Path,
+    working_journal: &mut BridgeProgramTxJournal,
+    launchd: &dyn BridgeLaunchdOps,
+) -> Result<(), String> {
+    let targets = pending_old_owner_identities(working_journal);
+    for ident in targets {
+        launchd.wait_owner_exited(ident.pid, ident.start_sec, ident.start_usec)?;
+        remove_proven_owner_identity(working_journal, &ident);
+        write_bridge_journal(journal_path, working_journal)
+            .map_err(|error| format!("cannot persist pruned observed owner pid: {error}"))?;
+    }
+    if !pending_old_owner_identities(working_journal).is_empty() {
+        return Err("unproven old owner pids remain after wait".to_owned());
+    }
+    Ok(())
 }
 
 fn verify_target_program_on_disk(
@@ -3785,8 +4171,15 @@ fn verify_target_program_on_disk(
         .join("generations")
         .join(&journal.target_generation)
         .join("herdr-mcp");
-    ensure_real_regular_file(&target_bin)
+    ensure_executable_regular_file(&target_bin)
         .map_err(|error| format!("target binary invalid before launchd bootstrap: {error}"))?;
+    let target_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target_bin)
+        .map_err(|error| format!("cannot open target binary before bootstrap: {error}"))?;
+    verify_open_file_sha256(&target_file, &journal.target_sha256)
+        .map_err(|error| format!("target binary digest mismatch before bootstrap: {error}"))?;
     let plist_bytes =
         read_bounded_regular_file(plist_path, PLIST_MAX_BYTES, "split plist before bootstrap")?;
     if sha256_bytes(&plist_bytes) != journal.target_plist_sha256 {
@@ -3809,16 +4202,264 @@ fn record_handoff_wait_retry_state(
         );
     }
     let retry_detail = bridge_chosen_wait_retry_detail_marker(working_journal, grant_completion);
-    if let Ok(store) = UpdateStore::open(paths) {
+    if let Ok(store) = UpdateStore::open(paths)
+        && !store
+            .active_update_job()
+            .ok()
+            .flatten()
+            .is_some_and(|active| active.job_id != working_journal.job_id)
+    {
         let _ = store.update_update_job(
             &working_journal.job_id,
-            "program_chosen_pending_new_owner",
+            "installing",
             Some(&retry_detail),
             None,
             super::now_ms_i64(),
         );
     }
     format!("legacy_bridge_refused:handoff_wait_owner_exited_retryable:{reason}")
+}
+
+fn handoff_recovery_label(job_id: &str) -> String {
+    format!("dev.herdr-mcp.update-worker.bridge-recovery.{job_id}")
+}
+
+fn handoff_recovery_paths(config_dir: &Path, job_id: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let tx_dir = config_dir.join("update/bridge-tx");
+    (
+        tx_dir.join(format!("handoff-recovery-{job_id}.json")),
+        tx_dir.join(format!("handoff-recovery-{job_id}.plist")),
+        tx_dir.join(format!("handoff-recovery-{job_id}.out.log")),
+        tx_dir.join(format!("handoff-recovery-{job_id}.err.log")),
+    )
+}
+
+fn read_handoff_recovery_state(path: &Path) -> Result<Option<BridgeHandoffRecoveryState>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("cannot inspect {}: {error}", path.display()));
+        }
+    }
+    let bytes = read_bounded_regular_file(path, JOURNAL_MAX_BYTES, "handoff recovery state")?;
+    let state = serde_json::from_slice::<BridgeHandoffRecoveryState>(&bytes)
+        .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    Ok(Some(state))
+}
+
+fn write_handoff_recovery_state(
+    path: &Path,
+    state: &BridgeHandoffRecoveryState,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| format!("cannot encode handoff recovery state: {error}"))?;
+    crate::service_lifecycle::write_private_file(path, &bytes, 0o600)
+}
+
+fn ensure_handoff_recovery_scheduled(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    launchd: &dyn BridgeLaunchdOps,
+) -> Result<(), String> {
+    let tx_dir = paths.config_dir.join("update/bridge-tx");
+    service_manager::ensure_secure_dir(&tx_dir)?;
+    let (state_path, plist_path, stdout_path, stderr_path) =
+        handoff_recovery_paths(&paths.config_dir, &journal.job_id);
+    let label = handoff_recovery_label(&journal.job_id);
+
+    let worker_bin = paths
+        .config_dir
+        .join("runtime/generations")
+        .join(&journal.target_generation)
+        .join("herdr-mcp");
+    ensure_executable_regular_file(&worker_bin)
+        .map_err(|error| format!("recovery worker binary invalid: {error}"))?;
+    let worker_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&worker_bin)
+        .map_err(|error| format!("cannot open recovery worker binary: {error}"))?;
+    verify_open_file_sha256(&worker_file, &journal.target_sha256)
+        .map_err(|error| format!("recovery worker binary digest mismatch: {error}"))?;
+
+    let args = vec![
+        worker_bin.to_string_lossy().into_owned(),
+        "update".to_owned(),
+        "worker".to_owned(),
+        "--job".to_owned(),
+        journal.job_id.clone(),
+        "--bridge-handoff-recovery".to_owned(),
+    ];
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "HERDR_MCP_CONFIG_DIR".to_owned(),
+        paths.config_dir.to_string_lossy().into_owned(),
+    );
+    if let Some(name) = paths.instance.name() {
+        env.insert("HERDR_MCP_INSTANCE".to_owned(), name.to_owned());
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        env.insert("HOME".to_owned(), home);
+    }
+    let plist_bytes = crate::service_lifecycle::encode_bounded_recovery_gui_worker_plist(
+        &label,
+        &args,
+        &env,
+        &stdout_path,
+        &stderr_path,
+        HANDOFF_RECOVERY_START_INTERVAL_SECS,
+    )?;
+    crate::service_lifecycle::write_private_file(&plist_path, &plist_bytes, 0o600)?;
+
+    let existing_state = read_handoff_recovery_state(&state_path).ok().flatten();
+    let recovery_state = BridgeHandoffRecoveryState {
+        schema_version: HANDOFF_RECOVERY_STATE_SCHEMA_VERSION,
+        job_id: journal.job_id.clone(),
+        label: label.clone(),
+        plist_path: plist_path.to_string_lossy().into_owned(),
+        worker_binary: worker_bin.to_string_lossy().into_owned(),
+        target_sha256: journal.target_sha256.clone(),
+        max_attempts: HANDOFF_RECOVERY_MAX_ATTEMPTS,
+        attempts: existing_state.as_ref().map_or(0, |s| s.attempts),
+        created_at_ms: existing_state
+            .as_ref()
+            .map_or_else(super::now_ms_i64, |s| s.created_at_ms),
+        last_attempt_at_ms: existing_state.and_then(|s| s.last_attempt_at_ms),
+    };
+    write_handoff_recovery_state(&state_path, &recovery_state)?;
+    launchd.schedule_recovery_worker(&label, &plist_path)?;
+    Ok(())
+}
+
+fn ensure_handoff_recovery_scheduled_if_missing(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    launchd: &dyn BridgeLaunchdOps,
+) -> Result<(), String> {
+    let (state_path, plist_path, _, _) = handoff_recovery_paths(&paths.config_dir, &journal.job_id);
+    if state_path.exists() && plist_path.exists() {
+        return Ok(());
+    }
+    ensure_handoff_recovery_scheduled(paths, journal, launchd)
+}
+
+fn cancel_and_cleanup_handoff_recovery(
+    config_dir: &Path,
+    job_id: &str,
+    launchd_opt: Option<&dyn BridgeLaunchdOps>,
+) {
+    let (state_path, plist_path, stdout_path, stderr_path) =
+        handoff_recovery_paths(config_dir, job_id);
+    if !state_path.exists() && !plist_path.exists() {
+        return;
+    }
+    let label = read_handoff_recovery_state(&state_path)
+        .ok()
+        .flatten()
+        .map(|s| s.label)
+        .unwrap_or_else(|| handoff_recovery_label(job_id));
+    if let Some(launchd) = launchd_opt {
+        let _ = launchd.cancel_recovery_worker(&label);
+    } else if let Ok(launchd) = resolve_bridge_launchd_ops(config_dir, None) {
+        let _ = launchd.cancel_recovery_worker(&label);
+    }
+    for path in [plist_path, state_path, stdout_path, stderr_path] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub(super) fn run_bridge_handoff_recovery(job_id: &str) -> Result<ExitCode, String> {
+    if !super::valid_job_id(job_id) {
+        return Err("invalid update job id".to_owned());
+    }
+    let paths = RuntimePaths::discover()?;
+    if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
+        cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None);
+        return Err(format!("legacy_bridge_refused:updates_disabled:{error}"));
+    }
+    let (state_path, _, _, _) = handoff_recovery_paths(&paths.config_dir, job_id);
+    let journal = match read_existing_bridge_journal(&paths.config_dir)? {
+        None => {
+            cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(journal) if journal.job_id != job_id => {
+            cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(journal) if journal.phase == BridgeTxPhase::OwnerConfirmed => {
+            cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(journal) => journal,
+    };
+
+    let mut recovery_state = read_handoff_recovery_state(&state_path)?.unwrap_or_else(|| {
+        let (_, plist_path, _, _) = handoff_recovery_paths(&paths.config_dir, job_id);
+        let worker_bin = paths
+            .config_dir
+            .join("runtime/generations")
+            .join(&journal.target_generation)
+            .join("herdr-mcp");
+        BridgeHandoffRecoveryState {
+            schema_version: HANDOFF_RECOVERY_STATE_SCHEMA_VERSION,
+            job_id: job_id.to_owned(),
+            label: handoff_recovery_label(job_id),
+            plist_path: plist_path.to_string_lossy().into_owned(),
+            worker_binary: worker_bin.to_string_lossy().into_owned(),
+            target_sha256: journal.target_sha256.clone(),
+            max_attempts: HANDOFF_RECOVERY_MAX_ATTEMPTS,
+            attempts: 0,
+            created_at_ms: super::now_ms_i64(),
+            last_attempt_at_ms: None,
+        }
+    });
+    if recovery_state.attempts >= recovery_state.max_attempts {
+        cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None);
+        return Err("legacy_bridge_refused:handoff_recovery_attempts_exhausted".to_owned());
+    }
+    recovery_state.attempts = recovery_state.attempts.saturating_add(1);
+    recovery_state.last_attempt_at_ms = Some(super::now_ms_i64());
+    write_handoff_recovery_state(&state_path, &recovery_state)?;
+
+    if journal.phase != BridgeTxPhase::Chosen {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    if journal.handoff_completed && journal.handoff_restore_reason.is_none() {
+        let launchd = resolve_bridge_launchd_ops(&paths.config_dir, None)?;
+        let state = launchd.inspect_job(&journal.service_label)?;
+        if state.loaded
+            && state.loaded_generation.as_deref() == Some(journal.target_generation.as_str())
+            && launchd.owner_is_live(&state)
+        {
+            return Ok(ExitCode::from(75));
+        }
+        return Err("legacy_bridge_refused:new_owner_not_live_yet".to_owned());
+    }
+
+    let snapshot = UpdateStore::read_existing_job_snapshot(&paths, job_id)?;
+    let expected_target_version = active_target_version_for_runtime();
+    let result = handoff_existing_bridge_journal_for_version(
+        &paths,
+        job_id,
+        snapshot.as_ref(),
+        &expected_target_version,
+    );
+    match read_existing_bridge_journal(&paths.config_dir) {
+        Ok(None) => cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None),
+        Ok(Some(refreshed)) if refreshed.phase == BridgeTxPhase::OwnerConfirmed => {
+            cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None);
+        }
+        _ => {}
+    }
+    result
 }
 
 // Decision: `bootout` + wait old owner exited + `bootstrap` (not `kickstart -k`) is
@@ -3880,8 +4521,23 @@ fn handoff_launchd_owner(
         if initial_state.loaded {
             if initial_state.loaded_generation.as_deref()
                 == Some(working_journal.target_generation.as_str())
+                && launchd.owner_is_live(&initial_state)
                 && !source_owner_still_holds_job(&working_journal, &initial_state)
             {
+                if let Err(wait_err) = wait_and_prune_observed_owners_inner(
+                    &journal_path,
+                    &mut working_journal,
+                    launchd,
+                ) {
+                    wait_retryable_err = Some(record_handoff_wait_retry_state(
+                        paths,
+                        &journal_path,
+                        &mut working_journal,
+                        grant_completion,
+                        wait_err.clone(),
+                    ));
+                    return Err(wait_err);
+                }
                 working_journal.handoff_completed = true;
                 working_journal.handoff_retry_reason = None;
                 write_bridge_journal(&journal_path, &working_journal).map_err(|error| {
@@ -3904,30 +4560,31 @@ fn handoff_launchd_owner(
             }
 
             verify_target_program_on_disk(paths, &working_journal, &plist_path)?;
+            ensure_handoff_recovery_scheduled(paths, &working_journal, launchd)?;
 
             if let Some(live_pid) = initial_state.pid.and_then(|p| u32::try_from(p).ok())
                 && live_pid > 0
             {
-                let (sec, usec) = observe_pid_start_time_for_journal(live_pid, &working_journal);
-                working_journal.handoff_observed_owner_pid = Some(live_pid);
-                working_journal.handoff_observed_owner_start_sec = sec;
-                working_journal.handoff_observed_owner_start_usec = usec;
-                write_bridge_journal(&journal_path, &working_journal)
+                record_observed_owner_pid(&journal_path, &mut working_journal, live_pid)
                     .map_err(|error| format!("cannot persist observed owner pid: {error}"))?;
             }
 
-            launchd.bootout(&working_journal.service_label)?;
+            let service_label = working_journal.service_label.clone();
+            launchd.bootout(&service_label, &mut |pid| {
+                if let Ok(pid_u32) = u32::try_from(pid)
+                    && pid_u32 > 0
+                {
+                    record_observed_owner_pid(&journal_path, &mut working_journal, pid_u32)
+                        .map_err(|error| format!("cannot persist observed owner pid: {error}"))?;
+                }
+                Ok(())
+            })?;
 
             let post_bootout = launchd.inspect_job(&working_journal.service_label)?;
             if let Some(post_pid) = post_bootout.pid.and_then(|p| u32::try_from(p).ok())
                 && post_pid > 0
-                && working_journal.handoff_observed_owner_pid != Some(post_pid)
             {
-                let (sec, usec) = observe_pid_start_time_for_journal(post_pid, &working_journal);
-                working_journal.handoff_observed_owner_pid = Some(post_pid);
-                working_journal.handoff_observed_owner_start_sec = sec;
-                working_journal.handoff_observed_owner_start_usec = usec;
-                write_bridge_journal(&journal_path, &working_journal)
+                record_observed_owner_pid(&journal_path, &mut working_journal, post_pid)
                     .map_err(|error| format!("cannot persist post-bootout owner pid: {error}"))?;
             }
             if post_bootout.loaded {
@@ -3937,21 +4594,17 @@ fn handoff_launchd_owner(
                 ));
             }
 
-            let wait_targets = build_handoff_wait_targets(
-                &working_journal,
-                &[initial_state.pid, post_bootout.pid],
-            );
-            for (pid, sec, usec) in wait_targets {
-                if let Err(wait_err) = launchd.wait_owner_exited(pid, sec, usec) {
-                    wait_retryable_err = Some(record_handoff_wait_retry_state(
-                        paths,
-                        &journal_path,
-                        &mut working_journal,
-                        grant_completion,
-                        wait_err.clone(),
-                    ));
-                    return Err(wait_err);
-                }
+            if let Err(wait_err) =
+                wait_and_prune_observed_owners_inner(&journal_path, &mut working_journal, launchd)
+            {
+                wait_retryable_err = Some(record_handoff_wait_retry_state(
+                    paths,
+                    &journal_path,
+                    &mut working_journal,
+                    grant_completion,
+                    wait_err.clone(),
+                ));
+                return Err(wait_err);
             }
             old_owner_exited_proven = true;
             #[cfg(test)]
@@ -3961,33 +4614,36 @@ fn handoff_launchd_owner(
                 std::process::exit(81);
             }
         } else {
-            let wait_targets = build_handoff_wait_targets(&working_journal, &[]);
-            for (pid, sec, usec) in wait_targets {
-                if let Err(wait_err) = launchd.wait_owner_exited(pid, sec, usec) {
-                    wait_retryable_err = Some(record_handoff_wait_retry_state(
-                        paths,
-                        &journal_path,
-                        &mut working_journal,
-                        grant_completion,
-                        wait_err.clone(),
-                    ));
-                    return Err(wait_err);
-                }
+            ensure_handoff_recovery_scheduled_if_missing(paths, &working_journal, launchd)?;
+            if let Err(wait_err) =
+                wait_and_prune_observed_owners_inner(&journal_path, &mut working_journal, launchd)
+            {
+                wait_retryable_err = Some(record_handoff_wait_retry_state(
+                    paths,
+                    &journal_path,
+                    &mut working_journal,
+                    grant_completion,
+                    wait_err.clone(),
+                ));
+                return Err(wait_err);
             }
             old_owner_exited_proven = true;
         }
 
         verify_target_program_on_disk(paths, &working_journal, &plist_path)?;
+        if !pending_old_owner_identities(&working_journal).is_empty() {
+            return Err("unproven old owner pids remain before target bootstrap".to_owned());
+        }
 
         launchd.bootstrap(&plist_path, &working_journal.service_label)?;
-        let reloaded = launchd.inspect_job(&working_journal.service_label)?;
-        if !reloaded.loaded
-            || reloaded.loaded_generation.as_deref()
-                != Some(working_journal.target_generation.as_str())
-        {
+        let reloaded = launchd.wait_owner_live(
+            &working_journal.service_label,
+            &working_journal.target_generation,
+        )?;
+        if source_owner_still_holds_job(&working_journal, &reloaded) {
             return Err(format!(
-                "launchd did not load target generation {} for {}",
-                working_journal.target_generation, working_journal.service_label
+                "source owner still holds {} after bootstrap",
+                working_journal.service_label
             ));
         }
         working_journal.handoff_completed = true;
@@ -4024,7 +4680,7 @@ fn restore_program_config_after_handoff_failure(
     test_harness: Option<&DeclaredBridgeTestContext>,
 ) -> String {
     // Safety gates: never rewind program config if the new owner already took over,
-    // if handoff already completed, or if launchd already reports the target generation loaded.
+    // if handoff already completed, or if launchd already reports a live target owner.
     let fresh = match read_existing_bridge_journal(&paths.config_dir) {
         Ok(Some(fresh))
             if fresh == *journal
@@ -4043,6 +4699,7 @@ fn restore_program_config_after_handoff_failure(
     if let Ok(state) = launchd.inspect_job(&fresh.service_label)
         && state.loaded
         && state.loaded_generation.as_deref() == Some(fresh.target_generation.as_str())
+        && launchd.owner_is_live(&state)
     {
         return format!(
             "legacy_bridge_refused:uncertain_commit:target_already_loaded:{handoff_err}"
@@ -4089,6 +4746,7 @@ fn complete_handoff_restore_under_lease(
     if let Ok(state) = launchd.inspect_job(&journal.service_label)
         && state.loaded
         && state.loaded_generation.as_deref() == Some(journal.target_generation.as_str())
+        && launchd.owner_is_live(&state)
     {
         return format!(
             "legacy_bridge_refused:uncertain_commit:target_already_loaded:{handoff_err}"
@@ -4112,7 +4770,7 @@ fn complete_handoff_restore_under_lease(
             .join("generations")
             .join(&journal.source_generation)
             .join("herdr-mcp");
-        ensure_real_regular_file(&source_bin)?;
+        ensure_executable_regular_file(&source_bin)?;
         let source_file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -4169,19 +4827,63 @@ fn complete_handoff_restore_under_lease(
     }
 
     // Program config only is now restored (state.db, broker, and Link were never touched).
-    // Only reload the restored source plist if the job is currently unloaded AND every
-    // observed old-owner PID is proven exited (never risk two live owners).
+    // Only reload the restored source plist if the job is currently unloaded (or holding a
+    // non-live target label) AND every observed old-owner PID is proven exited.
     let mut source_reloaded = false;
+    let journal_path = paths.config_dir.join("update/bridge-tx/active.json");
+    let mut working_journal = journal.clone();
     let source_reload_result = match launchd.inspect_job(&journal.service_label) {
-        Ok(state) if !state.loaded => {
-            if !old_owner_exited_proven {
-                for (pid, sec, usec) in build_handoff_wait_targets(journal, &[]) {
-                    if let Err(wait_err) = launchd.wait_owner_exited(pid, sec, usec) {
-                        return format!(
-                            "legacy_bridge_refused:handoff_wait_owner_exited_retryable:{wait_err}"
-                        );
+        Ok(state)
+            if state.loaded
+                && state.loaded_generation.as_deref()
+                    == Some(journal.target_generation.as_str()) =>
+        {
+            if launchd.owner_is_live(&state) {
+                Err("target owner is already loaded and live".to_owned())
+            } else {
+                let bootout_res = launchd.bootout(&journal.service_label, &mut |pid| {
+                    if let Ok(pid_u32) = u32::try_from(pid)
+                        && pid_u32 > 0
+                    {
+                        record_observed_owner_pid(&journal_path, &mut working_journal, pid_u32)
+                            .map_err(|error| {
+                                format!("cannot persist observed owner pid: {error}")
+                            })?;
+                    }
+                    Ok(())
+                });
+                match bootout_res {
+                    Err(err) => Err(err),
+                    Ok(()) => {
+                        if let Err(wait_err) = wait_and_prune_observed_owners_inner(
+                            &journal_path,
+                            &mut working_journal,
+                            launchd,
+                        ) {
+                            return format!(
+                                "legacy_bridge_refused:handoff_wait_owner_exited_retryable:{wait_err}"
+                            );
+                        }
+                        let res = launchd.bootstrap(plist_path, &journal.service_label);
+                        if res.is_ok() {
+                            source_reloaded = true;
+                        }
+                        res
                     }
                 }
+            }
+        }
+        Ok(state) if !state.loaded => {
+            if !old_owner_exited_proven
+                && let Err(wait_err) = wait_and_prune_observed_owners_inner(
+                    &journal_path,
+                    &mut working_journal,
+                    launchd,
+                )
+            {
+                return format!(
+                    "legacy_bridge_refused:handoff_wait_owner_exited_retryable:{wait_err}"
+                );
             }
             let res = launchd.bootstrap(plist_path, &journal.service_label);
             if res.is_ok() {
@@ -4199,6 +4901,17 @@ fn complete_handoff_restore_under_lease(
         }
         Err(inspect_err) => Err(inspect_err),
     };
+
+    let source_reload_result = source_reload_result.and_then(|()| {
+        let _live_state =
+            launchd.wait_owner_live(&journal.service_label, &journal.source_generation)?;
+        Ok(())
+    });
+    if let Err(reload_err) = source_reload_result {
+        return format!(
+            "legacy_bridge_refused:source_reload_failed:{reload_err}; handoff={handoff_err}"
+        );
+    }
 
     #[cfg(test)]
     if let Some(harness) = test_harness
@@ -4249,13 +4962,9 @@ fn complete_handoff_restore_under_lease(
             "legacy_bridge_refused:uncertain_commit:journal_archive_failed:{handoff_err}; archive={archive_err}"
         );
     }
+    cancel_and_cleanup_handoff_recovery(&paths.config_dir, &journal.job_id, Some(launchd));
 
-    match source_reload_result {
-        Ok(()) => format!("legacy_bridge_refused:handoff_failed_program_restored:{handoff_err}"),
-        Err(reload_err) => format!(
-            "legacy_bridge_refused:handoff_failed_program_restored:{handoff_err}; source_reload_failed={reload_err}"
-        ),
-    }
+    format!("legacy_bridge_refused:handoff_failed_program_restored:{handoff_err}")
 }
 
 fn resolve_running_owner_pid(
@@ -4531,6 +5240,9 @@ fn install_immutable_target_generation(
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err("target generation binary is not a regular file".to_owned());
+            }
+            if (meta.mode() & 0o100) == 0 {
+                return Err("target generation binary is not executable".to_owned());
             }
             let existing = OpenOptions::new()
                 .read(true)
@@ -5269,7 +5981,14 @@ fn prove_new_owner_live_facts(
             journal.handoff_observed_owner_start_sec,
             journal.handoff_observed_owner_start_usec,
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        journal
+            .handoff_observed_owner_pids
+            .iter()
+            .map(|ident| (Some(ident.pid), ident.start_sec, ident.start_usec)),
+    ) {
         if let Some(old_pid) = old_pid_opt {
             if label_pid == Some(old_pid as libc::pid_t) && old_pid != self_pid {
                 return Err("bridge_owner_takeover_refused:old_owner_still_holds_label".to_owned());
@@ -5484,8 +6203,14 @@ pub(crate) fn takeover_bridge_owner_before_business(
         && journal.confirmed_owner_vnode_dev == Some(owner_vnode.device)
         && journal.confirmed_owner_vnode_ino == Some(owner_vnode.inode)
     {
-        return admit_and_bind_bridge_owner(paths, state_dir, journal, owner_lifetime, owner_vnode)
-            .map(Some);
+        let takeover =
+            admit_and_bind_bridge_owner(paths, state_dir, journal, owner_lifetime, owner_vnode)?;
+        cancel_and_cleanup_handoff_recovery(
+            &paths.config_dir,
+            &takeover.confirmed_journal.job_id,
+            None,
+        );
+        return Ok(Some(takeover));
     }
 
     let _lease = acquire_takeover_mutation_lease(&paths.config_dir)
@@ -5546,14 +6271,19 @@ pub(crate) fn takeover_bridge_owner_before_business(
         );
     }
 
-    admit_and_bind_bridge_owner(
+    let takeover = admit_and_bind_bridge_owner(
         paths,
         state_dir,
         confirmed_journal,
         recheck_lifetime,
         recheck_vnode,
-    )
-    .map(Some)
+    )?;
+    cancel_and_cleanup_handoff_recovery(
+        &paths.config_dir,
+        &takeover.confirmed_journal.job_id,
+        None,
+    );
+    Ok(Some(takeover))
 }
 
 /// Acquire `ServiceMutationLease` for the newly started owner process, waiting
@@ -6068,10 +6798,18 @@ fn finalize_bridge_owner_takeover_inner(
         bridge_claim_detail_marker(current.epoch, current.edge_serial, &current.pair_digest);
     let expected_chosen_confirmed = bridge_chosen_detail_marker(&current, "confirmed");
     let expected_chosen_unconfirmed = bridge_chosen_detail_marker(&current, "unconfirmed");
+    let expected_wait_retry_confirmed =
+        bridge_chosen_wait_retry_detail_marker(&current, "confirmed");
+    let expected_wait_retry_unconfirmed =
+        bridge_chosen_wait_retry_detail_marker(&current, "unconfirmed");
     let job_eligible = job.state == "succeeded"
-        || (job.state == "program_chosen_pending_new_owner"
-            && (job.detail.as_deref() == Some(expected_chosen_confirmed.as_str())
-                || job.detail.as_deref() == Some(expected_chosen_unconfirmed.as_str())))
+        || (matches!(
+            job.state.as_str(),
+            "program_chosen_pending_new_owner" | "installing"
+        ) && (job.detail.as_deref() == Some(expected_chosen_confirmed.as_str())
+            || job.detail.as_deref() == Some(expected_chosen_unconfirmed.as_str())
+            || job.detail.as_deref() == Some(expected_wait_retry_confirmed.as_str())
+            || job.detail.as_deref() == Some(expected_wait_retry_unconfirmed.as_str())))
         || (job.state == "queued"
             && job.detail.as_deref() == Some(expected_claim.as_str())
             && job.worker_pid == Some(current.claimed_worker_pid))
@@ -6121,6 +6859,7 @@ fn finalize_bridge_owner_takeover_inner(
         Some("owner-confirmed"),
     )
     .map_err(|error| format!("bridge_owner_takeover_refused:journal_retire:{error}"))?;
+    cancel_and_cleanup_handoff_recovery(&takeover.paths.config_dir, &current.job_id, None);
 
     #[cfg(test)]
     record_bridge_owner_test_step(&takeover.paths.config_dir, "journal_retired");

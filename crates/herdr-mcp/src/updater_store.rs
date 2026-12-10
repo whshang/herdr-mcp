@@ -15,6 +15,16 @@ const UPDATE_STORE_SCHEMA_VERSION: i64 = 3;
 const META_SCHEMA_VERSION: &str = "schema_version";
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) const BRIDGE_CLAIM_DETAIL_PREFIX: &str = "legacy_bridge_claimed:";
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) const BRIDGE_CHOSEN_DETAIL_PREFIX: &str = "legacy_bridge_chosen:";
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_bridge_tx_detail(detail: Option<&str>) -> bool {
+    detail.is_some_and(|value| {
+        value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX)
+            || value.starts_with(BRIDGE_CHOSEN_DETAIL_PREFIX)
+    })
+}
 
 const UPDATE_STORE_MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS update_jobs (
@@ -286,13 +296,14 @@ impl UpdateStore {
                  WHERE job_id = ?1
                    AND state IN ('queued', 'installing')
                    AND worker_pid = ?4
-                   AND (detail IS NULL OR substr(detail, 1, length(?5)) != ?5)",
+                   AND (detail IS NULL OR (substr(detail, 1, length(?5)) != ?5 AND substr(detail, 1, length(?6)) != ?6))",
                 params![
                     job_id,
                     bounded_detail(Some(detail)),
                     now_ms,
                     i64::from(self_pid),
                     BRIDGE_CLAIM_DETAIL_PREFIX,
+                    BRIDGE_CHOSEN_DETAIL_PREFIX,
                 ],
             )
             .map_err(|error| format!("cannot fail owned active update job: {error}"))?;
@@ -400,9 +411,10 @@ impl UpdateStore {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn reconcile_chosen_job_if_unchanged(
+    fn reconcile_bridge_job_state_if_unchanged(
         &mut self,
         expected: &UpdateJobRecord,
+        new_state: &str,
         detail: &str,
         now_ms: i64,
         before_write: impl FnOnce() -> Result<bool, String>,
@@ -410,7 +422,7 @@ impl UpdateStore {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| format!("cannot start chosen job reconcile transaction: {error}"))?;
+            .map_err(|error| format!("cannot start bridge job reconcile transaction: {error}"))?;
         if !before_write()? {
             return Ok(false);
         }
@@ -422,7 +434,7 @@ impl UpdateStore {
                 decode_update_job,
             )
             .optional()
-            .map_err(|error| format!("cannot read job for chosen reconcile: {error}"))?
+            .map_err(|error| format!("cannot read job for bridge reconcile: {error}"))?
         else {
             return Ok(false);
         };
@@ -436,7 +448,7 @@ impl UpdateStore {
             .execute(
                 &format!(
                     "UPDATE update_jobs
-                     SET state = 'program_chosen_pending_new_owner',
+                     SET state = ?16,
                          detail = ?2,
                          updated_at = ?3
                      WHERE job_id = ?1
@@ -468,12 +480,47 @@ impl UpdateStore {
                     expected.worker_pid.map(i64::from),
                     expected.state_schema_source,
                     expected.state_schema_target,
+                    new_state,
                 ],
             )
-            .map_err(|error| format!("cannot reconcile chosen update job: {error}"))?;
+            .map_err(|error| format!("cannot reconcile bridge update job: {error}"))?;
         tx.commit()
-            .map_err(|error| format!("cannot commit chosen job reconcile: {error}"))?;
+            .map_err(|error| format!("cannot commit bridge job reconcile: {error}"))?;
         Ok(changed == 1)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reconcile_handoff_in_progress_job_if_unchanged(
+        &mut self,
+        expected: &UpdateJobRecord,
+        detail: &str,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        self.reconcile_bridge_job_state_if_unchanged(
+            expected,
+            "installing",
+            detail,
+            now_ms,
+            before_write,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reconcile_chosen_job_if_unchanged(
+        &mut self,
+        expected: &UpdateJobRecord,
+        detail: &str,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        self.reconcile_bridge_job_state_if_unchanged(
+            expected,
+            "program_chosen_pending_new_owner",
+            detail,
+            now_ms,
+            before_write,
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -581,10 +628,7 @@ impl UpdateStore {
         if worker_pid == 0
             || expected.state != "queued"
             || expected.worker_pid.is_some_and(|pid| pid != worker_pid)
-            || expected
-                .detail
-                .as_deref()
-                .is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+            || is_bridge_tx_detail(expected.detail.as_deref())
         {
             return Ok(None);
         }
@@ -629,7 +673,7 @@ impl UpdateStore {
                        AND created_at = ?9
                        AND updated_at = ?10
                        AND detail IS ?11
-                       AND (detail IS NULL OR substr(detail, 1, length(?12)) != ?12)
+                       AND (detail IS NULL OR (substr(detail, 1, length(?12)) != ?12 AND substr(detail, 1, length(?16)) != ?16))
                        AND worker_pid IS ?13
                        AND (worker_pid IS NULL OR worker_pid = ?2)
                        AND {schema_where}"
@@ -650,6 +694,7 @@ impl UpdateStore {
                     expected.worker_pid.map(i64::from),
                     expected.state_schema_source,
                     expected.state_schema_target,
+                    BRIDGE_CHOSEN_DETAIL_PREFIX,
                 ],
             )
             .map_err(|error| format!("cannot conditionally claim ordinary update job: {error}"))?;
@@ -677,10 +722,7 @@ impl UpdateStore {
         before_write: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         if (expected.state != "queued" && expected.state != "installing")
-            || expected
-                .detail
-                .as_deref()
-                .is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
+            || is_bridge_tx_detail(expected.detail.as_deref())
         {
             return Ok(false);
         }
@@ -724,7 +766,7 @@ impl UpdateStore {
                        AND created_at = ?10
                        AND updated_at = ?11
                        AND detail IS ?12
-                       AND (detail IS NULL OR substr(detail, 1, length(?13)) != ?13)
+                       AND (detail IS NULL OR (substr(detail, 1, length(?13)) != ?13 AND substr(detail, 1, length(?17)) != ?17))
                        AND worker_pid IS ?14
                        AND {schema_where}"
                 ),
@@ -745,6 +787,7 @@ impl UpdateStore {
                     expected.worker_pid.map(i64::from),
                     expected.state_schema_source,
                     expected.state_schema_target,
+                    BRIDGE_CHOSEN_DETAIL_PREFIX,
                 ],
             )
             .map_err(|error| format!("cannot fail stale non-bridge active job: {error}"))?;

@@ -306,6 +306,14 @@ pub fn run(command: UpdateCommand) -> Result<ExitCode, String> {
         UpdateCommand::Auto => auto(),
         UpdateCommand::Status => status(),
         UpdateCommand::Worker { job_id } => worker(&job_id),
+        #[cfg(target_os = "macos")]
+        UpdateCommand::BridgeHandoffRecover { job_id } => {
+            legacy_worker::run_bridge_handoff_recovery(&job_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        UpdateCommand::BridgeHandoffRecover { .. } => {
+            Err("bridge handoff recovery is supported on macOS only".to_owned())
+        }
     }
 }
 
@@ -1764,7 +1772,7 @@ fn apply_inner(
 
         if progress.enabled {
             match watch_update_job(&store, &job_id, &mut child, &mut progress)? {
-                WatchUpdateOutcome::Terminal(job) => {
+                WatchUpdateOutcome::Terminal { job, worker_exited } => {
                     if job.state == "paused" {
                         let mut payload = json!({"ok": false, "paused": true, "switched": false, "job": public_job_view(&job)});
                         crate::tcc_auth::attach_tcc_update_pause_to_status(
@@ -1787,7 +1795,7 @@ fn apply_inner(
                             "runtime_outcome": runtime_job_outcome(&job.state),
                             "switched": false,
                             "business_admitted": false,
-                            "worker_exited": true,
+                            "worker_exited": worker_exited,
                             "watch_timed_out": false,
                             "job": public_job_view(&job),
                         });
@@ -4542,7 +4550,9 @@ pub(crate) fn recover_or_reject_active_update(
         return Ok(ActiveUpdateRecovery::Ready);
     };
     #[cfg(target_os = "macos")]
-    if legacy_worker::is_bridge_claim_detail(active.detail.as_deref()) {
+    if legacy_worker::is_bridge_claim_detail(active.detail.as_deref())
+        || legacy_worker::is_bridge_chosen_detail(active.detail.as_deref())
+    {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
     let now = now_ms_i64();
@@ -4778,8 +4788,13 @@ impl SpawnedUpdateWorker {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug)]
 enum WatchUpdateOutcome {
-    Terminal(UpdateJobRecord),
-    TimedOut { last_job: UpdateJobRecord },
+    Terminal {
+        job: UpdateJobRecord,
+        worker_exited: bool,
+    },
+    TimedOut {
+        last_job: UpdateJobRecord,
+    },
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4809,7 +4824,10 @@ fn watch_update_job_with_timeout<W: Write>(
         match job.state.as_str() {
             "succeeded" | "paused" | "superseded" => {
                 child.cleanup_after_exit();
-                return Ok(WatchUpdateOutcome::Terminal(job));
+                return Ok(WatchUpdateOutcome::Terminal {
+                    job,
+                    worker_exited: false,
+                });
             }
             "failed" => {
                 child.cleanup_after_exit();
@@ -4839,7 +4857,10 @@ fn watch_update_job_with_timeout<W: Write>(
             progress.job(&final_job);
             return match final_job.state.as_str() {
                 "succeeded" | "paused" | "program_chosen_pending_new_owner" | "superseded" => {
-                    Ok(WatchUpdateOutcome::Terminal(final_job))
+                    Ok(WatchUpdateOutcome::Terminal {
+                        job: final_job,
+                        worker_exited: true,
+                    })
                 }
                 "failed" => Err(format!(
                     "update job {job_id} failed: {}",
@@ -9609,10 +9630,14 @@ mod tests {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            let WatchUpdateOutcome::Terminal(job) = watched.unwrap() else {
+            let WatchUpdateOutcome::Terminal { job, worker_exited } = watched.unwrap() else {
                 panic!("superseded must return Terminal immediately");
             };
             assert_eq!(job.state, "superseded");
+            assert!(
+                !worker_exited,
+                "immediate poll superseded without waiting for worker exit must report worker_exited=false"
+            );
         }
 
         for terminal_state in ["program_chosen_pending_new_owner", "superseded"] {
@@ -9667,12 +9692,15 @@ mod tests {
             let watched_exit =
                 watch_update_job(&store, &exit_job_id, &mut exited_child, &mut progress2);
             updater_thread.join().unwrap();
-            let WatchUpdateOutcome::Terminal(final_job) =
-                watched_exit.unwrap_or_else(|e| panic!("post-exit {terminal_state} failed: {e}"))
+            let WatchUpdateOutcome::Terminal {
+                job: final_job,
+                worker_exited,
+            } = watched_exit.unwrap_or_else(|e| panic!("post-exit {terminal_state} failed: {e}"))
             else {
                 panic!("post-exit {terminal_state} must return Terminal");
             };
             assert_eq!(final_job.state, terminal_state);
+            assert!(worker_exited);
         }
 
         drop(store);
@@ -9757,10 +9785,11 @@ mod tests {
             cleanup_called.load(Ordering::SeqCst),
             "cleanup_after_exit must run after worker exits"
         );
-        let WatchUpdateOutcome::Terminal(job) = outcome else {
+        let WatchUpdateOutcome::Terminal { job, worker_exited } = outcome else {
             panic!("expected Terminal after worker exited");
         };
         assert_eq!(job.state, "program_chosen_pending_new_owner");
+        assert!(worker_exited);
 
         // 2) Real child process (`Direct`): watcher blocks until the process actually exits.
         let direct_job_id = "upd-watch-direct-handoff";
@@ -9806,10 +9835,15 @@ mod tests {
             started_direct.elapsed() >= Duration::from_millis(200),
             "watcher must wait for real Direct worker exit"
         );
-        let WatchUpdateOutcome::Terminal(direct_job) = direct_outcome else {
+        let WatchUpdateOutcome::Terminal {
+            job: direct_job,
+            worker_exited: direct_exited,
+        } = direct_outcome
+        else {
             panic!("expected Terminal after Direct worker exited");
         };
         assert_eq!(direct_job.state, "program_chosen_pending_new_owner");
+        assert!(direct_exited);
 
         drop(store);
         fs::remove_dir_all(root).ok();
@@ -9975,5 +10009,175 @@ mod tests {
         let mut denied = FailWriter(std::io::ErrorKind::PermissionDenied);
         let err = print_json_to(&mut denied, &value).unwrap_err();
         assert!(err.contains("cannot write updater result"), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn h3w10_probe_print_denied_live_worker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PathAndChildGuard {
+            _env_guard: crate::test_env::TestEnvGuard,
+            original_path: Option<String>,
+            child: std::process::Child,
+            root: PathBuf,
+        }
+        impl Drop for PathAndChildGuard {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                match &self.original_path {
+                    Some(prev) => unsafe { std::env::set_var("PATH", prev) },
+                    None => unsafe { std::env::remove_var("PATH") },
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let env_guard = crate::test_env::lock();
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-probe-print-denied-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let log_path = root.join("launchctl.log");
+        let mode_path = root.join("launchctl.mode");
+        let fake_launchctl = bin_dir.join("launchctl");
+        let uid = unsafe { libc::geteuid() };
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             mode=$(cat \"{}\" 2>/dev/null || echo denied)\n\
+             cmd=\"$1\"\n\
+             if [ \"$cmd\" = \"print\" ]; then\n\
+               if [ \"$mode\" = \"denied\" ]; then\n\
+                 printf 'Operation not permitted\\n' >&2\n\
+                 exit 77\n\
+               elif [ \"$mode\" = \"not_found\" ]; then\n\
+                 printf 'Could not find service \"test-only\" in domain for user gui: {uid}\\n' >&2\n\
+                 exit 113\n\
+               elif [ \"$mode\" = \"stopped\" ]; then\n\
+                 printf 'state = not running\\nlast exit code = 0\\n'\n\
+                 exit 0\n\
+               elif [ \"$mode\" = \"running\" ]; then\n\
+                 printf 'pid = 4242\\nstate = running\\n'\n\
+                 exit 0\n\
+               else\n\
+                 printf 'transient error\\n' >&2\n\
+                 exit 1\n\
+               fi\n\
+             fi\n\
+             exit 0\n",
+            log_path.display(),
+            mode_path.display(),
+        );
+        fs::write(&fake_launchctl, script.as_bytes()).unwrap();
+        fs::set_permissions(&fake_launchctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original_path = env::var("PATH").ok();
+        let new_path = match &original_path {
+            Some(prev) => format!("{}:{prev}", bin_dir.display()),
+            None => bin_dir.display().to_string(),
+        };
+        unsafe { std::env::set_var("PATH", &new_path) };
+
+        let sleep_child = std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let sleep_pid = sleep_child.id();
+        let mut guard = PathAndChildGuard {
+            _env_guard: env_guard,
+            original_path,
+            child: sleep_child,
+            root: root.clone(),
+        };
+
+        // 1. Permission denied (exit 77) on `launchctl print` -> unknown (false), live worker
+        //    stays running, and GuiLaunchAgent watcher times out without calling `bootout`.
+        fs::write(&mode_path, "denied").unwrap();
+        assert!(
+            !crate::service_lifecycle::gui_worker_has_exited("test-only"),
+            "exit 77 permission failure must not be treated as worker exited"
+        );
+        assert!(
+            guard.child.try_wait().unwrap().is_none(),
+            "live worker process must still be running"
+        );
+
+        let paths = test_runtime_paths(&root);
+        let store = UpdateStore::open(&paths).unwrap();
+        let job_id = "upd-probe-gui-denied";
+        let now_ms = now_ms_i64();
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: root
+                    .join("update/jobs")
+                    .join(job_id)
+                    .join("herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "installing".to_owned(),
+                detail: Some("bridge handoff in progress".to_owned()),
+                worker_pid: Some(sleep_pid),
+                created_at: now_ms,
+                updated_at: now_ms,
+            })
+            .unwrap();
+        let plist_path = root.join("gui-worker.plist");
+        fs::write(&plist_path, b"plist").unwrap();
+        let mut gui_worker = SpawnedUpdateWorker::GuiLaunchAgent {
+            label: "test-only".to_owned(),
+            plist_path: plist_path.clone(),
+            pid: Some(sleep_pid),
+        };
+        let mut progress = UpdateProgress::new(Vec::<u8>::new(), true);
+        let outcome = watch_update_job_with_timeout(
+            &store,
+            job_id,
+            &mut gui_worker,
+            &mut progress,
+            Duration::from_millis(160),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, WatchUpdateOutcome::TimedOut { .. }),
+            "watcher must time out rather than cleaning up on exit 77"
+        );
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(log.contains(&format!("print gui/{uid}/test-only")));
+        assert!(
+            !log.contains("bootout"),
+            "watcher must NOT bootout worker on print exit 77: {log}"
+        );
+        assert!(
+            plist_path.exists(),
+            "plist must not be deleted on print exit 77"
+        );
+
+        // 2. Explicit not-found -> true.
+        fs::write(&mode_path, "not_found").unwrap();
+        assert!(crate::service_lifecycle::gui_worker_has_exited("test-only"));
+
+        // 3. Successful print with stopped vs running, and generic transient error.
+        fs::write(&mode_path, "stopped").unwrap();
+        assert!(crate::service_lifecycle::gui_worker_has_exited("test-only"));
+        fs::write(&mode_path, "running").unwrap();
+        assert!(!crate::service_lifecycle::gui_worker_has_exited(
+            "test-only"
+        ));
+        fs::write(&mode_path, "transient").unwrap();
+        assert!(!crate::service_lifecycle::gui_worker_has_exited(
+            "test-only"
+        ));
     }
 }

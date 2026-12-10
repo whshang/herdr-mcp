@@ -610,6 +610,9 @@ pub enum UpdateCommand {
     Worker {
         job_id: String,
     },
+    BridgeHandoffRecover {
+        job_id: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3347,6 +3350,15 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "status" => Ok(Command::Update(UpdateCommand::Status)),
         [subcommand, flag, value] if subcommand == "worker" && flag == "--job" => {
             Ok(Command::Update(UpdateCommand::Worker {
+                job_id: value.clone(),
+            }))
+        }
+        [subcommand, flag, value, recover_flag]
+            if subcommand == "worker"
+                && flag == "--job"
+                && recover_flag == "--bridge-handoff-recovery" =>
+        {
+            Ok(Command::Update(UpdateCommand::BridgeHandoffRecover {
                 job_id: value.clone(),
             }))
         }
