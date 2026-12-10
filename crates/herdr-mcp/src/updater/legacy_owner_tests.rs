@@ -2056,3 +2056,194 @@ fn legacy_owner_takeover_accepts_1_5_1_and_enforces_version_and_missing_journal_
         assert_eq!(rig.read_job().state, "succeeded");
     }
 }
+
+fn sqlite_rows(db: &Path, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn.prepare(sql).unwrap();
+    let width = stmt.column_count();
+    stmt.query_map([], |row| {
+        (0..width)
+            .map(|i| row.get::<_, rusqlite::types::Value>(i))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
+}
+
+fn sqlite_schema_version(db: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .unwrap()
+    .parse()
+    .unwrap()
+}
+
+fn dir_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                out.push((
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Every store write stock v1.4.1 (tag v1.4.1, commit 6c194d8f) can issue on its own
+/// startup, update and install paths, replayed verbatim against the post-bridge config.
+/// Stock v1.4.1 has no Edge CAS client and never names `update/bridge-tx`, so those
+/// records have no stock writer at all.
+fn replay_stock_v141_against_post_bridge_config(rig: &OwnerRig) {
+    let update_db = rig.config.join("update/state.db");
+    let state_db = rig.config.join("state.db");
+    // Both stores open on v1.4.1 without migration or refusal: updater_store.rs
+    // UPDATE_STORE_SCHEMA_VERSION = 3 (accepts 1..=3), state_store.rs SCHEMA_VERSION = 16.
+    assert!((1..=3).contains(&sqlite_schema_version(&update_db)));
+    assert_eq!(sqlite_schema_version(&state_db), 16);
+    // `update repair` refuses before any change when the store is not newer than 3.
+    assert!(sqlite_schema_version(&update_db) <= 3);
+
+    let update = rusqlite::Connection::open(&update_db).unwrap();
+    // `recover_or_reject_active_update` only sees queued/installing jobs.
+    let active: Vec<String> = update
+        .prepare("SELECT job_id FROM update_jobs WHERE state IN ('queued', 'installing') ORDER BY created_at DESC LIMIT 1")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(active.is_empty(), "stock recovery must find no active job");
+    // `fail_active_update_job` is conditioned on an active state.
+    let failed = update
+        .execute(
+            "UPDATE update_jobs
+             SET state = 'failed', detail = ?2, updated_at = ?3
+             WHERE job_id = ?1 AND state IN ('queued', 'installing')",
+            rusqlite::params![
+                rig.job_id,
+                "previous update worker is no longer running",
+                999_999
+            ],
+        )
+        .unwrap();
+    assert_eq!(failed, 0);
+    // `update worker <job>` refuses a non-queued job before `set_update_worker_pid`.
+    let state: String = update
+        .query_row(
+            "SELECT state FROM update_jobs WHERE job_id = ?1",
+            [&rig.job_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(state, "queued", "stock worker must refuse before writing");
+    drop(update);
+
+    // Stock `service install` of its own program: append-only generation transition plus
+    // program selection (runtime/current and split plist) back to the source generation.
+    let state = rusqlite::Connection::open(&state_db).unwrap();
+    state
+        .execute(
+            "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+             VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+            rusqlite::params![
+                rig.source_gen,
+                999_999,
+                "{\"trigger\":\"stock-v141-reinstall\"}"
+            ],
+        )
+        .unwrap();
+    drop(state);
+    let current = rig.config.join("runtime/current");
+    fs::remove_file(&current).unwrap();
+    symlink(Path::new("generations").join(&rig.source_gen), &current).unwrap();
+    fs::write(&rig.plist_path, &rig.source_plist_bytes).unwrap();
+}
+
+#[test]
+fn legacy_owner_downgrade_to_stock_v141_after_success_keeps_every_new_ack() {
+    let _env_guard = crate::test_env::lock();
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("downgrade-after-success", dead_old_owner);
+    rig.write_journal(BridgeTxPhase::Claimed, false, dead_old_owner, true);
+    let edge = FakeEdgeCompleteServer::start(false);
+    let (_hook, _hook_guard, rx) = rig.hook(
+        true,
+        Some(std::process::id() as libc::pid_t),
+        Some(edge.client()),
+        None,
+        None,
+    );
+    run_host_entry(Some(rx)).expect("bridge owner takeover must succeed");
+    assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+
+    // New ACKs written by the successful bridge.
+    let update_db = rig.config.join("update/state.db");
+    let state_db = rig.config.join("state.db");
+    let retired = rig.config.join("update/bridge-tx/retired");
+    assert!(rig.read_journal().is_none());
+    let job = rig.read_job();
+    assert_eq!(job.state, "succeeded");
+    let retired_files = dir_files(&retired);
+    let retired_journal: BridgeProgramTxJournal = retired_files
+        .iter()
+        .find(|(path, _)| path.ends_with("active.json"))
+        .map(|(_, bytes)| serde_json::from_slice(bytes).unwrap())
+        .expect("retired journal");
+    assert_eq!(retired_journal.phase, BridgeTxPhase::OwnerConfirmed);
+    assert!(retired_journal.edge_complete_confirmed);
+    assert!(retired_journal.business_admitted);
+    let jobs_before = sqlite_rows(&update_db, "SELECT * FROM update_jobs ORDER BY job_id");
+    let update_meta_before = sqlite_rows(&update_db, "SELECT key, value FROM meta ORDER BY key");
+    let events_before = sqlite_rows(&state_db, "SELECT * FROM service_events ORDER BY event_id");
+    let bridge_transition = StateStore::open_in_dir(&rig.config, "state")
+        .unwrap()
+        .latest_generation_transition()
+        .unwrap()
+        .unwrap();
+    assert!(bridge_transition.trigger.contains(&rig.job_id));
+    let store_meta = fs::metadata(&state_db).unwrap();
+
+    replay_stock_v141_against_post_bridge_config(&rig);
+
+    // Program selection moved back; every new ACK is byte-identical.
+    assert_eq!(
+        fs::read_link(rig.config.join("runtime/current")).unwrap(),
+        Path::new("generations").join(&rig.source_gen)
+    );
+    assert_eq!(
+        sqlite_rows(&update_db, "SELECT * FROM update_jobs ORDER BY job_id"),
+        jobs_before
+    );
+    assert_eq!(
+        sqlite_rows(&update_db, "SELECT key, value FROM meta ORDER BY key"),
+        update_meta_before
+    );
+    let events_after = sqlite_rows(&state_db, "SELECT * FROM service_events ORDER BY event_id");
+    assert_eq!(events_after.len(), events_before.len() + 1);
+    assert_eq!(
+        &events_after[..events_before.len()],
+        events_before.as_slice()
+    );
+    assert_eq!(dir_files(&retired), retired_files);
+    assert!(rig.read_journal().is_none());
+    let store_meta_after = fs::metadata(&state_db).unwrap();
+    assert_eq!(
+        (store_meta_after.dev(), store_meta_after.ino()),
+        (store_meta.dev(), store_meta.ino())
+    );
+    assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+}
