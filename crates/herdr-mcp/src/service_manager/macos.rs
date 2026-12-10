@@ -1602,23 +1602,35 @@ fn install(
 
 pub(crate) fn recover_app_transaction_on_host_start() -> Result<HostStartRecoveryAction, String> {
     let runtime = RuntimePaths::discover()?;
-    recover_app_transaction_on_host_start_for(&runtime.config_dir)
+    let action = recover_app_transaction_on_host_start_for(&runtime.config_dir)?;
+    if action == HostStartRecoveryAction::Proceed {
+        let state_dir = runtime.effective_candidate_state_dir();
+        if state_dir != runtime.config_dir {
+            crate::updater::precheck_bridge_owner_takeover_paths(&runtime.config_dir, &state_dir)?;
+        }
+    }
+    Ok(action)
 }
 
 fn recover_app_transaction_on_host_start_for(
     config_dir: &Path,
 ) -> Result<HostStartRecoveryAction, String> {
-    if !app_tx::has_active_app_transaction_file(config_dir)? {
-        return Ok(HostStartRecoveryAction::Proceed);
+    let action = if !app_tx::has_active_app_transaction_file(config_dir)? {
+        HostStartRecoveryAction::Proceed
+    } else {
+        let paths = ServicePaths::discover_for_app_recovery()?;
+        let env_gen = env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
+        app_tx::recover_app_transaction_on_host_start_in(
+            &paths,
+            &app_tx::RealAppTransactionOps,
+            u64::from(std::process::id()),
+            env_gen.as_deref(),
+        )?
+    };
+    if action == HostStartRecoveryAction::Proceed {
+        crate::updater::precheck_bridge_owner_takeover_paths(config_dir, config_dir)?;
     }
-    let paths = ServicePaths::discover_for_app_recovery()?;
-    let env_gen = env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
-    app_tx::recover_app_transaction_on_host_start_in(
-        &paths,
-        &app_tx::RealAppTransactionOps,
-        u64::from(std::process::id()),
-        env_gen.as_deref(),
-    )
+    Ok(action)
 }
 
 pub(crate) fn stage_host_app_update(

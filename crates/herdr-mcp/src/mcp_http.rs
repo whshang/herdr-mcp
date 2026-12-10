@@ -413,6 +413,10 @@ pub(crate) struct PreparedCandidateServer {
     pub(crate) config: crate::config::Config,
     pub(crate) runtime_token: String,
     pub(crate) runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    #[cfg(target_os = "macos")]
+    pub(crate) state_store: Arc<Mutex<StateStore>>,
+    #[cfg(target_os = "macos")]
+    pub(crate) bridge_takeover: Option<crate::updater::AdmittedBridgeOwnerTakeover>,
     listener: tokio::net::TcpListener,
     app: Router,
     tailnet_supervisor: Option<tailnet::TailnetListenerSupervisor>,
@@ -511,6 +515,11 @@ async fn prepare_candidate_server_with_store(
     if host_status.is_none() {
         crate::service_manager::precheck_standalone_candidate(&paths.config_dir, &exec_state_dir)?;
     }
+    #[cfg(target_os = "macos")]
+    let bridge_takeover =
+        crate::updater::takeover_bridge_owner_before_business(&paths, &exec_state_dir)?;
+    #[cfg(all(test, target_os = "macos"))]
+    crate::updater::record_bridge_owner_test_step(&paths.config_dir, "before_state_store_open");
     let (state_store, admitted_exec, admitted_prompt) = open_store(&exec_state_dir)?;
     runtime_started_at_ms();
     let (cache, exec, prompt) = candidate_workers(
@@ -640,6 +649,10 @@ async fn prepare_candidate_server_with_store(
         config: loaded_config,
         runtime_token: token,
         runtime_backend,
+        #[cfg(target_os = "macos")]
+        state_store: state.state_store,
+        #[cfg(target_os = "macos")]
+        bridge_takeover,
         listener,
         app,
         tailnet_supervisor,
@@ -682,6 +695,48 @@ where
     tcp_result.map_err(|error| format!("candidate HTTP server failed: {error}"))
 }
 
+pub(crate) async fn serve_candidate_with_shutdown<F>(
+    port: u16,
+    runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut prepared = prepare_candidate_server(port, runtime_backend, None).await?;
+    let bound_address = prepared.bound_address;
+    #[cfg(target_os = "macos")]
+    let takeover_task = prepared.bridge_takeover.take().map(|takeover| {
+        let state_store = prepared.state_store.clone();
+        let paths = prepared.paths.clone();
+        let config = prepared.config.clone();
+        let bound_port = bound_address.port();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = crate::updater::finalize_bridge_owner_takeover_for_split_candidate(
+                &takeover,
+                &state_store,
+                &paths,
+                &config,
+                bound_port,
+            ) {
+                eprintln!("[herdr-mcp] bridge owner takeover finalization incomplete: {error}");
+            }
+        })
+    });
+    println!(
+        "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
+        env!("CARGO_PKG_VERSION")
+    );
+    let serve_result = serve_prepared_candidate(prepared, shutdown).await;
+    #[cfg(target_os = "macos")]
+    if let Some(task) = takeover_task {
+        let _ = task.await;
+    }
+    serve_result?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn serve_candidate(
     port: u16,
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
@@ -690,16 +745,11 @@ pub fn serve_candidate(
         .enable_all()
         .build()
         .map_err(|error| format!("cannot build candidate Tokio runtime: {error}"))?;
-    runtime.block_on(async move {
-        let prepared = prepare_candidate_server(port, runtime_backend, None).await?;
-        let bound_address = prepared.bound_address;
-        println!(
-            "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
-            env!("CARGO_PKG_VERSION")
-        );
-        serve_prepared_candidate(prepared, shutdown_signal()).await?;
-        Ok(ExitCode::SUCCESS)
-    })
+    runtime.block_on(serve_candidate_with_shutdown(
+        port,
+        runtime_backend,
+        shutdown_signal(),
+    ))
 }
 
 /// State for the loopback-only private tailnet control entry (DG-1 option B).

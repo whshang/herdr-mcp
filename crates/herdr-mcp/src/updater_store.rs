@@ -74,6 +74,14 @@ pub struct UpdateJobSnapshot {
     pub store_identity: StoreObjectIdentity,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishBridgeInstallOutcome {
+    Finished,
+    AlreadySucceeded,
+    Conflict,
+}
+
 #[derive(Debug)]
 pub struct UpdateStore {
     conn: Connection,
@@ -466,6 +474,100 @@ impl UpdateStore {
         tx.commit()
             .map_err(|error| format!("cannot commit chosen job reconcile: {error}"))?;
         Ok(changed == 1)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn finish_bridge_install_if_unchanged(
+        &mut self,
+        expected: &UpdateJobRecord,
+        detail: &str,
+        now_ms: i64,
+        before_write: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<FinishBridgeInstallOutcome, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start bridge finish transaction: {error}"))?;
+        if !before_write()? {
+            return Ok(FinishBridgeInstallOutcome::Conflict);
+        }
+        let schema_version = read_schema_version(&tx)?;
+        let Some(current) = tx
+            .query_row(
+                &Self::job_query_on(&tx, "WHERE job_id = ?1")?,
+                [expected.job_id.as_str()],
+                decode_update_job,
+            )
+            .optional()
+            .map_err(|error| format!("cannot read job for bridge finish: {error}"))?
+        else {
+            return Ok(FinishBridgeInstallOutcome::Conflict);
+        };
+        if current.version != expected.version
+            || current.target != expected.target
+            || current.asset_name != expected.asset_name
+            || current.sha256 != expected.sha256
+            || current.binary_path != expected.binary_path
+            || current.created_at != expected.created_at
+            || current.state_schema_source != expected.state_schema_source
+            || current.state_schema_target != expected.state_schema_target
+        {
+            return Ok(FinishBridgeInstallOutcome::Conflict);
+        }
+        if current.state == "succeeded" {
+            tx.commit()
+                .map_err(|error| format!("cannot commit bridge finish check: {error}"))?;
+            return Ok(FinishBridgeInstallOutcome::AlreadySucceeded);
+        }
+        let schema_where = schema_columns_where_clause(schema_version, 14, 15);
+        let next_updated_at = now_ms.max(expected.updated_at.saturating_add(1));
+        let changed = tx
+            .execute(
+                &format!(
+                    "UPDATE update_jobs
+                     SET state = 'succeeded',
+                         detail = ?2,
+                         worker_pid = NULL,
+                         updated_at = ?3
+                     WHERE job_id = ?1
+                       AND state = ?4
+                       AND version = ?5
+                       AND target = ?6
+                       AND asset_name = ?7
+                       AND sha256 = ?8
+                       AND binary_path = ?9
+                       AND created_at = ?10
+                       AND updated_at = ?11
+                       AND detail IS ?12
+                       AND worker_pid IS ?13
+                       AND {schema_where}"
+                ),
+                params![
+                    expected.job_id,
+                    bounded_detail(Some(detail)),
+                    next_updated_at,
+                    expected.state,
+                    expected.version,
+                    expected.target,
+                    expected.asset_name,
+                    expected.sha256,
+                    expected.binary_path,
+                    expected.created_at,
+                    expected.updated_at,
+                    expected.detail,
+                    expected.worker_pid.map(i64::from),
+                    expected.state_schema_source,
+                    expected.state_schema_target,
+                ],
+            )
+            .map_err(|error| format!("cannot finish bridge update job: {error}"))?;
+        if changed != 1 {
+            return Ok(FinishBridgeInstallOutcome::Conflict);
+        }
+        migrate(&tx)?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit bridge finish: {error}"))?;
+        Ok(FinishBridgeInstallOutcome::Finished)
     }
 
     #[cfg(target_os = "macos")]

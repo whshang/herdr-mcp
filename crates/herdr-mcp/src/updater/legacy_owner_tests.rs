@@ -1,0 +1,1149 @@
+use super::{
+    edge_cas::EdgeCasClient,
+    legacy_worker::{
+        self, BridgeOwnerCrashPoint, BridgeOwnerTestHook, BridgeOwnerTestHookGuard,
+        BridgeProgramTxJournal, BridgeTxPhase, bridge_chosen_detail_marker,
+        bridge_claim_detail_marker, install_bridge_owner_test_hook, read_existing_bridge_journal,
+        write_bridge_journal,
+    },
+    sha256_bytes,
+};
+use crate::{
+    config::{Config, RuntimeBackend as ConfigRuntimeBackend},
+    instance::InstanceId,
+    paths::RuntimePaths,
+    platform_observe_macos,
+    runtime_adapter::{RuntimeBackend, RuntimeBackendSelection},
+    state_store::StateStore,
+    updater_store::{FileObjectIdentity, UpdateJobRecord, UpdateStore},
+};
+use std::{
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    net::TcpListener,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use url::Url;
+
+const SOURCE_BYTES: &[u8] = b"herdr-mcp-v141-source-fixture";
+const TARGET_BYTES: &[u8] = b"herdr-mcp-v150-target-fixture";
+
+struct EnvRestore {
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvRestore {
+    fn set(
+        pairs: &[(&'static str, Option<&Path>)],
+        strings: &[(&'static str, Option<&str>)],
+    ) -> Self {
+        let mut saved = Vec::new();
+        for (key, val) in pairs {
+            saved.push((*key, std::env::var_os(key)));
+            match val {
+                Some(path) => unsafe { std::env::set_var(key, path) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        for (key, val) in strings {
+            saved.push((*key, std::env::var_os(key)));
+            match val {
+                Some(text) => unsafe { std::env::set_var(key, text) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(val) => unsafe { std::env::set_var(key, val) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn spawn_sleep() -> Self {
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sleep");
+        Self(Some(child))
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.as_ref().expect("child").id()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn exited_true_pid() -> u32 {
+    let mut child = Command::new("/usr/bin/true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn /usr/bin/true");
+    let pid = child.id();
+    let status = child.wait().expect("wait /usr/bin/true");
+    assert!(status.success());
+    pid
+}
+
+struct FakeEdgeCompleteServer {
+    origin: String,
+    calls: Arc<AtomicU64>,
+    fail_complete: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeEdgeCompleteServer {
+    fn start(fail_initially: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake edge");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking fake edge");
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let fail_complete = Arc::new(AtomicBool::new(fail_initially));
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls_t = Arc::clone(&calls);
+        let fail_t = Arc::clone(&fail_complete);
+        let stop_t = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 8192];
+                        let mut read_len = 0usize;
+                        loop {
+                            match stream.read(&mut buf[read_len..]) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    read_len += n;
+                                    if let Some(hdr_end) =
+                                        buf[..read_len].windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                                        let content_len = hdr
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                if k.eq_ignore_ascii_case("content-length") {
+                                                    v.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        if read_len >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                    if read_len == buf.len() {
+                                        break;
+                                    }
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(hdr_end) =
+                            buf[..read_len].windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&buf[hdr_end + 4..read_len])
+                                    .unwrap_or_default();
+                            calls_t.fetch_add(1, Ordering::SeqCst);
+                            let (status, resp_body) = if fail_t.load(Ordering::SeqCst) {
+                                (
+                                    "500 Internal Server Error",
+                                    serde_json::json!({"ok": false, "code": "edge_unavailable"}),
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "ok": true,
+                                        "outcome": "spent",
+                                        "serial": 7,
+                                        "attempt_id": body["attempt_id"],
+                                        "instance": body["instance"],
+                                        "epoch": body["epoch"],
+                                        "pair_digest": body["pair_digest"],
+                                    }),
+                                )
+                            };
+                            let encoded = serde_json::to_vec(&resp_body).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                encoded.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&encoded);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            origin: format!("http://{addr}"),
+            calls,
+            fail_complete,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn client(&self) -> EdgeCasClient {
+        EdgeCasClient::new(
+            Url::parse(&self.origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for FakeEdgeCompleteServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.origin.strip_prefix("http://").unwrap());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct OwnerRig {
+    root: PathBuf,
+    config: PathBuf,
+    plist_path: PathBuf,
+    job_id: String,
+    source_gen: String,
+    target_gen: String,
+    source_sha: String,
+    target_sha: String,
+    source_plist_bytes: Vec<u8>,
+    target_plist_bytes: Vec<u8>,
+    store_identity: FileObjectIdentity,
+    _env: EnvRestore,
+}
+
+impl OwnerRig {
+    fn new(tag: &str, dead_source_owner_pid: u32) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp dir");
+        let root = base.join(format!("h3w6-owner-{tag}-{}-{id}", std::process::id()));
+        let home = root.join("home");
+        let config = home.join(".config/herdr-mcp");
+        let launch_agents = home.join("Library/LaunchAgents");
+        fs::create_dir_all(&launch_agents).unwrap();
+        fs::create_dir_all(config.join("runtime/generations")).unwrap();
+        fs::create_dir_all(config.join("update/bridge-tx")).unwrap();
+
+        let source_sha = sha256_bytes(SOURCE_BYTES);
+        let target_sha = sha256_bytes(TARGET_BYTES);
+        let source_gen = format!("rust-{}", &source_sha[..16]);
+        let target_gen = format!("rust-{}", &target_sha[..16]);
+
+        let source_dir = config.join("runtime/generations").join(&source_gen);
+        let target_dir = config.join("runtime/generations").join(&target_gen);
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(source_dir.join("herdr-mcp"), SOURCE_BYTES).unwrap();
+        fs::write(target_dir.join("herdr-mcp"), TARGET_BYTES).unwrap();
+        fs::set_permissions(
+            source_dir.join("herdr-mcp"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(
+            target_dir.join("herdr-mcp"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        // Point runtime/current at the chosen target generation.
+        symlink(
+            Path::new("generations").join(&target_gen),
+            config.join("runtime/current"),
+        )
+        .unwrap();
+
+        let label = InstanceId::default_instance().service_label();
+        let plist_path = launch_agents.join(format!("{label}.plist"));
+        let current_bin = config.join("runtime/current/herdr-mcp");
+        let make_plist = |generation: &str| {
+            format!(
+                concat!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                    "<plist version=\"1.0\"><dict>\n",
+                    "<key>Label</key><string>{}</string>\n",
+                    "<key>ProgramArguments</key><array><string>{}</string><string>candidate</string><string>--port</string><string>45871</string></array>\n",
+                    "<key>EnvironmentVariables</key><dict>\n",
+                    "<key>HERDR_MCP_SERVICE_IMPL</key><string>rust-v1</string>\n",
+                    "<key>HERDR_MCP_RUNTIME_GENERATION</key><string>{}</string>\n",
+                    "<key>HERDR_MCP_CONFIG_DIR</key><string>{}</string>\n",
+                    "<key>HERDR_MCP_STATE_DIR</key><string>{}</string>\n",
+                    "<key>HERDR_MCP_TCC_BROKER</key><string>1</string>\n",
+                    "</dict>\n",
+                    "</dict></plist>\n"
+                ),
+                label,
+                current_bin.display(),
+                generation,
+                config.display(),
+                config.display()
+            )
+            .into_bytes()
+        };
+        let source_plist_bytes = make_plist(&source_gen);
+        let target_plist_bytes = make_plist(&target_gen);
+        fs::write(&plist_path, &target_plist_bytes).unwrap();
+        fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut cfg = Config::fresh_install_default_for_instance(&InstanceId::default_instance());
+        cfg.runtime_backend = ConfigRuntimeBackend::None;
+        fs::write(config.join("config.json"), cfg.render()).unwrap();
+        fs::set_permissions(
+            config.join("config.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let state_store = StateStore::open_in_dir(&config, "state").unwrap();
+        state_store
+            .record_service_event("pre_bridge_ack", "ok", Some(&source_gen), 50, Some("kept"))
+            .unwrap();
+        drop(state_store);
+        let store_meta = fs::metadata(config.join("state.db")).unwrap();
+        let store_identity = FileObjectIdentity {
+            dev: store_meta.dev(),
+            ino: store_meta.ino(),
+        };
+
+        let env = EnvRestore::set(
+            &[
+                ("HOME", Some(home.as_path())),
+                ("HERDR_MCP_CONFIG_DIR", Some(config.as_path())),
+                ("HERDR_MCP_STATE_DIR", Some(config.as_path())),
+            ],
+            &[
+                ("HERDR_MCP_INSTANCE", None),
+                ("HERDR_MCP_RUNTIME_BACKEND", Some("none")),
+                ("HERDR_MCP_TOKEN", Some("isolated-owner-test-token")),
+                ("HERDR_MCP_CHILD_REGISTRY", Some("0")),
+                ("HERDR_MCP_SERVICE_LAYOUT", None),
+            ],
+        );
+
+        let job_id = format!("upd-1000-{}-{id}", std::process::id());
+        let staged_bin = config
+            .join("update/jobs")
+            .join(&job_id)
+            .join("herdr-mcp-candidate");
+        fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+        fs::write(&staged_bin, TARGET_BYTES).unwrap();
+
+        let paths = RuntimePaths::discover().unwrap();
+        let update_store = UpdateStore::open(&paths).unwrap();
+        let target_platform = crate::updater::current_target().unwrap().to_owned();
+        let asset_name = format!("herdr-mcp-1.5.0-{target_platform}");
+        update_store
+            .create_update_job(&UpdateJobRecord {
+                job_id: job_id.clone(),
+                version: "1.5.0".to_owned(),
+                target: target_platform,
+                asset_name,
+                sha256: target_sha.clone(),
+                binary_path: staged_bin.display().to_string(),
+                state_schema_source: crate::state_store::SCHEMA_VERSION,
+                state_schema_target: crate::state_store::SCHEMA_VERSION,
+                state: "queued".to_owned(),
+                detail: None,
+                worker_pid: Some(dead_source_owner_pid),
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+        drop(update_store);
+
+        let rig = Self {
+            root,
+            config,
+            plist_path,
+            job_id,
+            source_gen,
+            target_gen,
+            source_sha,
+            target_sha,
+            source_plist_bytes,
+            target_plist_bytes,
+            store_identity,
+            _env: env,
+        };
+        rig.write_journal(BridgeTxPhase::Chosen, true, dead_source_owner_pid, true);
+        rig
+    }
+
+    fn config_identity(&self) -> FileObjectIdentity {
+        let meta = fs::metadata(&self.config).unwrap();
+        FileObjectIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn write_journal(
+        &self,
+        phase: BridgeTxPhase,
+        edge_complete_confirmed: bool,
+        source_owner_pid: u32,
+        reconcile_row: bool,
+    ) {
+        let cfg_id = self.config_identity();
+        let target_platform = crate::updater::current_target().unwrap().to_owned();
+        let asset_name = format!("herdr-mcp-1.5.0-{target_platform}");
+        let pair_digest = "a".repeat(64);
+        let worker_pid = exited_true_pid();
+        let journal = BridgeProgramTxJournal {
+            schema_version: 1,
+            job_id: self.job_id.clone(),
+            instance: "default".to_owned(),
+            epoch: 100,
+            edge_serial: 7,
+            pair_digest,
+            source_sha256: self.source_sha.clone(),
+            target_sha256: self.target_sha.clone(),
+            target_version: Some("1.5.0".to_owned()),
+            target_platform: Some(target_platform),
+            target_asset_name: Some(asset_name),
+            source_generation: self.source_gen.clone(),
+            target_generation: self.target_gen.clone(),
+            install_dev: cfg_id.dev,
+            install_ino: cfg_id.ino,
+            store_dev: self.store_identity.dev,
+            store_ino: self.store_identity.ino,
+            service_label: InstanceId::default_instance().service_label(),
+            source_plist_sha256: sha256_bytes(&self.source_plist_bytes),
+            target_plist_sha256: sha256_bytes(&self.target_plist_bytes),
+            claimed_worker_pid: worker_pid,
+            initial_worker_pid: Some(worker_pid),
+            source_owner_pid: Some(source_owner_pid),
+            source_owner_start_sec: Some(1),
+            source_owner_start_usec: Some(2),
+            confirmed_owner_pid: None,
+            confirmed_owner_start_sec: None,
+            confirmed_owner_start_usec: None,
+            confirmed_owner_vnode_dev: None,
+            confirmed_owner_vnode_ino: None,
+            phase,
+            edge_complete_confirmed,
+            business_admitted: phase == BridgeTxPhase::OwnerConfirmed,
+        };
+        let backup_path = self
+            .config
+            .join("update/bridge-tx")
+            .join(format!("source-plist-{}.bak", self.job_id));
+        fs::write(backup_path, &self.source_plist_bytes).unwrap();
+        let journal_path = self.config.join("update/bridge-tx/active.json");
+        write_bridge_journal(&journal_path, &journal).unwrap();
+
+        if reconcile_row {
+            let paths = RuntimePaths::discover().unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            if phase == BridgeTxPhase::Chosen {
+                let marker = bridge_chosen_detail_marker(
+                    &journal,
+                    if edge_complete_confirmed {
+                        "confirmed"
+                    } else {
+                        "unconfirmed"
+                    },
+                );
+                store
+                    .update_update_job(
+                        &self.job_id,
+                        "program_chosen_pending_new_owner",
+                        Some(&marker),
+                        Some(worker_pid),
+                        200,
+                    )
+                    .unwrap();
+            } else {
+                let marker = bridge_claim_detail_marker(
+                    journal.epoch,
+                    journal.edge_serial,
+                    &journal.pair_digest,
+                );
+                store
+                    .update_update_job(&self.job_id, "queued", Some(&marker), Some(worker_pid), 200)
+                    .unwrap();
+            }
+        }
+    }
+
+    fn hook(
+        &self,
+        match_vnode: bool,
+        launchd_pid: Option<libc::pid_t>,
+        cas_client_override: Option<EdgeCasClient>,
+        link_health_override: Option<Result<(), String>>,
+        crash_point: Option<BridgeOwnerCrashPoint>,
+    ) -> (
+        Arc<BridgeOwnerTestHook>,
+        BridgeOwnerTestHookGuard,
+        mpsc::Receiver<Result<(), String>>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let hook = Arc::new(BridgeOwnerTestHook {
+            allow_named_instance: false,
+            launchd_pid: Arc::new(Mutex::new(launchd_pid)),
+            match_self_vnode_to_target: match_vnode,
+            cas_client_override,
+            link_health_override,
+            crash_point: Mutex::new(crash_point),
+            steps: Arc::new(Mutex::new(Vec::new())),
+            finalization_done_tx: Mutex::new(Some(tx)),
+        });
+        let guard = install_bridge_owner_test_hook(&self.config, Arc::clone(&hook));
+        (hook, guard, rx)
+    }
+
+    fn read_journal(&self) -> Option<BridgeProgramTxJournal> {
+        read_existing_bridge_journal(&self.config).unwrap()
+    }
+
+    fn read_job(&self) -> UpdateJobRecord {
+        let paths = RuntimePaths::discover().unwrap();
+        let store = UpdateStore::open(&paths).unwrap();
+        store.update_job(&self.job_id).unwrap().unwrap()
+    }
+}
+
+impl Drop for OwnerRig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn none_backend() -> RuntimeBackendSelection {
+    RuntimeBackendSelection {
+        backend: RuntimeBackend::None,
+        source: "test",
+        herdr_core_socket: None,
+    }
+}
+
+fn run_candidate_entry(
+    finalization_rx: Option<mpsc::Receiver<Result<(), String>>>,
+) -> Result<(), String> {
+    crate::service_manager::precheck_standalone_candidate(
+        &RuntimePaths::discover()?.config_dir,
+        &RuntimePaths::discover()?.effective_candidate_state_dir(),
+    )?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::spawn(async move {
+            if let Some(rx) = finalization_rx {
+                let _ =
+                    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+                        .await;
+            }
+            let _ = shutdown_tx.send(());
+        });
+        let res = crate::mcp_http::serve_candidate_with_shutdown(0, none_backend(), async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+        let _ = waiter.await;
+        res.map(|_| ())
+    })
+}
+
+fn run_host_entry(
+    finalization_rx: Option<mpsc::Receiver<Result<(), String>>>,
+) -> Result<(), String> {
+    let config_dir = RuntimePaths::discover()?.config_dir;
+    let _ = crate::service_manager::precheck_app_journal_before_host_reap_disposition(&config_dir)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::spawn(async move {
+            if let Some(rx) = finalization_rx {
+                let _ =
+                    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+                        .await;
+            }
+            let _ = shutdown_tx.send(());
+        });
+        let res = crate::host::run_host_for_bridge_takeover_test(0, none_backend(), async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+        let _ = waiter.await;
+        res.map(|_| ())
+    })
+}
+
+#[test]
+fn legacy_owner_takeover_chosen_candidate_and_host_persist_before_business_finish_and_retire() {
+    let _env_guard = crate::test_env::lock();
+
+    // Direct platform observation check on the live running executable.
+    let self_obs = platform_observe_macos::observe_self().unwrap();
+    let self_file = OpenOptions::new()
+        .read(true)
+        .open(std::env::current_exe().unwrap())
+        .unwrap();
+    let self_vnode = platform_observe_macos::vnode_id_of_open_file(&self_file).unwrap();
+    assert_eq!(self_obs.text_vnode, self_vnode);
+
+    // (a1) Split candidate path with Chosen journal.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("happy-candidate", dead_old_owner);
+        let (hook, _hook_guard, rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+
+        run_candidate_entry(Some(rx)).expect("candidate takeover must succeed");
+
+        let steps = hook.steps.lock().unwrap().clone();
+        assert_eq!(
+            steps,
+            vec![
+                "owner_confirmed_persisted",
+                "before_state_store_open",
+                "business_rw_verified",
+                "link_health_verified",
+                "edge_complete_confirmed",
+                "finish_install_succeeded",
+                "journal_retired",
+            ]
+        );
+        assert!(rig.read_journal().is_none(), "active.json must be retired");
+        let paths = RuntimePaths::discover().unwrap();
+        assert!(!legacy_worker::has_bridge_journal_or_corrupt(&paths));
+        assert!(rig.config.join("update/bridge-tx/retired").is_dir());
+
+        let job = rig.read_job();
+        assert_eq!(job.state, "succeeded");
+        assert_eq!(job.worker_pid, None);
+        assert!(job.detail.as_deref().unwrap().contains("verified"));
+
+        // Verify same business store preserved pre-existing row AND recorded transition.
+        let store = StateStore::open_in_dir(&rig.config, "state").unwrap();
+        let transition = store.latest_generation_transition().unwrap().unwrap();
+        assert_eq!(
+            transition.previous_generation.as_deref(),
+            Some(rig.source_gen.as_str())
+        );
+        assert_eq!(
+            transition.new_generation.as_deref(),
+            Some(rig.target_gen.as_str())
+        );
+        assert!(transition.trigger.contains(&rig.job_id));
+        let post_meta = fs::metadata(rig.config.join("state.db")).unwrap();
+        assert_eq!(
+            (post_meta.dev(), post_meta.ino()),
+            (rig.store_identity.dev, rig.store_identity.ino)
+        );
+    }
+
+    // (a2) Host path with Claimed-already-switched + edge_complete_confirmed=false.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("happy-host-claimed-switched", dead_old_owner);
+        rig.write_journal(BridgeTxPhase::Claimed, false, dead_old_owner, true);
+        let edge = FakeEdgeCompleteServer::start(false);
+        let (hook, _hook_guard, rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            Some(edge.client()),
+            None,
+            None,
+        );
+
+        run_host_entry(Some(rx)).expect("host takeover from switched Claimed must succeed");
+
+        let steps = hook.steps.lock().unwrap().clone();
+        assert_eq!(
+            steps,
+            vec![
+                "owner_confirmed_persisted",
+                "before_state_store_open",
+                "business_rw_verified",
+                "link_health_verified",
+                "edge_complete_confirmed",
+                "finish_install_succeeded",
+                "journal_retired",
+            ]
+        );
+        assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+}
+
+#[test]
+fn legacy_owner_takeover_refuses_invalid_proofs_with_zero_business_open() {
+    let _env_guard = crate::test_env::lock();
+
+    enum FailureCase {
+        WrongLabelPid,
+        MissingLabelPid,
+        WrongTextVnode,
+        WrongCurrentTarget,
+        TamperedPlist,
+        ReplacedStoreInode,
+        PhaseClaiming,
+    }
+
+    for (tag, case, expected_err) in [
+        (
+            "wrong-pid",
+            FailureCase::WrongLabelPid,
+            "launchd_label_pid_mismatch",
+        ),
+        (
+            "missing-label",
+            FailureCase::MissingLabelPid,
+            "launchd_label_pid_mismatch",
+        ),
+        (
+            "wrong-vnode",
+            FailureCase::WrongTextVnode,
+            "text_vnode_mismatch",
+        ),
+        (
+            "wrong-current",
+            FailureCase::WrongCurrentTarget,
+            "current_target_mismatch",
+        ),
+        (
+            "tampered-plist",
+            FailureCase::TamperedPlist,
+            "plist_digest_mismatch",
+        ),
+        (
+            "replaced-store",
+            FailureCase::ReplacedStoreInode,
+            "store_identity_mismatch",
+        ),
+        ("claiming", FailureCase::PhaseClaiming, "program_not_chosen"),
+    ] {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new(tag, dead_old_owner);
+        let self_pid = std::process::id() as libc::pid_t;
+        let (match_vnode, launchd_pid) = match case {
+            FailureCase::WrongLabelPid => (true, Some(self_pid + 10_000)),
+            FailureCase::MissingLabelPid => (true, None),
+            FailureCase::WrongTextVnode => (false, Some(self_pid)),
+            FailureCase::WrongCurrentTarget => {
+                fs::remove_file(rig.config.join("runtime/current")).unwrap();
+                symlink(
+                    Path::new("generations").join(&rig.source_gen),
+                    rig.config.join("runtime/current"),
+                )
+                .unwrap();
+                (true, Some(self_pid))
+            }
+            FailureCase::TamperedPlist => {
+                let mut tampered = rig.target_plist_bytes.clone();
+                tampered.extend_from_slice(b"<!-- tampered -->");
+                fs::write(&rig.plist_path, tampered).unwrap();
+                (true, Some(self_pid))
+            }
+            FailureCase::ReplacedStoreInode => {
+                let store_path = rig.config.join("state.db");
+                let tmp_db = rig.root.join("replacement-state.db");
+                fs::copy(&store_path, &tmp_db).unwrap();
+                fs::rename(&tmp_db, &store_path).unwrap();
+                (true, Some(self_pid))
+            }
+            FailureCase::PhaseClaiming => {
+                rig.write_journal(BridgeTxPhase::Claiming, false, dead_old_owner, true);
+                (true, Some(self_pid))
+            }
+        };
+
+        let journal_bytes_before =
+            fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap();
+        let (hook, _hook_guard, _rx) = rig.hook(match_vnode, launchd_pid, None, Some(Ok(())), None);
+
+        let err = run_candidate_entry(None).expect_err(tag);
+        assert!(err.contains(expected_err), "case={tag} err={err}");
+        assert!(
+            !hook
+                .steps
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "before_state_store_open"),
+            "case={tag} opened business store on refusal!"
+        );
+        assert_eq!(
+            fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
+            journal_bytes_before,
+            "case={tag} mutated active.json on refusal"
+        );
+        let paths = RuntimePaths::discover().unwrap();
+        let status = legacy_worker::bridge_takeover_status_view(&paths).unwrap();
+        assert_eq!(status["finish_pending"], true);
+        assert_ne!(rig.read_job().state, "succeeded");
+    }
+}
+
+#[test]
+fn legacy_owner_takeover_refuses_old_owner_holding_label_and_live_confirmed_receipt() {
+    let _env_guard = crate::test_env::lock();
+
+    // (c) Old owner still holding the launchd label -> refused, zero business open.
+    {
+        let live_old_owner = ChildGuard::spawn_sleep();
+        let rig = OwnerRig::new("old-owner-alive", live_old_owner.pid());
+        let (hook, _hook_guard, _rx) = rig.hook(
+            true,
+            Some(live_old_owner.pid() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+
+        let err = run_host_entry(None).unwrap_err();
+        assert!(err.contains("old_owner_still_holds_label"), "{err}");
+        assert!(hook.steps.lock().unwrap().is_empty());
+        assert_eq!(rig.read_job().state, "program_chosen_pending_new_owner");
+    }
+
+    // (c2 / restart semantics) An existing OwnerConfirmed receipt for a still-live other PID
+    // must never admit a different PID.
+    {
+        let live_confirmed_owner = ChildGuard::spawn_sleep();
+        let live_obs =
+            platform_observe_macos::observe_pid(live_confirmed_owner.pid() as libc::pid_t).unwrap();
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("receipt-other-pid-alive", dead_old_owner);
+        let mut journal = rig.read_journal().unwrap();
+        journal.phase = BridgeTxPhase::OwnerConfirmed;
+        journal.business_admitted = true;
+        journal.confirmed_owner_pid = Some(live_confirmed_owner.pid());
+        journal.confirmed_owner_start_sec = Some(live_obs.lifetime.started.seconds);
+        journal.confirmed_owner_start_usec = Some(live_obs.lifetime.started.micros);
+        journal.confirmed_owner_vnode_dev = Some(live_obs.text_vnode.device);
+        journal.confirmed_owner_vnode_ino = Some(live_obs.text_vnode.inode);
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &journal).unwrap();
+
+        let (hook, _hook_guard, _rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        let err = run_candidate_entry(None).unwrap_err();
+        assert!(err.contains("previous_confirmed_owner_alive"), "{err}");
+        assert!(hook.steps.lock().unwrap().is_empty());
+        assert_eq!(
+            rig.read_journal().unwrap().phase,
+            BridgeTxPhase::OwnerConfirmed
+        );
+    }
+}
+
+#[test]
+fn legacy_owner_takeover_recovers_from_crash_at_every_window() {
+    let _env_guard = crate::test_env::lock();
+
+    // Window 1: Crash before persisting OwnerConfirmed -> Chosen intact, zero business open -> retry succeeds.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("crash-before-persist", dead_old_owner);
+        let (hook1, guard1, _rx1) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            Some(BridgeOwnerCrashPoint::BeforePersistOwnerConfirmed),
+        );
+        let err = run_candidate_entry(None).unwrap_err();
+        assert!(err.contains("simulated_crash_before_persist"), "{err}");
+        assert!(hook1.steps.lock().unwrap().is_empty());
+        assert_eq!(rig.read_journal().unwrap().phase, BridgeTxPhase::Chosen);
+        drop(guard1);
+
+        let (_hook2, _guard2, rx2) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        run_candidate_entry(Some(rx2)).unwrap();
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+
+    // Window 2: Crash after persisting OwnerConfirmed before business open -> KeepAlive new PID recovers.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("crash-after-persist", dead_old_owner);
+        let (hook1, guard1, _rx1) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            Some(BridgeOwnerCrashPoint::AfterPersistBeforeBusinessOpen),
+        );
+        let err = run_candidate_entry(None).unwrap_err();
+        assert!(
+            err.contains("simulated_crash_after_persist_before_business"),
+            "{err}"
+        );
+        assert_eq!(
+            *hook1.steps.lock().unwrap(),
+            vec!["owner_confirmed_persisted"]
+        );
+        drop(guard1);
+
+        // Simulate KeepAlive restart as a new PID by replacing confirmed_owner_pid with a dead PID.
+        let mut persisted = rig.read_journal().unwrap();
+        assert_eq!(persisted.phase, BridgeTxPhase::OwnerConfirmed);
+        persisted.confirmed_owner_pid = Some(exited_true_pid());
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &persisted).unwrap();
+
+        let (_hook2, _guard2, rx2) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        run_candidate_entry(Some(rx2)).unwrap();
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+
+    // Window 3: Crash after business open before finish_install -> KeepAlive new PID finishes and retires.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("crash-before-finish", dead_old_owner);
+        let (_hook1, guard1, rx1) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            Some(BridgeOwnerCrashPoint::AfterBusinessOpenBeforeFinishInstall),
+        );
+        let (fwd_tx, fwd_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(res.unwrap_err().contains("simulated_crash_before_finish"));
+            let _ = fwd_tx.send(Ok(()));
+        });
+        run_candidate_entry(Some(fwd_rx)).unwrap();
+        waiter.join().unwrap();
+        drop(guard1);
+        assert_ne!(rig.read_job().state, "succeeded");
+        assert!(rig.read_journal().is_some());
+
+        let mut persisted = rig.read_journal().unwrap();
+        persisted.confirmed_owner_pid = Some(exited_true_pid());
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &persisted).unwrap();
+
+        let (_hook2, _guard2, rx2) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        run_candidate_entry(Some(rx2)).unwrap();
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+
+    // Window 4: Crash after finish_install before journal retire -> KeepAlive new PID idempotently retires.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("crash-before-retire", dead_old_owner);
+        let (_hook1, guard1, rx1) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            Some(BridgeOwnerCrashPoint::AfterFinishBeforeRetire),
+        );
+        let (fwd_tx, fwd_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                res.unwrap_err()
+                    .contains("simulated_crash_after_finish_before_retire")
+            );
+            let _ = fwd_tx.send(Ok(()));
+        });
+        run_candidate_entry(Some(fwd_rx)).unwrap();
+        waiter.join().unwrap();
+        drop(guard1);
+        assert_eq!(rig.read_job().state, "succeeded");
+        assert_eq!(
+            rig.read_journal().unwrap().phase,
+            BridgeTxPhase::OwnerConfirmed
+        );
+
+        let mut persisted = rig.read_journal().unwrap();
+        persisted.confirmed_owner_pid = Some(exited_true_pid());
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &persisted).unwrap();
+
+        let (_hook2, _guard2, rx2) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        run_candidate_entry(Some(rx2)).unwrap();
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+}
+
+#[test]
+fn legacy_owner_takeover_retries_unconfirmed_edge_complete_and_blocks_succeeded_on_failure() {
+    let _env_guard = crate::test_env::lock();
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("edge-complete-retry", dead_old_owner);
+    rig.write_journal(BridgeTxPhase::Chosen, false, dead_old_owner, true);
+    let edge = FakeEdgeCompleteServer::start(true);
+
+    // Run 1: Edge complete returns 500 -> never mark succeeded, never retire journal.
+    {
+        let (_hook1, _guard1, rx1) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            Some(edge.client()),
+            Some(Ok(())),
+            None,
+        );
+        let (fwd_tx, fwd_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(res.unwrap_err().contains("edge_complete_unconfirmed"));
+            let _ = fwd_tx.send(Ok(()));
+        });
+        run_host_entry(Some(fwd_rx)).unwrap();
+        waiter.join().unwrap();
+        assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+        assert_ne!(rig.read_job().state, "succeeded");
+        let persisted = rig.read_journal().unwrap();
+        assert_eq!(persisted.phase, BridgeTxPhase::OwnerConfirmed);
+        assert!(!persisted.edge_complete_confirmed);
+    }
+
+    // Run 2: Simulate KeepAlive restart + Link health failure -> still blocks succeeded and retire.
+    {
+        let mut persisted = rig.read_journal().unwrap();
+        persisted.confirmed_owner_pid = Some(exited_true_pid());
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &persisted).unwrap();
+        edge.fail_complete.store(false, Ordering::SeqCst);
+
+        let (_hook2, _guard2, rx2) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            Some(edge.client()),
+            Some(Err("simulated link offline".to_owned())),
+            None,
+        );
+        let (fwd_tx, fwd_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res = rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(res.unwrap_err().contains("simulated link offline"));
+            let _ = fwd_tx.send(Ok(()));
+        });
+        run_host_entry(Some(fwd_rx)).unwrap();
+        waiter.join().unwrap();
+        assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+        assert_ne!(rig.read_job().state, "succeeded");
+        assert!(rig.read_journal().is_some());
+    }
+
+    // Run 3: Link healthy + Edge returns 200 -> retries complete, confirms journal, finishes, retires.
+    {
+        let mut persisted = rig.read_journal().unwrap();
+        persisted.confirmed_owner_pid = Some(exited_true_pid());
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &persisted).unwrap();
+
+        let (_hook3, _guard3, rx3) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            Some(edge.client()),
+            Some(Ok(())),
+            None,
+        );
+        run_host_entry(Some(rx3)).unwrap();
+        assert_eq!(edge.calls.load(Ordering::SeqCst), 2);
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+}

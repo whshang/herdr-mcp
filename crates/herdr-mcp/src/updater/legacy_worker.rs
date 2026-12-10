@@ -19,12 +19,13 @@ use super::{
 };
 use crate::{
     paths::RuntimePaths,
-    platform_observe_macos::{self, ObserveError, ProcessObservation},
+    platform_observe_macos::{self, LifetimeId, ObserveError, ProcessObservation, VnodeId},
     release_trust::{self, ReleaseIdentity},
     service_manager::{self, ServiceLayout, ServiceMutationLease},
+    state_store::{GenerationTransitionRecord, StateStore},
     updater_store::{
-        BRIDGE_CLAIM_DETAIL_PREFIX, FileObjectIdentity, UpdateJobRecord, UpdateJobSnapshot,
-        UpdateStore,
+        BRIDGE_CLAIM_DETAIL_PREFIX, FileObjectIdentity, FinishBridgeInstallOutcome,
+        UpdateJobRecord, UpdateJobSnapshot, UpdateStore,
     },
 };
 use plist::Value as PlistValue;
@@ -36,10 +37,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Seek, SeekFrom, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -97,45 +100,62 @@ pub(super) enum PreMutationDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum BridgeTxPhase {
+pub(super) enum BridgeTxPhase {
     Claiming,
     Claimed,
     Chosen,
+    OwnerConfirmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BridgeProgramTxJournal {
-    schema_version: u64,
-    job_id: String,
-    instance: String,
-    epoch: u64,
-    edge_serial: u64,
-    pair_digest: String,
-    source_sha256: String,
-    target_sha256: String,
+pub(super) struct BridgeProgramTxJournal {
+    pub(super) schema_version: u64,
+    pub(super) job_id: String,
+    pub(super) instance: String,
+    pub(super) epoch: u64,
+    pub(super) edge_serial: u64,
+    pub(super) pair_digest: String,
+    pub(super) source_sha256: String,
+    pub(super) target_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_version: Option<String>,
+    pub(super) target_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_platform: Option<String>,
+    pub(super) target_platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_asset_name: Option<String>,
-    source_generation: String,
-    target_generation: String,
-    install_dev: u64,
-    install_ino: u64,
-    store_dev: u64,
-    store_ino: u64,
-    service_label: String,
-    source_plist_sha256: String,
-    target_plist_sha256: String,
-    claimed_worker_pid: u32,
+    pub(super) target_asset_name: Option<String>,
+    pub(super) source_generation: String,
+    pub(super) target_generation: String,
+    pub(super) install_dev: u64,
+    pub(super) install_ino: u64,
+    pub(super) store_dev: u64,
+    pub(super) store_ino: u64,
+    pub(super) service_label: String,
+    pub(super) source_plist_sha256: String,
+    pub(super) target_plist_sha256: String,
+    pub(super) claimed_worker_pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    initial_worker_pid: Option<u32>,
-    phase: BridgeTxPhase,
+    pub(super) initial_worker_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_owner_start_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_owner_start_usec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_owner_start_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_owner_start_usec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_owner_vnode_dev: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_owner_vnode_ino: Option<u64>,
+    pub(super) phase: BridgeTxPhase,
     #[serde(default)]
-    edge_complete_confirmed: bool,
-    business_admitted: bool,
+    pub(super) edge_complete_confirmed: bool,
+    pub(super) business_admitted: bool,
 }
 
 struct DeclaredBridgeSpec {
@@ -602,6 +622,14 @@ fn run_declared_bridge(
         target_plist_sha256: pinned.target_plist_sha256.clone(),
         claimed_worker_pid: std::process::id(),
         initial_worker_pid: under_lease_snapshot.job.worker_pid,
+        source_owner_pid: u32::try_from(owner_s1.lifetime.pid).ok(),
+        source_owner_start_sec: Some(owner_s1.lifetime.started.seconds),
+        source_owner_start_usec: Some(owner_s1.lifetime.started.micros),
+        confirmed_owner_pid: None,
+        confirmed_owner_start_sec: None,
+        confirmed_owner_start_usec: None,
+        confirmed_owner_vnode_dev: None,
+        confirmed_owner_vnode_ino: None,
         phase: BridgeTxPhase::Claiming,
         edge_complete_confirmed: false,
         business_admitted: false,
@@ -805,7 +833,10 @@ fn run_declared_bridge(
     Ok(ExitCode::from(75))
 }
 
-fn bridge_chosen_detail_marker(journal: &BridgeProgramTxJournal, grant_completion: &str) -> String {
+pub(super) fn bridge_chosen_detail_marker(
+    journal: &BridgeProgramTxJournal,
+    grant_completion: &str,
+) -> String {
     format!(
         "{BRIDGE_CHOSEN_DETAIL_PREFIX}epoch={}:serial={}:pair={}:edge_complete={grant_completion}",
         journal.epoch, journal.edge_serial, journal.pair_digest
@@ -930,7 +961,11 @@ pub(super) fn is_bridge_claim_detail(detail: Option<&str>) -> bool {
     detail.is_some_and(|value| value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX))
 }
 
-fn bridge_claim_detail_marker(epoch: u64, edge_serial: u64, pair_digest: &str) -> String {
+pub(super) fn bridge_claim_detail_marker(
+    epoch: u64,
+    edge_serial: u64,
+    pair_digest: &str,
+) -> String {
     format!("{BRIDGE_CLAIM_DETAIL_PREFIX}epoch={epoch}:serial={edge_serial}:pair={pair_digest}")
 }
 
@@ -942,19 +977,20 @@ fn validate_fresh_job_pid(worker_pid: Option<u32>) -> Result<(), String> {
     }
 }
 
-fn validate_journal_invariants(
+fn validate_journal_base_invariants(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
 ) -> Result<(), String> {
     let instance_key = paths.instance.name().unwrap_or("default");
     if journal.schema_version != 1
-        || journal.business_admitted
         || !super::valid_job_id(&journal.job_id)
         || journal.instance != instance_key
         || journal.epoch == 0
         || journal.edge_serial == 0
         || journal.claimed_worker_pid == 0
         || journal.initial_worker_pid == Some(0)
+        || journal.source_owner_pid == Some(0)
+        || journal.source_owner_start_sec.is_some() != journal.source_owner_start_usec.is_some()
         || journal.service_label.is_empty()
         || !valid_sha256(&journal.pair_digest)
         || !valid_sha256(&journal.source_sha256)
@@ -981,6 +1017,26 @@ fn validate_journal_invariants(
     if journal.source_generation != expected_source_gen
         || journal.target_generation != expected_target_gen
         || journal.source_generation == journal.target_generation
+    {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_journal_invariants(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
+    if journal.phase == BridgeTxPhase::OwnerConfirmed {
+        return Err("legacy_bridge_refused:owner_already_confirmed".to_owned());
+    }
+    validate_journal_base_invariants(paths, journal)?;
+    if journal.business_admitted
+        || journal.confirmed_owner_pid.is_some()
+        || journal.confirmed_owner_start_sec.is_some()
+        || journal.confirmed_owner_start_usec.is_some()
+        || journal.confirmed_owner_vnode_dev.is_some()
+        || journal.confirmed_owner_vnode_ino.is_some()
     {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
@@ -1014,6 +1070,9 @@ fn continue_bridge_from_journal(
     }
     validate_journal_invariants(paths, &journal)?;
 
+    if journal.phase == BridgeTxPhase::OwnerConfirmed {
+        return Err("legacy_bridge_refused:owner_already_confirmed".to_owned());
+    }
     if journal.phase == BridgeTxPhase::Chosen {
         return handle_chosen_direct_reentry(paths, preflight_snapshot, &journal, test_harness);
     }
@@ -1218,7 +1277,9 @@ fn continue_bridge_from_journal(
     let expected_claim_detail =
         bridge_claim_detail_marker(journal.epoch, journal.edge_serial, &journal.pair_digest);
     let claimed_journal = match journal.phase {
-        BridgeTxPhase::Chosen => unreachable!("handled before lease"),
+        BridgeTxPhase::Chosen | BridgeTxPhase::OwnerConfirmed => {
+            unreachable!("handled before lease")
+        }
         BridgeTxPhase::Claiming => {
             let claimed_pid = match resume_claim_state {
                 ResumeClaimState::Committed { claimed_pid } => claimed_pid,
@@ -2084,66 +2145,7 @@ fn retire_pre_switch_bridge_journal_for_j2(
     }
 
     // Durably archive J1's journal and optional backup plist before returning for J2's fresh run.
-    let tx_dir = paths.config_dir.join("update/bridge-tx");
-    let retired_root = tx_dir.join("retired");
-    service_manager::ensure_secure_dir(&retired_root)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    service_manager::sync_dir(&tx_dir)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let archive_dir = retired_root.join(format!(
-        "{}-{}-{}",
-        existing_journal.job_id,
-        stamp,
-        std::process::id()
-    ));
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&archive_dir)
-            .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    }
-    let active_src = tx_dir.join("active.json");
-    let active_dst = archive_dir.join("active.json");
-    fs::rename(&active_src, &active_dst)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    let archived_active = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&active_dst)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    archived_active
-        .sync_all()
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-
-    let backup_name = format!("source-plist-{}.bak", existing_journal.job_id);
-    let backup_src = tx_dir.join(&backup_name);
-    if let Ok(meta) = fs::symlink_metadata(&backup_src)
-        && !meta.file_type().is_symlink()
-        && meta.is_file()
-    {
-        let backup_dst = archive_dir.join(&backup_name);
-        fs::rename(&backup_src, &backup_dst)
-            .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-        let archived_backup = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&backup_dst)
-            .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-        archived_backup
-            .sync_all()
-            .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    }
-
-    service_manager::sync_dir(&archive_dir)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    service_manager::sync_dir(&retired_root)
-        .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-    service_manager::sync_dir(&tx_dir)
+    archive_bridge_tx_files(&paths.config_dir, &existing_journal.job_id, None)
         .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
 
     if let Some(j1) = j1_snapshot.as_ref()
@@ -2216,6 +2218,9 @@ fn classify_resume_claim_state(
         BridgeTxPhase::Chosen => {
             Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned())
         }
+        BridgeTxPhase::OwnerConfirmed => {
+            Err("legacy_bridge_refused:owner_already_confirmed".to_owned())
+        }
         BridgeTxPhase::Claimed => {
             let valid_claim = (job.state == "queued"
                 && detail_str == Some(expected_marker.as_str())
@@ -2278,7 +2283,7 @@ fn prove_previous_executor_gone(prev_pid: u32) -> Result<(), String> {
     }
 }
 
-fn read_existing_bridge_journal(
+pub(super) fn read_existing_bridge_journal(
     config_dir: &Path,
 ) -> Result<Option<BridgeProgramTxJournal>, String> {
     let update_dir = config_dir.join("update");
@@ -2324,7 +2329,10 @@ fn read_existing_bridge_journal(
     Ok(Some(journal))
 }
 
-fn write_bridge_journal(path: &Path, journal: &BridgeProgramTxJournal) -> Result<(), String> {
+pub(super) fn write_bridge_journal(
+    path: &Path,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(journal)
         .map_err(|error| format!("cannot encode bridge transaction journal: {error}"))?;
     service_manager::atomic_write_fsynced_with_parent_sync(
@@ -2775,7 +2783,9 @@ fn pin_local_split_state_for_resume(
                 );
             }
         }
-        BridgeTxPhase::Chosen => unreachable!("chosen phase handled before resume"),
+        BridgeTxPhase::Chosen | BridgeTxPhase::OwnerConfirmed => {
+            unreachable!("chosen/owner_confirmed phase handled before resume")
+        }
     };
 
     let observed_plist_bytes =
@@ -3592,6 +3602,861 @@ fn fetch_github_attestation(
     Ok(bytes)
 }
 
+fn archive_bridge_tx_files(
+    config_dir: &Path,
+    job_id: &str,
+    tag: Option<&str>,
+) -> Result<(), String> {
+    let tx_dir = config_dir.join("update/bridge-tx");
+    let retired_root = tx_dir.join("retired");
+    service_manager::ensure_secure_dir(&retired_root)?;
+    service_manager::sync_dir(&tx_dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir_name = match tag {
+        Some(tag) => format!("{job_id}-{tag}-{stamp}-{}", std::process::id()),
+        None => format!("{job_id}-{stamp}-{}", std::process::id()),
+    };
+    let archive_dir = retired_root.join(dir_name);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&archive_dir)
+            .map_err(|error| format!("cannot create retired bridge-tx archive dir: {error}"))?;
+    }
+    let active_src = tx_dir.join("active.json");
+    let active_dst = archive_dir.join("active.json");
+    fs::rename(&active_src, &active_dst)
+        .map_err(|error| format!("cannot move active bridge journal to retired: {error}"))?;
+    let archived_active = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&active_dst)
+        .map_err(|error| format!("cannot open retired bridge journal: {error}"))?;
+    archived_active
+        .sync_all()
+        .map_err(|error| format!("cannot sync retired bridge journal: {error}"))?;
+
+    let backup_name = format!("source-plist-{job_id}.bak");
+    let backup_src = tx_dir.join(&backup_name);
+    if let Ok(meta) = fs::symlink_metadata(&backup_src)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        let backup_dst = archive_dir.join(&backup_name);
+        fs::rename(&backup_src, &backup_dst)
+            .map_err(|error| format!("cannot move bridge backup plist to retired: {error}"))?;
+        let archived_backup = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&backup_dst)
+            .map_err(|error| format!("cannot open retired bridge backup plist: {error}"))?;
+        archived_backup
+            .sync_all()
+            .map_err(|error| format!("cannot sync retired bridge backup plist: {error}"))?;
+    }
+
+    service_manager::sync_dir(&archive_dir)?;
+    service_manager::sync_dir(&retired_root)?;
+    service_manager::sync_dir(&tx_dir)?;
+    Ok(())
+}
+
+pub(crate) struct AdmittedBridgeOwnerTakeover {
+    paths: RuntimePaths,
+    confirmed_journal: BridgeProgramTxJournal,
+    owner_lifetime: LifetimeId,
+    owner_vnode: VnodeId,
+}
+
+impl AdmittedBridgeOwnerTakeover {
+    pub(crate) fn paths(&self) -> &RuntimePaths {
+        &self.paths
+    }
+}
+
+fn validate_journal_invariants_for_takeover(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
+    validate_journal_base_invariants(paths, journal)
+        .map_err(|_| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+    match journal.phase {
+        BridgeTxPhase::Claiming | BridgeTxPhase::Claimed | BridgeTxPhase::Chosen => {
+            if journal.business_admitted
+                || journal.confirmed_owner_pid.is_some()
+                || journal.confirmed_owner_start_sec.is_some()
+                || journal.confirmed_owner_start_usec.is_some()
+                || journal.confirmed_owner_vnode_dev.is_some()
+                || journal.confirmed_owner_vnode_ino.is_some()
+            {
+                return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+            }
+        }
+        BridgeTxPhase::OwnerConfirmed => {
+            if !journal.business_admitted
+                || journal.confirmed_owner_pid.is_none_or(|pid| pid == 0)
+                || journal.confirmed_owner_start_sec.is_none()
+                || journal.confirmed_owner_start_usec.is_none()
+                || journal.confirmed_owner_vnode_dev.is_none()
+                || journal.confirmed_owner_vnode_ino.is_none()
+            {
+                return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn observe_owner_self(
+    target_file: &File,
+    hook: Option<&BridgeOwnerTestHook>,
+) -> Result<ProcessObservation, String> {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut obs = platform_observe_macos::observe_self()
+        .map_err(|_| "bridge_owner_takeover_refused:self_observation_failed".to_owned())?;
+    #[cfg(test)]
+    if let Some(hook) = hook
+        && hook.match_self_vnode_to_target
+    {
+        obs.text_vnode =
+            platform_observe_macos::vnode_id_of_open_file(target_file).map_err(|_| {
+                "bridge_owner_takeover_refused:target_binary_digest_mismatch".to_owned()
+            })?;
+    }
+    #[cfg(not(test))]
+    let _ = (target_file, hook);
+    Ok(obs)
+}
+
+fn resolve_owner_takeover_label_pid(
+    service_label: &str,
+    hook: Option<&BridgeOwnerTestHook>,
+) -> Option<libc::pid_t> {
+    match hook {
+        Some(hook) => {
+            #[cfg(test)]
+            {
+                *hook.launchd_pid.lock().unwrap()
+            }
+            #[cfg(not(test))]
+            match *hook {}
+        }
+        None => launchd_service_pid(service_label),
+    }
+}
+
+fn verify_previous_confirmed_owner_absent(
+    journal: &BridgeProgramTxJournal,
+    self_lifetime: LifetimeId,
+) -> Result<(), String> {
+    let Some(prev_pid) = journal.confirmed_owner_pid else {
+        return Ok(());
+    };
+    let prev_sec = journal
+        .confirmed_owner_start_sec
+        .ok_or_else(|| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+    let prev_usec = journal
+        .confirmed_owner_start_usec
+        .ok_or_else(|| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+    let self_pid = std::process::id();
+    if prev_pid == self_pid
+        && prev_sec == self_lifetime.started.seconds
+        && prev_usec == self_lifetime.started.micros
+    {
+        return Ok(());
+    }
+    let Ok(pid) = libc::pid_t::try_from(prev_pid) else {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    };
+    if prev_pid == self_pid {
+        // Same PID with a different start time means this process is a fresh exec after PID reuse.
+        return Ok(());
+    }
+    match platform_observe_macos::observe_pid(pid) {
+        Err(ObserveError::ProcessGone) => Ok(()),
+        Ok(obs)
+            if obs.lifetime.started.seconds != prev_sec
+                || obs.lifetime.started.micros != prev_usec =>
+        {
+            Ok(())
+        }
+        Ok(_) | Err(_) => {
+            Err("bridge_owner_takeover_refused:previous_confirmed_owner_alive".to_owned())
+        }
+    }
+}
+
+fn prove_new_owner_live_facts(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    hook: Option<&BridgeOwnerTestHook>,
+) -> Result<(LifetimeId, VnodeId), String> {
+    let home = crate::paths::home_dir()
+        .ok_or_else(|| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    ensure_real_dir(&paths.config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    let canonical_config = fs::canonicalize(&paths.config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    if canonical_config != paths.config_dir {
+        return Err("bridge_owner_takeover_refused:config_identity_mismatch".to_owned());
+    }
+    let config_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&paths.config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    let install_identity = file_object_identity(&config_file)
+        .map_err(|_| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    if install_identity.dev != journal.install_dev || install_identity.ino != journal.install_ino {
+        return Err("bridge_owner_takeover_refused:config_identity_mismatch".to_owned());
+    }
+
+    let store_path = paths.config_dir.join("state.db");
+    ensure_real_regular_file(&store_path)
+        .map_err(|_| "bridge_owner_takeover_refused:store_identity_mismatch".to_owned())?;
+    let store_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&store_path)
+        .map_err(|_| "bridge_owner_takeover_refused:store_identity_mismatch".to_owned())?;
+    let store_identity = file_object_identity(&store_file)
+        .map_err(|_| "bridge_owner_takeover_refused:store_identity_mismatch".to_owned())?;
+    if store_identity.dev != journal.store_dev || store_identity.ino != journal.store_ino {
+        return Err("bridge_owner_takeover_refused:store_identity_mismatch".to_owned());
+    }
+
+    let snap =
+        service_manager::inspect_service_artifacts(&home, &paths.config_dir, &paths.instance);
+    if snap.plist_error.is_some()
+        || snap.current_target_error.is_some()
+        || snap.service_layout != Some(ServiceLayout::SplitCandidateV1)
+        || snap.label != journal.service_label
+        || snap.plist_generation.as_deref() != Some(journal.target_generation.as_str())
+    {
+        return Err("bridge_owner_takeover_refused:service_layout_or_label_mismatch".to_owned());
+    }
+
+    let runtime_dir = paths.config_dir.join("runtime");
+    let generations_dir = runtime_dir.join("generations");
+    let target_gen_dir = generations_dir.join(&journal.target_generation);
+    for dir in [
+        runtime_dir.as_path(),
+        generations_dir.as_path(),
+        target_gen_dir.as_path(),
+    ] {
+        ensure_real_dir(dir)
+            .map_err(|_| "bridge_owner_takeover_refused:current_target_mismatch".to_owned())?;
+    }
+    let current_link = runtime_dir.join("current");
+    let current_meta = fs::symlink_metadata(&current_link)
+        .map_err(|_| "bridge_owner_takeover_refused:current_target_mismatch".to_owned())?;
+    if !current_meta.file_type().is_symlink() {
+        return Err("bridge_owner_takeover_refused:current_target_mismatch".to_owned());
+    }
+    let actual_rel = fs::read_link(&current_link)
+        .map_err(|_| "bridge_owner_takeover_refused:current_target_mismatch".to_owned())?;
+    if actual_rel != PathBuf::from("generations").join(&journal.target_generation) {
+        return Err("bridge_owner_takeover_refused:current_target_mismatch".to_owned());
+    }
+
+    let launch_agents = home.join("Library/LaunchAgents");
+    for dir in [
+        home.as_path(),
+        &home.join("Library"),
+        launch_agents.as_path(),
+    ] {
+        ensure_real_dir(dir)
+            .map_err(|_| "bridge_owner_takeover_refused:plist_digest_mismatch".to_owned())?;
+    }
+    let plist_path = launch_agents.join(format!("{}.plist", snap.label));
+    let plist_bytes = read_bounded_regular_file(&plist_path, PLIST_MAX_BYTES, "split plist")
+        .map_err(|_| "bridge_owner_takeover_refused:plist_digest_mismatch".to_owned())?;
+    if sha256_bytes(&plist_bytes) != journal.target_plist_sha256 {
+        return Err("bridge_owner_takeover_refused:plist_digest_mismatch".to_owned());
+    }
+
+    let target_bin = target_gen_dir.join("herdr-mcp");
+    ensure_real_regular_file(&target_bin)
+        .map_err(|_| "bridge_owner_takeover_refused:target_binary_digest_mismatch".to_owned())?;
+    let target_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target_bin)
+        .map_err(|_| "bridge_owner_takeover_refused:target_binary_digest_mismatch".to_owned())?;
+    verify_open_file_sha256(&target_file, &journal.target_sha256)
+        .map_err(|_| "bridge_owner_takeover_refused:target_binary_digest_mismatch".to_owned())?;
+    let target_vnode = platform_observe_macos::vnode_id_of_open_file(&target_file)
+        .map_err(|_| "bridge_owner_takeover_refused:target_binary_digest_mismatch".to_owned())?;
+
+    let self_s1 = observe_owner_self(&target_file, hook)?;
+    let self_pid = std::process::id();
+    if self_s1.lifetime.pid != self_pid as libc::pid_t {
+        return Err("bridge_owner_takeover_refused:self_observation_failed".to_owned());
+    }
+    if !self_s1.text_vnode.is_same_object(target_vnode) {
+        return Err("bridge_owner_takeover_refused:text_vnode_mismatch".to_owned());
+    }
+
+    let label_pid = resolve_owner_takeover_label_pid(&journal.service_label, hook);
+    if let Some(old_pid) = journal.source_owner_pid {
+        if label_pid == Some(old_pid as libc::pid_t) && old_pid != self_pid {
+            return Err("bridge_owner_takeover_refused:old_owner_still_holds_label".to_owned());
+        }
+        if old_pid == self_pid {
+            let same_exec = journal.source_owner_start_sec.is_none()
+                || (journal.source_owner_start_sec == Some(self_s1.lifetime.started.seconds)
+                    && journal.source_owner_start_usec == Some(self_s1.lifetime.started.micros));
+            if same_exec {
+                return Err("bridge_owner_takeover_refused:old_owner_still_holds_label".to_owned());
+            }
+        }
+    }
+    if label_pid != Some(self_s1.lifetime.pid) {
+        return Err("bridge_owner_takeover_refused:launchd_label_pid_mismatch".to_owned());
+    }
+
+    if journal.phase == BridgeTxPhase::OwnerConfirmed {
+        verify_previous_confirmed_owner_absent(journal, self_s1.lifetime)?;
+    }
+
+    let self_s2 = observe_owner_self(&target_file, hook)?;
+    if self_s2.lifetime != self_s1.lifetime || self_s2.text_vnode != self_s1.text_vnode {
+        return Err("bridge_owner_takeover_refused:owner_identity_unstable".to_owned());
+    }
+
+    Ok((self_s1.lifetime, self_s1.text_vnode))
+}
+
+pub(crate) fn precheck_bridge_owner_takeover_paths(
+    config_dir: &Path,
+    state_dir: &Path,
+) -> Result<(), String> {
+    let config_journal = read_existing_bridge_journal(config_dir)
+        .map_err(|error| format!("bridge_owner_takeover_refused:corrupt_journal:{error}"))?;
+    let state_journal = if state_dir != config_dir {
+        read_existing_bridge_journal(state_dir)
+            .map_err(|error| format!("bridge_owner_takeover_refused:corrupt_journal:{error}"))?
+    } else {
+        None
+    };
+    if config_journal.is_none() && state_journal.is_none() {
+        return Ok(());
+    }
+    if state_dir != config_dir {
+        return Err("bridge_owner_takeover_refused:store_identity_mismatch".to_owned());
+    }
+    let paths = RuntimePaths::discover()?;
+    let canonical_discovered = fs::canonicalize(&paths.config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    let canonical_arg = fs::canonicalize(config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:config_identity_mismatch".to_owned())?;
+    if canonical_discovered != canonical_arg {
+        return Err("bridge_owner_takeover_refused:config_identity_mismatch".to_owned());
+    }
+    takeover_bridge_owner_before_business(&paths, state_dir).map(|_| ())
+}
+
+pub(crate) fn takeover_bridge_owner_before_business(
+    paths: &RuntimePaths,
+    state_dir: &Path,
+) -> Result<Option<AdmittedBridgeOwnerTakeover>, String> {
+    let journal = match read_existing_bridge_journal(&paths.config_dir) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => {
+            if state_dir != paths.config_dir {
+                match read_existing_bridge_journal(state_dir) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(_)) => {
+                        return Err(
+                            "bridge_owner_takeover_refused:store_identity_mismatch".to_owned()
+                        );
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "bridge_owner_takeover_refused:corrupt_journal:{error}"
+                        ));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "bridge_owner_takeover_refused:corrupt_journal:{error}"
+            ));
+        }
+    };
+
+    if state_dir != paths.config_dir {
+        return Err("bridge_owner_takeover_refused:store_identity_mismatch".to_owned());
+    }
+
+    #[cfg(test)]
+    let hook = active_bridge_owner_test_hook(&paths.config_dir);
+    #[cfg(not(test))]
+    let hook: Option<Arc<BridgeOwnerTestHook>> = None;
+
+    let allow_named = hook.as_deref().is_some_and(|h| {
+        #[cfg(test)]
+        {
+            h.allow_named_instance
+        }
+        #[cfg(not(test))]
+        match *h {}
+    });
+    if !paths.instance.is_default() && !allow_named {
+        return Err("bridge_owner_takeover_refused:unknown_instance".to_owned());
+    }
+
+    validate_journal_invariants_for_takeover(paths, &journal)?;
+    ensure_no_conflicting_app_tx(&paths.config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:conflicting_transaction".to_owned())?;
+
+    match journal.phase {
+        BridgeTxPhase::Claiming => {
+            return Err("bridge_owner_takeover_refused:program_not_chosen".to_owned());
+        }
+        BridgeTxPhase::Claimed => {
+            if !current_points_to_target(paths, &journal) {
+                return Err("bridge_owner_takeover_refused:program_not_chosen".to_owned());
+            }
+            if journal.claimed_worker_pid != std::process::id() {
+                prove_previous_executor_gone(journal.claimed_worker_pid).map_err(|_| {
+                    "bridge_owner_takeover_refused:bridge_worker_still_alive".to_owned()
+                })?;
+            }
+        }
+        BridgeTxPhase::Chosen | BridgeTxPhase::OwnerConfirmed => {}
+    }
+
+    let (owner_lifetime, owner_vnode) =
+        prove_new_owner_live_facts(paths, &journal, hook.as_deref())?;
+    let self_pid = std::process::id();
+    if journal.phase == BridgeTxPhase::OwnerConfirmed
+        && journal.confirmed_owner_pid == Some(self_pid)
+        && journal.confirmed_owner_start_sec == Some(owner_lifetime.started.seconds)
+        && journal.confirmed_owner_start_usec == Some(owner_lifetime.started.micros)
+        && journal.confirmed_owner_vnode_dev == Some(owner_vnode.device)
+        && journal.confirmed_owner_vnode_ino == Some(owner_vnode.inode)
+    {
+        return Ok(Some(AdmittedBridgeOwnerTakeover {
+            paths: paths.clone(),
+            confirmed_journal: journal,
+            owner_lifetime,
+            owner_vnode,
+        }));
+    }
+
+    let _lease = ServiceMutationLease::acquire(&paths.config_dir)
+        .map_err(|error| format!("bridge_owner_takeover_refused:lease:{error}"))?;
+    ensure_no_conflicting_app_tx(&paths.config_dir)
+        .map_err(|_| "bridge_owner_takeover_refused:conflicting_transaction".to_owned())?;
+    let fresh_journal = read_existing_bridge_journal(&paths.config_dir)
+        .map_err(|error| format!("bridge_owner_takeover_refused:corrupt_journal:{error}"))?
+        .ok_or_else(|| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+    if fresh_journal != journal {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    }
+    let (recheck_lifetime, recheck_vnode) =
+        prove_new_owner_live_facts(paths, &fresh_journal, hook.as_deref())?;
+    if recheck_lifetime != owner_lifetime || recheck_vnode != owner_vnode {
+        return Err("bridge_owner_takeover_refused:owner_identity_unstable".to_owned());
+    }
+
+    #[cfg(test)]
+    if hook
+        .as_deref()
+        .is_some_and(|h| h.take_crash_point(BridgeOwnerCrashPoint::BeforePersistOwnerConfirmed))
+    {
+        return Err("bridge_owner_takeover_refused:simulated_crash_before_persist".to_owned());
+    }
+
+    let confirmed_journal = BridgeProgramTxJournal {
+        phase: BridgeTxPhase::OwnerConfirmed,
+        business_admitted: true,
+        confirmed_owner_pid: Some(self_pid),
+        confirmed_owner_start_sec: Some(recheck_lifetime.started.seconds),
+        confirmed_owner_start_usec: Some(recheck_lifetime.started.micros),
+        confirmed_owner_vnode_dev: Some(recheck_vnode.device),
+        confirmed_owner_vnode_ino: Some(recheck_vnode.inode),
+        ..fresh_journal
+    };
+    let journal_path = paths.config_dir.join("update/bridge-tx/active.json");
+    write_bridge_journal(&journal_path, &confirmed_journal)
+        .map_err(|error| format!("bridge_owner_takeover_refused:journal_write:{error}"))?;
+    let reread = read_existing_bridge_journal(&paths.config_dir).map_err(|error| {
+        format!("bridge_owner_takeover_refused:journal_reread_mismatch:{error}")
+    })?;
+    if reread.as_ref() != Some(&confirmed_journal) {
+        return Err("bridge_owner_takeover_refused:journal_reread_mismatch".to_owned());
+    }
+
+    #[cfg(test)]
+    record_bridge_owner_test_step(&paths.config_dir, "owner_confirmed_persisted");
+
+    #[cfg(test)]
+    if hook
+        .as_deref()
+        .is_some_and(|h| h.take_crash_point(BridgeOwnerCrashPoint::AfterPersistBeforeBusinessOpen))
+    {
+        return Err(
+            "bridge_owner_takeover_refused:simulated_crash_after_persist_before_business"
+                .to_owned(),
+        );
+    }
+
+    Ok(Some(AdmittedBridgeOwnerTakeover {
+        paths: paths.clone(),
+        confirmed_journal,
+        owner_lifetime: recheck_lifetime,
+        owner_vnode: recheck_vnode,
+    }))
+}
+
+fn verify_loopback_health_once(bound_port: u16) -> Result<(), String> {
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound_port);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut stream = loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                ) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                return Err(format!(
+                    "cannot connect to local /health on {addr}: {error}"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot connect to local /health on {addr}: {error}"
+                ));
+            }
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .map_err(|error| format!("cannot write /health probe: {error}"))?;
+    let mut raw = Vec::new();
+    stream
+        .take(32 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("cannot read /health probe response: {error}"))?;
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from local /health".to_owned())?;
+    let headers = String::from_utf8_lossy(&raw[..split]);
+    let status_line = headers.lines().next().unwrap_or("");
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return Err(format!("local /health returned {status_line}"));
+    }
+    let body: serde_json::Value = serde_json::from_slice(&raw[split + 4..])
+        .map_err(|error| format!("invalid /health JSON payload: {error}"))?;
+    if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("local /health payload did not report ok=true".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_business_store_rw(
+    state_store: &Arc<Mutex<StateStore>>,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
+    let store = state_store
+        .lock()
+        .map_err(|_| "business state store mutex poisoned".to_owned())?;
+    let schema = store.schema_version()?;
+    if schema != crate::state_store::SCHEMA_VERSION {
+        return Err(format!(
+            "business state schema {schema} does not match expected {}",
+            crate::state_store::SCHEMA_VERSION
+        ));
+    }
+    let prior_ts = store
+        .latest_generation_transition()?
+        .map_or(0, |transition| transition.timestamp_ms);
+    let ts_ms = super::now_ms_i64().max(prior_ts.saturating_add(1));
+    let transition = GenerationTransitionRecord {
+        timestamp_ms: ts_ms,
+        previous_generation: Some(journal.source_generation.clone()),
+        new_generation: Some(journal.target_generation.clone()),
+        previous_source_commit: None,
+        new_source_commit: crate::runtime_meta::compiled_source_commit().map(str::to_owned),
+        trigger: format!("legacy_bridge_owner_takeover:{}", journal.job_id),
+    };
+    store.record_generation_transition(&transition)?;
+    let readback = store.latest_generation_transition()?;
+    if readback.as_ref() != Some(&transition) {
+        return Err("business state store readback verification failed".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn finalize_bridge_owner_takeover_for_split_candidate(
+    takeover: &AdmittedBridgeOwnerTakeover,
+    state_store: &Arc<Mutex<StateStore>>,
+    paths: &RuntimePaths,
+    config: &crate::config::Config,
+    bound_port: u16,
+) -> Result<(), String> {
+    finalize_bridge_owner_takeover(takeover, state_store, bound_port, || {
+        if config.link_upstream_origin().is_some() && config.edge_device_id.is_some() {
+            crate::link::reconcile_after_service_generation_change(paths)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn finalize_bridge_owner_takeover(
+    takeover: &AdmittedBridgeOwnerTakeover,
+    state_store: &Arc<Mutex<StateStore>>,
+    bound_port: u16,
+    verify_link_health: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let result =
+        finalize_bridge_owner_takeover_inner(takeover, state_store, bound_port, verify_link_health);
+    #[cfg(test)]
+    notify_bridge_owner_finalization_done(&takeover.paths.config_dir, &result);
+    result
+}
+
+fn finalize_bridge_owner_takeover_inner(
+    takeover: &AdmittedBridgeOwnerTakeover,
+    state_store: &Arc<Mutex<StateStore>>,
+    bound_port: u16,
+    verify_link_health: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    let hook = active_bridge_owner_test_hook(&takeover.paths.config_dir);
+    #[cfg(not(test))]
+    let hook: Option<Arc<BridgeOwnerTestHook>> = None;
+
+    verify_business_store_rw(state_store, &takeover.confirmed_journal)?;
+    verify_loopback_health_once(bound_port)?;
+    #[cfg(test)]
+    record_bridge_owner_test_step(&takeover.paths.config_dir, "business_rw_verified");
+
+    #[cfg(test)]
+    let link_result = match hook
+        .as_deref()
+        .and_then(|h| h.link_health_override.as_ref())
+    {
+        Some(result) => result.clone(),
+        None => verify_link_health(),
+    };
+    #[cfg(not(test))]
+    let link_result = verify_link_health();
+    link_result?;
+    #[cfg(test)]
+    record_bridge_owner_test_step(&takeover.paths.config_dir, "link_health_verified");
+
+    let mut working_journal = read_existing_bridge_journal(&takeover.paths.config_dir)?
+        .ok_or_else(|| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+    if working_journal.job_id != takeover.confirmed_journal.job_id
+        || working_journal.epoch != takeover.confirmed_journal.epoch
+        || working_journal.edge_serial != takeover.confirmed_journal.edge_serial
+        || working_journal.pair_digest != takeover.confirmed_journal.pair_digest
+        || working_journal.phase != BridgeTxPhase::OwnerConfirmed
+        || working_journal.confirmed_owner_pid != Some(std::process::id())
+    {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    }
+
+    if !working_journal.edge_complete_confirmed {
+        let cas_override = hook.as_deref().and_then(|h| {
+            #[cfg(test)]
+            {
+                h.cas_client_override.clone()
+            }
+            #[cfg(not(test))]
+            match *h {}
+        });
+        let cas_client = match cas_override {
+            Some(client) => client,
+            None => EdgeCasClient::from_paths(&takeover.paths)
+                .map_err(|error| format!("bridge_owner_takeover_refused:{}", error.code()))?,
+        };
+        let cas_req = EdgeCasRequest {
+            attempt_id: working_journal.job_id.clone(),
+            instance: working_journal.instance.clone(),
+            epoch: working_journal.epoch,
+            pair_digest: working_journal.pair_digest.clone(),
+        };
+        cas_client
+            .complete(&cas_req, working_journal.edge_serial)
+            .map_err(|error| {
+                format!("bridge_owner_takeover_refused:edge_complete_unconfirmed:{error}")
+            })?;
+
+        let _lease = ServiceMutationLease::acquire(&takeover.paths.config_dir)
+            .map_err(|error| format!("bridge_owner_takeover_refused:lease:{error}"))?;
+        let current = read_existing_bridge_journal(&takeover.paths.config_dir)?
+            .ok_or_else(|| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+        if current != working_journal {
+            return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+        }
+        let updated = BridgeProgramTxJournal {
+            edge_complete_confirmed: true,
+            ..current
+        };
+        let journal_path = takeover
+            .paths
+            .config_dir
+            .join("update/bridge-tx/active.json");
+        write_bridge_journal(&journal_path, &updated)
+            .map_err(|error| format!("bridge_owner_takeover_refused:journal_write:{error}"))?;
+        let reread = read_existing_bridge_journal(&takeover.paths.config_dir)?;
+        if reread.as_ref() != Some(&updated) {
+            return Err("bridge_owner_takeover_refused:journal_reread_mismatch".to_owned());
+        }
+        working_journal = updated;
+    }
+    #[cfg(test)]
+    record_bridge_owner_test_step(&takeover.paths.config_dir, "edge_complete_confirmed");
+
+    let _lease = ServiceMutationLease::acquire(&takeover.paths.config_dir)
+        .map_err(|error| format!("bridge_owner_takeover_refused:lease:{error}"))?;
+    let current = read_existing_bridge_journal(&takeover.paths.config_dir)?
+        .ok_or_else(|| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
+    if current != working_journal
+        || current.phase != BridgeTxPhase::OwnerConfirmed
+        || !current.edge_complete_confirmed
+    {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    }
+    let (live_lifetime, live_vnode) =
+        prove_new_owner_live_facts(&takeover.paths, &current, hook.as_deref())?;
+    if live_lifetime != takeover.owner_lifetime || live_vnode != takeover.owner_vnode {
+        return Err("bridge_owner_takeover_refused:owner_identity_unstable".to_owned());
+    }
+
+    #[cfg(test)]
+    if hook.as_deref().is_some_and(|h| {
+        h.take_crash_point(BridgeOwnerCrashPoint::AfterBusinessOpenBeforeFinishInstall)
+    }) {
+        return Err("bridge_owner_takeover_refused:simulated_crash_before_finish".to_owned());
+    }
+
+    let target_platform = super::current_target()
+        .map_err(|_| "bridge_owner_takeover_refused:incompatible".to_owned())?;
+    let mut store = UpdateStore::open(&takeover.paths)
+        .map_err(|error| format!("bridge_owner_takeover_refused:job_store:{error}"))?;
+    let job = store
+        .update_job(&current.job_id)
+        .map_err(|error| format!("bridge_owner_takeover_refused:job_store:{error}"))?
+        .ok_or_else(|| "bridge_owner_takeover_refused:claimed_job_missing".to_owned())?;
+    if job.job_id != current.job_id
+        || job.version != "1.5.0"
+        || job.target != target_platform
+        || job.sha256 != current.target_sha256
+        || current
+            .target_asset_name
+            .as_deref()
+            .is_some_and(|asset| job.asset_name != asset)
+        || u64::try_from(job.created_at).ok() != Some(current.epoch)
+        || job.state_schema_source != crate::state_store::SCHEMA_VERSION
+        || job.state_schema_target != crate::state_store::SCHEMA_VERSION
+    {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    }
+    let expected_claim =
+        bridge_claim_detail_marker(current.epoch, current.edge_serial, &current.pair_digest);
+    let expected_chosen_confirmed = bridge_chosen_detail_marker(&current, "confirmed");
+    let expected_chosen_unconfirmed = bridge_chosen_detail_marker(&current, "unconfirmed");
+    let job_eligible = job.state == "succeeded"
+        || (job.state == "program_chosen_pending_new_owner"
+            && (job.detail.as_deref() == Some(expected_chosen_confirmed.as_str())
+                || job.detail.as_deref() == Some(expected_chosen_unconfirmed.as_str())))
+        || (job.state == "queued"
+            && job.detail.as_deref() == Some(expected_claim.as_str())
+            && job.worker_pid == Some(current.claimed_worker_pid))
+        || (job.state == "failed"
+            && job.detail.as_deref() == Some(STOCK_DEAD_WORKER_RECOVERY_DETAIL)
+            && job.worker_pid == Some(current.claimed_worker_pid));
+    if !job_eligible {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    }
+
+    let detail = format!(
+        "legacy bridge owner confirmed (pid={}); business store rw, listener /health, Link health, and Edge CAS completion verified",
+        std::process::id()
+    );
+    let outcome = store
+        .finish_bridge_install_if_unchanged(&job, &detail, super::now_ms_i64(), || {
+            Ok(
+                read_existing_bridge_journal(&takeover.paths.config_dir)?.as_ref()
+                    == Some(&current),
+            )
+        })
+        .map_err(|error| format!("bridge_owner_takeover_refused:job_store:{error}"))?;
+    if outcome == FinishBridgeInstallOutcome::Conflict {
+        return Err("bridge_owner_takeover_refused:job_changed_under_lock".to_owned());
+    }
+    drop(store);
+    super::cleanup_staging(&takeover.paths, Path::new(&job.binary_path), &job.job_id);
+
+    #[cfg(test)]
+    record_bridge_owner_test_step(&takeover.paths.config_dir, "finish_install_succeeded");
+
+    #[cfg(test)]
+    if hook
+        .as_deref()
+        .is_some_and(|h| h.take_crash_point(BridgeOwnerCrashPoint::AfterFinishBeforeRetire))
+    {
+        return Err(
+            "bridge_owner_takeover_refused:simulated_crash_after_finish_before_retire".to_owned(),
+        );
+    }
+
+    archive_bridge_tx_files(
+        &takeover.paths.config_dir,
+        &current.job_id,
+        Some("owner-confirmed"),
+    )
+    .map_err(|error| format!("bridge_owner_takeover_refused:journal_retire:{error}"))?;
+
+    #[cfg(test)]
+    record_bridge_owner_test_step(&takeover.paths.config_dir, "journal_retired");
+
+    Ok(())
+}
+
+pub(crate) fn bridge_takeover_status_view(paths: &RuntimePaths) -> Option<serde_json::Value> {
+    match read_existing_bridge_journal(&paths.config_dir) {
+        Ok(None) => None,
+        Ok(Some(journal)) => Some(json!({
+            "active": true,
+            "job_id": journal.job_id,
+            "phase": journal.phase,
+            "business_admitted": journal.business_admitted,
+            "edge_complete_confirmed": journal.edge_complete_confirmed,
+            "target_generation": journal.target_generation,
+            "service_label": journal.service_label,
+            "source_owner_pid": journal.source_owner_pid,
+            "confirmed_owner_pid": journal.confirmed_owner_pid,
+            "finish_pending": true,
+        })),
+        Err(error) => Some(json!({
+            "active": true,
+            "corrupt": true,
+            "error": error,
+        })),
+    }
+}
+
 fn write_bridge_pending_json(id: &str, grant_completion: &str) -> Result<(), String> {
     let payload = json!({
         "job": id,
@@ -3614,6 +4479,105 @@ fn write_bridge_pending_json(id: &str, grant_completion: &str) -> Result<(), Str
 
 #[cfg(not(test))]
 enum DeclaredBridgeTestContext {}
+
+#[cfg(not(test))]
+enum BridgeOwnerTestHook {}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BridgeOwnerCrashPoint {
+    BeforePersistOwnerConfirmed,
+    AfterPersistBeforeBusinessOpen,
+    AfterBusinessOpenBeforeFinishInstall,
+    AfterFinishBeforeRetire,
+}
+
+#[cfg(test)]
+pub(crate) struct BridgeOwnerTestHook {
+    pub(crate) allow_named_instance: bool,
+    pub(crate) launchd_pid: Arc<Mutex<Option<libc::pid_t>>>,
+    pub(crate) match_self_vnode_to_target: bool,
+    pub(crate) cas_client_override: Option<EdgeCasClient>,
+    pub(crate) link_health_override: Option<Result<(), String>>,
+    pub(crate) crash_point: Mutex<Option<BridgeOwnerCrashPoint>>,
+    pub(crate) steps: Arc<Mutex<Vec<String>>>,
+    pub(crate) finalization_done_tx: Mutex<Option<std::sync::mpsc::Sender<Result<(), String>>>>,
+}
+
+#[cfg(test)]
+impl BridgeOwnerTestHook {
+    fn take_crash_point(&self, expected: BridgeOwnerCrashPoint) -> bool {
+        let mut guard = self.crash_point.lock().unwrap();
+        if *guard == Some(expected) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+fn bridge_owner_test_hooks()
+-> &'static Mutex<std::collections::HashMap<PathBuf, Arc<BridgeOwnerTestHook>>> {
+    static HOOKS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, Arc<BridgeOwnerTestHook>>>,
+    > = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn active_bridge_owner_test_hook(config_dir: &Path) -> Option<Arc<BridgeOwnerTestHook>> {
+    let key = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    bridge_owner_test_hooks().lock().unwrap().get(&key).cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn record_bridge_owner_test_step(config_dir: &Path, step: &str) {
+    if let Some(hook) = active_bridge_owner_test_hook(config_dir) {
+        hook.steps.lock().unwrap().push(step.to_owned());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn has_bridge_owner_link_health_override(config_dir: &Path) -> bool {
+    active_bridge_owner_test_hook(config_dir)
+        .is_some_and(|hook| hook.link_health_override.is_some())
+}
+
+#[cfg(test)]
+fn notify_bridge_owner_finalization_done(config_dir: &Path, result: &Result<(), String>) {
+    if let Some(hook) = active_bridge_owner_test_hook(config_dir)
+        && let Some(tx) = hook.finalization_done_tx.lock().unwrap().take()
+    {
+        let _ = tx.send(result.clone());
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct BridgeOwnerTestHookGuard {
+    key: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for BridgeOwnerTestHookGuard {
+    fn drop(&mut self) {
+        bridge_owner_test_hooks().lock().unwrap().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_bridge_owner_test_hook(
+    config_dir: &Path,
+    hook: Arc<BridgeOwnerTestHook>,
+) -> BridgeOwnerTestHookGuard {
+    let key = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    bridge_owner_test_hooks()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), hook);
+    BridgeOwnerTestHookGuard { key }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]

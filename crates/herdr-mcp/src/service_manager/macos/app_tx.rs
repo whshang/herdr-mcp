@@ -1313,12 +1313,16 @@ pub(crate) fn precheck_app_journal_before_host_reap_disposition(
 ) -> Result<Option<PrecommitHostDisposition>, String> {
     let self_pid = u64::from(std::process::id());
     let self_env_generation = std::env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
-    precheck_app_journal_before_host_reap_disposition_in(
+    let disposition = precheck_app_journal_before_host_reap_disposition_in(
         config,
         self_pid,
         self_env_generation.as_deref(),
         |owner_launch_id| owner_launch_id.and_then(launchd_service_pid),
-    )
+    )?;
+    if disposition.is_none() {
+        crate::updater::precheck_bridge_owner_takeover_paths(config, config)?;
+    }
+    Ok(disposition)
 }
 
 fn precheck_app_journal_before_host_reap_disposition_in(
@@ -4377,6 +4381,7 @@ pub(crate) fn precheck_standalone_candidate(config: &Path, state: &Path) -> Resu
     if state != config {
         check(state)?;
     }
+    crate::updater::precheck_bridge_owner_takeover_paths(config, state)?;
     Ok(())
 }
 

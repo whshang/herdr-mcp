@@ -407,6 +407,18 @@ struct HostTestHooks {
 }
 
 #[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn run_host_for_bridge_takeover_test<F>(
+    port: u16,
+    runtime_backend: RuntimeBackendSelection,
+    shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_host_async_inner(port, runtime_backend, shutdown, None).await
+}
+
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) async fn run_host_for_precommit_test<F>(
     port: u16,
     runtime_backend: RuntimeBackendSelection,
@@ -692,7 +704,8 @@ where
         }
     }
 
-    let prepared =
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut prepared =
         mcp_http::prepare_candidate_server(listen_port, runtime_backend, Some(host_status.clone()))
             .await?;
 
@@ -773,6 +786,41 @@ where
         handover_probe_override,
     );
 
+    #[cfg(target_os = "macos")]
+    let bridge_takeover = prepared.bridge_takeover.take();
+    #[cfg(target_os = "macos")]
+    let bridge_state_store = prepared.state_store.clone();
+    #[cfg(target_os = "macos")]
+    let bridge_takeover_task = bridge_takeover.map(|takeover| {
+        let host_status = host_status.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let link_result =
+                wait_for_host_link_health_for_takeover(takeover.paths(), &host_status, shutdown_rx)
+                    .await;
+            let join_res = tokio::task::spawn_blocking(move || {
+                crate::updater::finalize_bridge_owner_takeover(
+                    &takeover,
+                    &bridge_state_store,
+                    bound_port,
+                    move || link_result,
+                )
+            })
+            .await;
+            match join_res {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "[herdr-host] bridge owner takeover finalization incomplete: {error}"
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[herdr-host] bridge owner takeover task panicked: {error}");
+                }
+            }
+        })
+    });
+
     println!(
         "herdr-mcp host {} listening on http://{bound_address}/mcp (pid={})",
         env!("CARGO_PKG_VERSION"),
@@ -796,6 +844,11 @@ where
 
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
     shutdown_task.abort();
+
+    #[cfg(target_os = "macos")]
+    if let Some(task) = bridge_takeover_task {
+        await_bounded_task("bridge_takeover", task, LINK_SHUTDOWN_DRAIN).await;
+    }
 
     // Ordered shutdown (P1-design §1): stop Link first (releasing LinkOwnerLock),
     // drop in-process TCC guard, then stop Supervisor and wait bounded drain windows.
@@ -832,6 +885,88 @@ where
         return Ok(ExitCode::from(HOST_EXIT_CRASH_LOOP));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_host_link_health_for_takeover(
+    paths: &RuntimePaths,
+    host_status: &Arc<RwLock<HostRuntimeStatus>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if crate::updater::has_bridge_owner_link_health_override(&paths.config_dir) {
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    let _ = paths;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        enum LinkCheck {
+            Ready,
+            Wait,
+            Fail(String),
+        }
+        let state = {
+            let guard = host_status
+                .read()
+                .map_err(|_| "host status lock poisoned".to_owned())?;
+            if !guard.link.configured
+                || (guard.link.state == SubsystemHealthState::Ready
+                    && guard.link.transport_state.as_deref() == Some(link_telemetry::STATE_ONLINE))
+            {
+                LinkCheck::Ready
+            } else if guard.link.state == SubsystemHealthState::Stopped
+                || guard.link.crash_loop
+                || guard.link.budget_exhausted
+            {
+                LinkCheck::Fail(
+                    guard
+                        .link
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "link_not_running".to_owned()),
+                )
+            } else if !guard.link.running {
+                let reason = guard.link.reason.as_deref().unwrap_or("");
+                if reason.starts_with("link_owner_")
+                    || reason.starts_with(HANDOVER_BLOCKED_REASON)
+                    || reason == "link_starting"
+                {
+                    LinkCheck::Wait
+                } else {
+                    LinkCheck::Fail(if reason.is_empty() {
+                        "link_not_running".to_owned()
+                    } else {
+                        reason.to_owned()
+                    })
+                }
+            } else {
+                LinkCheck::Wait
+            }
+        };
+        match state {
+            LinkCheck::Ready => return Ok(()),
+            LinkCheck::Fail(reason) => {
+                return Err(format!("link health check failed: {reason}"));
+            }
+            LinkCheck::Wait => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("link health check timed out before reaching online".to_owned());
+        }
+        if *shutdown_rx.borrow() {
+            return Err("host shut down before link became healthy".to_owned());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Err("host shut down before link became healthy".to_owned());
+                }
+            }
+        }
+    }
 }
 
 async fn serve_mcp_and_track<F>(
