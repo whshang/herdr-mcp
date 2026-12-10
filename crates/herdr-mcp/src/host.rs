@@ -645,9 +645,10 @@ where
         .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_tx_for_task = shutdown_tx.clone();
     let shutdown_task = tokio::spawn(async move {
         shutdown.await;
-        let _ = shutdown_tx.send(true);
+        let _ = shutdown_tx_for_task.send(true);
     });
 
     #[cfg(target_os = "macos")]
@@ -688,6 +689,16 @@ where
                 .await
                 {
                     Ok(PrecommitWaitResult::AdmitBusiness(bound_port)) => {
+                        let precheck = crate::paths::RuntimePaths::discover().and_then(|p| {
+                            crate::updater::precheck_bridge_owner_takeover_paths(
+                                &p.config_dir,
+                                &p.effective_candidate_state_dir(),
+                            )
+                        });
+                        if let Err(error) = precheck {
+                            shutdown_task.abort();
+                            return Err(error);
+                        }
                         listen_port = bound_port;
                         eprintln!("{}", crate::child_process::reap_confirmed_orphans_on_boot());
                     }
@@ -795,29 +806,45 @@ where
         let host_status = host_status.clone();
         let shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let link_result =
-                wait_for_host_link_health_for_takeover(takeover.paths(), &host_status, shutdown_rx)
-                    .await;
-            let join_res = tokio::task::spawn_blocking(move || {
-                crate::updater::finalize_bridge_owner_takeover(
-                    &takeover,
-                    &bridge_state_store,
-                    bound_port,
-                    move || link_result,
-                )
-            })
+            let takeover_for_retry = takeover.clone();
+            crate::updater::run_bridge_owner_finalization_with_retry(
+                &takeover,
+                "herdr-host",
+                shutdown_rx.clone(),
+                move |_attempt| {
+                    let takeover = takeover_for_retry.clone();
+                    let bridge_state_store = bridge_state_store.clone();
+                    let host_status = host_status.clone();
+                    let shutdown_rx = shutdown_rx.clone();
+                    async move {
+                        let link_result = wait_for_host_link_health_for_takeover(
+                            takeover.paths(),
+                            &host_status,
+                            shutdown_rx.clone(),
+                        )
+                        .await;
+                        if *shutdown_rx.borrow() {
+                            return Err("host shut down before takeover finalization".to_owned());
+                        }
+                        let join_res = tokio::task::spawn_blocking(move || {
+                            crate::updater::finalize_bridge_owner_takeover(
+                                &takeover,
+                                &bridge_state_store,
+                                bound_port,
+                                move || link_result,
+                            )
+                        })
+                        .await;
+                        match join_res {
+                            Ok(result) => result,
+                            Err(error) => {
+                                Err(format!("bridge owner takeover task panicked: {error}"))
+                            }
+                        }
+                    }
+                },
+            )
             .await;
-            match join_res {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    eprintln!(
-                        "[herdr-host] bridge owner takeover finalization incomplete: {error}"
-                    );
-                }
-                Err(error) => {
-                    eprintln!("[herdr-host] bridge owner takeover task panicked: {error}");
-                }
-            }
         })
     });
 
@@ -843,6 +870,7 @@ where
     };
 
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
+    let _ = shutdown_tx.send(true);
     shutdown_task.abort();
 
     #[cfg(target_os = "macos")]
@@ -911,10 +939,19 @@ async fn wait_for_host_link_health_for_takeover(
             let guard = host_status
                 .read()
                 .map_err(|_| "host status lock poisoned".to_owned())?;
-            if !guard.link.configured
-                || (guard.link.state == SubsystemHealthState::Ready
-                    && guard.link.transport_state.as_deref() == Some(link_telemetry::STATE_ONLINE))
-            {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let online_ok = link_telemetry::verify_link_online_observation(
+                guard.link.transport_state.as_deref(),
+                (guard.link.state == SubsystemHealthState::Ready && guard.link.running)
+                    .then_some(now_ms),
+                now_ms,
+                link_telemetry::LINK_ONLINE_FRESHNESS_WINDOW_MS,
+            )
+            .is_ok();
+            if !guard.link.configured || online_ok {
                 LinkCheck::Ready
             } else if guard.link.state == SubsystemHealthState::Stopped
                 || guard.link.crash_loop

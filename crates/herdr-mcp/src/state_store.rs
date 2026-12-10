@@ -1147,6 +1147,117 @@ impl StateStore {
         })
     }
 
+    /// Open an existing `state.db` bound to the exact `(dev, ino)` directory and
+    /// file identities proven by bridge takeover admission. Refuses missing
+    /// files, symlinks, mismatched identities, or non-current schemas without
+    /// creating a file or running first-open migrations on a foreign object.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_existing_bound(
+        state_dir: &Path,
+        expected_dir_id: (u64, u64),
+        expected_store_id: (u64, u64),
+    ) -> Result<Self, String> {
+        use rusqlite::{OpenFlags, config::DbConfig};
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, statat};
+
+        reject_symlink(state_dir, "state dir")?;
+        let canonical = std::fs::canonicalize(state_dir).map_err(|error| {
+            format!(
+                "cannot canonicalize state dir {}: {error}",
+                state_dir.display()
+            )
+        })?;
+        if canonical != state_dir {
+            return Err(format!(
+                "state dir {} is not canonical",
+                state_dir.display()
+            ));
+        }
+        let dir_fd = open(
+            state_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("cannot pin state dir {}: {error}", state_dir.display()))?;
+        let verify_dir_and_db = || -> Result<(), String> {
+            let dir_stat =
+                fstat(&dir_fd).map_err(|error| format!("cannot stat pinned state dir: {error}"))?;
+            if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+                || (dir_stat.st_dev as u64, dir_stat.st_ino) != expected_dir_id
+            {
+                return Err("state directory identity mismatch".to_owned());
+            }
+            let db_stat = statat(&dir_fd, "state.db", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| format!("cannot inspect bound state store: {error}"))?;
+            if FileType::from_raw_mode(db_stat.st_mode) != FileType::RegularFile
+                || (db_stat.st_dev as u64, db_stat.st_ino) != expected_store_id
+            {
+                return Err("state store object identity mismatch".to_owned());
+            }
+            Ok(())
+        };
+        verify_dir_and_db()?;
+
+        let path = state_dir.join("state.db");
+        let mut conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open bound state store {}: {error}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+            .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)
+            .map_err(|error| format!("cannot enable foreign_keys: {error}"))?;
+        verify_dir_and_db()?;
+
+        let version = schema::i64_schema_version(&conn)?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "bound state store schema version {version} does not match expected {SCHEMA_VERSION}"
+            ));
+        }
+
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|error| format!("cannot read bound state store journal_mode: {error}"))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+            loop {
+                match conn.pragma_update(None, "journal_mode", "WAL") {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let locked = matches!(
+                            error,
+                            rusqlite::Error::SqliteFailure(
+                                rusqlite::ffi::Error {
+                                    code: rusqlite::ErrorCode::DatabaseBusy,
+                                    ..
+                                },
+                                _
+                            )
+                        );
+                        if !locked || std::time::Instant::now() >= deadline {
+                            return Err(format!("cannot enable WAL on bound store: {error}"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        run_first_open_schema_chain(&mut conn)?;
+        verify_dir_and_db()?;
+
+        Ok(Self {
+            path: Some(path),
+            conn,
+            _temp_snapshot: None,
+            unregistered_source_turns: Vec::new(),
+            request_ledger: crate::request_ledger::RequestLedger::default(),
+            durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
+        })
+    }
+
     /// Existing host-app ledger only: no directory creation, chmod, schema
     /// migrations, WAL-mode transition, sidecar creation, or application writes
     /// during preflight. Uses the strict read-only VFS when `-wal` + `-shm`
@@ -10194,6 +10305,127 @@ impl StateStore {
             )
             .map_err(|error| format!("cannot record generation transition: {error}"))?;
         Ok(())
+    }
+
+    /// Record a bridge owner takeover generation transition at most once per
+    /// `trigger` (which encodes the `job_id`), and always prove live store
+    /// read/write health inside an IMMEDIATE transaction. On retries for the
+    /// same job, avoids appending duplicate user-visible `service_events` rows
+    /// by running an ephemeral probe row in `meta`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn verify_and_record_bridge_generation_transition_once(
+        &mut self,
+        transition: &GenerationTransitionRecord,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin bridge store rw transaction: {error}"))?;
+        let already_recorded = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT detail FROM service_events
+                     WHERE action = 'generation_transition'
+                       AND outcome = 'committed'
+                       AND generation_id IS ?1
+                     ORDER BY event_id DESC",
+                )
+                .map_err(|error| format!("cannot query generation transitions: {error}"))?;
+            let mut rows = stmt
+                .query(params![transition.new_generation.as_deref()])
+                .map_err(|error| format!("cannot iterate generation transitions: {error}"))?;
+            let mut found = false;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| format!("cannot read generation transition row: {error}"))?
+            {
+                let detail: String = row.get(0).map_err(|error| {
+                    format!("cannot decode generation transition detail: {error}")
+                })?;
+                if let Ok(existing) = serde_json::from_str::<GenerationTransitionRecord>(&detail)
+                    && existing.trigger == transition.trigger
+                    && existing.previous_generation == transition.previous_generation
+                    && existing.new_generation == transition.new_generation
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if already_recorded {
+            let probe_value = format!("{}:{}", transition.trigger, transition.timestamp_ms);
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('bridge_owner_rw_probe', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![&probe_value],
+            )
+            .map_err(|error| format!("cannot write business store rw probe: {error}"))?;
+            let readback: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'bridge_owner_rw_probe'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read back business store rw probe: {error}"))?;
+            if readback.as_deref() != Some(probe_value.as_str()) {
+                return Err("business state store rw probe readback mismatch".to_owned());
+            }
+            tx.execute("DELETE FROM meta WHERE key = 'bridge_owner_rw_probe'", [])
+                .map_err(|error| format!("cannot clean up business store rw probe: {error}"))?;
+        } else {
+            let prior_ts = tx
+                .query_row(
+                    "SELECT at FROM service_events
+                     WHERE action = 'generation_transition' AND outcome = 'committed'
+                     ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read latest generation transition ts: {error}"))?
+                .unwrap_or(0);
+            let final_transition = GenerationTransitionRecord {
+                timestamp_ms: transition.timestamp_ms.max(prior_ts.saturating_add(1)),
+                ..transition.clone()
+            };
+            let detail = serde_json::to_string(&final_transition)
+                .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+            if detail.len() > 512 {
+                return Err("generation transition detail exceeds service event bound".to_owned());
+            }
+            tx.execute(
+                "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+                 VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+                params![
+                    final_transition.new_generation.as_deref(),
+                    final_transition.timestamp_ms,
+                    &detail
+                ],
+            )
+            .map_err(|error| format!("cannot record generation transition: {error}"))?;
+            let readback_detail: String = tx
+                .query_row(
+                    "SELECT detail FROM service_events
+                     WHERE action = 'generation_transition' AND outcome = 'committed'
+                     ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("cannot read back generation transition: {error}"))?;
+            let readback: GenerationTransitionRecord = serde_json::from_str(&readback_detail)
+                .map_err(|error| {
+                    format!("cannot decode readback generation transition: {error}")
+                })?;
+            if readback != final_transition {
+                return Err("business state store readback verification failed".to_owned());
+            }
+        }
+
+        tx.commit()
+            .map_err(|error| format!("cannot commit bridge store rw verification: {error}"))
     }
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path

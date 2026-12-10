@@ -548,6 +548,10 @@ impl OwnerRig {
             match_self_vnode_to_target: match_vnode,
             cas_client_override,
             link_health_override,
+            skip_split_link_reconcile: false,
+            split_link_wait_override: None,
+            retry_backoff_override: None,
+            before_state_store_open_hook: Mutex::new(None),
             crash_point: Mutex::new(crash_point),
             steps: Arc::new(Mutex::new(Vec::new())),
             finalization_done_tx: Mutex::new(Some(tx)),
@@ -615,8 +619,11 @@ fn run_candidate_entry(
 fn run_host_entry(
     finalization_rx: Option<mpsc::Receiver<Result<(), String>>>,
 ) -> Result<(), String> {
-    let config_dir = RuntimePaths::discover()?.config_dir;
-    let _ = crate::service_manager::precheck_app_journal_before_host_reap_disposition(&config_dir)?;
+    let paths = RuntimePaths::discover()?;
+    let _ = crate::service_manager::precheck_app_journal_before_host_reap_disposition(
+        &paths.config_dir,
+        &paths.effective_candidate_state_dir(),
+    )?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1146,4 +1153,578 @@ fn legacy_owner_takeover_retries_unconfirmed_edge_complete_and_blocks_succeeded_
         assert!(rig.read_journal().is_none());
         assert_eq!(rig.read_job().state, "succeeded");
     }
+}
+
+#[test]
+fn legacy_owner_host_precheck_refuses_before_reaper_across_state_dir_and_precommit() {
+    let _env_guard = crate::test_env::lock();
+
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("host-reaper-ordering", dead_old_owner);
+    let config_empty = rig.root.join("empty-config");
+    let separate_state = rig.root.join("separate-state");
+    fs::create_dir_all(&config_empty).unwrap();
+    fs::create_dir_all(separate_state.join("update/bridge-tx")).unwrap();
+
+    let _registry_env = EnvRestore::set(
+        &[
+            ("HERDR_MCP_CONFIG_DIR", Some(config_empty.as_path())),
+            ("HERDR_MCP_STATE_DIR", Some(separate_state.as_path())),
+        ],
+        &[("HERDR_MCP_CHILD_REGISTRY", Some("1"))],
+    );
+
+    // Part A: Chosen and corrupt journals in separate HERDR_MCP_STATE_DIR must be refused
+    // by precheck before any reaper/registry file is created.
+    let active_bytes = fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap();
+    fs::write(
+        separate_state.join("update/bridge-tx/active.json"),
+        &active_bytes,
+    )
+    .unwrap();
+    let err = crate::service_manager::precheck_app_journal_before_host_reap_disposition(
+        &config_empty,
+        &separate_state,
+    )
+    .unwrap_err();
+    assert!(err.contains("store_identity_mismatch"), "{err}");
+    assert!(!config_empty.join("child-process-registry.json").exists());
+    assert!(!config_empty.join("child-process-reap-last.json").exists());
+    assert!(!separate_state.join("child-process-registry.json").exists());
+
+    fs::write(
+        separate_state.join("update/bridge-tx/active.json"),
+        b"{corrupt",
+    )
+    .unwrap();
+    let err = crate::service_manager::precheck_app_journal_before_host_reap_disposition(
+        &config_empty,
+        &separate_state,
+    )
+    .unwrap_err();
+    assert!(err.contains("corrupt_journal"), "{err}");
+    assert!(!config_empty.join("child-process-registry.json").exists());
+
+    // Part B: host.rs PrecommitHealthOnly -> AdmitBusiness transition must also precheck
+    // before reap_confirmed_orphans_on_boot().
+    let tx_id = "aptx-precommit-bridge-reaper";
+    let gen_id = "rust-1234567890abcdef";
+    let tx_dir = config_empty.join("runtime/app-transactions");
+    fs::create_dir_all(&tx_dir).unwrap();
+    let self_pid = u64::from(std::process::id());
+    let tx_journal = serde_json::json!({
+        "schema_version": 1,
+        "transaction_id": tx_id,
+        "kind": "update",
+        "state": "in_progress",
+        "cutover_committed": true,
+        "from_layout": "single_host_app_v1",
+        "to_layout": "single_host_app_v1",
+        "app_bundle": {
+            "app_path": "/Applications/Herdr MCP.app",
+            "new_bundle_sha256": "b".repeat(64),
+            "old_generation_id": "rust-0000000000000000",
+            "new_generation_id": gen_id,
+            "signing_certificate_fingerprint": "f".repeat(64),
+            "signing_designated_requirement": "identifier \"dev.herdr.mcp\"",
+            "rename_stage": "committed",
+            "new_owner_pid": self_pid,
+            "owner_launch_id": null
+        },
+        "created_at_ms": 1,
+        "updated_at_ms": 2
+    });
+    fs::write(
+        tx_dir.join(format!("{tx_id}.json")),
+        serde_json::to_vec(&tx_journal).unwrap(),
+    )
+    .unwrap();
+    let ptr = serde_json::json!({
+        "schema_version": 1,
+        "transaction_id": tx_id,
+        "journal_file": format!("{tx_id}.json"),
+        "cutover_committed": true,
+        "committed_owner_pid": self_pid
+    });
+    fs::write(
+        tx_dir.join("active.json"),
+        serde_json::to_vec(&ptr).unwrap(),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let action = crate::service_manager::HostStartRecoveryAction::PrecommitHealthOnly {
+        transaction_id: tx_id.to_owned(),
+        generation_id: gen_id.to_owned(),
+        config_dir: config_empty.clone(),
+    };
+    let res = rt.block_on(crate::host::run_host_for_precommit_test(
+        0,
+        none_backend(),
+        action,
+        std::future::pending::<()>(),
+    ));
+    let precommit_err = res.unwrap_err();
+    assert!(precommit_err.contains("corrupt_journal"), "{precommit_err}");
+    assert!(!config_empty.join("child-process-registry.json").exists());
+    assert!(!config_empty.join("child-process-reap-last.json").exists());
+    assert!(!separate_state.join("child-process-registry.json").exists());
+}
+
+#[test]
+fn legacy_owner_link_run_refuses_before_lock_and_edge_probe_until_owner_confirmed() {
+    let _env_guard = crate::test_env::lock();
+
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("link-run-admission", dead_old_owner);
+    let edge_hits = Arc::new(AtomicU64::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let edge_port = listener.local_addr().unwrap().port();
+    let stop_edge = Arc::new(AtomicBool::new(false));
+    let stop_edge_bg = Arc::clone(&stop_edge);
+    let edge_hits_bg = Arc::clone(&edge_hits);
+    let _ = listener.set_nonblocking(true);
+    let edge_thread = std::thread::spawn(move || {
+        while !stop_edge_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    edge_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let edge_url = format!("ws://127.0.0.1:{edge_port}");
+    let _link_env = EnvRestore::set(
+        &[("HERDR_RUNTIME_CONTROL_DIR", Some(rig.config.as_path()))],
+        &[
+            ("HERDR_WORKSTATION_ID", Some("dev_local_fixture")),
+            ("HERDR_DEVICE_NAME", Some("fixture")),
+            ("HERDR_LINK_TOKEN", Some("test-only")),
+            ("HERDR_EDGE_URL", Some(edge_url.as_str())),
+            ("HERDR_MCP_ENDPOINT", Some("http://127.0.0.1:1/mcp")),
+        ],
+    );
+
+    // 1. Chosen (business_admitted=false): refuses before Link lock and before Edge /health.
+    let err = crate::link::run_link().unwrap_err();
+    assert!(
+        err.contains("bridge_link_start_refused:pending_new_owner"),
+        "{err}"
+    );
+    assert_eq!(edge_hits.load(Ordering::SeqCst), 0);
+    assert!(!rig.config.join("link-owner.lock").exists());
+
+    // 2. Switched-Claimed (business_admitted=false, runtime/current -> target): also refuses.
+    rig.write_journal(BridgeTxPhase::Claimed, false, dead_old_owner, true);
+    let err = crate::link::run_link().unwrap_err();
+    assert!(
+        err.contains("bridge_link_start_refused:pending_new_owner"),
+        "{err}"
+    );
+    assert_eq!(edge_hits.load(Ordering::SeqCst), 0);
+    assert!(!rig.config.join("link-owner.lock").exists());
+
+    // 3. Corrupt journal: refuses before Link lock and before Edge /health.
+    fs::write(rig.config.join("update/bridge-tx/active.json"), b"{corrupt").unwrap();
+    let err = crate::link::run_link().unwrap_err();
+    assert!(
+        err.contains("bridge_link_start_refused:corrupt_journal"),
+        "{err}"
+    );
+    assert_eq!(edge_hits.load(Ordering::SeqCst), 0);
+    assert!(!rig.config.join("link-owner.lock").exists());
+
+    // 4. OwnerConfirmed (business_admitted=true + owner fields): precheck passes.
+    rig.write_journal(BridgeTxPhase::Chosen, false, dead_old_owner, true);
+    let mut confirmed = rig.read_journal().unwrap();
+    confirmed.phase = BridgeTxPhase::OwnerConfirmed;
+    confirmed.business_admitted = true;
+    confirmed.confirmed_owner_pid = Some(std::process::id());
+    confirmed.confirmed_owner_start_sec = Some(1);
+    confirmed.confirmed_owner_start_usec = Some(2);
+    confirmed.confirmed_owner_vnode_dev = Some(3);
+    confirmed.confirmed_owner_vnode_ino = Some(4);
+    write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &confirmed).unwrap();
+    crate::updater::precheck_bridge_admission_for_link_start(&[&rig.config]).unwrap();
+
+    stop_edge.store(true, Ordering::SeqCst);
+    let _ = edge_thread.join();
+}
+
+#[test]
+fn legacy_owner_finalize_preserves_sqlite_posix_lock_on_business_store() {
+    let _env_guard = crate::test_env::lock();
+
+    let probe_posix_lock = |db_path: &Path| -> String {
+        let out = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(
+                "import fcntl, sys\nwith open(sys.argv[1], 'r+b') as f:\n try:\n  fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)\n  print('free')\n except BlockingIOError:\n  print('held')\n",
+            )
+            .arg(db_path)
+            .output()
+            .expect("run python3 lock probe");
+        assert!(
+            out.status.success(),
+            "lock probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("sqlite-posix-lock", dead_old_owner);
+    let db_path = rig.config.join("state.db");
+    let edge = FakeEdgeCompleteServer::start(false);
+    let (hook, _hook_guard, _rx) = rig.hook(
+        true,
+        Some(std::process::id() as libc::pid_t),
+        Some(edge.client()),
+        Some(Ok(())),
+        None,
+    );
+
+    // 1. Prove prove_new_owner_live_facts does not drop an active SQLite IMMEDIATE lock.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        assert_eq!(probe_posix_lock(&db_path), "held");
+        let paths = RuntimePaths::discover().unwrap();
+        let journal = rig.read_journal().unwrap();
+        legacy_worker::prove_new_owner_live_facts_for_test(&paths, &journal, Some(hook.as_ref()))
+            .unwrap();
+        assert_eq!(
+            probe_posix_lock(&db_path),
+            "held",
+            "prove_new_owner_live_facts dropped SQLite POSIX lock"
+        );
+        conn.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    // 2. Prove full finalize_bridge_owner_takeover preserves an active WAL read lock.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM meta;")
+            .unwrap();
+        assert_eq!(probe_posix_lock(&db_path), "held");
+
+        let paths = RuntimePaths::discover().unwrap();
+        let takeover = legacy_worker::takeover_bridge_owner_before_business(&paths, &rig.config)
+            .unwrap()
+            .unwrap();
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_existing_bound(
+                &rig.config,
+                takeover.expected_install_identity(),
+                takeover.expected_store_identity(),
+            )
+            .unwrap(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health_stop = Arc::new(AtomicBool::new(false));
+        let health_stop_bg = Arc::clone(&health_stop);
+        let _ = listener.set_nonblocking(true);
+        let health_thread = std::thread::spawn(move || {
+            while !health_stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let body = br#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        legacy_worker::finalize_bridge_owner_takeover(&takeover, &state_store, port, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            probe_posix_lock(&db_path),
+            "held",
+            "finalize_bridge_owner_takeover dropped SQLite POSIX lock"
+        );
+
+        health_stop.store(true, Ordering::SeqCst);
+        let _ = health_thread.join();
+        conn.execute_batch("ROLLBACK;").unwrap();
+    }
+}
+
+#[test]
+fn legacy_owner_business_store_open_binds_proven_identity_no_create_no_migrate() {
+    let _env_guard = crate::test_env::lock();
+
+    // Case A: state.db deleted between proof and StateStore open -> refuse without creating.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("bound-store-deleted", dead_old_owner);
+        let (hook, _guard, _rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        let db_path = rig.config.join("state.db");
+        let db_path_del = db_path.clone();
+        *hook.before_state_store_open_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = fs::remove_file(&db_path_del);
+        }));
+
+        let err = run_candidate_entry(None).unwrap_err();
+        assert!(err.contains("store_identity_mismatch"), "{err}");
+        assert!(
+            !db_path.exists(),
+            "open_existing_bound must never recreate missing state.db"
+        );
+    }
+
+    // Case B: state.db replaced with an empty file (different inode) -> refuse without migrating.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("bound-store-swapped", dead_old_owner);
+        let (hook, _guard, _rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        let db_path = rig.config.join("state.db");
+        let swap_src = rig.root.join("blank-replacement.db");
+        let db_path_swap = db_path.clone();
+        *hook.before_state_store_open_hook.lock().unwrap() = Some(Box::new(move || {
+            fs::write(&swap_src, b"").unwrap();
+            fs::rename(&swap_src, &db_path_swap).unwrap();
+        }));
+
+        let err = run_candidate_entry(None).unwrap_err();
+        assert!(err.contains("store_identity_mismatch"), "{err}");
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().len(),
+            0,
+            "open_existing_bound must never migrate a replacement file"
+        );
+    }
+}
+
+#[test]
+fn legacy_owner_split_finalize_requires_fresh_online_link_telemetry() {
+    let _env_guard = crate::test_env::lock();
+
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("split-link-telemetry", dead_old_owner);
+    rig.write_journal(BridgeTxPhase::Chosen, false, dead_old_owner, true);
+    let edge = FakeEdgeCompleteServer::start(false);
+
+    // Mark workstation as enrolled so split candidate enforces split Link online health.
+    let mut cfg = Config::fresh_install_default_for_instance(&InstanceId::default_instance());
+    cfg.runtime_backend = ConfigRuntimeBackend::None;
+    cfg.edge_public_origin = Some("https://edge.example.com".to_owned());
+    cfg.edge_device_id = Some("dev_01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned());
+    fs::write(rig.config.join("config.json"), cfg.render()).unwrap();
+    fs::set_permissions(
+        rig.config.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let telemetry_path = rig.config.join(crate::link::telemetry::TELEMETRY_FILE);
+    // Direct unit checks on the shared online + freshness predicate:
+    // missing, stale, and non-online (reconnecting) telemetry all fail.
+    let err_missing = crate::link::telemetry::verify_link_telemetry_online(
+        &rig.config,
+        super::now_ms_i64(),
+        crate::link::telemetry::LINK_ONLINE_FRESHNESS_WINDOW_MS,
+    )
+    .unwrap_err();
+    assert!(err_missing.contains("missing"), "{err_missing}");
+
+    let mut telemetry = crate::link::telemetry::LinkTransportTelemetry::default();
+    telemetry.record_disconnected(super::now_ms_i64());
+    crate::link::telemetry::publish(&telemetry_path, &telemetry, super::now_ms_i64()).unwrap();
+    let err_reconnecting = crate::link::telemetry::verify_link_telemetry_online(
+        &rig.config,
+        super::now_ms_i64(),
+        crate::link::telemetry::LINK_ONLINE_FRESHNESS_WINDOW_MS,
+    )
+    .unwrap_err();
+    assert!(
+        err_reconnecting.contains("not online"),
+        "{err_reconnecting}"
+    );
+
+    // Seed stale online telemetry before starting the split candidate so Attempt 1 deterministically fails as stale.
+    let mut stale = crate::link::telemetry::LinkTransportTelemetry::default();
+    stale.record_online(1_000);
+    crate::link::telemetry::publish(&telemetry_path, &stale, 1_000).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let split_hook = Arc::new(BridgeOwnerTestHook {
+        allow_named_instance: false,
+        launchd_pid: Arc::new(Mutex::new(Some(std::process::id() as libc::pid_t))),
+        match_self_vnode_to_target: true,
+        cas_client_override: Some(edge.client()),
+        link_health_override: None,
+        skip_split_link_reconcile: true,
+        split_link_wait_override: Some(Duration::from_millis(10)),
+        retry_backoff_override: Some(Duration::from_millis(100)),
+        before_state_store_open_hook: Mutex::new(None),
+        crash_point: Mutex::new(None),
+        steps: Arc::new(Mutex::new(Vec::new())),
+        finalization_done_tx: Mutex::new(Some(tx)),
+    });
+    let _split_guard = legacy_worker::install_bridge_owner_test_hook(&rig.config, split_hook);
+
+    let config_dir = rig.config.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let coordinator = std::thread::spawn(move || {
+        // Attempt 1: stale online telemetry -> fails, Edge complete not called.
+        let r1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r1.unwrap_err().contains("stale"));
+
+        let paths = RuntimePaths::discover().unwrap();
+        let view1 = legacy_worker::bridge_takeover_status_view(&paths).unwrap();
+        assert_eq!(view1["finish_pending"], true);
+        assert!(
+            view1["last_error"]
+                .as_str()
+                .unwrap()
+                .contains("split link health check failed")
+        );
+
+        // Write fresh online telemetry while running -> next retry succeeds!
+        let mut fresh = crate::link::telemetry::LinkTransportTelemetry::default();
+        fresh.record_online(super::now_ms_i64());
+        crate::link::telemetry::publish(&telemetry_path, &fresh, super::now_ms_i64()).unwrap();
+        let mut succeeded = false;
+        for _ in 0..8 {
+            let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if res.is_ok() {
+                succeeded = true;
+                break;
+            }
+        }
+        assert!(succeeded, "expected split finalization retry to succeed");
+        assert!(!config_dir.join("update/bridge-tx/active.json").exists());
+        let _ = done_tx.send(Ok(()));
+    });
+
+    run_candidate_entry(Some(done_rx)).unwrap();
+    coordinator.join().unwrap();
+    assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.read_job().state, "succeeded");
+}
+
+#[test]
+fn legacy_owner_running_process_retries_finalize_without_restart_and_idempotent_rw_probe() {
+    let _env_guard = crate::test_env::lock();
+
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("running-retry-idempotent", dead_old_owner);
+    rig.write_journal(BridgeTxPhase::Chosen, false, dead_old_owner, true);
+    let edge = FakeEdgeCompleteServer::start(true);
+
+    let (tx, rx) = mpsc::channel();
+    let hook = Arc::new(BridgeOwnerTestHook {
+        allow_named_instance: false,
+        launchd_pid: Arc::new(Mutex::new(Some(std::process::id() as libc::pid_t))),
+        match_self_vnode_to_target: true,
+        cas_client_override: Some(edge.client()),
+        link_health_override: Some(Ok(())),
+        skip_split_link_reconcile: false,
+        split_link_wait_override: None,
+        retry_backoff_override: Some(Duration::from_millis(25)),
+        before_state_store_open_hook: Mutex::new(None),
+        crash_point: Mutex::new(None),
+        steps: Arc::new(Mutex::new(Vec::new())),
+        finalization_done_tx: Mutex::new(Some(tx)),
+    });
+    let _guard = install_bridge_owner_test_hook(&rig.config, Arc::clone(&hook));
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let edge_fail_flag = Arc::clone(&edge.fail_complete);
+    let coordinator = std::thread::spawn(move || {
+        // First attempt hits Edge 500 -> finish_pending with last_error.
+        let r1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r1.unwrap_err().contains("edge_complete_unconfirmed"));
+
+        let paths = RuntimePaths::discover().unwrap();
+        let status = legacy_worker::bridge_takeover_status_view(&paths).unwrap();
+        assert_eq!(status["finish_pending"], true);
+        assert!(status["finalize_attempts"].as_u64().unwrap() >= 1);
+        assert!(
+            status["last_error"]
+                .as_str()
+                .unwrap()
+                .contains("edge_complete_unconfirmed")
+        );
+
+        // Recover Edge WITHOUT restarting the running host process.
+        edge_fail_flag.store(false, Ordering::SeqCst);
+        let mut succeeded = false;
+        for _ in 0..8 {
+            let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if res.is_ok() {
+                succeeded = true;
+                break;
+            }
+        }
+        assert!(succeeded, "retry in running process failed");
+        assert!(legacy_worker::bridge_takeover_status_view(&paths).is_none());
+        let _ = done_tx.send(Ok(()));
+    });
+
+    run_host_entry(Some(done_rx)).unwrap();
+    coordinator.join().unwrap();
+
+    assert!(edge.calls.load(Ordering::SeqCst) >= 2);
+    assert!(rig.read_journal().is_none());
+    assert_eq!(rig.read_job().state, "succeeded");
+
+    // Verify idempotent generation_transition event (written once, not per retry) and clean meta probe.
+    let conn = rusqlite::Connection::open(rig.config.join("state.db")).unwrap();
+    let transition_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM service_events WHERE action = 'generation_transition' AND outcome = 'committed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        transition_count, 1,
+        "retries must not append duplicate generation_transition rows"
+    );
+    let probe_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key = 'bridge_owner_rw_probe'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(probe_count, 0);
 }

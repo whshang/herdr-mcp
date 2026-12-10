@@ -71,7 +71,8 @@ mod release_plan;
 #[cfg(target_os = "macos")]
 pub(crate) use legacy_worker::{
     AdmittedBridgeOwnerTakeover, finalize_bridge_owner_takeover,
-    finalize_bridge_owner_takeover_for_split_candidate, precheck_bridge_owner_takeover_paths,
+    finalize_bridge_owner_takeover_for_split_candidate, precheck_bridge_admission_for_link_start,
+    precheck_bridge_owner_takeover_paths, run_bridge_owner_finalization_with_retry,
     takeover_bridge_owner_before_business,
 };
 #[cfg(all(test, target_os = "macos"))]

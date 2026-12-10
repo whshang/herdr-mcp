@@ -605,6 +605,11 @@ where
                 let actions = self.core.heartbeat_tick();
                 let exit = self.pump_actions(actions).await?;
                 if exit.is_none()
+                    && self.telemetry.transport_state() == crate::link::telemetry::STATE_ONLINE
+                {
+                    self.publish_telemetry();
+                }
+                if exit.is_none()
                     && generation == self.online_generation
                     && let Some((_, heartbeat_delay, _)) = self.online_delays
                 {
