@@ -42,19 +42,57 @@ export function parseCargoPackageVersion(text) {
   return version;
 }
 
+// Rust compiles exactly one `SCHEMA_VERSION`. A second `i64` spelling (for example a commented-out
+// declaration) could mask the compiled value, so the source must contain exactly one, at the start
+// of a line, and that one is read. Text cannot see every cfg-gated or aliased declaration, so the
+// release build also checks the value the binary actually compiled (verifyCompiledLegacyIdentity).
 export function parseRustStateSchema(text) {
-  const version = String(text).match(/pub const SCHEMA_VERSION:\s*i64\s*=\s*(\d+)\s*;/)?.[1];
+  const source = String(text);
+  const declarations = source.match(/SCHEMA_VERSION\s*:\s*i64\s*=/g) || [];
+  if (declarations.length !== 1) {
+    throw new Error(`Rust state schema version must be declared exactly once, found ${declarations.length}`);
+  }
+  const version = source.match(/^pub const SCHEMA_VERSION:\s*i64\s*=\s*(\d+)\s*;/m)?.[1];
   if (!version) throw new Error("cannot read Rust state schema version");
   const parsed = Number(version);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error("invalid Rust state schema version");
   return parsed;
 }
 
+// Rust reads the runtime descriptor's numeric identity with `serde_json::Value::as_u64`, which
+// refuses `18.0`, `1.8e1`, `-0` and strings that `JSON.parse` would fold or accept. The raw literal
+// is therefore checked for every numeric identity member present in the descriptor.
+const RUNTIME_DESCRIPTOR_U64_KEYS = Object.freeze(["contract_epoch", "tool_count", "state_schema"]);
+const RUST_U64_MAX = 2n ** 64n - 1n;
+
+export function parseRuntimeContractDescriptor(text) {
+  const literals = scanStrictJsonText(text);
+  const descriptor = JSON.parse(String(text));
+  for (const key of RUNTIME_DESCRIPTOR_U64_KEYS) {
+    if (!Object.hasOwn(descriptor, key)) continue;
+    const literal = literals.get(key);
+    if (typeof literal !== "string" || !/^(?:0|[1-9]\d*)$/.test(literal) || BigInt(literal) > RUST_U64_MAX) {
+      throw new Error(`runtime contract ${key} must be a plain unsigned integer literal`);
+    }
+  }
+  return descriptor;
+}
+
 export const LEGACY_QUALIFICATION_MAX_BYTES = 128 * 1024;
 export const LEGACY_BRIDGE_QUALIFIED_PLATFORMS = Object.freeze(["aarch64-apple-darwin"]);
 export const LEGACY_BRIDGE_PROFILES = Object.freeze({
   "stock-1.4.1-split-v1": Object.freeze({
+    // Pinned stock v1.4.1 baseline (commit 6c194d8fcc7acc1e76a4cfccc45f560386ebbc03).
     sourceCommit: "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03",
+    sourceSha256ByPlatform: Object.freeze({
+      "aarch64-apple-darwin": "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+    }),
+    stateSchema: 16,
+    contract: Object.freeze({
+      epoch: 6,
+      hash: "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
+      tool_count: 18,
+    }),
     data: "bidirectional-same-store-no-rewind",
     auth: "existing-broker-identity-no-prompt",
     layout: "split-candidate-no-host-migration",
@@ -274,7 +312,7 @@ export async function buildRustReleaseManifest({
   }
   const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
   const stateStore = await readFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "utf8");
-  const contract = JSON.parse(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
+  const contract = parseRuntimeContractDescriptor(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
   const version = parseCargoPackageVersion(cargo);
   const stateSchema = parseRustStateSchema(stateStore);
   let contractMigration;
@@ -405,19 +443,34 @@ export async function buildRustReleaseManifest({
       throw new Error(`unsupported legacy qualification profile: ${parsed.profile}`);
     }
     const profile = LEGACY_BRIDGE_PROFILES[parsed.profile];
+    const pinnedSourceSha256 = profile.sourceSha256ByPlatform?.[target];
+    if (!pinnedSourceSha256) {
+      throw new Error(`unqualified legacy qualification source baseline for ${parsed.profile}/${target}`);
+    }
     if (parsed.platform !== target) {
       throw new Error(`legacy qualification platform mismatch: ${parsed.platform} !== ${target}`);
     }
-    if (!/^[a-f0-9]{64}$/.test(parsed.source_sha256)) {
-      throw new Error(`invalid legacy qualification source_sha256: ${fileName}`);
+    if (!/^[a-f0-9]{64}$/.test(parsed.source_sha256) || parsed.source_sha256 !== pinnedSourceSha256) {
+      throw new Error(`legacy qualification source_sha256 mismatch: ${fileName}`);
     }
     if (parsed.target_sha256 !== targetAsset.sha256 || parsed.source_sha256 === parsed.target_sha256) {
       throw new Error(`legacy qualification target_sha256 mismatch: ${fileName}`);
     }
-    if (parsed.state_schema !== stateSchema) {
+    if (
+      stateSchema !== profile.stateSchema
+      || (contract.state_schema !== undefined && contract.state_schema !== profile.stateSchema)
+      || parsed.state_schema !== profile.stateSchema
+    ) {
       throw new Error(`legacy qualification state_schema mismatch: ${fileName}`);
     }
-    if (!/^sha256:[a-f0-9]{64}$/.test(parsed.control_hash) || parsed.control_hash !== contract.contract_hash) {
+    if (
+      contract.contract_epoch !== profile.contract.epoch
+      || contract.tool_count !== profile.contract.tool_count
+      || contract.contract_hash !== profile.contract.hash
+    ) {
+      throw new Error(`legacy qualification runtime contract mismatch: ${fileName}`);
+    }
+    if (!/^sha256:[a-f0-9]{64}$/.test(parsed.control_hash) || parsed.control_hash !== profile.contract.hash) {
       throw new Error(`legacy qualification control_hash mismatch: ${fileName}`);
     }
     if (

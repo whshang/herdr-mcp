@@ -128,6 +128,21 @@ jobs:
             cp "target/${{ matrix.target }}/release/herdr-mcp" "release-assets/herdr-mcp-${VERSION}-${{ matrix.target }}"
             chmod 755 "release-assets/herdr-mcp-${VERSION}-${{ matrix.target }}"
           fi
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: matrix.target == 'aarch64-apple-darwin'
+        with:
+          node-version: 22
+      - name: Verify compiled legacy pair identity
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'\"' '/^version = / { print $2; exit }' crates/herdr-mcp/Cargo.toml)"
+          node scripts/build-legacy-pair-qualification.mjs \
+            --if-1.5 \
+            --root "$PWD" \
+            --target "${{ matrix.target }}" \
+            --check-binary "release-assets/herdr-mcp-${VERSION}-${{ matrix.target }}"
       - name: Smoke Linux release portability
         if: contains(matrix.target, 'linux-musl')
         shell: bash
@@ -192,6 +207,14 @@ jobs:
         with:
           name: edge-release
           path: release-assets
+      - name: Generate legacy pair qualification asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-legacy-pair-qualification.mjs \
+            --root "$PWD" \
+            --assets-dir "$PWD/release-assets" \
+            --if-1.5
       - name: Build release manifest
         shell: bash
         run: |
@@ -242,6 +265,24 @@ jobs:
             release-assets/herdr-mcp-*
             release-assets/herdr-edge-*.mjs
             release-assets/*manifest.json
+      - name: Detect legacy pair qualification assets
+        id: legacy_qual
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          qual_files=(release-assets/legacy-pair-qualification-*.json)
+          if (( ${#qual_files[@]} > 0 )); then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Attest legacy pair qualification assets
+        if: steps.legacy_qual.outputs.present == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/legacy-pair-qualification-*.json
 
   qualification:
     needs: attest
@@ -305,6 +346,13 @@ jobs:
           expected_assets="$(jq -c '[.assets[].name] | sort' "$manifest")"
           actual_assets="$(find release-assets -maxdepth 1 -type f -name 'herdr-mcp-*' -printf '%f\n' | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')"
           [[ "$actual_assets" == "$expected_assets" ]] || { echo "release bundle binaries do not match manifest assets" >&2; exit 1; }
+          expected_qual_assets="$(jq -c '[(.legacy_compatible_pairs // [])[].qualification_asset] | sort' "$manifest")"
+          actual_qual_assets="$(find release-assets -maxdepth 1 -type f -name 'legacy-pair-qualification-*.json' -printf '%f\n' | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')"
+          [[ "$actual_qual_assets" == "$expected_qual_assets" ]] || { echo "release bundle legacy qualification assets do not match manifest" >&2; exit 1; }
+          node scripts/build-legacy-pair-qualification.mjs \
+            --verify-bundle \
+            --assets-dir "$PWD/release-assets" \
+            --manifest "$PWD/$manifest"
           release_asset_count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
           echo "release_identity_ok tag=$tag commit=$source_commit assets=$(jq '.assets | length' "$manifest") bundle_files=$release_asset_count"
           echo "release_asset_count=$release_asset_count" >> "$GITHUB_OUTPUT"

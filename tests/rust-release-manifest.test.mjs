@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import {
+  DEFAULT_LEGACY_BRIDGE_PROFILE,
+  DEFAULT_LEGACY_BRIDGE_TARGET,
+  LEGACY_BRIDGE_SOURCE_SHA256,
+  buildLegacyPairQualification,
+  isLegacyBridgeTargetVersion,
+  verifyCompiledLegacyIdentity,
+  verifyLegacyPairBundle,
+} from "../scripts/build-legacy-pair-qualification.mjs";
 import {
   LEGACY_BRIDGE_PROFILES,
   LEGACY_BRIDGE_QUALIFIED_PLATFORMS,
@@ -285,7 +295,8 @@ test("user receives a manifest-bound legacy pair qualification digest | Given a 
   await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
   await mkdir(join(root, "contracts"), { recursive: true });
   await mkdir(assetsDir, { recursive: true });
-  const contractHash = `sha256:${"c".repeat(64)}`;
+  const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
+  const contractHash = profile.contract.hash;
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
   await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "pub const SCHEMA_VERSION: i64 = 16;\n");
   await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify({
@@ -318,10 +329,9 @@ test("user receives a manifest-bound legacy pair qualification digest | Given a 
 
     assert.deepEqual(LEGACY_BRIDGE_QUALIFIED_PLATFORMS, ["aarch64-apple-darwin"]);
     const armTarget = withoutQual.assets.find((asset) => asset.target === "aarch64-apple-darwin");
-    const sourceSha = "1".repeat(64);
+    const sourceSha = profile.sourceSha256ByPlatform["aarch64-apple-darwin"];
     const qualName = legacyQualificationAssetName("1.5.0", "aarch64-apple-darwin");
     assert.equal(qualName, "legacy-pair-qualification-1.5.0-aarch64-apple-darwin.json");
-    const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
     const qualPayload = Buffer.from(JSON.stringify({
       profile: "stock-1.4.1-split-v1",
       platform: "aarch64-apple-darwin",
@@ -357,7 +367,8 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
   await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
   await mkdir(join(root, "contracts"), { recursive: true });
   await mkdir(assetsDir, { recursive: true });
-  const contractHash = `sha256:${"c".repeat(64)}`;
+  const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
+  const contractHash = profile.contract.hash;
   const schemaPath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
   await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
   await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
@@ -377,11 +388,10 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
   }
   await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.0")), "export default {};\n");
   const armTargetSha = createHash("sha256").update("binary-aarch64-apple-darwin").digest("hex");
-  const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
   const validPayload = {
     profile: "stock-1.4.1-split-v1",
     platform: "aarch64-apple-darwin",
-    source_sha256: "2".repeat(64),
+    source_sha256: profile.sourceSha256ByPlatform["aarch64-apple-darwin"],
     target_sha256: armTargetSha,
     state_schema: 16,
     control_hash: contractHash,
@@ -476,6 +486,455 @@ test("user manifest build rejects unqualified or tampered legacy qualification a
     assert.deepEqual(JSON.parse(duplicatedSameValue), validPayload, "JSON.parse folds the duplicate away");
     await writeFile(armQualPath, duplicatedSameValue);
     await assert.rejects(buildRustReleaseManifest(options), /invalid legacy qualification JSON .*duplicate object key "data"/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user receives a deterministic legacy pair qualification asset | Given a 1.5.x release tree and release binaries | When the qualification generator runs | Then only aarch64-apple-darwin is produced, matches the Rust fixture, passes manifest generation, and --if-1.5 skips non-1.5 versions", async () => {
+  assert.equal(isLegacyBridgeTargetVersion("1.5.0"), true);
+  assert.equal(isLegacyBridgeTargetVersion("1.5.0-rc.1"), true);
+  assert.equal(isLegacyBridgeTargetVersion("1.5.2"), true);
+  assert.equal(isLegacyBridgeTargetVersion("1.4.1"), false);
+  assert.equal(isLegacyBridgeTargetVersion("1.6.0"), false);
+
+  const root = await mkdtemp(join(tmpdir(), "herdr-legacy-qual-gen-"));
+  const assetsDir = join(root, "assets");
+  await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+  await mkdir(join(root, "contracts"), { recursive: true });
+  await mkdir(assetsDir, { recursive: true });
+  const currentContract = await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8");
+  const prevContract = await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8");
+  const currentStateStore = await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8");
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), currentContract);
+  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), prevContract);
+  await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), currentStateStore);
+  await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+
+  for (const target of RUST_RELEASE_TARGETS) {
+    const content = target === "aarch64-apple-darwin" ? "isolated new artifact" : `binary-${target}`;
+    await writeFile(join(assetsDir, releaseAssetName("1.5.0", target)), content);
+  }
+  await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.0")), "export default {};\n");
+
+  try {
+    const generatorCli = new URL("../scripts/build-legacy-pair-qualification.mjs", import.meta.url).pathname;
+    const cliOut = execFileSync(
+      process.execPath,
+      [generatorCli, "--root", root, "--assets-dir", assetsDir, "--if-1.5"],
+      { encoding: "utf8" },
+    );
+    assert.match(cliOut, /^legacy-pair-qualification-1\.5\.0-aarch64-apple-darwin\.json [a-f0-9]{64}\n$/);
+
+    const qualFiles = (await readdir(assetsDir)).filter((name) => name.startsWith("legacy-pair-qualification-"));
+    assert.deepEqual(qualFiles, ["legacy-pair-qualification-1.5.0-aarch64-apple-darwin.json"]);
+
+    const generatedBytes = await readFile(join(assetsDir, qualFiles[0]), "utf8");
+    const checkedInFixture = await readFile(
+      new URL("../crates/herdr-mcp/testdata/legacy-pair-qualification-1.5.0-aarch64-apple-darwin.json", import.meta.url),
+      "utf8",
+    );
+    assert.equal(generatedBytes, checkedInFixture);
+
+    const again = await buildLegacyPairQualification({ root, assetsDir });
+    assert.equal(again.json, generatedBytes);
+    assert.equal(again.qualification.profile, DEFAULT_LEGACY_BRIDGE_PROFILE);
+    assert.equal(again.qualification.platform, DEFAULT_LEGACY_BRIDGE_TARGET);
+    assert.equal(
+      again.qualification.source_sha256,
+      LEGACY_BRIDGE_SOURCE_SHA256[DEFAULT_LEGACY_BRIDGE_PROFILE][DEFAULT_LEGACY_BRIDGE_TARGET],
+    );
+
+    const manifest = await buildRustReleaseManifest({
+      root,
+      assetsDir,
+      repo: "whshang/herdr-mcp",
+      tag: "v1.5.0",
+      repositoryId: "1340180695",
+      sourceCommit: "b".repeat(40),
+      sourceRef: "refs/tags/v1.5.0",
+    });
+    assert.deepEqual(manifest.legacy_compatible_pairs, [{
+      platform: "aarch64-apple-darwin",
+      source_commit: LEGACY_BRIDGE_PROFILES[DEFAULT_LEGACY_BRIDGE_PROFILE].sourceCommit,
+      source_sha256: LEGACY_BRIDGE_SOURCE_SHA256[DEFAULT_LEGACY_BRIDGE_PROFILE][DEFAULT_LEGACY_BRIDGE_TARGET],
+      target_sha256: createHash("sha256").update("isolated new artifact").digest("hex"),
+      qualification_asset: "legacy-pair-qualification-1.5.0-aarch64-apple-darwin.json",
+      qualification_sha256: again.sha256,
+    }]);
+
+    // Non-1.5 versions are skipped cleanly by --if-1.5 without writing any qualification file.
+    for (const version of ["1.4.1", "1.6.0"]) {
+      const skipAssetsDir = join(root, `assets-${version}`);
+      await mkdir(skipAssetsDir, { recursive: true });
+      await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), `[package]\nname = "herdr-mcp"\nversion = "${version}"\n`);
+      const skipOut = execFileSync(
+        process.execPath,
+        [generatorCli, "--root", root, "--assets-dir", skipAssetsDir, "--if-1.5"],
+        { encoding: "utf8" },
+      );
+      assert.equal(skipOut, `skipped legacy-pair-qualification for version ${version}\n`);
+      assert.deepEqual(await readdir(skipAssetsDir), []);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user qualification generator refuses unqualified targets, schema migrations, and tampered assets | Given invalid generator inputs or tampered generated qualification JSON | When generating or building the manifest | Then each invalid case fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-legacy-qual-fail-"));
+  const assetsDir = join(root, "assets");
+  await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+  await mkdir(join(root, "contracts"), { recursive: true });
+  await mkdir(assetsDir, { recursive: true });
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8"));
+  const schemaPath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
+  await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
+  await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.1"\n');
+
+  for (const target of RUST_RELEASE_TARGETS) {
+    await writeFile(join(assetsDir, releaseAssetName("1.5.1", target)), `binary-151-${target}`);
+  }
+  await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.1")), "export default {};\n");
+
+  const manifestOptions = {
+    root,
+    assetsDir,
+    repo: "whshang/herdr-mcp",
+    tag: "v1.5.1",
+    repositoryId: "1340180695",
+    sourceCommit: "c".repeat(40),
+    sourceRef: "refs/tags/v1.5.1",
+  };
+
+  try {
+    for (const unqualifiedTarget of [
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc",
+    ]) {
+      await assert.rejects(
+        buildLegacyPairQualification({ root, assetsDir, target: unqualifiedTarget }),
+        /unqualified legacy bridge target/,
+      );
+    }
+
+    await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 17;\n");
+    await assert.rejects(
+      buildLegacyPairQualification({ root, assetsDir }),
+      /refuses state schema migrations/,
+    );
+    await writeFile(schemaPath, "pub const SCHEMA_VERSION: i64 = 16;\n");
+
+    const generated = await buildLegacyPairQualification({ root, assetsDir });
+    const qualPath = join(assetsDir, generated.fileName);
+
+    // Tampered target digest, wrong platform, and extra field must all be refused by manifest build.
+    await writeFile(qualPath, JSON.stringify({ ...generated.qualification, target_sha256: "0".repeat(64) }));
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /target_sha256 mismatch/);
+
+    await writeFile(qualPath, JSON.stringify({ ...generated.qualification, platform: "x86_64-unknown-linux-musl" }));
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /platform mismatch/);
+
+    await writeFile(qualPath, JSON.stringify({ ...generated.qualification, unexpected: 1 }));
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /missing or unexpected fields/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user release and recovery workflows bind legacy pair qualification | Given rust-release.yml and rust-release-recover.yml | When inspecting manifest, attest, publish, and recovery steps | Then qualification generation, attestation, and deterministic recovery verification are wired for 1.5.x", async () => {
+  const release = await readFile(new URL("../.github/workflows/rust-release.yml", import.meta.url), "utf8");
+  const recover = await readFile(new URL("../.github/workflows/rust-release-recover.yml", import.meta.url), "utf8");
+
+  const manifestDownloadIdx = release.indexOf("name: edge-release");
+  const qualGenIdx = release.indexOf("scripts/build-legacy-pair-qualification.mjs", manifestDownloadIdx);
+  const manifestBuildIdx = release.indexOf("node scripts/build-rust-release-manifest.mjs");
+  assert.ok(manifestDownloadIdx > 0 && qualGenIdx > manifestDownloadIdx && manifestBuildIdx > qualGenIdx);
+  assert.match(release, /--if-1\.5/);
+  assert.match(release, /release-assets\/legacy-pair-qualification-\*\.json/);
+  assert.match(release, /legacy_compatible_pairs/);
+
+  assert.match(recover, /legacy_compatible_pairs/);
+  assert.match(recover, /platform != "aarch64-apple-darwin"/);
+  assert.match(recover, /scripts\/build-legacy-pair-qualification\.mjs/);
+  assert.match(recover, /cmp -s "release-assets\/\$\{qual_name\}" "\$regen_out"/);
+
+  // The build job checks the compiled identity on the qualified platform's own runner, before upload.
+  const buildJob = release.slice(release.indexOf("\n  build:\n"), release.indexOf("\n  edge:\n"));
+  const checkBinaryIdx = buildJob.indexOf("--check-binary");
+  assert.ok(checkBinaryIdx > 0 && buildJob.indexOf("actions/upload-artifact") > checkBinaryIdx);
+  assert.deepEqual(LEGACY_BRIDGE_QUALIFIED_PLATFORMS, ["aarch64-apple-darwin"]);
+  assert.match(buildJob, /if: matrix\.target == 'aarch64-apple-darwin'\n\s+shell: bash\n\s+run: \|\n\s+set -euo pipefail[\s\S]*--check-binary/);
+
+  // Defect 2: publish job must verify bundle content digests before gh release create.
+  const publishJob = release.slice(release.indexOf("\n  publish:\n"));
+  const verifyBundleIdx = publishJob.indexOf("scripts/build-legacy-pair-qualification.mjs");
+  const verifyFlagIdx = publishJob.indexOf("--verify-bundle", Math.max(0, verifyBundleIdx));
+  const releaseCreateIdx = publishJob.indexOf("gh release create");
+  assert.ok(
+    verifyBundleIdx > 0 && verifyFlagIdx > verifyBundleIdx && releaseCreateIdx > verifyFlagIdx,
+    "publish job must run qualification bundle digest verification before gh release create",
+  );
+
+  // Defect 3: recovery must extract and run the generator and its dependencies from SOURCE_DIGEST,
+  // and Python validation must check pair source_sha256 against both stock digest and qualification file.
+  assert.match(recover, /git archive "\$SOURCE_DIGEST"/);
+  assert.match(recover, /node "\$regen_root\/scripts\/build-legacy-pair-qualification\.mjs"/);
+  assert.doesNotMatch(recover, /node scripts\/build-legacy-pair-qualification\.mjs/);
+  assert.match(recover, /da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c/);
+  assert.match(recover, /qual_obj\.get\("source_sha256"\) != pair\["source_sha256"\]/);
+});
+
+test("user matches the pinned stock baseline | Given stock v1.4.1 commit 6c194d8fcc7acc1e76a4cfccc45f560386ebbc03 | When inspecting LEGACY_BRIDGE_PROFILES | Then sourceSha256ByPlatform, stateSchema, and contract match git history", (t) => {
+  const stockCommit = "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03";
+  const repoRoot = new URL("../", import.meta.url).pathname;
+  try {
+    execFileSync("git", ["cat-file", "-e", `${stockCommit}^{commit}`], { cwd: repoRoot, stdio: "ignore" });
+  } catch {
+    t.skip(`commit ${stockCommit} is unavailable in this shallow checkout`);
+    return;
+  }
+  const stockContract = JSON.parse(
+    execFileSync("git", ["show", `${stockCommit}:contracts/runtime-exec-v6.json`], { cwd: repoRoot, encoding: "utf8" }),
+  );
+  const stockStateStore = execFileSync(
+    "git",
+    ["show", `${stockCommit}:crates/herdr-mcp/src/state_store.rs`],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  const stockSchema = parseRustStateSchema(stockStateStore);
+  const profile = LEGACY_BRIDGE_PROFILES["stock-1.4.1-split-v1"];
+  assert.equal(profile.sourceCommit, stockCommit);
+  assert.equal(
+    profile.sourceSha256ByPlatform?.["aarch64-apple-darwin"],
+    "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+  );
+  assert.equal(profile.stateSchema, stockSchema);
+  assert.equal(profile.stateSchema, stockContract.state_schema);
+  assert.deepEqual(profile.contract, {
+    epoch: stockContract.contract_epoch,
+    hash: stockContract.contract_hash,
+    tool_count: stockContract.tool_count,
+  });
+});
+
+test("user cannot qualify a drifted contract or arbitrary source digest | Given a 1.5.0 tree with changed target contract or arbitrary source sha256 | When running qualification generation, CLI, or manifest build | Then each mismatched input is refused", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-legacy-qual-pin-"));
+  const assetsDir = join(root, "assets");
+  await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+  await mkdir(join(root, "contracts"), { recursive: true });
+  await mkdir(assetsDir, { recursive: true });
+
+  const stockContract = JSON.parse(await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+  const prevContract = await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8");
+  const currentStateStore = await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8");
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify(stockContract));
+  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), prevContract);
+  await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), currentStateStore);
+  await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+
+  for (const target of RUST_RELEASE_TARGETS) {
+    await writeFile(join(assetsDir, releaseAssetName("1.5.0", target)), `binary-150-${target}`);
+  }
+  await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.0")), "export default {};\n");
+
+  const manifestOptions = {
+    root,
+    assetsDir,
+    repo: "whshang/herdr-mcp",
+    tag: "v1.5.0",
+    repositoryId: "1340180695",
+    sourceCommit: "b".repeat(40),
+    sourceRef: "refs/tags/v1.5.0",
+  };
+  const generatorCli = new URL("../scripts/build-legacy-pair-qualification.mjs", import.meta.url).pathname;
+
+  try {
+    // 1. Arbitrary source SHA override must be refused by API, CLI, and manifest builder.
+    const arbitrarySource = "1".repeat(64);
+    await assert.rejects(
+      buildLegacyPairQualification({ root, assetsDir, sourceSha256: arbitrarySource }),
+      /cannot be overridden|unsupported/,
+    );
+    assert.throws(
+      () => execFileSync(
+        process.execPath,
+        [generatorCli, "--root", root, "--assets-dir", assetsDir, "--source-sha256", arbitrarySource],
+        { encoding: "utf8", stdio: "pipe" },
+      ),
+    );
+
+    const baselineQual = await buildLegacyPairQualification({ root, assetsDir });
+    const qualPath = join(assetsDir, baselineQual.fileName);
+    await writeFile(qualPath, JSON.stringify({ ...baselineQual.qualification, source_sha256: arbitrarySource }, null, 2));
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /source_sha256 mismatch/);
+    await rm(qualPath);
+
+    // 2. Changed target contract hash / epoch / tool_count must be refused by generator and manifest builder.
+    for (const [label, mutatedContract] of [
+      ["contract_hash", { ...stockContract, contract_hash: `sha256:${"d".repeat(64)}` }],
+      ["contract_epoch", { ...stockContract, contract_epoch: stockContract.contract_epoch + 1 }],
+      ["tool_count", { ...stockContract, tool_count: stockContract.tool_count + 1 }],
+    ]) {
+      await writeFile(join(root, "contracts", "runtime-exec-v6.json"), JSON.stringify(mutatedContract));
+      await assert.rejects(
+        buildLegacyPairQualification({ root, assetsDir }),
+        /contract/,
+        `generator must refuse drifted ${label}`,
+      );
+      await writeFile(
+        qualPath,
+        JSON.stringify({ ...baselineQual.qualification, control_hash: mutatedContract.contract_hash }, null, 2),
+      );
+      await assert.rejects(
+        buildRustReleaseManifest(manifestOptions),
+        /contract|control_hash/,
+        `manifest builder must refuse drifted ${label}`,
+      );
+      await rm(qualPath);
+    }
+
+    // 3. A descriptor spelling Rust `as_u64` refuses must be refused even though JSON.parse folds it.
+    const stockText = JSON.stringify(stockContract);
+    const toolCountLiteral = `"tool_count":${stockContract.tool_count}`;
+    assert.ok(stockText.includes(toolCountLiteral));
+    await writeFile(
+      join(root, "contracts", "runtime-exec-v6.json"),
+      stockText.replace(toolCountLiteral, `${toolCountLiteral}.0`),
+    );
+    await assert.rejects(buildLegacyPairQualification({ root, assetsDir }), /tool_count/);
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /tool_count/);
+    await writeFile(join(root, "contracts", "runtime-exec-v6.json"), stockText);
+
+    // 4. A commented-out declaration must not mask the compiled schema version.
+    const stateStorePath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
+    const schemaLine = "pub const SCHEMA_VERSION: i64 = 16;";
+    assert.ok(currentStateStore.includes(schemaLine));
+    await writeFile(
+      stateStorePath,
+      currentStateStore.replace(
+        schemaLine,
+        `// Previous declaration: ${schemaLine}\npub const SCHEMA_VERSION: i64 = 17;`,
+      ),
+    );
+    await assert.rejects(buildLegacyPairQualification({ root, assetsDir }), /schema/);
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /schema/);
+    await writeFile(stateStorePath, currentStateStore);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user cannot release a binary whose compiled identity differs from the pinned stock | Given a 1.5.0 tree and release binary --version output | When the build job checks the compiled identity | Then only the matching schema, contract and version pass and the CLI fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-legacy-compiled-"));
+  try {
+    await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+    const stateStore = await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8");
+    await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), stateStore);
+    await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+    const pinned = LEGACY_BRIDGE_PROFILES[DEFAULT_LEGACY_BRIDGE_PROFILE];
+    const output = ({ version = "1.5.0", schema = pinned.stateSchema, hash = pinned.contract.hash } = {}) => [
+      `herdr-mcp ${version}`,
+      `contract epoch ${pinned.contract.epoch} / ${pinned.contract.tool_count} tools`,
+      `state schema ${schema}`,
+      `contract hash ${hash}`,
+      "",
+    ].join("\n");
+
+    assert.deepEqual(
+      await verifyCompiledLegacyIdentity({ root, versionOutput: output() }),
+      { version: "1.5.0", stateSchema: pinned.stateSchema },
+    );
+    // A cfg-gated declaration can compile a different schema than the source text shows.
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: output({ schema: pinned.stateSchema + 1 }) }), /compiled state schema/);
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: output({ hash: `sha256:${"e".repeat(64)}` }) }), /compiled runtime contract/);
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: output({ version: "1.5.1" }) }), /compiled version/);
+    await assert.rejects(verifyCompiledLegacyIdentity({ root, versionOutput: "herdr-mcp 1.5.0\n" }), /compiled identity/);
+
+    const fakeBinary = join(root, "herdr-mcp");
+    const generatorCli = new URL("../scripts/build-legacy-pair-qualification.mjs", import.meta.url).pathname;
+    const runCheck = () => execFileSync(
+      process.execPath,
+      [generatorCli, "--if-1.5", "--root", root, "--check-binary", fakeBinary],
+      { encoding: "utf8", stdio: "pipe" },
+    );
+    await writeFile(fakeBinary, `#!/bin/sh\ncat <<'OUT'\n${output()}OUT\n`, { mode: 0o755 });
+    assert.match(runCheck(), /matches pinned stock/);
+    await writeFile(fakeBinary, `#!/bin/sh\ncat <<'OUT'\n${output({ schema: pinned.stateSchema + 1 })}OUT\n`, { mode: 0o755 });
+    assert.throws(runCheck, /compiled state schema/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user cannot publish modified qualification or binary bytes | Given a release bundle whose qualification or bound binary file changed bytes while keeping filenames | When verifying the bundle before publish | Then content digest mismatch fails closed", async () => {
+  assert.equal(typeof verifyLegacyPairBundle, "function", "verifyLegacyPairBundle must be exported");
+  const root = await mkdtemp(join(tmpdir(), "herdr-legacy-bundle-verify-"));
+  const assetsDir = join(root, "assets");
+  await mkdir(join(root, "crates", "herdr-mcp", "src"), { recursive: true });
+  await mkdir(join(root, "contracts"), { recursive: true });
+  await mkdir(assetsDir, { recursive: true });
+  await writeFile(join(root, "contracts", "runtime-exec-v6.json"), await readFile(new URL("../contracts/runtime-exec-v6.json", import.meta.url), "utf8"));
+  await writeFile(join(root, "contracts", "runtime-exec-v5.json"), await readFile(new URL("../contracts/runtime-exec-v5.json", import.meta.url), "utf8"));
+  await writeFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), await readFile(new URL("../crates/herdr-mcp/src/state_store.rs", import.meta.url), "utf8"));
+  await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.5.0"\n');
+
+  for (const target of RUST_RELEASE_TARGETS) {
+    await writeFile(join(assetsDir, releaseAssetName("1.5.0", target)), `binary-verify-${target}`);
+  }
+  await writeFile(join(assetsDir, edgeReleaseAssetName("1.5.0")), "export default {};\n");
+
+  const generatorCli = new URL("../scripts/build-legacy-pair-qualification.mjs", import.meta.url).pathname;
+  try {
+    const qual = await buildLegacyPairQualification({ root, assetsDir });
+    const qualPath = join(assetsDir, qual.fileName);
+    await writeFile(qualPath, qual.json);
+
+    const manifest = await buildRustReleaseManifest({
+      root,
+      assetsDir,
+      repo: "whshang/herdr-mcp",
+      tag: "v1.5.0",
+      repositoryId: "1340180695",
+      sourceCommit: "b".repeat(40),
+      sourceRef: "refs/tags/v1.5.0",
+    });
+    const manifestPath = join(assetsDir, "runtime-manifest.json");
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const verified = await verifyLegacyPairBundle({ assetsDir, manifestPath });
+    assert.equal(verified.checkedPairs, 1);
+    const cliOut = execFileSync(
+      process.execPath,
+      [generatorCli, "--verify-bundle", "--assets-dir", assetsDir, "--manifest", manifestPath],
+      { encoding: "utf8" },
+    );
+    assert.match(cliOut, /verified 1 legacy pair/);
+
+    // 1. Append a newline to the qualification file (filename unchanged, content changed).
+    await writeFile(qualPath, `${qual.json}\n`);
+    await assert.rejects(
+      verifyLegacyPairBundle({ assetsDir, manifestPath }),
+      /qualification_sha256 mismatch/,
+    );
+    assert.throws(() => execFileSync(
+      process.execPath,
+      [generatorCli, "--verify-bundle", "--assets-dir", assetsDir, "--manifest", manifestPath],
+      { encoding: "utf8", stdio: "pipe" },
+    ));
+    await writeFile(qualPath, qual.json);
+
+    // 2. Mutate the bound target binary bytes with identical byte length (filename and size unchanged, digest changed).
+    const armPath = join(assetsDir, releaseAssetName("1.5.0", "aarch64-apple-darwin"));
+    await writeFile(armPath, "binary-tamper-aarch64-apple-darwin");
+    await assert.rejects(
+      verifyLegacyPairBundle({ assetsDir, manifestPath }),
+      /target binary sha256 mismatch/,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

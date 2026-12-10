@@ -2142,4 +2142,55 @@ mod tests {
         .unwrap();
         assert_eq!(bound.pair.target_version, "1.5.1");
     }
+
+    #[test]
+    fn legacy_pair_accepts_generator_produced_qualification_fixture() {
+        let fixture_bytes = include_bytes!(
+            "../../testdata/legacy-pair-qualification-1.5.0-aarch64-apple-darwin.json"
+        );
+        let fixture_sha = sha256_bytes(fixture_bytes);
+        let stock_source_sha = "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c";
+
+        let mut s = manifest("1.4.1", STOCK, A);
+        s["assets"][0]["sha256"] = json!(stock_source_sha);
+
+        let mut t = manifest("1.5.0", &"b".repeat(40), B);
+        t["legacy_compatible_pairs"] = json!([{
+            "platform": TEST_ARM64,
+            "source_commit": STOCK,
+            "source_sha256": stock_source_sha,
+            "target_sha256": sha256_bytes(B),
+            "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+            "qualification_sha256": fixture_sha
+        }]);
+
+        let qualified = qualify(
+            &Claims::fixture_verified(&s, TEST_ARM64),
+            &Claims::fixture_verified(&t, TEST_ARM64),
+            fixture_bytes,
+            "1.5.0",
+        )
+        .unwrap();
+        assert_eq!(qualified.platform, TEST_ARM64);
+        assert_eq!(qualified.source, stock_source_sha);
+        assert_eq!(qualified.target, sha256_bytes(B));
+        assert_eq!(qualified.qualifier, fixture_sha);
+        assert_eq!(qualified.schema, crate::state_store::SCHEMA_VERSION);
+
+        // Tampering the generator fixture even with an updated digest must fail closed.
+        let mut tampered_value: Value = serde_json::from_slice(fixture_bytes).unwrap();
+        tampered_value["extra"] = json!("unexpected");
+        let tampered_bytes = serde_json::to_vec(&tampered_value).unwrap();
+        t["legacy_compatible_pairs"][0]["qualification_sha256"] =
+            json!(sha256_bytes(&tampered_bytes));
+        assert!(matches!(
+            qualify(
+                &Claims::fixture_verified(&s, TEST_ARM64),
+                &Claims::fixture_verified(&t, TEST_ARM64),
+                &tampered_bytes,
+                "1.5.0",
+            ),
+            Err(Refusal::Qualification)
+        ));
+    }
 }
