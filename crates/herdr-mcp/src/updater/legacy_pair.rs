@@ -2006,9 +2006,10 @@ mod tests {
             compiled_bridge_target_version(),
             crate::runtime_meta::runtime_version()
         );
+        // A test owner without a pinned version falls back to that same source.
         assert_eq!(
-            admitted_bridge_target_version(compiled_bridge_target_version()).is_some(),
-            is_legacy_bridge_target_version(compiled_bridge_target_version())
+            crate::updater::legacy_worker::owner_expected_target_version(None),
+            compiled_bridge_target_version()
         );
 
         // 1.5.1 qualifies cleanly when expected_target_version is "1.5.1".

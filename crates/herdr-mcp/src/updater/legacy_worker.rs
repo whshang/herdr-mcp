@@ -4267,10 +4267,7 @@ pub(crate) fn takeover_bridge_owner_before_business(
     let hook: Option<Arc<BridgeOwnerTestHook>> = None;
 
     #[cfg(test)]
-    let expected_target_version = hook
-        .as_deref()
-        .and_then(|h| h.target_version.as_deref())
-        .unwrap_or(legacy_pair::compiled_bridge_target_version());
+    let expected_target_version = owner_expected_target_version(hook.as_deref());
     #[cfg(not(test))]
     let expected_target_version = legacy_pair::compiled_bridge_target_version();
 
@@ -4702,10 +4699,7 @@ pub(crate) fn finalize_bridge_owner_takeover(
     #[cfg(test)]
     let hook = active_bridge_owner_test_hook(&takeover.paths.config_dir);
     #[cfg(test)]
-    let expected_target_version = hook
-        .as_deref()
-        .and_then(|h| h.target_version.as_deref())
-        .unwrap_or(legacy_pair::compiled_bridge_target_version());
+    let expected_target_version = owner_expected_target_version(hook.as_deref());
     #[cfg(not(test))]
     let expected_target_version = legacy_pair::compiled_bridge_target_version();
 
@@ -5007,6 +5001,15 @@ pub(crate) enum BridgeOwnerCrashPoint {
     AfterPersistBeforeBusinessOpen,
     AfterBusinessOpenBeforeFinishInstall,
     AfterFinishBeforeRetire,
+}
+
+/// Test builds may pin the owner's target version through the hook; without a
+/// hook or without a pinned version they use the same compiled version as
+/// production.
+#[cfg(test)]
+pub(crate) fn owner_expected_target_version(hook: Option<&BridgeOwnerTestHook>) -> &str {
+    hook.and_then(|h| h.target_version.as_deref())
+        .unwrap_or(legacy_pair::compiled_bridge_target_version())
 }
 
 #[cfg(test)]
