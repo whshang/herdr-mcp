@@ -20,6 +20,40 @@ const LEGACY_MANIFEST: &str = "release-manifest.json";
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
 pub(super) const QUALIFICATION_MAX_BYTES: usize = 128 * 1024;
 
+pub(super) fn compiled_bridge_target_version() -> &'static str {
+    crate::runtime_meta::runtime_version()
+}
+
+/// Exact match for `scripts/build-legacy-pair-qualification.mjs`'s `isLegacyBridgeTargetVersion`:
+/// `/^1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/`.
+pub(super) fn is_legacy_bridge_target_version(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix("1.5.") else {
+        return false;
+    };
+    let (main_and_pre, build) = match rest.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (rest, None),
+    };
+    let (patch, pre) = match main_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (main_and_pre, None),
+    };
+    let valid_ext = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    !patch.is_empty()
+        && patch.bytes().all(|b| b.is_ascii_digit())
+        && pre.is_none_or(valid_ext)
+        && build.is_none_or(valid_ext)
+}
+
+pub(super) fn admitted_bridge_target_version(version: &str) -> Option<&str> {
+    is_legacy_bridge_target_version(version).then_some(version)
+}
+
 pub(super) fn is_bridge_qualified_platform(platform: &str) -> bool {
     QUALIFIED_BRIDGE_PLATFORMS.contains(&platform)
 }
@@ -246,6 +280,7 @@ struct Qualification {
 /// Non-Deserialize, private construction; retained manifest digests identify both exact releases.
 struct QualifiedPair {
     platform: String,
+    target_version: String,
     source: String,
     target: String,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -258,11 +293,21 @@ struct QualifiedPair {
     qualifier: String,
     schema: i64,
 }
-fn qualify(s: &AuthenticRelease, t: &AuthenticRelease, evidence: &[u8]) -> Check<QualifiedPair> {
+fn qualify(
+    s: &AuthenticRelease,
+    t: &AuthenticRelease,
+    evidence: &[u8],
+    expected_target_version: &str,
+) -> Check<QualifiedPair> {
+    let Some(expected_version) = admitted_bridge_target_version(expected_target_version) else {
+        return Err(Refusal::Incompatible);
+    };
+    let expected_tag = format!("v{expected_version}");
     let platform = s.plan.asset.target.as_str();
     if s.plan.tag != "v1.4.1"
         || s.plan.identity.source_commit != STOCK
-        || t.plan.tag != "v1.5.0"
+        || t.plan.tag != expected_tag
+        || t.plan.version.to_string() != expected_version
         || !valid_platform_name(platform)
         || t.plan.asset.target != platform
         || s.plan.asset.sha256 == t.plan.asset.sha256
@@ -307,6 +352,7 @@ fn qualify(s: &AuthenticRelease, t: &AuthenticRelease, evidence: &[u8]) -> Check
     }
     Ok(QualifiedPair {
         platform: platform.to_owned(),
+        target_version: expected_version.to_owned(),
         source: row.source_sha256,
         target: row.target_sha256,
         source_manifest: s.manifest_digest.clone(),
@@ -939,6 +985,7 @@ impl ActiveAttempt {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_after_sigstore_for_platform_for_test<'a>(
     platform: &str,
+    expected_target_version: &str,
     source_manifest: &[u8],
     target_manifest: &[u8],
     qualification: &[u8],
@@ -950,6 +997,10 @@ pub(super) fn verify_after_sigstore_for_platform_for_test<'a>(
     if !valid_platform_name(platform) {
         return Err(Refusal::ReleaseTrust);
     }
+    let Some(expected_version) = admitted_bridge_target_version(expected_target_version) else {
+        return Err(Refusal::Incompatible);
+    };
+    let expected_tag = format!("v{expected_version}");
     let parse = |bytes: &[u8], tag: &str| -> Check<AuthenticRelease> {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| Refusal::ReleaseTrust)?;
@@ -964,12 +1015,20 @@ pub(super) fn verify_after_sigstore_for_platform_for_test<'a>(
         })
     };
     let s = parse(source_manifest, "v1.4.1")?;
-    let t = parse(target_manifest, "v1.5.0")?;
-    bind(qualify(&s, &t, qualification)?, live, active, disk, job)
+    let t = parse(target_manifest, &expected_tag)?;
+    bind(
+        qualify(&s, &t, qualification, expected_version)?,
+        live,
+        active,
+        disk,
+        job,
+    )
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_after_sigstore_for_test<'a>(
+    expected_target_version: &str,
     source_manifest: &[u8],
     target_manifest: &[u8],
     qualification: &[u8],
@@ -981,6 +1040,7 @@ pub(super) fn verify_after_sigstore_for_test<'a>(
     let platform = super::current_target().map_err(|_| Refusal::ReleaseTrust)?;
     verify_after_sigstore_for_platform_for_test(
         platform,
+        expected_target_version,
         source_manifest,
         target_manifest,
         qualification,
@@ -1007,7 +1067,7 @@ fn bind<'a>(
         || job.job_id != live.job_id
         || live.epoch == 0
         || job.state != "queued"
-        || job.version != "1.5.0"
+        || job.version != pair.target_version
         || job.target != pair.platform
         || job.asset_name != pair.asset_name
         || job.sha256 != pair.target
@@ -1075,6 +1135,7 @@ fn bind<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_claimed_for_platform<'a>(
     platform: &str,
+    expected_target_version: &str,
     s: Envelope<'_>,
     t: Envelope<'_>,
     qualification: &[u8],
@@ -1083,13 +1144,25 @@ pub(super) fn verify_claimed_for_platform<'a>(
     disk: &OnDisk<'_>,
     job: &'a UpdateJobRecord,
 ) -> Check<VerifiedPair<'a>> {
+    let Some(expected_version) = admitted_bridge_target_version(expected_target_version) else {
+        return Err(Refusal::Incompatible);
+    };
+    let expected_tag = format!("v{expected_version}");
     let s = authenticate(&s, platform, "v1.4.1")?;
-    let t = authenticate(&t, platform, "v1.5.0")?;
-    bind(qualify(&s, &t, qualification)?, live, active, disk, job)
+    let t = authenticate(&t, platform, &expected_tag)?;
+    bind(
+        qualify(&s, &t, qualification, expected_version)?,
+        live,
+        active,
+        disk,
+        job,
+    )
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_claimed<'a>(
+    expected_target_version: &str,
     s: Envelope<'_>,
     t: Envelope<'_>,
     qualification: &[u8],
@@ -1099,7 +1172,17 @@ pub(super) fn verify_claimed<'a>(
     job: &'a UpdateJobRecord,
 ) -> Check<VerifiedPair<'a>> {
     let platform = super::current_target().map_err(|_| Refusal::ReleaseTrust)?;
-    verify_claimed_for_platform(platform, s, t, qualification, live, active, disk, job)
+    verify_claimed_for_platform(
+        platform,
+        expected_target_version,
+        s,
+        t,
+        qualification,
+        live,
+        active,
+        disk,
+        job,
+    )
 }
 
 #[cfg(test)]
@@ -1185,24 +1268,33 @@ mod tests {
     const INTEL_B: &[u8] = b"isolated new intel artifact";
 
     struct Claims {
+        version: String,
         s: Value,
         t: Value,
         q: Value,
     }
     impl Claims {
-        fn new() -> Self {
+        fn for_version(version: &str) -> Self {
             let s = manifest("1.4.1", STOCK, A);
-            let mut t = manifest("1.5.0", &"b".repeat(40), B);
+            let mut t = manifest(version, &"b".repeat(40), B);
             let q = qualification_json(TEST_ARM64, A, B);
             t["legacy_compatible_pairs"] = json!([{
                 "platform": TEST_ARM64,
                 "source_commit": STOCK,
                 "source_sha256": sha256_bytes(A),
                 "target_sha256": sha256_bytes(B),
-                "qualification_asset": qualification_asset_name("1.5.0", TEST_ARM64),
+                "qualification_asset": qualification_asset_name(version, TEST_ARM64),
                 "qualification_sha256": sha256_bytes(&serde_json::to_vec(&q).unwrap())
             }]);
-            Self { s, t, q }
+            Self {
+                version: version.to_owned(),
+                s,
+                t,
+                q,
+            }
+        }
+        fn new() -> Self {
+            Self::for_version("1.5.0")
         }
         // Only test-only constructor bypasses external cryptography. Production has no such API.
         fn fixture_verified(v: &Value, platform: &str) -> AuthenticRelease {
@@ -1217,6 +1309,7 @@ mod tests {
                 &Self::fixture_verified(&self.s, TEST_ARM64),
                 &Self::fixture_verified(&self.t, TEST_ARM64),
                 &serde_json::to_vec(&self.q).unwrap(),
+                &self.version,
             )
         }
     }
@@ -1572,6 +1665,7 @@ mod tests {
                 &Claims::fixture_verified(&source_multi, TEST_INTEL),
                 &Claims::fixture_verified(&target_with_intel_bridge, TEST_INTEL),
                 &intel_q_bytes,
+                "1.5.0",
             ),
             Err(Refusal::Qualification)
         ));
@@ -1581,6 +1675,7 @@ mod tests {
                 &Claims::fixture_verified(&source_multi, TEST_INTEL),
                 &Claims::fixture_verified(&target_with_intel_bridge, TEST_INTEL),
                 &arm_q_bytes,
+                "1.5.0",
             ),
             Err(Refusal::Qualification)
         ));
@@ -1703,6 +1798,7 @@ mod tests {
                 &Claims::fixture_verified(&valid_claims.s, TEST_ARM64),
                 &Claims::fixture_verified(&t_mixed, TEST_ARM64),
                 &q_bytes,
+                "1.5.0",
             ),
             Err(Refusal::MissingPair)
         ));
@@ -1866,5 +1962,179 @@ mod tests {
             ),
             Err(Refusal::ReleaseTrust)
         ));
+    }
+
+    #[test]
+    fn legacy_pair_target_version_grammar_and_binding() {
+        for accepted in [
+            "1.5.0",
+            "1.5.1",
+            "1.5.12",
+            "1.5.0-rc.1",
+            "1.5.0+build.1",
+            "1.5.1-rc.1+build.2",
+            "1.5.0+build-1",
+        ] {
+            assert!(
+                is_legacy_bridge_target_version(accepted),
+                "expected {accepted} to be admitted"
+            );
+            assert_eq!(admitted_bridge_target_version(accepted), Some(accepted));
+        }
+        for rejected in [
+            "1.4.1",
+            "1.6.0",
+            "1.5",
+            "1.5.",
+            "1.5.0-",
+            "1.5.0+",
+            "1.5.0.0",
+            "v1.5.0",
+            "1.5.0+a+b",
+            "",
+        ] {
+            assert!(
+                !is_legacy_bridge_target_version(rejected),
+                "expected {rejected} to be rejected"
+            );
+            assert_eq!(admitted_bridge_target_version(rejected), None);
+        }
+
+        // Single source of truth matches runtime_version() and fails closed on non-1.5.x repo build.
+        assert_eq!(
+            compiled_bridge_target_version(),
+            crate::runtime_meta::runtime_version()
+        );
+        assert!(admitted_bridge_target_version(compiled_bridge_target_version()).is_none());
+
+        // 1.5.1 qualifies cleanly when expected_target_version is "1.5.1".
+        let c151 = Claims::for_version("1.5.1");
+        let qualified_151 = c151.pair().unwrap();
+        assert_eq!(qualified_151.target_version, "1.5.1");
+        assert_eq!(
+            qualified_151.asset_name,
+            "herdr-mcp-1.5.1-aarch64-apple-darwin"
+        );
+
+        // 1.4.x / 1.6.0 / mismatched expected_target_version fail with Incompatible.
+        assert!(matches!(
+            Claims::for_version("1.4.2").pair(),
+            Err(Refusal::Incompatible)
+        ));
+        assert!(matches!(
+            Claims::for_version("1.6.0").pair(),
+            Err(Refusal::Incompatible)
+        ));
+        assert!(matches!(
+            qualify(
+                &Claims::fixture_verified(&c151.s, TEST_ARM64),
+                &Claims::fixture_verified(&c151.t, TEST_ARM64),
+                &serde_json::to_vec(&c151.q).unwrap(),
+                "1.5.0",
+            ),
+            Err(Refusal::Incompatible)
+        ));
+
+        // bind() rejects a 1.5.0 job when bound to a 1.5.1 QualifiedPair.
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-legacy-pair-ver-{}-{}",
+            std::process::id(),
+            super::super::now_ms_i64()
+        ));
+        fs::create_dir(&base).unwrap();
+        let _cleanup = Root(base.clone());
+        let generation = format!("rust-{}", &sha256_bytes(A)[..16]);
+        let id = "upd-lab-151-mismatch";
+        let stage = base
+            .join("update/jobs")
+            .join(id)
+            .join("herdr-mcp-candidate");
+        let gen_dir = base.join("runtime/generations").join(&generation);
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::create_dir_all(stage.parent().unwrap()).unwrap();
+        symlink(
+            Path::new("generations").join(&generation),
+            base.join("runtime/current"),
+        )
+        .unwrap();
+        let old = gen_dir.join("herdr-mcp");
+        fs::write(&old, A).unwrap();
+        fs::write(&stage, B).unwrap();
+        fs::write(base.join("state.db"), b"sentinel").unwrap();
+        let cfg = File::open(&base).unwrap();
+        let store = File::open(base.join("state.db")).unwrap();
+        let a = File::open(&old).unwrap();
+        let b = File::open(&stage).unwrap();
+        let split = crate::service_manager::ServiceLayout::SplitCandidateV1;
+        let disk = OnDisk {
+            instance: "prod-test",
+            config_path: &base,
+            config: &cfg,
+            business_store: &store,
+            installed: &a,
+            staged: &b,
+            layout: split,
+            generation: &generation,
+        };
+        let live = LiveAttempt {
+            job_id: id.into(),
+            instance: "prod-test".into(),
+            config_path: base.clone(),
+            install: object(&cfg).unwrap(),
+            store: object(&store).unwrap(),
+            source_process: RunningImage {
+                process_lifetime_id: 802,
+                loaded_artifact_sha256: sha256_bytes(A),
+                vnode: File::open(&old).unwrap(),
+            },
+            worker_process: RunningImage {
+                process_lifetime_id: 923,
+                loaded_artifact_sha256: sha256_bytes(B),
+                vnode: File::open(&stage).unwrap(),
+            },
+            launch_layout: split,
+            launched_generation: generation.clone(),
+            epoch: 12,
+        };
+        let active = ActiveAttempt {
+            job_id: id.into(),
+            install: live.install,
+            epoch: 12,
+        };
+        let mut job = UpdateJobRecord {
+            job_id: id.into(),
+            version: "1.5.0".into(),
+            target: TEST_ARM64.into(),
+            asset_name: qualified_151.asset_name.clone(),
+            sha256: sha256_bytes(B),
+            binary_path: stage.to_str().unwrap().into(),
+            state_schema_source: crate::state_store::SCHEMA_VERSION,
+            state_schema_target: crate::state_store::SCHEMA_VERSION,
+            state: "queued".into(),
+            worker_pid: None,
+            detail: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert!(matches!(
+            bind(
+                c151.pair().unwrap(),
+                Some(&live),
+                Some(&active),
+                &disk,
+                &job
+            ),
+            Err(Refusal::Attempt)
+        ));
+        job.version = "1.5.1".into();
+        let bound = bind(
+            c151.pair().unwrap(),
+            Some(&live),
+            Some(&active),
+            &disk,
+            &job,
+        )
+        .unwrap();
+        assert_eq!(bound.pair.target_version, "1.5.1");
     }
 }

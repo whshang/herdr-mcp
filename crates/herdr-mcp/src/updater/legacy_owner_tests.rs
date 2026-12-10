@@ -275,6 +275,7 @@ struct OwnerRig {
     config: PathBuf,
     plist_path: PathBuf,
     job_id: String,
+    target_version: String,
     source_gen: String,
     target_gen: String,
     source_sha: String,
@@ -287,6 +288,10 @@ struct OwnerRig {
 
 impl OwnerRig {
     fn new(tag: &str, dead_source_owner_pid: u32) -> Self {
+        Self::new_for_version(tag, dead_source_owner_pid, "1.5.0")
+    }
+
+    fn new_for_version(tag: &str, dead_source_owner_pid: u32, target_version: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir()
@@ -408,11 +413,11 @@ impl OwnerRig {
         let paths = RuntimePaths::discover().unwrap();
         let update_store = UpdateStore::open(&paths).unwrap();
         let target_platform = crate::updater::current_target().unwrap().to_owned();
-        let asset_name = format!("herdr-mcp-1.5.0-{target_platform}");
+        let asset_name = format!("herdr-mcp-{target_version}-{target_platform}");
         update_store
             .create_update_job(&UpdateJobRecord {
                 job_id: job_id.clone(),
-                version: "1.5.0".to_owned(),
+                version: target_version.to_owned(),
                 target: target_platform,
                 asset_name,
                 sha256: target_sha.clone(),
@@ -433,6 +438,7 @@ impl OwnerRig {
             config,
             plist_path,
             job_id,
+            target_version: target_version.to_owned(),
             source_gen,
             target_gen,
             source_sha,
@@ -463,7 +469,7 @@ impl OwnerRig {
     ) {
         let cfg_id = self.config_identity();
         let target_platform = crate::updater::current_target().unwrap().to_owned();
-        let asset_name = format!("herdr-mcp-1.5.0-{target_platform}");
+        let asset_name = format!("herdr-mcp-{}-{target_platform}", self.target_version);
         let pair_digest = "a".repeat(64);
         let worker_pid = exited_true_pid();
         let journal = BridgeProgramTxJournal {
@@ -475,7 +481,7 @@ impl OwnerRig {
             pair_digest,
             source_sha256: self.source_sha.clone(),
             target_sha256: self.target_sha.clone(),
-            target_version: Some("1.5.0".to_owned()),
+            target_version: Some(self.target_version.clone()),
             target_platform: Some(target_platform),
             target_asset_name: Some(asset_name),
             source_generation: self.source_gen.clone(),
@@ -558,6 +564,7 @@ impl OwnerRig {
         let (tx, rx) = mpsc::channel();
         let hook = Arc::new(BridgeOwnerTestHook {
             allow_named_instance: false,
+            target_version: Some(self.target_version.clone()),
             launchd_pid: Arc::new(Mutex::new(launchd_pid)),
             match_self_vnode_to_target: match_vnode,
             cas_client_override,
@@ -1739,6 +1746,7 @@ fn legacy_owner_split_finalize_requires_fresh_online_link_telemetry() {
     let (tx, rx) = mpsc::channel();
     let split_hook = Arc::new(BridgeOwnerTestHook {
         allow_named_instance: false,
+        target_version: Some("1.5.0".to_owned()),
         launchd_pid: Arc::new(Mutex::new(Some(std::process::id() as libc::pid_t))),
         match_self_vnode_to_target: true,
         cas_client_override: Some(edge.client()),
@@ -1806,6 +1814,7 @@ fn legacy_owner_running_process_retries_finalize_without_restart_and_idempotent_
     let (tx, rx) = mpsc::channel();
     let hook = Arc::new(BridgeOwnerTestHook {
         allow_named_instance: false,
+        target_version: Some("1.5.0".to_owned()),
         launchd_pid: Arc::new(Mutex::new(Some(std::process::id() as libc::pid_t))),
         match_self_vnode_to_target: true,
         cas_client_override: Some(edge.client()),
@@ -1882,4 +1891,98 @@ fn legacy_owner_running_process_retries_finalize_without_restart_and_idempotent_
         )
         .unwrap();
     assert_eq!(probe_count, 0);
+}
+
+#[test]
+fn legacy_owner_takeover_accepts_1_5_1_and_enforces_version_and_missing_journal_rule() {
+    let _env_guard = crate::test_env::lock();
+
+    // 1. 1.5.1 takeover + finalize succeeds end-to-end when owner binary is 1.5.1.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new_for_version("takeover-151", dead_old_owner, "1.5.1");
+        let (_hook, _hook_guard, rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        run_candidate_entry(Some(rx)).expect("1.5.1 candidate takeover must succeed");
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
+
+    // 2. Compiled non-1.5.x (None -> 1.4.1), 1.6.0, and mismatched 1.5.0 fail closed against a 1.5.1 journal.
+    for (label, hook_ver) in [
+        ("compiled-1.4.1", None),
+        ("non-1.5-1.6.0", Some("1.6.0".to_owned())),
+        ("mismatch-1.5.0", Some("1.5.0".to_owned())),
+    ] {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new_for_version(label, dead_old_owner, "1.5.1");
+        let hook = Arc::new(BridgeOwnerTestHook {
+            allow_named_instance: false,
+            target_version: hook_ver,
+            launchd_pid: Arc::new(Mutex::new(Some(std::process::id() as libc::pid_t))),
+            match_self_vnode_to_target: true,
+            cas_client_override: None,
+            link_health_override: Some(Ok(())),
+            skip_split_link_reconcile: false,
+            split_link_wait_override: None,
+            retry_backoff_override: None,
+            before_state_store_open_hook: Mutex::new(None),
+            before_exec_store_open_hook: Mutex::new(None),
+            crash_point: Mutex::new(None),
+            steps: Arc::new(Mutex::new(Vec::new())),
+            finalization_done_tx: Mutex::new(None),
+        });
+        let _hook_guard = install_bridge_owner_test_hook(&rig.config, Arc::clone(&hook));
+        let err = run_candidate_entry(None).unwrap_err();
+        assert_eq!(
+            err, "bridge_owner_takeover_refused:conflicting_journal",
+            "case={label}"
+        );
+        assert!(hook.steps.lock().unwrap().is_empty(), "case={label}");
+    }
+
+    // 3. Historical journal missing `target_version` only matches 1.5.0, never 1.5.1.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new_for_version("missing-journal-ver", dead_old_owner, "1.5.0");
+        let mut journal = rig.read_journal().unwrap();
+        journal.target_version = None;
+        write_bridge_journal(&rig.config.join("update/bridge-tx/active.json"), &journal).unwrap();
+
+        // 1.5.1 owner refuses a historical journal lacking target_version.
+        let (hook_151, guard_151, _rx_151) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        drop(guard_151);
+        let mut hook_151 = Arc::try_unwrap(hook_151).ok().unwrap();
+        hook_151.target_version = Some("1.5.1".to_owned());
+        let hook_151 = Arc::new(hook_151);
+        let guard_151 = install_bridge_owner_test_hook(&rig.config, Arc::clone(&hook_151));
+        let err_151 = run_candidate_entry(None).unwrap_err();
+        assert_eq!(err_151, "bridge_owner_takeover_refused:conflicting_journal");
+        assert!(hook_151.steps.lock().unwrap().is_empty());
+        drop(guard_151);
+
+        // 1.5.0 owner admits and finalizes the historical journal with its 1.5.0 job.
+        let (_hook_150, _guard_150, rx_150) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        run_candidate_entry(Some(rx_150))
+            .expect("1.5.0 owner must admit historical journal without target_version");
+        assert!(rig.read_journal().is_none());
+        assert_eq!(rig.read_job().state, "succeeded");
+    }
 }

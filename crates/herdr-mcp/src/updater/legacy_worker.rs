@@ -158,6 +158,27 @@ pub(super) struct BridgeProgramTxJournal {
     pub(super) business_admitted: bool,
 }
 
+/// Historical bridge journals written before `target_version` was recorded were created
+/// exclusively for 1.5.0 bridges. A missing `target_version` therefore retains its
+/// historical `"1.5.0"` meaning and may only match a 1.5.0 binary and 1.5.0 job; it must
+/// never silently adopt another 1.5.x release version.
+const LEGACY_MISSING_JOURNAL_TARGET_VERSION: &str = "1.5.0";
+
+fn journal_effective_target_version(journal: &BridgeProgramTxJournal) -> &str {
+    journal
+        .target_version
+        .as_deref()
+        .unwrap_or(LEGACY_MISSING_JOURNAL_TARGET_VERSION)
+}
+
+fn active_target_version_for_runtime() -> String {
+    #[cfg(test)]
+    if let Some(version) = active_lab_target_version() {
+        return version;
+    }
+    legacy_pair::compiled_bridge_target_version().to_owned()
+}
+
 struct DeclaredBridgeSpec {
     target: String,
     source_sha256: String,
@@ -221,8 +242,24 @@ pub(super) fn evaluate_pre_mutation(
         return decision;
     }
 
-    if let Some(decision) = try_handle_existing_bridge_journal(paths, job_id, snapshot, None, true)
-    {
+    let expected_target_version = active_target_version_for_runtime();
+    evaluate_pre_mutation_for_version(paths, job_id, snapshot, &expected_target_version)
+}
+
+fn evaluate_pre_mutation_for_version(
+    paths: &RuntimePaths,
+    job_id: &str,
+    snapshot: Option<&UpdateJobSnapshot>,
+    expected_target_version: &str,
+) -> PreMutationDecision {
+    if let Some(decision) = try_handle_existing_bridge_journal(
+        paths,
+        job_id,
+        snapshot,
+        None,
+        true,
+        expected_target_version,
+    ) {
         return decision;
     }
 
@@ -255,6 +292,7 @@ pub(super) fn evaluate_pre_mutation(
         target_platform,
         local_source_sha256,
         None,
+        expected_target_version,
     )
 }
 
@@ -266,25 +304,59 @@ pub(super) fn handoff_existing_bridge_journal_for_active_recovery(
     paths: &RuntimePaths,
     active_job: Option<&UpdateJobRecord>,
 ) -> Result<Option<ExitCode>, String> {
+    let expected_target_version = active_target_version_for_runtime();
+    handoff_existing_bridge_journal_for_active_recovery_for_version(
+        paths,
+        active_job,
+        &expected_target_version,
+    )
+}
+
+fn handoff_existing_bridge_journal_for_active_recovery_for_version(
+    paths: &RuntimePaths,
+    active_job: Option<&UpdateJobRecord>,
+    expected_target_version: &str,
+) -> Result<Option<ExitCode>, String> {
     let Some(journal) = read_existing_bridge_journal(&paths.config_dir)? else {
         return Ok(None);
     };
     let dispatch_job_id = match active_job {
         Some(active) if active.job_id != journal.job_id && active.state == "queued" => {
-            validate_journal_invariants(paths, &journal)?;
-            verify_job_matches_journal_target_identity(paths, active, &journal)?;
+            validate_journal_invariants(paths, &journal, expected_target_version)?;
+            verify_job_matches_journal_target_identity(
+                paths,
+                active,
+                &journal,
+                expected_target_version,
+            )?;
             active.job_id.clone()
         }
         _ => journal.job_id.clone(),
     };
     let snapshot = UpdateStore::read_existing_job_snapshot(paths, &dispatch_job_id)?;
-    handoff_existing_bridge_journal(paths, &dispatch_job_id, snapshot.as_ref()).map(Some)
+    handoff_existing_bridge_journal_for_version(
+        paths,
+        &dispatch_job_id,
+        snapshot.as_ref(),
+        expected_target_version,
+    )
+    .map(Some)
 }
 
 pub(super) fn handoff_existing_bridge_journal(
     paths: &RuntimePaths,
     job_id: &str,
     snapshot: Option<&UpdateJobSnapshot>,
+) -> Result<ExitCode, String> {
+    let expected_target_version = active_target_version_for_runtime();
+    handoff_existing_bridge_journal_for_version(paths, job_id, snapshot, &expected_target_version)
+}
+
+fn handoff_existing_bridge_journal_for_version(
+    paths: &RuntimePaths,
+    job_id: &str,
+    snapshot: Option<&UpdateJobSnapshot>,
+    expected_target_version: &str,
 ) -> Result<ExitCode, String> {
     #[cfg(test)]
     let lab_ctx = LAB.with(|slot| match &*slot.borrow() {
@@ -296,7 +368,14 @@ pub(super) fn handoff_existing_bridge_journal(
     #[cfg(not(test))]
     let harness: Option<&DeclaredBridgeTestContext> = None;
 
-    match try_handle_existing_bridge_journal(paths, job_id, snapshot, harness, false) {
+    match try_handle_existing_bridge_journal(
+        paths,
+        job_id,
+        snapshot,
+        harness,
+        false,
+        expected_target_version,
+    ) {
         Some(PreMutationDecision::Handled(result)) => result,
         _ => Err("legacy_bridge_refused:conflicting_journal".to_owned()),
     }
@@ -339,6 +418,7 @@ fn try_handle_existing_bridge_journal(
     snapshot: Option<&UpdateJobSnapshot>,
     test_harness: Option<&DeclaredBridgeTestContext>,
     allow_retire_for_fresh_attempt: bool,
+    expected_target_version: &str,
 ) -> Option<PreMutationDecision> {
     let journal = match read_existing_bridge_journal(&paths.config_dir) {
         Ok(Some(journal)) => journal,
@@ -353,6 +433,7 @@ fn try_handle_existing_bridge_journal(
             journal,
             test_harness,
             allow_retire_for_fresh_attempt,
+            expected_target_version,
         );
     }
     Some(PreMutationDecision::Handled(continue_bridge_from_journal(
@@ -361,9 +442,11 @@ fn try_handle_existing_bridge_journal(
         journal,
         test_harness,
         None,
+        expected_target_version,
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_verified_manifest(
     paths: &RuntimePaths,
     snapshot: &UpdateJobSnapshot,
@@ -372,6 +455,7 @@ fn evaluate_verified_manifest(
     target_platform: &str,
     local_source_sha256: Option<String>,
     test_harness: Option<&DeclaredBridgeTestContext>,
+    expected_target_version: &str,
 ) -> PreMutationDecision {
     match legacy_pair::inspect_target_declaration(
         &target_manifest,
@@ -405,6 +489,7 @@ fn evaluate_verified_manifest(
                 qualification_sha256,
             },
             test_harness,
+            expected_target_version,
         )),
     }
 }
@@ -416,6 +501,7 @@ fn run_declared_bridge(
     fetched_target_manifest: Option<(Vec<u8>, Vec<u8>)>,
     decl: DeclaredBridgeSpec,
     test_harness: Option<&DeclaredBridgeTestContext>,
+    expected_target_version: &str,
 ) -> Result<ExitCode, String> {
     let record_step = |_step: &'static str| {
         #[cfg(test)]
@@ -437,9 +523,16 @@ fn run_declared_bridge(
     if !paths.instance.is_default() && !allow_named {
         return Err("legacy_bridge_refused:unknown_owner".to_owned());
     }
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("legacy_bridge_refused:attempt".to_owned());
+    };
+    let expected_tag = format!("v{bridge_version}");
     let job = &preflight_snapshot.job;
     if job.state != "queued"
-        || job.version != "1.5.0"
+        || job.version != bridge_version
+        || target_manifest.plan.version.to_string() != bridge_version
+        || target_manifest.plan.tag != expected_tag
         || job.target != decl.target
         || job.sha256 != decl.target_sha256
     {
@@ -522,6 +615,7 @@ fn run_declared_bridge(
     )?;
     let summary = verify_dual_release_material(
         &decl.target,
+        bridge_version,
         &proof_material,
         &live,
         &active,
@@ -711,6 +805,7 @@ fn run_declared_bridge(
     };
     let rechecked_summary = verify_dual_release_material(
         &decl.target,
+        bridge_version,
         &proof_material,
         &rechecked_live,
         &rechecked_active,
@@ -828,7 +923,7 @@ fn run_declared_bridge(
     {
         std::process::exit(80);
     }
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
+    reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
     write_bridge_pending_json(&job.job_id, grant_completion)?;
     Ok(ExitCode::from(75))
 }
@@ -895,7 +990,15 @@ fn reconcile_chosen_job_row(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
     grant_completion: &str,
+    expected_target_version: &str,
 ) -> Result<bool, String> {
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    };
+    if journal_effective_target_version(journal) != bridge_version {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
     let target_platform =
         super::current_target().map_err(|_| "legacy_bridge_refused:incompatible".to_owned())?;
     let mut store = UpdateStore::open(paths)
@@ -905,7 +1008,7 @@ fn reconcile_chosen_job_row(
         .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?
         .ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
     if existing.job_id != journal.job_id
-        || existing.version != "1.5.0"
+        || existing.version != bridge_version
         || existing.target != target_platform
         || existing.sha256 != journal.target_sha256
         || journal
@@ -980,7 +1083,12 @@ fn validate_fresh_job_pid(worker_pid: Option<u32>) -> Result<(), String> {
 fn validate_journal_base_invariants(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
+    expected_target_version: &str,
 ) -> Result<(), String> {
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    };
     let instance_key = paths.instance.name().unwrap_or("default");
     if journal.schema_version != 1
         || !super::valid_job_id(&journal.job_id)
@@ -997,10 +1105,7 @@ fn validate_journal_base_invariants(
         || !valid_sha256(&journal.target_sha256)
         || !valid_sha256(&journal.source_plist_sha256)
         || !valid_sha256(&journal.target_plist_sha256)
-        || journal
-            .target_version
-            .as_deref()
-            .is_some_and(|version| version != "1.5.0")
+        || journal_effective_target_version(journal) != bridge_version
         || journal
             .target_platform
             .as_deref()
@@ -1026,11 +1131,12 @@ fn validate_journal_base_invariants(
 fn validate_journal_invariants(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
+    expected_target_version: &str,
 ) -> Result<(), String> {
     if journal.phase == BridgeTxPhase::OwnerConfirmed {
         return Err("legacy_bridge_refused:owner_already_confirmed".to_owned());
     }
-    validate_journal_base_invariants(paths, journal)?;
+    validate_journal_base_invariants(paths, journal, expected_target_version)?;
     if journal.business_admitted
         || journal.confirmed_owner_pid.is_some()
         || journal.confirmed_owner_start_sec.is_some()
@@ -1049,6 +1155,7 @@ fn continue_bridge_from_journal(
     journal: BridgeProgramTxJournal,
     test_harness: Option<&DeclaredBridgeTestContext>,
     superseding_j2: Option<&UpdateJobSnapshot>,
+    expected_target_version: &str,
 ) -> Result<ExitCode, String> {
     let record_step = |_step: &'static str| {
         #[cfg(test)]
@@ -1068,15 +1175,25 @@ fn continue_bridge_from_journal(
     if !paths.instance.is_default() && !allow_named {
         return Err("legacy_bridge_refused:unknown_owner".to_owned());
     }
-    validate_journal_invariants(paths, &journal)?;
+    validate_journal_invariants(paths, &journal, expected_target_version)?;
 
     if journal.phase == BridgeTxPhase::OwnerConfirmed {
         return Err("legacy_bridge_refused:owner_already_confirmed".to_owned());
     }
     if journal.phase == BridgeTxPhase::Chosen {
-        return handle_chosen_direct_reentry(paths, preflight_snapshot, &journal, test_harness);
+        return handle_chosen_direct_reentry(
+            paths,
+            preflight_snapshot,
+            &journal,
+            test_harness,
+            expected_target_version,
+        );
     }
 
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    };
     record_step("journal_reentry");
     let preflight_snapshot =
         preflight_snapshot.ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
@@ -1086,7 +1203,8 @@ fn continue_bridge_from_journal(
     let preflight_stock_overwritten = is_stock_v141_dead_worker_overwrite(job, &journal, paths);
     if job.job_id != journal.job_id
         || (job.state != "queued" && !preflight_stock_overwritten)
-        || job.version != "1.5.0"
+        || job.version != bridge_version
+        || journal_effective_target_version(&journal) != bridge_version
         || job.target != target_platform
         || job.sha256 != journal.target_sha256
         || journal
@@ -1209,8 +1327,12 @@ fn continue_bridge_from_journal(
             {
                 return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
             }
-            let j2_staged_identity =
-                verify_job_matches_journal_target_identity(paths, &j2_now.job, &existing_journal)?;
+            let j2_staged_identity = verify_job_matches_journal_target_identity(
+                paths,
+                &j2_now.job,
+                &existing_journal,
+                bridge_version,
+            )?;
             let expected_dead_j2_pid = match j2_now.job.worker_pid {
                 Some(0) => return Err("legacy_bridge_refused:attempt".to_owned()),
                 Some(pid) if pid != std::process::id() => {
@@ -1383,7 +1505,7 @@ fn continue_bridge_from_journal(
     {
         std::process::exit(80);
     }
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
+    reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
     if let Some((j2_now, expected_dead_j2_pid, j2_staged_identity)) = under_lease_j2.as_ref() {
         let supersede_detail = format!(
             "superseded by bridged program choice for {}",
@@ -1436,6 +1558,7 @@ fn handle_chosen_direct_reentry(
     preflight_snapshot: Option<&UpdateJobSnapshot>,
     journal: &BridgeProgramTxJournal,
     test_harness: Option<&DeclaredBridgeTestContext>,
+    expected_target_version: &str,
 ) -> Result<ExitCode, String> {
     ensure_no_conflicting_app_tx(&paths.config_dir)?;
     if journal.edge_complete_confirmed {
@@ -1516,7 +1639,7 @@ fn handle_chosen_direct_reentry(
             .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
         confirmed
     };
-    reconcile_chosen_job_row(paths, &confirmed, "confirmed")?;
+    reconcile_chosen_job_row(paths, &confirmed, "confirmed", expected_target_version)?;
     write_bridge_pending_json(&confirmed.job_id, "confirmed")?;
     Ok(ExitCode::from(75))
 }
@@ -1714,14 +1837,22 @@ fn verify_job_matches_journal_target_identity(
     paths: &RuntimePaths,
     job: &UpdateJobRecord,
     journal: &BridgeProgramTxJournal,
+    expected_target_version: &str,
 ) -> Result<FileObjectIdentity, String> {
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    };
     let target_platform = super::current_target()
         .map_err(|_| "legacy_bridge_refused:conflicting_journal".to_owned())?;
     let expected_platform = journal
         .target_platform
         .as_deref()
         .unwrap_or(target_platform);
-    let expected_version = journal.target_version.as_deref().unwrap_or("1.5.0");
+    let expected_version = journal_effective_target_version(journal);
+    if expected_version != bridge_version {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    }
     let expected_asset_name = match journal.target_asset_name.as_deref() {
         Some(asset) => asset.to_owned(),
         None => {
@@ -1741,7 +1872,7 @@ fn verify_job_matches_journal_target_identity(
     };
     if job.target != target_platform
         || job.target != expected_platform
-        || job.version != "1.5.0"
+        || job.version != bridge_version
         || job.version != expected_version
         || !super::valid_asset_name(&job.asset_name)
         || job.asset_name != expected_asset_name
@@ -1759,7 +1890,12 @@ fn validate_j2_for_convergence<'a>(
     snapshot: Option<&'a UpdateJobSnapshot>,
     journal: &BridgeProgramTxJournal,
     is_post_switch_convergence: bool,
+    expected_target_version: &str,
 ) -> Result<&'a UpdateJobSnapshot, String> {
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+    };
     let j2_snapshot =
         snapshot.ok_or_else(|| "legacy_bridge_refused:claimed_job_missing".to_owned())?;
     let j2 = &j2_snapshot.job;
@@ -1767,7 +1903,8 @@ fn validate_j2_for_convergence<'a>(
         super::current_target().map_err(|_| "legacy_bridge_refused:incompatible".to_owned())?;
     if j2.job_id != job_id
         || j2.state != "queued"
-        || j2.version != "1.5.0"
+        || j2.version != bridge_version
+        || journal_effective_target_version(journal) != bridge_version
         || j2.target != target_platform
         || !valid_sha256(&j2.sha256)
         || is_bridge_claim_detail(j2.detail.as_deref())
@@ -1780,7 +1917,7 @@ fn validate_j2_for_convergence<'a>(
         return Err("legacy_bridge_refused:incompatible".to_owned());
     }
     if is_post_switch_convergence {
-        verify_job_matches_journal_target_identity(paths, j2, journal)?;
+        verify_job_matches_journal_target_identity(paths, j2, journal, bridge_version)?;
     }
     let j2_epoch = u64::try_from(j2.created_at)
         .ok()
@@ -1802,6 +1939,7 @@ fn converge_different_job_with_existing_journal(
     journal: BridgeProgramTxJournal,
     test_harness: Option<&DeclaredBridgeTestContext>,
     allow_retire_for_fresh_attempt: bool,
+    expected_target_version: &str,
 ) -> Option<PreMutationDecision> {
     let allow_named = test_harness.is_some_and(|h| {
         #[cfg(test)]
@@ -1816,7 +1954,7 @@ fn converge_different_job_with_existing_journal(
             "legacy_bridge_refused:unknown_owner".to_owned(),
         )));
     }
-    if let Err(err) = validate_journal_invariants(paths, &journal) {
+    if let Err(err) = validate_journal_invariants(paths, &journal, expected_target_version) {
         return Some(PreMutationDecision::Handled(Err(err)));
     }
     if let Err(err) = crate::update_scheduler::ensure_updates_allowed() {
@@ -1835,6 +1973,7 @@ fn converge_different_job_with_existing_journal(
         snapshot,
         &journal,
         is_post_switch_convergence,
+        expected_target_version,
     ) {
         Ok(snap) => snap,
         Err(err) => return Some(PreMutationDecision::Handled(Err(err))),
@@ -1848,6 +1987,7 @@ fn converge_different_job_with_existing_journal(
             j2_snapshot,
             journal,
             test_harness,
+            expected_target_version,
         )));
     }
 
@@ -1868,6 +2008,7 @@ fn converge_different_job_with_existing_journal(
             journal,
             test_harness,
             Some(j2_snapshot),
+            expected_target_version,
         )));
     }
 
@@ -1889,6 +2030,7 @@ fn converge_j2_onto_chosen_j1(
     j2_snapshot: &UpdateJobSnapshot,
     journal: BridgeProgramTxJournal,
     test_harness: Option<&DeclaredBridgeTestContext>,
+    expected_target_version: &str,
 ) -> Result<ExitCode, String> {
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
@@ -1907,8 +2049,12 @@ fn converge_j2_onto_chosen_j1(
     {
         return Err("legacy_bridge_refused:job_changed_under_lock".to_owned());
     }
-    let j2_staged_identity =
-        verify_job_matches_journal_target_identity(paths, &under_lease_j2.job, &existing_journal)?;
+    let j2_staged_identity = verify_job_matches_journal_target_identity(
+        paths,
+        &under_lease_j2.job,
+        &existing_journal,
+        expected_target_version,
+    )?;
     let expected_dead_j2_pid = match under_lease_j2.job.worker_pid {
         Some(0) => return Err("legacy_bridge_refused:attempt".to_owned()),
         Some(pid) if pid != std::process::id() => {
@@ -1963,7 +2109,12 @@ fn converge_j2_onto_chosen_j1(
         }
     };
 
-    reconcile_chosen_job_row(paths, &final_journal, grant_completion)?;
+    reconcile_chosen_job_row(
+        paths,
+        &final_journal,
+        grant_completion,
+        expected_target_version,
+    )?;
     let supersede_detail = format!(
         "superseded by bridged program choice for {}",
         final_journal.job_id
@@ -3174,8 +3325,10 @@ fn acquire_dual_release_material(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_dual_release_material(
     platform: &str,
+    expected_target_version: &str,
     material: &DualReleaseProofMaterial,
     live: &LiveAttempt,
     active: &ActiveAttempt,
@@ -3192,6 +3345,7 @@ fn verify_dual_release_material(
     {
         let verified = legacy_pair::verify_after_sigstore_for_platform_for_test(
             platform,
+            expected_target_version,
             &material.source_manifest_bytes,
             &material.target_manifest_bytes,
             &material.qualification_bytes,
@@ -3207,6 +3361,7 @@ fn verify_dual_release_material(
 
     let verified = legacy_pair::verify_claimed_for_platform(
         platform,
+        expected_target_version,
         Envelope {
             bytes: &material.source_manifest_bytes,
             manifest_attestation: &material.source_manifest_attestation,
@@ -3718,8 +3873,9 @@ impl AdmittedBridgeOwnerTakeover {
 fn validate_journal_invariants_for_takeover(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
+    expected_target_version: &str,
 ) -> Result<(), String> {
-    validate_journal_base_invariants(paths, journal)
+    validate_journal_base_invariants(paths, journal, expected_target_version)
         .map_err(|_| "bridge_owner_takeover_refused:conflicting_journal".to_owned())?;
     match journal.phase {
         BridgeTxPhase::Claiming | BridgeTxPhase::Claimed | BridgeTxPhase::Chosen => {
@@ -4110,6 +4266,14 @@ pub(crate) fn takeover_bridge_owner_before_business(
     #[cfg(not(test))]
     let hook: Option<Arc<BridgeOwnerTestHook>> = None;
 
+    #[cfg(test)]
+    let expected_target_version = hook
+        .as_deref()
+        .and_then(|h| h.target_version.as_deref())
+        .unwrap_or(legacy_pair::compiled_bridge_target_version());
+    #[cfg(not(test))]
+    let expected_target_version = legacy_pair::compiled_bridge_target_version();
+
     let allow_named = hook.as_deref().is_some_and(|h| {
         #[cfg(test)]
         {
@@ -4122,7 +4286,7 @@ pub(crate) fn takeover_bridge_owner_before_business(
         return Err("bridge_owner_takeover_refused:unknown_instance".to_owned());
     }
 
-    validate_journal_invariants_for_takeover(paths, &journal)?;
+    validate_journal_invariants_for_takeover(paths, &journal, expected_target_version)?;
     ensure_no_conflicting_app_tx(&paths.config_dir)
         .map_err(|_| "bridge_owner_takeover_refused:conflicting_transaction".to_owned())?;
 
@@ -4513,12 +4677,23 @@ pub(crate) fn finalize_bridge_owner_takeover(
     shutdown: &tokio::sync::watch::Receiver<bool>,
     verify_link_health: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    let hook = active_bridge_owner_test_hook(&takeover.paths.config_dir);
+    #[cfg(test)]
+    let expected_target_version = hook
+        .as_deref()
+        .and_then(|h| h.target_version.as_deref())
+        .unwrap_or(legacy_pair::compiled_bridge_target_version());
+    #[cfg(not(test))]
+    let expected_target_version = legacy_pair::compiled_bridge_target_version();
+
     let result = finalize_bridge_owner_takeover_inner(
         takeover,
         state_store,
         bound_port,
         shutdown,
         verify_link_health,
+        expected_target_version,
     );
     // A shutdown stop is not a finalize failure; it must not surface as last_error.
     if let Err(ref error) = result
@@ -4541,6 +4716,7 @@ fn finalize_bridge_owner_takeover_inner(
     bound_port: u16,
     shutdown: &tokio::sync::watch::Receiver<bool>,
     verify_link_health: impl FnOnce() -> Result<(), String>,
+    expected_target_version: &str,
 ) -> Result<(), String> {
     #[cfg(test)]
     let hook = active_bridge_owner_test_hook(&takeover.paths.config_dir);
@@ -4656,6 +4832,10 @@ fn finalize_bridge_owner_takeover_inner(
         return Err("bridge_owner_takeover_refused:simulated_crash_before_finish".to_owned());
     }
 
+    let Some(bridge_version) = legacy_pair::admitted_bridge_target_version(expected_target_version)
+    else {
+        return Err("bridge_owner_takeover_refused:conflicting_journal".to_owned());
+    };
     let target_platform = super::current_target()
         .map_err(|_| "bridge_owner_takeover_refused:incompatible".to_owned())?;
     let mut store = UpdateStore::open(&takeover.paths)
@@ -4665,7 +4845,8 @@ fn finalize_bridge_owner_takeover_inner(
         .map_err(|error| format!("bridge_owner_takeover_refused:job_store:{error}"))?
         .ok_or_else(|| "bridge_owner_takeover_refused:claimed_job_missing".to_owned())?;
     if job.job_id != current.job_id
-        || job.version != "1.5.0"
+        || job.version != bridge_version
+        || journal_effective_target_version(&current) != bridge_version
         || job.target != target_platform
         || job.sha256 != current.target_sha256
         || current
@@ -4809,6 +4990,7 @@ pub(crate) enum BridgeOwnerCrashPoint {
 #[cfg(test)]
 pub(crate) struct BridgeOwnerTestHook {
     pub(crate) allow_named_instance: bool,
+    pub(crate) target_version: Option<String>,
     pub(crate) launchd_pid: Arc<Mutex<Option<libc::pid_t>>>,
     pub(crate) match_self_vnode_to_target: bool,
     pub(crate) cas_client_override: Option<EdgeCasClient>,
@@ -4941,6 +5123,7 @@ pub(super) type SyncEventLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str
 #[cfg(test)]
 #[derive(Clone)]
 pub(super) struct DeclaredBridgeTestContext {
+    pub(super) target_version: String,
     pub(super) target_manifest: VerifiedTargetManifest,
     pub(super) owner_pid: Option<libc::pid_t>,
     pub(super) owner_pid_under_lease: Option<Option<libc::pid_t>>,
@@ -5054,14 +5237,30 @@ pub(super) fn route(
 #[cfg(test)]
 enum LabHook {
     ProofSource(std::rc::Rc<dyn ProofSource>),
-    VerifiedTargetManifest(Box<VerifiedTargetManifest>),
+    VerifiedTargetManifest {
+        manifest: Box<VerifiedTargetManifest>,
+        target_version: String,
+    },
     DeclaredBridge(Box<DeclaredBridgeTestContext>),
+    TargetVersion(String),
 }
 
 #[cfg(test)]
 thread_local! {
     static LAB: std::cell::RefCell<Option<LabHook>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn active_lab_target_version() -> Option<String> {
+    LAB.with(|slot| match &*slot.borrow() {
+        Some(LabHook::VerifiedTargetManifest { target_version, .. }) => {
+            Some(target_version.clone())
+        }
+        Some(LabHook::DeclaredBridge(ctx)) => Some(ctx.target_version.clone()),
+        Some(LabHook::TargetVersion(version)) => Some(version.clone()),
+        Some(LabHook::ProofSource(_)) | None => None,
+    })
 }
 
 #[cfg(test)]
@@ -5089,9 +5288,21 @@ pub(super) fn with_lab<T>(p: std::rc::Rc<dyn ProofSource>, run: impl FnOnce() ->
 #[cfg(test)]
 pub(super) fn with_verified_target_manifest<T>(
     manifest: VerifiedTargetManifest,
+    target_version: &str,
     run: impl FnOnce() -> T,
 ) -> T {
-    with_lab_hook(LabHook::VerifiedTargetManifest(Box::new(manifest)), run)
+    with_lab_hook(
+        LabHook::VerifiedTargetManifest {
+            manifest: Box::new(manifest),
+            target_version: target_version.to_owned(),
+        },
+        run,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn with_bridge_target_version<T>(target_version: &str, run: impl FnOnce() -> T) -> T {
+    with_lab_hook(LabHook::TargetVersion(target_version.to_owned()), run)
 }
 
 #[cfg(test)]
@@ -5110,25 +5321,40 @@ fn evaluate_lab_pre_mutation(
 ) -> Option<PreMutationDecision> {
     enum LabOutcome {
         Proof(std::rc::Rc<dyn ProofSource>),
-        Manifest(Box<VerifiedTargetManifest>),
+        Manifest {
+            manifest: Box<VerifiedTargetManifest>,
+            target_version: String,
+        },
         Bridge(Box<DeclaredBridgeTestContext>),
     }
     let hook = LAB.with(|slot| match &*slot.borrow() {
         Some(LabHook::ProofSource(source)) => Some(LabOutcome::Proof(std::rc::Rc::clone(source))),
-        Some(LabHook::VerifiedTargetManifest(manifest)) => {
-            Some(LabOutcome::Manifest(manifest.clone()))
-        }
+        Some(LabHook::VerifiedTargetManifest {
+            manifest,
+            target_version,
+        }) => Some(LabOutcome::Manifest {
+            manifest: manifest.clone(),
+            target_version: target_version.clone(),
+        }),
         Some(LabHook::DeclaredBridge(ctx)) => Some(LabOutcome::Bridge(ctx.clone())),
-        None => None,
+        Some(LabHook::TargetVersion(_)) | None => None,
     })?;
     match hook {
         LabOutcome::Proof(source) => {
             route(paths, job_id, Some(&*source)).map(PreMutationDecision::Handled)
         }
-        LabOutcome::Manifest(manifest) => {
-            if let Some(decision) =
-                try_handle_existing_bridge_journal(paths, job_id, snapshot, None, true)
-            {
+        LabOutcome::Manifest {
+            manifest,
+            target_version,
+        } => {
+            if let Some(decision) = try_handle_existing_bridge_journal(
+                paths,
+                job_id,
+                snapshot,
+                None,
+                true,
+                &target_version,
+            ) {
                 return Some(decision);
             }
             let snapshot = snapshot?;
@@ -5146,12 +5372,18 @@ fn evaluate_lab_pre_mutation(
                 target_platform,
                 local_source_sha256,
                 None,
+                &target_version,
             ))
         }
         LabOutcome::Bridge(ctx) => {
-            if let Some(decision) =
-                try_handle_existing_bridge_journal(paths, job_id, snapshot, Some(&ctx), true)
-            {
+            if let Some(decision) = try_handle_existing_bridge_journal(
+                paths,
+                job_id,
+                snapshot,
+                Some(&ctx),
+                true,
+                &ctx.target_version,
+            ) {
                 return Some(decision);
             }
             if let Some(hook) = &ctx.after_no_journal_hook {
@@ -5164,6 +5396,7 @@ fn evaluate_lab_pre_mutation(
             let Ok(target_platform) = super::current_target() else {
                 return Some(PreMutationDecision::UnverifiedManifest);
             };
+            let target_version = ctx.target_version.clone();
             Some(evaluate_verified_manifest(
                 paths,
                 snapshot,
@@ -5172,6 +5405,7 @@ fn evaluate_lab_pre_mutation(
                 target_platform,
                 local_source_sha256,
                 Some(&ctx),
+                &target_version,
             ))
         }
     }
