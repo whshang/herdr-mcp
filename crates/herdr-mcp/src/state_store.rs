@@ -1005,10 +1005,10 @@ fn run_first_open_schema_chain(conn: &mut Connection) -> Result<(), String> {
 }
 
 /// Business stores proven by a bridge owner takeover in this process, keyed by
-/// canonical state dir: `(dir identity, state.db identity)`. Once a dir is
-/// bound, every by-path open of its `state.db` in this process goes through
-/// `open_existing_bound`, so no later writer (exec registry, compactor, or any
-/// future one) can create or migrate a substituted file.
+/// canonical state dir: `(dir identity, state.db identity)`. Once bound, every
+/// by-path open in this process is decided by `bridge_governed_open`, so no
+/// later writer (exec registry, compactor, or any future one) can create or
+/// migrate a substituted business store.
 #[cfg(target_os = "macos")]
 type BridgeStoreBinding = ((u64, u64), (u64, u64));
 
@@ -1037,22 +1037,118 @@ pub(crate) fn bind_bridge_business_store(
     Ok(())
 }
 
-/// The binding that governs a by-path open of `path`, if any. A missing parent
-/// is looked up by its literal path so a deleted-and-recreated dir still binds.
+/// `(dev, ino)` of `path` following symlinks, if it exists.
 #[cfg(target_os = "macos")]
-fn bridge_binding_for(path: &Path) -> Option<(PathBuf, BridgeStoreBinding)> {
-    if path.file_name() != Some(std::ffi::OsStr::new("state.db")) {
-        return None;
-    }
-    let dir = path.parent()?;
+fn object_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Decide a by-path open of `path` while a takeover binding exists. Identity,
+/// not spelling, decides: case variants, `..`, symlinks and hard links all
+/// resolve to the same `(dev, ino)`. Returns `None` when no binding governs the
+/// path, otherwise the bound open or a refusal; never creates or migrates.
+#[cfg(target_os = "macos")]
+fn bridge_governed_open(path: &Path) -> Option<Result<StateStore, String>> {
     let bound = bridge_bound_stores()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if bound.is_empty() {
         return None;
     }
-    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    bound.get(&key).map(|binding| (key, *binding))
+    let refuse = |reason: &str| {
+        Some(Err(format!(
+            "bridge_owner_takeover_refused:store_identity_mismatch:{reason}"
+        )))
+    };
+    let target_dir = object_identity(
+        path.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    );
+    let target_file = object_identity(path);
+    for (bound_dir, (dir_id, store_id)) in bound {
+        // Once the proven business dir is gone or replaced, its identity can no
+        // longer be compared, so any path that resolves to its location (case
+        // and `..` spellings included) is refused rather than recreated.
+        if object_identity(&bound_dir) != Some(dir_id) {
+            let lands_on_bound_dir = path
+                .parent()
+                .and_then(resolve_dir_location)
+                .is_some_and(|dir| same_location(&dir, &bound_dir));
+            if lands_on_bound_dir {
+                return refuse("bound business state dir is missing or replaced");
+            }
+            continue;
+        }
+        if target_file == Some(store_id) {
+            return Some(open_bridge_bound(&bound_dir, (dir_id, store_id)));
+        }
+        if target_dir == Some(dir_id) {
+            let is_business_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("state.db"));
+            return if is_business_name {
+                Some(open_bridge_bound(&bound_dir, (dir_id, store_id)))
+            } else {
+                refuse("bound business state dir hosts only the business store")
+            };
+        }
+    }
+    None
+}
+
+/// Where `dir` would be created: the canonical nearest existing ancestor with
+/// the remaining components applied lexically (missing components cannot be
+/// symlinks, so this is what `create_dir_all` produces).
+#[cfg(target_os = "macos")]
+fn resolve_dir_location(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut existing = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let mut rest = Vec::new();
+    let base = loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            break canonical;
+        }
+        rest.push(existing.components().next_back()?);
+        existing = existing
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    };
+    let mut resolved = base;
+    for component in rest.into_iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    Some(resolved)
+}
+
+/// APFS default volumes compare names case-insensitively.
+#[cfg(target_os = "macos")]
+fn same_location(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unbind_bridge_business_store_for_test(state_dir: &Path) {
+    let key = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
 }
 
 #[cfg(target_os = "macos")]
@@ -1084,8 +1180,8 @@ impl StateStore {
         }
 
         #[cfg(target_os = "macos")]
-        if let Some((dir, binding)) = bridge_binding_for(path) {
-            return open_bridge_bound(&dir, binding);
+        if let Some(governed) = bridge_governed_open(path) {
+            return governed;
         }
         ensure_parent_dirs(path)?;
         prepare_db_file(path)?;
@@ -1188,8 +1284,8 @@ impl StateStore {
         reject_symlink(dir, "state dir")?;
         let file_name = db_file_name(db_name)?;
         #[cfg(target_os = "macos")]
-        if let Some((bound_dir, binding)) = bridge_binding_for(&dir.join(&file_name)) {
-            return open_bridge_bound(&bound_dir, binding);
+        if let Some(governed) = bridge_governed_open(&dir.join(&file_name)) {
+            return governed;
         }
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create state dir {}: {error}", dir.display()))?;
