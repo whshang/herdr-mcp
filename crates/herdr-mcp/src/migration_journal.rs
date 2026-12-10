@@ -1765,7 +1765,7 @@ pub(crate) mod executor {
 
     /// Transition an uncommitted migration into `rolling_back`. Hard-refuses
     /// any journal whose cutover has committed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn begin_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1797,9 +1797,9 @@ pub(crate) mod executor {
         })
     }
 
-    /// Mark an aborted pre-commit migration `rolled_back` after the 4-process
-    /// layout has been restored.
-    #[cfg(target_os = "macos")]
+    /// Mark an aborted pre-commit migration `rolled_back` after the prior
+    /// topology has been restored.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn complete_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
