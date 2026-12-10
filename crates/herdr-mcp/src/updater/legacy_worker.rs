@@ -4219,12 +4219,19 @@ pub(crate) fn takeover_bridge_owner_before_business(
         );
     }
 
-    Ok(Some(AdmittedBridgeOwnerTakeover {
+    let takeover = AdmittedBridgeOwnerTakeover {
         paths: paths.clone(),
         confirmed_journal,
         owner_lifetime: recheck_lifetime,
         owner_vnode: recheck_vnode,
-    }))
+    };
+    crate::state_store::bind_bridge_business_store(
+        state_dir,
+        takeover.expected_install_identity(),
+        takeover.expected_store_identity(),
+    )
+    .map_err(|error| format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}"))?;
+    Ok(Some(takeover))
 }
 
 fn verify_loopback_health_once(bound_port: u16) -> Result<(), String> {
