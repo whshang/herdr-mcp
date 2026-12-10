@@ -148,8 +148,6 @@ struct BridgeHandoffRecoveryState {
     last_target_owner_start_usec: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     target_pid_changes: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    consecutive_live_without_confirm: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3698,6 +3696,9 @@ pub(super) trait BridgeLaunchdOps: Send + Sync {
     fn schedule_recovery_worker(&self, _label: &str, _plist_path: &Path) -> Result<(), String> {
         Ok(())
     }
+    fn is_recovery_worker_loaded(&self, _label: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     fn cancel_recovery_worker(&self, _label: &str) -> Result<(), String> {
         Ok(())
     }
@@ -4034,6 +4035,10 @@ impl BridgeLaunchdOps for RealBridgeLaunchd {
 
     fn schedule_recovery_worker(&self, label: &str, plist_path: &Path) -> Result<(), String> {
         crate::service_lifecycle::bootstrap_gui_worker_plist(plist_path, label).map(|_| ())
+    }
+
+    fn is_recovery_worker_loaded(&self, label: &str) -> Result<bool, String> {
+        self.inspect_job(label).map(|state| state.loaded)
     }
 
     fn cancel_recovery_worker(&self, label: &str) -> Result<(), String> {
@@ -4426,6 +4431,44 @@ fn handoff_recovery_label(job_id: &str) -> String {
     format!("dev.herdr-mcp.update-worker.bridge-recovery.{job_id}")
 }
 
+thread_local! {
+    static ACTIVE_RECOVERY_SELF_JOB_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveRecoverySelfGuard {
+    previous: Option<String>,
+}
+
+impl ActiveRecoverySelfGuard {
+    fn enter(job_id: &str) -> Self {
+        let previous =
+            ACTIVE_RECOVERY_SELF_JOB_ID.with(|slot| slot.borrow_mut().replace(job_id.to_owned()));
+        Self { previous }
+    }
+}
+
+impl Drop for ActiveRecoverySelfGuard {
+    fn drop(&mut self) {
+        ACTIVE_RECOVERY_SELF_JOB_ID.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+fn is_current_recovery_self_for_job(job_id: &str) -> bool {
+    ACTIVE_RECOVERY_SELF_JOB_ID.with(|slot| slot.borrow().as_deref() == Some(job_id))
+}
+
+#[cfg(test)]
+pub(super) fn is_current_recovery_self_label(label: &str) -> bool {
+    ACTIVE_RECOVERY_SELF_JOB_ID.with(|slot| {
+        slot.borrow()
+            .as_deref()
+            .is_some_and(|job_id| handoff_recovery_label(job_id) == label)
+    })
+}
+
 fn handoff_recovery_paths(config_dir: &Path, job_id: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let tx_dir = config_dir.join("update/bridge-tx");
     (
@@ -4544,9 +4587,6 @@ fn ensure_handoff_recovery_scheduled(
             .as_ref()
             .and_then(|s| s.last_target_owner_start_usec),
         target_pid_changes: existing_state.as_ref().map_or(0, |s| s.target_pid_changes),
-        consecutive_live_without_confirm: existing_state
-            .as_ref()
-            .map_or(0, |s| s.consecutive_live_without_confirm),
     };
     write_handoff_recovery_state(&state_path, &recovery_state)?;
     launchd.schedule_recovery_worker(&label, &plist_path)?;
@@ -4559,10 +4599,32 @@ fn ensure_handoff_recovery_scheduled_if_missing(
     launchd: &dyn BridgeLaunchdOps,
 ) -> Result<(), String> {
     let (state_path, plist_path, _, _) = handoff_recovery_paths(&paths.config_dir, &journal.job_id);
-    if state_path.exists() && plist_path.exists() {
+    let label = handoff_recovery_label(&journal.job_id);
+    if is_current_recovery_self_for_job(&journal.job_id) {
+        if launchd.is_recovery_worker_loaded(&label)? {
+            return Ok(());
+        }
+        return ensure_handoff_recovery_scheduled(paths, journal, launchd);
+    }
+    if state_path.exists() && plist_path.exists() && launchd.is_recovery_worker_loaded(&label)? {
         return Ok(());
     }
     ensure_handoff_recovery_scheduled(paths, journal, launchd)
+}
+
+fn remove_handoff_recovery_files(paths: &[&Path]) -> Result<(), String> {
+    for path in paths {
+        if let Err(error) = fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("cannot remove {}: {error}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn read_optional_regular_bytes(path: &Path, max_bytes: usize, label: &str) -> Option<Vec<u8>> {
+    read_bounded_regular_file(path, max_bytes, label).ok()
 }
 
 fn cancel_and_cleanup_handoff_recovery(
@@ -4573,29 +4635,75 @@ fn cancel_and_cleanup_handoff_recovery(
 ) -> Result<(), String> {
     let (state_path, plist_path, stdout_path, stderr_path) =
         handoff_recovery_paths(config_dir, job_id);
-    if !cancel_even_if_files_missing && !state_path.exists() && !plist_path.exists() {
-        return Ok(());
-    }
     let label = read_handoff_recovery_state(&state_path)
         .ok()
         .flatten()
         .map(|s| s.label)
         .unwrap_or_else(|| handoff_recovery_label(job_id));
-    match launchd_opt {
-        Some(launchd) => launchd.cancel_recovery_worker(&label)?,
-        None => {
-            let launchd = resolve_bridge_launchd_ops(config_dir, None)?;
-            launchd.cancel_recovery_worker(&label)?;
-        }
+    let self_recovery = is_current_recovery_self_for_job(job_id);
+    let any_file_exists =
+        state_path.exists() || plist_path.exists() || stdout_path.exists() || stderr_path.exists();
+
+    let owned_launchd;
+    let launchd: &dyn BridgeLaunchdOps = match launchd_opt {
+        Some(launchd) => launchd,
+        None => match resolve_bridge_launchd_ops(config_dir, None) {
+            Ok(resolved) => {
+                owned_launchd = resolved;
+                owned_launchd.as_ref()
+            }
+            Err(err) => {
+                #[cfg(test)]
+                if !self_recovery
+                    && !cancel_even_if_files_missing
+                    && !any_file_exists
+                    && err == "legacy_bridge_refused:test_launchd_hook_missing"
+                {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        },
+    };
+
+    if !self_recovery
+        && !cancel_even_if_files_missing
+        && !any_file_exists
+        && !launchd.is_recovery_worker_loaded(&label)?
+    {
+        return Ok(());
     }
-    for path in [plist_path, state_path, stdout_path, stderr_path] {
-        if let Err(error) = fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
+
+    if self_recovery {
+        let saved_plist =
+            read_optional_regular_bytes(&plist_path, PLIST_MAX_BYTES, "handoff recovery plist");
+        let saved_state =
+            read_optional_regular_bytes(&state_path, JOURNAL_MAX_BYTES, "handoff recovery state");
+        if let Err(err) =
+            remove_handoff_recovery_files(&[&plist_path, &state_path, &stdout_path, &stderr_path])
         {
-            return Err(format!("cannot remove {}: {error}", path.display()));
+            if let Some(bytes) = saved_plist.as_deref() {
+                let _ = crate::service_lifecycle::write_private_file(&plist_path, bytes, 0o600);
+            }
+            if let Some(bytes) = saved_state.as_deref() {
+                let _ = crate::service_lifecycle::write_private_file(&state_path, bytes, 0o600);
+            }
+            return Err(err);
         }
+        if let Err(cancel_err) = launchd.cancel_recovery_worker(&label) {
+            if let Some(bytes) = saved_plist.as_deref() {
+                let _ = crate::service_lifecycle::write_private_file(&plist_path, bytes, 0o600);
+            }
+            if let Some(bytes) = saved_state.as_deref() {
+                let _ = crate::service_lifecycle::write_private_file(&state_path, bytes, 0o600);
+            }
+            return Err(cancel_err);
+        }
+        return Ok(());
     }
-    Ok(())
+
+    launchd.cancel_recovery_worker(&label)?;
+    remove_handoff_recovery_files(&[&plist_path, &state_path, &stdout_path, &stderr_path])
 }
 
 fn observe_target_owner_lifetime_identity(
@@ -4735,6 +4843,7 @@ pub(super) fn run_bridge_handoff_recovery(job_id: &str) -> Result<ExitCode, Stri
     if !super::valid_job_id(job_id) {
         return Err("invalid update job id".to_owned());
     }
+    let _self_recovery_guard = ActiveRecoverySelfGuard::enter(job_id);
     let paths = RuntimePaths::discover()?;
     if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
         let cancel_suffix =
@@ -4791,7 +4900,6 @@ pub(super) fn run_bridge_handoff_recovery(job_id: &str) -> Result<ExitCode, Stri
             last_target_owner_start_sec: None,
             last_target_owner_start_usec: None,
             target_pid_changes: 0,
-            consecutive_live_without_confirm: 0,
         }
     });
 
@@ -4888,9 +4996,6 @@ pub(super) fn run_bridge_handoff_recovery(job_id: &str) -> Result<ExitCode, Stri
                         recovery_state.last_target_owner_start_sec = start_sec;
                         recovery_state.last_target_owner_start_usec = start_usec;
                     }
-                    recovery_state.consecutive_live_without_confirm = recovery_state
-                        .consecutive_live_without_confirm
-                        .saturating_add(1);
                     write_handoff_recovery_state(&state_path, &recovery_state)?;
                     if recovery_state.target_pid_changes >= HANDOFF_TARGET_CRASHLOOP_PID_CHANGES {
                         return restore_source_after_unconfirmed_handoff_with_lease(
@@ -5112,8 +5217,12 @@ fn handoff_launchd_owner(
 
             verify_target_program_on_disk(paths, &working_journal, &plist_path)
                 .map_err(HandoffStepError::DefiniteFailure)?;
-            ensure_handoff_recovery_scheduled(paths, &working_journal, launchd)
-                .map_err(HandoffStepError::RetryableUnknown)?;
+            if is_current_recovery_self_for_job(&working_journal.job_id) {
+                ensure_handoff_recovery_scheduled_if_missing(paths, &working_journal, launchd)
+            } else {
+                ensure_handoff_recovery_scheduled(paths, &working_journal, launchd)
+            }
+            .map_err(HandoffStepError::RetryableUnknown)?;
 
             if let Some(live_pid) = initial_state.pid.and_then(|p| u32::try_from(p).ok())
                 && live_pid > 0

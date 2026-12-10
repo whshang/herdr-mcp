@@ -2124,6 +2124,12 @@ pub(super) mod joined {
         #[serde(default)]
         fail_schedule_recovery: bool,
         #[serde(default)]
+        terminate_on_self_bootout: bool,
+        #[serde(default)]
+        fail_inspect_recovery: bool,
+        #[serde(default)]
+        files_remaining_at_self_cancel: Vec<String>,
+        #[serde(default)]
         fail_bootout_unknown: bool,
         #[serde(default)]
         fail_bootstrap_unknown_generation: Option<String>,
@@ -2489,9 +2495,32 @@ pub(super) mod joined {
                 self.write_state(&state)?;
                 return Err(format!("simulated schedule recovery failure for {label}"));
             }
+            if state.terminate_on_self_bootout
+                && state.active_recovery_label.as_deref() == Some(label)
+                && legacy_worker::is_current_recovery_self_label(label)
+            {
+                state
+                    .recovery_events
+                    .push(format!("self_bootout_terminated:schedule:{label}"));
+                state.active_recovery_label = None;
+                state.active_recovery_plist = None;
+                self.write_state(&state)?;
+                return Err(format!(
+                    "simulated process termination from booting out own recovery label {label}"
+                ));
+            }
             state.active_recovery_label = Some(label.to_owned());
             state.active_recovery_plist = Some(plist_path.to_string_lossy().into_owned());
             self.write_state(&state)
+        }
+
+        fn is_recovery_worker_loaded(&self, label: &str) -> Result<bool, String> {
+            let _guard = self.io_lock.lock().unwrap();
+            let state = self.read_state()?;
+            if state.fail_inspect_recovery {
+                return Err(format!("simulated recovery inspect failure for {label}"));
+            }
+            Ok(state.active_recovery_label.as_deref() == Some(label))
         }
 
         fn cancel_recovery_worker(&self, label: &str) -> Result<(), String> {
@@ -2501,6 +2530,41 @@ pub(super) mod joined {
             if state.fail_cancel_recovery {
                 self.write_state(&state)?;
                 return Err(format!("simulated cancel failure for {label}"));
+            }
+            if state.terminate_on_self_bootout
+                && state.active_recovery_label.as_deref() == Some(label)
+                && legacy_worker::is_current_recovery_self_label(label)
+            {
+                let mut remaining = Vec::new();
+                if let Some(job_id) =
+                    label.strip_prefix("dev.herdr-mcp.update-worker.bridge-recovery.")
+                {
+                    let tx_dir = state
+                        .active_recovery_plist
+                        .as_deref()
+                        .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+                        .or_else(|| {
+                            self.state_path
+                                .parent()
+                                .map(|root| root.join("config/update/bridge-tx"))
+                        });
+                    if let Some(tx_dir) = tx_dir {
+                        for name in [
+                            format!("handoff-recovery-{job_id}.plist"),
+                            format!("handoff-recovery-{job_id}.json"),
+                            format!("handoff-recovery-{job_id}.out.log"),
+                            format!("handoff-recovery-{job_id}.err.log"),
+                        ] {
+                            if tx_dir.join(&name).exists() {
+                                remaining.push(name);
+                            }
+                        }
+                    }
+                }
+                state.files_remaining_at_self_cancel = remaining;
+                state
+                    .recovery_events
+                    .push(format!("self_bootout_terminated:cancel:{label}"));
             }
             if state.active_recovery_label.as_deref() == Some(label) {
                 state.active_recovery_label = None;
@@ -2722,6 +2786,9 @@ pub(super) mod joined {
                 active_recovery_plist: None,
                 fail_cancel_recovery: false,
                 fail_schedule_recovery: false,
+                terminate_on_self_bootout: false,
+                fail_inspect_recovery: false,
+                files_remaining_at_self_cancel: Vec::new(),
                 fail_bootout_unknown: false,
                 fail_bootstrap_unknown_generation: None,
                 transient_inspect_error_generation: None,
@@ -11555,6 +11622,766 @@ gui/501/dev.herdr-mcp.server = {
                 "OwnerLiveness::Unknown must abort BEFORE mutating runtime/current"
             );
             assert!(read_existing_bridge_journal(&rig.config).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn h3w10_probe_recovery_tick_preserves_self_retry_entry_and_self_cleanup_order() {
+        let _guard = crate::test_env::lock();
+
+        let mut rig = ProductionBridgeRig::new();
+        let detached_owner = std::mem::replace(
+            &mut rig.owner_child,
+            ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+        );
+        let owner_pid = rig.fake_launchd.attach_owner(detached_owner);
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: false,
+            fail_complete: false,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let cas_client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+        {
+            let mut disk_state = rig.fake_launchd.read_state().unwrap();
+            disk_state.observe_real_pid_exit = true;
+            disk_state.kill_owner_on_bootout = true;
+            disk_state.fail_bootout_unknown = true;
+            rig.fake_launchd.write_state(&disk_state).unwrap();
+        }
+
+        let (verified, material) = rig.build_release_material(None);
+        let err_first = legacy_worker::with_declared_bridge_context(
+            legacy_worker::DeclaredBridgeTestContext {
+                target_version: rig.target_version.clone(),
+                target_manifest: verified,
+                owner_pid: Some(owner_pid),
+                owner_pid_under_lease: None,
+                allow_named_instance: false,
+                worker_vnode_from_staged: true,
+                release_material: Some(material),
+                cas_client_override: Some(cas_client),
+                crash_point: None,
+                step_trace: Arc::new(Mutex::new(Vec::new())),
+                after_no_journal_hook: None,
+                sync_events: None,
+                launchd_override: None,
+            },
+            || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_first.starts_with("legacy_bridge_refused:handoff_launchd_state_unknown:"),
+            "unknown bootout must stay retryable: {err_first}"
+        );
+        let disk_armed = rig.fake_launchd.read_state().unwrap();
+        let armed = disk_armed
+            .active_recovery_label
+            .clone()
+            .expect("first attempt must arm the bounded recovery agent");
+        let events_before_ticks = disk_armed.recovery_events.len();
+
+        // 1. With `terminate_on_self_bootout = true`, a recovery tick while bootout is still
+        //    unknown must NOT re-schedule/bootout its own loaded label.
+        {
+            let mut disk_state = rig.fake_launchd.read_state().unwrap();
+            disk_state.terminate_on_self_bootout = true;
+            rig.fake_launchd.write_state(&disk_state).unwrap();
+        }
+        let recovery_args = [
+            "update",
+            "worker",
+            "--job",
+            &rig.job_id,
+            "--bridge-handoff-recovery",
+        ];
+        let err_tick_still_unknown = legacy_worker::with_bridge_target_version("1.5.0", || {
+            crate::run_public_argv(recovery_args.map(str::to_owned), |_| Ok(()))
+        })
+        .unwrap_err();
+        assert!(
+            err_tick_still_unknown
+                .starts_with("legacy_bridge_refused:handoff_launchd_state_unknown:"),
+            "expected unknown bootout on tick 1, got: {err_tick_still_unknown}"
+        );
+        let disk_after_tick1 = rig.fake_launchd.read_state().unwrap();
+        assert_eq!(
+            disk_after_tick1.active_recovery_label.as_deref(),
+            Some(armed.as_str()),
+            "recovery tick must keep its own label armed instead of self-bootout"
+        );
+        assert!(
+            !disk_after_tick1.recovery_events[events_before_ticks..]
+                .iter()
+                .any(|e| e.starts_with("schedule:") || e.contains("self_bootout_terminated")),
+            "recovery tick must not call schedule/self-bootout while already loaded: {:?}",
+            &disk_after_tick1.recovery_events[events_before_ticks..]
+        );
+
+        // 2. Clear `fail_bootout_unknown` while keeping `terminate_on_self_bootout = true`.
+        //    The very next 15s bounded recovery tick completes handoff directly without waiting
+        //    for `update auto`, and still keeps `armed` loaded until owner confirmation.
+        {
+            let mut disk_state = rig.fake_launchd.read_state().unwrap();
+            disk_state.fail_bootout_unknown = false;
+            rig.fake_launchd.write_state(&disk_state).unwrap();
+        }
+        let (res_tick2, _) = crate::updater::capture_json_output_for_test(|| {
+            legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(recovery_args.map(str::to_owned), |_| Ok(()))
+            })
+        });
+        assert_eq!(res_tick2.unwrap(), ExitCode::from(75));
+        let journal_after_tick2 = read_existing_bridge_journal(&rig.config).unwrap().unwrap();
+        assert!(journal_after_tick2.handoff_completed);
+        assert!(journal_after_tick2.handoff_restore_reason.is_none());
+        let disk_after_tick2 = rig.fake_launchd.read_state().unwrap();
+        assert_eq!(
+            disk_after_tick2.loaded_generation.as_deref(),
+            Some(rig.gen_b.as_str())
+        );
+        assert_eq!(
+            disk_after_tick2.active_recovery_label.as_deref(),
+            Some(armed.as_str())
+        );
+
+        // 3. Once the new owner confirms (`OwnerConfirmed`), self-cleanup on the recovery tick
+        //    MUST delete plist/state/stdout/stderr logs BEFORE booting out its own label.
+        let recovery_state_path = rig.config.join(format!(
+            "update/bridge-tx/handoff-recovery-{}.json",
+            rig.job_id
+        ));
+        let recovery_plist_path = rig.config.join(format!(
+            "update/bridge-tx/handoff-recovery-{}.plist",
+            rig.job_id
+        ));
+        let recovery_out_path = rig.config.join(format!(
+            "update/bridge-tx/handoff-recovery-{}.out.log",
+            rig.job_id
+        ));
+        let recovery_err_path = rig.config.join(format!(
+            "update/bridge-tx/handoff-recovery-{}.err.log",
+            rig.job_id
+        ));
+        fs::write(&recovery_out_path, b"stdout log\n").unwrap();
+        fs::write(&recovery_err_path, b"stderr log\n").unwrap();
+        let mut confirmed = journal_after_tick2;
+        confirmed.phase = BridgeTxPhase::OwnerConfirmed;
+        confirmed.business_admitted = true;
+        confirmed.confirmed_owner_pid = Some(90_001);
+        fs::write(
+            rig.config.join("update/bridge-tx/active.json"),
+            serde_json::to_vec_pretty(&confirmed).unwrap(),
+        )
+        .unwrap();
+
+        let res_cleanup = legacy_worker::with_bridge_target_version("1.5.0", || {
+            crate::run_public_argv(recovery_args.map(str::to_owned), |_| Ok(()))
+        })
+        .unwrap();
+        assert_eq!(res_cleanup, ExitCode::SUCCESS);
+        let disk_final = rig.fake_launchd.read_state().unwrap();
+        assert!(disk_final.active_recovery_label.is_none());
+        assert!(
+            disk_final
+                .recovery_events
+                .iter()
+                .any(|e| e == &format!("self_bootout_terminated:cancel:{armed}")),
+            "expected self-bootout cancel event, got: {:?}",
+            disk_final.recovery_events
+        );
+        assert!(
+            disk_final.files_remaining_at_self_cancel.is_empty(),
+            "all recovery files must be deleted BEFORE self-bootout, remaining: {:?}",
+            disk_final.files_remaining_at_self_cancel
+        );
+        assert!(!recovery_state_path.exists());
+        assert!(!recovery_plist_path.exists());
+        assert!(!recovery_out_path.exists());
+        assert!(!recovery_err_path.exists());
+    }
+
+    #[test]
+    fn h3w10_probe_recovery_cleanup_by_label_and_external_rearm_semantics() {
+        let _guard = crate::test_env::lock();
+
+        // Subcase 1: Files (state/plist) deleted while recovery label is still loaded ->
+        // next recovery tick still derives the label by job_id, removes remaining log files,
+        // and boots itself out cleanly.
+        {
+            let mut rig = ProductionBridgeRig::new();
+            let detached_owner = std::mem::replace(
+                &mut rig.owner_child,
+                ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+            );
+            let owner_pid = rig.fake_launchd.attach_owner(detached_owner);
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let (_child_pid, status) =
+                spawn_and_wait_bridge_crash_child(&rig, owner_pid, &origin, "exit_after_bootout");
+            assert_eq!(status.code(), Some(81));
+
+            let recovery_state_path = rig.config.join(format!(
+                "update/bridge-tx/handoff-recovery-{}.json",
+                rig.job_id
+            ));
+            let recovery_plist_path = rig.config.join(format!(
+                "update/bridge-tx/handoff-recovery-{}.plist",
+                rig.job_id
+            ));
+            let recovery_out_path = rig.config.join(format!(
+                "update/bridge-tx/handoff-recovery-{}.out.log",
+                rig.job_id
+            ));
+            let recovery_err_path = rig.config.join(format!(
+                "update/bridge-tx/handoff-recovery-{}.err.log",
+                rig.job_id
+            ));
+            fs::write(&recovery_out_path, b"stale out\n").unwrap();
+            fs::write(&recovery_err_path, b"stale err\n").unwrap();
+            fs::remove_file(&recovery_state_path).unwrap();
+            fs::remove_file(&recovery_plist_path).unwrap();
+            fs::remove_file(rig.config.join("update/bridge-tx/active.json")).unwrap();
+
+            let armed = rig
+                .fake_launchd
+                .read_state()
+                .unwrap()
+                .active_recovery_label
+                .expect("recovery label must still be loaded");
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.terminate_on_self_bootout = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let res = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    [
+                        "update",
+                        "worker",
+                        "--job",
+                        &rig.job_id,
+                        "--bridge-handoff-recovery",
+                    ]
+                    .map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap();
+            assert_eq!(res, ExitCode::SUCCESS);
+            let disk_after = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_after.active_recovery_label.is_none());
+            assert!(
+                disk_after
+                    .recovery_events
+                    .iter()
+                    .any(|e| e == &format!("self_bootout_terminated:cancel:{armed}"))
+            );
+            assert!(disk_after.files_remaining_at_self_cancel.is_empty());
+            assert!(!recovery_out_path.exists());
+            assert!(!recovery_err_path.exists());
+        }
+
+        // Subcase 2: All recovery files missing on disk while label is still loaded ->
+        // external caller (`update auto` via `complete_handoff_restore_under_lease` with
+        // `cancel_even_if_files_missing=false`) inspects by label name and cancels it.
+        {
+            let mut rig = ProductionBridgeRig::new();
+            let detached_owner = std::mem::replace(
+                &mut rig.owner_child,
+                ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+            );
+            let owner_pid = rig.fake_launchd.attach_owner(detached_owner);
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.observe_real_pid_exit = true;
+                disk_state.kill_owner_on_bootout = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let (verified, material) = rig.build_release_material(None);
+            let (res, _) = crate::updater::capture_json_output_for_test(|| {
+                legacy_worker::with_declared_bridge_context(
+                    legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
+                        target_manifest: verified,
+                        owner_pid: Some(owner_pid),
+                        owner_pid_under_lease: None,
+                        allow_named_instance: false,
+                        worker_vnode_from_staged: true,
+                        release_material: Some(material),
+                        cas_client_override: Some(cas_client),
+                        crash_point: None,
+                        step_trace: Arc::new(Mutex::new(Vec::new())),
+                        after_no_journal_hook: None,
+                        sync_events: None,
+                        launchd_override: None,
+                    },
+                    || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    },
+                )
+            });
+            assert_eq!(res.unwrap(), ExitCode::from(75));
+            let armed = rig
+                .fake_launchd
+                .read_state()
+                .unwrap()
+                .active_recovery_label
+                .expect("recovery label must be armed");
+
+            // Delete all recovery files while leaving the label loaded, then kill target owner.
+            for ext in ["json", "plist", "out.log", "err.log"] {
+                let p = rig.config.join(format!(
+                    "update/bridge-tx/handoff-recovery-{}.{ext}",
+                    rig.job_id
+                ));
+                let _ = fs::remove_file(p);
+            }
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.running = false;
+                disk_state.pid = None;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let err_auto = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(["update", "auto"].map(str::to_owned), |_| Ok(()))
+            })
+            .unwrap_err();
+            assert!(
+                err_auto.starts_with("legacy_bridge_refused:handoff_failed_program_restored:"),
+                "unexpected update auto restore error: {err_auto}"
+            );
+            let disk_after = rig.fake_launchd.read_state().unwrap();
+            assert!(
+                disk_after.active_recovery_label.is_none(),
+                "external caller must still cancel recovery label even when files are already deleted"
+            );
+            assert!(
+                disk_after
+                    .recovery_events
+                    .iter()
+                    .any(|e| e == &format!("cancel:{armed}")),
+                "expected external cancel event for {armed}, got: {:?}",
+                disk_after.recovery_events
+            );
+        }
+
+        // Subcase 3: Exhausted attempts + `fail_cancel_recovery = true` restores state/plist
+        // with `attempts` preserved (not reset); next tick with `terminate_on_self_bootout = true`
+        // deletes files before self-bootout while preserving `active.json` for `update auto`.
+        {
+            let mut rig = ProductionBridgeRig::new();
+            let detached_owner = std::mem::replace(
+                &mut rig.owner_child,
+                ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+            );
+            let owner_pid = rig.fake_launchd.attach_owner(detached_owner);
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.observe_real_pid_exit = true;
+                disk_state.kill_owner_on_bootout = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let (verified, material) = rig.build_release_material(None);
+            let (res, _) = crate::updater::capture_json_output_for_test(|| {
+                legacy_worker::with_declared_bridge_context(
+                    legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
+                        target_manifest: verified,
+                        owner_pid: Some(owner_pid),
+                        owner_pid_under_lease: None,
+                        allow_named_instance: false,
+                        worker_vnode_from_staged: true,
+                        release_material: Some(material),
+                        cas_client_override: Some(cas_client),
+                        crash_point: None,
+                        step_trace: Arc::new(Mutex::new(Vec::new())),
+                        after_no_journal_hook: None,
+                        sync_events: None,
+                        launchd_override: None,
+                    },
+                    || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    },
+                )
+            });
+            assert_eq!(res.unwrap(), ExitCode::from(75));
+
+            let recovery_state_path = rig.config.join(format!(
+                "update/bridge-tx/handoff-recovery-{}.json",
+                rig.job_id
+            ));
+            let recovery_plist_path = rig.config.join(format!(
+                "update/bridge-tx/handoff-recovery-{}.plist",
+                rig.job_id
+            ));
+            let mut rec_json: Value =
+                serde_json::from_slice(&fs::read(&recovery_state_path).unwrap()).unwrap();
+            let max_attempts = rec_json["max_attempts"].clone();
+            rec_json["attempts"] = max_attempts.clone();
+            fs::write(
+                &recovery_state_path,
+                serde_json::to_vec_pretty(&rec_json).unwrap(),
+            )
+            .unwrap();
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.running = false;
+                disk_state.pid = None;
+                disk_state.fail_bootstrap_generation = Some(rig.gen_a.clone());
+                disk_state.fail_cancel_recovery = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let recovery_args = [
+                "update",
+                "worker",
+                "--job",
+                &rig.job_id,
+                "--bridge-handoff-recovery",
+            ];
+            let err_cancel_fail = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(recovery_args.map(str::to_owned), |_| Ok(()))
+            })
+            .unwrap_err();
+            assert!(err_cancel_fail.contains("handoff_recovery_attempts_exhausted"));
+            assert!(err_cancel_fail.contains("recovery_cancel_failed="));
+            assert!(recovery_state_path.exists() && recovery_plist_path.exists());
+            let rec_restored: Value =
+                serde_json::from_slice(&fs::read(&recovery_state_path).unwrap()).unwrap();
+            assert_eq!(
+                rec_restored["attempts"], max_attempts,
+                "restored state after failed self-cancel must preserve attempts"
+            );
+
+            // Clear cancel fault and enable `terminate_on_self_bootout`: next tick cleans up
+            // files before self-bootout while preserving `active.json` for `update auto`.
+            let armed = rig
+                .fake_launchd
+                .read_state()
+                .unwrap()
+                .active_recovery_label
+                .unwrap();
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.fail_cancel_recovery = false;
+                disk_state.terminate_on_self_bootout = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let err_next = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(recovery_args.map(str::to_owned), |_| Ok(()))
+            })
+            .unwrap_err();
+            assert!(err_next.contains("handoff_recovery_attempts_exhausted"));
+            assert!(!err_next.contains("recovery_cancel_failed="));
+            let disk_after_self = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_after_self.active_recovery_label.is_none());
+            assert!(
+                disk_after_self
+                    .recovery_events
+                    .iter()
+                    .any(|e| e == &format!("self_bootout_terminated:cancel:{armed}"))
+            );
+            assert!(disk_after_self.files_remaining_at_self_cancel.is_empty());
+            assert!(!recovery_state_path.exists() && !recovery_plist_path.exists());
+            assert!(read_existing_bridge_journal(&rig.config).unwrap().is_some());
+        }
+
+        // Subcase 4: Non-recovery process (`update auto`) under `terminate_on_self_bootout = true`
+        // still performs bootout+bootstrap re-arm when source is loaded, and also re-arms when
+        // recovery files exist on disk while the label was unloaded.
+        {
+            let mut rig = ProductionBridgeRig::new();
+            let detached_owner = std::mem::replace(
+                &mut rig.owner_child,
+                ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+            );
+            let owner_pid = rig.fake_launchd.attach_owner(detached_owner);
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.observe_real_pid_exit = true;
+                disk_state.kill_owner_on_bootout = true;
+                disk_state.fail_bootout_unknown = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let (verified, material) = rig.build_release_material(None);
+            let _ = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                    launchd_override: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            let disk_armed = rig.fake_launchd.read_state().unwrap();
+            let armed = disk_armed.active_recovery_label.clone().unwrap();
+            let events_before_auto = disk_armed.recovery_events.len();
+
+            // 4a: `update auto` with loaded source re-arms via `schedule_recovery_worker`.
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.terminate_on_self_bootout = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let err_auto_loaded = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(["update", "auto"].map(str::to_owned), |_| Ok(()))
+            })
+            .unwrap_err();
+            assert!(
+                err_auto_loaded.starts_with("legacy_bridge_refused:handoff_launchd_state_unknown:")
+            );
+            let disk_after_auto_loaded = rig.fake_launchd.read_state().unwrap();
+            assert_eq!(
+                disk_after_auto_loaded.active_recovery_label.as_deref(),
+                Some(armed.as_str())
+            );
+            assert!(
+                disk_after_auto_loaded.recovery_events[events_before_auto..]
+                    .iter()
+                    .any(|e| e.starts_with(&format!("schedule:{armed}:"))),
+                "non-recovery update auto must re-arm recovery agent"
+            );
+
+            // 4b: When files still exist on disk but the recovery label was unloaded,
+            //     `update auto` hitting `!initial_state.loaded` re-arms it!
+            let events_before_rearm = disk_after_auto_loaded.recovery_events.len();
+            rig.fake_launchd.kill_and_reap_attached_owner(owner_pid);
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.loaded = false;
+                disk_state.running = false;
+                disk_state.pid = None;
+                disk_state.loaded_generation = None;
+                disk_state.active_recovery_label = None;
+                disk_state.active_recovery_plist = None;
+                disk_state.fail_bootout_unknown = false;
+                disk_state.fail_bootstrap_unknown_generation = Some(rig.gen_b.clone());
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let err_auto_unloaded = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(["update", "auto"].map(str::to_owned), |_| Ok(()))
+            })
+            .unwrap_err();
+            assert!(
+                err_auto_unloaded
+                    .starts_with("legacy_bridge_refused:handoff_launchd_state_unknown:"),
+                "unexpected error in 4b: {err_auto_unloaded}"
+            );
+            let disk_after_rearm = rig.fake_launchd.read_state().unwrap();
+            assert_eq!(
+                disk_after_rearm.active_recovery_label.as_deref(),
+                Some(armed.as_str()),
+                "update auto must re-arm unloaded recovery label even if plist/state files remain"
+            );
+            assert!(
+                disk_after_rearm.recovery_events[events_before_rearm..]
+                    .iter()
+                    .any(|e| e.starts_with(&format!("schedule:{armed}:")))
+            );
+        }
+
+        // Subcase 5: `fail_inspect_recovery = true` on a recovery tick aborts as unknown
+        // (`handoff_launchd_state_unknown`) instead of assuming unloaded and self-bootouting.
+        {
+            let mut rig = ProductionBridgeRig::new();
+            let detached_owner = std::mem::replace(
+                &mut rig.owner_child,
+                ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+            );
+            let owner_pid = rig.fake_launchd.attach_owner(detached_owner);
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.observe_real_pid_exit = true;
+                disk_state.kill_owner_on_bootout = true;
+                disk_state.fail_bootout_unknown = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let (verified, material) = rig.build_release_material(None);
+            let _ = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                    launchd_override: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            let disk_armed = rig.fake_launchd.read_state().unwrap();
+            let armed = disk_armed.active_recovery_label.clone().unwrap();
+            let events_before_inspect_err = disk_armed.recovery_events.len();
+
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.fail_bootout_unknown = false;
+                disk_state.terminate_on_self_bootout = true;
+                disk_state.fail_inspect_recovery = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+            let err_inspect_unknown = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    [
+                        "update",
+                        "worker",
+                        "--job",
+                        &rig.job_id,
+                        "--bridge-handoff-recovery",
+                    ]
+                    .map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert!(
+                err_inspect_unknown
+                    .starts_with("legacy_bridge_refused:handoff_launchd_state_unknown:"),
+                "recovery inspect error must abort as unknown, got: {err_inspect_unknown}"
+            );
+            let disk_after = rig.fake_launchd.read_state().unwrap();
+            assert_eq!(
+                disk_after.active_recovery_label.as_deref(),
+                Some(armed.as_str())
+            );
+            assert!(
+                !disk_after.recovery_events[events_before_inspect_err..]
+                    .iter()
+                    .any(|e| e.starts_with("schedule:") || e.contains("self_bootout_terminated")),
+                "unknown recovery label state must not schedule/self-bootout: {:?}",
+                &disk_after.recovery_events[events_before_inspect_err..]
+            );
         }
     }
 }
