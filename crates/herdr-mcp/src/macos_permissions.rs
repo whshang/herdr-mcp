@@ -872,6 +872,9 @@ fn run_grant() -> Result<ExitCode, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "cannot determine user HOME directory".to_owned())?;
+        if crate::service_manager::pending_first_app_bundle(&paths.config_dir, &home)?.is_some() {
+            return crate::service_manager::grant_first_app();
+        }
         let bundle_path = crate::tcc_auth::managed_host_bundle_path(&home);
         crate::tcc_auth::validate_launchservices_bundle_location(&bundle_path, &home)?;
 
@@ -1717,7 +1720,7 @@ fn classify_probe(outcome: ProbeOutcome) -> (PermissionState, &'static str) {
 }
 
 #[cfg(target_os = "macos")]
-fn open_full_disk_access_settings() -> Result<(), String> {
+pub(crate) fn open_full_disk_access_settings() -> Result<(), String> {
     let status = std::process::Command::new("/usr/bin/open")
         .arg(FULL_DISK_ACCESS_SETTINGS_URL)
         .status()

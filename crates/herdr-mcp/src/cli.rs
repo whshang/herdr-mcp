@@ -43,6 +43,8 @@ pub enum Command {
     Uninstall,
     Reinstall,
     DocumentsProbe,
+    #[cfg(target_os = "macos")]
+    FirstAppFdaProbe,
     DocumentsAliasProbe(String, String),
     DocumentsAliasEnsure(String, String),
     HerdrSupervisor(HerdrSupervisorCommand),
@@ -707,6 +709,8 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "status" => parse_status(&args[1..]),
         "doctor" => parse_doctor(&args[1..]),
         "network" => parse_network(&args[1..]),
+        #[cfg(target_os = "macos")]
+        "__first-app-fda-probe" => no_extra(args, Command::FirstAppFdaProbe),
         "__documents-probe" => no_extra(args, Command::DocumentsProbe),
         "__documents-alias-ensure" => match &args[1..] {
             [path, expected] => Ok(Command::DocumentsAliasEnsure(

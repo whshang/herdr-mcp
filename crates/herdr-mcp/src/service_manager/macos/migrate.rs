@@ -972,6 +972,23 @@ fn collect_plist_hashes_after(
     map
 }
 
+fn pause_for_first_app_grant() -> Result<ExitCode, String> {
+    print_json(
+        &json!({"ok":false,"paused":true,"switched":false,"reason":"authorization_required","authorization_state":"required","next_action":tcc_auth::TCC_GRANT_NEXT_STEP,"resume_command":"herdr-mcp host migrate --execute"}),
+    )?;
+    Ok(ExitCode::from(2))
+}
+
+pub(super) fn should_pause_for_first_app_grant(
+    use_app_bundle: bool,
+    confirmed_bridge_generation: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if use_app_bundle {
+        return Ok(false);
+    }
+    confirmed_bridge_generation()
+}
+
 pub(super) fn execute_host_migration(
     paths: &ServicePaths,
     force_tcc: bool,
@@ -1020,6 +1037,11 @@ pub(super) fn execute_host_migration(
         .config_dir
         .join("local-signing-identity.json")
         .exists();
+    if should_pause_for_first_app_grant(use_app_bundle, || {
+        crate::updater::is_confirmed_bridge_generation(&paths.config_dir)
+    })? {
+        return pause_for_first_app_grant();
+    }
     let mut staged_app = if use_app_bundle {
         Some(app_tx::stage_app_bundle_update(
             paths,
@@ -1030,6 +1052,20 @@ pub(super) fn execute_host_migration(
     } else {
         None
     };
+    if let Some(app) = staged_app.as_ref()
+        && let Err(error) = app_tx::first_grant::require(
+            paths,
+            &previous_generation,
+            app,
+            &app_tx::RealAppTransactionOps,
+        )
+    {
+        staged_app.take().unwrap().cleanup();
+        if error == tcc_auth::FIRST_APP_GRANT_REQUIRED {
+            return pause_for_first_app_grant();
+        }
+        return Err(error);
+    }
     let mut target_gen = if let Some(app) = staged_app.as_ref() {
         PreparedGeneration {
             generation_id: app.generation_id.clone(),
@@ -1305,17 +1341,21 @@ pub(super) fn execute_host_migration(
         .as_ref()
         .map_or(target_gen.binary.as_path(), |app| app.executable_path());
     let candidate_identity = tcc_auth::inspect_runtime_code_identity(identity_probe_path);
-    let gate = tcc_auth::evaluate_tcc_update_gate(
-        true,
-        force_tcc,
-        false,
-        &tcc_snapshot,
-        &candidate_identity,
-        env!("CARGO_PKG_VERSION"),
-        "host-migrate",
-        None,
-        now_ms_u64(),
-    );
+    let gate = if use_app_bundle {
+        TccUpdateGateDecision::Proceed
+    } else {
+        tcc_auth::evaluate_tcc_update_gate(
+            true,
+            force_tcc,
+            false,
+            &tcc_snapshot,
+            &candidate_identity,
+            env!("CARGO_PKG_VERSION"),
+            "host-migrate",
+            None,
+            now_ms_u64(),
+        )
+    };
     match gate {
         TccUpdateGateDecision::Pause(pause_record) => {
             if let Some(app) = staged_app.take() {

@@ -3325,17 +3325,25 @@ fn activate_single_host_update(
             }
         };
         let current_auth = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
-        let forced_reason = match tcc_auth::evaluate_tcc_update_gate(
-            true,
-            force,
-            is_auto,
-            &current_auth,
-            &identity,
-            &job.version,
-            &format!("v{}", job.version),
-            None,
-            tcc_auth::unix_now_ms(),
-        ) {
+        let gate = if staged_res.is_ok()
+            && installed_layout == Some(crate::service_manager::ServiceLayout::SingleHostV1)
+        {
+            // The activation transaction requires owner-present verification for the staged App.
+            TccUpdateGateDecision::Proceed
+        } else {
+            tcc_auth::evaluate_tcc_update_gate(
+                true,
+                force,
+                is_auto,
+                &current_auth,
+                &identity,
+                &job.version,
+                &format!("v{}", job.version),
+                None,
+                tcc_auth::unix_now_ms(),
+            )
+        };
+        let forced_reason = match gate {
             TccUpdateGateDecision::Proceed => None,
             TccUpdateGateDecision::Pause(record) => {
                 if let Ok(staged) = staged_res {
@@ -3375,7 +3383,13 @@ fn activate_single_host_update(
             return Err(error);
         }
         let candidate_identity = tcc_auth::inspect_runtime_code_identity(staged.executable_path());
-        let result = crate::service_manager::activate_staged_host_app_update(staged, lease)?;
+        let result = match crate::service_manager::activate_staged_host_app_update(staged, lease) {
+            Err(error) if error == tcc_auth::FIRST_APP_GRANT_REQUIRED => {
+                store.update_update_job(&job.job_id, "paused", Some(&error), None, now_ms_i64())?;
+                return Ok(ExitCode::from(2));
+            }
+            result => result?,
+        };
         if let Some(reason) = forced_reason {
             let recorded = crate::macos_permissions::mark_authorization_required(&paths.config_dir)
                 .and_then(|()| {
@@ -4177,6 +4191,39 @@ fn worker_timeout_reason(timeout: Duration) -> String {
         "update_worker_timeout: background update worker exceeded hard wall-time limit ({}s)",
         timeout.as_secs()
     )
+}
+
+/// The stock bridge retires its owner-confirmed journal after the split host takes over.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_confirmed_bridge_generation(config: &Path) -> Result<bool, String> {
+    let retired = config.join("update/bridge-tx/retired");
+    let entries = match fs::read_dir(retired) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let current = fs::read_link(config.join("runtime/current")).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir()
+            || !entry
+                .file_name()
+                .to_string_lossy()
+                .contains("-owner-confirmed-")
+        {
+            continue;
+        }
+        let file = fs::File::open(entry.path().join("active.json")).map_err(|e| e.to_string())?;
+        let journal: legacy_worker::BridgeProgramTxJournal =
+            serde_json::from_reader(std::io::Read::take(file, 65537)).map_err(|e| e.to_string())?;
+        if journal.phase == legacy_worker::BridgeTxPhase::OwnerConfirmed
+            && journal.edge_complete_confirmed
+            && current == Path::new("generations").join(journal.target_generation)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -5581,6 +5628,53 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[cfg(target_os = "macos")]
+    fn write_bridge_confirmation_fixture(
+        root: &Path,
+        target_generation: &str,
+        phase: &str,
+        edge_complete_confirmed: bool,
+    ) {
+        let current = root.join("runtime/current");
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("runtime/generations").join(target_generation)).unwrap();
+        std::os::unix::fs::symlink(Path::new("generations").join(target_generation), &current)
+            .unwrap();
+
+        let retired = root
+            .join("update/bridge-tx/retired")
+            .join("job-owner-confirmed-test");
+        fs::create_dir_all(&retired).unwrap();
+        let journal = json!({
+            "schema_version": 1,
+            "job_id": "job-test",
+            "instance": "default",
+            "epoch": 1,
+            "edge_serial": 1,
+            "pair_digest": "a",
+            "source_sha256": "b",
+            "target_sha256": "c",
+            "source_generation": "rust-source",
+            "target_generation": target_generation,
+            "install_dev": 1,
+            "install_ino": 2,
+            "store_dev": 3,
+            "store_ino": 4,
+            "service_label": "dev.herdr-mcp.server",
+            "source_plist_sha256": "d",
+            "target_plist_sha256": "e",
+            "claimed_worker_pid": 123,
+            "phase": phase,
+            "edge_complete_confirmed": edge_complete_confirmed,
+            "business_admitted": true
+        });
+        fs::write(
+            retired.join("active.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     struct ScopedProcessEnv {
         saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -5645,6 +5739,61 @@ mod tests {
         });
         assert_eq!(result.unwrap(), "probed");
         assert_eq!(calls, 3, "each busy attempt must be retried");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn confirmed_bridge_generation_requires_owner_confirmed_current_target() {
+        let root = env::temp_dir().join(format!(
+            "herdr-confirmed-bridge-generation-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        write_bridge_confirmation_fixture(&root, "gen-confirmed", "owner_confirmed", true);
+        assert!(is_confirmed_bridge_generation(&root).unwrap());
+
+        for (phase, edge_complete_confirmed, target_generation) in [
+            ("chosen", true, "gen-confirmed"),
+            ("owner_confirmed", false, "gen-confirmed"),
+            ("owner_confirmed", true, "gen-other"),
+        ] {
+            let case = root.join(format!(
+                "case-{phase}-{edge_complete_confirmed}-{target_generation}"
+            ));
+            write_bridge_confirmation_fixture(
+                &case,
+                "gen-confirmed",
+                phase,
+                edge_complete_confirmed,
+            );
+            let journal_path =
+                case.join("update/bridge-tx/retired/job-owner-confirmed-test/active.json");
+            let mut journal: Value =
+                serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+            journal["target_generation"] = json!(target_generation);
+            fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+            assert!(!is_confirmed_bridge_generation(&case).unwrap());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn malformed_retired_bridge_record_fails_closed() {
+        let root = env::temp_dir().join(format!(
+            "herdr-malformed-bridge-generation-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        write_bridge_confirmation_fixture(&root, "gen-confirmed", "owner_confirmed", true);
+        fs::write(
+            root.join("update/bridge-tx/retired/job-owner-confirmed-test/active.json"),
+            b"{malformed",
+        )
+        .unwrap();
+        let error = is_confirmed_bridge_generation(&root).unwrap_err();
+        assert!(!error.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
