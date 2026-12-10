@@ -1913,9 +1913,10 @@ fn legacy_owner_takeover_accepts_1_5_1_and_enforces_version_and_missing_journal_
         assert_eq!(rig.read_job().state, "succeeded");
     }
 
-    // 2. Compiled non-1.5.x (None -> 1.4.1), 1.6.0, and mismatched 1.5.0 fail closed against a 1.5.1 journal.
+    // 2. Non-1.5.x (1.4.1, 1.6.0) and mismatched 1.5.0 fail closed against a 1.5.1 journal.
+    // Versions are explicit so the test holds for any compiled crate version.
     for (label, hook_ver) in [
-        ("compiled-1.4.1", None),
+        ("non-1.5-1.4.1", Some("1.4.1".to_owned())),
         ("non-1.5-1.6.0", Some("1.6.0".to_owned())),
         ("mismatch-1.5.0", Some("1.5.0".to_owned())),
     ] {

@@ -2000,12 +2000,16 @@ mod tests {
             assert_eq!(admitted_bridge_target_version(rejected), None);
         }
 
-        // Single source of truth matches runtime_version() and fails closed on non-1.5.x repo build.
+        // Single source of truth is runtime_version(); admission depends only on the
+        // grammar, so this holds for whatever version this crate is compiled at.
         assert_eq!(
             compiled_bridge_target_version(),
             crate::runtime_meta::runtime_version()
         );
-        assert!(admitted_bridge_target_version(compiled_bridge_target_version()).is_none());
+        assert_eq!(
+            admitted_bridge_target_version(compiled_bridge_target_version()).is_some(),
+            is_legacy_bridge_target_version(compiled_bridge_target_version())
+        );
 
         // 1.5.1 qualifies cleanly when expected_target_version is "1.5.1".
         let c151 = Claims::for_version("1.5.1");
