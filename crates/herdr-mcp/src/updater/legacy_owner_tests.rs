@@ -595,6 +595,7 @@ impl OwnerRig {
 
 impl Drop for OwnerRig {
     fn drop(&mut self) {
+        crate::state_store::unbind_bridge_business_store_for_test(&self.config);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -1722,12 +1723,43 @@ fn legacy_owner_business_store_open_binds_proven_identity_no_create_no_migrate()
             panic!("substitute must be refused");
         };
         assert!(err.contains("store_identity_mismatch"), "{err}");
+        // Spelling aliases resolve to the same directory identity (APFS is
+        // case-insensitive by default) and must not reach the substitute.
+        assert!(StateStore::open(rig.config.join("STATE.db")).is_err());
+        assert!(StateStore::open_in_dir(&rig.config, "STATE").is_err());
+        let dotdot = rig.config.join("..").join(rig.config.file_name().unwrap());
+        assert!(StateStore::open_in_dir(&dotdot, "state").is_err());
+        assert!(
+            StateStore::open_in_dir(&rig.config, "other").is_err(),
+            "the bound dir hosts only the business store"
+        );
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().len(),
+            0,
+            "substitute never migrated"
+        );
+
         fs::remove_file(&db_path).unwrap();
         assert!(StateStore::open(&db_path).is_err());
         assert!(
             !db_path.exists(),
             "a bound store must never be recreated by path"
         );
+
+        // A moved-away business dir reached through a `..` or case alias is
+        // never recreated with a fresh store.
+        let moved = rig.root.join("moved-config");
+        fs::rename(&rig.config, &moved).unwrap();
+        let name = rig.config.file_name().unwrap().to_str().unwrap();
+        let parent = rig.config.parent().unwrap();
+        let alias = parent.join("does-not-exist").join("..").join(name);
+        assert!(StateStore::open_in_dir(&alias, "state").is_err());
+        assert!(StateStore::open(parent.join(name.to_uppercase()).join("state.db")).is_err());
+        assert!(
+            !rig.config.exists(),
+            "a bound business dir must never be recreated"
+        );
+        fs::rename(&moved, &rig.config).unwrap();
     }
 }
 

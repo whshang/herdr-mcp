@@ -4317,12 +4317,8 @@ pub(crate) fn takeover_bridge_owner_before_business(
         && journal.confirmed_owner_vnode_dev == Some(owner_vnode.device)
         && journal.confirmed_owner_vnode_ino == Some(owner_vnode.inode)
     {
-        return Ok(Some(AdmittedBridgeOwnerTakeover {
-            paths: paths.clone(),
-            confirmed_journal: journal,
-            owner_lifetime,
-            owner_vnode,
-        }));
+        return admit_and_bind_bridge_owner(paths, state_dir, journal, owner_lifetime, owner_vnode)
+            .map(Some);
     }
 
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)
@@ -4383,11 +4379,30 @@ pub(crate) fn takeover_bridge_owner_before_business(
         );
     }
 
+    admit_and_bind_bridge_owner(
+        paths,
+        state_dir,
+        confirmed_journal,
+        recheck_lifetime,
+        recheck_vnode,
+    )
+    .map(Some)
+}
+
+/// Every admitted takeover registers its proven business store before any
+/// writer can start, whichever branch admitted it.
+fn admit_and_bind_bridge_owner(
+    paths: &RuntimePaths,
+    state_dir: &Path,
+    confirmed_journal: BridgeProgramTxJournal,
+    owner_lifetime: LifetimeId,
+    owner_vnode: VnodeId,
+) -> Result<AdmittedBridgeOwnerTakeover, String> {
     let takeover = AdmittedBridgeOwnerTakeover {
         paths: paths.clone(),
         confirmed_journal,
-        owner_lifetime: recheck_lifetime,
-        owner_vnode: recheck_vnode,
+        owner_lifetime,
+        owner_vnode,
     };
     crate::state_store::bind_bridge_business_store(
         state_dir,
@@ -4395,7 +4410,7 @@ pub(crate) fn takeover_bridge_owner_before_business(
         takeover.expected_store_identity(),
     )
     .map_err(|error| format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}"))?;
-    Ok(Some(takeover))
+    Ok(takeover)
 }
 
 fn verify_loopback_health_once(bound_port: u16) -> Result<(), String> {
