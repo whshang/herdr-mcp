@@ -1122,7 +1122,7 @@ pub(crate) fn bootstrap_gui_worker_plist(
 pub(crate) fn bootout_gui_worker_label(label: &str) -> Result<(), String> {
     let target = format!("{}/{label}", gui_domain_target());
     let mut command = Command::new("launchctl");
-    command.args(["bootout", &target]);
+    command.args(["bootout", &target]).env("LC_ALL", "C");
     let output =
         crate::child_process::run_bounded_output(&mut command, Duration::from_secs(5), 16 * 1024)
             .map_err(|error| format!("cannot bootout one-shot GUI worker {label}: {error}"))?
@@ -1130,7 +1130,21 @@ pub(crate) fn bootout_gui_worker_label(label: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        )
+        .trim()
+        .to_owned();
+        if detail.is_empty() {
+            Err(format!(
+                "launchctl bootout {target} exited with {}",
+                output.status
+            ))
+        } else {
+            Err(detail)
+        }
     }
 }
 
