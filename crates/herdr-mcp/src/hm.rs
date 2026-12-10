@@ -10099,6 +10099,11 @@ pub(crate) mod tests {
             temp_socket_dir,
         };
 
+        // `hm` reads reach the router's label projection, which opens the
+        // default state store from process env and accepts no state-dir
+        // override; hold the env lock for the whole body.
+        let _env_guard = crate::test_env::lock_unless_owned();
+
         let root = temp_socket_dir("h11-ok");
         let sock_path = root.join("core.sock");
         let sock_str = sock_path.to_string_lossy().into_owned();
@@ -10376,6 +10381,11 @@ pub(crate) mod tests {
             FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
             temp_socket_dir,
         };
+
+        // `hm` reads reach the router's label projection, which opens the
+        // default state store from process env and accepts no state-dir
+        // override; hold the env lock for the whole body.
+        let _env_guard = crate::test_env::lock_unless_owned();
 
         let root = temp_socket_dir("h11-fail");
         let sock_path = root.join("core.sock");
@@ -10958,6 +10968,11 @@ for cmd in cmds:
         use std::collections::BTreeMap;
         use std::os::unix::net::UnixListener;
 
+        // `hm` reads reach the router's label projection, which opens the
+        // default state store from process env and accepts no state-dir
+        // override; hold the env lock for the whole body.
+        let _env_guard = crate::test_env::lock_unless_owned();
+
         let root = temp_socket_dir("h12-ok");
         let core_sock = root.join("core.sock");
         let tui_sock = root.join("tui.sock");
@@ -11390,6 +11405,11 @@ for cmd in cmds:
         };
         use fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
         use std::collections::BTreeMap;
+
+        // `hm` reads reach the router's label projection, which opens the
+        // default state store from process env and accepts no state-dir
+        // override; hold the env lock for the whole body.
+        let _env_guard = crate::test_env::lock_unless_owned();
 
         let root = temp_socket_dir("h12-fail");
         let core_sock = root.join("core.sock");

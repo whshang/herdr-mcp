@@ -7564,6 +7564,11 @@ mod tests {
         use crate::rex_terminal::mock::{CANNED_SCREEN, MockServer, full_behavior};
         use crate::tmux_terminal::resolve_tmux_binary;
 
+        // Both backends open the default state store from process env while
+        // answering, and this test starts the tmux server itself instead of
+        // through a fixture that would hold the lock.
+        let _env_guard = crate::test_env::lock_unless_owned();
+
         let Some(tmux_bin) = resolve_tmux_binary().ok() else {
             eprintln!("skip: no tmux binary");
             return;
@@ -7818,6 +7823,10 @@ mod tests {
         // into a failure summary while the rex endpoint still answers — in
         // both list and aggregate search.
         use crate::rex_terminal::mock::{MockServer, full_behavior};
+        // The rex read opens the default state store from process env; hold the
+        // lock for the whole body, including the tmux-only tail after the
+        // server is dropped.
+        let _env_guard = crate::test_env::lock_unless_owned();
         let server =
             MockServer::start(full_behavior(crate::rex_terminal::mock::CANNED_SCREEN)).await;
         let socket = server.socket_path.to_string_lossy().into_owned();
