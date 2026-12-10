@@ -1745,21 +1745,6 @@ fn legacy_owner_business_store_open_binds_proven_identity_no_create_no_migrate()
             !db_path.exists(),
             "a bound store must never be recreated by path"
         );
-
-        // A moved-away business dir reached through a `..` or case alias is
-        // never recreated with a fresh store.
-        let moved = rig.root.join("moved-config");
-        fs::rename(&rig.config, &moved).unwrap();
-        let name = rig.config.file_name().unwrap().to_str().unwrap();
-        let parent = rig.config.parent().unwrap();
-        let alias = parent.join("does-not-exist").join("..").join(name);
-        assert!(StateStore::open_in_dir(&alias, "state").is_err());
-        assert!(StateStore::open(parent.join(name.to_uppercase()).join("state.db")).is_err());
-        assert!(
-            !rig.config.exists(),
-            "a bound business dir must never be recreated"
-        );
-        fs::rename(&moved, &rig.config).unwrap();
     }
 }
 

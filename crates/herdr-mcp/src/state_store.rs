@@ -1021,7 +1021,8 @@ fn bridge_bound_stores()
     BOUND.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
-/// Record the takeover-proven identities of `state_dir` for this process.
+/// Record the takeover-proven identities of `state_dir` for this process. A
+/// second binding for the same dir must carry the same identities.
 #[cfg(target_os = "macos")]
 pub(crate) fn bind_bridge_business_store(
     state_dir: &Path,
@@ -1030,11 +1031,28 @@ pub(crate) fn bind_bridge_business_store(
 ) -> Result<(), String> {
     let canonical = std::fs::canonicalize(state_dir)
         .map_err(|error| format!("cannot canonicalize bound state dir: {error}"))?;
+    let mut bound = bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match bound.get(&canonical) {
+        Some(existing) if *existing != (dir_id, store_id) => {
+            Err("conflicting business store binding in this process".to_owned())
+        }
+        Some(_) => Ok(()),
+        None => {
+            bound.insert(canonical, (dir_id, store_id));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unbind_bridge_business_store_for_test(state_dir: &Path) {
+    let key = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
     bridge_bound_stores()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(canonical, (dir_id, store_id));
-    Ok(())
+        .remove(&key);
 }
 
 /// `(dev, ino)` of `path` following symlinks, if it exists.
@@ -1045,16 +1063,32 @@ fn object_identity(path: &Path) -> Option<(u64, u64)> {
     Some((metadata.dev(), metadata.ino()))
 }
 
-/// Decide a by-path open of `path` while a takeover binding exists. Identity,
-/// not spelling, decides: case variants, `..`, symlinks and hard links all
-/// resolve to the same `(dev, ino)`. Returns `None` when no binding governs the
-/// path, otherwise the bound open or a refusal; never creates or migrates.
 #[cfg(target_os = "macos")]
 fn bridge_governed_open(path: &Path) -> Option<Result<StateStore, String>> {
     let bound = bridge_bound_stores()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    governed_open_with(&bound, path)
+}
+
+/// Decide a by-path open of `path` against takeover bindings. Only object
+/// identity decides, never spelling, so case/Unicode variants, `..`, relative
+/// paths, symlinks, firmlinks and hard links all resolve the same way:
+/// - the target file is the proven store, or the target dir is the proven dir
+///   and the name is `state.db` (ASCII case-insensitive): bound open, which
+///   re-proves the dir at its canonical location and refuses if it moved;
+/// - any other name inside the proven dir: refused;
+/// - the proven dir is missing or replaced at its canonical location: every
+///   by-path open in this process is refused, since a new dir or store
+///   anywhere could be its substitute.
+///
+/// `None` means no binding governs the open. Never creates or migrates.
+#[cfg(target_os = "macos")]
+fn governed_open_with(
+    bound: &std::collections::BTreeMap<PathBuf, BridgeStoreBinding>,
+    path: &Path,
+) -> Option<Result<StateStore, String>> {
     if bound.is_empty() {
         return None;
     }
@@ -1063,92 +1097,30 @@ fn bridge_governed_open(path: &Path) -> Option<Result<StateStore, String>> {
             "bridge_owner_takeover_refused:store_identity_mismatch:{reason}"
         )))
     };
-    let target_dir = object_identity(
-        path.parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    );
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let target_dir = object_identity(parent);
     let target_file = object_identity(path);
-    for (bound_dir, (dir_id, store_id)) in bound {
-        // Once the proven business dir is gone or replaced, its identity can no
-        // longer be compared, so any path that resolves to its location (case
-        // and `..` spellings included) is refused rather than recreated.
-        if object_identity(&bound_dir) != Some(dir_id) {
-            let lands_on_bound_dir = path
-                .parent()
-                .and_then(resolve_dir_location)
-                .is_some_and(|dir| same_location(&dir, &bound_dir));
-            if lands_on_bound_dir {
-                return refuse("bound business state dir is missing or replaced");
-            }
-            continue;
-        }
-        if target_file == Some(store_id) {
-            return Some(open_bridge_bound(&bound_dir, (dir_id, store_id)));
+    for (bound_dir, &(dir_id, store_id)) in bound {
+        let is_business_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("state.db"));
+        if target_file == Some(store_id) || (target_dir == Some(dir_id) && is_business_name) {
+            return Some(open_bridge_bound(bound_dir, (dir_id, store_id)));
         }
         if target_dir == Some(dir_id) {
-            let is_business_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("state.db"));
-            return if is_business_name {
-                Some(open_bridge_bound(&bound_dir, (dir_id, store_id)))
-            } else {
-                refuse("bound business state dir hosts only the business store")
-            };
+            return refuse("bound business state dir hosts only the business store");
+        }
+    }
+    for (bound_dir, &(dir_id, _)) in bound {
+        if object_identity(bound_dir) != Some(dir_id) {
+            return refuse("bound business state dir is missing or replaced");
         }
     }
     None
-}
-
-/// Where `dir` would be created: the canonical nearest existing ancestor with
-/// the remaining components applied lexically (missing components cannot be
-/// symlinks, so this is what `create_dir_all` produces).
-#[cfg(target_os = "macos")]
-fn resolve_dir_location(dir: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut existing = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let mut rest = Vec::new();
-    let base = loop {
-        if let Ok(canonical) = std::fs::canonicalize(existing) {
-            break canonical;
-        }
-        rest.push(existing.components().next_back()?);
-        existing = existing
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-    };
-    let mut resolved = base;
-    for component in rest.into_iter().rev() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => resolved.push(name),
-            _ => {}
-        }
-    }
-    Some(resolved)
-}
-
-/// APFS default volumes compare names case-insensitively.
-#[cfg(target_os = "macos")]
-fn same_location(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-}
-
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn unbind_bridge_business_store_for_test(state_dir: &Path) {
-    let key = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
-    bridge_bound_stores()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&key);
 }
 
 #[cfg(target_os = "macos")]
@@ -18691,5 +18663,88 @@ mod tests {
         assert!(!dir.join("state.db-shm").exists());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod bridge_binding_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    fn ids(path: &Path) -> (u64, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// Uses a local binding map, never the process registry, so moving the
+    /// bound dir cannot disturb stores opened by concurrent tests.
+    #[test]
+    fn bridge_binding_is_decided_by_identity_not_spelling() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-binding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("statecfg");
+        drop(StateStore::open_in_dir(&dir, "state").unwrap());
+        let mut bound = BTreeMap::new();
+        bound.insert(dir.clone(), (ids(&dir), ids(&dir.join("state.db"))));
+        let open = |path: PathBuf| governed_open_with(&bound, &path);
+
+        // Unrelated stores elsewhere stay ungoverned while the bound dir is intact.
+        assert!(open(root.join("other").join("state.db")).is_none());
+        // Spelling aliases of the intact dir resolve to the same identity.
+        assert!(matches!(open(dir.join("STATE.db")), Some(Ok(_))));
+        assert!(matches!(
+            open(root.join(".").join("statecfg").join("state.db")),
+            Some(Ok(_))
+        ));
+        let firmlink = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
+        if object_identity(&firmlink) == Some(ids(&dir)) {
+            assert!(matches!(open(firmlink.join("state.db")), Some(Ok(_))));
+        }
+        assert!(matches!(open(dir.join("other.db")), Some(Err(_))));
+
+        // Moved away: the same dir object refuses (bound open re-proves the
+        // canonical location), and so does every other spelling or location.
+        let moved = root.join("moved-away");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::remove_file(moved.join("state.db")).unwrap();
+        assert!(matches!(open(moved.join("state.db")), Some(Err(_))));
+        assert!(matches!(
+            open(root.join("\u{17f}tatecfg").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("STATECFG").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("anything").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(
+            !moved.join("state.db").exists(),
+            "never recreated in the moved dir"
+        );
+        assert!(!dir.exists(), "never recreated at the bound location");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_binding_refuses_conflicting_rebind() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The real dir identity keeps the registry consistent for concurrent
+        // tests; only the store identity differs between the two bindings.
+        let dir_id = ids(&root);
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        unbind_bridge_business_store_for_test(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
