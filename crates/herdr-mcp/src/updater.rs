@@ -32,7 +32,6 @@ use std::env;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Write;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::{Path, PathBuf};
