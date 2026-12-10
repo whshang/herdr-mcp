@@ -5602,7 +5602,7 @@ mod tests {
         let before_plist = fs::read(&env.paths.plist).unwrap();
         let before_current = current_target(&env.paths).unwrap();
         let before_pid = env.ops.service_pid(&env.paths.service_label);
-        assert!(migrate::should_pause_for_first_app_grant(false, true));
+        assert!(migrate::should_pause_for_first_app_grant(false, || Ok(true)).unwrap());
 
         let first = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
         assert_eq!(
@@ -5654,7 +5654,7 @@ mod tests {
         let before_plist = fs::read(&env.paths.plist).unwrap();
         let before_current = current_target(&env.paths).unwrap();
         let before_pid = env.ops.service_pid(&env.paths.service_label);
-        assert!(migrate::should_pause_for_first_app_grant(false, true));
+        assert!(migrate::should_pause_for_first_app_grant(false, || Ok(true)).unwrap());
 
         let first = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
         assert_eq!(
@@ -5688,8 +5688,13 @@ mod tests {
             ServiceLayout::SplitCandidateV1,
         );
         let before = fs::read(&env.paths.plist).unwrap();
-        assert!(!migrate::should_pause_for_first_app_grant(false, false));
-        assert!(!migrate::should_pause_for_first_app_grant(true, false));
+        assert!(!migrate::should_pause_for_first_app_grant(false, || Ok(false)).unwrap());
+        assert!(
+            !migrate::should_pause_for_first_app_grant(true, || Err(
+                "malformed retired record".to_owned()
+            ))
+            .unwrap()
+        );
         assert_eq!(fs::read(&env.paths.plist).unwrap(), before);
         assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
     }

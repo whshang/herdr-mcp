@@ -964,9 +964,12 @@ fn pause_for_first_app_grant() -> Result<ExitCode, String> {
 
 pub(super) fn should_pause_for_first_app_grant(
     use_app_bundle: bool,
-    confirmed_bridge_generation: bool,
-) -> bool {
-    !use_app_bundle && confirmed_bridge_generation
+    confirmed_bridge_generation: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if use_app_bundle {
+        return Ok(false);
+    }
+    confirmed_bridge_generation()
 }
 
 pub(super) fn execute_host_migration(
@@ -1017,10 +1020,9 @@ pub(super) fn execute_host_migration(
         .config_dir
         .join("local-signing-identity.json")
         .exists();
-    if should_pause_for_first_app_grant(
-        use_app_bundle,
-        crate::updater::is_confirmed_bridge_generation(&paths.config_dir)?,
-    ) {
+    if should_pause_for_first_app_grant(use_app_bundle, || {
+        crate::updater::is_confirmed_bridge_generation(&paths.config_dir)
+    })? {
         return pause_for_first_app_grant();
     }
     let mut staged_app = if use_app_bundle {
