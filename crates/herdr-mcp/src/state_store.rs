@@ -1022,7 +1022,8 @@ fn bridge_bound_stores()
 }
 
 /// Record the takeover-proven identities of `state_dir` for this process. A
-/// second binding for the same dir must carry the same identities.
+/// second binding of the same dir object, under any spelling (firmlinks give
+/// one dir several canonical paths), must carry the same identities.
 #[cfg(target_os = "macos")]
 pub(crate) fn bind_bridge_business_store(
     state_dir: &Path,
@@ -1034,16 +1035,21 @@ pub(crate) fn bind_bridge_business_store(
     let mut bound = bridge_bound_stores()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match bound.get(&canonical) {
-        Some(existing) if *existing != (dir_id, store_id) => {
-            Err("conflicting business store binding in this process".to_owned())
-        }
-        Some(_) => Ok(()),
-        None => {
-            bound.insert(canonical, (dir_id, store_id));
-            Ok(())
-        }
+    let same_object = bound
+        .iter()
+        .filter(|(key, binding)| **key == canonical || binding.0 == dir_id)
+        .map(|(_, binding)| *binding)
+        .collect::<Vec<_>>();
+    if same_object
+        .iter()
+        .any(|binding| *binding != (dir_id, store_id))
+    {
+        return Err("conflicting business store binding in this process".to_owned());
     }
+    if same_object.is_empty() {
+        bound.insert(canonical, (dir_id, store_id));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -18744,6 +18750,16 @@ mod bridge_binding_tests {
         bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
         bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
         assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        // Another spelling of the same dir object (a firmlink when available,
+        // otherwise any path carrying the same dir identity) is the same binding.
+        let firmlink = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        let alias = if object_identity(&firmlink) == Some(dir_id) {
+            firmlink
+        } else {
+            std::env::temp_dir()
+        };
+        assert!(bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
         unbind_bridge_business_store_for_test(&root);
         let _ = std::fs::remove_dir_all(&root);
     }
