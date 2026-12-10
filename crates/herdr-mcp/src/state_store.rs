@@ -1004,6 +1004,174 @@ fn run_first_open_schema_chain(conn: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Business stores proven by a bridge owner takeover in this process, keyed by
+/// canonical state dir: `(dir identity, state.db identity)`. Once bound, every
+/// by-path open in this process is decided by `bridge_governed_open`, so no
+/// later writer (exec registry, compactor, or any future one) can create or
+/// migrate a substituted business store.
+#[cfg(target_os = "macos")]
+type BridgeStoreBinding = ((u64, u64), (u64, u64));
+
+#[cfg(target_os = "macos")]
+fn bridge_bound_stores()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, BridgeStoreBinding>> {
+    static BOUND: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, BridgeStoreBinding>>,
+    > = std::sync::OnceLock::new();
+    BOUND.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Record the takeover-proven identities of `state_dir` for this process. A
+/// second binding of the same dir object, under any spelling (firmlinks give
+/// one dir several canonical paths), must carry the same identities.
+#[cfg(target_os = "macos")]
+pub(crate) fn bind_bridge_business_store(
+    state_dir: &Path,
+    dir_id: (u64, u64),
+    store_id: (u64, u64),
+) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(state_dir)
+        .map_err(|error| format!("cannot canonicalize bound state dir: {error}"))?;
+    if object_identity(&canonical) != Some(dir_id) {
+        return Err("bound state dir is not the proven dir object".to_owned());
+    }
+    let mut bound = bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let same_object = bound
+        .iter()
+        .filter(|(key, binding)| **key == canonical || binding.0 == dir_id)
+        .map(|(_, binding)| *binding)
+        .collect::<Vec<_>>();
+    if same_object
+        .iter()
+        .any(|binding| *binding != (dir_id, store_id))
+    {
+        return Err("conflicting business store binding in this process".to_owned());
+    }
+    if same_object.is_empty() {
+        bound.insert(canonical, (dir_id, store_id));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unbind_bridge_business_store_for_test(state_dir: &Path) {
+    let key = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+}
+
+/// `(dev, ino)` of `path` following symlinks, if it exists.
+#[cfg(target_os = "macos")]
+fn object_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// The directory `create_dir_all(dir)` would end in when `dir` does not resolve
+/// yet: the canonical nearest existing ancestor with the remaining components
+/// applied in order. Missing components cannot be symlinks, so `missing/..`
+/// collapses exactly as the kernel will once `missing` is created. The caller
+/// still decides by the identity of the resulting dir, never by its spelling.
+#[cfg(target_os = "macos")]
+fn dir_after_create(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut existing = dir;
+    let mut remainder = Vec::new();
+    let base = loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            break canonical;
+        }
+        remainder.push(existing.components().next_back()?);
+        existing = existing
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    };
+    let mut resolved = base;
+    for component in remainder.into_iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    Some(resolved)
+}
+
+#[cfg(target_os = "macos")]
+fn bridge_governed_open(path: &Path) -> Option<Result<StateStore, String>> {
+    let bound = bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    governed_open_with(&bound, path)
+}
+
+/// Decide a by-path open of `path` against takeover bindings. Only object
+/// identity decides, never spelling, so case/Unicode variants, `..`, relative
+/// paths, symlinks, firmlinks and hard links all resolve the same way:
+/// - the target file is the proven store, or the target dir is the proven dir
+///   and the name is `state.db` (ASCII case-insensitive): bound open, which
+///   re-proves the dir at its canonical location and refuses if it moved;
+/// - any other name inside the proven dir: refused;
+/// - the proven dir is missing or replaced at its canonical location: every
+///   by-path open in this process is refused, since a new dir or store
+///   anywhere could be its substitute.
+///
+/// `None` means no binding governs the open. Never creates or migrates.
+#[cfg(target_os = "macos")]
+fn governed_open_with(
+    bound: &std::collections::BTreeMap<PathBuf, BridgeStoreBinding>,
+    path: &Path,
+) -> Option<Result<StateStore, String>> {
+    if bound.is_empty() {
+        return None;
+    }
+    let refuse = |reason: &str| {
+        Some(Err(format!(
+            "bridge_owner_takeover_refused:store_identity_mismatch:{reason}"
+        )))
+    };
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let target_dir = object_identity(parent)
+        .or_else(|| dir_after_create(parent).and_then(|dir| object_identity(&dir)));
+    let target_file = object_identity(path);
+    for (bound_dir, &(dir_id, store_id)) in bound {
+        let is_business_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("state.db"));
+        if target_file == Some(store_id) || (target_dir == Some(dir_id) && is_business_name) {
+            return Some(open_bridge_bound(bound_dir, (dir_id, store_id)));
+        }
+        if target_dir == Some(dir_id) {
+            return refuse("bound business state dir hosts only the business store");
+        }
+    }
+    for (bound_dir, &(dir_id, _)) in bound {
+        if object_identity(bound_dir) != Some(dir_id) {
+            return refuse("bound business state dir is missing or replaced");
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn open_bridge_bound(dir: &Path, binding: BridgeStoreBinding) -> Result<StateStore, String> {
+    StateStore::open_existing_bound(dir, binding.0, binding.1)
+        .map_err(|error| format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}"))
+}
+
 impl StateStore {
     /// Open (creating and migrating as needed) a database at `path`.
     ///
@@ -1026,6 +1194,10 @@ impl StateStore {
             });
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(governed) = bridge_governed_open(path) {
+            return governed;
+        }
         ensure_parent_dirs(path)?;
         prepare_db_file(path)?;
         let mut conn = open_connection(Some(path))?;
@@ -1125,11 +1297,15 @@ impl StateStore {
     pub fn open_in_dir(state_dir: impl AsRef<Path>, db_name: &str) -> Result<Self, String> {
         let dir = state_dir.as_ref();
         reject_symlink(dir, "state dir")?;
+        let file_name = db_file_name(db_name)?;
+        #[cfg(target_os = "macos")]
+        if let Some(governed) = bridge_governed_open(&dir.join(&file_name)) {
+            return governed;
+        }
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create state dir {}: {error}", dir.display()))?;
         #[cfg(unix)]
         secure_dir(dir)?;
-        let file_name = db_file_name(db_name)?;
         let path = dir.join(file_name);
         prepare_db_file(&path)?;
         let mut conn = open_connection(Some(&path))?;
@@ -1140,6 +1316,117 @@ impl StateStore {
             path: Some(path),
             conn,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _temp_snapshot: None,
+            unregistered_source_turns: Vec::new(),
+            request_ledger: crate::request_ledger::RequestLedger::default(),
+            durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
+        })
+    }
+
+    /// Open an existing `state.db` bound to the exact `(dev, ino)` directory and
+    /// file identities proven by bridge takeover admission. Refuses missing
+    /// files, symlinks, mismatched identities, or non-current schemas without
+    /// creating a file or running first-open migrations on a foreign object.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_existing_bound(
+        state_dir: &Path,
+        expected_dir_id: (u64, u64),
+        expected_store_id: (u64, u64),
+    ) -> Result<Self, String> {
+        use rusqlite::{OpenFlags, config::DbConfig};
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, statat};
+
+        reject_symlink(state_dir, "state dir")?;
+        let canonical = std::fs::canonicalize(state_dir).map_err(|error| {
+            format!(
+                "cannot canonicalize state dir {}: {error}",
+                state_dir.display()
+            )
+        })?;
+        if canonical != state_dir {
+            return Err(format!(
+                "state dir {} is not canonical",
+                state_dir.display()
+            ));
+        }
+        let dir_fd = open(
+            state_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("cannot pin state dir {}: {error}", state_dir.display()))?;
+        let verify_dir_and_db = || -> Result<(), String> {
+            let dir_stat =
+                fstat(&dir_fd).map_err(|error| format!("cannot stat pinned state dir: {error}"))?;
+            if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+                || (dir_stat.st_dev as u64, dir_stat.st_ino) != expected_dir_id
+            {
+                return Err("state directory identity mismatch".to_owned());
+            }
+            let db_stat = statat(&dir_fd, "state.db", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| format!("cannot inspect bound state store: {error}"))?;
+            if FileType::from_raw_mode(db_stat.st_mode) != FileType::RegularFile
+                || (db_stat.st_dev as u64, db_stat.st_ino) != expected_store_id
+            {
+                return Err("state store object identity mismatch".to_owned());
+            }
+            Ok(())
+        };
+        verify_dir_and_db()?;
+
+        let path = state_dir.join("state.db");
+        let mut conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open bound state store {}: {error}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+            .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)
+            .map_err(|error| format!("cannot enable foreign_keys: {error}"))?;
+        verify_dir_and_db()?;
+
+        let version = schema::i64_schema_version(&conn)?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "bound state store schema version {version} does not match expected {SCHEMA_VERSION}"
+            ));
+        }
+
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|error| format!("cannot read bound state store journal_mode: {error}"))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+            loop {
+                match conn.pragma_update(None, "journal_mode", "WAL") {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let locked = matches!(
+                            error,
+                            rusqlite::Error::SqliteFailure(
+                                rusqlite::ffi::Error {
+                                    code: rusqlite::ErrorCode::DatabaseBusy,
+                                    ..
+                                },
+                                _
+                            )
+                        );
+                        if !locked || std::time::Instant::now() >= deadline {
+                            return Err(format!("cannot enable WAL on bound store: {error}"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        run_first_open_schema_chain(&mut conn)?;
+        verify_dir_and_db()?;
+
+        Ok(Self {
+            path: Some(path),
+            conn,
             _temp_snapshot: None,
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
@@ -10196,6 +10483,127 @@ impl StateStore {
         Ok(())
     }
 
+    /// Record a bridge owner takeover generation transition at most once per
+    /// `trigger` (which encodes the `job_id`), and always prove live store
+    /// read/write health inside an IMMEDIATE transaction. On retries for the
+    /// same job, avoids appending duplicate user-visible `service_events` rows
+    /// by running an ephemeral probe row in `meta`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn verify_and_record_bridge_generation_transition_once(
+        &mut self,
+        transition: &GenerationTransitionRecord,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin bridge store rw transaction: {error}"))?;
+        let already_recorded = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT detail FROM service_events
+                     WHERE action = 'generation_transition'
+                       AND outcome = 'committed'
+                       AND generation_id IS ?1
+                     ORDER BY event_id DESC",
+                )
+                .map_err(|error| format!("cannot query generation transitions: {error}"))?;
+            let mut rows = stmt
+                .query(params![transition.new_generation.as_deref()])
+                .map_err(|error| format!("cannot iterate generation transitions: {error}"))?;
+            let mut found = false;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| format!("cannot read generation transition row: {error}"))?
+            {
+                let detail: String = row.get(0).map_err(|error| {
+                    format!("cannot decode generation transition detail: {error}")
+                })?;
+                if let Ok(existing) = serde_json::from_str::<GenerationTransitionRecord>(&detail)
+                    && existing.trigger == transition.trigger
+                    && existing.previous_generation == transition.previous_generation
+                    && existing.new_generation == transition.new_generation
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if already_recorded {
+            let probe_value = format!("{}:{}", transition.trigger, transition.timestamp_ms);
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('bridge_owner_rw_probe', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![&probe_value],
+            )
+            .map_err(|error| format!("cannot write business store rw probe: {error}"))?;
+            let readback: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'bridge_owner_rw_probe'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read back business store rw probe: {error}"))?;
+            if readback.as_deref() != Some(probe_value.as_str()) {
+                return Err("business state store rw probe readback mismatch".to_owned());
+            }
+            tx.execute("DELETE FROM meta WHERE key = 'bridge_owner_rw_probe'", [])
+                .map_err(|error| format!("cannot clean up business store rw probe: {error}"))?;
+        } else {
+            let prior_ts = tx
+                .query_row(
+                    "SELECT at FROM service_events
+                     WHERE action = 'generation_transition' AND outcome = 'committed'
+                     ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read latest generation transition ts: {error}"))?
+                .unwrap_or(0);
+            let final_transition = GenerationTransitionRecord {
+                timestamp_ms: transition.timestamp_ms.max(prior_ts.saturating_add(1)),
+                ..transition.clone()
+            };
+            let detail = serde_json::to_string(&final_transition)
+                .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+            if detail.len() > 512 {
+                return Err("generation transition detail exceeds service event bound".to_owned());
+            }
+            tx.execute(
+                "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+                 VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+                params![
+                    final_transition.new_generation.as_deref(),
+                    final_transition.timestamp_ms,
+                    &detail
+                ],
+            )
+            .map_err(|error| format!("cannot record generation transition: {error}"))?;
+            let readback_detail: String = tx
+                .query_row(
+                    "SELECT detail FROM service_events
+                     WHERE action = 'generation_transition' AND outcome = 'committed'
+                     ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("cannot read back generation transition: {error}"))?;
+            let readback: GenerationTransitionRecord = serde_json::from_str(&readback_detail)
+                .map_err(|error| {
+                    format!("cannot decode readback generation transition: {error}")
+                })?;
+            if readback != final_transition {
+                return Err("business state store readback verification failed".to_owned());
+            }
+        }
+
+        tx.commit()
+            .map_err(|error| format!("cannot commit bridge store rw verification: {error}"))
+    }
+
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn prepare_service_rollback(&self, record: &ServiceRollbackRecord) -> Result<(), String> {
         self.conn
@@ -18298,5 +18706,112 @@ mod tests {
         assert!(!dir.join("state.db-shm").exists());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod bridge_binding_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    fn ids(path: &Path) -> (u64, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// Uses a local binding map, never the process registry, so moving the
+    /// bound dir cannot disturb stores opened by concurrent tests.
+    #[test]
+    fn bridge_binding_is_decided_by_identity_not_spelling() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-binding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("statecfg");
+        drop(StateStore::open_in_dir(&dir, "state").unwrap());
+        let mut bound = BTreeMap::new();
+        bound.insert(dir.clone(), (ids(&dir), ids(&dir.join("state.db"))));
+        let open = |path: PathBuf| governed_open_with(&bound, &path);
+
+        // Unrelated stores elsewhere stay ungoverned while the bound dir is intact.
+        assert!(open(root.join("other").join("state.db")).is_none());
+        // Spelling aliases of the intact dir resolve to the same identity.
+        assert!(matches!(open(dir.join("STATE.db")), Some(Ok(_))));
+        assert!(matches!(
+            open(root.join(".").join("statecfg").join("state.db")),
+            Some(Ok(_))
+        ));
+        let firmlink = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
+        if object_identity(&firmlink) == Some(ids(&dir)) {
+            assert!(matches!(open(firmlink.join("state.db")), Some(Ok(_))));
+        }
+        assert!(matches!(open(dir.join("other.db")), Some(Err(_))));
+        // A missing intermediate followed by `..` lands in the bound dir once
+        // the open creates it, so it is governed before anything is created.
+        let detour = dir.join("missing").join("..").join("state.db");
+        assert!(matches!(open(detour), Some(Ok(_))));
+        assert!(!dir.join("missing").exists(), "governance creates nothing");
+        assert!(matches!(
+            open(dir.join("missing").join("..").join("other.db")),
+            Some(Err(_))
+        ));
+
+        // Moved away: the same dir object refuses (bound open re-proves the
+        // canonical location), and so does every other spelling or location.
+        let moved = root.join("moved-away");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::remove_file(moved.join("state.db")).unwrap();
+        assert!(matches!(open(moved.join("state.db")), Some(Err(_))));
+        assert!(matches!(
+            open(root.join("\u{17f}tatecfg").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("STATECFG").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("anything").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(
+            !moved.join("state.db").exists(),
+            "never recreated in the moved dir"
+        );
+        assert!(!dir.exists(), "never recreated at the bound location");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_binding_refuses_conflicting_rebind() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The real dir identity keeps the registry consistent for concurrent
+        // tests; only the store identity differs between the two bindings.
+        let dir_id = ids(&root);
+        assert!(
+            bind_bridge_business_store(&root, (dir_id.0, dir_id.1 ^ 1), (dir_id.0, u64::MAX))
+                .is_err(),
+            "a binding must name the dir object it is registered for"
+        );
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        // Another spelling of the same dir object (a firmlink when available,
+        // otherwise any path carrying the same dir identity) is the same binding.
+        let firmlink = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        let alias = if object_identity(&firmlink) == Some(dir_id) {
+            firmlink
+        } else {
+            std::env::temp_dir()
+        };
+        assert!(bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        unbind_bridge_business_store_for_test(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

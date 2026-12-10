@@ -1032,6 +1032,7 @@ pub(super) mod joined {
                 WorkerCase::MissingAttestation => {
                     let unrelated = include_bytes!("../../testdata/github-attestation-alpha3.json");
                     verify_claimed(
+                        "1.5.0",
                         Envelope {
                             bytes: &self.source_manifest,
                             manifest_attestation: b"",
@@ -1050,6 +1051,7 @@ pub(super) mod joined {
                     )
                 }
                 _ => verify_after_sigstore_for_test(
+                    "1.5.0",
                     &self.source_manifest,
                     &self.target_manifest,
                     &self.qualification,
@@ -1603,6 +1605,7 @@ pub(super) mod joined {
                 generation: &self.gen_a,
             };
             let verified = verify_after_sigstore_for_test(
+                "1.5.0",
                 &self.source_manifest,
                 &self.target_manifest,
                 &self.qualification,
@@ -1936,7 +1939,7 @@ pub(super) mod joined {
         )
         .unwrap();
         crate::updater::stop_before_worker_install_for_test();
-        let err = legacy_worker::with_verified_target_manifest(verified, || {
+        let err = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
             crate::run_public_argv(
                 ["update", "worker", "--job", &job_id].map(str::to_owned),
                 |_| Ok(()),
@@ -1976,7 +1979,7 @@ pub(super) mod joined {
             )
             .unwrap();
             let before_update = snapshot_dir_tree(&rig.config.join("update"));
-            let err = legacy_worker::with_verified_target_manifest(verified, || {
+            let err = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &job_id].map(str::to_owned),
                     |_| Ok(()),
@@ -2004,7 +2007,7 @@ pub(super) mod joined {
             .unwrap();
             let _held_lease =
                 crate::service_manager::ServiceMutationLease::acquire(&rig.config).unwrap();
-            let err = legacy_worker::with_verified_target_manifest(verified, || {
+            let err = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &job_id].map(str::to_owned),
                     |_| Ok(()),
@@ -2053,7 +2056,7 @@ pub(super) mod joined {
                 &target_sha,
             )
             .unwrap();
-            let err = legacy_worker::with_verified_target_manifest(verified, || {
+            let err = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &job_id].map(str::to_owned),
                     |_| Ok(()),
@@ -2082,6 +2085,7 @@ pub(super) mod joined {
         config: PathBuf,
         plist: PathBuf,
         plist_bytes: Vec<u8>,
+        target_version: String,
         gen_a: String,
         gen_b: String,
         source_bytes: Vec<u8>,
@@ -2104,7 +2108,12 @@ pub(super) mod joined {
 
     impl ProductionBridgeRig {
         fn new() -> Self {
-            Self::new_with_target_bytes(b"#!/bin/sh\necho 'herdr-mcp 1.5.0'\nexit 0\n".to_vec())
+            Self::new_for_version("1.5.0")
+        }
+
+        fn new_for_version(target_version: &str) -> Self {
+            let payload = format!("#!/bin/sh\necho 'herdr-mcp {target_version}'\nexit 0\n");
+            Self::new_with_target_bytes(target_version, payload.into_bytes())
         }
 
         fn new_probeable() -> Self {
@@ -2114,10 +2123,10 @@ pub(super) mod joined {
                 "#!/bin/sh\n[ \"$1\" = version ] || exit 41\nprintf '%s\\n' 'herdr-mcp 1.5.0' 'contract epoch {} / {} tools' 'contract hash {}' 'state schema {schema}'\n",
                 c.epoch, c.tool_count, c.hash
             );
-            Self::new_with_target_bytes(payload.into_bytes())
+            Self::new_with_target_bytes("1.5.0", payload.into_bytes())
         }
 
-        fn new_with_target_bytes(target_bytes: Vec<u8>) -> Self {
+        fn new_with_target_bytes(target_version: &str, target_bytes: Vec<u8>) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
                 "h3-prod-bridge-{}-{}",
@@ -2272,9 +2281,9 @@ pub(super) mod joined {
                 .unwrap()
                 .create_update_job(&crate::updater_store::UpdateJobRecord {
                     job_id: job_id.clone(),
-                    version: "1.5.0".into(),
+                    version: target_version.into(),
                     target: PLATFORM.into(),
-                    asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                    asset_name: format!("herdr-mcp-{target_version}-{PLATFORM}"),
                     sha256: target_sha,
                     binary_path: staged_bin.to_string_lossy().into_owned(),
                     state_schema_source: schema,
@@ -2292,6 +2301,7 @@ pub(super) mod joined {
                 config,
                 plist,
                 plist_bytes,
+                target_version: target_version.to_owned(),
                 gen_a,
                 gen_b,
                 source_bytes,
@@ -2314,7 +2324,12 @@ pub(super) mod joined {
             crate::updater::legacy_pair::VerifiedTargetManifest,
             legacy_worker::TestReleaseMaterial,
         ) {
-            build_test_release_material(&self.source_bytes, &self.target_bytes, override_layout)
+            build_test_release_material_for_version(
+                &self.target_version,
+                &self.source_bytes,
+                &self.target_bytes,
+                override_layout,
+            )
         }
 
         fn assert_untouched_sidecars(&self) {
@@ -2329,7 +2344,8 @@ pub(super) mod joined {
         }
     }
 
-    fn build_test_release_material(
+    fn build_test_release_material_for_version(
+        target_version: &str,
         source_bytes: &[u8],
         target_bytes: &[u8],
         override_layout: Option<&str>,
@@ -2340,7 +2356,7 @@ pub(super) mod joined {
         let source_sha = sha256_bytes(source_bytes);
         let target_sha = sha256_bytes(target_bytes);
         let s = test_manifest("1.4.1", STOCK_COMMIT, source_bytes);
-        let mut t = test_manifest("1.5.0", &"b".repeat(40), target_bytes);
+        let mut t = test_manifest(target_version, &"b".repeat(40), target_bytes);
         let q = json!({
             "profile": "stock-1.4.1-split-v1",
             "platform": PLATFORM,
@@ -2359,12 +2375,13 @@ pub(super) mod joined {
             "source_commit": STOCK_COMMIT,
             "source_sha256": source_sha,
             "target_sha256": target_sha,
-            "qualification_asset": crate::updater::legacy_pair::qualification_asset_name("1.5.0", PLATFORM),
+            "qualification_asset": crate::updater::legacy_pair::qualification_asset_name(target_version, PLATFORM),
             "qualification_sha256": sha256_bytes(&q_bytes)
         }]);
         let t_bytes = serde_json::to_vec(&t).unwrap();
+        let expected_tag = format!("v{target_version}");
         let verified =
-            verified_target_manifest_after_sigstore_for_test(&t_bytes, "v1.5.0", &target_sha)
+            verified_target_manifest_after_sigstore_for_test(&t_bytes, &expected_tag, &target_sha)
                 .unwrap();
         let material = legacy_worker::TestReleaseMaterial {
             source_manifest_bytes: serde_json::to_vec(&s).unwrap(),
@@ -2435,11 +2452,21 @@ pub(super) mod joined {
             .filter(|line| !line.is_empty())
             .map(PathBuf::from);
 
+        let target_version = std::env::var("HERDR_TEST_BRIDGE_TARGET_VERSION")
+            .unwrap_or_else(|_| "1.5.0".to_owned());
         if crash_mode == "run_public_worker" {
-            match crate::run_public_argv(
-                ["update", "worker", "--job", &job_id].map(str::to_owned),
-                |_| Ok(()),
-            ) {
+            let run = || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            };
+            let res = if target_version == "compiled" {
+                run()
+            } else {
+                legacy_worker::with_bridge_target_version(&target_version, run)
+            };
+            match res {
                 Ok(code) => std::process::exit(if code == ExitCode::from(75) { 75 } else { 0 }),
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "{error}");
@@ -2474,7 +2501,12 @@ pub(super) mod joined {
                 .join("herdr-mcp-candidate"),
         )
         .unwrap();
-        let (verified, material) = build_test_release_material(&source_bytes, &target_bytes, None);
+        let (verified, material) = build_test_release_material_for_version(
+            &target_version,
+            &source_bytes,
+            &target_bytes,
+            None,
+        );
         let cas_client = EdgeCasClient::new(
             Url::parse(&cas_origin).unwrap(),
             "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
@@ -2506,6 +2538,7 @@ pub(super) mod joined {
         let step_trace = Arc::new(Mutex::new(Vec::new()));
         let result = legacy_worker::with_declared_bridge_context(
             legacy_worker::DeclaredBridgeTestContext {
+                target_version,
                 target_manifest: verified,
                 owner_pid: Some(owner_pid),
                 owner_pid_under_lease: None,
@@ -2561,6 +2594,7 @@ pub(super) mod joined {
                 BRIDGE_CRASH_HELPER,
                 "--test-threads=1",
             ])
+            .env("HERDR_TEST_BRIDGE_TARGET_VERSION", &rig.target_version)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2609,6 +2643,7 @@ pub(super) mod joined {
                 "--nocapture",
                 "--test-threads=1",
             ])
+            .env("HERDR_TEST_BRIDGE_TARGET_VERSION", &rig.target_version)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2783,6 +2818,7 @@ pub(super) mod joined {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: None,
                     owner_pid_under_lease: None,
@@ -2822,6 +2858,7 @@ pub(super) mod joined {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -2860,6 +2897,7 @@ pub(super) mod joined {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -2916,6 +2954,7 @@ pub(super) mod joined {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -3098,6 +3137,7 @@ pub(super) mod joined {
             let trace_1 = Arc::new(Mutex::new(Vec::new()));
             let err_1 = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified_1,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -3138,6 +3178,7 @@ pub(super) mod joined {
             let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified_2,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -3186,12 +3227,16 @@ pub(super) mod joined {
                 &sha256_bytes(&rig.target_bytes),
             )
             .unwrap();
-            let err_3 = legacy_worker::with_verified_target_manifest(not_declared_manifest, || {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
-            })
+            let err_3 = legacy_worker::with_verified_target_manifest(
+                not_declared_manifest,
+                "1.5.0",
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
             .unwrap_err();
             assert_eq!(
                 err_3,
@@ -3264,6 +3309,7 @@ pub(super) mod joined {
             let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified_2,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -3361,6 +3407,7 @@ pub(super) mod joined {
             let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified_2,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -3403,12 +3450,16 @@ pub(super) mod joined {
                 &sha256_bytes(&rig.target_bytes),
             )
             .unwrap();
-            let err_3 = legacy_worker::with_verified_target_manifest(not_declared_manifest, || {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
-            })
+            let err_3 = legacy_worker::with_verified_target_manifest(
+                not_declared_manifest,
+                "1.5.0",
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
             .unwrap_err();
             assert_eq!(
                 err_3,
@@ -3459,6 +3510,7 @@ pub(super) mod joined {
             let trace_1 = Arc::new(Mutex::new(Vec::new()));
             let err_1 = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified_1,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -3492,6 +3544,7 @@ pub(super) mod joined {
             let (res_2, stdout_2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified_2,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -3558,6 +3611,7 @@ pub(super) mod joined {
             let trace = Arc::new(Mutex::new(Vec::new()));
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: Some(Some(other_owner_pid)),
@@ -3617,6 +3671,7 @@ pub(super) mod joined {
             let (verified, material) = rig.build_release_material(None);
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -3671,6 +3726,7 @@ pub(super) mod joined {
                 BRIDGE_CRASH_HELPER,
                 "--test-threads=1",
             ])
+            .env("HERDR_TEST_BRIDGE_TARGET_VERSION", &rig.target_version)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3803,6 +3859,7 @@ pub(super) mod joined {
         let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
             legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -3892,6 +3949,7 @@ pub(super) mod joined {
             let (verified_b, material_b) = rig.build_release_material(None);
             let err_b = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified_b,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -4025,6 +4083,7 @@ pub(super) mod joined {
             let (res_b, stdout_b) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified_b,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -4159,6 +4218,7 @@ pub(super) mod joined {
             let (res, _) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -4244,6 +4304,7 @@ pub(super) mod joined {
             let (res, _) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -4302,7 +4363,7 @@ pub(super) mod joined {
             &target_sha,
         )
         .unwrap();
-        let res = legacy_worker::with_verified_target_manifest(verified, || {
+        let res = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
             crate::run_public_argv(
                 ["update", "worker", "--job", &job_id].map(str::to_owned),
                 |_| Ok(()),
@@ -4356,13 +4417,14 @@ pub(super) mod joined {
         assert_eq!(status.code(), Some(75));
 
         let _held = crate::service_manager::ServiceMutationLease::acquire(&rig.config).unwrap();
-        let err_b = legacy_worker::with_verified_target_manifest(verified_not_declared, || {
-            crate::run_public_argv(
-                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
-        })
-        .unwrap_err();
+        let err_b =
+            legacy_worker::with_verified_target_manifest(verified_not_declared, "1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
         assert_eq!(
             err_b,
             "legacy_bridge_refused:uncertain_commit:program_already_chosen"
@@ -4431,7 +4493,7 @@ pub(super) mod joined {
             )
             .unwrap();
             crate::updater::stop_before_worker_install_for_test();
-            let err1 = legacy_worker::with_verified_target_manifest(verified, || {
+            let err1 = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &job_id].map(str::to_owned),
                     |_| Ok(()),
@@ -4484,7 +4546,7 @@ pub(super) mod joined {
                 .unwrap()
                 .unwrap();
             let _held = crate::service_manager::ServiceMutationLease::acquire(&rig.config).unwrap();
-            let err2 = legacy_worker::with_verified_target_manifest(verified, || {
+            let err2 = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
                 crate::run_public_argv(
                     ["update", "worker", "--job", &job_id].map(str::to_owned),
                     |_| Ok(()),
@@ -4548,6 +4610,7 @@ pub(super) mod joined {
             let mut store = UpdateStore::open(&paths).unwrap();
             let recovery = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -4611,8 +4674,10 @@ pub(super) mod joined {
                 .join(&rig.job_id)
                 .join("herdr-mcp-candidate");
             let mut store = UpdateStore::open(&paths).unwrap();
-            let err =
-                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            let err = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+            })
+            .unwrap_err();
             assert_eq!(
                 err,
                 "legacy_bridge_refused:uncertain_commit:program_already_chosen"
@@ -4640,8 +4705,10 @@ pub(super) mod joined {
                     job_after.updated_at + 1,
                 )
                 .unwrap();
-            let err_marker =
-                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            let err_marker = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+            })
+            .unwrap_err();
             assert_eq!(err_marker, "legacy_bridge_refused:conflicting_journal");
             let job_after_marker = UpdateStore::read_existing_job(&paths, &rig.job_id)
                 .unwrap()
@@ -4747,6 +4814,7 @@ pub(super) mod joined {
             let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -4859,6 +4927,7 @@ pub(super) mod joined {
             let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -4937,6 +5006,7 @@ pub(super) mod joined {
             let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -5022,10 +5092,12 @@ pub(super) mod joined {
 
             let j2_id = format!("{}-retry", rig.job_id);
 
-            let err_j1 = crate::run_public_argv(
-                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err_j1 = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             assert_eq!(
                 err_j1,
@@ -5035,10 +5107,12 @@ pub(super) mod joined {
             simulate_stock_v141_recovery(&paths, &rig.job_id, &j2_id, &rig.target_bytes, true);
 
             let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
+                legacy_worker::with_bridge_target_version("1.5.0", || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                })
             });
             assert_eq!(res_j2.unwrap(), ExitCode::from(75));
             let parsed_j2 = parse_bridge_json(&stdout_j2);
@@ -5048,8 +5122,10 @@ pub(super) mod joined {
             assert_eq!(state.lock().unwrap().complete_calls, 1);
 
             let mut store = UpdateStore::open(&paths).unwrap();
-            let err_rec =
-                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            let err_rec = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+            })
+            .unwrap_err();
             assert_eq!(
                 err_rec,
                 "legacy_bridge_refused:uncertain_commit:program_already_chosen"
@@ -5118,6 +5194,7 @@ pub(super) mod joined {
             let (res_retry, stdout_retry) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified.clone(),
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -5146,10 +5223,12 @@ pub(super) mod joined {
             assert_eq!(state.lock().unwrap().complete_calls, 2);
 
             // Second direct J1 re-entry now refuses `program_already_chosen` with zero extra calls.
-            let err_after = crate::run_public_argv(
-                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err_after = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             assert_eq!(
                 err_after,
@@ -5173,6 +5252,7 @@ pub(super) mod joined {
             let (res_j2, stdout_j2) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
+                        target_version: rig.target_version.clone(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -5304,7 +5384,7 @@ pub(super) mod joined {
         });
 
         crate::updater::stop_before_worker_install_for_test();
-        let res = legacy_worker::with_verified_target_manifest(verified, || {
+        let res = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
             crate::run_public_argv(
                 ["update", "worker", "--job", &job_id].map(str::to_owned),
                 |_| Ok(()),
@@ -5343,6 +5423,7 @@ pub(super) mod joined {
             );
             let res2 = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: None,
                     owner_pid_under_lease: None,
@@ -5430,10 +5511,12 @@ pub(super) mod joined {
 
             let (res_reentry, stdout_reentry) =
                 crate::updater::capture_json_output_for_test(|| {
-                    crate::run_public_argv(
-                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                        |_| Ok(()),
-                    )
+                    legacy_worker::with_bridge_target_version("1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
                 });
             assert_eq!(res_reentry.unwrap(), ExitCode::from(75));
             let parsed = parse_bridge_json(&stdout_reentry);
@@ -5472,10 +5555,12 @@ pub(super) mod joined {
                 std::os::unix::fs::MetadataExt::ino(&plist_before)
             );
 
-            let err_second = crate::run_public_argv(
-                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err_second = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             assert_eq!(
                 err_second,
@@ -5520,7 +5605,9 @@ pub(super) mod joined {
 
             let mut store = UpdateStore::open(&paths).unwrap();
             let (recovery, _) = crate::updater::capture_json_output_for_test(|| {
-                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+                legacy_worker::with_bridge_target_version("1.5.0", || {
+                    crate::updater::recover_or_reject_active_update(&mut store, &paths)
+                })
             });
             assert_eq!(
                 recovery.unwrap(),
@@ -5539,8 +5626,10 @@ pub(super) mod joined {
                 read_update_status_json()["runtime_outcome"],
                 "program_chosen_pending_new_owner"
             );
-            let err_after =
-                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            let err_after = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+            })
+            .unwrap_err();
             assert_eq!(
                 err_after,
                 "legacy_bridge_refused:uncertain_commit:program_already_chosen"
@@ -5584,6 +5673,7 @@ pub(super) mod joined {
             .unwrap();
             let err = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -5627,10 +5717,12 @@ pub(super) mod joined {
             drop(db_conn);
 
             let (res_rerun, stdout_rerun) = crate::updater::capture_json_output_for_test(|| {
-                crate::run_public_argv(
-                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
+                legacy_worker::with_bridge_target_version("1.5.0", || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                })
             });
             assert_eq!(res_rerun.unwrap(), ExitCode::from(75));
             assert_eq!(
@@ -5727,6 +5819,7 @@ pub(super) mod joined {
             .unwrap();
             let err_j2 = legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -5766,10 +5859,12 @@ pub(super) mod joined {
 
             let (res_j2_clean, stdout_j2_clean) =
                 crate::updater::capture_json_output_for_test(|| {
-                    crate::run_public_argv(
-                        ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                        |_| Ok(()),
-                    )
+                    legacy_worker::with_bridge_target_version("1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
                 });
             assert_eq!(res_j2_clean.unwrap(), ExitCode::from(75));
             assert_eq!(parse_bridge_json(&stdout_j2_clean)["job"], j2_id);
@@ -5866,10 +5961,12 @@ pub(super) mod joined {
                 )
                 .unwrap();
 
-            let err_converge = crate::run_public_argv(
-                ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err_converge = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             assert!(
                 err_converge.contains("j1 reconcile failed"),
@@ -5890,10 +5987,12 @@ pub(super) mod joined {
 
             let (res_converge, stdout_converge) =
                 crate::updater::capture_json_output_for_test(|| {
-                    crate::run_public_argv(
-                        ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                        |_| Ok(()),
-                    )
+                    legacy_worker::with_bridge_target_version("1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
                 });
             assert_eq!(res_converge.unwrap(), ExitCode::from(75));
             assert_eq!(parse_bridge_json(&stdout_converge)["job"], rig.job_id);
@@ -6097,10 +6196,12 @@ pub(super) mod joined {
                     .unwrap();
             }
 
-            let err = crate::run_public_argv(
-                ["update", "worker", "--job", &j2_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &j2_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             let _ = live_foreign.kill();
             let _ = live_foreign.wait();
@@ -6164,10 +6265,12 @@ pub(super) mod joined {
                 .unwrap();
             drop(db_conn);
 
-            let err = crate::run_public_argv(
-                ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             assert_eq!(
                 err, "legacy_bridge_refused:conflicting_journal",
@@ -6273,17 +6376,20 @@ pub(super) mod joined {
                     })
                     .unwrap();
 
-                let err = crate::run_public_argv(
-                    ["update", "worker", "--job", &ord_id].map(str::to_owned),
-                    |_| Ok(()),
-                )
+                let err = legacy_worker::with_bridge_target_version("1.5.0", || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &ord_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                })
                 .unwrap_err();
                 assert_eq!(err, "legacy_bridge_refused:conflicting_journal", "{label}");
 
                 let mut rec_store = UpdateStore::open(&paths).unwrap();
-                let rec_err =
+                let rec_err = legacy_worker::with_bridge_target_version("1.5.0", || {
                     crate::updater::recover_or_reject_active_update(&mut rec_store, &paths)
-                        .unwrap_err();
+                })
+                .unwrap_err();
                 assert_eq!(
                     rec_err, "legacy_bridge_refused:conflicting_journal",
                     "{label}"
@@ -6394,15 +6500,19 @@ pub(super) mod joined {
                 })
                 .unwrap();
 
-            let err = crate::run_public_argv(
-                ["update", "worker", "--job", &ord_id].map(str::to_owned),
-                |_| Ok(()),
-            )
+            let err = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &ord_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
             .unwrap_err();
             assert_eq!(err, "legacy_bridge_refused:conflicting_journal");
 
-            let rec_err =
-                crate::updater::recover_or_reject_active_update(&mut store, &paths).unwrap_err();
+            let rec_err = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::updater::recover_or_reject_active_update(&mut store, &paths)
+            })
+            .unwrap_err();
             assert_eq!(rec_err, "legacy_bridge_refused:conflicting_journal");
 
             let ord_row = store.update_job(&ord_id).unwrap().unwrap();
@@ -6502,6 +6612,7 @@ pub(super) mod joined {
             let (verified, material) = rig.build_release_material(None);
             legacy_worker::with_declared_bridge_context(
                 legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
                     target_manifest: verified,
                     owner_pid: Some(owner_pid),
                     owner_pid_under_lease: None,
@@ -6750,6 +6861,7 @@ pub(super) mod joined {
         let trace = Arc::new(Mutex::new(Vec::new()));
         let exit = legacy_worker::with_declared_bridge_context(
             legacy_worker::DeclaredBridgeTestContext {
+                target_version: rig.target_version.clone(),
                 target_manifest: verified,
                 owner_pid: Some(owner_pid),
                 owner_pid_under_lease: None,
@@ -6778,5 +6890,334 @@ pub(super) mod joined {
             Path::new("generations").join(&rig.gen_b)
         );
         rig.assert_untouched_sidecars();
+    }
+
+    #[test]
+    fn legacy_worker_production_bridge_accepts_1_5_1_and_refuses_non_1_5_or_mismatch() {
+        let _guard = crate::test_env::lock();
+
+        // 1. Valid 1.5.1 manifest + qualification + job is bridged end-to-end (exit 75).
+        {
+            let rig = ProductionBridgeRig::new_for_version("1.5.1");
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let (verified, material) = rig.build_release_material(None);
+            let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
+                legacy_worker::with_declared_bridge_context(
+                    legacy_worker::DeclaredBridgeTestContext {
+                        target_version: "1.5.1".to_owned(),
+                        target_manifest: verified,
+                        owner_pid: Some(owner_pid),
+                        owner_pid_under_lease: None,
+                        allow_named_instance: false,
+                        worker_vnode_from_staged: true,
+                        release_material: Some(material),
+                        cas_client_override: Some(cas_client),
+                        crash_point: None,
+                        step_trace: Arc::new(Mutex::new(Vec::new())),
+                        after_no_journal_hook: None,
+                        sync_events: None,
+                    },
+                    || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    },
+                )
+            });
+            assert_eq!(res.unwrap(), ExitCode::from(75));
+            let parsed = parse_bridge_json(&stdout);
+            assert_eq!(parsed["job"], rig.job_id);
+            assert_eq!(parsed["state"], "program_chosen_pending_new_owner");
+            assert_eq!(parsed["edge_cas_completion"], "confirmed");
+
+            let journal: Value = serde_json::from_slice(
+                &fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(journal["target_version"], "1.5.1");
+            assert_eq!(
+                journal["target_asset_name"],
+                format!("herdr-mcp-1.5.1-{PLATFORM}")
+            );
+            assert_eq!(journal["phase"], "chosen");
+            let row = UpdateStore::read_existing_job(&paths, &rig.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, "program_chosen_pending_new_owner");
+            assert_eq!(row.version, "1.5.1");
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_b)
+            );
+            assert!(fs::read_to_string(&rig.plist).unwrap().contains(&rig.gen_b));
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+            rig.assert_untouched_sidecars();
+        }
+
+        // 2. Compiled non-1.5.x (1.4.1), 1.6.0, and mismatched job-vs-manifest versions all refuse.
+        for (case, job_ver, manifest_ver, binary_ver) in [
+            (
+                "compiled_1_4_1_binary",
+                "1.4.1",
+                "1.4.1",
+                crate::updater::legacy_pair::compiled_bridge_target_version(),
+            ),
+            ("non_1_5_x_1_6_0", "1.6.0", "1.6.0", "1.6.0"),
+            ("job_manifest_mismatch", "1.5.0", "1.5.1", "1.5.1"),
+            ("manifest_binary_mismatch", "1.5.1", "1.5.1", "1.5.0"),
+        ] {
+            let rig = ProductionBridgeRig::new_for_version(job_ver);
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            let before_update = snapshot_dir_tree(&rig.config.join("update"));
+            let (verified, material) = build_test_release_material_for_version(
+                manifest_ver,
+                &rig.source_bytes,
+                &rig.target_bytes,
+                None,
+            );
+            let err = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: binary_ver.to_owned(),
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, "legacy_bridge_refused:attempt", "case={case}");
+            assert_eq!(state.lock().unwrap().consume_calls, 0, "case={case}");
+            assert_eq!(
+                snapshot_dir_tree(&rig.config.join("update")),
+                before_update,
+                "case={case}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_worker_missing_journal_target_version_only_converges_with_1_5_0() {
+        let _guard = crate::test_env::lock();
+
+        let rig = ProductionBridgeRig::new_for_version("1.5.0");
+        let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: false,
+            fail_complete: false,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let (_j1_pid, status) =
+            spawn_and_wait_bridge_crash_child(&rig, owner_pid, &origin, "run_to_completion");
+        assert_eq!(status.code(), Some(75));
+
+        // Strip `target_version` from active.json to simulate a historical pre-field 1.5.0 journal.
+        let journal_path = rig.config.join("update/bridge-tx/active.json");
+        let mut journal: legacy_worker::BridgeProgramTxJournal =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        journal.target_version = None;
+        legacy_worker::write_bridge_journal(&journal_path, &journal).unwrap();
+
+        let j2_151_id = format!("{}-retry-151", rig.job_id);
+        let j2_151_staged = paths
+            .config_dir
+            .join("update/jobs")
+            .join(&j2_151_id)
+            .join("herdr-mcp-candidate");
+        fs::create_dir_all(j2_151_staged.parent().unwrap()).unwrap();
+        fs::write(&j2_151_staged, &rig.target_bytes).unwrap();
+        fs::set_permissions(&j2_151_staged, fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let store = UpdateStore::open(&paths).unwrap();
+            let prev = store.update_job(&rig.job_id).unwrap().unwrap();
+            store
+                .update_update_job(
+                    &prev.job_id,
+                    "failed",
+                    Some("previous update worker is no longer running"),
+                    None,
+                    prev.updated_at + 1,
+                )
+                .unwrap();
+            let _ = fs::remove_dir_all(paths.config_dir.join("update/jobs").join(&prev.job_id));
+            store
+                .create_update_job(&crate::updater_store::UpdateJobRecord {
+                    job_id: j2_151_id.clone(),
+                    version: "1.5.1".to_owned(),
+                    target: PLATFORM.to_owned(),
+                    asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                    sha256: sha256_bytes(&rig.target_bytes),
+                    binary_path: j2_151_staged.to_string_lossy().into_owned(),
+                    state_schema_source: crate::state_store::SCHEMA_VERSION,
+                    state_schema_target: crate::state_store::SCHEMA_VERSION,
+                    state: "queued".to_owned(),
+                    detail: Some("verified candidate staged".to_owned()),
+                    worker_pid: None,
+                    created_at: prev.created_at + 1,
+                    updated_at: prev.created_at + 1,
+                })
+                .unwrap();
+        }
+
+        // A 1.5.1 binary cannot adopt a missing-target_version journal, even with a 1.5.1 job.
+        let err_151 = legacy_worker::with_bridge_target_version("1.5.1", || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &j2_151_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err_151, "legacy_bridge_refused:conflicting_journal");
+
+        // A 1.5.0 binary refuses a 1.5.1 job against the missing-target_version journal.
+        let err_150_mismatch = legacy_worker::with_bridge_target_version("1.5.0", || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &j2_151_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_150_mismatch,
+            "legacy_bridge_refused:conflicting_journal"
+        );
+
+        // Retarget J2 to 1.5.0 and verify only 1.5.0 converges (not 1.5.1).
+        let j2_150_id = format!("{}-retry-150", rig.job_id);
+        let j2_150_staged = paths
+            .config_dir
+            .join("update/jobs")
+            .join(&j2_150_id)
+            .join("herdr-mcp-candidate");
+        fs::create_dir_all(j2_150_staged.parent().unwrap()).unwrap();
+        fs::write(&j2_150_staged, &rig.target_bytes).unwrap();
+        fs::set_permissions(&j2_150_staged, fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let store = UpdateStore::open(&paths).unwrap();
+            let j1_now = store.update_job(&rig.job_id).unwrap().unwrap();
+            let j2_151_now = store.update_job(&j2_151_id).unwrap().unwrap();
+            store
+                .update_update_job(
+                    &j2_151_id,
+                    "cancelled",
+                    Some("test cleanup"),
+                    None,
+                    j2_151_now.updated_at + 1,
+                )
+                .unwrap();
+            store
+                .create_update_job(&crate::updater_store::UpdateJobRecord {
+                    job_id: j2_150_id.clone(),
+                    version: "1.5.0".to_owned(),
+                    target: PLATFORM.to_owned(),
+                    asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                    sha256: sha256_bytes(&rig.target_bytes),
+                    binary_path: j2_150_staged.to_string_lossy().into_owned(),
+                    state_schema_source: crate::state_store::SCHEMA_VERSION,
+                    state_schema_target: crate::state_store::SCHEMA_VERSION,
+                    state: "queued".to_owned(),
+                    detail: Some("verified candidate staged".to_owned()),
+                    worker_pid: None,
+                    created_at: j1_now.created_at + 2,
+                    updated_at: j1_now.created_at + 2,
+                })
+                .unwrap();
+        }
+
+        let err_151_on_150_job = legacy_worker::with_bridge_target_version("1.5.1", || {
+            crate::run_public_argv(
+                ["update", "worker", "--job", &j2_150_id].map(str::to_owned),
+                |_| Ok(()),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_151_on_150_job,
+            "legacy_bridge_refused:conflicting_journal"
+        );
+
+        let (res_150, stdout_150) = crate::updater::capture_json_output_for_test(|| {
+            legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &j2_150_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+        });
+        assert_eq!(res_150.unwrap(), ExitCode::from(75));
+        assert_eq!(parse_bridge_json(&stdout_150)["job"], rig.job_id);
+        assert_eq!(
+            UpdateStore::read_existing_job(&paths, &rig.job_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "program_chosen_pending_new_owner"
+        );
+        assert_eq!(
+            UpdateStore::read_existing_job(&paths, &j2_150_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "superseded"
+        );
     }
 }

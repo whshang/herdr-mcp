@@ -60,11 +60,25 @@ use std::os::unix::process::CommandExt;
 mod edge_cas;
 #[cfg(all(test, target_os = "macos"))]
 mod legacy_consume_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod legacy_owner_tests;
 #[cfg(target_os = "macos")]
 mod legacy_pair;
 #[cfg(target_os = "macos")]
 mod legacy_worker;
 mod release_plan;
+
+#[cfg(target_os = "macos")]
+pub(crate) use legacy_worker::{
+    AdmittedBridgeOwnerTakeover, finalize_bridge_owner_takeover,
+    finalize_bridge_owner_takeover_for_split_candidate, precheck_bridge_admission_for_link_start,
+    precheck_bridge_owner_takeover_paths, run_bridge_owner_finalization_with_retry,
+    takeover_bridge_owner_before_business,
+};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use legacy_worker::{
+    has_bridge_owner_link_health_override, record_bridge_owner_test_step,
+};
 
 use release_plan::{
     DiscoveredRelease, MANIFEST_CACHE_MAX_AGE_SECS, ManifestSource, OlderReleasePolicy,
@@ -3261,6 +3275,10 @@ fn status() -> Result<ExitCode, String> {
             persisted_broker_migration(&paths.config_dir),
         );
         crate::tcc_auth::attach_tcc_update_pause_to_status(object, &paths.config_dir);
+        #[cfg(target_os = "macos")]
+        if let Some(bridge_takeover) = legacy_worker::bridge_takeover_status_view(&paths) {
+            object.insert("bridge_takeover".to_owned(), bridge_takeover);
+        }
     }
     print_json(&view)?;
     Ok(ExitCode::SUCCESS)

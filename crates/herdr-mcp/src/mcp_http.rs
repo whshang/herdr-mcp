@@ -413,6 +413,10 @@ pub(crate) struct PreparedCandidateServer {
     pub(crate) config: crate::config::Config,
     pub(crate) runtime_token: String,
     pub(crate) runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    #[cfg(target_os = "macos")]
+    pub(crate) state_store: Arc<Mutex<StateStore>>,
+    #[cfg(target_os = "macos")]
+    pub(crate) bridge_takeover: Option<crate::updater::AdmittedBridgeOwnerTakeover>,
     listener: tokio::net::TcpListener,
     app: Router,
     tailnet_supervisor: Option<tailnet::TailnetListenerSupervisor>,
@@ -428,8 +432,25 @@ pub(crate) async fn prepare_candidate_server(
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
 ) -> Result<PreparedCandidateServer, String> {
-    prepare_candidate_server_with_store(port, runtime_backend, host_status, |dir| {
-        let store = StateStore::open_in_dir(dir, "state")?;
+    prepare_candidate_server_with_store(port, runtime_backend, host_status, |dir, takeover| {
+        #[cfg(target_os = "macos")]
+        let store = if let Some(takeover) = takeover {
+            StateStore::open_existing_bound(
+                dir,
+                takeover.expected_install_identity(),
+                takeover.expected_store_identity(),
+            )
+            .map_err(|error| {
+                format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}")
+            })?
+        } else {
+            StateStore::open_in_dir(dir, "state")?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let store = {
+            let _ = takeover;
+            StateStore::open_in_dir(dir, "state")?
+        };
         Ok((Arc::new(Mutex::new(store)), None, None))
     })
     .await
@@ -447,7 +468,7 @@ pub(crate) async fn prepare_admitted_compat_candidate(
     {
         return Err("bridge backend workers not qualified".into());
     }
-    prepare_candidate_server_with_store(port, runtime_backend, None, |dir| {
+    prepare_candidate_server_with_store(port, runtime_backend, None, |dir, _| {
         let (store, exec) = crate::state_store::bridge_open::open_compat_startup_pair(dir, proof)?;
         let state_store = Arc::new(Mutex::new(store));
         let prompt = PromptRegistry::from_admitted_bridge(state_store.clone(), proof);
@@ -463,12 +484,18 @@ pub(crate) async fn prepare_admitted_compat_candidate(
     .await
 }
 
+#[cfg(target_os = "macos")]
+type BridgeTakeoverRef<'a> = Option<&'a crate::updater::AdmittedBridgeOwnerTakeover>;
+#[cfg(not(target_os = "macos"))]
+type BridgeTakeoverRef<'a> = Option<&'a ()>;
+
 async fn prepare_candidate_server_with_store(
     port: u16,
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
     open_store: impl FnOnce(
         &std::path::Path,
+        BridgeTakeoverRef<'_>,
     ) -> Result<
         (
             Arc<Mutex<StateStore>>,
@@ -511,7 +538,19 @@ async fn prepare_candidate_server_with_store(
     if host_status.is_none() {
         crate::service_manager::precheck_standalone_candidate(&paths.config_dir, &exec_state_dir)?;
     }
-    let (state_store, admitted_exec, admitted_prompt) = open_store(&exec_state_dir)?;
+    #[cfg(target_os = "macos")]
+    let bridge_takeover =
+        crate::updater::takeover_bridge_owner_before_business(&paths, &exec_state_dir)?;
+    #[cfg(not(target_os = "macos"))]
+    let bridge_takeover: Option<()> = None;
+    #[cfg(all(test, target_os = "macos"))]
+    crate::updater::record_bridge_owner_test_step(&paths.config_dir, "before_state_store_open");
+    let (state_store, admitted_exec, admitted_prompt) =
+        open_store(&exec_state_dir, bridge_takeover.as_ref())?;
+    #[cfg(all(test, target_os = "macos"))]
+    if bridge_takeover.is_some() {
+        crate::updater::record_bridge_owner_test_step(&paths.config_dir, "before_exec_store_open");
+    }
     runtime_started_at_ms();
     let (cache, exec, prompt) = candidate_workers(
         worker_plan,
@@ -640,6 +679,10 @@ async fn prepare_candidate_server_with_store(
         config: loaded_config,
         runtime_token: token,
         runtime_backend,
+        #[cfg(target_os = "macos")]
+        state_store: state.state_store,
+        #[cfg(target_os = "macos")]
+        bridge_takeover,
         listener,
         app,
         tailnet_supervisor,
@@ -682,6 +725,96 @@ where
     tcp_result.map_err(|error| format!("candidate HTTP server failed: {error}"))
 }
 
+pub(crate) async fn serve_candidate_with_shutdown<F>(
+    port: u16,
+    runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut prepared = prepare_candidate_server(port, runtime_backend, None).await?;
+    let bound_address = prepared.bound_address;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_tx_forward = shutdown_tx.clone();
+    let shutdown_forward = tokio::spawn(async move {
+        shutdown.await;
+        let _ = shutdown_tx_forward.send(true);
+    });
+    #[cfg(target_os = "macos")]
+    let takeover_task = prepared.bridge_takeover.take().map(|takeover| {
+        let state_store = prepared.state_store.clone();
+        let paths = prepared.paths.clone();
+        let config = prepared.config.clone();
+        let bound_port = bound_address.port();
+        let takeover_shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let takeover_for_retry = takeover.clone();
+            let finalize_shutdown_rx = takeover_shutdown_rx.clone();
+            crate::updater::run_bridge_owner_finalization_with_retry(
+                &takeover,
+                "herdr-mcp",
+                takeover_shutdown_rx,
+                move |_attempt| {
+                    let takeover = takeover_for_retry.clone();
+                    let state_store = state_store.clone();
+                    let paths = paths.clone();
+                    let config = config.clone();
+                    let shutdown_rx = finalize_shutdown_rx.clone();
+                    async move {
+                        let join_res = tokio::task::spawn_blocking(move || {
+                            crate::updater::finalize_bridge_owner_takeover_for_split_candidate(
+                                &takeover,
+                                &state_store,
+                                &paths,
+                                &config,
+                                bound_port,
+                                &shutdown_rx,
+                            )
+                        })
+                        .await;
+                        match join_res {
+                            Ok(result) => result,
+                            Err(error) => {
+                                Err(format!("bridge owner takeover task panicked: {error}"))
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+        })
+    });
+    println!(
+        "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut server_shutdown_rx = shutdown_rx;
+    let server_shutdown = async move {
+        while !*server_shutdown_rx.borrow() {
+            if server_shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    let serve_result = serve_prepared_candidate(prepared, server_shutdown).await;
+    let _ = shutdown_tx.send(true);
+    shutdown_forward.abort();
+    let _ = shutdown_forward.await;
+    #[cfg(target_os = "macos")]
+    if let Some(mut task) = takeover_task
+        && tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+    serve_result?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn serve_candidate(
     port: u16,
     runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
@@ -690,16 +823,11 @@ pub fn serve_candidate(
         .enable_all()
         .build()
         .map_err(|error| format!("cannot build candidate Tokio runtime: {error}"))?;
-    runtime.block_on(async move {
-        let prepared = prepare_candidate_server(port, runtime_backend, None).await?;
-        let bound_address = prepared.bound_address;
-        println!(
-            "herdr-mcp candidate {} listening on http://{bound_address}/mcp",
-            env!("CARGO_PKG_VERSION")
-        );
-        serve_prepared_candidate(prepared, shutdown_signal()).await?;
-        Ok(ExitCode::SUCCESS)
-    })
+    runtime.block_on(serve_candidate_with_shutdown(
+        port,
+        runtime_backend,
+        shutdown_signal(),
+    ))
 }
 
 /// State for the loopback-only private tailnet control entry (DG-1 option B).

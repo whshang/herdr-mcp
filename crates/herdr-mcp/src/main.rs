@@ -444,13 +444,19 @@ fn run_public_argv(
                 selection,
                 || {
                     #[cfg(target_os = "macos")]
-                    if matches!(
-                        service_manager::precheck_app_journal_before_host_reap_disposition(
-                            &paths::RuntimePaths::discover()?.config_dir,
-                        )?,
-                        Some(service_manager::PrecommitHostDisposition::PrecommitHealthOnly { .. })
-                    ) {
-                        skip_boot_reap.set(true);
+                    {
+                        let p = paths::RuntimePaths::discover()?;
+                        if matches!(
+                            service_manager::precheck_app_journal_before_host_reap_disposition(
+                                &p.config_dir,
+                                &p.effective_candidate_state_dir(),
+                            )?,
+                            Some(
+                                service_manager::PrecommitHostDisposition::PrecommitHealthOnly { .. }
+                            )
+                        ) {
+                            skip_boot_reap.set(true);
+                        }
                     }
                     Ok(())
                 },

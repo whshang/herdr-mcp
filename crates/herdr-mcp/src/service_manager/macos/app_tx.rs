@@ -1320,15 +1320,39 @@ fn evaluate_host_tx_admission(
 
 pub(crate) fn precheck_app_journal_before_host_reap_disposition(
     config: &Path,
+    state: &Path,
 ) -> Result<Option<PrecommitHostDisposition>, String> {
     let self_pid = u64::from(std::process::id());
     let self_env_generation = std::env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
-    precheck_app_journal_before_host_reap_disposition_in(
+    precheck_app_journal_before_host_reap_disposition_with(
         config,
+        state,
         self_pid,
         self_env_generation.as_deref(),
         |owner_launch_id| owner_launch_id.and_then(launchd_service_pid),
     )
+}
+
+fn precheck_app_journal_before_host_reap_disposition_with(
+    config: &Path,
+    state: &Path,
+    self_pid: u64,
+    self_env_generation: Option<&str>,
+    resolve_expected_pid: impl FnOnce(Option<&str>) -> Option<u64>,
+) -> Result<Option<PrecommitHostDisposition>, String> {
+    let disposition = precheck_app_journal_before_host_reap_disposition_in(
+        config,
+        self_pid,
+        self_env_generation,
+        resolve_expected_pid,
+    )?;
+    if !matches!(
+        disposition,
+        Some(PrecommitHostDisposition::PrecommitHealthOnly { .. })
+    ) {
+        crate::updater::precheck_bridge_owner_takeover_paths(config, state)?;
+    }
+    Ok(disposition)
 }
 
 fn precheck_app_journal_before_host_reap_disposition_in(
@@ -1379,7 +1403,7 @@ fn precheck_app_journal_before_host_reap_disposition_in(
 
 #[cfg(test)]
 pub(crate) fn precheck_app_journal_before_host_reap(config: &Path) -> Result<(), String> {
-    precheck_app_journal_before_host_reap_disposition(config).map(|_| ())
+    precheck_app_journal_before_host_reap_disposition(config, config).map(|_| ())
 }
 
 pub(crate) fn poll_precommit_candidate_status(
@@ -4394,6 +4418,7 @@ pub(crate) fn precheck_standalone_candidate(config: &Path, state: &Path) -> Resu
     if state != config {
         check(state)?;
     }
+    crate::updater::precheck_bridge_owner_takeover_paths(config, state)?;
     Ok(())
 }
 
@@ -8820,5 +8845,42 @@ mod tests {
 
             let _ = fs::remove_dir_all(&cfg);
         }
+    }
+
+    #[test]
+    fn rolling_back_host_precheck_still_runs_bridge_precheck_before_reaper() {
+        let e = setup_active_app_env("rolling-back-bridge-precheck");
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Commit);
+        let _ = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        e.ops.state.lock().unwrap().fail_at = None;
+
+        let mut journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+        journal.state = AppTransactionState::RollingBack;
+        journal.cutover_committed = false;
+        let tx_dir = app_transactions_dir(&e.paths);
+        atomic_write_fsynced(
+            &tx_dir.join(app_tx_journal_filename(&journal.transaction_id)),
+            &serde_json::to_vec(&journal).unwrap(),
+            0o600,
+        )
+        .unwrap();
+
+        let state_dir = e.root.join("separate-state");
+        fs::create_dir_all(state_dir.join("update/bridge-tx")).unwrap();
+        fs::write(state_dir.join("update/bridge-tx/active.json"), b"{bad-json").unwrap();
+
+        let self_pid = e.ops.service_pid(&e.paths.service_label).unwrap();
+        let err = precheck_app_journal_before_host_reap_disposition_with(
+            &e.paths.config_dir,
+            &state_dir,
+            self_pid,
+            Some(&e.gen_a),
+            |_| Some(self_pid),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("bridge_owner_takeover_refused:corrupt_journal"),
+            "{err}"
+        );
     }
 }
