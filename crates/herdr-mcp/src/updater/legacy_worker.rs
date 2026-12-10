@@ -5435,3 +5435,16 @@ fn evaluate_lab_pre_mutation(
         }
     }
 }
+
+#[cfg(test)]
+mod target_version_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_worker_runtime_target_version_without_lab_hook_is_compiled_version() {
+        assert_eq!(
+            active_target_version_for_runtime(),
+            legacy_pair::compiled_bridge_target_version()
+        );
+    }
+}
