@@ -785,35 +785,28 @@ fn verify_post_cutover_with(
         return Ok(());
     }
     let deadline = Instant::now() + boundary.link_ready_budget();
-    let mut last_observation = None;
     loop {
         if !boundary.managed_process_active(&paths.host_process, HOST_KIND)? {
             return Err("Windows single-host process exited while waiting for Link".to_owned());
         }
-        match boundary.health_link_status(paths.port) {
+        let observation = match boundary.health_link_status(paths.port) {
             Ok(obs) if obs.ready => return Ok(()),
-            Ok(obs) => {
-                last_observation = Some(format!(
-                    "state={}, transport_state={}, reason={}",
-                    obs.state.as_deref().unwrap_or("unknown"),
-                    obs.transport_state.as_deref().unwrap_or("unknown"),
-                    obs.reason.as_deref().unwrap_or("none")
-                ));
-            }
-            Err(error) => last_observation = Some(error),
-        }
+            Ok(obs) => format!(
+                "state={}, transport_state={}, reason={}",
+                obs.state.as_deref().unwrap_or("unknown"),
+                obs.transport_state.as_deref().unwrap_or("unknown"),
+                obs.reason.as_deref().unwrap_or("none")
+            ),
+            Err(error) => error,
+        };
         if Instant::now() >= deadline {
-            break;
+            return Err(format!(
+                "Windows single-host Link did not become ready on 127.0.0.1:{} ({observation})",
+                paths.port
+            ));
         }
         thread::sleep(boundary.poll_interval());
     }
-    Err(format!(
-        "Windows single-host Link did not become ready on 127.0.0.1:{}{}",
-        paths.port,
-        last_observation
-            .map(|obs| format!(" ({obs})"))
-            .unwrap_or_default()
-    ))
 }
 
 fn restore_legacy_topology(
