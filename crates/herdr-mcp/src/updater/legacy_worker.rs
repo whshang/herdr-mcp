@@ -674,7 +674,7 @@ fn run_declared_bridge(
     }
 
     // Step 5: Under ServiceMutationLease, re-check everything and conditionally claim the job.
-    let _lease = ServiceMutationLease::acquire(&pinned.config_path)
+    let lease = ServiceMutationLease::acquire(&pinned.config_path)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
     record_step("lease_recheck");
 
@@ -924,6 +924,21 @@ fn run_declared_bridge(
         std::process::exit(80);
     }
     reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_row_reconcile_before_handoff()
+    {
+        std::process::exit(82);
+    }
+
+    // Perform the launchd handoff for the split server job while still holding
+    // `ServiceMutationLease`, then release the lease before exiting 75 so the newly
+    // bootstrapped 1.5 owner can acquire it immediately.
+    record_step("launchd_handoff");
+    let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
+    handoff_launchd_owner(paths, &final_journal, launchd.as_ref(), test_harness)?;
+    drop(lease);
+
     write_bridge_pending_json(&job.job_id, grant_completion)?;
     Ok(ExitCode::from(75))
 }
@@ -1289,7 +1304,7 @@ fn continue_bridge_from_journal(
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
 
-    let _lease = ServiceMutationLease::acquire(&pinned.config_path)
+    let lease = ServiceMutationLease::acquire(&pinned.config_path)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
     record_step("lease_recheck");
 
@@ -1506,6 +1521,15 @@ fn continue_bridge_from_journal(
         std::process::exit(80);
     }
     reconcile_chosen_job_row(paths, &final_journal, grant_completion, bridge_version)?;
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_row_reconcile_before_handoff()
+    {
+        std::process::exit(82);
+    }
+    record_step("launchd_handoff");
+    let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
+    handoff_launchd_owner(paths, &final_journal, launchd.as_ref(), test_harness)?;
     if let Some((j2_now, expected_dead_j2_pid, j2_staged_identity)) = under_lease_j2.as_ref() {
         let supersede_detail = format!(
             "superseded by bridged program choice for {}",
@@ -1549,6 +1573,7 @@ fn continue_bridge_from_journal(
             &j2_now.job.job_id,
         );
     }
+    drop(lease);
     write_bridge_pending_json(&final_journal.job_id, grant_completion)?;
     Ok(ExitCode::from(75))
 }
@@ -1561,6 +1586,7 @@ fn handle_chosen_direct_reentry(
     expected_target_version: &str,
 ) -> Result<ExitCode, String> {
     ensure_no_conflicting_app_tx(&paths.config_dir)?;
+    let launchd = resolve_bridge_launchd_ops(&paths.config_dir, test_harness)?;
     if journal.edge_complete_confirmed {
         let row_snapshot = match preflight_snapshot {
             Some(snapshot) if snapshot.job.job_id == journal.job_id => Some(snapshot.job.clone()),
@@ -1571,12 +1597,13 @@ fn handle_chosen_direct_reentry(
         if row_snapshot
             .as_ref()
             .is_some_and(|row| chosen_row_already_reconciled(row, journal, "confirmed"))
+            && launchd_handoff_already_completed(launchd.as_ref(), journal)?
         {
             return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
         }
     }
 
-    let _lease = ServiceMutationLease::acquire(&paths.config_dir)
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
     ensure_no_conflicting_app_tx(&paths.config_dir)?;
     let current_journal = read_existing_bridge_journal(&paths.config_dir)?
@@ -1593,6 +1620,7 @@ fn handle_chosen_direct_reentry(
         if existing
             .as_ref()
             .is_some_and(|row| chosen_row_already_reconciled(row, &current_journal, "confirmed"))
+            && launchd_handoff_already_completed(launchd.as_ref(), &current_journal)?
         {
             return Err("legacy_bridge_refused:uncertain_commit:program_already_chosen".to_owned());
         }
@@ -1640,6 +1668,12 @@ fn handle_chosen_direct_reentry(
         confirmed
     };
     reconcile_chosen_job_row(paths, &confirmed, "confirmed", expected_target_version)?;
+    #[cfg(test)]
+    if let Some(harness) = test_harness {
+        harness.record_step("launchd_handoff");
+    }
+    handoff_launchd_owner(paths, &confirmed, launchd.as_ref(), test_harness)?;
+    drop(lease);
     write_bridge_pending_json(&confirmed.job_id, "confirmed")?;
     Ok(ExitCode::from(75))
 }
@@ -2032,7 +2066,7 @@ fn converge_j2_onto_chosen_j1(
     test_harness: Option<&DeclaredBridgeTestContext>,
     expected_target_version: &str,
 ) -> Result<ExitCode, String> {
-    let _lease = ServiceMutationLease::acquire(&paths.config_dir)
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)
         .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
     ensure_no_conflicting_app_tx(&paths.config_dir)?;
     let existing_journal = read_existing_bridge_journal(&paths.config_dir)?
@@ -2115,6 +2149,8 @@ fn converge_j2_onto_chosen_j1(
         grant_completion,
         expected_target_version,
     )?;
+    let launchd = resolve_bridge_launchd_ops(&paths.config_dir, test_harness)?;
+    handoff_launchd_owner(paths, &final_journal, launchd.as_ref(), test_harness)?;
     let supersede_detail = format!(
         "superseded by bridged program choice for {}",
         final_journal.job_id
@@ -2156,6 +2192,7 @@ fn converge_j2_onto_chosen_j1(
         Path::new(&under_lease_j2.job.binary_path),
         &under_lease_j2.job.job_id,
     );
+    drop(lease);
     write_bridge_pending_json(&final_journal.job_id, grant_completion)?;
     Ok(ExitCode::from(75))
 }
@@ -3134,11 +3171,588 @@ fn launchd_service_pid(label: &str) -> Option<libc::pid_t> {
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.lines().find_map(|line| {
+    parse_launchd_print_job_state(&String::from_utf8_lossy(&output.stdout)).pid
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BridgeLaunchdJobState {
+    pub(super) loaded: bool,
+    pub(super) pid: Option<libc::pid_t>,
+    pub(super) loaded_generation: Option<String>,
+}
+
+pub(super) trait BridgeLaunchdOps: Send + Sync {
+    fn inspect_job(&self, label: &str) -> Result<BridgeLaunchdJobState, String>;
+    fn bootout(&self, label: &str) -> Result<(), String>;
+    fn wait_owner_exited(
+        &self,
+        pid: u32,
+        start_sec: Option<u64>,
+        start_usec: Option<u64>,
+    ) -> Result<(), String>;
+    fn bootstrap(&self, plist: &Path, label: &str) -> Result<(), String>;
+}
+
+pub(super) fn parse_launchd_print_job_state(stdout: &str) -> BridgeLaunchdJobState {
+    let pid = stdout.lines().find_map(|line| {
         let value = line.trim().strip_prefix("pid = ")?;
         value.parse::<libc::pid_t>().ok().filter(|pid| *pid > 0)
-    })
+    });
+    let loaded_generation = crate::link::ownership::parse_launchd_environment_value(
+        stdout,
+        "HERDR_MCP_RUNTIME_GENERATION",
+    );
+    BridgeLaunchdJobState {
+        loaded: true,
+        pid,
+        loaded_generation,
+    }
+}
+
+pub(super) fn is_launchd_not_found_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("could not find")
+        || lower.contains("not found")
+        || lower.contains("no such process")
+        || lower.contains("no such service")
+}
+
+#[cfg(not(test))]
+const LAUNCHD_HANDOFF_BOOTOUT_BUDGET: Duration = Duration::from_secs(10);
+#[cfg(not(test))]
+const LAUNCHD_HANDOFF_ABSENT_BUDGET: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const LAUNCHD_HANDOFF_BOOTSTRAP_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+#[cfg(not(test))]
+struct RealBridgeLaunchd;
+
+#[cfg(not(test))]
+impl BridgeLaunchdOps for RealBridgeLaunchd {
+    fn inspect_job(&self, label: &str) -> Result<BridgeLaunchdJobState, String> {
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, label);
+        let mut command = std::process::Command::new("/bin/launchctl");
+        command.args(["print", &target]);
+        let output = crate::child_process::run_bounded_output(
+            &mut command,
+            LAUNCHCTL_TIMEOUT,
+            LAUNCHCTL_MAX_BYTES,
+        )
+        .map_err(|error| format!("cannot execute launchctl print {target}: {error}"))?
+        .ok_or_else(|| format!("launchctl print {target} timed out"))?;
+        if output.status.success() {
+            return Ok(parse_launchd_print_job_state(&String::from_utf8_lossy(
+                &output.stdout,
+            )));
+        }
+        let detail = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        if is_launchd_not_found_detail(&detail) {
+            return Ok(BridgeLaunchdJobState {
+                loaded: false,
+                pid: None,
+                loaded_generation: None,
+            });
+        }
+        Err(format!(
+            "launchctl print {target} failed: {}",
+            detail.trim()
+        ))
+    }
+
+    fn bootout(&self, label: &str) -> Result<(), String> {
+        if !self.inspect_job(label)?.loaded {
+            return Ok(());
+        }
+        let target = format!("gui/{}/{}", unsafe { libc::getuid() }, label);
+        let mut command = std::process::Command::new("/bin/launchctl");
+        command.args(["bootout", &target]);
+        match crate::child_process::run_bounded_output(
+            &mut command,
+            LAUNCHCTL_TIMEOUT,
+            LAUNCHCTL_MAX_BYTES,
+        ) {
+            Ok(Some(output)) if output.status.success() => {}
+            Ok(Some(output)) => {
+                let detail = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    String::from_utf8_lossy(&output.stdout).trim()
+                );
+                if !is_launchd_not_found_detail(&detail) {
+                    return Err(format!(
+                        "launchctl bootout failed for {label}: {}",
+                        detail.trim()
+                    ));
+                }
+            }
+            Ok(None) => {
+                return Err(format!("launchctl bootout timed out for {label}"));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot execute launchctl bootout for {label}: {error}"
+                ));
+            }
+        }
+        let deadline = Instant::now() + LAUNCHD_HANDOFF_BOOTOUT_BUDGET;
+        loop {
+            if !self.inspect_job(label)?.loaded {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "launchd service {label} remained loaded after bootout"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_owner_exited(
+        &self,
+        pid: u32,
+        start_sec: Option<u64>,
+        start_usec: Option<u64>,
+    ) -> Result<(), String> {
+        let pid_i32 =
+            libc::pid_t::try_from(pid).map_err(|_| format!("invalid source owner pid {pid}"))?;
+        let deadline = Instant::now() + LAUNCHD_HANDOFF_BOOTOUT_BUDGET;
+        loop {
+            match platform_observe_macos::observe_pid(pid_i32) {
+                Err(ObserveError::ProcessGone) => return Ok(()),
+                Ok(obs)
+                    if start_sec.is_some_and(|s| obs.lifetime.started.seconds != s)
+                        || start_usec.is_some_and(|u| obs.lifetime.started.micros != u) =>
+                {
+                    return Ok(());
+                }
+                Ok(_) | Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "previous managed owner pid {pid} still alive after bootout"
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot confirm previous managed owner pid {pid} exited: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn bootstrap(&self, plist: &Path, label: &str) -> Result<(), String> {
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let mut last_error = "launchctl bootstrap did not run".to_owned();
+        for attempt in 0..=LAUNCHD_HANDOFF_BOOTSTRAP_RETRY_DELAYS.len() {
+            let absent_deadline = Instant::now() + LAUNCHD_HANDOFF_ABSENT_BUDGET;
+            loop {
+                match self.inspect_job(label) {
+                    Ok(state) if !state.loaded => break,
+                    Ok(_) if Instant::now() < absent_deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "launchd service {label} remained loaded before bootstrap"
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut command = std::process::Command::new("/bin/launchctl");
+            command.args([
+                std::ffi::OsStr::new("bootstrap"),
+                std::ffi::OsStr::new(&domain),
+                plist.as_os_str(),
+            ]);
+            match crate::child_process::run_bounded_output(
+                &mut command,
+                LAUNCHCTL_TIMEOUT,
+                LAUNCHCTL_MAX_BYTES,
+            ) {
+                Ok(Some(output)) if output.status.success() => return Ok(()),
+                Ok(Some(output)) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    last_error = format!("{} {}", stderr.trim(), stdout.trim())
+                        .trim()
+                        .to_owned();
+                    if last_error.is_empty() {
+                        last_error = format!("launchctl bootstrap exited with {}", output.status);
+                    }
+                }
+                Ok(None) => {
+                    last_error = "launchctl bootstrap timed out".to_owned();
+                }
+                Err(error) => {
+                    last_error = format!("cannot execute launchctl bootstrap: {error}");
+                }
+            }
+            if let Some(delay) = LAUNCHD_HANDOFF_BOOTSTRAP_RETRY_DELAYS.get(attempt).copied() {
+                std::thread::sleep(delay);
+            }
+        }
+        Err(format!(
+            "launchctl bootstrap failed for {label} after {} attempts: {last_error}",
+            LAUNCHD_HANDOFF_BOOTSTRAP_RETRY_DELAYS.len() + 1
+        ))
+    }
+}
+
+fn resolve_bridge_launchd_ops(
+    config_dir: &Path,
+    test_harness: Option<&DeclaredBridgeTestContext>,
+) -> Result<Arc<dyn BridgeLaunchdOps>, String> {
+    #[cfg(test)]
+    {
+        if let Some(harness) = test_harness
+            && let Some(override_ops) = &harness.launchd_override
+        {
+            return Ok(Arc::clone(override_ops));
+        }
+        if let Some(hook) = active_bridge_launchd_test_hook(config_dir) {
+            return Ok(hook);
+        }
+        Err("legacy_bridge_refused:test_launchd_hook_missing".to_owned())
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (config_dir, test_harness);
+        Ok(Arc::new(RealBridgeLaunchd))
+    }
+}
+
+fn source_owner_still_holds_job(
+    journal: &BridgeProgramTxJournal,
+    state: &BridgeLaunchdJobState,
+) -> bool {
+    if !state.loaded {
+        return false;
+    }
+    let Some(old_pid) = journal.source_owner_pid else {
+        return false;
+    };
+    if state.pid != libc::pid_t::try_from(old_pid).ok() {
+        return false;
+    }
+    let Ok(pid) = libc::pid_t::try_from(old_pid) else {
+        return false;
+    };
+    match platform_observe_macos::observe_pid(pid) {
+        Ok(obs) => {
+            journal
+                .source_owner_start_sec
+                .is_none_or(|s| obs.lifetime.started.seconds == s)
+                && journal
+                    .source_owner_start_usec
+                    .is_none_or(|u| obs.lifetime.started.micros == u)
+        }
+        Err(ObserveError::ProcessGone) => false,
+        Err(_) => true,
+    }
+}
+
+fn launchd_handoff_already_completed(
+    launchd: &dyn BridgeLaunchdOps,
+    journal: &BridgeProgramTxJournal,
+) -> Result<bool, String> {
+    let state = launchd.inspect_job(&journal.service_label)?;
+    Ok(state.loaded
+        && state.loaded_generation.as_deref() == Some(journal.target_generation.as_str())
+        && !source_owner_still_holds_job(journal, &state))
+}
+
+fn resolve_split_plist_path(journal: &BridgeProgramTxJournal) -> Result<PathBuf, String> {
+    let home = crate::paths::home_dir()
+        .ok_or_else(|| "cannot resolve HOME for split LaunchAgent plist".to_owned())?;
+    let launch_agents = home.join("Library/LaunchAgents");
+    for dir in [
+        home.as_path(),
+        &home.join("Library"),
+        launch_agents.as_path(),
+    ] {
+        ensure_real_dir(dir)?;
+    }
+    Ok(launch_agents.join(format!("{}.plist", journal.service_label)))
+}
+
+// Decision: `bootout` + wait old owner exited + `bootstrap` (not `kickstart -k`) is
+// required because `commit_program_choice` mutates `EnvironmentVariables.HERDR_MCP_RUNTIME_GENERATION`
+// in the split server plist, and `kickstart -k` keeps launchd's cached job environment.
+// Only `journal.service_label` (`dev.herdr-mcp.server`) is handed off here: `link-prod`
+// stays running so a single Link connection persists (and `link/run.rs` refuses `Chosen`
+// until `OwnerConfirmed`), `herdr-supervisor` and `auto-update` have unchanged plists,
+// and `health-watchdog` yields via `lsof -t service-mutation.lock` while the lease is held.
+fn handoff_launchd_owner(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    launchd: &dyn BridgeLaunchdOps,
+    test_harness: Option<&DeclaredBridgeTestContext>,
+) -> Result<(), String> {
+    let _ = test_harness;
+    match read_existing_bridge_journal(&paths.config_dir)? {
+        None => return Ok(()),
+        Some(fresh) => {
+            if fresh.phase == BridgeTxPhase::OwnerConfirmed {
+                return Ok(());
+            }
+            if fresh != *journal
+                || fresh.phase != BridgeTxPhase::Chosen
+                || fresh.business_admitted
+                || fresh.service_label != paths.instance.service_label()
+            {
+                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+            }
+        }
+    }
+
+    let plist_path = resolve_split_plist_path(journal)
+        .map_err(|error| format!("legacy_bridge_refused:local_identity:{error}"))?;
+    let mut booted_out = false;
+    let handoff_result = (|| -> Result<(), String> {
+        let initial_state = launchd.inspect_job(&journal.service_label)?;
+        if initial_state.loaded {
+            if initial_state.loaded_generation.as_deref()
+                == Some(journal.target_generation.as_str())
+                && !source_owner_still_holds_job(journal, &initial_state)
+            {
+                return Ok(());
+            }
+            if initial_state.loaded_generation.as_deref()
+                != Some(journal.source_generation.as_str())
+                && !source_owner_still_holds_job(journal, &initial_state)
+            {
+                return Err(format!(
+                    "unexpected loaded launchd generation {} for {}",
+                    initial_state
+                        .loaded_generation
+                        .as_deref()
+                        .unwrap_or("missing"),
+                    journal.service_label
+                ));
+            }
+            launchd.bootout(&journal.service_label)?;
+            booted_out = true;
+            if let Some(old_pid) = journal.source_owner_pid {
+                launchd.wait_owner_exited(
+                    old_pid,
+                    journal.source_owner_start_sec,
+                    journal.source_owner_start_usec,
+                )?;
+            }
+            #[cfg(test)]
+            if let Some(harness) = test_harness
+                && harness.exit_after_bootout_before_bootstrap()
+            {
+                std::process::exit(81);
+            }
+        } else if let Some(old_pid) = journal.source_owner_pid {
+            launchd.wait_owner_exited(
+                old_pid,
+                journal.source_owner_start_sec,
+                journal.source_owner_start_usec,
+            )?;
+        }
+
+        let current_link = paths.config_dir.join("runtime/current");
+        let actual_rel = fs::read_link(&current_link)
+            .map_err(|error| format!("cannot verify runtime/current before bootstrap: {error}"))?;
+        if actual_rel != PathBuf::from("generations").join(&journal.target_generation) {
+            return Err("runtime/current drifted before launchd bootstrap".to_owned());
+        }
+        let plist_bytes = read_bounded_regular_file(
+            &plist_path,
+            PLIST_MAX_BYTES,
+            "split plist before bootstrap",
+        )?;
+        if sha256_bytes(&plist_bytes) != journal.target_plist_sha256 {
+            return Err("split plist digest drifted before launchd bootstrap".to_owned());
+        }
+
+        launchd.bootstrap(&plist_path, &journal.service_label)?;
+        let reloaded = launchd.inspect_job(&journal.service_label)?;
+        if !reloaded.loaded
+            || reloaded.loaded_generation.as_deref() != Some(journal.target_generation.as_str())
+        {
+            return Err(format!(
+                "launchd did not load target generation {} for {}",
+                journal.target_generation, journal.service_label
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(handoff_err) = handoff_result {
+        return Err(restore_program_config_after_handoff_failure(
+            paths,
+            journal,
+            &plist_path,
+            launchd,
+            booted_out,
+            &handoff_err,
+        ));
+    }
+    Ok(())
+}
+
+fn restore_program_config_after_handoff_failure(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    plist_path: &Path,
+    launchd: &dyn BridgeLaunchdOps,
+    booted_out: bool,
+    handoff_err: &str,
+) -> String {
+    // Safety gates: never rewind program config if the new owner already took over or
+    // if launchd already reports the target generation loaded.
+    match read_existing_bridge_journal(&paths.config_dir) {
+        Ok(Some(fresh))
+            if fresh == *journal
+                && fresh.phase == BridgeTxPhase::Chosen
+                && !fresh.business_admitted => {}
+        _ => {
+            return format!(
+                "legacy_bridge_refused:uncertain_commit:owner_took_over_during_handoff:{handoff_err}"
+            );
+        }
+    }
+    if let Ok(state) = launchd.inspect_job(&journal.service_label)
+        && state.loaded
+        && state.loaded_generation.as_deref() == Some(journal.target_generation.as_str())
+    {
+        return format!(
+            "legacy_bridge_refused:uncertain_commit:target_already_loaded:{handoff_err}"
+        );
+    }
+
+    let restore_program = (|| -> Result<(), String> {
+        let tx_dir = paths.config_dir.join("update/bridge-tx");
+        let backup_path = tx_dir.join(format!("source-plist-{}.bak", journal.job_id));
+        let (_, backup_bytes) = open_and_read_bounded_regular_file(
+            &backup_path,
+            PLIST_MAX_BYTES,
+            "source plist backup",
+        )?;
+        if sha256_bytes(&backup_bytes) != journal.source_plist_sha256 {
+            return Err("source plist backup digest mismatch".to_owned());
+        }
+
+        let runtime_dir = paths.config_dir.join("runtime");
+        let source_bin = runtime_dir
+            .join("generations")
+            .join(&journal.source_generation)
+            .join("herdr-mcp");
+        ensure_real_regular_file(&source_bin)?;
+        let source_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&source_bin)
+            .map_err(|error| {
+                format!(
+                    "cannot open source binary {}: {error}",
+                    source_bin.display()
+                )
+            })?;
+        verify_open_file_sha256(&source_file, &journal.source_sha256)?;
+
+        let current_link = runtime_dir.join("current");
+        let source_rel = PathBuf::from("generations").join(&journal.source_generation);
+        let temp_link = runtime_dir.join(format!(
+            ".current-bridge-restore-{}-{}",
+            std::process::id(),
+            super::now_ms_i64()
+        ));
+        symlink(&source_rel, &temp_link)
+            .map_err(|error| format!("cannot create source runtime/current symlink: {error}"))?;
+        if let Err(error) = fs::rename(&temp_link, &current_link) {
+            let _ = fs::remove_file(&temp_link);
+            return Err(format!("cannot restore runtime/current symlink: {error}"));
+        }
+        service_manager::sync_dir(&runtime_dir)?;
+
+        service_manager::atomic_write_fsynced_with_parent_sync(
+            plist_path,
+            &backup_bytes,
+            0o600,
+            || {},
+            service_manager::sync_dir,
+        )?;
+
+        if fs::read_link(&current_link)
+            .map_err(|error| format!("cannot verify restored runtime/current: {error}"))?
+            != source_rel
+        {
+            return Err("restored runtime/current verification failed".to_owned());
+        }
+        let restored_plist =
+            read_bounded_regular_file(plist_path, PLIST_MAX_BYTES, "restored split plist")?;
+        if sha256_bytes(&restored_plist) != journal.source_plist_sha256 {
+            return Err("restored split plist digest mismatch".to_owned());
+        }
+        Ok(())
+    })();
+
+    if let Err(restore_err) = restore_program {
+        return format!(
+            "legacy_bridge_refused:uncertain_commit:program_restore_failed:{handoff_err}; restore={restore_err}"
+        );
+    }
+
+    // Program config only is now restored (state.db, broker, and Link were never touched).
+    // If bootout already unloaded the source job, reload the restored source plist so the
+    // original owner resumes serving.
+    let should_reload_source = booted_out
+        || matches!(
+            launchd.inspect_job(&journal.service_label),
+            Ok(state) if !state.loaded
+        );
+    let source_reload_result = if should_reload_source {
+        launchd.bootstrap(plist_path, &journal.service_label)
+    } else {
+        Ok(())
+    };
+    let source_reloaded = source_reload_result.is_ok();
+
+    if let Err(archive_err) =
+        archive_bridge_tx_files(&paths.config_dir, &journal.job_id, Some("handoff-restored"))
+    {
+        return format!(
+            "legacy_bridge_refused:uncertain_commit:journal_archive_failed:{handoff_err}; archive={archive_err}"
+        );
+    }
+
+    let detail = format!(
+        "legacy bridge launchd handoff failed ({handoff_err}); program config restored to {} (source_reloaded={source_reloaded})",
+        journal.source_generation
+    );
+    if let Ok(store) = UpdateStore::open(paths) {
+        let _ = store.update_update_job(
+            &journal.job_id,
+            "failed",
+            Some(&detail),
+            None,
+            super::now_ms_i64(),
+        );
+    }
+
+    match source_reload_result {
+        Ok(()) => format!("legacy_bridge_refused:handoff_failed_program_restored:{handoff_err}"),
+        Err(reload_err) => format!(
+            "legacy_bridge_refused:handoff_failed_program_restored:{handoff_err}; source_reload_failed={reload_err}"
+        ),
+    }
 }
 
 fn resolve_running_owner_pid(
@@ -4318,7 +4932,7 @@ pub(crate) fn takeover_bridge_owner_before_business(
             .map(Some);
     }
 
-    let _lease = ServiceMutationLease::acquire(&paths.config_dir)
+    let _lease = acquire_takeover_mutation_lease(&paths.config_dir)
         .map_err(|error| format!("bridge_owner_takeover_refused:lease:{error}"))?;
     ensure_no_conflicting_app_tx(&paths.config_dir)
         .map_err(|_| "bridge_owner_takeover_refused:conflicting_transaction".to_owned())?;
@@ -4384,6 +4998,25 @@ pub(crate) fn takeover_bridge_owner_before_business(
         recheck_vnode,
     )
     .map(Some)
+}
+
+/// Acquire `ServiceMutationLease` for the newly started owner process, waiting
+/// briefly if the exiting bridge worker is still dropping its lease right after
+/// `launchctl bootstrap`.
+fn acquire_takeover_mutation_lease(config_dir: &Path) -> Result<ServiceMutationLease, String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match ServiceMutationLease::acquire(config_dir) {
+            Ok(lease) => return Ok(lease),
+            Err(error)
+                if error.contains("another service mutation is in progress")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Every admitted takeover registers its proven business store before any
@@ -5114,6 +5747,53 @@ pub(crate) fn install_bridge_owner_test_hook(
 }
 
 #[cfg(test)]
+fn bridge_launchd_test_hooks()
+-> &'static Mutex<std::collections::HashMap<PathBuf, Arc<dyn BridgeLaunchdOps>>> {
+    static HOOKS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, Arc<dyn BridgeLaunchdOps>>>,
+    > = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn active_bridge_launchd_test_hook(config_dir: &Path) -> Option<Arc<dyn BridgeLaunchdOps>> {
+    let key = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    bridge_launchd_test_hooks()
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+}
+
+#[cfg(test)]
+pub(super) struct BridgeLaunchdTestHookGuard {
+    key: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for BridgeLaunchdTestHookGuard {
+    fn drop(&mut self) {
+        bridge_launchd_test_hooks()
+            .lock()
+            .unwrap()
+            .remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn install_bridge_launchd_test_hook(
+    config_dir: &Path,
+    ops: Arc<dyn BridgeLaunchdOps>,
+) -> BridgeLaunchdTestHookGuard {
+    let key = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    bridge_launchd_test_hooks()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), ops);
+    BridgeLaunchdTestHookGuard { key }
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BridgeCrashPoint {
     AfterConsumeBeforeLease,
@@ -5123,6 +5803,8 @@ pub(super) enum BridgeCrashPoint {
     ExitAfterCurrentBeforePlist,
     ExitAfterPlistRenameBeforeDirSync,
     ExitAfterChosenConfirmedBeforeRowReconcile,
+    ExitAfterRowReconcileBeforeHandoff,
+    ExitAfterBootoutBeforeBootstrap,
     TamperPlistBeforeReplace,
 }
 
@@ -5160,6 +5842,7 @@ pub(super) struct DeclaredBridgeTestContext {
     pub(super) step_trace: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
     pub(super) after_no_journal_hook: Option<AfterNoJournalHook>,
     pub(super) sync_events: Option<SyncEventLog>,
+    pub(super) launchd_override: Option<Arc<dyn BridgeLaunchdOps>>,
 }
 
 #[cfg(test)]
@@ -5203,6 +5886,14 @@ impl DeclaredBridgeTestContext {
 
     fn exit_after_chosen_confirmed_before_row_reconcile(&self) -> bool {
         self.crash_point == Some(BridgeCrashPoint::ExitAfterChosenConfirmedBeforeRowReconcile)
+    }
+
+    fn exit_after_row_reconcile_before_handoff(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterRowReconcileBeforeHandoff)
+    }
+
+    fn exit_after_bootout_before_bootstrap(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterBootoutBeforeBootstrap)
     }
 
     fn tamper_plist_before_replace(&self) -> bool {

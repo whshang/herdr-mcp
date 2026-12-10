@@ -517,7 +517,13 @@ pub(super) mod joined {
             verified_target_manifest_after_sigstore_for_test, verify_after_sigstore_for_test,
             verify_claimed,
         },
-        legacy_worker::{self, Choice, LayoutTransaction, ProofSource},
+        legacy_worker::{
+            self, BridgeLaunchdJobState, BridgeLaunchdOps, BridgeOwnerTestHook, BridgeTxPhase,
+            Choice, LayoutTransaction, ProofSource, install_bridge_launchd_test_hook,
+            install_bridge_owner_test_hook, is_launchd_not_found_detail,
+            parse_launchd_print_job_state, read_existing_bridge_journal,
+            takeover_bridge_owner_before_business,
+        },
         sha256_bytes,
     };
     use crate::updater_store::UpdateStore;
@@ -2080,6 +2086,127 @@ pub(super) mod joined {
         }
     }
 
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct FakeLaunchdDiskState {
+        loaded: bool,
+        pid: Option<libc::pid_t>,
+        loaded_generation: Option<String>,
+        next_pid: libc::pid_t,
+        fail_bootout: bool,
+        fail_bootstrap_generation: Option<String>,
+        events: Vec<String>,
+    }
+
+    struct FileBackedFakeLaunchd {
+        state_path: PathBuf,
+        io_lock: Mutex<()>,
+    }
+
+    impl FileBackedFakeLaunchd {
+        fn new(state_path: PathBuf) -> Self {
+            Self {
+                state_path,
+                io_lock: Mutex::new(()),
+            }
+        }
+
+        fn read_state(&self) -> Result<FakeLaunchdDiskState, String> {
+            let bytes = fs::read(&self.state_path)
+                .map_err(|error| format!("cannot read fake launchd state: {error}"))?;
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("cannot parse fake launchd state: {error}"))
+        }
+
+        fn write_state(&self, state: &FakeLaunchdDiskState) -> Result<(), String> {
+            let tmp = self.state_path.with_extension(format!(
+                "tmp-{}-{}",
+                std::process::id(),
+                crate::updater::now_ms_i64()
+            ));
+            let bytes = serde_json::to_vec_pretty(state)
+                .map_err(|error| format!("cannot encode fake launchd state: {error}"))?;
+            fs::write(&tmp, bytes)
+                .map_err(|error| format!("cannot write fake launchd tmp state: {error}"))?;
+            fs::rename(&tmp, &self.state_path)
+                .map_err(|error| format!("cannot replace fake launchd state: {error}"))
+        }
+    }
+
+    fn read_plist_runtime_generation(plist_path: &Path) -> Result<Option<String>, String> {
+        let value = plist::Value::from_file(plist_path)
+            .map_err(|error| format!("cannot parse plist {}: {error}", plist_path.display()))?;
+        Ok(value
+            .as_dictionary()
+            .and_then(|d| d.get("EnvironmentVariables"))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|env| env.get("HERDR_MCP_RUNTIME_GENERATION"))
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned))
+    }
+
+    impl BridgeLaunchdOps for FileBackedFakeLaunchd {
+        fn inspect_job(&self, _label: &str) -> Result<BridgeLaunchdJobState, String> {
+            let _guard = self.io_lock.lock().unwrap();
+            let state = self.read_state()?;
+            Ok(BridgeLaunchdJobState {
+                loaded: state.loaded,
+                pid: state.pid,
+                loaded_generation: state.loaded_generation,
+            })
+        }
+
+        fn bootout(&self, label: &str) -> Result<(), String> {
+            let _guard = self.io_lock.lock().unwrap();
+            let mut state = self.read_state()?;
+            state.events.push(format!("bootout:{label}"));
+            if state.fail_bootout {
+                self.write_state(&state)?;
+                return Err(format!("simulated bootout failure for {label}"));
+            }
+            state.loaded = false;
+            state.pid = None;
+            state.loaded_generation = None;
+            self.write_state(&state)
+        }
+
+        fn wait_owner_exited(
+            &self,
+            pid: u32,
+            _start_sec: Option<u64>,
+            _start_usec: Option<u64>,
+        ) -> Result<(), String> {
+            let _guard = self.io_lock.lock().unwrap();
+            let mut state = self.read_state()?;
+            state.events.push(format!("wait_owner_exited:{pid}"));
+            self.write_state(&state)
+        }
+
+        fn bootstrap(&self, plist: &Path, label: &str) -> Result<(), String> {
+            let _guard = self.io_lock.lock().unwrap();
+            let mut state = self.read_state()?;
+            let plist_gen = read_plist_runtime_generation(plist)?;
+            state.events.push(format!(
+                "bootstrap:{label}:{}",
+                plist_gen.as_deref().unwrap_or("missing")
+            ));
+            if state.fail_bootstrap_generation.as_deref() == plist_gen.as_deref()
+                && state.fail_bootstrap_generation.is_some()
+            {
+                self.write_state(&state)?;
+                return Err(format!(
+                    "simulated bootstrap failure for {label} ({})",
+                    plist_gen.as_deref().unwrap_or("missing")
+                ));
+            }
+            let next_pid = state.next_pid;
+            state.next_pid += 1;
+            state.loaded = true;
+            state.pid = Some(next_pid);
+            state.loaded_generation = plist_gen;
+            self.write_state(&state)
+        }
+    }
+
     struct ProductionBridgeRig {
         root: PathBuf,
         config: PathBuf,
@@ -2095,13 +2222,16 @@ pub(super) mod joined {
         helper_marker: PathBuf,
         broker_files: Vec<(PathBuf, Vec<u8>)>,
         link_files: Vec<(PathBuf, Vec<u8>)>,
+        fake_launchd: Arc<FileBackedFakeLaunchd>,
         owner_child: ChildGuard,
         writer: crate::state_store::StateStore,
+        _launchd_guard: legacy_worker::BridgeLaunchdTestHookGuard,
         _env: EnvGuard,
     }
 
     impl Drop for ProductionBridgeRig {
         fn drop(&mut self) {
+            crate::state_store::unbind_bridge_business_store_for_test(&self.config);
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -2266,6 +2396,27 @@ pub(super) mod joined {
             fs::write(&staged_bin, &target_bytes).unwrap();
             fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o700)).unwrap();
 
+            let launchd_state_path = root.join("fake-launchd-state.json");
+            let initial_launchd_state = FakeLaunchdDiskState {
+                loaded: true,
+                pid: Some(owner_child.0.id() as libc::pid_t),
+                loaded_generation: Some(gen_a.clone()),
+                next_pid: 90_001,
+                fail_bootout: false,
+                fail_bootstrap_generation: None,
+                events: Vec::new(),
+            };
+            fs::write(
+                &launchd_state_path,
+                serde_json::to_vec_pretty(&initial_launchd_state).unwrap(),
+            )
+            .unwrap();
+            let fake_launchd = Arc::new(FileBackedFakeLaunchd::new(launchd_state_path.clone()));
+            let launchd_guard = install_bridge_launchd_test_hook(
+                &config,
+                Arc::clone(&fake_launchd) as Arc<dyn BridgeLaunchdOps>,
+            );
+
             let env_guard = EnvGuard::set(&[
                 ("HOME", home.as_os_str()),
                 ("HERDR_MCP_CONFIG_DIR", config.as_os_str()),
@@ -2273,6 +2424,10 @@ pub(super) mod joined {
                 ("HERDR_MCP_STATE_DIR", config.as_os_str()),
                 ("HERDR_MCP_DEV_STATE_DIR", root.join("dev").as_os_str()),
                 ("HERDR_SOCKET_PATH", root.join("herdr.sock").as_os_str()),
+                (
+                    "HERDR_TEST_BRIDGE_LAUNCHD_STATE",
+                    launchd_state_path.as_os_str(),
+                ),
             ]);
             let paths = crate::paths::RuntimePaths::discover().unwrap();
             assert!(paths.instance.is_default());
@@ -2311,8 +2466,10 @@ pub(super) mod joined {
                 helper_marker,
                 broker_files,
                 link_files,
+                fake_launchd,
                 owner_child,
                 writer,
+                _launchd_guard: launchd_guard,
                 _env: env_guard,
             }
         }
@@ -2452,6 +2609,13 @@ pub(super) mod joined {
             .filter(|line| !line.is_empty())
             .map(PathBuf::from);
 
+        let _launchd_guard = std::env::var_os("HERDR_TEST_BRIDGE_LAUNCHD_STATE").map(|path| {
+            install_bridge_launchd_test_hook(
+                &config,
+                Arc::new(FileBackedFakeLaunchd::new(PathBuf::from(path))),
+            )
+        });
+
         let target_version = std::env::var("HERDR_TEST_BRIDGE_TARGET_VERSION")
             .unwrap_or_else(|_| "1.5.0".to_owned());
         if crash_mode == "run_public_worker" {
@@ -2532,6 +2696,12 @@ pub(super) mod joined {
             "exit_after_chosen_confirmed" => {
                 Some(legacy_worker::BridgeCrashPoint::ExitAfterChosenConfirmedBeforeRowReconcile)
             }
+            "exit_after_row_reconcile" => {
+                Some(legacy_worker::BridgeCrashPoint::ExitAfterRowReconcileBeforeHandoff)
+            }
+            "exit_after_bootout" => {
+                Some(legacy_worker::BridgeCrashPoint::ExitAfterBootoutBeforeBootstrap)
+            }
             "run_to_completion" => None,
             other => panic!("unknown bridge crash mode: {other}"),
         };
@@ -2550,6 +2720,7 @@ pub(super) mod joined {
                 step_trace: Arc::clone(&step_trace),
                 after_no_journal_hook: None,
                 sync_events: None,
+                launchd_override: None,
             },
             || {
                 crate::run_public_argv(
@@ -2830,6 +3001,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -2870,6 +3042,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -2909,6 +3082,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -2966,6 +3140,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -3034,6 +3209,7 @@ pub(super) mod joined {
                 "journal_persist",
                 "choose_program",
                 "edge_complete",
+                "launchd_handoff",
             ]
         );
         {
@@ -3149,6 +3325,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace_1),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -3190,6 +3367,7 @@ pub(super) mod joined {
                         step_trace: Arc::clone(&trace_2),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -3321,6 +3499,7 @@ pub(super) mod joined {
                         step_trace: Arc::clone(&trace_2),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -3419,6 +3598,7 @@ pub(super) mod joined {
                         step_trace: Arc::clone(&trace_2),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -3522,6 +3702,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace_1),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -3556,6 +3737,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -3623,6 +3805,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -3683,6 +3866,7 @@ pub(super) mod joined {
                     step_trace: Arc::new(Mutex::new(Vec::new())),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -3871,6 +4055,7 @@ pub(super) mod joined {
                     step_trace: Arc::clone(&trace),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -4004,6 +4189,7 @@ pub(super) mod joined {
                             UpdateStore::read_existing_job(&hook_paths, &hook_job_id).unwrap();
                     })),
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -4136,6 +4322,7 @@ pub(super) mod joined {
                             *hook_child_pid.lock().unwrap() = Some(pid);
                         })),
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -4230,6 +4417,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: Some(Arc::clone(&syncs)),
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -4316,6 +4504,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: Some(Arc::clone(&syncs)),
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -4622,6 +4811,7 @@ pub(super) mod joined {
                     step_trace: Arc::new(Mutex::new(Vec::new())),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || crate::updater::recover_or_reject_active_update(&mut store, &paths),
             )
@@ -4826,6 +5016,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -4939,6 +5130,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -5018,6 +5210,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -5206,6 +5399,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -5264,6 +5458,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -5444,6 +5639,7 @@ pub(super) mod joined {
                         assert_eq!(code, crate::updater::WORKER_HARD_TIMEOUT_EXIT_CODE);
                     })),
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -5685,6 +5881,7 @@ pub(super) mod joined {
                     step_trace: Arc::new(Mutex::new(Vec::new())),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -5831,6 +6028,7 @@ pub(super) mod joined {
                     step_trace: Arc::new(Mutex::new(Vec::new())),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -6624,6 +6822,7 @@ pub(super) mod joined {
                     step_trace: trace,
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -6873,6 +7072,7 @@ pub(super) mod joined {
                 step_trace: Arc::clone(&trace),
                 after_no_journal_hook: None,
                 sync_events: None,
+                launchd_override: None,
             },
             || {
                 crate::run_public_argv(
@@ -6935,6 +7135,7 @@ pub(super) mod joined {
                         step_trace: Arc::new(Mutex::new(Vec::new())),
                         after_no_journal_hook: None,
                         sync_events: None,
+                        launchd_override: None,
                     },
                     || {
                         crate::run_public_argv(
@@ -7028,6 +7229,7 @@ pub(super) mod joined {
                     step_trace: Arc::new(Mutex::new(Vec::new())),
                     after_no_journal_hook: None,
                     sync_events: None,
+                    launchd_override: None,
                 },
                 || {
                     crate::run_public_argv(
@@ -7219,5 +7421,735 @@ pub(super) mod joined {
                 .state,
             "superseded"
         );
+    }
+
+    #[test]
+    fn legacy_worker_parse_launchd_print_job_state_and_not_found_detection() {
+        let running = "\
+gui/501/dev.herdr-mcp.server = {
+\tactive count = 1
+\tstate = running
+\tpid = 4242
+\tenvironment = {
+\t\tHERDR_MCP_CONFIG_DIR => /Users/alice/.config/herdr-mcp
+\t\tHERDR_MCP_RUNTIME_GENERATION => rust-0123456789abcdef
+\t}
+}";
+        let parsed = parse_launchd_print_job_state(running);
+        assert!(parsed.loaded);
+        assert_eq!(parsed.pid, Some(4242));
+        assert_eq!(
+            parsed.loaded_generation.as_deref(),
+            Some("rust-0123456789abcdef")
+        );
+
+        let waiting = "state = waiting\nenvironment = {\n\tHERDR_MCP_RUNTIME_GENERATION => rust-fedcba9876543210\n}";
+        let parsed_waiting = parse_launchd_print_job_state(waiting);
+        assert!(parsed_waiting.loaded);
+        assert_eq!(parsed_waiting.pid, None);
+        assert_eq!(
+            parsed_waiting.loaded_generation.as_deref(),
+            Some("rust-fedcba9876543210")
+        );
+
+        assert!(is_launchd_not_found_detail(
+            "Could not find service \"dev.herdr-mcp.server\" in domain for uid: 501"
+        ));
+        assert!(is_launchd_not_found_detail("No such process"));
+        assert!(!is_launchd_not_found_detail("Operation not permitted"));
+        assert!(!is_launchd_not_found_detail("timed out"));
+    }
+
+    #[test]
+    fn legacy_worker_launchd_handoff_stops_old_owner_and_admits_new_owner_after_durable_choice() {
+        let _guard = crate::test_env::lock();
+        let rig = ProductionBridgeRig::new();
+        let gen_a_bin = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.gen_a)
+            .join("herdr-mcp");
+        let old_child = ChildGuard(
+            Command::new(&gen_a_bin)
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let old_pid = old_child.0.id() as libc::pid_t;
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: false,
+            fail_complete: false,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let cas_client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+
+        let store_meta_before = fs::metadata(rig.config.join("state.db")).unwrap();
+        let owner_launchd_pid = Arc::new(Mutex::new(Some(old_pid)));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct RealProcessFakeLaunchd {
+            config_dir: PathBuf,
+            gen_a: String,
+            gen_b: String,
+            old_owner: Mutex<Option<ChildGuard>>,
+            loaded: Mutex<bool>,
+            pid: Arc<Mutex<Option<libc::pid_t>>>,
+            loaded_generation: Mutex<Option<String>>,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl BridgeLaunchdOps for RealProcessFakeLaunchd {
+            fn inspect_job(&self, label: &str) -> Result<BridgeLaunchdJobState, String> {
+                assert_eq!(label, crate::instance::DEFAULT_SERVICE_LABEL);
+                Ok(BridgeLaunchdJobState {
+                    loaded: *self.loaded.lock().unwrap(),
+                    pid: *self.pid.lock().unwrap(),
+                    loaded_generation: self.loaded_generation.lock().unwrap().clone(),
+                })
+            }
+
+            fn bootout(&self, label: &str) -> Result<(), String> {
+                assert_eq!(label, crate::instance::DEFAULT_SERVICE_LABEL);
+                // Handoff must hold `ServiceMutationLease` (suppressing health-watchdog)
+                // and must only stop the old owner AFTER durable `Chosen` + `current`/plist switch.
+                let lease_err =
+                    crate::service_manager::ServiceMutationLease::acquire(&self.config_dir)
+                        .err()
+                        .expect("ServiceMutationLease must be held during bootout");
+                assert!(
+                    lease_err.contains("another service mutation is in progress"),
+                    "unexpected lease error: {lease_err}"
+                );
+                let journal = read_existing_bridge_journal(&self.config_dir)
+                    .unwrap()
+                    .expect("journal must exist before bootout");
+                assert_eq!(journal.phase, BridgeTxPhase::Chosen);
+                assert!(journal.edge_complete_confirmed);
+                assert!(!journal.business_admitted);
+                assert_eq!(
+                    fs::read_link(self.config_dir.join("runtime/current")).unwrap(),
+                    Path::new("generations").join(&self.gen_b)
+                );
+
+                self.events.lock().unwrap().push(format!("bootout:{label}"));
+                if let Some(mut child) = self.old_owner.lock().unwrap().take() {
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
+                }
+                *self.loaded.lock().unwrap() = false;
+                *self.pid.lock().unwrap() = None;
+                *self.loaded_generation.lock().unwrap() = None;
+                Ok(())
+            }
+
+            fn wait_owner_exited(
+                &self,
+                pid: u32,
+                _start_sec: Option<u64>,
+                _start_usec: Option<u64>,
+            ) -> Result<(), String> {
+                // Verify real OS process exit via `platform_observe_macos::observe_pid`.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    match crate::platform_observe_macos::observe_pid(pid as libc::pid_t) {
+                        Err(crate::platform_observe_macos::ObserveError::ProcessGone) => {
+                            self.events
+                                .lock()
+                                .unwrap()
+                                .push(format!("wait_owner_exited:{pid}"));
+                            return Ok(());
+                        }
+                        _ if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        other => {
+                            return Err(format!("old owner {pid} did not exit: {other:?}"));
+                        }
+                    }
+                }
+            }
+
+            fn bootstrap(&self, plist: &Path, label: &str) -> Result<(), String> {
+                assert_eq!(label, crate::instance::DEFAULT_SERVICE_LABEL);
+                let lease_err =
+                    crate::service_manager::ServiceMutationLease::acquire(&self.config_dir)
+                        .err()
+                        .expect("ServiceMutationLease must be held during bootstrap");
+                assert!(lease_err.contains("another service mutation is in progress"));
+                let plist_gen = read_plist_runtime_generation(plist)?;
+                assert_eq!(plist_gen.as_deref(), Some(self.gen_b.as_str()));
+                assert_ne!(plist_gen.as_deref(), Some(self.gen_a.as_str()));
+                self.events.lock().unwrap().push(format!(
+                    "bootstrap:{label}:{}",
+                    plist_gen.as_deref().unwrap_or("missing")
+                ));
+                *self.loaded.lock().unwrap() = true;
+                *self.pid.lock().unwrap() = Some(std::process::id() as libc::pid_t);
+                *self.loaded_generation.lock().unwrap() = plist_gen;
+                Ok(())
+            }
+        }
+
+        let fake_launchd = Arc::new(RealProcessFakeLaunchd {
+            config_dir: rig.config.clone(),
+            gen_a: rig.gen_a.clone(),
+            gen_b: rig.gen_b.clone(),
+            old_owner: Mutex::new(Some(old_child)),
+            loaded: Mutex::new(true),
+            pid: Arc::clone(&owner_launchd_pid),
+            loaded_generation: Mutex::new(Some(rig.gen_a.clone())),
+            events: Arc::clone(&events),
+        });
+
+        let (verified, material) = rig.build_release_material(None);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let (result, stdout) = crate::updater::capture_json_output_for_test(|| {
+            legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
+                    target_manifest: verified,
+                    owner_pid: Some(old_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::clone(&trace),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                    launchd_override: Some(Arc::clone(&fake_launchd) as Arc<dyn BridgeLaunchdOps>),
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+        });
+        assert_eq!(result.unwrap(), ExitCode::from(75));
+        assert_eq!(
+            parse_bridge_json(&stdout)["state"],
+            "program_chosen_pending_new_owner"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                format!("bootout:{}", crate::instance::DEFAULT_SERVICE_LABEL),
+                format!("wait_owner_exited:{old_pid}"),
+                format!(
+                    "bootstrap:{}:{}",
+                    crate::instance::DEFAULT_SERVICE_LABEL,
+                    rig.gen_b
+                ),
+            ]
+        );
+        assert_eq!(
+            trace.lock().unwrap().last().copied(),
+            Some("launchd_handoff")
+        );
+
+        // Lease must be released before exit 75 so the new owner can acquire it immediately.
+        drop(
+            crate::service_manager::ServiceMutationLease::acquire(&rig.config)
+                .expect("ServiceMutationLease must be released after handoff"),
+        );
+
+        // Sidecars (Link, broker) untouched; no extra LaunchAgents touched.
+        rig.assert_untouched_sidecars();
+        assert!(
+            !rig.config
+                .parent()
+                .unwrap()
+                .join("home/Library/LaunchAgents/dev.herdr-mcp.herdr-supervisor.plist")
+                .exists()
+        );
+
+        // Now simulate the newly bootstrapped 1.5 owner starting up and admitting business.
+        let owner_steps = Arc::new(Mutex::new(Vec::new()));
+        let owner_hook = Arc::new(BridgeOwnerTestHook {
+            allow_named_instance: false,
+            target_version: Some(rig.target_version.clone()),
+            launchd_pid: Arc::clone(&owner_launchd_pid),
+            match_self_vnode_to_target: true,
+            cas_client_override: None,
+            link_health_override: Some(Ok(())),
+            skip_split_link_reconcile: true,
+            split_link_wait_override: None,
+            retry_backoff_override: None,
+            before_state_store_open_hook: Mutex::new(None),
+            before_exec_store_open_hook: Mutex::new(None),
+            crash_point: Mutex::new(None),
+            steps: Arc::clone(&owner_steps),
+            finalization_done_tx: Mutex::new(None),
+        });
+        let _owner_guard = install_bridge_owner_test_hook(&rig.config, owner_hook);
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let takeover = takeover_bridge_owner_before_business(&paths, &rig.config)
+            .expect("new owner takeover must succeed after handoff")
+            .expect("active bridge journal must admit takeover");
+
+        let confirmed_journal = read_existing_bridge_journal(&rig.config).unwrap().unwrap();
+        assert_eq!(confirmed_journal.phase, BridgeTxPhase::OwnerConfirmed);
+        assert!(confirmed_journal.business_admitted);
+        assert_eq!(
+            confirmed_journal.confirmed_owner_pid,
+            Some(std::process::id())
+        );
+
+        // Open the same business store after OwnerConfirmed and verify ACKs survive.
+        let new_owner_store =
+            crate::state_store::StateStore::open_in_dir(&rig.config, "state").unwrap();
+        new_owner_store
+            .record_service_event(
+                "joined_bridge_ack",
+                "post-takeover",
+                None,
+                300,
+                Some("v150"),
+            )
+            .unwrap();
+        let store_meta_after = fs::metadata(rig.config.join("state.db")).unwrap();
+        assert_eq!(store_meta_before.dev(), store_meta_after.dev());
+        assert_eq!(store_meta_before.ino(), store_meta_after.ino());
+        assert_eq!(ack_count(&rig.config, "pre-worker"), 1);
+        assert_eq!(ack_count(&rig.config, "post-takeover"), 1);
+        let _ = takeover;
+    }
+
+    #[test]
+    fn legacy_worker_launchd_handoff_failure_restores_program_only_without_touching_business_store()
+    {
+        let _guard = crate::test_env::lock();
+
+        // Subcase A: `bootout` fails -> program config restored (`current` + plist -> source),
+        // no `bootstrap` called, `state.db` and sidecars 100% untouched.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            let before_ledger = ledger_snapshot(&rig.config);
+            let store_meta_before = fs::metadata(rig.config.join("state.db")).unwrap();
+
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.fail_bootout = true;
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+
+            let (verified, material) = rig.build_release_material(None);
+            let err = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                    launchd_override: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("legacy_bridge_refused:handoff_failed_program_restored:"),
+                "unexpected error: {err}"
+            );
+
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_a)
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+            assert!(!rig.config.join("update/bridge-tx/active.json").exists());
+            let retired_entries: Vec<_> = fs::read_dir(rig.config.join("update/bridge-tx/retired"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                retired_entries
+                    .iter()
+                    .any(|name| name.contains("handoff-restored")),
+                "expected handoff-restored archive, got {retired_entries:?}"
+            );
+
+            let disk_state = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_state.loaded);
+            assert_eq!(
+                disk_state.loaded_generation.as_deref(),
+                Some(rig.gen_a.as_str())
+            );
+            assert_eq!(
+                disk_state.events,
+                vec![format!(
+                    "bootout:{}",
+                    crate::instance::DEFAULT_SERVICE_LABEL
+                )]
+            );
+
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let job = UpdateStore::read_existing_job(&paths, &rig.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.state, "failed");
+            assert!(
+                job.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("program config restored")),
+                "unexpected job detail: {:?}",
+                job.detail
+            );
+
+            // Business store & sidecars untouched; independent writer continues ACKing.
+            let store_meta_after = fs::metadata(rig.config.join("state.db")).unwrap();
+            assert_eq!(store_meta_before.dev(), store_meta_after.dev());
+            assert_eq!(store_meta_before.ino(), store_meta_after.ino());
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+            rig.assert_untouched_sidecars();
+            rig.writer
+                .record_service_event(
+                    "joined_bridge_ack",
+                    "post-bootout-fail",
+                    None,
+                    200,
+                    Some("v141"),
+                )
+                .unwrap();
+            assert_eq!(ack_count(&rig.config, "pre-worker"), 1);
+            assert_eq!(ack_count(&rig.config, "post-bootout-fail"), 1);
+        }
+
+        // Subcase B: `bootout` succeeds and target `bootstrap` fails -> program config restored
+        // to `gen_a` AND source plist re-bootstrapped so source owner resumes; `state.db` untouched.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let cas_client = EdgeCasClient::new(
+                Url::parse(&origin).unwrap(),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+                "sec_edge_test_credential".to_owned(),
+            )
+            .unwrap();
+            let before_ledger = ledger_snapshot(&rig.config);
+            let store_meta_before = fs::metadata(rig.config.join("state.db")).unwrap();
+
+            {
+                let mut disk_state = rig.fake_launchd.read_state().unwrap();
+                disk_state.fail_bootstrap_generation = Some(rig.gen_b.clone());
+                rig.fake_launchd.write_state(&disk_state).unwrap();
+            }
+
+            let (verified, material) = rig.build_release_material(None);
+            let err = legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: Arc::new(Mutex::new(Vec::new())),
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                    launchd_override: None,
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("legacy_bridge_refused:handoff_failed_program_restored:"),
+                "unexpected error: {err}"
+            );
+
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                Path::new("generations").join(&rig.gen_a)
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), rig.plist_bytes);
+            assert!(!rig.config.join("update/bridge-tx/active.json").exists());
+
+            let disk_state = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_state.loaded);
+            assert_eq!(
+                disk_state.loaded_generation.as_deref(),
+                Some(rig.gen_a.as_str())
+            );
+            assert_eq!(
+                disk_state.events,
+                vec![
+                    format!("bootout:{}", crate::instance::DEFAULT_SERVICE_LABEL),
+                    format!("wait_owner_exited:{owner_pid}"),
+                    format!(
+                        "bootstrap:{}:{}",
+                        crate::instance::DEFAULT_SERVICE_LABEL,
+                        rig.gen_b
+                    ),
+                    format!(
+                        "bootstrap:{}:{}",
+                        crate::instance::DEFAULT_SERVICE_LABEL,
+                        rig.gen_a
+                    ),
+                ]
+            );
+
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let job = UpdateStore::read_existing_job(&paths, &rig.job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.state, "failed");
+            assert!(
+                job.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("source_reloaded=true")),
+                "unexpected job detail: {:?}",
+                job.detail
+            );
+
+            let store_meta_after = fs::metadata(rig.config.join("state.db")).unwrap();
+            assert_eq!(store_meta_before.dev(), store_meta_after.dev());
+            assert_eq!(store_meta_before.ino(), store_meta_after.ino());
+            assert!(ledger_snapshot(&rig.config) == before_ledger);
+            rig.assert_untouched_sidecars();
+            rig.writer
+                .record_service_event(
+                    "joined_bridge_ack",
+                    "post-bootstrap-fail",
+                    None,
+                    200,
+                    Some("v141"),
+                )
+                .unwrap();
+            assert_eq!(ack_count(&rig.config, "pre-worker"), 1);
+            assert_eq!(ack_count(&rig.config, "post-bootstrap-fail"), 1);
+        }
+    }
+
+    #[test]
+    fn legacy_worker_launchd_handoff_crash_windows_converge_without_double_admission() {
+        let _guard = crate::test_env::lock();
+
+        // Subcase A (W3): Crash after `reconcile_chosen_job_row`, before `launchd_handoff`.
+        // Direct re-entry performs the pending `bootout` + `bootstrap` without a second
+        // Edge consume/choice, exits 75, and subsequent re-entry refuses `program_already_chosen`.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let (_child_pid, status) = spawn_and_wait_bridge_crash_child(
+                &rig,
+                owner_pid,
+                &origin,
+                "exit_after_row_reconcile",
+            );
+            assert_eq!(status.code(), Some(82));
+            let disk_before = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_before.loaded);
+            assert_eq!(
+                disk_before.loaded_generation.as_deref(),
+                Some(rig.gen_a.as_str())
+            );
+            assert!(disk_before.events.is_empty());
+
+            let (res_reentry, stdout_reentry) =
+                crate::updater::capture_json_output_for_test(|| {
+                    legacy_worker::with_bridge_target_version("1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
+                });
+            assert_eq!(res_reentry.unwrap(), ExitCode::from(75));
+            assert_eq!(
+                parse_bridge_json(&stdout_reentry)["state"],
+                "program_chosen_pending_new_owner"
+            );
+            let disk_after = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_after.loaded);
+            assert_eq!(
+                disk_after.loaded_generation.as_deref(),
+                Some(rig.gen_b.as_str())
+            );
+            assert_eq!(
+                disk_after.events,
+                vec![
+                    format!("bootout:{}", crate::instance::DEFAULT_SERVICE_LABEL),
+                    format!("wait_owner_exited:{owner_pid}"),
+                    format!(
+                        "bootstrap:{}:{}",
+                        crate::instance::DEFAULT_SERVICE_LABEL,
+                        rig.gen_b
+                    ),
+                ]
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+
+            let err_second = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert_eq!(
+                err_second,
+                "legacy_bridge_refused:uncertain_commit:program_already_chosen"
+            );
+            assert_eq!(
+                rig.fake_launchd.read_state().unwrap().events,
+                disk_after.events
+            );
+        }
+
+        // Subcase B (W4): Crash after `bootout`, before `bootstrap`.
+        // Next run sees `loaded == false`, waits for old owner exit if needed, bootstraps target
+        // directly without re-running `bootout`, exits 75, and next re-entry refuses.
+        {
+            let rig = ProductionBridgeRig::new();
+            let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+            let state = Arc::new(Mutex::new(FakeEdgeServerState {
+                records: HashMap::new(),
+                consume_calls: 0,
+                complete_calls: 0,
+                mismatch_complete_echo: false,
+                fail_complete: false,
+            }));
+            let origin = spawn_fake_edge_cas_server(
+                Arc::clone(&state),
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "sec_edge_test_credential",
+            );
+            let (_child_pid, status) =
+                spawn_and_wait_bridge_crash_child(&rig, owner_pid, &origin, "exit_after_bootout");
+            assert_eq!(status.code(), Some(81));
+            let disk_mid = rig.fake_launchd.read_state().unwrap();
+            assert!(!disk_mid.loaded);
+            assert_eq!(
+                disk_mid.events,
+                vec![
+                    format!("bootout:{}", crate::instance::DEFAULT_SERVICE_LABEL),
+                    format!("wait_owner_exited:{owner_pid}"),
+                ]
+            );
+
+            let (res_reentry, _) = crate::updater::capture_json_output_for_test(|| {
+                legacy_worker::with_bridge_target_version("1.5.0", || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                })
+            });
+            assert_eq!(res_reentry.unwrap(), ExitCode::from(75));
+            let disk_after = rig.fake_launchd.read_state().unwrap();
+            assert!(disk_after.loaded);
+            assert_eq!(
+                disk_after.loaded_generation.as_deref(),
+                Some(rig.gen_b.as_str())
+            );
+            assert_eq!(
+                disk_after.events,
+                vec![
+                    format!("bootout:{}", crate::instance::DEFAULT_SERVICE_LABEL),
+                    format!("wait_owner_exited:{owner_pid}"),
+                    format!("wait_owner_exited:{owner_pid}"),
+                    format!(
+                        "bootstrap:{}:{}",
+                        crate::instance::DEFAULT_SERVICE_LABEL,
+                        rig.gen_b
+                    ),
+                ]
+            );
+            assert_eq!(state.lock().unwrap().consume_calls, 1);
+            assert_eq!(state.lock().unwrap().complete_calls, 1);
+
+            let err_second = legacy_worker::with_bridge_target_version("1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+            .unwrap_err();
+            assert_eq!(
+                err_second,
+                "legacy_bridge_refused:uncertain_commit:program_already_chosen"
+            );
+        }
     }
 }
