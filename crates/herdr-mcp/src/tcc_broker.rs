@@ -1817,7 +1817,7 @@ fn spawn_disclaimed_broker_mode(
         ptr::null_mut(),
     ];
     let mut env_storage = std::env::vars_os()
-        .filter(|(key, _)| key != BROKER_CHILD_ENV)
+        .filter(|(key, _)| key != BROKER_CHILD_ENV && mode != "__first-app-fda-probe")
         .map(|(key, value)| {
             let mut bytes = key.as_os_str().as_bytes().to_vec();
             bytes.push(b'=');
@@ -1981,6 +1981,26 @@ pub(crate) fn run_disclaimed_documents_probe(
     broker: &Path,
     timeout: Duration,
 ) -> Result<Option<std::process::ExitStatus>, String> {
+    run_disclaimed_probe(broker, "__documents-probe", timeout)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_disclaimed_fda_probe(
+    binary: &Path,
+) -> Result<Option<std::process::ExitStatus>, String> {
+    run_disclaimed_probe(
+        binary,
+        "__first-app-fda-probe",
+        crate::macos_permissions::PROBE_TIMEOUT,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_disclaimed_probe(
+    broker: &Path,
+    mode: &str,
+    timeout: Duration,
+) -> Result<Option<std::process::ExitStatus>, String> {
     use std::os::fd::AsRawFd;
     let null = std::fs::OpenOptions::new()
         .read(true)
@@ -1988,7 +2008,7 @@ pub(crate) fn run_disclaimed_documents_probe(
         .open("/dev/null")
         .map_err(|error| format!("cannot open /dev/null for TCC probe: {error}"))?;
     let fd = null.as_raw_fd();
-    let pid = spawn_disclaimed_broker_mode(broker, "__documents-probe", fd, fd, fd, false)?;
+    let pid = spawn_disclaimed_broker_mode(broker, mode, fd, fd, fd, false)?;
     let _registration = crate::child_process::register_owned_pid("documents-probe", pid as u32);
     wait_pid_bounded(pid, timeout)
 }

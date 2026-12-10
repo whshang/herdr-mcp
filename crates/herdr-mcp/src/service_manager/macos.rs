@@ -444,6 +444,8 @@ fn resolve_executable_path(executable: &Path) -> Result<PathBuf, String> {
     })
 }
 
+pub(crate) use app_tx::first_grant::{grant_first_app, pending_first_app_bundle};
+
 impl ServicePaths {
     fn discover() -> Result<Self, String> {
         let home = env::var_os("HOME")

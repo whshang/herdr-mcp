@@ -37,6 +37,10 @@ pub(crate) const TCC_REAUTH_NEXT_STEP: &str =
     "herdr-mcp permissions setup → click Allow → herdr-mcp permissions verify";
 
 /// Guidance for granting Full Disk Access to the managed host bundle.
+#[cfg(target_os = "macos")]
+pub(crate) const FIRST_APP_GRANT_REQUIRED: &str =
+    "authorization_required: run herdr-mcp permissions grant on the target Mac, then retry";
+
 pub(crate) const TCC_GRANT_NEXT_STEP: &str =
     "Run herdr-mcp permissions grant on the target Mac, then retry.";
 
@@ -1899,6 +1903,17 @@ impl HostTccController {
         if let (Some(record), Some(current)) = (persisted.as_ref(), self.current_identity.as_ref())
         {
             match compare_identities(&record.code_identity, current) {
+                IdentityTransition::AuthorizationLost
+                    if current.identifier.as_deref()
+                        == Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER)
+                        && local_requirement(current).is_some()
+                        && record.code_identity.identifier != current.identifier =>
+                {
+                    // First App launch: the old host receipt says nothing about the
+                    // new owner. Let this host's live FDA probe establish its state.
+                    had_granted = false;
+                    pending_grant = false;
+                }
                 IdentityTransition::AuthorizationLost => {
                     if is_foreign_signer_same_bundle_id(&record.code_identity, current) {
                         let snapshot = self.make_snapshot(
@@ -2153,7 +2168,7 @@ fn run_host_fda_probe_macos(home: &Path) -> BoundedProbeOutcome {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_fda_directories_sync(home: &Path) -> BoundedProbeOutcome {
+pub(crate) fn probe_fda_directories_sync(home: &Path) -> BoundedProbeOutcome {
     const FDA_CANDIDATES: [&str; 4] = [
         "Library/Mail",
         "Library/Safari",
@@ -2168,6 +2183,7 @@ fn probe_fda_directories_sync(home: &Path) -> BoundedProbeOutcome {
                 Some(Err(error)) if macos_permissions::is_permission_denied_io(&error) => {
                     return BoundedProbeOutcome::Denied;
                 }
+                Some(Err(error)) => return BoundedProbeOutcome::Unknown(error.to_string()),
                 _ => return BoundedProbeOutcome::Granted,
             },
             Err(error) if macos_permissions::is_permission_denied_io(&error) => {
@@ -2483,6 +2499,63 @@ pub(crate) fn collect_managed_host_tcc_status(
 ) -> RuntimeTccAuthSnapshot {
     if !cfg!(target_os = "macos") {
         return project_managed_host_tcc_status(false, None, None, None, Ok(None));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        match crate::service_manager::pending_first_app_bundle(config_dir, Path::new(&home)) {
+            Ok(Some(candidate)) => {
+                let (probe, next) = if candidate.verified {
+                    (
+                        "first_app_verified",
+                        "Retry the migration or update to activate the verified App.",
+                    )
+                } else {
+                    ("first_app_awaiting_grant", TCC_GRANT_NEXT_STEP)
+                };
+                return build_snapshot(
+                    true,
+                    if candidate.verified {
+                        TccAuthorizationState::PendingVerification
+                    } else {
+                        TccAuthorizationState::Required
+                    },
+                    None,
+                    Some(candidate.bundle.display().to_string()),
+                    Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER.into()),
+                    None,
+                    None,
+                    None,
+                    probe.into(),
+                    None,
+                    Some(
+                        if candidate.verified {
+                            "awaiting_cutover"
+                        } else {
+                            "authorization_required"
+                        }
+                        .into(),
+                    ),
+                    Some(next.into()),
+                );
+            }
+            Err(error) => {
+                return build_snapshot(
+                    true,
+                    TccAuthorizationState::Unknown,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "first_app_state_unreadable".into(),
+                    None,
+                    Some(error),
+                    None,
+                );
+            }
+            Ok(None) => {}
+        }
     }
     if let Some(controller) = active_host_tcc() {
         return controller.snapshot();

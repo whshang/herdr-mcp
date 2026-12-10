@@ -1,6 +1,7 @@
 //! Transactional update, cutover, and rollback for the stable macOS
 //! `~/Applications/Herdr MCP.app` host bundle (`single_host_app_v1`).
 
+pub(super) mod first_grant;
 #[allow(dead_code)] // Isolated projection only; no lifecycle admission until proof exists.
 pub(in crate::service_manager) mod lifecycle_intent;
 use super::*;
@@ -204,6 +205,8 @@ pub(super) enum AppTxFailurePoint {
 /// ready for transactional cutover.
 #[derive(Debug, Clone)]
 pub(crate) struct StagedHostAppUpdate {
+    payload_sha256: String,
+    version: String,
     pub(super) tx_id: String,
     pub(super) staging_bundle_path: PathBuf,
     pub(super) generation_id: String,
@@ -224,6 +227,10 @@ impl StagedHostAppUpdate {
 }
 
 pub(super) trait AppTransactionOps {
+    fn first_app_fda(&self, executable: &Path) -> bool {
+        crate::tcc_broker::run_disclaimed_fda_probe(executable)
+            .is_ok_and(|result| result.is_some_and(|status| status.success()))
+    }
     fn expected_identity(&self, config_dir: &Path) -> Result<SignedIdentity, String>;
     fn sign_and_verify_bundle(
         &self,
@@ -2400,9 +2407,20 @@ pub(super) fn stage_app_bundle_update(
         ));
     }
 
-    let staged = (|| -> Result<VerifiedAppBundle, String> {
+    let staged = (|| -> Result<(VerifiedAppBundle, String), String> {
         ops.checkpoint(AppTxFailurePoint::Staging)?;
-        build_app_bundle(source_binary, &staging_bundle_path, version)?;
+        let unsigned = build_app_bundle(source_binary, &staging_bundle_path, version)?;
+        let payload_sha256 = file_sha256(&unsigned)?;
+        if let Some(verified) = first_grant::reuse(
+            paths,
+            &staging_bundle_path,
+            &payload_sha256,
+            version,
+            &expected_identity,
+            ops,
+        )? {
+            return Ok((verified, payload_sha256));
+        }
         ops.checkpoint(AppTxFailurePoint::Sign)?;
         let verified = ops.sign_and_verify_bundle(
             &paths.config_dir,
@@ -2419,10 +2437,10 @@ pub(super) fn stage_app_bundle_update(
                     .to_owned(),
             );
         }
-        Ok(verified)
+        Ok((verified, payload_sha256))
     })();
 
-    let verified = match staged {
+    let (verified, payload_sha256) = match staged {
         Ok(verified) => verified,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging_bundle_path);
@@ -2433,6 +2451,8 @@ pub(super) fn stage_app_bundle_update(
     let is_self_payload =
         fs::canonicalize(source_binary).ok() == fs::canonicalize(&paths.orchestrator_binary).ok();
     Ok(StagedHostAppUpdate {
+        payload_sha256,
+        version: version.into(),
         tx_id,
         staging_bundle_path,
         generation_id,
@@ -3500,6 +3520,28 @@ pub(super) fn commit_staged_app_bundle_update(
         }
         let old_bundle_sha256 =
             inspect_existing_stable_app_for_update(paths, &existing, &previous_generation)?;
+        if existing.layout == Some(ServiceLayout::SingleHostAppV1) {
+            let previous = read_app_bundle_metadata(paths, &previous_generation)?;
+            let identity = SignedIdentity {
+                designated_requirement: previous.designated_requirement,
+                certificate_fingerprint: previous.certificate_fingerprint,
+                expires_at: staged.verified.identity.expires_at,
+            };
+            ops.verify_bundle(
+                &paths.stable_app_bundle,
+                &identity,
+                Some(&previous.manifest_sha256),
+                Some(&previous.executable_sha256),
+            )?;
+            ops.verify_bundle(
+                &staged.staging_bundle_path,
+                &identity,
+                Some(&staged.verified.manifest_sha256),
+                Some(&staged.verified.executable_sha256),
+            )?;
+        } else {
+            first_grant::require(paths, &previous_generation, &staged, ops)?;
+        }
         Ok(UpdatePreflightState {
             existing_bytes,
             existing,
@@ -4488,6 +4530,7 @@ mod tests {
         expected_identity: SignedIdentity,
         signer_identity: SignedIdentity,
         sign_calls: usize,
+        fda: bool,
         loaded: bool,
         pid: Option<u64>,
         next_pid: u64,
@@ -4575,6 +4618,7 @@ mod tests {
                     expected_identity: identity.clone(),
                     signer_identity: identity,
                     sign_calls: 0,
+                    fda: false,
                     loaded: false,
                     pid: None,
                     next_pid: 1000,
@@ -4590,6 +4634,9 @@ mod tests {
     }
 
     impl AppTransactionOps for FakeAppTransactionOps {
+        fn first_app_fda(&self, _executable: &Path) -> bool {
+            self.state.lock().unwrap().fda
+        }
         fn expected_identity(&self, _config_dir: &Path) -> Result<SignedIdentity, String> {
             Ok(self.state.lock().unwrap().expected_identity.clone())
         }
@@ -5489,6 +5536,78 @@ mod tests {
             tx_id: staged.tx_id,
             fresh_ops,
         }
+    }
+
+    fn setup_first_app_env(tag: &str) -> TestEnv {
+        let env = setup_active_app_env(tag);
+        let descriptor = describe_service(Some(&env.plist_a), &env.paths).unwrap();
+        let bare = encode_service_plist_for_layout(
+            &env.paths,
+            &descriptor.env,
+            ServiceLayout::SingleHostV1,
+        )
+        .unwrap();
+        fs::write(&env.paths.plist, bare).unwrap();
+        fs::remove_dir_all(&env.paths.stable_app_bundle).unwrap();
+        fs::remove_file(app_layout_marker_path(&env.paths)).unwrap();
+        env
+    }
+
+    #[test]
+    fn first_app_tcc_stages_then_switches_after_owner_grant() {
+        let env = setup_first_app_env("first-grant");
+        let update =
+            || run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        assert!(update().unwrap_err().contains("authorization_required"));
+        assert!(
+            first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+                .unwrap()
+                .unwrap()
+                .bundle
+                .is_dir()
+        );
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let result = update().unwrap();
+        assert_eq!(result["ok"], true);
+        assert_ne!(result["generation"], env.gen_a);
+    }
+
+    #[test]
+    fn first_app_tcc_denial_or_revocation_preserves_running_generation() {
+        let env = setup_first_app_env("first-denied");
+        let before = fs::read(&env.paths.plist).unwrap();
+        let pointer = current_target(&env.paths).unwrap();
+        let pid = env.ops.service_pid(&env.paths.service_label);
+        let update =
+            || run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        assert!(update().unwrap_err().contains("authorization_required"));
+        assert!(first_grant::confirm(&env.paths, &env.ops).is_err());
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fda = false;
+        assert!(update().unwrap_err().contains("authorization_required"));
+        assert_eq!(current_target(&env.paths).unwrap(), pointer);
+        assert_eq!(env.ops.service_pid(&env.paths.service_label), pid);
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), before);
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+    }
+
+    #[test]
+    fn previous_app_requirement_rejects_candidate_even_when_current_pin_changed() {
+        let env = setup_active_app_env("previous-dr");
+        {
+            let mut state = env.ops.state.lock().unwrap();
+            state.expected_identity = fake_identity("BB");
+            state.signer_identity = state.expected_identity.clone();
+        }
+        assert!(
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).is_err()
+        );
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
     }
 
     #[test]

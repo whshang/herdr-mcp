@@ -280,6 +280,20 @@ fn run_public_argv(
         }
         cli::Command::Uninstall => product_lifecycle::uninstall(),
         cli::Command::Reinstall => product_lifecycle::reinstall(),
+        #[cfg(target_os = "macos")]
+        cli::Command::FirstAppFdaProbe => {
+            // The disclaimed FDA helper receives an empty environment. Resolve the account home.
+            let home = std::env::home_dir().ok_or("missing account home")?;
+            Ok(
+                if tcc_auth::probe_fda_directories_sync(&home)
+                    == tcc_auth::BoundedProbeOutcome::Granted
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(77)
+                },
+            )
+        }
         cli::Command::DocumentsProbe => Ok(macos_privacy::run_documents_probe_child()),
         cli::Command::DocumentsAliasEnsure(path, expected) => {
             Ok(macos_privacy::run_documents_alias_ensure_child(
