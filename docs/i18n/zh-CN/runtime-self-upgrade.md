@@ -484,6 +484,7 @@ herdr-mcp service rollback --restore-split
 - `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`：只读盘点与预检（`preflight_ok`、`preflight_issues`）、LaunchAgent/TCC 状态检查及迁移日志摘要，不改动任何服务文件。
 - `herdr-mcp host migrate --execute`：带持久化日志的 split→单宿主切换。暂存目标代际与单宿主 plist、备份拆分 plist 与 forward archive、校验 TCC 授权（未就绪时以 `tcc_authorization_required` 暂停，除非显式传 `--force`）、先停止旧 Link/server/supervisor 并留下退出证明后再启动单宿主，并通过健康与单 Link 校验后提交。提交前任意失败都会自动中止并回退到拆分拓扑；一旦 `cutover_committed=true` 则绝不自动回退。
 - `herdr-mcp host migrate --restore-split`：提交后的显式反向迁移（不可与 `--dry-run`、`--execute`、`--force` 混用）。使用独立反向日志、forward archive 与单宿主恢复备份停止单宿主、恢复拆分 plist、核验文件哈希/MCP/TCC/单 Link，并生成不含秘密的生产演练核对单证据；中途失败会精确恢复为单宿主状态。跨越 TCC 边界后可能需要重新授予受保护目录权限。Linux 不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 执行显式拓扑回退。
+- Windows 实机迁移操作约束：经 `hc exec` / `hc run` 运行的命令处于作业对象（Job Object）内，命令退出时会杀掉 `install` 拉起的后代进程；Windows 实机执行 `install` 必须通过 `Win32_Process::Create`（如 `Invoke-CimMethod Win32_Process Create`）脱离作业运行。
 
 ## 验收标准
 

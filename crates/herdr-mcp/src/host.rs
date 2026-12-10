@@ -258,6 +258,56 @@ fn host_health_mode(layout: Option<crate::service_manager::ServiceLayout>) -> &'
     }
 }
 
+fn path_present_or_unreadable(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(_) | Err(_) => true,
+    }
+}
+
+fn legacy_link_artifact_present(paths: &RuntimePaths) -> bool {
+    let _ = paths;
+    #[cfg(target_os = "windows")]
+    {
+        let runtime_root = paths.config_dir.join("runtime");
+        path_present_or_unreadable(&runtime_root.join("windows-link-process.json"))
+            || path_present_or_unreadable(&runtime_root.join("windows-runtime-process.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = crate::paths::home_dir() else {
+            return true;
+        };
+        let agents = home.join("Library").join("LaunchAgents");
+        path_present_or_unreadable(
+            &agents.join(format!("{}.plist", crate::link::ownership::LINK_PROD_LABEL)),
+        ) || path_present_or_unreadable(
+            &agents.join(format!("{}.plist", crate::link::ownership::LINK_LABEL)),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let runtime_root = paths.config_dir.join("runtime");
+        if path_present_or_unreadable(&runtime_root.join("link-process.json")) {
+            return true;
+        }
+        let Some(home) = crate::paths::home_dir() else {
+            return true;
+        };
+        path_present_or_unreadable(
+            &home
+                .join(".config")
+                .join("systemd")
+                .join("user")
+                .join("herdr-mcp-link.service"),
+        )
+    }
+}
+
+fn default_instance_requires_stop_proof(config_dir: &Path, legacy_artifact_present: bool) -> bool {
+    legacy_artifact_present || !crate::migration_journal::has_no_migration_journal(config_dir)
+}
+
 fn link_handover_probe(
     paths: &RuntimePaths,
     stop_proof: Option<crate::link::handover::SplitLinkStopProof>,
@@ -266,7 +316,23 @@ fn link_handover_probe(
     if managed_service_layout() == Some(crate::service_manager::ServiceLayout::SingleHostV1) {
         return LegacyLinkHandoverProbe::for_linux_service();
     }
-    LegacyLinkHandoverProbe::for_instance(paths.instance.is_named(), stop_proof)
+    if paths.instance.is_named() {
+        return LegacyLinkHandoverProbe::for_instance(true, stop_proof);
+    }
+    let require_stop_proof = default_instance_requires_stop_proof(
+        &paths.config_dir,
+        legacy_link_artifact_present(paths),
+    );
+    #[cfg(target_os = "windows")]
+    let windows_probe = {
+        let config_dir = paths.config_dir.clone();
+        Some(Box::new(move || {
+            crate::windows_service_manager::legacy_link_process_active(&config_dir)
+        }) as Box<dyn Fn() -> Option<bool> + Send + Sync>)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let windows_probe = None;
+    LegacyLinkHandoverProbe::for_default_instance(require_stop_proof, stop_proof, windows_probe)
 }
 
 impl HostRuntimeStatus {
@@ -3619,5 +3685,30 @@ pub(crate) mod tests {
         });
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_instance_stop_proof_gate_allows_clean_start_and_requires_proof_for_split_or_journal()
+    {
+        let root = unique_temp_dir("herdr-winlink-host-gate");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+
+        assert!(!default_instance_requires_stop_proof(&config_dir, false));
+        assert!(default_instance_requires_stop_proof(&config_dir, true));
+
+        let lease = crate::service_manager::ServiceMutationLease::acquire(&config_dir).unwrap();
+        let opened = crate::migration_journal::executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            crate::single_host::HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        assert!(default_instance_requires_stop_proof(&config_dir, false));
+        drop(opened);
+        drop(lease);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

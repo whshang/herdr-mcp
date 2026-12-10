@@ -62,6 +62,7 @@ impl SplitToSingleHandover {
 }
 
 type LaunchdLoadedProbe = dyn Fn(&str) -> Option<bool> + Send + Sync;
+type ExternalOwnerProbe = dyn Fn() -> Option<bool> + Send + Sync;
 
 /// Read-only evidence sources for the handover verdict.
 ///
@@ -70,8 +71,9 @@ type LaunchdLoadedProbe = dyn Fn(&str) -> Option<bool> + Send + Sync;
 /// the state cannot be verified.
 pub(crate) struct LegacyLinkHandoverProbe {
     launchd_loaded: Box<LaunchdLoadedProbe>,
-    /// `false` only for a named instance: an isolated rehearsal never owns the
-    /// production split Link labels, so it does not require migration proof.
+    windows_legacy_link_active: Option<Box<ExternalOwnerProbe>>,
+    /// `false` for named instances and clean default installations that have no
+    /// split migration journal and no legacy split-Link artifacts on disk.
     require_stop_proof: bool,
     stop_proof: Option<SplitLinkStopProof>,
     #[cfg(target_os = "linux")]
@@ -89,19 +91,31 @@ impl LegacyLinkHandoverProbe {
         if is_named_instance {
             Self {
                 launchd_loaded: Box::new(|_label| Some(false)),
+                windows_legacy_link_active: None,
                 require_stop_proof: false,
                 stop_proof,
                 #[cfg(target_os = "linux")]
                 linux_service: false,
             }
         } else {
-            Self {
-                launchd_loaded: Box::new(super::ownership::launchd_label_loaded_state),
-                require_stop_proof: true,
-                stop_proof,
-                #[cfg(target_os = "linux")]
-                linux_service: false,
-            }
+            Self::for_default_instance(true, stop_proof, None)
+        }
+    }
+
+    /// Probe for the default instance with caller-determined stop-proof
+    /// requirement and optional Windows legacy Link process probe.
+    pub(crate) fn for_default_instance(
+        require_stop_proof: bool,
+        stop_proof: Option<SplitLinkStopProof>,
+        windows_legacy_link_active: Option<Box<ExternalOwnerProbe>>,
+    ) -> Self {
+        Self {
+            launchd_loaded: Box::new(super::ownership::launchd_label_loaded_state),
+            windows_legacy_link_active,
+            require_stop_proof,
+            stop_proof,
+            #[cfg(target_os = "linux")]
+            linux_service: false,
         }
     }
 
@@ -117,9 +131,20 @@ impl LegacyLinkHandoverProbe {
         launchd_loaded: impl Fn(&str) -> Option<bool> + Send + Sync + 'static,
         stop_proof: Option<SplitLinkStopProof>,
     ) -> Self {
+        Self::with_probes(true, launchd_loaded, None, stop_proof)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_probes(
+        require_stop_proof: bool,
+        launchd_loaded: impl Fn(&str) -> Option<bool> + Send + Sync + 'static,
+        windows_legacy_link_active: Option<Box<ExternalOwnerProbe>>,
+        stop_proof: Option<SplitLinkStopProof>,
+    ) -> Self {
         Self {
             launchd_loaded: Box::new(launchd_loaded),
-            require_stop_proof: true,
+            windows_legacy_link_active,
+            require_stop_proof,
             stop_proof,
             #[cfg(target_os = "linux")]
             linux_service: false,
@@ -151,6 +176,13 @@ impl LegacyLinkHandoverProbe {
                 Some(false) => {}
                 Some(true) => evidence.push(format!("{label}:launchd_loaded")),
                 None => evidence.push(format!("{label}:launchd_state_unknown")),
+            }
+        }
+        if let Some(probe) = &self.windows_legacy_link_active {
+            match probe() {
+                Some(false) => {}
+                Some(true) => evidence.push("windows_legacy_link:process_active".to_owned()),
+                None => evidence.push("windows_legacy_link:state_unknown".to_owned()),
             }
         }
         if evidence.is_empty() {
@@ -232,5 +264,68 @@ mod tests {
                 format!("{LINK_LABEL}:launchd_state_unknown"),
             ])
         );
+    }
+
+    #[test]
+    fn default_instance_without_migration_journal_admits_clean_host_and_blocks_live_legacy_link() {
+        let clean = LegacyLinkHandoverProbe::with_probes(
+            false,
+            |_label| Some(false),
+            Some(Box::new(|| Some(false))),
+            None,
+        );
+        assert_eq!(clean.assess(), SplitToSingleHandover::Clear);
+
+        let live_launchd = LegacyLinkHandoverProbe::with_probes(
+            false,
+            |label| Some(label == LINK_PROD_LABEL),
+            Some(Box::new(|| Some(false))),
+            None,
+        );
+        assert_eq!(
+            live_launchd.assess(),
+            SplitToSingleHandover::Blocked(vec![format!("{LINK_PROD_LABEL}:launchd_loaded")])
+        );
+
+        let live_windows = LegacyLinkHandoverProbe::with_probes(
+            false,
+            |_label| Some(false),
+            Some(Box::new(|| Some(true))),
+            None,
+        );
+        assert_eq!(
+            live_windows.assess(),
+            SplitToSingleHandover::Blocked(vec!["windows_legacy_link:process_active".to_owned()])
+        );
+
+        let unknown_windows = LegacyLinkHandoverProbe::with_probes(
+            false,
+            |_label| Some(false),
+            Some(Box::new(|| None)),
+            None,
+        );
+        assert_eq!(
+            unknown_windows.assess(),
+            SplitToSingleHandover::Blocked(vec!["windows_legacy_link:state_unknown".to_owned()])
+        );
+
+        let migrated_live_windows = LegacyLinkHandoverProbe::with_probes(
+            true,
+            |_label| Some(false),
+            Some(Box::new(|| Some(true))),
+            proof(true),
+        );
+        assert_eq!(
+            migrated_live_windows.assess(),
+            SplitToSingleHandover::Blocked(vec!["windows_legacy_link:process_active".to_owned()])
+        );
+
+        let migrated_clear = LegacyLinkHandoverProbe::with_probes(
+            true,
+            |_label| Some(false),
+            Some(Box::new(|| Some(false))),
+            proof(true),
+        );
+        assert_eq!(migrated_clear.assess(), SplitToSingleHandover::Clear);
     }
 }

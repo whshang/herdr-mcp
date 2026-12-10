@@ -71,6 +71,13 @@ pub(crate) fn linux_backup_path(config_dir: &Path, id: &str) -> PathBuf {
         .join(format!("{id}-linux-backup.json"))
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_backup_path(config_dir: &Path, id: &str) -> PathBuf {
+    config_dir
+        .join(MIGRATION_DIR_NAME)
+        .join(format!("{id}-windows-backup.json"))
+}
+
 /// Rename phase for a transactional macOS `Herdr MCP.app` bundle switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -336,10 +343,22 @@ pub(crate) fn inspect_resume_state(config_dir: &Path) -> ResumeState {
     }
 }
 
+/// Whether `<config_dir>/migration/` has no active or orphan migration journal
+/// (`ResumeOutcome::None`). Any existing journal — active, paused, committed,
+/// rolled back, failed, corrupt, or orphan — returns `false` so callers fail
+/// closed and require a valid [`SplitLinkStopProof`].
+pub(crate) fn has_no_migration_journal(config_dir: &Path) -> bool {
+    matches!(
+        inspect_resume_state(config_dir).outcome,
+        ResumeOutcome::None
+    )
+}
+
 /// Read-only lookup of a valid [`SplitLinkStopProof`] recorded by the migration
-/// executor. Fails closed (`None`) unless the active journal is validated and
-/// either committed (`cutover_committed=true`) or currently executing
-/// `CutoverServices` (`InProgress` or `Completed` before commit).
+/// executor. Fails closed (`None`) unless the active journal is validated,
+/// targets [`HostOwnerMode::SingleHost`], and is either committed
+/// (`cutover_committed=true`) or currently executing `CutoverServices`
+/// (`InProgress` or `Completed` before commit).
 pub(crate) fn read_split_link_stop_proof(
     config_dir: &Path,
 ) -> Option<crate::link::handover::SplitLinkStopProof> {
@@ -350,6 +369,9 @@ pub(crate) fn read_split_link_stop_proof(
         return None;
     }
     let journal = &persisted.journal;
+    if journal.to_mode != HostOwnerMode::SingleHost {
+        return None;
+    }
     let admitted = match journal.state {
         MigrationJournalState::Committed => journal.cutover_committed,
         MigrationJournalState::InProgress => {
@@ -1690,6 +1712,17 @@ pub(crate) mod executor {
         .map(|latest| latest.map(|persisted| persisted.journal))
     }
 
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn latest_windows_cutover(
+        config_dir: &Path,
+    ) -> Result<Option<MigrationJournal>, String> {
+        latest_committed_journal_matching(config_dir, |journal| {
+            journal.from_mode == HostOwnerMode::SeparateWindowsOwners
+                || journal.to_mode == HostOwnerMode::SeparateWindowsOwners
+        })
+        .map(|latest| latest.map(|persisted| persisted.journal))
+    }
+
     /// Latest committed macOS split→single journal, including its preflight
     /// inventory. Reverse migrations are intentionally not reinterpreted as
     /// forward evidence even though they share the same journal schema.
@@ -1887,7 +1920,7 @@ pub(crate) mod executor {
     }
 
     /// Persist the captured old-Link exit proof before starting the single host.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn record_split_link_stop_proof(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1935,7 +1968,7 @@ pub(crate) mod executor {
 
     /// Transition an uncommitted migration into `rolling_back`. Hard-refuses
     /// any journal whose cutover has committed.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn begin_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1969,7 +2002,7 @@ pub(crate) mod executor {
 
     /// Mark an aborted pre-commit migration `rolled_back` after the prior
     /// topology has been restored.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn complete_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -3175,6 +3208,169 @@ pub(crate) mod tests {
         assert_eq!(reloaded.app_bundle.as_ref(), Some(&app_state));
         let summary_json = serde_json::to_string(&probe_doctor_summary(&config_dir)).unwrap();
         assert!(!summary_json.contains(root.to_string_lossy().as_ref()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_journal_records_split_link_stop_proof_and_reopens_after_commit() {
+        let root = unique_temp_dir("herdr-winlink-journal");
+        let config_dir = root.join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+
+        assert!(has_no_migration_journal(&config_dir));
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+
+        let forward = executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        let forward_id = forward.journal.migration_id.clone();
+        assert!(!has_no_migration_journal(&config_dir));
+        assert_eq!(
+            windows_backup_path(&config_dir, &forward_id),
+            config_dir
+                .join("migration")
+                .join(format!("{forward_id}-windows-backup.json"))
+        );
+
+        let mut ts = 1_700_000_000_000;
+        for step in [
+            MigrationStepKind::Inventory,
+            MigrationStepKind::StageGeneration,
+            MigrationStepKind::StageHostService,
+            MigrationStepKind::VerifyTccAuthorization,
+        ] {
+            executor::begin_step(&config_dir, &lease, &forward_id, step, None, ts).unwrap();
+            executor::complete_step(&config_dir, &lease, &forward_id, step, None, ts + 1).unwrap();
+            ts += 2;
+        }
+        executor::begin_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::CutoverServices,
+            None,
+            ts,
+        )
+        .unwrap();
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+
+        let proof = crate::link::handover::SplitLinkStopProof {
+            captured_pid: Some(10_972),
+            pid_exited: true,
+        };
+        executor::record_split_link_stop_proof(&config_dir, &lease, &forward_id, proof.clone(), ts)
+            .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof.clone()));
+
+        executor::complete_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::CutoverServices,
+            None,
+            ts + 1,
+        )
+        .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof.clone()));
+
+        executor::begin_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::VerifyPostCutover,
+            None,
+            ts + 2,
+        )
+        .unwrap();
+        executor::complete_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::VerifyPostCutover,
+            None,
+            ts + 3,
+        )
+        .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof));
+        assert_eq!(
+            executor::latest_windows_cutover(&config_dir)
+                .unwrap()
+                .unwrap()
+                .migration_id,
+            forward_id
+        );
+
+        // Reopening directly after a committed forward migration (manual T3 §4.6 rollback)
+        // must succeed without manual cleanup.
+        let retry_forward = executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        assert_ne!(retry_forward.journal.migration_id, forward_id);
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+        executor::begin_pre_commit_abort(
+            &config_dir,
+            &lease,
+            &retry_forward.journal.migration_id,
+            "abort test".to_owned(),
+            ts + 10,
+        )
+        .unwrap();
+        executor::complete_pre_commit_abort(
+            &config_dir,
+            &lease,
+            &retry_forward.journal.migration_id,
+            "rolled back".to_owned(),
+            ts + 11,
+        )
+        .unwrap();
+
+        // Opening and committing a reverse migration must clear stop_proof and
+        // allow a subsequent forward install.
+        let reverse = executor::open_windows(
+            &lease,
+            "rust-0123456789abcdef",
+            "rust-fedcba9876543210".to_owned(),
+            HostOwnerMode::SingleHost,
+        )
+        .unwrap();
+        assert_eq!(
+            reverse.journal.to_mode,
+            HostOwnerMode::SeparateWindowsOwners
+        );
+        let reverse_id = reverse.journal.migration_id.clone();
+        let mut rts = ts + 100;
+        for step in CANONICAL_STEPS {
+            executor::begin_step(&config_dir, &lease, &reverse_id, step, None, rts).unwrap();
+            executor::complete_step(&config_dir, &lease, &reverse_id, step, None, rts + 1).unwrap();
+            rts += 2;
+        }
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+        assert_eq!(
+            executor::latest_windows_cutover(&config_dir)
+                .unwrap()
+                .unwrap()
+                .migration_id,
+            reverse_id
+        );
+
+        let after_reverse = executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        assert_eq!(after_reverse.journal.to_mode, HostOwnerMode::SingleHost);
 
         let _ = fs::remove_dir_all(&root);
     }
