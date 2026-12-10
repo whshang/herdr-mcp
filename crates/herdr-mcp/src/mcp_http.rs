@@ -547,28 +547,10 @@ async fn prepare_candidate_server_with_store(
     crate::updater::record_bridge_owner_test_step(&paths.config_dir, "before_state_store_open");
     let (state_store, admitted_exec, admitted_prompt) =
         open_store(&exec_state_dir, bridge_takeover.as_ref())?;
-    // After a bridge owner takeover the exec registry is a second business-store
-    // writer; it must open the same proven (dev, ino) objects, never the path.
     #[cfg(all(test, target_os = "macos"))]
     if bridge_takeover.is_some() {
         crate::updater::record_bridge_owner_test_step(&paths.config_dir, "before_exec_store_open");
     }
-    #[cfg(target_os = "macos")]
-    let admitted_exec = match (admitted_exec, bridge_takeover.as_ref()) {
-        (None, Some(takeover)) => Some(ExecRegistry::new_with_client_and_store(
-            exec_state_dir.clone(),
-            worker_plan.tui_exec_client.then(|| client.clone()),
-            StateStore::open_existing_bound(
-                &exec_state_dir,
-                takeover.expected_install_identity(),
-                takeover.expected_store_identity(),
-            )
-            .map_err(|error| {
-                format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}")
-            })?,
-        )?),
-        (admitted_exec, _) => admitted_exec,
-    };
     runtime_started_at_ms();
     let (cache, exec, prompt) = candidate_workers(
         worker_plan,

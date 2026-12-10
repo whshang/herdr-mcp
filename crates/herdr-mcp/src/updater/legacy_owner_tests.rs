@@ -1690,6 +1690,45 @@ fn legacy_owner_business_store_open_binds_proven_identity_no_create_no_migrate()
             "the exec registry must never create or migrate a replacement business store"
         );
     }
+
+    // Case D: after takeover, any later by-path open in this process (for
+    // example the work compactor's periodic `StateStore::open`) is bound too.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("bound-by-path-open", dead_old_owner);
+        let (_hook, _guard, _rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        let paths = RuntimePaths::discover().unwrap();
+        legacy_worker::takeover_bridge_owner_before_business(&paths, &rig.config)
+            .unwrap()
+            .unwrap();
+        let db_path = rig.config.join("state.db");
+        StateStore::open(&db_path).expect("the proven store itself opens through the binding");
+        StateStore::open_in_dir(&rig.config, "state").expect("by-dir open of the proven store");
+
+        let swap_src = rig.root.join("blank-late-replacement.db");
+        fs::write(&swap_src, b"").unwrap();
+        fs::rename(&swap_src, &db_path).unwrap();
+        let Err(err) = StateStore::open(&db_path) else {
+            panic!("substitute must be refused");
+        };
+        assert!(err.contains("store_identity_mismatch"), "{err}");
+        let Err(err) = StateStore::open_in_dir(&rig.config, "state") else {
+            panic!("substitute must be refused");
+        };
+        assert!(err.contains("store_identity_mismatch"), "{err}");
+        fs::remove_file(&db_path).unwrap();
+        assert!(StateStore::open(&db_path).is_err());
+        assert!(
+            !db_path.exists(),
+            "a bound store must never be recreated by path"
+        );
+    }
 }
 
 #[test]

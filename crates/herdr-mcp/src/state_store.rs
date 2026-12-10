@@ -1004,6 +1004,63 @@ fn run_first_open_schema_chain(conn: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Business stores proven by a bridge owner takeover in this process, keyed by
+/// canonical state dir: `(dir identity, state.db identity)`. Once a dir is
+/// bound, every by-path open of its `state.db` in this process goes through
+/// `open_existing_bound`, so no later writer (exec registry, compactor, or any
+/// future one) can create or migrate a substituted file.
+#[cfg(target_os = "macos")]
+type BridgeStoreBinding = ((u64, u64), (u64, u64));
+
+#[cfg(target_os = "macos")]
+fn bridge_bound_stores()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, BridgeStoreBinding>> {
+    static BOUND: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, BridgeStoreBinding>>,
+    > = std::sync::OnceLock::new();
+    BOUND.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Record the takeover-proven identities of `state_dir` for this process.
+#[cfg(target_os = "macos")]
+pub(crate) fn bind_bridge_business_store(
+    state_dir: &Path,
+    dir_id: (u64, u64),
+    store_id: (u64, u64),
+) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(state_dir)
+        .map_err(|error| format!("cannot canonicalize bound state dir: {error}"))?;
+    bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(canonical, (dir_id, store_id));
+    Ok(())
+}
+
+/// The binding that governs a by-path open of `path`, if any. A missing parent
+/// is looked up by its literal path so a deleted-and-recreated dir still binds.
+#[cfg(target_os = "macos")]
+fn bridge_binding_for(path: &Path) -> Option<(PathBuf, BridgeStoreBinding)> {
+    if path.file_name() != Some(std::ffi::OsStr::new("state.db")) {
+        return None;
+    }
+    let dir = path.parent()?;
+    let bound = bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if bound.is_empty() {
+        return None;
+    }
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    bound.get(&key).map(|binding| (key, *binding))
+}
+
+#[cfg(target_os = "macos")]
+fn open_bridge_bound(dir: &Path, binding: BridgeStoreBinding) -> Result<StateStore, String> {
+    StateStore::open_existing_bound(dir, binding.0, binding.1)
+        .map_err(|error| format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}"))
+}
+
 impl StateStore {
     /// Open (creating and migrating as needed) a database at `path`.
     ///
@@ -1026,6 +1083,10 @@ impl StateStore {
             });
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some((dir, binding)) = bridge_binding_for(path) {
+            return open_bridge_bound(&dir, binding);
+        }
         ensure_parent_dirs(path)?;
         prepare_db_file(path)?;
         let mut conn = open_connection(Some(path))?;
@@ -1125,11 +1186,15 @@ impl StateStore {
     pub fn open_in_dir(state_dir: impl AsRef<Path>, db_name: &str) -> Result<Self, String> {
         let dir = state_dir.as_ref();
         reject_symlink(dir, "state dir")?;
+        let file_name = db_file_name(db_name)?;
+        #[cfg(target_os = "macos")]
+        if let Some((bound_dir, binding)) = bridge_binding_for(&dir.join(&file_name)) {
+            return open_bridge_bound(&bound_dir, binding);
+        }
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create state dir {}: {error}", dir.display()))?;
         #[cfg(unix)]
         secure_dir(dir)?;
-        let file_name = db_file_name(db_name)?;
         let path = dir.join(file_name);
         prepare_db_file(&path)?;
         let mut conn = open_connection(Some(&path))?;
