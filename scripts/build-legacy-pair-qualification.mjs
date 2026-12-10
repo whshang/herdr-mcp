@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   LEGACY_BRIDGE_PROFILES,
   LEGACY_BRIDGE_QUALIFIED_PLATFORMS,
+  LEGACY_QUALIFICATION_MAX_BYTES,
   PREVIOUS_FROZEN_RUNTIME_SCHEMA,
   legacyQualificationAssetName,
   parseCargoPackageVersion,
@@ -16,10 +17,7 @@ import {
 export const DEFAULT_LEGACY_BRIDGE_PROFILE = "stock-1.4.1-split-v1";
 export const DEFAULT_LEGACY_BRIDGE_TARGET = "aarch64-apple-darwin";
 export const LEGACY_BRIDGE_SOURCE_SHA256 = Object.freeze({
-  "stock-1.4.1-split-v1": Object.freeze({
-    // Official v1.4.1 aarch64-apple-darwin release asset SHA-256 (commit 6c194d8fcc7acc1e76a4cfccc45f560386ebbc03).
-    "aarch64-apple-darwin": "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
-  }),
+  [DEFAULT_LEGACY_BRIDGE_PROFILE]: LEGACY_BRIDGE_PROFILES[DEFAULT_LEGACY_BRIDGE_PROFILE].sourceSha256ByPlatform,
 });
 
 export function isLegacyBridgeTargetVersion(version) {
@@ -65,6 +63,9 @@ export async function buildLegacyPairQualification({
   if (!Object.hasOwn(LEGACY_BRIDGE_PROFILES, profile)) {
     throw new Error(`unsupported legacy qualification profile: ${profile}`);
   }
+  if (sourceSha256 !== undefined) {
+    throw new Error("legacy qualification source_sha256 is pinned to the stock baseline and cannot be overridden");
+  }
   const profileSpec = LEGACY_BRIDGE_PROFILES[profile];
 
   const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
@@ -78,13 +79,26 @@ export async function buildLegacyPairQualification({
   if (!/^sha256:[a-f0-9]{64}$/.test(String(contract.contract_hash || ""))) {
     throw new Error("invalid runtime contract hash");
   }
+  if (
+    contract.contract_epoch !== profileSpec.contract.epoch
+    || contract.tool_count !== profileSpec.contract.tool_count
+    || contract.contract_hash !== profileSpec.contract.hash
+  ) {
+    throw new Error("target runtime contract does not match pinned stock contract");
+  }
+  if (contract.state_schema !== undefined && contract.state_schema !== profileSpec.stateSchema) {
+    throw new Error("target runtime contract state_schema does not match pinned stock state_schema");
+  }
 
   const previousStateSchema = await resolvePreviousStateSchema(root, contract);
   if (stateSchema !== previousStateSchema) {
     throw new Error("legacy bridge qualification refuses state schema migrations");
   }
+  if (stateSchema !== profileSpec.stateSchema) {
+    throw new Error("target state_schema does not match pinned stock state_schema");
+  }
 
-  const resolvedSourceSha256 = sourceSha256 ?? LEGACY_BRIDGE_SOURCE_SHA256[profile]?.[target];
+  const resolvedSourceSha256 = profileSpec.sourceSha256ByPlatform?.[target];
   if (!/^[a-f0-9]{64}$/.test(String(resolvedSourceSha256 || ""))) {
     throw new Error(`invalid or missing legacy qualification source_sha256 for ${profile}/${target}`);
   }
@@ -106,8 +120,8 @@ export async function buildLegacyPairQualification({
     platform: target,
     source_sha256: resolvedSourceSha256,
     target_sha256: targetSha256,
-    state_schema: stateSchema,
-    control_hash: contract.contract_hash,
+    state_schema: profileSpec.stateSchema,
+    control_hash: profileSpec.contract.hash,
     data: profileSpec.data,
     auth: profileSpec.auth,
     layout: profileSpec.layout,
@@ -119,22 +133,159 @@ export async function buildLegacyPairQualification({
   return { fileName, json, sha256, qualification };
 }
 
+export async function verifyLegacyPairBundle({
+  assetsDir,
+  manifestPath = join(assetsDir, "runtime-manifest.json"),
+}) {
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const dirEntries = await readdir(assetsDir);
+  const actualQualFiles = dirEntries
+    .filter((name) => /^legacy-pair-qualification-.*\.json$/.test(name))
+    .sort();
+  const pairs = manifest.legacy_compatible_pairs;
+  if (pairs === undefined) {
+    if (actualQualFiles.length > 0) {
+      throw new Error("unexpected legacy qualification asset when legacy_compatible_pairs is absent");
+    }
+    return { checkedPairs: 0 };
+  }
+  if (!Array.isArray(pairs) || pairs.length === 0) {
+    throw new Error("legacy_compatible_pairs must be a non-empty list when present");
+  }
+  if (manifest.state_schema_migration != null) {
+    throw new Error("legacy_compatible_pairs is forbidden when state_schema_migration is present");
+  }
+  const expectedQualFiles = pairs.map((pair) => pair.qualification_asset).sort();
+  if (
+    actualQualFiles.length !== expectedQualFiles.length
+    || actualQualFiles.some((name, index) => name !== expectedQualFiles[index])
+  ) {
+    throw new Error("release bundle legacy qualification assets do not match manifest");
+  }
+
+  const assetsByTarget = new Map((manifest.assets ?? []).map((asset) => [asset.target, asset]));
+  const seenPlatforms = new Set();
+  for (const pair of pairs) {
+    if (!LEGACY_BRIDGE_QUALIFIED_PLATFORMS.includes(pair.platform)) {
+      throw new Error(`unqualified legacy bridge target: ${pair.platform}`);
+    }
+    if (seenPlatforms.has(pair.platform)) {
+      throw new Error(`duplicate legacy bridge platform: ${pair.platform}`);
+    }
+    seenPlatforms.add(pair.platform);
+
+    const expectedQualName = legacyQualificationAssetName(manifest.version, pair.platform);
+    if (pair.qualification_asset !== expectedQualName) {
+      throw new Error(`legacy qualification asset name mismatch: ${pair.qualification_asset}`);
+    }
+    const targetAsset = assetsByTarget.get(pair.platform);
+    if (!targetAsset) {
+      throw new Error(`missing target release asset for legacy qualification: ${pair.platform}`);
+    }
+    if (pair.target_sha256 !== targetAsset.sha256 || pair.source_sha256 === pair.target_sha256) {
+      throw new Error(`legacy qualification target_sha256 mismatch: ${pair.qualification_asset}`);
+    }
+
+    const qualPath = join(assetsDir, pair.qualification_asset);
+    const qualInfo = await stat(qualPath);
+    if (!qualInfo.isFile() || qualInfo.size <= 0 || qualInfo.size > LEGACY_QUALIFICATION_MAX_BYTES) {
+      throw new Error(`invalid legacy qualification asset size: ${pair.qualification_asset}`);
+    }
+    const qualBytes = await readFile(qualPath);
+    const qualSha256 = createHash("sha256").update(qualBytes).digest("hex");
+    if (qualSha256 !== pair.qualification_sha256) {
+      throw new Error(`legacy qualification_sha256 mismatch: ${pair.qualification_asset}`);
+    }
+    const qualObj = JSON.parse(qualBytes.toString("utf8"));
+    if (!Object.hasOwn(LEGACY_BRIDGE_PROFILES, qualObj.profile)) {
+      throw new Error(`unsupported legacy qualification profile: ${qualObj.profile}`);
+    }
+    const profileSpec = LEGACY_BRIDGE_PROFILES[qualObj.profile];
+    const pinnedSourceSha256 = profileSpec.sourceSha256ByPlatform?.[pair.platform];
+    if (pair.source_commit !== profileSpec.sourceCommit) {
+      throw new Error(`legacy qualification source_commit mismatch: ${pair.qualification_asset}`);
+    }
+    if (
+      pair.source_sha256 !== pinnedSourceSha256
+      || qualObj.source_sha256 !== pair.source_sha256
+      || qualObj.platform !== pair.platform
+      || qualObj.target_sha256 !== pair.target_sha256
+      || qualObj.state_schema !== profileSpec.stateSchema
+      || manifest.state_schema !== profileSpec.stateSchema
+      || qualObj.control_hash !== profileSpec.contract.hash
+      || manifest.contract?.epoch !== profileSpec.contract.epoch
+      || manifest.contract?.tool_count !== profileSpec.contract.tool_count
+      || manifest.contract?.hash !== profileSpec.contract.hash
+    ) {
+      throw new Error(`legacy qualification content mismatch: ${pair.qualification_asset}`);
+    }
+
+    const targetPath = join(assetsDir, targetAsset.name);
+    const targetInfo = await stat(targetPath);
+    if (!targetInfo.isFile() || targetInfo.size <= 0 || targetInfo.size !== targetAsset.size) {
+      throw new Error(`target binary size mismatch: ${targetAsset.name}`);
+    }
+    const targetBytes = await readFile(targetPath);
+    const actualTargetSha256 = createHash("sha256").update(targetBytes).digest("hex");
+    if (actualTargetSha256 !== pair.target_sha256) {
+      throw new Error(`target binary sha256 mismatch: ${targetAsset.name}`);
+    }
+  }
+  return { checkedPairs: pairs.length };
+}
+
+function parseCliArgs(argv) {
+  const booleanFlags = new Set(["--if-1.5", "--verify-bundle"]);
+  const valueFlags = new Set([
+    "--root",
+    "--assets-dir",
+    "--output",
+    "--target",
+    "--profile",
+    "--version",
+    "--manifest",
+  ]);
+  const options = new Map();
+  const flags = new Set();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (booleanFlags.has(arg)) {
+      flags.add(arg);
+      continue;
+    }
+    if (valueFlags.has(arg)) {
+      const val = argv[i + 1];
+      if (!val || val.startsWith("--")) {
+        throw new Error(`missing value for CLI flag: ${arg}`);
+      }
+      options.set(arg, val);
+      i += 1;
+      continue;
+    }
+    throw new Error(`unsupported CLI argument: ${arg}`);
+  }
+  return { options, flags };
+}
+
 async function main() {
-  const args = process.argv.slice(2);
-  const value = (name) => {
-    const i = args.indexOf(name);
-    return i >= 0 ? args[i + 1] : "";
-  };
-  const root = value("--root") || process.cwd();
-  const assetsDir = value("--assets-dir");
-  const output = value("--output");
-  const target = value("--target") || DEFAULT_LEGACY_BRIDGE_TARGET;
-  const profile = value("--profile") || DEFAULT_LEGACY_BRIDGE_PROFILE;
-  const sourceSha256 = value("--source-sha256") || undefined;
-  const expectedVersion = value("--version") || undefined;
-  const if15 = args.includes("--if-1.5");
+  const { options, flags } = parseCliArgs(process.argv.slice(2));
+  const root = options.get("--root") || process.cwd();
+  const assetsDir = options.get("--assets-dir") || "";
+  const output = options.get("--output") || "";
+  const target = options.get("--target") || DEFAULT_LEGACY_BRIDGE_TARGET;
+  const profile = options.get("--profile") || DEFAULT_LEGACY_BRIDGE_PROFILE;
+  const expectedVersion = options.get("--version") || undefined;
+  const manifestPath = options.get("--manifest") || undefined;
+  const if15 = flags.has("--if-1.5");
+  const verifyBundle = flags.has("--verify-bundle");
 
   if (!assetsDir) throw new Error("--assets-dir is required");
+
+  if (verifyBundle) {
+    const verified = await verifyLegacyPairBundle({ assetsDir, manifestPath });
+    process.stdout.write(`verified ${verified.checkedPairs} legacy pair(s)\n`);
+    return;
+  }
 
   if (if15) {
     const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
@@ -153,7 +304,6 @@ async function main() {
     assetsDir,
     target,
     profile,
-    sourceSha256,
     expectedVersion,
   });
   const outPath = output || join(assetsDir, result.fileName);

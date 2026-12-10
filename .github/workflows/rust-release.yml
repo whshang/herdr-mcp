@@ -334,6 +334,10 @@ jobs:
           expected_qual_assets="$(jq -c '[(.legacy_compatible_pairs // [])[].qualification_asset] | sort' "$manifest")"
           actual_qual_assets="$(find release-assets -maxdepth 1 -type f -name 'legacy-pair-qualification-*.json' -printf '%f\n' | sort | jq -R -s -c 'split("\n") | map(select(length > 0))')"
           [[ "$actual_qual_assets" == "$expected_qual_assets" ]] || { echo "release bundle legacy qualification assets do not match manifest" >&2; exit 1; }
+          node scripts/build-legacy-pair-qualification.mjs \
+            --verify-bundle \
+            --assets-dir "$PWD/release-assets" \
+            --manifest "$PWD/$manifest"
           release_asset_count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
           echo "release_identity_ok tag=$tag commit=$source_commit assets=$(jq '.assets | length' "$manifest") bundle_files=$release_asset_count"
           echo "release_asset_count=$release_asset_count" >> "$GITHUB_OUTPUT"

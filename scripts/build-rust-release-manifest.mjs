@@ -54,7 +54,17 @@ export const LEGACY_QUALIFICATION_MAX_BYTES = 128 * 1024;
 export const LEGACY_BRIDGE_QUALIFIED_PLATFORMS = Object.freeze(["aarch64-apple-darwin"]);
 export const LEGACY_BRIDGE_PROFILES = Object.freeze({
   "stock-1.4.1-split-v1": Object.freeze({
+    // Pinned stock v1.4.1 baseline (commit 6c194d8fcc7acc1e76a4cfccc45f560386ebbc03).
     sourceCommit: "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03",
+    sourceSha256ByPlatform: Object.freeze({
+      "aarch64-apple-darwin": "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+    }),
+    stateSchema: 16,
+    contract: Object.freeze({
+      epoch: 6,
+      hash: "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
+      tool_count: 18,
+    }),
     data: "bidirectional-same-store-no-rewind",
     auth: "existing-broker-identity-no-prompt",
     layout: "split-candidate-no-host-migration",
@@ -405,19 +415,34 @@ export async function buildRustReleaseManifest({
       throw new Error(`unsupported legacy qualification profile: ${parsed.profile}`);
     }
     const profile = LEGACY_BRIDGE_PROFILES[parsed.profile];
+    const pinnedSourceSha256 = profile.sourceSha256ByPlatform?.[target];
+    if (!pinnedSourceSha256) {
+      throw new Error(`unqualified legacy qualification source baseline for ${parsed.profile}/${target}`);
+    }
     if (parsed.platform !== target) {
       throw new Error(`legacy qualification platform mismatch: ${parsed.platform} !== ${target}`);
     }
-    if (!/^[a-f0-9]{64}$/.test(parsed.source_sha256)) {
-      throw new Error(`invalid legacy qualification source_sha256: ${fileName}`);
+    if (!/^[a-f0-9]{64}$/.test(parsed.source_sha256) || parsed.source_sha256 !== pinnedSourceSha256) {
+      throw new Error(`legacy qualification source_sha256 mismatch: ${fileName}`);
     }
     if (parsed.target_sha256 !== targetAsset.sha256 || parsed.source_sha256 === parsed.target_sha256) {
       throw new Error(`legacy qualification target_sha256 mismatch: ${fileName}`);
     }
-    if (parsed.state_schema !== stateSchema) {
+    if (
+      stateSchema !== profile.stateSchema
+      || (contract.state_schema !== undefined && contract.state_schema !== profile.stateSchema)
+      || parsed.state_schema !== profile.stateSchema
+    ) {
       throw new Error(`legacy qualification state_schema mismatch: ${fileName}`);
     }
-    if (!/^sha256:[a-f0-9]{64}$/.test(parsed.control_hash) || parsed.control_hash !== contract.contract_hash) {
+    if (
+      contract.contract_epoch !== profile.contract.epoch
+      || contract.tool_count !== profile.contract.tool_count
+      || contract.contract_hash !== profile.contract.hash
+    ) {
+      throw new Error(`legacy qualification runtime contract mismatch: ${fileName}`);
+    }
+    if (!/^sha256:[a-f0-9]{64}$/.test(parsed.control_hash) || parsed.control_hash !== profile.contract.hash) {
       throw new Error(`legacy qualification control_hash mismatch: ${fileName}`);
     }
     if (

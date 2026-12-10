@@ -275,6 +275,9 @@ jobs:
           assets_by_target = {asset["target"]: asset for asset in assets}
           legacy_pairs = manifest.get("legacy_compatible_pairs")
           seen_legacy_platforms = set()
+          STOCK_SOURCE_SHA256 = {
+              "aarch64-apple-darwin": "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+          }
           if legacy_pairs is not None:
               if not isinstance(legacy_pairs, list) or len(legacy_pairs) == 0:
                   raise SystemExit("legacy_compatible_pairs must be a non-empty list when present")
@@ -306,6 +309,8 @@ jobs:
                       raise SystemExit(f"legacy qualification asset name mismatch: {qual_name}")
                   if not re.fullmatch(r"[a-f0-9]{64}", pair["source_sha256"]) or not re.fullmatch(r"[a-f0-9]{64}", pair["qualification_sha256"]):
                       raise SystemExit(f"invalid digest in legacy_compatible_pairs for {platform}")
+                  if pair["source_sha256"] != STOCK_SOURCE_SHA256[platform]:
+                      raise SystemExit(f"unexpected legacy bridge source_sha256 for {platform}: {pair['source_sha256']}")
                   if pair["target_sha256"] != assets_by_target[platform]["sha256"] or pair["source_sha256"] == pair["target_sha256"]:
                       raise SystemExit(f"legacy qualification target_sha256 mismatch for {platform}")
                   expected.add(qual_name)
@@ -317,6 +322,13 @@ jobs:
                       raise SystemExit(f"invalid legacy qualification asset size: {qual_name}")
                   if hashlib.sha256(qual_data).hexdigest() != pair["qualification_sha256"]:
                       raise SystemExit(f"legacy qualification sha256 mismatch: {qual_name}")
+                  qual_obj = json.loads(qual_data.decode("utf-8"))
+                  if not isinstance(qual_obj, dict):
+                      raise SystemExit(f"legacy qualification must be a JSON object: {qual_name}")
+                  if qual_obj.get("source_sha256") != pair["source_sha256"]:
+                      raise SystemExit(f"legacy qualification source_sha256 mismatch: {qual_name}")
+                  if qual_obj.get("target_sha256") != pair["target_sha256"] or qual_obj.get("platform") != platform:
+                      raise SystemExit(f"legacy qualification binding mismatch: {qual_name}")
           if re.fullmatch(r"1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", source_version) and manifest.get("state_schema_migration") is None:
               if "aarch64-apple-darwin" not in seen_legacy_platforms:
                   raise SystemExit("1.5.x release manifest must declare aarch64-apple-darwin legacy_compatible_pairs")
@@ -344,16 +356,12 @@ jobs:
           fi
           regen_root="$RUNNER_TEMP/legacy-qual-src-${SOURCE_DIGEST}"
           rm -rf "$regen_root"
-          mkdir -p "$regen_root/crates/herdr-mcp/src" "$regen_root/contracts"
-          git show "${SOURCE_DIGEST}:crates/herdr-mcp/Cargo.toml" > "$regen_root/crates/herdr-mcp/Cargo.toml"
-          git show "${SOURCE_DIGEST}:crates/herdr-mcp/src/state_store.rs" > "$regen_root/crates/herdr-mcp/src/state_store.rs"
-          git show "${SOURCE_DIGEST}:contracts/runtime-exec-v6.json" > "$regen_root/contracts/runtime-exec-v6.json"
-          if git cat-file -e "${SOURCE_DIGEST}:contracts/runtime-exec-v5.json" 2>/dev/null; then
-            git show "${SOURCE_DIGEST}:contracts/runtime-exec-v5.json" > "$regen_root/contracts/runtime-exec-v5.json"
-          fi
+          mkdir -p "$regen_root"
+          trap 'rm -rf "$regen_root"' EXIT
+          git archive "$SOURCE_DIGEST" | tar -x -C "$regen_root"
           qual_name="legacy-pair-qualification-${SOURCE_VERSION}-aarch64-apple-darwin.json"
           regen_out="$RUNNER_TEMP/${qual_name}"
-          node scripts/build-legacy-pair-qualification.mjs \
+          node "$regen_root/scripts/build-legacy-pair-qualification.mjs" \
             --root "$regen_root" \
             --assets-dir "$PWD/release-assets" \
             --output "$regen_out" \
