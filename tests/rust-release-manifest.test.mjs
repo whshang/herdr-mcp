@@ -789,6 +789,33 @@ test("user cannot qualify a drifted contract or arbitrary source digest | Given 
       );
       await rm(qualPath);
     }
+
+    // 3. A descriptor spelling Rust `as_u64` refuses must be refused even though JSON.parse folds it.
+    const stockText = JSON.stringify(stockContract);
+    const toolCountLiteral = `"tool_count":${stockContract.tool_count}`;
+    assert.ok(stockText.includes(toolCountLiteral));
+    await writeFile(
+      join(root, "contracts", "runtime-exec-v6.json"),
+      stockText.replace(toolCountLiteral, `${toolCountLiteral}.0`),
+    );
+    await assert.rejects(buildLegacyPairQualification({ root, assetsDir }), /tool_count/);
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /tool_count/);
+    await writeFile(join(root, "contracts", "runtime-exec-v6.json"), stockText);
+
+    // 4. A commented-out declaration must not mask the compiled schema version.
+    const stateStorePath = join(root, "crates", "herdr-mcp", "src", "state_store.rs");
+    const schemaLine = "pub const SCHEMA_VERSION: i64 = 16;";
+    assert.ok(currentStateStore.includes(schemaLine));
+    await writeFile(
+      stateStorePath,
+      currentStateStore.replace(
+        schemaLine,
+        `// Previous declaration: ${schemaLine}\npub const SCHEMA_VERSION: i64 = 17;`,
+      ),
+    );
+    await assert.rejects(buildLegacyPairQualification({ root, assetsDir }), /schema/);
+    await assert.rejects(buildRustReleaseManifest(manifestOptions), /schema/);
+    await writeFile(stateStorePath, currentStateStore);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

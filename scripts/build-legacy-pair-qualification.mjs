@@ -10,6 +10,7 @@ import {
   PREVIOUS_FROZEN_RUNTIME_SCHEMA,
   legacyQualificationAssetName,
   parseCargoPackageVersion,
+  parseRuntimeContractDescriptor,
   parseRustStateSchema,
   releaseAssetName,
 } from "./build-rust-release-manifest.mjs";
@@ -70,7 +71,7 @@ export async function buildLegacyPairQualification({
 
   const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
   const stateStore = await readFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "utf8");
-  const contract = JSON.parse(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
+  const contract = parseRuntimeContractDescriptor(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
   const version = parseCargoPackageVersion(cargo);
   if (expectedVersion && expectedVersion !== version) {
     throw new Error(`expected version ${expectedVersion} does not match Cargo version ${version}`);

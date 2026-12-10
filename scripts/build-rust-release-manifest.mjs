@@ -42,12 +42,39 @@ export function parseCargoPackageVersion(text) {
   return version;
 }
 
+// Rust compiles exactly one `SCHEMA_VERSION`. Any second spelling (a commented-out or cfg-gated
+// declaration) could mask the compiled value, so the source must contain exactly one, at the start
+// of a line, and that one is read.
 export function parseRustStateSchema(text) {
-  const version = String(text).match(/pub const SCHEMA_VERSION:\s*i64\s*=\s*(\d+)\s*;/)?.[1];
+  const source = String(text);
+  const declarations = source.match(/SCHEMA_VERSION\s*:\s*i64\s*=/g) || [];
+  if (declarations.length !== 1) {
+    throw new Error(`Rust state schema version must be declared exactly once, found ${declarations.length}`);
+  }
+  const version = source.match(/^pub const SCHEMA_VERSION:\s*i64\s*=\s*(\d+)\s*;/m)?.[1];
   if (!version) throw new Error("cannot read Rust state schema version");
   const parsed = Number(version);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error("invalid Rust state schema version");
   return parsed;
+}
+
+// Rust reads the runtime descriptor's numeric identity with `serde_json::Value::as_u64`, which
+// refuses `18.0`, `1.8e1`, `-0` and strings that `JSON.parse` would fold or accept. The raw literal
+// is therefore checked for every numeric identity member present in the descriptor.
+const RUNTIME_DESCRIPTOR_U64_KEYS = Object.freeze(["contract_epoch", "tool_count", "state_schema"]);
+const RUST_U64_MAX = 2n ** 64n - 1n;
+
+export function parseRuntimeContractDescriptor(text) {
+  const literals = scanStrictJsonText(text);
+  const descriptor = JSON.parse(String(text));
+  for (const key of RUNTIME_DESCRIPTOR_U64_KEYS) {
+    if (!Object.hasOwn(descriptor, key)) continue;
+    const literal = literals.get(key);
+    if (typeof literal !== "string" || !/^(?:0|[1-9]\d*)$/.test(literal) || BigInt(literal) > RUST_U64_MAX) {
+      throw new Error(`runtime contract ${key} must be a plain unsigned integer literal`);
+    }
+  }
+  return descriptor;
 }
 
 export const LEGACY_QUALIFICATION_MAX_BYTES = 128 * 1024;
@@ -284,7 +311,7 @@ export async function buildRustReleaseManifest({
   }
   const cargo = await readFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), "utf8");
   const stateStore = await readFile(join(root, "crates", "herdr-mcp", "src", "state_store.rs"), "utf8");
-  const contract = JSON.parse(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
+  const contract = parseRuntimeContractDescriptor(await readFile(join(root, "contracts", "runtime-exec-v6.json"), "utf8"));
   const version = parseCargoPackageVersion(cargo);
   const stateSchema = parseRustStateSchema(stateStore);
   let contractMigration;
