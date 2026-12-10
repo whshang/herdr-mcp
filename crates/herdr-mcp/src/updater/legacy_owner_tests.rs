@@ -153,6 +153,13 @@ impl FakeEdgeCompleteServer {
             while !stop_t.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS hands back the accepted socket nonblocking like the
+                        // listener; a read before the request bytes arrive would see
+                        // WouldBlock, drop the request unanswered and fail the
+                        // caller's Edge call. Read it blocking with a bounded timeout.
+                        stream
+                            .set_nonblocking(false)
+                            .expect("set blocking fake edge stream");
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 8192];
                         let mut read_len = 0usize;
@@ -1317,6 +1324,9 @@ fn legacy_owner_link_run_refuses_before_lock_and_edge_probe_until_owner_confirme
         while !stop_edge_bg.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Accepted sockets inherit the listener's nonblocking mode on macOS.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     edge_hits_bg.fetch_add(1, Ordering::SeqCst);
                     let mut buf = [0u8; 1024];
                     let _ = stream.read(&mut buf);
@@ -1467,6 +1477,9 @@ fn legacy_owner_finalize_preserves_sqlite_posix_lock_on_business_store() {
             while !health_stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Accepted sockets inherit the listener's nonblocking mode on macOS.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 512];
                         let _ = stream.read(&mut buf);
                         let body = br#"{"ok":true}"#;
