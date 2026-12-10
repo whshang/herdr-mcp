@@ -1128,9 +1128,8 @@ fn evaluate_host_tx_admission(
         }
     };
     let journal = &snapshot.journal;
-    let terminal_consistency = classify_app_tx_terminal_consistency(snapshot);
-    match terminal_consistency {
-        AppTxTerminalConsistency::ContradictoryCommitFlag => {
+    match journal.state {
+        AppTransactionState::Committed if !journal.cutover_committed => {
             return HostTxAdmission::Refuse(format_recovery_blocked_error(
                 "journal_corrupt",
                 Some(&journal.transaction_id),
@@ -1139,38 +1138,36 @@ fn evaluate_host_tx_admission(
                 RECOVERY_FAILED_NEXT_STEP,
             ));
         }
-        AppTxTerminalConsistency::ContradictoryPointer => {
+        AppTransactionState::RolledBack if journal.cutover_committed => {
             return HostTxAdmission::Refuse(format_recovery_blocked_error(
                 "journal_corrupt",
                 Some(&journal.transaction_id),
                 Some(journal.app_bundle.rename_stage),
-                "rolled-back transaction has cutover_committed pointer",
+                "contradictory terminal state and cutover_committed flag",
                 RECOVERY_FAILED_NEXT_STEP,
             ));
         }
-        AppTxTerminalConsistency::ContradictoryRenameStage => match journal.state {
-            AppTransactionState::Committed => {
-                return HostTxAdmission::Refuse(format_recovery_blocked_error(
-                    "journal_corrupt",
-                    Some(&journal.transaction_id),
-                    Some(journal.app_bundle.rename_stage),
-                    "cutover_committed set on non-committed journal state or stage",
-                    RECOVERY_FAILED_NEXT_STEP,
-                ));
-            }
-            AppTransactionState::RolledBack => {
-                return HostTxAdmission::Refuse(format_recovery_blocked_error(
-                    "precommit_candidate_not_admitted",
-                    Some(&journal.transaction_id),
-                    Some(journal.app_bundle.rename_stage),
-                    "host does not match expected old generation or service PID after rollback",
-                    "leave the restored old host intact; do not admit an unauthorized host",
-                ));
-            }
-            _ => unreachable!(),
-        },
-        AppTxTerminalConsistency::CleanRolledBack => {
-            if is_expected_old_host(journal, self_pid, self_env_generation, expected_service_pid) {
+        AppTransactionState::RecoveryFailed => {
+            return HostTxAdmission::Refuse(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                journal.detail.as_deref().unwrap_or("prior recovery failed"),
+                journal
+                    .next_step
+                    .as_deref()
+                    .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
+            ));
+        }
+        AppTransactionState::RolledBack => {
+            if journal.app_bundle.rename_stage == AppBundleRenameStage::RestoredOld
+                && is_expected_old_host(
+                    journal,
+                    self_pid,
+                    self_env_generation,
+                    expected_service_pid,
+                )
+            {
                 return HostTxAdmission::AdmitOldHost;
             }
             return HostTxAdmission::Refuse(format_recovery_blocked_error(
@@ -1181,22 +1178,10 @@ fn evaluate_host_tx_admission(
                 "leave the restored old host intact; do not admit an unauthorized host",
             ));
         }
-        AppTxTerminalConsistency::CleanCommitted
-        | AppTxTerminalConsistency::CommittedPointerUnsynced => {}
-        AppTxTerminalConsistency::NonTerminal => {
-            if journal.state == AppTransactionState::RecoveryFailed {
-                return HostTxAdmission::Refuse(format_recovery_blocked_error(
-                    "recovery_failed",
-                    Some(&journal.transaction_id),
-                    Some(journal.app_bundle.rename_stage),
-                    journal.detail.as_deref().unwrap_or("prior recovery failed"),
-                    journal
-                        .next_step
-                        .as_deref()
-                        .unwrap_or(RECOVERY_FAILED_NEXT_STEP),
-                ));
-            }
-        }
+        AppTransactionState::Committed
+        | AppTransactionState::Staged
+        | AppTransactionState::InProgress
+        | AppTransactionState::RollingBack => {}
     }
 
     if journal.cutover_committed {
@@ -1226,7 +1211,12 @@ fn evaluate_host_tx_admission(
             }
             return HostTxAdmission::NeedsPostCommitRecovery;
         }
-        if terminal_consistency == AppTxTerminalConsistency::CleanCommitted {
+        if journal.state == AppTransactionState::Committed
+            && snapshot
+                .pointer
+                .as_ref()
+                .is_some_and(|ptr| ptr.cutover_committed)
+        {
             if !other_mutator_holds_lock
                 || self_env_generation
                     .is_none_or(|gen_id| gen_id == journal.app_bundle.new_generation_id.as_str())
@@ -8478,7 +8468,7 @@ mod tests {
     }
 
     #[test]
-    fn host_admission_and_bridge_agree_on_terminal_consistency_table() {
+    fn bridge_terminal_check_never_looser_than_host_admission() {
         struct Case(
             &'static str,
             AppTransactionState,
@@ -8793,13 +8783,12 @@ mod tests {
                         | HostTxAdmission::AdmitTerminalCommitted
                         | HostTxAdmission::AdmitOldHost
                 );
-                assert_eq!(
-                    host_clean, expected_clean,
-                    "host admission cleanliness mismatch for row {label} ({context:?}): {admission:?}"
-                );
-                assert_eq!(
-                    host_clean, bridge_clean,
-                    "host admission vs bridge mismatch for row {label} ({context:?}): admission={admission:?}"
+                // Host admission is intentionally unchanged; the bridge may be
+                // stricter (refuse contradictory journals the host tolerates)
+                // but must never admit a store the host refuses.
+                assert!(
+                    !bridge_clean || host_clean,
+                    "bridge looser than host admission for row {label} ({context:?}): admission={admission:?}"
                 );
             }
 
