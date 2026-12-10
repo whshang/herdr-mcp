@@ -30,6 +30,10 @@ const RUNTIME_CONTROL_FILES: [&str; 4] = [
     "runtime-control-prod.json",
     "runtime-status-prod.json",
 ];
+/// Status documents are outputs of a running `link run` owner: its runtime
+/// control loop rewrites them (fresh `updated_at_ms`) on its first tick after
+/// every start. They can only be compared byte-for-byte while no owner runs.
+const RUNTIME_STATUS_FILES: [&str; 2] = ["runtime-status.json", "runtime-status-prod.json"];
 const HOST_CARRYOVER_ENV_KEYS: [&str; 10] = [
     "HERDR_MCP_RUNTIME_BACKEND",
     "NO_PROXY",
@@ -668,6 +672,13 @@ fn restore_topology_backup(
     backup: &TopologyBackup,
 ) -> Result<(), String> {
     restore_topology_artifacts(paths, launchd, backup)?;
+    for file_name in RUNTIME_STATUS_FILES {
+        verify_file_bytes(
+            &paths.config_dir.join(file_name),
+            control_backup_bytes(backup, file_name),
+            file_name,
+        )?;
+    }
     start_topology_services(paths, launchd, backup)
 }
 
@@ -705,7 +716,13 @@ fn verify_topology_matches_backup(
         backup.supervisor_plist.as_deref(),
         "supervisor plist",
     )?;
-    for file_name in RUNTIME_CONTROL_FILES {
+    // Status files were verified before the services started; a restarted
+    // Link legitimately rewrites them, so only migration-owned inputs are
+    // compared here.
+    for file_name in RUNTIME_CONTROL_FILES
+        .into_iter()
+        .filter(|name| !RUNTIME_STATUS_FILES.contains(name))
+    {
         verify_file_bytes(
             &paths.config_dir.join(file_name),
             control_backup_bytes(backup, file_name),
