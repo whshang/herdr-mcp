@@ -831,6 +831,7 @@ where
                                 &takeover,
                                 &bridge_state_store,
                                 bound_port,
+                                &shutdown_rx,
                                 move || link_result,
                             )
                         })

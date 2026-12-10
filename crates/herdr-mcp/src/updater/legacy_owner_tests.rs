@@ -125,8 +125,19 @@ struct FakeEdgeCompleteServer {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+type FakeEdgeRequestHook = Arc<dyn Fn() + Send + Sync>;
+
 impl FakeEdgeCompleteServer {
     fn start(fail_initially: bool) -> Self {
+        Self::start_with_request_hook(fail_initially, None)
+    }
+
+    /// `on_request` runs after a complete request is received and before the
+    /// response is written, i.e. while the caller's Edge call is in flight.
+    fn start_with_request_hook(
+        fail_initially: bool,
+        on_request: Option<FakeEdgeRequestHook>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake edge");
         listener
             .set_nonblocking(true)
@@ -192,6 +203,9 @@ impl FakeEdgeCompleteServer {
                                 serde_json::from_slice(&buf[hdr_end + 4..read_len])
                                     .unwrap_or_default();
                             calls_t.fetch_add(1, Ordering::SeqCst);
+                            if let Some(on_request) = on_request.as_ref() {
+                                on_request();
+                            }
                             let (status, resp_body) = if fail_t.load(Ordering::SeqCst) {
                                 (
                                     "500 Internal Server Error",
@@ -552,6 +566,7 @@ impl OwnerRig {
             split_link_wait_override: None,
             retry_backoff_override: None,
             before_state_store_open_hook: Mutex::new(None),
+            before_exec_store_open_hook: Mutex::new(None),
             crash_point: Mutex::new(crash_point),
             steps: Arc::new(Mutex::new(Vec::new())),
             finalization_done_tx: Mutex::new(Some(tx)),
@@ -681,6 +696,7 @@ fn legacy_owner_takeover_chosen_candidate_and_host_persist_before_business_finis
             vec![
                 "owner_confirmed_persisted",
                 "before_state_store_open",
+                "before_exec_store_open",
                 "business_rw_verified",
                 "link_health_verified",
                 "edge_complete_confirmed",
@@ -739,6 +755,7 @@ fn legacy_owner_takeover_chosen_candidate_and_host_persist_before_business_finis
             vec![
                 "owner_confirmed_persisted",
                 "before_state_store_open",
+                "before_exec_store_open",
                 "business_rw_verified",
                 "link_health_verified",
                 "edge_complete_confirmed",
@@ -1460,8 +1477,15 @@ fn legacy_owner_finalize_preserves_sqlite_posix_lock_on_business_store() {
             }
         });
 
-        legacy_worker::finalize_bridge_owner_takeover(&takeover, &state_store, port, || Ok(()))
-            .unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        legacy_worker::finalize_bridge_owner_takeover(
+            &takeover,
+            &state_store,
+            port,
+            &shutdown_rx,
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             probe_posix_lock(&db_path),
             "held",
@@ -1472,6 +1496,98 @@ fn legacy_owner_finalize_preserves_sqlite_posix_lock_on_business_store() {
         let _ = health_thread.join();
         conn.execute_batch("ROLLBACK;").unwrap();
     }
+}
+
+#[test]
+fn legacy_owner_shutdown_stops_in_flight_finalize_before_any_success_write() {
+    let _env_guard = crate::test_env::lock();
+    let dead_old_owner = exited_true_pid();
+    let rig = OwnerRig::new("shutdown-in-flight", dead_old_owner);
+    rig.write_journal(BridgeTxPhase::Chosen, false, dead_old_owner, true);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
+    let shutdown_on_request = Arc::clone(&shutdown_tx);
+    // Shutdown arrives while the Edge complete request is in flight; the
+    // response still reports success afterwards.
+    let edge = FakeEdgeCompleteServer::start_with_request_hook(
+        false,
+        Some(Arc::new(move || {
+            let _ = shutdown_on_request.send(true);
+        })),
+    );
+    let (_hook, _hook_guard, _rx) = rig.hook(
+        true,
+        Some(std::process::id() as libc::pid_t),
+        Some(edge.client()),
+        Some(Ok(())),
+        None,
+    );
+    let paths = RuntimePaths::discover().unwrap();
+    let takeover = legacy_worker::takeover_bridge_owner_before_business(&paths, &rig.config)
+        .unwrap()
+        .unwrap();
+    let state_store = Arc::new(Mutex::new(
+        StateStore::open_existing_bound(
+            &rig.config,
+            takeover.expected_install_identity(),
+            takeover.expected_store_identity(),
+        )
+        .unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let health = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let body = br#"{"ok":true}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let error = legacy_worker::finalize_bridge_owner_takeover(
+        &takeover,
+        &state_store,
+        port,
+        &shutdown_rx,
+        || Ok(()),
+    )
+    .unwrap_err();
+    let _ = health.join();
+
+    assert_eq!(error, "bridge_owner_takeover_stopped:shutdown");
+    assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
+    let journal = rig.read_journal().expect("journal must not be retired");
+    assert_eq!(journal.phase, BridgeTxPhase::OwnerConfirmed);
+    assert!(
+        !journal.edge_complete_confirmed,
+        "no journal write may follow a shutdown observed during the Edge call"
+    );
+    assert_ne!(rig.read_job().state, "succeeded");
+    let status = legacy_worker::bridge_takeover_status_view(&paths).unwrap();
+    assert!(
+        status
+            .get("last_error")
+            .is_none_or(serde_json::Value::is_null),
+        "a shutdown stop is not a finalize failure: {status}"
+    );
+
+    // A shutdown observed before any external call sends nothing to Edge.
+    let error = legacy_worker::finalize_bridge_owner_takeover(
+        &takeover,
+        &state_store,
+        port,
+        &shutdown_rx,
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(error, "bridge_owner_takeover_stopped:shutdown");
+    assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1528,6 +1644,43 @@ fn legacy_owner_business_store_open_binds_proven_identity_no_create_no_migrate()
             fs::metadata(&db_path).unwrap().len(),
             0,
             "open_existing_bound must never migrate a replacement file"
+        );
+    }
+
+    // Case C: state.db replaced after the business store opened but before the
+    // exec registry opens its own connection -> the second writer is bound too.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("bound-exec-store-swapped", dead_old_owner);
+        let (hook, _guard, _rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        let db_path = rig.config.join("state.db");
+        let swap_src = rig.root.join("blank-exec-replacement.db");
+        let db_path_swap = db_path.clone();
+        *hook.before_exec_store_open_hook.lock().unwrap() = Some(Box::new(move || {
+            fs::write(&swap_src, b"").unwrap();
+            fs::rename(&swap_src, &db_path_swap).unwrap();
+        }));
+
+        let err = run_candidate_entry(None).unwrap_err();
+        assert!(err.contains("store_identity_mismatch"), "{err}");
+        assert!(
+            hook.steps
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == "before_exec_store_open"),
+            "the exec registry store open must be reached after the business store open"
+        );
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().len(),
+            0,
+            "the exec registry must never create or migrate a replacement business store"
         );
     }
 }
@@ -1594,6 +1747,7 @@ fn legacy_owner_split_finalize_requires_fresh_online_link_telemetry() {
         split_link_wait_override: Some(Duration::from_millis(10)),
         retry_backoff_override: Some(Duration::from_millis(100)),
         before_state_store_open_hook: Mutex::new(None),
+        before_exec_store_open_hook: Mutex::new(None),
         crash_point: Mutex::new(None),
         steps: Arc::new(Mutex::new(Vec::new())),
         finalization_done_tx: Mutex::new(Some(tx)),
@@ -1660,6 +1814,7 @@ fn legacy_owner_running_process_retries_finalize_without_restart_and_idempotent_
         split_link_wait_override: None,
         retry_backoff_override: Some(Duration::from_millis(25)),
         before_state_store_open_hook: Mutex::new(None),
+        before_exec_store_open_hook: Mutex::new(None),
         crash_point: Mutex::new(None),
         steps: Arc::new(Mutex::new(Vec::new())),
         finalization_done_tx: Mutex::new(Some(tx)),

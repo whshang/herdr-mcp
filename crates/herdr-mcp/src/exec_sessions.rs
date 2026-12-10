@@ -276,6 +276,20 @@ struct SavedCompletionEvidence {
     stderr_tail: String,
 }
 
+fn prepare_exec_state_dirs(state_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(state_dir)
+        .map_err(|error| format!("cannot create exec state directory: {error}"))?;
+    #[cfg(unix)]
+    fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot secure exec state directory: {error}"))?;
+    let spool_dir = exec_spool_dir(state_dir);
+    fs::create_dir_all(&spool_dir)
+        .map_err(|error| format!("cannot create exec spool directory: {error}"))?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
 fn exec_spool_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("exec-spools")
 }
@@ -660,18 +674,29 @@ impl ExecRegistry {
         state_dir: PathBuf,
         client: Option<HerdrClient>,
     ) -> Result<Self, String> {
-        fs::create_dir_all(&state_dir)
-            .map_err(|error| format!("cannot create exec state directory: {error}"))?;
-        #[cfg(unix)]
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("cannot secure exec state directory: {error}"))?;
-        let spool_dir = exec_spool_dir(&state_dir);
-        fs::create_dir_all(&spool_dir)
-            .map_err(|error| format!("cannot create exec spool directory: {error}"))?;
-        #[cfg(unix)]
-        let _ = fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o700));
-
+        prepare_exec_state_dirs(&state_dir)?;
         let state_store = StateStore::open_in_dir(&state_dir, "state.db")?;
+        Self::boot_with_store(state_dir, client, state_store)
+    }
+
+    /// Boot on a store the caller already opened, such as one bound to the
+    /// `(dev, ino)` identities proven by a bridge owner takeover, so the
+    /// registry never reopens the business store by path.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_with_client_and_store(
+        state_dir: PathBuf,
+        client: Option<HerdrClient>,
+        state_store: StateStore,
+    ) -> Result<Self, String> {
+        prepare_exec_state_dirs(&state_dir)?;
+        Self::boot_with_store(state_dir, client, state_store)
+    }
+
+    fn boot_with_store(
+        state_dir: PathBuf,
+        client: Option<HerdrClient>,
+        state_store: StateStore,
+    ) -> Result<Self, String> {
         let now = now_ms();
         bound_completed_pidless_sessions(&state_store, &state_dir, now)?;
         state_store.prune_exec_sessions(now)?;

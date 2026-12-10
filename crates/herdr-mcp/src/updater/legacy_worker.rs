@@ -4373,8 +4373,9 @@ pub(crate) fn finalize_bridge_owner_takeover_for_split_candidate(
     paths: &RuntimePaths,
     config: &crate::config::Config,
     bound_port: u16,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    finalize_bridge_owner_takeover(takeover, state_store, bound_port, || {
+    finalize_bridge_owner_takeover(takeover, state_store, bound_port, shutdown, || {
         if config.link_upstream_origin().is_some() && config.edge_device_id.is_some() {
             #[cfg(test)]
             let hook = active_bridge_owner_test_hook(&paths.config_dir);
@@ -4404,6 +4405,7 @@ pub(crate) fn finalize_bridge_owner_takeover_for_split_candidate(
                 ) {
                     Ok(()) => return Ok(()),
                     Err(error) => {
+                        stop_if_shutdown(shutdown)?;
                         if Instant::now() >= deadline {
                             return Err(format!("split link health check failed: {error}"));
                         }
@@ -4493,15 +4495,35 @@ pub(crate) async fn run_bridge_owner_finalization_with_retry<F, Fut>(
     }
 }
 
+/// Shutdown checkpoint for finalize running on a blocking thread, where task
+/// abort cannot reach. Stopping here is equivalent to a crash at the same
+/// point: every step before it is durable and idempotent, and the next owner
+/// process resumes from the journal.
+fn stop_if_shutdown(shutdown: &tokio::sync::watch::Receiver<bool>) -> Result<(), String> {
+    if *shutdown.borrow() {
+        return Err("bridge_owner_takeover_stopped:shutdown".to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn finalize_bridge_owner_takeover(
     takeover: &AdmittedBridgeOwnerTakeover,
     state_store: &Arc<Mutex<StateStore>>,
     bound_port: u16,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
     verify_link_health: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let result =
-        finalize_bridge_owner_takeover_inner(takeover, state_store, bound_port, verify_link_health);
-    if let Err(ref error) = result {
+    let result = finalize_bridge_owner_takeover_inner(
+        takeover,
+        state_store,
+        bound_port,
+        shutdown,
+        verify_link_health,
+    );
+    // A shutdown stop is not a finalize failure; it must not surface as last_error.
+    if let Err(ref error) = result
+        && !error.starts_with("bridge_owner_takeover_stopped:")
+    {
         record_bridge_finalize_error(
             &takeover.paths.config_dir,
             &takeover.confirmed_journal.job_id,
@@ -4517,6 +4539,7 @@ fn finalize_bridge_owner_takeover_inner(
     takeover: &AdmittedBridgeOwnerTakeover,
     state_store: &Arc<Mutex<StateStore>>,
     bound_port: u16,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
     verify_link_health: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     #[cfg(test)]
@@ -4524,6 +4547,7 @@ fn finalize_bridge_owner_takeover_inner(
     #[cfg(not(test))]
     let hook: Option<Arc<BridgeOwnerTestHook>> = None;
 
+    stop_if_shutdown(shutdown)?;
     verify_business_store_rw(state_store, &takeover.confirmed_journal)?;
     verify_loopback_health_once(bound_port)?;
     #[cfg(test)]
@@ -4556,6 +4580,7 @@ fn finalize_bridge_owner_takeover_inner(
     }
 
     if !working_journal.edge_complete_confirmed {
+        stop_if_shutdown(shutdown)?;
         let cas_override = hook.as_deref().and_then(|h| {
             #[cfg(test)]
             {
@@ -4580,6 +4605,7 @@ fn finalize_bridge_owner_takeover_inner(
             .map_err(|error| {
                 format!("bridge_owner_takeover_refused:edge_complete_unconfirmed:{error}")
             })?;
+        stop_if_shutdown(shutdown)?;
 
         let _lease = ServiceMutationLease::acquire(&takeover.paths.config_dir)
             .map_err(|error| format!("bridge_owner_takeover_refused:lease:{error}"))?;
@@ -4674,6 +4700,7 @@ fn finalize_bridge_owner_takeover_inner(
         "legacy bridge owner confirmed (pid={}); business store rw, listener /health, Link health, and Edge CAS completion verified",
         std::process::id()
     );
+    stop_if_shutdown(shutdown)?;
     let outcome = store
         .finish_bridge_install_if_unchanged(&job, &detail, super::now_ms_i64(), || {
             Ok(
@@ -4701,6 +4728,7 @@ fn finalize_bridge_owner_takeover_inner(
         );
     }
 
+    stop_if_shutdown(shutdown)?;
     archive_bridge_tx_files(
         &takeover.paths.config_dir,
         &current.job_id,
@@ -4789,6 +4817,7 @@ pub(crate) struct BridgeOwnerTestHook {
     pub(crate) split_link_wait_override: Option<Duration>,
     pub(crate) retry_backoff_override: Option<Duration>,
     pub(crate) before_state_store_open_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) before_exec_store_open_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) crash_point: Mutex<Option<BridgeOwnerCrashPoint>>,
     pub(crate) steps: Arc<Mutex<Vec<String>>>,
     pub(crate) finalization_done_tx: Mutex<Option<std::sync::mpsc::Sender<Result<(), String>>>>,
@@ -4826,9 +4855,12 @@ fn active_bridge_owner_test_hook(config_dir: &Path) -> Option<Arc<BridgeOwnerTes
 pub(crate) fn record_bridge_owner_test_step(config_dir: &Path, step: &str) {
     if let Some(hook) = active_bridge_owner_test_hook(config_dir) {
         hook.steps.lock().unwrap().push(step.to_owned());
-        if step == "before_state_store_open"
-            && let Some(cb) = hook.before_state_store_open_hook.lock().unwrap().take()
-        {
+        let pending = match step {
+            "before_state_store_open" => hook.before_state_store_open_hook.lock().unwrap().take(),
+            "before_exec_store_open" => hook.before_exec_store_open_hook.lock().unwrap().take(),
+            _ => None,
+        };
+        if let Some(cb) = pending {
             cb();
         }
     }
