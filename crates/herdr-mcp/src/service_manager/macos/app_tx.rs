@@ -4471,6 +4471,7 @@ mod tests {
         ObservedBundleSignature, bundle_code_resources_path, bundle_executable_path,
         executable_sha256, verify_app_bundle_with,
     };
+    use crate::tcc_auth;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::sync::Mutex;
@@ -5539,14 +5540,13 @@ mod tests {
     }
 
     fn setup_first_app_env(tag: &str) -> TestEnv {
+        setup_first_app_env_with_layout(tag, ServiceLayout::SingleHostV1)
+    }
+
+    fn setup_first_app_env_with_layout(tag: &str, layout: ServiceLayout) -> TestEnv {
         let env = setup_active_app_env(tag);
         let descriptor = describe_service(Some(&env.plist_a), &env.paths).unwrap();
-        let bare = encode_service_plist_for_layout(
-            &env.paths,
-            &descriptor.env,
-            ServiceLayout::SingleHostV1,
-        )
-        .unwrap();
+        let bare = encode_service_plist_for_layout(&env.paths, &descriptor.env, layout).unwrap();
         fs::write(&env.paths.plist, bare).unwrap();
         fs::remove_dir_all(&env.paths.stable_app_bundle).unwrap();
         fs::remove_file(app_layout_marker_path(&env.paths)).unwrap();
@@ -5592,6 +5592,105 @@ mod tests {
         assert_eq!(env.ops.service_pid(&env.paths.service_label), pid);
         assert_eq!(fs::read(&env.paths.plist).unwrap(), before);
         assert!(!env.paths.stable_app_bundle.exists());
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+    }
+
+    #[test]
+    fn host_migrate_first_split_to_app_pauses_then_switches_after_verified_grant() {
+        let env =
+            setup_first_app_env_with_layout("migrate-first-grant", ServiceLayout::SplitCandidateV1);
+        let before_plist = fs::read(&env.paths.plist).unwrap();
+        let before_current = current_target(&env.paths).unwrap();
+        let before_pid = env.ops.service_pid(&env.paths.service_label);
+        assert!(migrate::should_pause_for_first_app_grant(false, true));
+
+        let first = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        assert_eq!(
+            first_grant::require(&env.paths, &env.gen_a, &first, &env.ops).unwrap_err(),
+            tcc_auth::FIRST_APP_GRANT_REQUIRED
+        );
+        first.cleanup();
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), before_plist);
+        assert_eq!(current_target(&env.paths).unwrap(), before_current);
+        assert_eq!(env.ops.service_pid(&env.paths.service_label), before_pid);
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+
+        // The migration executor has already admitted the App transaction by this
+        // point. Model its target-layout handoff before invoking the real app
+        // transaction with the fake owner operations.
+        let staged = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let descriptor = describe_service(Some(&before_plist), &env.paths).unwrap();
+        let app_plist = encode_service_plist_for_layout(
+            &env.paths,
+            &descriptor.env,
+            ServiceLayout::SingleHostV1,
+        )
+        .unwrap();
+        fs::write(&env.paths.plist, app_plist).unwrap();
+        let result = commit_staged_app_bundle_update(&env.paths, &env.lease, staged, &env.ops);
+        assert!(
+            result.is_ok(),
+            "verified first grant must allow App cutover: {result:?}"
+        );
+        assert_eq!(
+            describe_service(Some(&fs::read(&env.paths.plist).unwrap()), &env.paths)
+                .unwrap()
+                .layout,
+            Some(ServiceLayout::SingleHostAppV1)
+        );
+        assert_ne!(current_target(&env.paths).unwrap(), before_current);
+        assert!(!env.ops.state.lock().unwrap().stop_calls.is_empty());
+    }
+
+    #[test]
+    fn host_migrate_split_first_grant_denial_or_revocation_keeps_old_host() {
+        let env = setup_first_app_env_with_layout(
+            "migrate-first-denied",
+            ServiceLayout::SplitCandidateV1,
+        );
+        let before_plist = fs::read(&env.paths.plist).unwrap();
+        let before_current = current_target(&env.paths).unwrap();
+        let before_pid = env.ops.service_pid(&env.paths.service_label);
+        assert!(migrate::should_pause_for_first_app_grant(false, true));
+
+        let first = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        assert_eq!(
+            first_grant::require(&env.paths, &env.gen_a, &first, &env.ops).unwrap_err(),
+            tcc_auth::FIRST_APP_GRANT_REQUIRED
+        );
+        first.cleanup();
+        assert!(first_grant::confirm(&env.paths, &env.ops).is_err());
+
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fda = false;
+        let retry = stage_app_bundle_update(&env.paths, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        assert_eq!(
+            first_grant::require(&env.paths, &env.gen_a, &retry, &env.ops).unwrap_err(),
+            tcc_auth::FIRST_APP_GRANT_REQUIRED
+        );
+        retry.cleanup();
+
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), before_plist);
+        assert_eq!(current_target(&env.paths).unwrap(), before_current);
+        assert_eq!(env.ops.service_pid(&env.paths.service_label), before_pid);
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert!(!env.paths.stable_app_bundle.exists());
+    }
+
+    #[test]
+    fn ordinary_split_migration_does_not_use_first_app_grant_gate() {
+        let env = setup_first_app_env_with_layout(
+            "migrate-split-ordinary",
+            ServiceLayout::SplitCandidateV1,
+        );
+        let before = fs::read(&env.paths.plist).unwrap();
+        assert!(!migrate::should_pause_for_first_app_grant(false, false));
+        assert!(!migrate::should_pause_for_first_app_grant(true, false));
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), before);
         assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
     }
 

@@ -3028,6 +3028,14 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
+    #[cfg(target_os = "macos")]
+    fn write_probe_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "herdr-tcc-broker-test-{}-{}",
@@ -3037,6 +3045,55 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disclaimed_fda_probe_accepts_only_success_and_clears_environment() {
+        let _env_guard = crate::test_env::lock();
+        let dir = temp_dir("fda-probe");
+        let env_dump = dir.join("env");
+        let success = dir.join("success");
+        let denied = dir.join("denied");
+        let unknown = dir.join("unknown");
+        let timeout = dir.join("timeout");
+        let previous_marker = std::env::var_os("HERDR_FDA_PROBE_INHERIT_MARKER");
+        write_probe_executable(
+            &success,
+            &format!(
+                "#!/bin/sh\nif /usr/bin/env | /usr/bin/grep -q HERDR_FDA_PROBE_INHERIT_MARKER; then exit 91; fi\n: > '{}'\n",
+                env_dump.display()
+            ),
+        );
+        write_probe_executable(&denied, "#!/bin/sh\nexit 77\n");
+        write_probe_executable(&unknown, "#!/bin/sh\nexit 64\n");
+        write_probe_executable(&timeout, "#!/bin/sh\nexec /bin/sleep 10\n");
+
+        unsafe { std::env::set_var("HERDR_FDA_PROBE_INHERIT_MARKER", "must-not-leak") };
+        let success_status = run_disclaimed_fda_probe(&success).unwrap().unwrap();
+        assert!(success_status.success());
+        assert!(fs::metadata(&env_dump).is_ok());
+
+        let granted = |binary: &Path| {
+            run_disclaimed_fda_probe(binary)
+                .is_ok_and(|status| status.is_some_and(|status| status.success()))
+        };
+        assert!(!granted(&denied), "denied exit status must not grant FDA");
+        assert!(!granted(&unknown), "unknown exit status must not grant FDA");
+        let started = std::time::Instant::now();
+        assert!(!granted(&timeout), "timeout must not grant FDA");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "timeout probe must be bounded"
+        );
+
+        unsafe {
+            match previous_marker {
+                Some(value) => std::env::set_var("HERDR_FDA_PROBE_INHERIT_MARKER", value),
+                None => std::env::remove_var("HERDR_FDA_PROBE_INHERIT_MARKER"),
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn make_snapshot(root: &Path) -> Value {

@@ -5570,6 +5570,53 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[cfg(target_os = "macos")]
+    fn write_bridge_confirmation_fixture(
+        root: &Path,
+        target_generation: &str,
+        phase: &str,
+        edge_complete_confirmed: bool,
+    ) {
+        let current = root.join("runtime/current");
+        fs::create_dir_all(current.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("runtime/generations").join(target_generation)).unwrap();
+        std::os::unix::fs::symlink(Path::new("generations").join(target_generation), &current)
+            .unwrap();
+
+        let retired = root
+            .join("update/bridge-tx/retired")
+            .join("job-owner-confirmed-test");
+        fs::create_dir_all(&retired).unwrap();
+        let journal = json!({
+            "schema_version": 1,
+            "job_id": "job-test",
+            "instance": "default",
+            "epoch": 1,
+            "edge_serial": 1,
+            "pair_digest": "a",
+            "source_sha256": "b",
+            "target_sha256": "c",
+            "source_generation": "rust-source",
+            "target_generation": target_generation,
+            "install_dev": 1,
+            "install_ino": 2,
+            "store_dev": 3,
+            "store_ino": 4,
+            "service_label": "dev.herdr-mcp.server",
+            "source_plist_sha256": "d",
+            "target_plist_sha256": "e",
+            "claimed_worker_pid": 123,
+            "phase": phase,
+            "edge_complete_confirmed": edge_complete_confirmed,
+            "business_admitted": true
+        });
+        fs::write(
+            retired.join("active.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     struct ScopedProcessEnv {
         saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -5634,6 +5681,61 @@ mod tests {
         });
         assert_eq!(result.unwrap(), "probed");
         assert_eq!(calls, 3, "each busy attempt must be retried");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn confirmed_bridge_generation_requires_owner_confirmed_current_target() {
+        let root = env::temp_dir().join(format!(
+            "herdr-confirmed-bridge-generation-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        write_bridge_confirmation_fixture(&root, "gen-confirmed", "owner_confirmed", true);
+        assert!(is_confirmed_bridge_generation(&root).unwrap());
+
+        for (phase, edge_complete_confirmed, target_generation) in [
+            ("chosen", true, "gen-confirmed"),
+            ("owner_confirmed", false, "gen-confirmed"),
+            ("owner_confirmed", true, "gen-other"),
+        ] {
+            let case = root.join(format!(
+                "case-{phase}-{edge_complete_confirmed}-{target_generation}"
+            ));
+            write_bridge_confirmation_fixture(
+                &case,
+                "gen-confirmed",
+                phase,
+                edge_complete_confirmed,
+            );
+            let journal_path =
+                case.join("update/bridge-tx/retired/job-owner-confirmed-test/active.json");
+            let mut journal: Value =
+                serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+            journal["target_generation"] = json!(target_generation);
+            fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+            assert!(!is_confirmed_bridge_generation(&case).unwrap());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn malformed_retired_bridge_record_fails_closed() {
+        let root = env::temp_dir().join(format!(
+            "herdr-malformed-bridge-generation-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        write_bridge_confirmation_fixture(&root, "gen-confirmed", "owner_confirmed", true);
+        fs::write(
+            root.join("update/bridge-tx/retired/job-owner-confirmed-test/active.json"),
+            b"{malformed",
+        )
+        .unwrap();
+        let error = is_confirmed_bridge_generation(&root).unwrap_err();
+        assert!(!error.is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
