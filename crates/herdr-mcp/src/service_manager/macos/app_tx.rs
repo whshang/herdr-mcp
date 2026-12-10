@@ -1055,6 +1055,9 @@ enum AppTxTerminalConsistency {
     ContradictoryRenameStage,
     /// Terminal `RolledBack` with a `cutover_committed == true` active pointer.
     ContradictoryPointer,
+    /// Terminal `RolledBack` that does not record the old generation, so host
+    /// admission cannot identify (and never admits) any old host.
+    MissingOldGeneration,
     /// Non-terminal state (`Staged`, `InProgress`, `RollingBack`, `RecoveryFailed`).
     NonTerminal,
 }
@@ -1086,6 +1089,13 @@ fn classify_app_tx_terminal_consistency(
                 AppTxTerminalConsistency::ContradictoryPointer
             } else if journal.app_bundle.rename_stage != AppBundleRenameStage::RestoredOld {
                 AppTxTerminalConsistency::ContradictoryRenameStage
+            } else if journal
+                .app_bundle
+                .old_generation_id
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                AppTxTerminalConsistency::MissingOldGeneration
             } else {
                 AppTxTerminalConsistency::CleanRolledBack
             }
@@ -2119,6 +2129,13 @@ pub(crate) fn ensure_no_conflicting_app_transaction(config_dir: &Path) -> Result
             Some(&active.transaction_id),
             Some(active.app_bundle.rename_stage),
             "rolled-back transaction has cutover_committed pointer",
+            RECOVERY_FAILED_NEXT_STEP,
+        )),
+        AppTxTerminalConsistency::MissingOldGeneration => Err(format_recovery_blocked_error(
+            "journal_corrupt",
+            Some(&active.transaction_id),
+            Some(active.app_bundle.rename_stage),
+            "rolled-back transaction does not record the old generation",
             RECOVERY_FAILED_NEXT_STEP,
         )),
         AppTxTerminalConsistency::NonTerminal => match active.state {
@@ -8192,7 +8209,7 @@ mod tests {
                     backup_path: None,
                     old_bundle_sha256: None,
                     new_bundle_sha256: "a".repeat(64),
-                    old_generation_id: None,
+                    old_generation_id: Some("rust-bbbbbbbbbbbbbbbb".to_owned()),
                     new_generation_id: "rust-aaaaaaaaaaaaaaaa".to_owned(),
                     signing_certificate_fingerprint: "b".repeat(64),
                     signing_designated_requirement: "identifier \"dev.herdr.mcp\"".to_owned(),
@@ -8278,6 +8295,15 @@ mod tests {
             );
             write_entry(&tx_dir, &rolled_back, Some(false));
             ensure_no_conflicting_app_transaction(&cfg).unwrap();
+
+            // Host admission cannot identify any old host without the recorded
+            // old generation, so the bridge must not treat it as clean either.
+            fs::remove_dir_all(&tx_dir).unwrap();
+            let mut rolled_back_no_gen = rolled_back.clone();
+            rolled_back_no_gen.app_bundle.old_generation_id = None;
+            write_entry(&tx_dir, &rolled_back_no_gen, Some(false));
+            let err = ensure_no_conflicting_app_transaction(&cfg).unwrap_err();
+            assert!(err.contains("status=journal_corrupt"), "{err}");
             let _ = fs::remove_dir_all(&cfg);
         }
 

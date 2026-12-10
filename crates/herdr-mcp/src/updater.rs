@@ -5521,6 +5521,57 @@ fn error_kind(error: &reqwest::Error) -> &'static str {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct ScopedProcessEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        // Dropped after `Drop::drop` restores process env so `test_env::lock` stays
+        // held across restoration, including during test unwind.
+        _lock: crate::test_env::TestEnvGuard,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl ScopedProcessEnv {
+        fn acquire() -> Self {
+            Self {
+                saved: Vec::new(),
+                _lock: crate::test_env::lock(),
+            }
+        }
+
+        fn apply(vars: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+            let mut guard = Self::acquire();
+            for &(key, value) in vars {
+                guard.set(key, value);
+            }
+            guard
+        }
+
+        fn set(&mut self, key: &'static str, value: Option<&std::ffi::OsStr>) {
+            let previous = env::var_os(key);
+            unsafe {
+                match value {
+                    Some(val) => env::set_var(key, val),
+                    None => env::remove_var(key),
+                }
+            }
+            self.saved.push((key, previous));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Drop for ScopedProcessEnv {
+        fn drop(&mut self) {
+            for (key, previous) in self.saved.drain(..).rev() {
+                unsafe {
+                    match previous {
+                        Some(val) => env::set_var(key, val),
+                        None => env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn exec_busy_retry_retries_text_file_busy_until_the_probe_runs() {
@@ -6549,24 +6600,18 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_apply_stop_failure_preserves_schema5_without_stale_retry_material() {
-        let _guard = crate::test_env::lock();
         let root = env::temp_dir().join(format!(
             "herdr-major-apply-stop-failure-{}-{}",
             std::process::id(),
             now_ms_i64()
         ));
         fs::create_dir_all(&root).unwrap();
-        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
-        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
-        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
-        unsafe {
-            env::set_var("HERDR_MCP_CONFIG_DIR", &root);
-            env::remove_var("HERDR_MCP_EXEC_ID");
-            env::set_var(
-                "HERDR_MCP_INSTANCE",
-                format!("major-test-{}", std::process::id()),
-            );
-        }
+        let instance = format!("major-test-{}", std::process::id());
+        let _env = ScopedProcessEnv::apply(&[
+            ("HERDR_MCP_CONFIG_DIR", Some(root.as_os_str())),
+            ("HERDR_MCP_EXEC_ID", None),
+            ("HERDR_MCP_INSTANCE", Some(std::ffi::OsStr::new(&instance))),
+        ]);
 
         let active = root.join("runtime/current/herdr-mcp");
         write_test_executable(&active, "#!/bin/sh\necho stop-failed >&2\nexit 23\n");
@@ -6585,46 +6630,27 @@ mod tests {
         assert!(!major_upgrade_backup_path(&paths).exists());
         assert!(!major_upgrade_source_binary_path(&paths).exists());
 
-        unsafe {
-            match previous_config {
-                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-            match previous_exec {
-                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
-                None => env::remove_var("HERDR_MCP_EXEC_ID"),
-            }
-            match previous_instance {
-                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
-                None => env::remove_var("HERDR_MCP_INSTANCE"),
-            }
-        }
+        drop(_env);
         fs::remove_dir_all(root).ok();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn major_rollback_accepts_source_and_partial_migration_states() {
-        let _guard = crate::test_env::lock();
-        #[cfg(target_os = "macos")]
-        let _launchctl = with_fake_stopped_launchctl();
         let root = env::temp_dir().join(format!(
             "herdr-major-half-recovered-{}-{}",
             std::process::id(),
             now_ms_i64()
         ));
         fs::create_dir_all(&root).unwrap();
-        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
-        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
-        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
-        unsafe {
-            env::set_var("HERDR_MCP_CONFIG_DIR", &root);
-            env::remove_var("HERDR_MCP_EXEC_ID");
-            env::set_var(
-                "HERDR_MCP_INSTANCE",
-                format!("major-test-{}", std::process::id()),
-            );
-        }
+        let instance = format!("major-test-{}", std::process::id());
+        let _env = ScopedProcessEnv::apply(&[
+            ("HERDR_MCP_CONFIG_DIR", Some(root.as_os_str())),
+            ("HERDR_MCP_EXEC_ID", None),
+            ("HERDR_MCP_INSTANCE", Some(std::ffi::OsStr::new(&instance))),
+        ]);
+        #[cfg(target_os = "macos")]
+        let _launchctl = with_fake_stopped_launchctl();
 
         for live_schema in [MAJOR_SOURCE_SCHEMA, MAJOR_SOURCE_SCHEMA + 1] {
             let paths = test_runtime_paths(&root);
@@ -6703,20 +6729,9 @@ mod tests {
             fs::remove_file(&state).unwrap();
         }
 
-        unsafe {
-            match previous_config {
-                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-            match previous_exec {
-                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
-                None => env::remove_var("HERDR_MCP_EXEC_ID"),
-            }
-            match previous_instance {
-                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
-                None => env::remove_var("HERDR_MCP_INSTANCE"),
-            }
-        }
+        #[cfg(target_os = "macos")]
+        drop(_launchctl);
+        drop(_env);
         fs::remove_dir_all(root).ok();
     }
 
@@ -8284,7 +8299,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn ssh_update_apply_spawns_one_shot_gui_launch_agent_when_gui_domain_is_active() {
-        let _guard = crate::test_env::lock();
+        let mut env_guard = ScopedProcessEnv::acquire();
         let root = env::temp_dir().join(format!(
             "herdr-ssh-update-active-{}-{}",
             std::process::id(),
@@ -8339,19 +8354,9 @@ mod tests {
             ),
             ("PATH", Some(new_path)),
         ];
-        let previous: Vec<_> = vars
-            .iter()
-            .map(|(k, v)| {
-                let prev = env::var_os(k);
-                unsafe {
-                    match v {
-                        Some(val) => env::set_var(k, val),
-                        None => env::remove_var(k),
-                    }
-                }
-                (*k, prev)
-            })
-            .collect();
+        for (k, v) in &vars {
+            env_guard.set(k, v.as_deref().map(std::ffi::OsStr::new));
+        }
 
         let paths = RuntimePaths::discover().unwrap();
         let mut spawned =
@@ -8375,21 +8380,13 @@ mod tests {
             "cleanup_staging must remove job_dir and gui-worker.plist"
         );
 
-        unsafe {
-            for (k, prev) in previous {
-                match prev {
-                    Some(val) => env::set_var(k, val),
-                    None => env::remove_var(k),
-                }
-            }
-        }
+        drop(env_guard);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn ssh_update_apply_fails_closed_and_cleans_up_staging_when_gui_domain_is_inactive() {
-        let _guard = crate::test_env::lock();
         let root = env::temp_dir().join(format!(
             "herdr-ssh-update-inactive-{}-{}",
             std::process::id(),
@@ -8403,36 +8400,23 @@ mod tests {
         fs::write(&candidate, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let vars = [
-            (
-                "HERDR_MCP_CONFIG_DIR",
-                Some(config_dir.to_string_lossy().into_owned()),
-            ),
+        let _env = ScopedProcessEnv::apply(&[
+            ("HERDR_MCP_CONFIG_DIR", Some(config_dir.as_os_str())),
             ("HERDR_MCP_INSTANCE", None),
-            ("HERDR_MCP_TEST_ALLOW_SSH_GUI_ROUTING", Some("1".to_owned())),
+            (
+                "HERDR_MCP_TEST_ALLOW_SSH_GUI_ROUTING",
+                Some(std::ffi::OsStr::new("1")),
+            ),
             (
                 "SSH_CONNECTION",
-                Some("10.0.0.1 55555 10.0.0.2 22".to_owned()),
+                Some(std::ffi::OsStr::new("10.0.0.1 55555 10.0.0.2 22")),
             ),
             ("HERDR_MCP_GUI_DOMAIN_WORKER", None),
             (
                 "HERDR_MCP_GUI_DOMAIN_PROBE_OVERRIDE",
-                Some("inactive".to_owned()),
+                Some(std::ffi::OsStr::new("inactive")),
             ),
-        ];
-        let previous: Vec<_> = vars
-            .iter()
-            .map(|(k, v)| {
-                let prev = env::var_os(k);
-                unsafe {
-                    match v {
-                        Some(val) => env::set_var(k, val),
-                        None => env::remove_var(k),
-                    }
-                }
-                (*k, prev)
-            })
-            .collect();
+        ]);
 
         let paths = RuntimePaths::discover().unwrap();
         let error = match spawn_worker(&paths, &candidate, job_id) {
@@ -8449,14 +8433,7 @@ mod tests {
             "staging must be cleaned up on fail-closed exit"
         );
 
-        unsafe {
-            for (k, prev) in previous {
-                match prev {
-                    Some(val) => env::set_var(k, val),
-                    None => env::remove_var(k),
-                }
-            }
-        }
+        drop(_env);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -8742,24 +8719,18 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn unfenced_cross_schema_prepare_refuses_before_stop_or_snapshot_and_leaves_wal_clean() {
-        let _guard = crate::test_env::lock();
         let root = env::temp_dir().join(format!(
             "herdr-unfenced-cross-schema-{}-{}",
             std::process::id(),
             now_ms_i64()
         ));
         fs::create_dir_all(&root).unwrap();
-        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
-        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
-        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
-        unsafe {
-            env::set_var("HERDR_MCP_CONFIG_DIR", &root);
-            env::remove_var("HERDR_MCP_EXEC_ID");
-            env::set_var(
-                "HERDR_MCP_INSTANCE",
-                format!("major-unfenced-{}", std::process::id()),
-            );
-        }
+        let instance = format!("major-unfenced-{}", std::process::id());
+        let _env = ScopedProcessEnv::apply(&[
+            ("HERDR_MCP_CONFIG_DIR", Some(root.as_os_str())),
+            ("HERDR_MCP_EXEC_ID", None),
+            ("HERDR_MCP_INSTANCE", Some(std::ffi::OsStr::new(&instance))),
+        ]);
 
         let paths = test_runtime_paths(&root);
         let active = root.join("runtime/current/herdr-mcp");
@@ -8804,20 +8775,7 @@ mod tests {
         assert!(!root.join("state.db-wal").exists());
         assert!(!root.join("state.db-shm").exists());
 
-        unsafe {
-            match previous_config {
-                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-            match previous_exec {
-                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
-                None => env::remove_var("HERDR_MCP_EXEC_ID"),
-            }
-            match previous_instance {
-                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
-                None => env::remove_var("HERDR_MCP_INSTANCE"),
-            }
-        }
+        drop(_env);
         fs::remove_dir_all(root).ok();
     }
 
@@ -8920,21 +8878,18 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn worker_refuses_queued_cross_schema_job_before_update_store_open_or_pid_write() {
-        let _guard = crate::test_env::lock();
         let root = env::temp_dir().join(format!(
             "herdr-worker-cross-schema-ro-{}-{}",
             std::process::id(),
             now_ms_i64()
         ));
         fs::create_dir_all(&root).unwrap();
-        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
-        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
-        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
-        unsafe {
-            env::set_var("HERDR_MCP_CONFIG_DIR", &root);
-            env::remove_var("HERDR_MCP_EXEC_ID");
-            env::set_var("HERDR_MCP_INSTANCE", format!("wx-{}", std::process::id()));
-        }
+        let instance = format!("wx-{}", std::process::id());
+        let _env = ScopedProcessEnv::apply(&[
+            ("HERDR_MCP_CONFIG_DIR", Some(root.as_os_str())),
+            ("HERDR_MCP_EXEC_ID", None),
+            ("HERDR_MCP_INSTANCE", Some(std::ffi::OsStr::new(&instance))),
+        ]);
 
         let paths = test_runtime_paths(&root);
         let dir = major_upgrade_dir(&paths);
@@ -9023,47 +8978,29 @@ mod tests {
         assert_eq!(read_job.state, "queued");
         assert_eq!(read_job.worker_pid, None);
 
-        unsafe {
-            match previous_config {
-                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-            match previous_exec {
-                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
-                None => env::remove_var("HERDR_MCP_EXEC_ID"),
-            }
-            match previous_instance {
-                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
-                None => env::remove_var("HERDR_MCP_INSTANCE"),
-            }
-        }
+        drop(_env);
         fs::remove_dir_all(root).ok();
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn cleanup_staging_and_lease_failure_never_delete_unconfined_binary_path() {
-        let _guard = crate::test_env::lock();
         let root = env::temp_dir().canonicalize().unwrap().join(format!(
             "herdr-unconfined-cleanup-{}-{}",
             std::process::id(),
             now_ms_i64()
         ));
         fs::create_dir_all(&root).unwrap();
-        let previous_home = env::var_os("HOME");
-        let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
-        let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
-        let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
         let home = root.join("home");
         let config_dir = root.join("config");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&config_dir).unwrap();
-        unsafe {
-            env::set_var("HOME", &home);
-            env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
-            env::remove_var("HERDR_MCP_EXEC_ID");
-            env::remove_var("HERDR_MCP_INSTANCE");
-        }
+        let _env = ScopedProcessEnv::apply(&[
+            ("HOME", Some(home.as_os_str())),
+            ("HERDR_MCP_CONFIG_DIR", Some(config_dir.as_os_str())),
+            ("HERDR_MCP_EXEC_ID", None),
+            ("HERDR_MCP_INSTANCE", None),
+        ]);
 
         let paths = test_runtime_paths(&config_dir);
         let outside_dir = config_dir.join("outside");
@@ -9111,24 +9048,7 @@ mod tests {
             "lease-failure path must never delete an unconfined binary_path"
         );
 
-        unsafe {
-            match previous_home {
-                Some(value) => env::set_var("HOME", value),
-                None => env::remove_var("HOME"),
-            }
-            match previous_config {
-                Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
-            }
-            match previous_exec {
-                Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
-                None => env::remove_var("HERDR_MCP_EXEC_ID"),
-            }
-            match previous_instance {
-                Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
-                None => env::remove_var("HERDR_MCP_INSTANCE"),
-            }
-        }
+        drop(_env);
         fs::remove_dir_all(root).ok();
     }
 
@@ -9311,20 +9231,16 @@ mod tests {
         // Case D: Public entry refuses before snapshot/manifest/network if watchdog spawn fails,
         // and starts the timeout bound before snapshot/classification/manifest/network.
         {
-            let previous_home = env::var_os("HOME");
-            let previous_config = env::var_os("HERDR_MCP_CONFIG_DIR");
-            let previous_exec = env::var_os("HERDR_MCP_EXEC_ID");
-            let previous_instance = env::var_os("HERDR_MCP_INSTANCE");
             let home = root.join("entry-home");
             let config_dir = root.join("entry-config");
             fs::create_dir_all(&home).unwrap();
             fs::create_dir_all(&config_dir).unwrap();
-            unsafe {
-                env::set_var("HOME", &home);
-                env::set_var("HERDR_MCP_CONFIG_DIR", &config_dir);
-                env::remove_var("HERDR_MCP_EXEC_ID");
-                env::remove_var("HERDR_MCP_INSTANCE");
-            }
+            let _env = ScopedProcessEnv::apply(&[
+                ("HOME", Some(home.as_os_str())),
+                ("HERDR_MCP_CONFIG_DIR", Some(config_dir.as_os_str())),
+                ("HERDR_MCP_EXEC_ID", None),
+                ("HERDR_MCP_INSTANCE", None),
+            ]);
             FORCE_WATCHDOG_SPAWN_FAILURE.with(|slot| slot.set(true));
             let err = worker_before_mutation("upd-missing-spawn-fail", |_| Ok(())).unwrap_err();
             assert!(
@@ -9350,25 +9266,6 @@ mod tests {
             assert_eq!(res.unwrap_err(), "update job not found");
             clock.advance(Duration::from_millis(10));
             assert!(exit_rx.try_recv().is_err());
-
-            unsafe {
-                match previous_home {
-                    Some(value) => env::set_var("HOME", value),
-                    None => env::remove_var("HOME"),
-                }
-                match previous_config {
-                    Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
-                    None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
-                }
-                match previous_exec {
-                    Some(value) => env::set_var("HERDR_MCP_EXEC_ID", value),
-                    None => env::remove_var("HERDR_MCP_EXEC_ID"),
-                }
-                match previous_instance {
-                    Some(value) => env::set_var("HERDR_MCP_INSTANCE", value),
-                    None => env::remove_var("HERDR_MCP_INSTANCE"),
-                }
-            }
         }
 
         fs::remove_dir_all(root).ok();
