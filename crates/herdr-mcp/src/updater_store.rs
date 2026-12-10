@@ -13,7 +13,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const UPDATE_STORE_SCHEMA_VERSION: i64 = 3;
 const META_SCHEMA_VERSION: &str = "schema_version";
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+// Consumed by the macOS legacy-bridge worker/tests and by the macOS|Linux update
+// store bridge-claim guards; Windows has no consumer, so `test` is not part of
+// the gate (it only exists to satisfy `any(macos, linux)`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const BRIDGE_CLAIM_DETAIL_PREFIX: &str = "legacy_bridge_claimed:";
 
 const UPDATE_STORE_MIGRATION_V1: &str = r#"

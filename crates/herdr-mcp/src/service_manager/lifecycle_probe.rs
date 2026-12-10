@@ -4,10 +4,19 @@ use std::path::Path;
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum LifecycleRequest<'a> {
     Pending(PendingOperation),
-    Worker { job_id: &'a str },
-    DirectInstall { override_payload: Option<&'a Path> },
+    Worker {
+        job_id: &'a str,
+    },
+    DirectInstall {
+        override_payload: Option<&'a Path>,
+    },
     DirectRollback,
+    // Constructed only by the macOS admission path
+    // (`service_manager::macos::app_tx::lifecycle_intent`); the argv mapping in
+    // `from_public` never yields them.
+    #[cfg(target_os = "macos")]
     CleanupOnly,
+    #[cfg(target_os = "macos")]
     ObserveOnly,
 }
 
@@ -52,6 +61,9 @@ impl<'a> LifecycleRequest<'a> {
     }
 }
 
+// Projected and matched only by the macOS admission path; the platform-neutral
+// surface here stops at `LifecycleRequest`.
+#[cfg(target_os = "macos")]
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
 pub(crate) enum LifecycleIntent {
@@ -66,6 +78,7 @@ pub(crate) enum LifecycleIntent {
     Unknown(&'static str),
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum NoTransition {
     ObserveOnly,

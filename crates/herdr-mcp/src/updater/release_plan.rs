@@ -146,9 +146,9 @@ pub(super) struct VerifiedCachedManifest {
     pub(super) fetched_at_secs: i64,
     pub(super) age_secs: i64,
     pub(super) value: Value,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) manifest_sha256: String,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) identity: ReleaseIdentity,
 }
 
