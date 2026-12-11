@@ -1014,19 +1014,44 @@ fn run_declared_bridge(
         );
     }
 
-    // Step 7: Choose program (runtime/current + split plist; broker, Link, and state.db untouched).
+    // Step 7: Register bounded recovery BEFORE the first irreversible program switch,
+    // then choose program (runtime/current + split plist; broker, Link, and state.db untouched).
+    let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
+    schedule_bridge_recovery_before_switch(paths, &claimed_journal, launchd.as_ref())?;
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_recovery_scheduled_before_choose()
+    {
+        std::process::exit(83);
+    }
+
     record_step("choose_program");
-    let chosen_journal = commit_program_choice(
+    let chosen_journal = match commit_program_choice(
         &under_lease_pinned,
         &target_generation,
         &journal_path,
         &claimed_journal,
         false,
         test_harness,
-    )
-    .map_err(|error| format!("legacy_bridge_refused:uncertain_commit:{error}"))?;
+    ) {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            cleanup_pre_switch_recovery_on_choice_abort(
+                &under_lease_pinned.config_path,
+                &claimed_journal,
+                launchd.as_ref(),
+            );
+            return Err(format!("legacy_bridge_refused:uncertain_commit:{error}"));
+        }
+    };
 
     // Step 8: Edge complete only AFTER program choice is durable; exit 75 with business_admitted=false.
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_chosen_before_edge_complete()
+    {
+        std::process::exit(84);
+    }
     record_step("edge_complete");
     let (final_journal, grant_completion) = complete_and_record_chosen_journal(
         paths,
@@ -1055,7 +1080,6 @@ fn run_declared_bridge(
     // and release the lease before exiting 75 so the newly bootstrapped 1.5 owner
     // can acquire it immediately.
     record_step("launchd_handoff");
-    let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
     let handoff_journal = handoff_launchd_owner(
         paths,
         &final_journal,
@@ -1750,17 +1774,41 @@ fn continue_bridge_from_journal(
         );
     }
 
+    let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
+    schedule_bridge_recovery_before_switch(paths, &claimed_journal, launchd.as_ref())?;
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_recovery_scheduled_before_choose()
+    {
+        std::process::exit(83);
+    }
+
     record_step("choose_program");
-    let chosen_journal = commit_program_choice(
+    let chosen_journal = match commit_program_choice(
         &under_lease_pinned,
         &claimed_journal.target_generation,
         &journal_path,
         &claimed_journal,
         matches!(journal.phase, BridgeTxPhase::Claimed),
         test_harness,
-    )
-    .map_err(|error| format!("legacy_bridge_refused:uncertain_commit:{error}"))?;
+    ) {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            cleanup_pre_switch_recovery_on_choice_abort(
+                &under_lease_pinned.config_path,
+                &claimed_journal,
+                launchd.as_ref(),
+            );
+            return Err(format!("legacy_bridge_refused:uncertain_commit:{error}"));
+        }
+    };
 
+    #[cfg(test)]
+    if let Some(harness) = test_harness
+        && harness.exit_after_chosen_before_edge_complete()
+    {
+        std::process::exit(84);
+    }
     record_step("edge_complete");
     let (final_journal, grant_completion) = complete_and_record_chosen_journal(
         paths,
@@ -1784,7 +1832,6 @@ fn continue_bridge_from_journal(
         std::process::exit(82);
     }
     record_step("launchd_handoff");
-    let launchd = resolve_bridge_launchd_ops(&under_lease_pinned.config_path, test_harness)?;
     let final_journal = handoff_launchd_owner(
         paths,
         &final_journal,
@@ -1972,9 +2019,9 @@ fn handle_chosen_direct_reentry(
 
     verify_chosen_on_disk_readonly(paths, &current_journal)?;
 
-    let confirmed = if current_journal.edge_complete_confirmed {
-        current_journal
-    } else {
+    let (confirmed, grant_completion) = if current_journal.edge_complete_confirmed {
+        (current_journal, "confirmed")
+    } else if current_journal.handoff_completed {
         let cas_override = test_harness.and_then(|h| {
             #[cfg(test)]
             {
@@ -2008,9 +2055,53 @@ fn handle_chosen_direct_reentry(
         let journal_path = paths.config_dir.join("update/bridge-tx/active.json");
         write_bridge_journal(&journal_path, &confirmed)
             .map_err(|error| format!("legacy_bridge_refused:journal:{error}"))?;
-        confirmed
+        (confirmed, "confirmed")
+    } else {
+        let cas_override = test_harness.and_then(|h| {
+            #[cfg(test)]
+            {
+                h.cas_client_override.clone()
+            }
+            #[cfg(not(test))]
+            match *h {}
+        });
+        let cas_client_res = match cas_override {
+            Some(client) => Ok(client),
+            None => EdgeCasClient::from_paths(paths)
+                .map_err(|error| format!("legacy_bridge_refused:{}", error.code())),
+        };
+        match cas_client_res {
+            Ok(cas_client) => {
+                let cas_req = EdgeCasRequest {
+                    attempt_id: current_journal.job_id.clone(),
+                    instance: current_journal.instance.clone(),
+                    epoch: current_journal.epoch,
+                    pair_digest: current_journal.pair_digest.clone(),
+                };
+                let journal_path = paths.config_dir.join("update/bridge-tx/active.json");
+                complete_and_record_chosen_journal(
+                    paths,
+                    &cas_client,
+                    &cas_req,
+                    current_journal.edge_serial,
+                    &journal_path,
+                    current_journal,
+                )
+            }
+            Err(error) => {
+                eprintln!(
+                    "[herdr-mcp update] bridge program selection persisted, but Edge CAS client was unavailable for completion retry: {error}"
+                );
+                (current_journal, "unconfirmed")
+            }
+        }
     };
-    reconcile_handoff_in_progress_job_row(paths, &confirmed, "confirmed", expected_target_version)?;
+    reconcile_handoff_in_progress_job_row(
+        paths,
+        &confirmed,
+        grant_completion,
+        expected_target_version,
+    )?;
     #[cfg(test)]
     if let Some(harness) = test_harness {
         harness.record_step("launchd_handoff");
@@ -2018,18 +2109,18 @@ fn handle_chosen_direct_reentry(
     let handoff_journal = handoff_launchd_owner(
         paths,
         &confirmed,
-        "confirmed",
+        grant_completion,
         launchd.as_ref(),
         test_harness,
     )?;
     reconcile_chosen_job_row(
         paths,
         &handoff_journal,
-        "confirmed",
+        grant_completion,
         expected_target_version,
     )?;
     drop(lease);
-    write_bridge_pending_json(&handoff_journal.job_id, "confirmed")?;
+    write_bridge_pending_json(&handoff_journal.job_id, grant_completion)?;
     Ok(ExitCode::from(75))
 }
 
@@ -2469,7 +2560,7 @@ fn converge_different_job_with_existing_journal(
             "legacy_bridge_refused:conflicting_journal".to_owned(),
         )));
     }
-    match retire_pre_switch_bridge_journal_for_j2(paths, j2_snapshot, &journal) {
+    match retire_pre_switch_bridge_journal_for_j2(paths, j2_snapshot, &journal, test_harness) {
         Ok(()) => None,
         Err(err) => Some(PreMutationDecision::Handled(Err(err))),
     }
@@ -2629,6 +2720,7 @@ fn retire_pre_switch_bridge_journal_for_j2(
     paths: &RuntimePaths,
     j2_snapshot: &UpdateJobSnapshot,
     journal: &BridgeProgramTxJournal,
+    test_harness: Option<&DeclaredBridgeTestContext>,
 ) -> Result<(), String> {
     let j2 = &j2_snapshot.job;
     let j2_epoch = u64::try_from(j2.created_at)
@@ -2782,6 +2874,25 @@ fn retire_pre_switch_bridge_journal_for_j2(
                 super::now_ms_i64(),
             )
             .map_err(|error| format!("legacy_bridge_refused:job_store:{error}"))?;
+    }
+    let launchd_override = test_harness.and_then(|h| {
+        #[cfg(test)]
+        {
+            h.launchd_override.as_deref()
+        }
+        #[cfg(not(test))]
+        match *h {}
+    });
+    if let Err(cancel_err) = cancel_and_cleanup_handoff_recovery(
+        &paths.config_dir,
+        &existing_journal.job_id,
+        launchd_override,
+        false,
+    ) {
+        eprintln!(
+            "[herdr-mcp update] pre-switch recovery cleanup deferred after cancel error for {}: {cancel_err}",
+            existing_journal.job_id
+        );
     }
     Ok(())
 }
@@ -4593,6 +4704,64 @@ fn ensure_handoff_recovery_scheduled(
     Ok(())
 }
 
+fn schedule_bridge_recovery_before_switch(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+    launchd: &dyn BridgeLaunchdOps,
+) -> Result<(), String> {
+    if is_current_recovery_self_for_job(&journal.job_id) {
+        ensure_handoff_recovery_scheduled_if_missing(paths, journal, launchd)
+    } else {
+        ensure_handoff_recovery_scheduled(paths, journal, launchd)
+    }
+    .map_err(|err| format!("legacy_bridge_refused:handoff_launchd_state_unknown:{err}"))
+}
+
+fn cleanup_pre_switch_recovery_on_choice_abort(
+    config_dir: &Path,
+    journal: &BridgeProgramTxJournal,
+    launchd: &dyn BridgeLaunchdOps,
+) {
+    if !current_points_to_target_in(config_dir, journal)
+        && let Err(cancel_err) =
+            cancel_and_cleanup_handoff_recovery(config_dir, &journal.job_id, Some(launchd), false)
+    {
+        eprintln!(
+            "[herdr-mcp update] pre-switch recovery cleanup deferred after cancel error for {}: {cancel_err}",
+            journal.job_id
+        );
+    }
+}
+
+fn verify_pre_switch_source_on_disk(
+    paths: &RuntimePaths,
+    journal: &BridgeProgramTxJournal,
+) -> Result<(), String> {
+    let current_link = paths.config_dir.join("runtime/current");
+    let current_meta = fs::symlink_metadata(&current_link).map_err(|_| {
+        "legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned()
+    })?;
+    if !current_meta.file_type().is_symlink() {
+        return Err("legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned());
+    }
+    let actual_rel_current = fs::read_link(&current_link).map_err(|_| {
+        "legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned()
+    })?;
+    if actual_rel_current != PathBuf::from("generations").join(&journal.source_generation) {
+        return Err("legacy_bridge_refused:uncertain_commit:unexpected_current_target".to_owned());
+    }
+    let plist_path = resolve_split_plist_path(journal)
+        .map_err(|error| format!("legacy_bridge_refused:local_identity:{error}"))?;
+    let observed_plist_bytes =
+        read_bounded_regular_file(&plist_path, PLIST_MAX_BYTES, "split plist").map_err(|_| {
+            "legacy_bridge_refused:uncertain_commit:unexpected_plist_digest".to_owned()
+        })?;
+    if sha256_bytes(&observed_plist_bytes) != journal.source_plist_sha256 {
+        return Err("legacy_bridge_refused:uncertain_commit:unexpected_plist_digest".to_owned());
+    }
+    Ok(())
+}
+
 fn ensure_handoff_recovery_scheduled_if_missing(
     paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
@@ -4903,12 +5072,15 @@ pub(super) fn run_bridge_handoff_recovery(job_id: &str) -> Result<ExitCode, Stri
         }
     });
 
-    if journal.phase != BridgeTxPhase::Chosen {
+    if journal.phase == BridgeTxPhase::Claiming && current_points_to_target(&paths, &journal) {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
 
     if recovery_state.attempts >= recovery_state.max_attempts {
-        if journal.handoff_completed && journal.handoff_restore_reason.is_none() {
+        if journal.phase == BridgeTxPhase::Chosen
+            && journal.handoff_completed
+            && journal.handoff_restore_reason.is_none()
+        {
             let launchd = resolve_bridge_launchd_ops(&paths.config_dir, None)?;
             let converge_res = restore_source_after_unconfirmed_handoff_with_lease(
                 &paths,
@@ -4963,7 +5135,71 @@ pub(super) fn run_bridge_handoff_recovery(job_id: &str) -> Result<ExitCode, Stri
     recovery_state.last_attempt_at_ms = Some(super::now_ms_i64());
     write_handoff_recovery_state(&state_path, &recovery_state)?;
 
-    if journal.handoff_completed && journal.handoff_restore_reason.is_none() {
+    let mut journal = journal;
+    if matches!(
+        journal.phase,
+        BridgeTxPhase::Claiming | BridgeTxPhase::Claimed
+    ) && !current_points_to_target(&paths, &journal)
+    {
+        let lease = ServiceMutationLease::acquire(&paths.config_dir)
+            .map_err(|error| format!("legacy_bridge_refused:lease:{error}"))?;
+        let under_lease_journal = match read_existing_bridge_journal(&paths.config_dir)? {
+            None => {
+                drop(lease);
+                cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None, true)
+                    .map_err(|err| {
+                        format!("legacy_bridge_refused:handoff_recovery_cancel_failed:{err}")
+                    })?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(fresh)
+                if fresh.job_id != job_id || fresh.phase == BridgeTxPhase::OwnerConfirmed =>
+            {
+                drop(lease);
+                cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None, true)
+                    .map_err(|err| {
+                        format!("legacy_bridge_refused:handoff_recovery_cancel_failed:{err}")
+                    })?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Some(fresh) => fresh,
+        };
+        if under_lease_journal.phase == BridgeTxPhase::Claiming
+            && current_points_to_target(&paths, &under_lease_journal)
+        {
+            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+        }
+        if under_lease_journal.phase == BridgeTxPhase::Chosen
+            || (under_lease_journal.phase == BridgeTxPhase::Claimed
+                && current_points_to_target(&paths, &under_lease_journal))
+        {
+            journal = under_lease_journal;
+        } else {
+            if under_lease_journal.claimed_worker_pid == 0 {
+                return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+            }
+            if under_lease_journal.claimed_worker_pid != std::process::id() {
+                prove_previous_executor_gone(under_lease_journal.claimed_worker_pid)?;
+            }
+            if let Some(init_pid) = under_lease_journal.initial_worker_pid
+                && init_pid != under_lease_journal.claimed_worker_pid
+                && init_pid != std::process::id()
+            {
+                prove_previous_executor_gone(init_pid)?;
+            }
+            verify_pre_switch_source_on_disk(&paths, &under_lease_journal)?;
+            drop(lease);
+            cancel_and_cleanup_handoff_recovery(&paths.config_dir, job_id, None, true).map_err(
+                |err| format!("legacy_bridge_refused:handoff_recovery_cancel_failed:{err}"),
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    if journal.phase == BridgeTxPhase::Chosen
+        && journal.handoff_completed
+        && journal.handoff_restore_reason.is_none()
+    {
         let launchd = resolve_bridge_launchd_ops(&paths.config_dir, None)?;
         let state = launchd
             .inspect_job(&journal.service_label)
@@ -7940,9 +8176,11 @@ pub(super) enum BridgeCrashPoint {
     AfterConsumeBeforeLease,
     ExitAfterClaimBeforeClaimedJournal,
     AfterJournalBeforeChoose,
+    ExitAfterRecoveryScheduledBeforeChoose,
     ExitAfterCurrentRenameBeforeDirSync,
     ExitAfterCurrentBeforePlist,
     ExitAfterPlistRenameBeforeDirSync,
+    ExitAfterChosenBeforeEdgeComplete,
     ExitAfterChosenConfirmedBeforeRowReconcile,
     ExitAfterRowReconcileBeforeHandoff,
     ExitAfterBootoutBeforeBootstrap,
@@ -8015,6 +8253,10 @@ impl DeclaredBridgeTestContext {
         self.crash_point == Some(BridgeCrashPoint::AfterJournalBeforeChoose)
     }
 
+    fn exit_after_recovery_scheduled_before_choose(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterRecoveryScheduledBeforeChoose)
+    }
+
     fn exit_after_current_rename_before_dir_sync(&self) -> bool {
         self.crash_point == Some(BridgeCrashPoint::ExitAfterCurrentRenameBeforeDirSync)
     }
@@ -8025,6 +8267,10 @@ impl DeclaredBridgeTestContext {
 
     fn exit_after_plist_rename_before_dir_sync(&self) -> bool {
         self.crash_point == Some(BridgeCrashPoint::ExitAfterPlistRenameBeforeDirSync)
+    }
+
+    fn exit_after_chosen_before_edge_complete(&self) -> bool {
+        self.crash_point == Some(BridgeCrashPoint::ExitAfterChosenBeforeEdgeComplete)
     }
 
     fn exit_after_chosen_confirmed_before_row_reconcile(&self) -> bool {
