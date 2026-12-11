@@ -144,6 +144,7 @@ fn relocate_pipe_fd_above(fd: i32, min_fd: i32) -> Result<i32, String> {
     Ok(relocated)
 }
 
+#[cfg(not(test))]
 fn arm_real_cutover_guardian(migration_id: &str) -> Result<CutoverGuardianHandle, String> {
     let exe = env::current_exe().map_err(|error| {
         format!("cannot resolve executable for Linux cutover guardian: {error}")
@@ -427,6 +428,7 @@ pub(super) struct CutoverGuardianHandle {
 }
 
 impl CutoverGuardianHandle {
+    #[cfg(test)]
     pub(super) fn noop() -> Self {
         Self {
             write_end: None,

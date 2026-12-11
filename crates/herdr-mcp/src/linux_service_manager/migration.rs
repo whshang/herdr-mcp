@@ -53,14 +53,6 @@ pub(super) fn read_artifact(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 impl Snapshot {
-    fn capture(
-        paths: &LinuxPaths,
-        backend: LinuxBackend,
-        enrolled_device: Option<String>,
-    ) -> Result<Self, String> {
-        Self::capture_with(paths, backend, enrolled_device, &RealLinuxServiceOps)
-    }
-
     fn capture_with(
         paths: &LinuxPaths,
         backend: LinuxBackend,
@@ -149,15 +141,6 @@ impl Snapshot {
 
     fn generation(&self) -> Option<&str> {
         self.current.as_ref()?.file_name()?.to_str()
-    }
-
-    fn restore(
-        &self,
-        paths: &LinuxPaths,
-        backend: LinuxBackend,
-        verify: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.restore_with(paths, backend, &RealLinuxServiceOps, verify)
     }
 
     fn restore_with(
@@ -271,14 +254,6 @@ fn backup(paths: &LinuxPaths, journal: &MigrationJournal) -> Result<Snapshot, St
         return Err("Linux migration backup identity does not match the journal".into());
     }
     Ok(snapshot)
-}
-
-fn abort(
-    paths: &LinuxPaths,
-    lease: &ServiceMutationLease,
-    journal: &MigrationJournal,
-) -> Result<(), String> {
-    abort_with(paths, lease, journal, &RealLinuxServiceOps)
 }
 
 fn abort_with(
@@ -742,10 +717,11 @@ mod tests {
         }
 
         fn split_snapshot(&self) -> Snapshot {
-            Snapshot::capture(
+            Snapshot::capture_with(
                 &self.paths,
                 LinuxBackend::DetachedProcess,
                 Some(ENROLLED_DEVICE.to_owned()),
+                &RealLinuxServiceOps,
             )
             .unwrap()
         }
@@ -898,10 +874,15 @@ mod tests {
 
         let mut verified = false;
         snapshot
-            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || {
-                verified = true;
-                Ok(())
-            })
+            .restore_with(
+                &fixture.paths,
+                LinuxBackend::DetachedProcess,
+                &RealLinuxServiceOps,
+                || {
+                    verified = true;
+                    Ok(())
+                },
+            )
             .unwrap();
 
         assert!(verified, "the restore verification callback must run");
@@ -925,7 +906,12 @@ mod tests {
         )
         .unwrap();
         let error = snapshot
-            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || Ok(()))
+            .restore_with(
+                &fixture.paths,
+                LinuxBackend::DetachedProcess,
+                &RealLinuxServiceOps,
+                || Ok(()),
+            )
             .unwrap_err();
         assert!(error.contains("no longer matches the backup"), "{error}");
 
@@ -963,7 +949,12 @@ mod tests {
             ],
         };
         units
-            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || Ok(()))
+            .restore_with(
+                &fixture.paths,
+                LinuxBackend::DetachedProcess,
+                &RealLinuxServiceOps,
+                || Ok(()),
+            )
             .unwrap();
         assert_eq!(
             fs::read_to_string(&fixture.paths.service_unit).unwrap(),
