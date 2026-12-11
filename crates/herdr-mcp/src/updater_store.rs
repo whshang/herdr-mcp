@@ -16,12 +16,12 @@ const META_SCHEMA_VERSION: &str = "schema_version";
 // Consumed by the macOS legacy-bridge worker/tests and by the macOS|Linux update
 // store bridge-claim guards; Windows has no consumer, so `test` is not part of
 // the gate (it only exists to satisfy `any(macos, linux)`).
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const BRIDGE_CLAIM_DETAIL_PREFIX: &str = "legacy_bridge_claimed:";
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const BRIDGE_CHOSEN_DETAIL_PREFIX: &str = "legacy_bridge_chosen:";
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_bridge_tx_detail(detail: Option<&str>) -> bool {
     detail.is_some_and(|value| {
         value.starts_with(BRIDGE_CLAIM_DETAIL_PREFIX)
