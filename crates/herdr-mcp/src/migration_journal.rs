@@ -71,6 +71,55 @@ pub(crate) fn linux_backup_path(config_dir: &Path, id: &str) -> PathBuf {
         .join(format!("{id}-linux-backup.json"))
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_backup_path(config_dir: &Path, id: &str) -> PathBuf {
+    config_dir
+        .join(MIGRATION_DIR_NAME)
+        .join(format!("{id}-windows-backup.json"))
+}
+
+/// Rename phase for a transactional macOS `Herdr MCP.app` bundle switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum AppBundleRenameStage {
+    Staged,
+    OldHostStopped,
+    OldMovedToBackup,
+    NewMovedToStable,
+    PlistAndCurrentUpdated,
+    Bootstrapped,
+    Committed,
+    RestoredOld,
+}
+
+/// Durable app-bundle transaction state shared between migration and host-app
+/// update/rollback journals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct AppBundleJournalState {
+    pub(crate) app_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staging_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) old_bundle_sha256: Option<String>,
+    pub(crate) new_bundle_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) old_generation_id: Option<String>,
+    pub(crate) new_generation_id: String,
+    pub(crate) signing_certificate_fingerprint: String,
+    pub(crate) signing_designated_requirement: String,
+    pub(crate) rename_stage: AppBundleRenameStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_owner_pid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) new_owner_pid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_launch_id: Option<String>,
+}
+
 /// Durable journal envelope persisting [`MigrationJournal`] alongside the
 /// captured [`preflight::PreflightInventory`] and optional handover stop proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +130,8 @@ pub(crate) struct PersistedMigrationJournal {
     pub(crate) preflight_inventory: Option<preflight::PreflightInventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) split_link_stop_proof: Option<crate::link::handover::SplitLinkStopProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) app_bundle: Option<AppBundleJournalState>,
 }
 
 impl PersistedMigrationJournal {
@@ -292,10 +343,22 @@ pub(crate) fn inspect_resume_state(config_dir: &Path) -> ResumeState {
     }
 }
 
+/// Whether `<config_dir>/migration/` has no active or orphan migration journal
+/// (`ResumeOutcome::None`). Any existing journal — active, paused, committed,
+/// rolled back, failed, corrupt, or orphan — returns `false` so callers fail
+/// closed and require a valid [`SplitLinkStopProof`].
+pub(crate) fn has_no_migration_journal(config_dir: &Path) -> bool {
+    matches!(
+        inspect_resume_state(config_dir).outcome,
+        ResumeOutcome::None
+    )
+}
+
 /// Read-only lookup of a valid [`SplitLinkStopProof`] recorded by the migration
-/// executor. Fails closed (`None`) unless the active journal is validated and
-/// either committed (`cutover_committed=true`) or currently executing
-/// `CutoverServices` (`InProgress` or `Completed` before commit).
+/// executor. Fails closed (`None`) unless the active journal is validated,
+/// targets [`HostOwnerMode::SingleHost`], and is either committed
+/// (`cutover_committed=true`) or currently executing `CutoverServices`
+/// (`InProgress` or `Completed` before commit).
 pub(crate) fn read_split_link_stop_proof(
     config_dir: &Path,
 ) -> Option<crate::link::handover::SplitLinkStopProof> {
@@ -306,6 +369,9 @@ pub(crate) fn read_split_link_stop_proof(
         return None;
     }
     let journal = &persisted.journal;
+    if journal.to_mode != HostOwnerMode::SingleHost {
+        return None;
+    }
     let admitted = match journal.state {
         MigrationJournalState::Committed => journal.cutover_committed,
         MigrationJournalState::InProgress => {
@@ -696,6 +762,8 @@ pub(crate) mod preflight {
         pub(crate) owner_mode: HostOwnerMode,
         pub(crate) server_plist: PlistInventory,
         pub(crate) watchdog_plist: PlistInventory,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(crate) health_watchdog_plist: Option<PlistInventory>,
         pub(crate) link_prod_plist: PlistInventory,
         pub(crate) legacy_link_plist: PlistInventory,
         pub(crate) supervisor_plist: PlistInventory,
@@ -703,8 +771,20 @@ pub(crate) mod preflight {
         pub(crate) runtime_control_files: Vec<RuntimeControlFileInventory>,
         pub(crate) generation_ledger: GenerationLedgerInventory,
         pub(crate) tcc: TccInventory,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(crate) app_bundle: Option<AppBundlePreflightInventory>,
         pub(crate) preflight_ok: bool,
         pub(crate) preflight_issues: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct AppBundlePreflightInventory {
+        pub(crate) app_path: String,
+        pub(crate) present: bool,
+        pub(crate) bundle_id: Option<String>,
+        pub(crate) manifest_sha256: Option<String>,
+        pub(crate) executable_sha256: Option<String>,
+        pub(crate) error: Option<String>,
     }
 
     /// Read-only digest and ownership facts for one LaunchAgent artifact.
@@ -769,6 +849,7 @@ pub(crate) mod preflight {
         pub(crate) ledger_error: Option<String>,
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_preflight_inventory(
         home: &Path,
         config_dir: &Path,
@@ -776,6 +857,29 @@ pub(crate) mod preflight {
         config: Option<&Config>,
         probes: &SingleHostLiveProbes<'_>,
         watchdog_loaded: Option<bool>,
+        now_ms: u64,
+    ) -> PreflightInventory {
+        capture_preflight_inventory_with_health_watchdog(
+            home,
+            config_dir,
+            instance,
+            config,
+            probes,
+            watchdog_loaded,
+            None,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_preflight_inventory_with_health_watchdog(
+        home: &Path,
+        config_dir: &Path,
+        instance: &InstanceId,
+        config: Option<&Config>,
+        probes: &SingleHostLiveProbes<'_>,
+        watchdog_loaded: Option<bool>,
+        health_watchdog_loaded: Option<bool>,
         now_ms: u64,
     ) -> PreflightInventory {
         let single_host =
@@ -808,6 +912,13 @@ pub(crate) mod preflight {
             &launch_agents.join(format!("{watchdog_label}.plist")),
             &watchdog_label,
             watchdog_loaded,
+        );
+
+        let health_watchdog_label = instance.health_watchdog_label();
+        let health_watchdog_plist = inspect_plist(
+            &launch_agents.join(format!("{health_watchdog_label}.plist")),
+            &health_watchdog_label,
+            health_watchdog_loaded,
         );
 
         let link_prod_label = instance.link_prod_label();
@@ -865,6 +976,7 @@ pub(crate) mod preflight {
             owner_mode: single_host.owner.mode,
             server_plist,
             watchdog_plist,
+            health_watchdog_plist: Some(health_watchdog_plist),
             link_prod_plist: link_prod,
             legacy_link_plist: legacy_link,
             supervisor_plist,
@@ -872,12 +984,94 @@ pub(crate) mod preflight {
             runtime_control_files: inspect_runtime_control_files(config_dir),
             generation_ledger: inspect_generation_ledger(config_dir, &service),
             tcc: single_host.tcc.clone(),
+            app_bundle: inspect_app_bundle_preflight(home),
             preflight_ok: false,
             preflight_issues: Vec::new(),
         };
         inventory.preflight_issues = collect_preflight_issues(&inventory);
         inventory.preflight_ok = inventory.preflight_issues.is_empty();
         inventory
+    }
+
+    fn inspect_app_bundle_preflight(home: &Path) -> Option<AppBundlePreflightInventory> {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::local_signing_identity::app_bundle::{
+                APP_BUNDLE_IDENTIFIER, APP_BUNDLE_NAME, bundle_executable_path,
+                bundle_manifest_sha256, executable_sha256, validate_app_bundle_layout,
+            };
+            let app_path = home.join("Applications").join(APP_BUNDLE_NAME);
+            let app_path_str = app_path.to_string_lossy().into_owned();
+            let meta = match fs::symlink_metadata(&app_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(AppBundlePreflightInventory {
+                        app_path: app_path_str,
+                        present: false,
+                        ..AppBundlePreflightInventory::default()
+                    });
+                }
+                Err(error) => {
+                    return Some(AppBundlePreflightInventory {
+                        app_path: app_path_str,
+                        present: true,
+                        error: Some(format!("cannot inspect stable app bundle: {error}")),
+                        ..AppBundlePreflightInventory::default()
+                    });
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Some(AppBundlePreflightInventory {
+                    app_path: app_path_str,
+                    present: true,
+                    error: Some("stable app bundle must be a real directory".to_owned()),
+                    ..AppBundlePreflightInventory::default()
+                });
+            }
+            if let Err(error) = validate_app_bundle_layout(&app_path) {
+                return Some(AppBundlePreflightInventory {
+                    app_path: app_path_str,
+                    present: true,
+                    error: Some(error),
+                    ..AppBundlePreflightInventory::default()
+                });
+            }
+            let manifest_sha256 = match bundle_manifest_sha256(&app_path) {
+                Ok(sha) => Some(sha),
+                Err(error) => {
+                    return Some(AppBundlePreflightInventory {
+                        app_path: app_path_str,
+                        present: true,
+                        error: Some(error),
+                        ..AppBundlePreflightInventory::default()
+                    });
+                }
+            };
+            let exec_sha = match executable_sha256(&bundle_executable_path(&app_path)) {
+                Ok(sha) => Some(sha),
+                Err(error) => {
+                    return Some(AppBundlePreflightInventory {
+                        app_path: app_path_str,
+                        present: true,
+                        error: Some(error),
+                        ..AppBundlePreflightInventory::default()
+                    });
+                }
+            };
+            Some(AppBundlePreflightInventory {
+                app_path: app_path_str,
+                present: true,
+                bundle_id: Some(APP_BUNDLE_IDENTIFIER.to_owned()),
+                manifest_sha256,
+                executable_sha256: exec_sha,
+                error: None,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = home;
+            None
+        }
     }
 
     /// Read-only digest of one artifact with the byte cap enforced before
@@ -1145,7 +1339,7 @@ pub(crate) mod preflight {
 
     /// Fail-closed preflight verdict. Every issue is a fixed reason code; no
     /// path, secret, or raw error text reaches the caller.
-    fn collect_preflight_issues(inventory: &PreflightInventory) -> Vec<String> {
+    pub(super) fn collect_preflight_issues(inventory: &PreflightInventory) -> Vec<String> {
         let mut issues = Vec::new();
         if let Some(code) = match inventory.owner_mode {
             HostOwnerMode::SeparateLaunchAgents => None,
@@ -1166,8 +1360,20 @@ pub(crate) mod preflight {
             issues.push("server_plist_missing".to_owned());
         } else if server.owned != Some(true) || server.implementation.as_deref() != Some("rust") {
             issues.push("server_plist_not_owned_by_rust".to_owned());
-        } else if server.service_layout.as_deref() == Some(ServiceLayout::SingleHostV1.as_str()) {
+        } else if server
+            .service_layout
+            .as_deref()
+            .and_then(ServiceLayout::parse)
+            .is_some_and(ServiceLayout::is_single_host)
+        {
             issues.push("server_plist_already_single_host".to_owned());
+        }
+        if inventory
+            .app_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.error.is_some())
+        {
+            issues.push("stable_app_bundle_invalid".to_owned());
         }
 
         for (plist, code) in [
@@ -1179,6 +1385,13 @@ pub(crate) mod preflight {
             if plist.error.is_some() {
                 issues.push(code.to_owned());
             }
+        }
+        if inventory
+            .health_watchdog_plist
+            .as_ref()
+            .is_some_and(|plist| plist.error.is_some())
+        {
+            issues.push("health_watchdog_plist_unreadable".to_owned());
         }
 
         let broker = &inventory.broker;
@@ -1441,6 +1654,7 @@ pub(crate) mod executor {
             journal,
             preflight_inventory: inventory.cloned(),
             split_link_stop_proof: None,
+            app_bundle: None,
         };
         let journal_file = journal_filename(&migration_id);
         write_persisted_journal(
@@ -1535,6 +1749,17 @@ pub(crate) mod executor {
         latest_committed_journal_matching(config_dir, |journal| {
             journal.from_mode == HostOwnerMode::SeparateLinuxOwners
                 || journal.to_mode == HostOwnerMode::SeparateLinuxOwners
+        })
+        .map(|latest| latest.map(|persisted| persisted.journal))
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn latest_windows_cutover(
+        config_dir: &Path,
+    ) -> Result<Option<MigrationJournal>, String> {
+        latest_committed_journal_matching(config_dir, |journal| {
+            journal.from_mode == HostOwnerMode::SeparateWindowsOwners
+                || journal.to_mode == HostOwnerMode::SeparateWindowsOwners
         })
         .map(|latest| latest.map(|persisted| persisted.journal))
     }
@@ -1736,7 +1961,7 @@ pub(crate) mod executor {
     }
 
     /// Persist the captured old-Link exit proof before starting the single host.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn record_split_link_stop_proof(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1763,9 +1988,28 @@ pub(crate) mod executor {
         })
     }
 
+    /// Record or advance app-bundle cutover metadata before commit.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn update_app_bundle_state(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        app_bundle: AppBundleJournalState,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &persisted.journal;
+            if journal.cutover_committed || journal.state == MigrationJournalState::Committed {
+                return Err("cannot update app bundle state after commit".to_owned());
+            }
+            persisted.app_bundle = Some(app_bundle);
+            Ok(())
+        })
+    }
+
     /// Transition an uncommitted migration into `rolling_back`. Hard-refuses
     /// any journal whose cutover has committed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn begin_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -1797,9 +2041,9 @@ pub(crate) mod executor {
         })
     }
 
-    /// Mark an aborted pre-commit migration `rolled_back` after the 4-process
-    /// layout has been restored.
-    #[cfg(target_os = "macos")]
+    /// Mark an aborted pre-commit migration `rolled_back` after the prior
+    /// topology has been restored.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn complete_pre_commit_abort(
         config_dir: &Path,
         lease: &ServiceMutationLease,
@@ -2004,6 +2248,7 @@ pub(crate) mod tests {
                 loaded: Some(false),
                 ..preflight::PlistInventory::default()
             },
+            health_watchdog_plist: None,
             link_prod_plist: preflight::PlistInventory {
                 device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
                 plist_generation: Some(previous_generation.to_owned()),
@@ -2042,6 +2287,7 @@ pub(crate) mod tests {
                 next_action: None,
                 next_step: None,
             },
+            app_bundle: None,
             preflight_ok: true,
             preflight_issues: Vec::new(),
         }
@@ -2925,6 +3171,248 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("only an uncommitted Linux migration can be aborted")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_host_app_preflight_and_app_bundle_journal_round_trip() {
+        let root = unique_temp_dir("herdr-tcc3-s3-journal");
+        let home = root.join("home");
+        let config_dir = home.join(".config/herdr-mcp");
+        fs::create_dir_all(&config_dir).unwrap();
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+
+        let mut inv = synthetic_valid_inventory("rust-0123456789abcdef");
+        inv.server_plist.service_layout = Some(ServiceLayout::SingleHostAppV1.as_str().to_owned());
+        inv.app_bundle = Some(preflight::AppBundlePreflightInventory {
+            app_path: home
+                .join("Applications/Herdr MCP.app")
+                .to_string_lossy()
+                .into_owned(),
+            present: true,
+            bundle_id: Some("dev.herdr.mcp".to_owned()),
+            manifest_sha256: Some("11".repeat(32)),
+            executable_sha256: Some("22".repeat(32)),
+            error: Some("invalid app bundle".to_owned()),
+        });
+        let issues = preflight::collect_preflight_issues(&inv);
+        assert!(issues.contains(&"server_plist_already_single_host".to_owned()));
+        assert!(issues.contains(&"stable_app_bundle_invalid".to_owned()));
+
+        let valid_inv = synthetic_valid_inventory("rust-0123456789abcdef");
+        let opened = executor::open_planned(
+            &config_dir,
+            &lease,
+            "rust-fedcba9876543210",
+            &valid_inv,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let migration_id = opened.journal.migration_id.clone();
+
+        let app_state = AppBundleJournalState {
+            app_path: home
+                .join("Applications/Herdr MCP.app")
+                .to_string_lossy()
+                .into_owned(),
+            staging_path: Some(
+                home.join("Applications/.Herdr MCP.app.tx1.new")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            backup_path: None,
+            old_bundle_sha256: None,
+            new_bundle_sha256: "33".repeat(32),
+            old_generation_id: Some("rust-0123456789abcdef".to_owned()),
+            new_generation_id: "rust-fedcba9876543210".to_owned(),
+            signing_certificate_fingerprint: "AA".repeat(20),
+            signing_designated_requirement:
+                "identifier \"dev.herdr.mcp\" and certificate leaf = H\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\""
+                    .to_owned(),
+            rename_stage: AppBundleRenameStage::NewMovedToStable,
+            previous_owner_pid: Some(1234),
+            new_owner_pid: Some(5678),
+            owner_launch_id: Some("dev.herdr-mcp.server".to_owned()),
+        };
+        let updated = executor::update_app_bundle_state(
+            &config_dir,
+            &lease,
+            &migration_id,
+            app_state.clone(),
+            1_700_000_000_100,
+        )
+        .unwrap();
+        assert_eq!(updated.app_bundle.as_ref(), Some(&app_state));
+
+        let reloaded = inspect_resume_state(&config_dir).journal.unwrap();
+        assert_eq!(reloaded.app_bundle.as_ref(), Some(&app_state));
+        let summary_json = serde_json::to_string(&probe_doctor_summary(&config_dir)).unwrap();
+        assert!(!summary_json.contains(root.to_string_lossy().as_ref()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_journal_records_split_link_stop_proof_and_reopens_after_commit() {
+        let root = unique_temp_dir("herdr-winlink-journal");
+        let config_dir = root.join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+
+        assert!(has_no_migration_journal(&config_dir));
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+
+        let forward = executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        let forward_id = forward.journal.migration_id.clone();
+        assert!(!has_no_migration_journal(&config_dir));
+        assert_eq!(
+            windows_backup_path(&config_dir, &forward_id),
+            config_dir
+                .join("migration")
+                .join(format!("{forward_id}-windows-backup.json"))
+        );
+
+        let mut ts = 1_700_000_000_000;
+        for step in [
+            MigrationStepKind::Inventory,
+            MigrationStepKind::StageGeneration,
+            MigrationStepKind::StageHostService,
+            MigrationStepKind::VerifyTccAuthorization,
+        ] {
+            executor::begin_step(&config_dir, &lease, &forward_id, step, None, ts).unwrap();
+            executor::complete_step(&config_dir, &lease, &forward_id, step, None, ts + 1).unwrap();
+            ts += 2;
+        }
+        executor::begin_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::CutoverServices,
+            None,
+            ts,
+        )
+        .unwrap();
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+
+        let proof = crate::link::handover::SplitLinkStopProof {
+            captured_pid: Some(10_972),
+            pid_exited: true,
+        };
+        executor::record_split_link_stop_proof(&config_dir, &lease, &forward_id, proof.clone(), ts)
+            .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof.clone()));
+
+        executor::complete_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::CutoverServices,
+            None,
+            ts + 1,
+        )
+        .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof.clone()));
+
+        executor::begin_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::VerifyPostCutover,
+            None,
+            ts + 2,
+        )
+        .unwrap();
+        executor::complete_step(
+            &config_dir,
+            &lease,
+            &forward_id,
+            MigrationStepKind::VerifyPostCutover,
+            None,
+            ts + 3,
+        )
+        .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof));
+        assert_eq!(
+            executor::latest_windows_cutover(&config_dir)
+                .unwrap()
+                .unwrap()
+                .migration_id,
+            forward_id
+        );
+
+        // Reopening directly after a committed forward migration (manual T3 §4.6 rollback)
+        // must succeed without manual cleanup.
+        let retry_forward = executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        assert_ne!(retry_forward.journal.migration_id, forward_id);
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+        executor::begin_pre_commit_abort(
+            &config_dir,
+            &lease,
+            &retry_forward.journal.migration_id,
+            "abort test".to_owned(),
+            ts + 10,
+        )
+        .unwrap();
+        executor::complete_pre_commit_abort(
+            &config_dir,
+            &lease,
+            &retry_forward.journal.migration_id,
+            "rolled back".to_owned(),
+            ts + 11,
+        )
+        .unwrap();
+
+        // Opening and committing a reverse migration must clear stop_proof and
+        // allow a subsequent forward install.
+        let reverse = executor::open_windows(
+            &lease,
+            "rust-0123456789abcdef",
+            "rust-fedcba9876543210".to_owned(),
+            HostOwnerMode::SingleHost,
+        )
+        .unwrap();
+        assert_eq!(
+            reverse.journal.to_mode,
+            HostOwnerMode::SeparateWindowsOwners
+        );
+        let reverse_id = reverse.journal.migration_id.clone();
+        let mut rts = ts + 100;
+        for step in CANONICAL_STEPS {
+            executor::begin_step(&config_dir, &lease, &reverse_id, step, None, rts).unwrap();
+            executor::complete_step(&config_dir, &lease, &reverse_id, step, None, rts + 1).unwrap();
+            rts += 2;
+        }
+        assert!(read_split_link_stop_proof(&config_dir).is_none());
+        assert_eq!(
+            executor::latest_windows_cutover(&config_dir)
+                .unwrap()
+                .unwrap()
+                .migration_id,
+            reverse_id
+        );
+
+        let after_reverse = executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        assert_eq!(after_reverse.journal.to_mode, HostOwnerMode::SingleHost);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -253,9 +253,59 @@ fn managed_service_layout() -> Option<crate::service_manager::ServiceLayout> {
 /// production mode; every other invocation keeps the isolated candidate value.
 fn host_health_mode(layout: Option<crate::service_manager::ServiceLayout>) -> &'static str {
     match layout {
-        Some(crate::service_manager::ServiceLayout::SingleHostV1) => "single_host",
+        Some(layout) if layout.is_single_host() => "single_host",
         _ => "single_host_candidate",
     }
+}
+
+fn path_present_or_unreadable(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(_) | Err(_) => true,
+    }
+}
+
+fn legacy_link_artifact_present(paths: &RuntimePaths) -> bool {
+    let _ = paths;
+    #[cfg(target_os = "windows")]
+    {
+        let runtime_root = paths.config_dir.join("runtime");
+        path_present_or_unreadable(&runtime_root.join("windows-link-process.json"))
+            || path_present_or_unreadable(&runtime_root.join("windows-runtime-process.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = crate::paths::home_dir() else {
+            return true;
+        };
+        let agents = home.join("Library").join("LaunchAgents");
+        path_present_or_unreadable(
+            &agents.join(format!("{}.plist", crate::link::ownership::LINK_PROD_LABEL)),
+        ) || path_present_or_unreadable(
+            &agents.join(format!("{}.plist", crate::link::ownership::LINK_LABEL)),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let runtime_root = paths.config_dir.join("runtime");
+        if path_present_or_unreadable(&runtime_root.join("link-process.json")) {
+            return true;
+        }
+        let Some(home) = crate::paths::home_dir() else {
+            return true;
+        };
+        path_present_or_unreadable(
+            &home
+                .join(".config")
+                .join("systemd")
+                .join("user")
+                .join("herdr-mcp-link.service"),
+        )
+    }
+}
+
+fn default_instance_requires_stop_proof(config_dir: &Path, legacy_artifact_present: bool) -> bool {
+    legacy_artifact_present || !crate::migration_journal::has_no_migration_journal(config_dir)
 }
 
 fn link_handover_probe(
@@ -266,7 +316,23 @@ fn link_handover_probe(
     if managed_service_layout() == Some(crate::service_manager::ServiceLayout::SingleHostV1) {
         return LegacyLinkHandoverProbe::for_linux_service();
     }
-    LegacyLinkHandoverProbe::for_instance(paths.instance.is_named(), stop_proof)
+    if paths.instance.is_named() {
+        return LegacyLinkHandoverProbe::for_instance(true, stop_proof);
+    }
+    let require_stop_proof = default_instance_requires_stop_proof(
+        &paths.config_dir,
+        legacy_link_artifact_present(paths),
+    );
+    #[cfg(target_os = "windows")]
+    let windows_probe = {
+        let config_dir = paths.config_dir.clone();
+        Some(Box::new(move || {
+            crate::windows_service_manager::legacy_link_process_active(&config_dir)
+        }) as Box<dyn Fn() -> Option<bool> + Send + Sync>)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let windows_probe = None;
+    LegacyLinkHandoverProbe::for_default_instance(require_stop_proof, stop_proof, windows_probe)
 }
 
 impl HostRuntimeStatus {
@@ -441,6 +507,211 @@ struct HostTestHooks {
     link_budget: Option<RestartBudget>,
     link_attempt_factory: Option<LinkAttemptFactory>,
     handover_probe: Option<LegacyLinkHandoverProbe>,
+    #[cfg(target_os = "macos")]
+    precommit_action: Option<crate::service_manager::HostStartRecoveryAction>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn run_host_for_bridge_takeover_test<F>(
+    port: u16,
+    runtime_backend: RuntimeBackendSelection,
+    shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_host_async_inner(port, runtime_backend, shutdown, None).await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn run_host_for_precommit_test<F>(
+    port: u16,
+    runtime_backend: RuntimeBackendSelection,
+    action: crate::service_manager::HostStartRecoveryAction,
+    shutdown: F,
+) -> Result<ExitCode, String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_host_async_inner(
+        port,
+        runtime_backend,
+        shutdown,
+        Some(HostTestHooks {
+            bound_port_tx: None,
+            status_tx: None,
+            link_budget: None,
+            link_attempt_factory: None,
+            handover_probe: None,
+            precommit_action: Some(action),
+        }),
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum PrecommitWaitResult {
+    AdmitBusiness(u16),
+    Shutdown,
+}
+
+#[cfg(target_os = "macos")]
+const PRECOMMIT_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "macos")]
+async fn run_precommit_health_only(
+    port: u16,
+    transaction_id: &str,
+    generation_id: &str,
+    config_dir: &Path,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<PrecommitWaitResult, String> {
+    run_precommit_health_only_with_stop_timeout(
+        port,
+        transaction_id,
+        generation_id,
+        config_dir,
+        shutdown_rx,
+        PRECOMMIT_GRACEFUL_STOP_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+async fn run_precommit_health_only_with_stop_timeout(
+    port: u16,
+    transaction_id: &str,
+    generation_id: &str,
+    config_dir: &Path,
+    mut shutdown_rx: watch::Receiver<bool>,
+    graceful_stop_timeout: Duration,
+) -> Result<PrecommitWaitResult, String> {
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let pid = u64::from(std::process::id());
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot bind precommit health listener to {address}: {error}"))?;
+    let bound_port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(port);
+
+    let health_payload = json!({
+        "ok": true,
+        "runtime": "rust-candidate",
+        "version": crate::runtime_meta::runtime_version(),
+        "channel": crate::runtime_meta::runtime_channel(),
+        "runtime_generation": generation_id,
+        "build": crate::runtime_meta::build_info(),
+        "precommit": {
+            "mode": "health_only",
+            "transaction_id": transaction_id,
+            "generation_id": generation_id,
+            "pid": pid,
+            "business_admitted": false,
+        },
+        "single_host": {
+            "mode": "single_host",
+            "pid": pid,
+            "precommit_health_only": true,
+            "business_admitted": false,
+            "supervision": { "crash_loop": false },
+            "subsystems": {
+                "mcp": {
+                    "state": "precommit_health_only",
+                    "running": false,
+                    "bound_port": bound_port,
+                },
+                "supervisor": { "state": "absent", "running": false },
+                "link": { "state": "absent", "running": false },
+                "tcc": { "running": true },
+            }
+        }
+    });
+    let refused_payload = json!({
+        "ok": false,
+        "error": "precommit_business_not_admitted",
+        "transaction_id": transaction_id,
+        "generation_id": generation_id,
+    });
+    let app = Router::new()
+        .route(
+            "/health",
+            get({
+                let payload = health_payload;
+                move || {
+                    let payload = payload.clone();
+                    async move { (StatusCode::OK, Json(payload)) }
+                }
+            }),
+        )
+        .fallback({
+            let payload = refused_payload;
+            move || {
+                let payload = payload.clone();
+                async move { (StatusCode::SERVICE_UNAVAILABLE, Json(payload)) }
+            }
+        });
+
+    let (server_stop_tx, mut server_stop_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*server_stop_rx.borrow() {
+                    if server_stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+
+    let outcome = loop {
+        if *shutdown_rx.borrow() {
+            break Ok(PrecommitWaitResult::Shutdown);
+        }
+        match crate::service_manager::poll_precommit_candidate_status(
+            config_dir,
+            transaction_id,
+            generation_id,
+            pid,
+        ) {
+            crate::service_manager::PrecommitPollOutcome::Wait => {}
+            crate::service_manager::PrecommitPollOutcome::Committed => {
+                break Ok(PrecommitWaitResult::AdmitBusiness(bound_port));
+            }
+            crate::service_manager::PrecommitPollOutcome::Aborted(reason) => {
+                break Err(format!(
+                    "precommit candidate aborted before commit: {reason}"
+                ));
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break Ok(PrecommitWaitResult::Shutdown);
+                }
+            }
+        }
+    };
+
+    let _ = server_stop_tx.send(true);
+    let mut server_handle = server_handle;
+    if tokio::time::timeout(graceful_stop_timeout, &mut server_handle)
+        .await
+        .is_err()
+    {
+        server_handle.abort();
+        let _ = server_handle.await;
+    }
+    outcome
 }
 
 async fn run_host_async<F>(
@@ -490,8 +761,91 @@ where
         move || controller.verify_now()
     });
 
-    let prepared =
-        mcp_http::prepare_candidate_server(port, runtime_backend, Some(host_status.clone()))
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_tx_for_task = shutdown_tx.clone();
+    let shutdown_task = tokio::spawn(async move {
+        shutdown.await;
+        let _ = shutdown_tx_for_task.send(true);
+    });
+
+    #[cfg(target_os = "macos")]
+    let mut listen_port = port;
+    #[cfg(not(target_os = "macos"))]
+    let listen_port = port;
+
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(test)]
+        let action = match test_hooks
+            .as_mut()
+            .and_then(|hooks| hooks.precommit_action.take())
+        {
+            Some(action) => action,
+            None => crate::service_manager::recover_app_transaction_on_host_start()?,
+        };
+        #[cfg(not(test))]
+        let action = crate::service_manager::recover_app_transaction_on_host_start()?;
+        match action {
+            crate::service_manager::HostStartRecoveryAction::Proceed => {}
+            crate::service_manager::HostStartRecoveryAction::HandedOffToService => {
+                shutdown_task.abort();
+                return Ok(ExitCode::SUCCESS);
+            }
+            crate::service_manager::HostStartRecoveryAction::PrecommitHealthOnly {
+                transaction_id,
+                generation_id,
+                config_dir,
+            } => {
+                match run_precommit_health_only(
+                    port,
+                    &transaction_id,
+                    &generation_id,
+                    &config_dir,
+                    shutdown_rx.clone(),
+                )
+                .await
+                {
+                    Ok(PrecommitWaitResult::AdmitBusiness(bound_port)) => {
+                        let precheck = crate::paths::RuntimePaths::discover().and_then(|p| {
+                            crate::updater::precheck_bridge_owner_takeover_paths(
+                                &p.config_dir,
+                                &p.effective_candidate_state_dir(),
+                            )
+                        });
+                        if let Err(error) = precheck {
+                            shutdown_task.abort();
+                            return Err(error);
+                        }
+                        listen_port = bound_port;
+                        eprintln!("{}", crate::child_process::reap_confirmed_orphans_on_boot());
+                    }
+                    Ok(PrecommitWaitResult::Shutdown) => {
+                        shutdown_task.abort();
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    Err(error) => {
+                        shutdown_task.abort();
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match crate::linux_service_manager::recover_interrupted_on_host_start()? {
+            crate::linux_service_manager::LinuxHostStartAction::Proceed => {}
+            crate::linux_service_manager::LinuxHostStartAction::ConvergedToBaseline => {
+                shutdown_task.abort();
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut prepared =
+        mcp_http::prepare_candidate_server(listen_port, runtime_backend, Some(host_status.clone()))
             .await?;
 
     let bound_address = prepared.bound_address;
@@ -571,6 +925,58 @@ where
         handover_probe_override,
     );
 
+    #[cfg(target_os = "macos")]
+    let bridge_takeover = prepared.bridge_takeover.take();
+    #[cfg(target_os = "macos")]
+    let bridge_state_store = prepared.state_store.clone();
+    #[cfg(target_os = "macos")]
+    let bridge_takeover_task = bridge_takeover.map(|takeover| {
+        let host_status = host_status.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let takeover_for_retry = takeover.clone();
+            crate::updater::run_bridge_owner_finalization_with_retry(
+                &takeover,
+                "herdr-host",
+                shutdown_rx.clone(),
+                move |_attempt| {
+                    let takeover = takeover_for_retry.clone();
+                    let bridge_state_store = bridge_state_store.clone();
+                    let host_status = host_status.clone();
+                    let shutdown_rx = shutdown_rx.clone();
+                    async move {
+                        let link_result = wait_for_host_link_health_for_takeover(
+                            takeover.paths(),
+                            &host_status,
+                            shutdown_rx.clone(),
+                        )
+                        .await;
+                        if *shutdown_rx.borrow() {
+                            return Err("host shut down before takeover finalization".to_owned());
+                        }
+                        let join_res = tokio::task::spawn_blocking(move || {
+                            crate::updater::finalize_bridge_owner_takeover(
+                                &takeover,
+                                &bridge_state_store,
+                                bound_port,
+                                &shutdown_rx,
+                                move || link_result,
+                            )
+                        })
+                        .await;
+                        match join_res {
+                            Ok(result) => result,
+                            Err(error) => {
+                                Err(format!("bridge owner takeover task panicked: {error}"))
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+        })
+    });
+
     println!(
         "herdr-mcp host {} listening on http://{bound_address}/mcp (pid={})",
         env!("CARGO_PKG_VERSION"),
@@ -578,14 +984,29 @@ where
     );
 
     let combined_shutdown = async move {
+        let mut shutdown_rx = shutdown_rx;
+        let wait_shutdown = async {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
         tokio::select! {
-            _ = shutdown => {}
+            _ = wait_shutdown => {}
             _ = wait_for_escalation(&mut escalation_rx) => {}
         }
     };
 
     let _ = initial_tcc_probe.await;
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
+    let _ = shutdown_tx.send(true);
+    shutdown_task.abort();
+
+    #[cfg(target_os = "macos")]
+    if let Some(task) = bridge_takeover_task {
+        await_bounded_task("bridge_takeover", task, LINK_SHUTDOWN_DRAIN).await;
+    }
 
     // Ordered shutdown (P1-design §1): stop Link first (releasing LinkOwnerLock),
     // drop host TCC guards, then stop Supervisor and wait bounded drain windows.
@@ -623,6 +1044,97 @@ where
         return Ok(ExitCode::from(HOST_EXIT_CRASH_LOOP));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_host_link_health_for_takeover(
+    paths: &RuntimePaths,
+    host_status: &Arc<RwLock<HostRuntimeStatus>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if crate::updater::has_bridge_owner_link_health_override(&paths.config_dir) {
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    let _ = paths;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        enum LinkCheck {
+            Ready,
+            Wait,
+            Fail(String),
+        }
+        let state = {
+            let guard = host_status
+                .read()
+                .map_err(|_| "host status lock poisoned".to_owned())?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let online_ok = link_telemetry::verify_link_online_observation(
+                guard.link.transport_state.as_deref(),
+                (guard.link.state == SubsystemHealthState::Ready && guard.link.running)
+                    .then_some(now_ms),
+                now_ms,
+                link_telemetry::LINK_ONLINE_FRESHNESS_WINDOW_MS,
+            )
+            .is_ok();
+            if !guard.link.configured || online_ok {
+                LinkCheck::Ready
+            } else if guard.link.state == SubsystemHealthState::Stopped
+                || guard.link.crash_loop
+                || guard.link.budget_exhausted
+            {
+                LinkCheck::Fail(
+                    guard
+                        .link
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "link_not_running".to_owned()),
+                )
+            } else if !guard.link.running {
+                let reason = guard.link.reason.as_deref().unwrap_or("");
+                if reason.starts_with("link_owner_")
+                    || reason.starts_with(HANDOVER_BLOCKED_REASON)
+                    || reason == "link_starting"
+                {
+                    LinkCheck::Wait
+                } else {
+                    LinkCheck::Fail(if reason.is_empty() {
+                        "link_not_running".to_owned()
+                    } else {
+                        reason.to_owned()
+                    })
+                }
+            } else {
+                LinkCheck::Wait
+            }
+        };
+        match state {
+            LinkCheck::Ready => return Ok(()),
+            LinkCheck::Fail(reason) => {
+                return Err(format!("link health check failed: {reason}"));
+            }
+            LinkCheck::Wait => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("link health check timed out before reaching online".to_owned());
+        }
+        if *shutdown_rx.borrow() {
+            return Err("host shut down before link became healthy".to_owned());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Err("host shut down before link became healthy".to_owned());
+                }
+            }
+        }
+    }
 }
 
 async fn serve_mcp_and_track<F>(
@@ -1718,6 +2230,10 @@ pub(crate) mod tests {
             host_health_mode(Some(crate::service_manager::ServiceLayout::SingleHostV1)),
             "single_host"
         );
+        assert_eq!(
+            host_health_mode(Some(crate::service_manager::ServiceLayout::SingleHostAppV1)),
+            "single_host"
+        );
     }
 
     #[test]
@@ -2003,6 +2519,8 @@ pub(crate) mod tests {
                 )),
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
+                #[cfg(target_os = "macos")]
+                precommit_action: None,
             };
 
             let host_handle = tokio::spawn(run_host_async_inner(
@@ -3027,6 +3545,8 @@ pub(crate) mod tests {
                 )),
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
+                #[cfg(target_os = "macos")]
+                precommit_action: None,
             };
 
             // Shutdown future never fires: the host MUST exit on its own once
@@ -3073,6 +3593,121 @@ pub(crate) mod tests {
                     .expect("lock after crash-loop exit must succeed");
             assert!(matches!(after_exit, LinkOwnerLockStatus::Acquired(_)));
         });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn precommit_health_only_graceful_stop_is_bounded_by_timeout() {
+        use std::io::Write as _;
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let dir = unique_temp_dir("herdr-precommit-stop-timeout");
+        let tx_dir = dir.join("runtime").join("app-transactions");
+        fs::create_dir_all(&tx_dir).unwrap();
+        let _lease = crate::service_manager::ServiceMutationLease::acquire(&dir).unwrap();
+        let journal_json = json!({
+            "schema_version": 1,
+            "transaction_id": "aptx-test-stop-timeout",
+            "kind": "update",
+            "state": "in_progress",
+            "cutover_committed": false,
+            "from_layout": "single_host_app_v1",
+            "to_layout": "single_host_app_v1",
+            "app_bundle": {
+                "app_path": "/Applications/Herdr MCP.app",
+                "new_bundle_sha256": "a".repeat(64),
+                "new_generation_id": "gen-test-stop",
+                "signing_certificate_fingerprint": "fp",
+                "signing_designated_requirement": "req",
+                "rename_stage": crate::migration_journal::AppBundleRenameStage::Bootstrapped,
+                "new_owner_pid": u64::from(std::process::id()),
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+        });
+        fs::write(
+            tx_dir.join("aptx-test-stop-timeout.json"),
+            serde_json::to_vec(&journal_json).unwrap(),
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let dir_clone = dir.clone();
+            let handle = tokio::spawn(async move {
+                run_precommit_health_only_with_stop_timeout(
+                    port,
+                    "aptx-test-stop-timeout",
+                    "gen-test-stop",
+                    &dir_clone,
+                    shutdown_rx,
+                    Duration::from_millis(120),
+                )
+                .await
+            });
+
+            // Wait until the precommit /health listener is accepting TCP connections.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut held_conn = loop {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(stream) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(error) => panic!("precommit listener failed to bind: {error}"),
+                }
+            };
+            // Hold a keep-alive / incomplete HTTP request open so graceful shutdown stalls.
+            held_conn
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .unwrap();
+
+            let started = std::time::Instant::now();
+            shutdown_tx.send(true).unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("precommit health-only stop must not hang on stalled connection")
+                .expect("precommit task must not panic");
+            assert_eq!(res.unwrap(), PrecommitWaitResult::Shutdown);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            drop(held_conn);
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_instance_stop_proof_gate_allows_clean_start_and_requires_proof_for_split_or_journal()
+    {
+        let root = unique_temp_dir("herdr-winlink-host-gate");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+
+        assert!(!default_instance_requires_stop_proof(&config_dir, false));
+        assert!(default_instance_requires_stop_proof(&config_dir, true));
+
+        let lease = crate::service_manager::ServiceMutationLease::acquire(&config_dir).unwrap();
+        let opened = crate::migration_journal::executor::open_windows(
+            &lease,
+            "rust-fedcba9876543210",
+            "rust-0123456789abcdef".to_owned(),
+            crate::single_host::HostOwnerMode::SeparateWindowsOwners,
+        )
+        .unwrap();
+        assert!(default_instance_requires_stop_proof(&config_dir, false));
+        drop(opened);
+        drop(lease);
 
         let _ = fs::remove_dir_all(&root);
     }

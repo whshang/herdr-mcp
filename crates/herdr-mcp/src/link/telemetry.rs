@@ -22,6 +22,57 @@ pub const STATE_ONLINE: &str = "online";
 pub const STATE_RECONNECTING: &str = "reconnecting";
 pub const STATE_OFFLINE: &str = "offline";
 
+/// Maximum age of a Link online observation accepted by bridge takeover health checks.
+pub const LINK_ONLINE_FRESHNESS_WINDOW_MS: i64 = 120_000;
+
+/// Shared predicate proving Link is currently online with a fresh observation timestamp.
+pub fn verify_link_online_observation(
+    transport_state: Option<&str>,
+    observed_at_ms: Option<i64>,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<(), String> {
+    if transport_state != Some(STATE_ONLINE) {
+        return Err(format!(
+            "link is not online (transport_state={})",
+            transport_state.unwrap_or("missing")
+        ));
+    }
+    let Some(observed_at_ms) = observed_at_ms else {
+        return Err("link online status missing freshness timestamp".to_owned());
+    };
+    if observed_at_ms <= 0 {
+        return Err("link online status has invalid freshness timestamp".to_owned());
+    }
+    let age_ms = now_ms.saturating_sub(observed_at_ms);
+    let future_skew_ms = observed_at_ms.saturating_sub(now_ms);
+    if age_ms > max_age_ms || future_skew_ms > max_age_ms {
+        return Err(format!(
+            "link online status is stale (age_ms={age_ms}, max_age_ms={max_age_ms})"
+        ));
+    }
+    Ok(())
+}
+
+/// Read `<config_dir>/link-transport-telemetry.json` and evaluate the shared
+/// online + freshness predicate.
+pub fn verify_link_telemetry_online(
+    config_dir: &Path,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<(), String> {
+    let path = config_dir.join(TELEMETRY_FILE);
+    let doc = read(&path).ok_or_else(|| {
+        format!(
+            "link transport telemetry is missing or unreadable ({})",
+            path.display()
+        )
+    })?;
+    let transport_state = doc.get("transport_state").and_then(Value::as_str);
+    let updated_at_ms = doc.get("updated_at_ms").and_then(Value::as_i64);
+    verify_link_online_observation(transport_state, updated_at_ms, now_ms, max_age_ms)
+}
+
 /// One link process's transport counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkTransportTelemetry {

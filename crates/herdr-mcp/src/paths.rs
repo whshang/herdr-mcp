@@ -12,6 +12,17 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
+    /// Shared default used by standalone candidate HTTP, CLI and Core writers.
+    pub(crate) fn default_candidate_state_dir(&self) -> PathBuf {
+        self.dev_state_dir.join("candidate")
+    }
+
+    pub(crate) fn effective_candidate_state_dir(&self) -> PathBuf {
+        env::var_os("HERDR_MCP_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.default_candidate_state_dir())
+    }
+
     pub fn discover() -> Result<Self, String> {
         let home = home_dir().ok_or_else(|| "cannot determine user home directory".to_owned())?;
         let instance = InstanceId::discover()?;
@@ -61,7 +72,7 @@ impl RuntimePaths {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)

@@ -6028,7 +6028,7 @@ fn resolve_default_state_dir() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(dir));
     }
     let paths = crate::paths::RuntimePaths::discover()?;
-    Ok(paths.dev_state_dir.join("candidate"))
+    Ok(paths.default_candidate_state_dir())
 }
 
 #[cfg(unix)]

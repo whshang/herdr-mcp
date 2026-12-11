@@ -296,7 +296,7 @@ fn account_from_user_or_id(user: Option<&str>, id_output: Option<&[u8]>) -> Opti
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn current_account() -> Option<String> {
+pub(crate) fn current_account() -> Option<String> {
     let user = std::env::var("USER").ok();
     if let Some(account) = account_from_user_or_id(user.as_deref(), None) {
         return Some(account);
@@ -541,7 +541,232 @@ fn call_in(
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err("credential helper is not a regular file".to_owned());
     }
-    let mut child = Command::new(&helper)
+    run_helper(&helper, &request)
+}
+
+/// SHA-256 of every macOS build whose executable may legitimately stand at the
+/// stable helper path.
+///
+/// The helper is installed by copying the running runtime executable, so an
+/// installed helper is byte-identical to a shipped release executable. These are
+/// the macOS release executables published by this repository (every release that
+/// carries this helper); each digest is taken from the release `runtime-manifest.json`
+/// and matches the digest GitHub publishes for the same release asset (the newest
+/// entry was additionally verified by downloading the asset and hashing it).
+/// Releases ship an ad-hoc, linker-signed Mach-O without a TeamIdentifier, so a
+/// designated requirement or cdhash adds nothing beyond these bytes themselves.
+///
+/// A helper built by a checkout or development build is deliberately absent: it is
+/// not a shipped helper build and this mode must then refuse instead of spawning.
+#[cfg(target_os = "macos")]
+const SHIPPED_HELPER_SHA256: [&str; 7] = [
+    // v1.0.5
+    "4aec2f56e015fcae960ba811db9d21e9271e1b958152186964b20f956e1ce45c",
+    // v1.1.1
+    "402904fc2c50caf43af4aa234ddc2cf9598e231ee0cf65f0c22b5eedaf9ab59c",
+    // v1.2.1
+    "d1e852c867c6f6b15ea2d99bd969b883db0192fc75b1e1f2c77ae487ce68a14f",
+    // v1.3.0
+    "40f80d44ce7550ea3812a23d9d1dcd1c8909cd7351b91bc3955f045a5b9cfd0f",
+    // v1.4.0
+    "b1e58c0aee566b9f4b5f86fb2fdd0fbe3ac2a2187f5a890cb9e10c18776d2b6b",
+    // v1.4.1-rc.1
+    "5d6ee9605261768efd37905d851eee34d23ea7e9a5c8ef871f92ad6c35a020bb",
+    // v1.4.1
+    "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+];
+
+/// Why the installed-only read mode could not return a secret.
+///
+/// Every variant means nothing was changed: this mode never installs or updates
+/// the helper, never writes its executable or metadata, and never unlocks or
+/// authorizes anything.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledReadUnavailable {
+    /// No helper executable at the stable path.
+    Missing,
+    /// The requested credential key, or the installed helper's build identity
+    /// (its exact bytes, as a shipped helper build, plus compatible metadata),
+    /// does not verify.
+    Mismatched,
+    /// The default Keychain is locked, or the verified helper did not return a
+    /// secret (Keychain error, timeout, exit failure).
+    Locked,
+}
+
+/// Object identity of the helper executable as observed through one descriptor.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HelperIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+}
+
+#[cfg(target_os = "macos")]
+fn helper_identity(metadata: &std::fs::Metadata) -> HelperIdentity {
+    use std::os::unix::fs::MetadataExt;
+    HelperIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.size(),
+        mtime: (metadata.mtime(), metadata.mtime_nsec()),
+    }
+}
+
+/// Upper bound for hashing a helper executable; shipped builds are ~22 MB.
+#[cfg(target_os = "macos")]
+const MAX_HELPER_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn helper_digest(file: &std::fs::File) -> Result<String, InstalledReadUnavailable> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut reader = file;
+    let mut total = 0u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|_| InstalledReadUnavailable::Mismatched)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > MAX_HELPER_BYTES {
+            return Err(InstalledReadUnavailable::Mismatched);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The already installed helper, verified without installing or updating anything.
+///
+/// The helper is opened once, its bytes are hashed from that descriptor, and the
+/// digest must equal one of `allowlist` (shipped helper builds) before anything is
+/// spawned.
+#[cfg(target_os = "macos")]
+fn verified_installed_helper(
+    config: &Path,
+    allowlist: &[&str],
+) -> Result<(PathBuf, HelperIdentity), InstalledReadUnavailable> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let helper = helper_path(config);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&helper)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => InstalledReadUnavailable::Missing,
+            _ => InstalledReadUnavailable::Mismatched,
+        })?;
+    let before = file
+        .metadata()
+        .map_err(|_| InstalledReadUnavailable::Mismatched)?;
+    if !before.is_file() {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    let identity = helper_identity(&before);
+    let digest = helper_digest(&file)?;
+    let after = file
+        .metadata()
+        .map_err(|_| InstalledReadUnavailable::Mismatched)?;
+    if helper_identity(&after) != identity {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    if !allowlist
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&digest))
+    {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    if installed_revision(config) != Some(COMPAT_REVISION) {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    Ok((helper, identity))
+}
+
+/// Re-check the helper object identity immediately before the spawn.
+#[cfg(target_os = "macos")]
+fn recheck_helper_identity(
+    helper: &Path,
+    expected: HelperIdentity,
+) -> Result<(), InstalledReadUnavailable> {
+    let metadata =
+        std::fs::symlink_metadata(helper).map_err(|_| InstalledReadUnavailable::Mismatched)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || helper_identity(&metadata) != expected
+    {
+        return Err(InstalledReadUnavailable::Mismatched);
+    }
+    Ok(())
+}
+
+/// Read a secret through the already installed helper only.
+///
+/// Unlike [`load_in`] this never calls `preserve_or_install`: no helper
+/// executable or metadata is written, no runtime update is applied, and nothing
+/// is unlocked or newly authorized. A caller that cannot tolerate side effects
+/// must treat every [`InstalledReadUnavailable`] as "keep the current layout
+/// unchanged".
+///
+/// The verified identity is the helper's exact bytes against
+/// [`SHIPPED_HELPER_SHA256`]: only a shipped helper build is spawned, everything
+/// else is refused without spawning. A locked default Keychain is detected through
+/// a read-only status query before the spawn, so this mode never triggers an
+/// unlock prompt itself. Two prompt cases remain impossible to suppress with an
+/// already installed old helper, because the Keychain query runs inside it: an
+/// item whose ACL does not already include the helper identity can still raise the
+/// one-time Keychain access prompt, and a Keychain that becomes locked between the
+/// status query and the spawn can still raise the unlock prompt. Callers must use
+/// this mode only for items the helper already created and treat any prompt as a
+/// boundary violation, not as progress.
+///
+/// Residual same-user race: the object is verified through one descriptor and then
+/// spawned by path, so a same-user process that swaps the helper between the final
+/// re-check and the exec is not covered by this check.
+#[cfg(target_os = "macos")]
+pub fn load_installed_in(
+    config: &Path,
+    service: &str,
+    account: &str,
+) -> Result<String, InstalledReadUnavailable> {
+    load_installed_in_with(
+        config,
+        service,
+        account,
+        &SHIPPED_HELPER_SHA256,
+        crate::macos_keychain::default_keychain_locked,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn load_installed_in_with(
+    config: &Path,
+    service: &str,
+    account: &str,
+    allowlist: &[&str],
+    keychain_locked: impl Fn() -> Option<bool>,
+) -> Result<String, InstalledReadUnavailable> {
+    let (helper, identity) = verified_installed_helper(config, allowlist)?;
+    if keychain_locked() != Some(false) {
+        return Err(InstalledReadUnavailable::Locked);
+    }
+    recheck_helper_identity(&helper, identity)?;
+    let request = json!({"protocol":"herdr-keychain-helper","version":PROTOCOL_VERSION,"op":"load","service":service,"account":account});
+    run_helper(&helper, &request)
+        .map_err(|_| InstalledReadUnavailable::Locked)?
+        .ok_or(InstalledReadUnavailable::Locked)
+}
+
+#[cfg(target_os = "macos")]
+fn run_helper(helper: &Path, request: &Value) -> Result<Option<String>, String> {
+    let mut child = Command::new(helper)
         .arg("__credential-helper")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -554,7 +779,7 @@ fn call_in(
         .ok_or_else(|| "credential helper stdin unavailable".to_owned())?;
     input
         .write_all(
-            &serde_json::to_vec(&request)
+            &serde_json::to_vec(request)
                 .map_err(|e| format!("cannot encode credential request: {e}"))?,
         )
         .map_err(|e| format!("cannot send credential request: {e}"))?;
@@ -783,6 +1008,188 @@ mod tests {
         symlink(&target, helper_path(&dir)).unwrap();
         assert!(preserve_or_install_from(&dir, &source).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_fake_installed_helper(config: &Path, launch_marker: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let helper = helper_path(config);
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\n: > '{}'\nprintf '%s' '{{\"ok\":true,\"secret\":\"s3cret\"}}'\n",
+            launch_marker.display()
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(metadata_path(config), metadata_bytes()).unwrap();
+        let _ = std::fs::set_permissions(
+            metadata_path(config),
+            std::fs::Permissions::from_mode(0o600),
+        );
+        helper
+    }
+
+    #[cfg(target_os = "macos")]
+    fn snapshot(dir: &Path) -> Vec<(String, u64)> {
+        let mut entries = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.metadata().unwrap().len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn allowlisted_helper_digest_reads_without_installing_or_writing() {
+        let config = test_dir();
+        let marker_dir = test_dir();
+        let marker = marker_dir.join("launched");
+        let helper = install_fake_installed_helper(&config, &marker);
+        let helper_bytes = std::fs::read(&helper).unwrap();
+        let before = snapshot(&config);
+        assert!(
+            SHIPPED_HELPER_SHA256
+                .iter()
+                .all(|digest| digest.len() == 64),
+            "the compiled-in shipped-helper allowlist must hold raw SHA-256 hex digests"
+        );
+
+        let secret = load_installed_in_with(
+            &config,
+            "herdr-edge-link-test",
+            "tester",
+            &[sha256_hex(&helper_bytes).as_str()],
+            || Some(false),
+        )
+        .expect("an allowlisted helper digest must serve the read-only load");
+
+        assert_eq!(secret, "s3cret");
+        assert!(marker.exists(), "the installed helper process must be used");
+        assert_eq!(
+            snapshot(&config),
+            before,
+            "read mode must not create, replace or resize helper files"
+        );
+        assert_eq!(std::fs::read(&helper).unwrap(), helper_bytes);
+        let _ = std::fs::remove_dir_all(config);
+        let _ = std::fs::remove_dir_all(marker_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_allowlisted_helper_and_locked_keychain_are_refused_without_spawning() {
+        let config = test_dir();
+        let marker_dir = test_dir();
+        let marker = marker_dir.join("launched");
+        let helper = install_fake_installed_helper(&config, &marker);
+        let allowlisted = sha256_hex(&std::fs::read(&helper).unwrap());
+        let before = snapshot(&config);
+
+        // Matching regular file, matching compatibility metadata, but bytes that no
+        // shipped release produced: the helper must not be executed.
+        assert_eq!(
+            load_installed_in_with(
+                &config,
+                "herdr-edge-link-test",
+                "tester",
+                &["0".repeat(64).as_str()],
+                || Some(false),
+            )
+            .err(),
+            Some(InstalledReadUnavailable::Mismatched)
+        );
+        assert!(
+            !marker.exists(),
+            "a helper body that is not a shipped build must never be launched"
+        );
+        assert_eq!(snapshot(&config), before);
+
+        // A locked (or undeterminable) Keychain is refused before the spawn.
+        for locked in [Some(true), None] {
+            assert_eq!(
+                load_installed_in_with(
+                    &config,
+                    "herdr-edge-link-test",
+                    "tester",
+                    &[allowlisted.as_str()],
+                    || locked,
+                )
+                .err(),
+                Some(InstalledReadUnavailable::Locked)
+            );
+            assert!(
+                !marker.exists(),
+                "a locked Keychain must be refused without spawning the helper"
+            );
+        }
+        assert_eq!(snapshot(&config), before);
+        let _ = std::fs::remove_dir_all(config);
+        let _ = std::fs::remove_dir_all(marker_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn absent_or_mismatched_helper_is_unavailable_without_side_effects() {
+        let config = test_dir();
+        let empty = snapshot(&config);
+        assert_eq!(
+            load_installed_in_with(
+                &config,
+                "herdr-edge-link-test",
+                "tester",
+                &SHIPPED_HELPER_SHA256,
+                || Some(false),
+            )
+            .err(),
+            Some(InstalledReadUnavailable::Missing)
+        );
+        assert_eq!(snapshot(&config), empty, "a missed read must not write");
+        assert!(
+            !helper_path(&config).exists() && !metadata_path(&config).exists(),
+            "read mode must never install a helper"
+        );
+
+        let marker_dir = test_dir();
+        let marker = marker_dir.join("launched");
+        let helper = install_fake_installed_helper(&config, &marker);
+        let digest = sha256_hex(&std::fs::read(&helper).unwrap());
+        std::fs::write(
+            metadata_path(&config),
+            b"{\"schema_version\":1,\"compat_revision\":999}",
+        )
+        .unwrap();
+        let before = snapshot(&config);
+        assert_eq!(
+            load_installed_in_with(
+                &config,
+                "herdr-edge-link-test",
+                "tester",
+                &[digest.as_str()],
+                || Some(false),
+            )
+            .err(),
+            Some(InstalledReadUnavailable::Mismatched)
+        );
+        assert!(
+            !marker.exists(),
+            "a helper whose identity does not verify must not be launched"
+        );
+        assert_eq!(snapshot(&config), before);
+        let _ = std::fs::remove_dir_all(config);
+        let _ = std::fs::remove_dir_all(marker_dir);
     }
 
     #[test]

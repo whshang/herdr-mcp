@@ -193,13 +193,34 @@ fn run_install_command_inner(
     herdr_readiness: HerdrReadinessPolicy,
     sidecars: PostCommitSidecarPolicy,
 ) -> Result<ExitCode, String> {
+    install_before_mutation(adopt_node, language, herdr_readiness, sidecars, |_| Ok(()))
+}
+
+fn install_before_mutation(
+    adopt_node: bool,
+    language: Locale,
+    herdr_readiness: HerdrReadinessPolicy,
+    sidecars: PostCommitSidecarPolicy,
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
     #[cfg(target_os = "macos")]
-    if caller_is_gui_domain_worker()
-        && let Some(payload) =
-            std::env::var_os(GUI_WORKER_PAYLOAD_ENV).filter(|value| !value.is_empty())
-    {
-        return run_install_from_payload(adopt_node, Path::new(&payload));
+    let explicit = if caller_is_gui_domain_worker() {
+        std::env::var_os(GUI_WORKER_PAYLOAD_ENV)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let explicit: Option<std::path::PathBuf> = None;
+    if let Some(payload) = explicit {
+        return payload_before_mutation(adopt_node, &payload, observe);
     }
+    observe(
+        service_manager::lifecycle_probe::LifecycleRequest::DirectInstall {
+            override_payload: None,
+        },
+    )?;
 
     let herdr_plan = ensure_install_config_and_plan()?;
     if herdr_plan.prepare_herdr_cli {
@@ -298,6 +319,19 @@ pub(crate) fn run_install_from_payload(
     adopt_node: bool,
     payload_binary: &Path,
 ) -> Result<ExitCode, String> {
+    payload_before_mutation(adopt_node, payload_binary, |_| Ok(()))
+}
+
+fn payload_before_mutation(
+    adopt_node: bool,
+    payload_binary: &Path,
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    observe(
+        service_manager::lifecycle_probe::LifecycleRequest::DirectInstall {
+            override_payload: Some(payload_binary),
+        },
+    )?;
     refuse_sidecar_mutation_inside_managed_exec()?;
     #[cfg(target_os = "macos")]
     if let Some(code) = maybe_delegate_ssh_service_mutation_to_gui_domain(
@@ -333,6 +367,18 @@ where
     Install: FnOnce(&service_manager::ServiceMutationLease) -> Result<ExitCode, String>,
 {
     let mutation_lock = service_manager::acquire_mutation_lock()?;
+    run_install_lifecycle_with_lease(&mutation_lock, language, sidecars, install)
+}
+
+fn run_install_lifecycle_with_lease<Install>(
+    mutation_lock: &service_manager::ServiceMutationLease,
+    language: Locale,
+    sidecars: PostCommitSidecarPolicy,
+    install: Install,
+) -> Result<ExitCode, String>
+where
+    Install: FnOnce(&service_manager::ServiceMutationLease) -> Result<ExitCode, String>,
+{
     #[cfg(target_os = "macos")]
     if service_manager::installed_single_host(&RuntimePaths::discover()?) {
         return Err("installed service uses the single-host layout; use update apply instead of service install".into());
@@ -353,15 +399,64 @@ where
             .map_err(|error| format!("macOS credential helper preflight failed: {error}"))?;
     }
 
-    let result = install(&mutation_lock)?;
+    let result = install(mutation_lock)?;
     finish_install_lifecycle(
         before_service,
         before_supervisor,
-        &mutation_lock,
+        mutation_lock,
         result,
         language,
         sidecars,
     )
+}
+
+/// Run the macOS worker install lifecycle under an already-held `ServiceMutationLease`
+/// so layout re-checking and installation remain atomic under one generation lock.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_worker_install_with_lease(
+    adopt_node: bool,
+    mutation_lock: &service_manager::ServiceMutationLease,
+) -> Result<ExitCode, String> {
+    let language = crate::locale::resolve(None);
+    let sidecars = PostCommitSidecarPolicy::Required;
+    let outcome = (|| {
+        if caller_is_non_gui_ssh_session() {
+            return Err(
+                "update worker cannot delegate to GUI domain while holding service mutation lock"
+                    .to_owned(),
+            );
+        }
+        let herdr_plan = ensure_install_config_and_plan()?;
+        if herdr_plan.prepare_herdr_cli {
+            herdr_dependency::prepare_for_service_install()?;
+        }
+        let result =
+            run_install_lifecycle_with_lease(mutation_lock, language, sidecars, |lease| {
+                service_manager::run_with_mutation_lock(
+                    ServiceCommand::Install { adopt_node },
+                    lease,
+                )
+            })?;
+        if result == ExitCode::SUCCESS
+            && let Err(error) = crate::dev::reconcile_after_public_prod_install()
+            && !keep_committed_runtime_on_sidecar_failure(
+                sidecars,
+                "DEV/PROD channel state reconcile",
+                &error,
+            )
+        {
+            return Err(error);
+        }
+        if result == ExitCode::SUCCESS && herdr_plan.ensure_herdr_ready {
+            apply_herdr_readiness_policy(
+                HerdrReadinessPolicy::Required,
+                herdr_dependency::ensure_server_ready_after_install(),
+            )?;
+        }
+        Ok(result)
+    })();
+    record_gui_worker_result(&outcome);
+    outcome
 }
 
 /// The lifecycle after the service commit itself, shared by the public install
@@ -597,6 +692,13 @@ fn run_rollback() -> Result<ExitCode, String> {
 }
 
 fn run_rollback_inner() -> Result<ExitCode, String> {
+    rollback_before_mutation(|_| Ok(()))
+}
+
+fn rollback_before_mutation(
+    observe: impl FnOnce(service_manager::lifecycle_probe::LifecycleRequest<'_>) -> Result<(), String>,
+) -> Result<ExitCode, String> {
+    observe(service_manager::lifecycle_probe::LifecycleRequest::DirectRollback)?;
     refuse_sidecar_mutation_inside_managed_exec()?;
     // #930 (P2-8): route macOS non-GUI SSH `service rollback` through the
     // same one-shot gui/<uid> worker as install (fail closed with
@@ -842,12 +944,14 @@ pub(crate) fn deterministic_gui_worker_path() -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn encode_one_shot_gui_worker_plist(
+fn encode_gui_worker_plist_inner(
     label: &str,
     program_arguments: &[String],
     environment: &BTreeMap<String, String>,
     stdout_path: &Path,
     stderr_path: &Path,
+    run_at_load: bool,
+    start_interval_secs: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     if label.trim().is_empty() {
         return Err("one-shot GUI worker LaunchAgent label must not be empty".to_owned());
@@ -888,8 +992,18 @@ pub(crate) fn encode_one_shot_gui_worker_plist(
         "EnvironmentVariables".to_owned(),
         PlistValue::Dictionary(env_dict),
     );
-    root.insert("RunAtLoad".to_owned(), PlistValue::Boolean(true));
+    root.insert("RunAtLoad".to_owned(), PlistValue::Boolean(run_at_load));
     root.insert("KeepAlive".to_owned(), PlistValue::Boolean(false));
+    if let Some(secs) = start_interval_secs {
+        let interval = i64::try_from(secs)
+            .ok()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| "GUI recovery worker StartInterval must be >= 1 second".to_owned())?;
+        root.insert(
+            "StartInterval".to_owned(),
+            PlistValue::Integer(interval.into()),
+        );
+    }
     root.insert(
         "StandardOutPath".to_owned(),
         PlistValue::String(stdout_path.to_string_lossy().into_owned()),
@@ -903,6 +1017,45 @@ pub(crate) fn encode_one_shot_gui_worker_plist(
         .to_writer_xml(&mut bytes)
         .map_err(|error| format!("cannot encode one-shot GUI worker LaunchAgent: {error}"))?;
     Ok(bytes)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn encode_one_shot_gui_worker_plist(
+    label: &str,
+    program_arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<Vec<u8>, String> {
+    encode_gui_worker_plist_inner(
+        label,
+        program_arguments,
+        environment,
+        stdout_path,
+        stderr_path,
+        true,
+        None,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn encode_bounded_recovery_gui_worker_plist(
+    label: &str,
+    program_arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    start_interval_secs: u64,
+) -> Result<Vec<u8>, String> {
+    encode_gui_worker_plist_inner(
+        label,
+        program_arguments,
+        environment,
+        stdout_path,
+        stderr_path,
+        false,
+        Some(start_interval_secs),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -969,7 +1122,7 @@ pub(crate) fn bootstrap_gui_worker_plist(
 pub(crate) fn bootout_gui_worker_label(label: &str) -> Result<(), String> {
     let target = format!("{}/{label}", gui_domain_target());
     let mut command = Command::new("launchctl");
-    command.args(["bootout", &target]);
+    command.args(["bootout", &target]).env("LC_ALL", "C");
     let output =
         crate::child_process::run_bounded_output(&mut command, Duration::from_secs(5), 16 * 1024)
             .map_err(|error| format!("cannot bootout one-shot GUI worker {label}: {error}"))?
@@ -977,7 +1130,21 @@ pub(crate) fn bootout_gui_worker_label(label: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        )
+        .trim()
+        .to_owned();
+        if detail.is_empty() {
+            Err(format!(
+                "launchctl bootout {target} exited with {}",
+                output.status
+            ))
+        } else {
+            Err(detail)
+        }
     }
 }
 
@@ -1030,25 +1197,52 @@ fn parse_launchctl_print_exit_status(text: &str) -> Option<i32> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_launchd_print_not_found_detail(detail: &str, label: &str, uid: u32) -> bool {
+    let prefix = format!("Could not find service \"{label}\" in domain for ");
+    let suffix = format!(": {uid}");
+    detail.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with(&prefix) && trimmed.ends_with(&suffix)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_launchd_bootout_not_found_detail(detail: &str, label: &str, uid: u32) -> bool {
+    is_launchd_print_not_found_detail(detail, label, uid)
+        || detail
+            .lines()
+            .any(|line| line.trim() == "Boot-out failed: 3: No such process")
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn gui_worker_has_exited(label: &str) -> bool {
-    let target = format!("{}/{label}", gui_domain_target());
+    let uid = unsafe { libc::geteuid() };
+    let target = format!("gui/{uid}/{label}");
     let mut command = Command::new("launchctl");
-    command.args(["print", &target]);
+    command.args(["print", &target]).env("LC_ALL", "C");
     let Ok(Some(output)) =
         crate::child_process::run_bounded_output(&mut command, Duration::from_secs(3), 32 * 1024)
     else {
         return false;
     };
     if !output.status.success() {
-        return true;
+        // A non-zero `launchctl print` result may be a permission or transient
+        // failure. Only an explicit service-not-found response or a successful
+        // print with `state = not running` and an exit code proves exit.
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        return is_launchd_print_not_found_detail(&detail, label, uid);
     }
     let text = String::from_utf8_lossy(&output.stdout);
     parse_launchctl_print_exit_status(&text).is_some()
 }
 
 #[cfg(target_os = "macos")]
-fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -1956,4 +2150,78 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn lifecycle_intent_real_worker_install_rollback_stop_before_any_mutation() {
+    use crate::service_manager::lifecycle_probe::{LifecycleIntent as I, LifecycleRequest as R};
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("h3-no-effects-{}", std::process::id()));
+    assert!(!root.exists());
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let instance = crate::instance::InstanceId::parse("intent-outer").unwrap();
+    let config = root.join("config");
+    let project = |r: R<'_>| {
+        r.project_at(
+            &root.join("home"),
+            &config,
+            &instance,
+            Path::new("/usr/bin/true"),
+            None,
+            &root.join("standalone-candidate"),
+        )
+    };
+    let stop = || Err("read-only probe finished".to_owned());
+    let worker = crate::updater::worker_before_mutation("valid-job-123", |r| {
+        assert!(matches!(r, R::Worker { .. }));
+        assert!(matches!(project(r), I::Unknown(_)));
+        stop()
+    });
+    assert_eq!(worker.unwrap_err(), "read-only probe finished");
+    let install = install_before_mutation(
+        false,
+        Locale::En,
+        HerdrReadinessPolicy::Required,
+        PostCommitSidecarPolicy::Required,
+        |r| {
+            assert!(matches!(r, R::DirectInstall { .. }));
+            assert!(matches!(project(r), I::FreshOnDisk { .. }));
+            stop()
+        },
+    );
+    assert_eq!(install.unwrap_err(), "read-only probe finished");
+    let rollback = rollback_before_mutation(|r| {
+        assert_eq!(r, R::DirectRollback);
+        assert!(matches!(project(r), I::Unknown(_)));
+        stop()
+    });
+    assert_eq!(rollback.unwrap_err(), "read-only probe finished");
+    assert!(
+        !config.exists(),
+        "metadata probes must not create directories or databases"
+    );
+    std::fs::remove_dir(root.join("home")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn lifecycle_public_resolved_payload_seam_stops_before_delegation() {
+    use service_manager::lifecycle_probe::LifecycleRequest as R;
+    let p = Path::new("/unresolved/deliberately-absent-payload");
+    let mut n = 0;
+    let err = payload_before_mutation(false, p, |r| {
+        n += 1;
+        assert_eq!(
+            r,
+            R::DirectInstall {
+                override_payload: Some(p)
+            }
+        );
+        Err("stop before GUI or lock".into())
+    })
+    .unwrap_err();
+    assert_eq!(err, "stop before GUI or lock");
+    assert_eq!(n, 1);
 }

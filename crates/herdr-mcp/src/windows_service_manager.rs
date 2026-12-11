@@ -1,7 +1,10 @@
 use crate::cli::ServiceCommand;
 use crate::config::Config;
+use crate::instance::InstanceId;
+use crate::link::handover::SplitLinkStopProof;
 use crate::migration_journal::{self, executor};
 use crate::paths::RuntimePaths;
+use crate::service_manager::{SERVICE_LAYOUT_ENV_KEY, ServiceLayout, ServiceMutationLease};
 use crate::single_host::{HostOwnerMode, MigrationStepKind};
 use crate::tcc_auth::unix_now_ms;
 use serde::{Deserialize, Serialize};
@@ -37,8 +40,12 @@ const PROCESS_RECORD_SCHEMA: u32 = 1;
 const PROCESS_RECORD_MAX_BYTES: u64 = 16 * 1024;
 const STARTUP_LOG_TAIL_BYTES: u64 = 8 * 1024;
 const HEALTH_BUDGET: Duration = Duration::from_secs(12);
+const LINK_READY_BUDGET: Duration = Duration::from_secs(15);
+const MAX_WINDOWS_BACKUP_BYTES: u64 = 2 * 1024 * 1024;
 const PROCESS_STOP_BUDGET_MS: u32 = 5_000;
 const HOST_KIND: &str = "host";
+const RUNTIME_KIND: &str = "runtime";
+const LINK_KIND: &str = "link";
 
 #[derive(Debug, Clone)]
 struct WindowsPaths {
@@ -66,6 +73,12 @@ struct WindowsMigrationSnapshot {
     link_record: Option<Vec<u8>>,
     link_enabled: Option<Vec<u8>>,
     startup_shortcut: Option<Vec<u8>>,
+    #[serde(default)]
+    runtime_control: Option<Vec<u8>>,
+    #[serde(default)]
+    runtime_status: Option<Vec<u8>>,
+    #[serde(default)]
+    enrolled_device: Option<String>,
 }
 
 impl WindowsPaths {
@@ -123,6 +136,186 @@ impl WindowsPaths {
             .parent()
             .unwrap()
             .join("windows-link-process.json")
+    }
+
+    fn legacy_runtime_log(&self) -> PathBuf {
+        self.current_dir
+            .parent()
+            .unwrap()
+            .join("windows-runtime-startup.log")
+    }
+
+    fn legacy_link_log(&self) -> PathBuf {
+        self.current_dir
+            .parent()
+            .unwrap()
+            .join("windows-link-startup.log")
+    }
+
+    fn runtime_control_path(&self) -> PathBuf {
+        self.config_dir.join("runtime-control.json")
+    }
+
+    fn runtime_status_path(&self) -> PathBuf {
+        self.config_dir.join("runtime-status.json")
+    }
+
+    fn instance_id(&self) -> Result<InstanceId, String> {
+        match self.instance_name.as_deref() {
+            None => Ok(InstanceId::default_instance()),
+            Some(name) => InstanceId::parse(name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LinkHealthObservation {
+    ready: bool,
+    state: Option<String>,
+    transport_state: Option<String>,
+    reason: Option<String>,
+}
+
+struct InstallContext<'a> {
+    paths: &'a WindowsPaths,
+    generation_binary: &'a Path,
+    generation_id: &'a str,
+    sha: &'a str,
+    previous_generation: Option<&'a str>,
+    previous_startup_shortcut: bool,
+    previous_run_value: Option<&'a str>,
+    previous_link_enabled: bool,
+    migration: Option<(
+        ServiceMutationLease,
+        WindowsMigrationSnapshot,
+        migration_journal::PersistedMigrationJournal,
+    )>,
+}
+
+trait WindowsLifecycleBoundary {
+    fn stop_managed_process(&mut self, path: &Path, kind: &str) -> Result<bool, String>;
+    fn managed_process_active(&mut self, path: &Path, kind: &str) -> Result<bool, String>;
+    fn spawn_managed_process(
+        &mut self,
+        paths: &WindowsPaths,
+        kind: &str,
+        args: &[&str],
+        record_path: &Path,
+        log_path: &Path,
+    ) -> Result<bool, String>;
+    fn health_once(&mut self, port: u16) -> bool;
+    fn link_required(&self, paths: &WindowsPaths) -> Result<bool, String>;
+    fn health_link_status(&mut self, port: u16) -> Result<LinkHealthObservation, String>;
+    fn health_budget(&self) -> Duration;
+    fn link_ready_budget(&self) -> Duration;
+    fn poll_interval(&self) -> Duration;
+    fn post_link_spawn_delay(&mut self);
+    fn activate_generation(
+        &mut self,
+        paths: &WindowsPaths,
+        generation_binary: &Path,
+        generation_id: &str,
+        expected_sha: &str,
+    ) -> Result<(), String>;
+    fn ensure_startup_shortcut(&mut self, paths: &WindowsPaths) -> Result<(), String>;
+    fn delete_run_value(&mut self, name: &str) -> Result<(), String>;
+    fn restore_run_value(&mut self, name: &str, value: Option<&str>) -> Result<(), String>;
+    fn reconcile_link(&mut self, paths: &WindowsPaths) -> Result<(), String>;
+    fn ensure_herdr_dependency(
+        &mut self,
+        paths: &WindowsPaths,
+        log_path: &Path,
+    ) -> Result<(), String>;
+}
+
+struct RealWindowsBoundary;
+
+impl WindowsLifecycleBoundary for RealWindowsBoundary {
+    fn stop_managed_process(&mut self, path: &Path, kind: &str) -> Result<bool, String> {
+        stop_managed_process(path, kind)
+    }
+
+    fn managed_process_active(&mut self, path: &Path, kind: &str) -> Result<bool, String> {
+        managed_process_active(path, kind)
+    }
+
+    fn spawn_managed_process(
+        &mut self,
+        paths: &WindowsPaths,
+        kind: &str,
+        args: &[&str],
+        record_path: &Path,
+        log_path: &Path,
+    ) -> Result<bool, String> {
+        start_managed_process(paths, kind, args, record_path, log_path)
+    }
+
+    fn health_once(&mut self, port: u16) -> bool {
+        health_once(port)
+    }
+
+    fn link_required(&self, paths: &WindowsPaths) -> Result<bool, String> {
+        enrolled_device_id(paths).map(|device| device.is_some())
+    }
+
+    fn health_link_status(&mut self, port: u16) -> Result<LinkHealthObservation, String> {
+        inspect_health_link(port)
+    }
+
+    fn health_budget(&self) -> Duration {
+        HEALTH_BUDGET
+    }
+
+    fn link_ready_budget(&self) -> Duration {
+        LINK_READY_BUDGET
+    }
+
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(250)
+    }
+
+    fn post_link_spawn_delay(&mut self) {
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    fn activate_generation(
+        &mut self,
+        paths: &WindowsPaths,
+        generation_binary: &Path,
+        generation_id: &str,
+        expected_sha: &str,
+    ) -> Result<(), String> {
+        activate_generation(paths, generation_binary, generation_id, expected_sha)
+    }
+
+    fn ensure_startup_shortcut(&mut self, paths: &WindowsPaths) -> Result<(), String> {
+        ensure_startup_shortcut(paths)
+    }
+
+    fn delete_run_value(&mut self, name: &str) -> Result<(), String> {
+        delete_run_value(name)
+    }
+
+    fn restore_run_value(&mut self, name: &str, value: Option<&str>) -> Result<(), String> {
+        restore_run_value(name, value)
+    }
+
+    fn reconcile_link(&mut self, _paths: &WindowsPaths) -> Result<(), String> {
+        reconcile_link()
+    }
+
+    fn ensure_herdr_dependency(
+        &mut self,
+        paths: &WindowsPaths,
+        log_path: &Path,
+    ) -> Result<(), String> {
+        if crate::runtime_adapter::resolve_process_backend_selection()?.backend
+            == crate::config::RuntimeBackend::Tui
+            && let Err(error) = ensure_herdr_dependency_running(paths)
+        {
+            record_herdr_dependency_warning_to(log_path, &error);
+        }
+        Ok(())
     }
 }
 
@@ -189,9 +382,13 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
         ServiceCommand::Uninstall => uninstall()?,
         ServiceCommand::Rollback => {
             return Err(
-                "Windows service rollback is not yet exposed as a public operation; failed installs restore the previous active generation transactionally"
+                "Windows service rollback is not yet exposed as a public operation; failed installs restore the previous active generation transactionally, and committed split-to-host migrations can be reversed with `herdr-mcp service rollback --restore-split`"
                     .to_owned(),
             );
+        }
+        ServiceCommand::RestoreSplit => {
+            let result = restore_split()?;
+            print_json(&result)?;
         }
         ServiceCommand::Guardian { .. } => {
             return Err("service guardian is a macOS launchd recovery primitive".to_owned());
@@ -240,6 +437,24 @@ pub fn doctor_runtime_token() -> Result<Option<String>, String> {
 
 pub fn runtime_token_for_link() -> Result<String, String> {
     runtime_token()
+}
+
+/// Read-only check of whether a legacy split `link run` process is alive.
+/// Returns `None` if the process record or OS handle cannot be verified.
+pub(crate) fn legacy_link_process_active(config_dir: &Path) -> Option<bool> {
+    let record_path = config_dir.join("runtime").join("windows-link-process.json");
+    match read_process_record(&record_path, LINK_KIND) {
+        Ok(None) => Some(false),
+        Ok(Some(record)) => process_record_active(&record).ok(),
+        Err(_) => None,
+    }
+}
+
+fn enrolled_device_id(paths: &WindowsPaths) -> Result<Option<String>, String> {
+    let instance = paths.instance_id()?;
+    let (config, _) =
+        Config::read_only_for_instance(&paths.config_dir.join("config.json"), &instance)?;
+    Ok(config.edge_device_id)
 }
 
 pub fn prepare_candidate_environment(port: u16) -> Result<(), String> {
@@ -393,87 +608,19 @@ fn install() -> Result<(), String> {
     }
     let previous_link_enabled = link_enabled(&paths)?;
     let migration = legacy_migration(&paths, &generation_id, previous_generation.as_deref())?;
-
-    if let Some((lease, _, journal)) = &migration {
-        executor::begin_step(
-            &paths.config_dir,
-            lease,
-            &journal.journal.migration_id,
-            MigrationStepKind::CutoverServices,
-            None,
-            unix_now_ms(),
-        )?;
-        stop_managed_process(&paths.legacy_link_process(), "link")?;
-        stop_managed_process(&paths.legacy_runtime_process(), "runtime")?;
-    } else {
-        stop_managed_process(&paths.host_process, HOST_KIND)?;
-    }
-    activate_generation(&paths, &generation_binary, &generation_id, &sha)?;
-
-    let activation = (|| -> Result<(), String> {
-        ensure_startup_shortcut(&paths)?;
-        if previous_run_value.is_some() {
-            delete_run_value(&paths.run_value_name)?;
-        }
-        start_runtime(&paths)?;
-        reconcile_link()?;
-        Ok(())
-    })();
-    if let Err(error) = activation {
-        stop_managed_process(&paths.host_process, HOST_KIND).ok();
-        if let Some((lease, snapshot, journal)) = &migration {
-            restore_windows_migration(&paths, snapshot)?;
-            let _ = executor::fail_step(
-                &paths.config_dir,
-                lease,
-                &journal.journal.migration_id,
-                MigrationStepKind::CutoverServices,
-                "pre-commit activation failed".to_owned(),
-                unix_now_ms(),
-            );
-        }
-        restore_generation(&paths, previous_generation.as_deref())?;
-        restore_startup_shortcut(&paths, previous_startup_shortcut)?;
-        restore_run_value(&paths.run_value_name, previous_run_value.as_deref())?;
-        set_link_enabled(&paths, previous_link_enabled)?;
-        if previous_generation.is_some() {
-            start_runtime(&paths)?;
-        } else {
-            remove_process_record(&paths.host_process).ok();
-        }
-        return Err(format!(
-            "Windows service install failed and the previous active generation was restored: {error}"
-        ));
-    }
-
-    if let Some((lease, _, journal)) = migration {
-        executor::complete_step(
-            &paths.config_dir,
-            &lease,
-            &journal.journal.migration_id,
-            MigrationStepKind::CutoverServices,
-            Some("Windows host owner activated".to_owned()),
-            unix_now_ms(),
-        )?;
-        executor::begin_step(
-            &paths.config_dir,
-            &lease,
-            &journal.journal.migration_id,
-            MigrationStepKind::VerifyPostCutover,
-            None,
-            unix_now_ms(),
-        )?;
-        executor::complete_step(
-            &paths.config_dir,
-            &lease,
-            &journal.journal.migration_id,
-            MigrationStepKind::VerifyPostCutover,
-            Some("single host owner verified".to_owned()),
-            unix_now_ms(),
-        )?;
-        remove_process_record(&paths.legacy_runtime_process())?;
-        remove_process_record(&paths.legacy_link_process())?;
-    }
+    let ctx = InstallContext {
+        paths: &paths,
+        generation_binary: &generation_binary,
+        generation_id: &generation_id,
+        sha: &sha,
+        previous_generation: previous_generation.as_deref(),
+        previous_startup_shortcut,
+        previous_run_value: previous_run_value.as_deref(),
+        previous_link_enabled,
+        migration,
+    };
+    let mut boundary = RealWindowsBoundary;
+    install_cutover_with(ctx, &mut boundary)?;
 
     print_json(&json!({
         "ok": true,
@@ -488,6 +635,270 @@ fn install() -> Result<(), String> {
         "runtime_token_printed": false,
         "user_cli": ensure_windows_user_cli(&paths)?,
     }))
+}
+
+fn install_cutover_with(
+    ctx: InstallContext<'_>,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    let paths = ctx.paths;
+    if let Some((lease, _, journal)) = &ctx.migration {
+        executor::begin_step(
+            &paths.config_dir,
+            lease,
+            &journal.journal.migration_id,
+            MigrationStepKind::CutoverServices,
+            None,
+            unix_now_ms(),
+        )?;
+    }
+
+    let activation = (|| -> Result<(), String> {
+        if let Some((lease, _, journal)) = &ctx.migration {
+            let captured_link_pid = read_process_record(&paths.legacy_link_process(), LINK_KIND)?
+                .map(|record| record.pid);
+            boundary.stop_managed_process(&paths.legacy_link_process(), LINK_KIND)?;
+            if boundary.managed_process_active(&paths.legacy_link_process(), LINK_KIND)?
+                || paths.legacy_link_process().exists()
+            {
+                return Err("old Windows Link process could not be proven absent".to_owned());
+            }
+            executor::record_split_link_stop_proof(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                SplitLinkStopProof {
+                    captured_pid: captured_link_pid,
+                    pid_exited: true,
+                },
+                unix_now_ms(),
+            )?;
+            boundary.stop_managed_process(&paths.legacy_runtime_process(), RUNTIME_KIND)?;
+        } else {
+            boundary.stop_managed_process(&paths.host_process, HOST_KIND)?;
+        }
+        boundary.activate_generation(paths, ctx.generation_binary, ctx.generation_id, ctx.sha)?;
+        boundary.ensure_startup_shortcut(paths)?;
+        if ctx.previous_run_value.is_some() {
+            boundary.delete_run_value(&paths.run_value_name)?;
+        }
+        start_runtime_with(paths, boundary)?;
+        boundary.reconcile_link(paths)?;
+        if let Some((lease, _, journal)) = &ctx.migration {
+            executor::complete_step(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                MigrationStepKind::CutoverServices,
+                Some("Windows host owner activated".to_owned()),
+                unix_now_ms(),
+            )?;
+            executor::begin_step(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                MigrationStepKind::VerifyPostCutover,
+                None,
+                unix_now_ms(),
+            )?;
+            verify_post_cutover_with(paths, boundary)?;
+            executor::complete_step(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                MigrationStepKind::VerifyPostCutover,
+                Some("single host owner and Link verified".to_owned()),
+                unix_now_ms(),
+            )?;
+        } else if boundary.link_required(paths)? {
+            verify_post_cutover_with(paths, boundary)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = activation {
+        let restore_result = if let Some((lease, snapshot, journal)) = &ctx.migration {
+            if migration_journal::inspect_resume_state(&paths.config_dir)
+                .journal
+                .is_some_and(|persisted| persisted.journal.cutover_committed)
+            {
+                Err("migration already committed; refusing automatic pre-commit restore".to_owned())
+            } else {
+                let _ = executor::begin_pre_commit_abort(
+                    &paths.config_dir,
+                    lease,
+                    &journal.journal.migration_id,
+                    "pre-commit activation failed".to_owned(),
+                    unix_now_ms(),
+                );
+                restore_legacy_topology(&ctx, snapshot, boundary).and_then(|()| {
+                    executor::complete_pre_commit_abort(
+                        &paths.config_dir,
+                        lease,
+                        &journal.journal.migration_id,
+                        "legacy Windows topology restored".to_owned(),
+                        unix_now_ms(),
+                    )
+                    .map(|_| ())
+                })
+            }
+        } else {
+            restore_single_host_topology(&ctx, boundary)
+        };
+        return match restore_result {
+            Ok(()) => Err(format!(
+                "Windows service install failed and the previous active generation was restored: {error}"
+            )),
+            Err(restore_error) => Err(format!(
+                "Windows service install failed ({error}); failed to restore previous active generation: {restore_error}"
+            )),
+        };
+    }
+
+    if ctx.migration.is_some() {
+        remove_process_record(&paths.legacy_runtime_process())?;
+        remove_process_record(&paths.legacy_link_process())?;
+    }
+    Ok(())
+}
+
+fn verify_post_cutover_with(
+    paths: &WindowsPaths,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    if !boundary.managed_process_active(&paths.host_process, HOST_KIND)? {
+        return Err("Windows single-host process is not active after cutover".to_owned());
+    }
+    if !boundary.health_once(paths.port) {
+        return Err(format!(
+            "Windows single-host /health check failed on 127.0.0.1:{}",
+            paths.port
+        ));
+    }
+    if boundary.managed_process_active(&paths.legacy_link_process(), LINK_KIND)?
+        || paths.legacy_link_process().exists()
+    {
+        return Err(
+            "legacy Windows Link process or record is still present after cutover".to_owned(),
+        );
+    }
+    if !boundary.link_required(paths)? {
+        return Ok(());
+    }
+    let deadline = Instant::now() + boundary.link_ready_budget();
+    loop {
+        if !boundary.managed_process_active(&paths.host_process, HOST_KIND)? {
+            return Err("Windows single-host process exited while waiting for Link".to_owned());
+        }
+        let observation = match boundary.health_link_status(paths.port) {
+            Ok(obs) if obs.ready => return Ok(()),
+            Ok(obs) => format!(
+                "state={}, transport_state={}, reason={}",
+                obs.state.as_deref().unwrap_or("unknown"),
+                obs.transport_state.as_deref().unwrap_or("unknown"),
+                obs.reason.as_deref().unwrap_or("none")
+            ),
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Windows single-host Link did not become ready on 127.0.0.1:{} ({observation})",
+                paths.port
+            ));
+        }
+        thread::sleep(boundary.poll_interval());
+    }
+}
+
+fn restore_legacy_topology(
+    ctx: &InstallContext<'_>,
+    snapshot: &WindowsMigrationSnapshot,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    let paths = ctx.paths;
+    boundary
+        .stop_managed_process(&paths.host_process, HOST_KIND)
+        .ok();
+    remove_process_record(&paths.host_process).ok();
+    restore_generation(paths, ctx.previous_generation)?;
+    restore_windows_migration(paths, snapshot)?;
+    boundary.restore_run_value(&paths.run_value_name, ctx.previous_run_value)?;
+    start_legacy_runtime_with(paths, boundary)?;
+    if snapshot.link_enabled.is_some() {
+        start_legacy_link_with(paths, boundary)?;
+    } else {
+        remove_process_record(&paths.legacy_link_process()).ok();
+    }
+    Ok(())
+}
+
+fn restore_single_host_topology(
+    ctx: &InstallContext<'_>,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    let paths = ctx.paths;
+    boundary
+        .stop_managed_process(&paths.host_process, HOST_KIND)
+        .ok();
+    restore_generation(paths, ctx.previous_generation)?;
+    restore_startup_shortcut(paths, ctx.previous_startup_shortcut)?;
+    boundary.restore_run_value(&paths.run_value_name, ctx.previous_run_value)?;
+    set_link_enabled(paths, ctx.previous_link_enabled)?;
+    if ctx.previous_generation.is_some() {
+        start_runtime_with(paths, boundary)?;
+    } else {
+        remove_process_record(&paths.host_process).ok();
+    }
+    Ok(())
+}
+
+fn start_legacy_runtime_with(
+    paths: &WindowsPaths,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    let port = paths.port.to_string();
+    let record_path = paths.legacy_runtime_process();
+    let log_path = paths.legacy_runtime_log();
+    let spawned = boundary.spawn_managed_process(
+        paths,
+        RUNTIME_KIND,
+        &["candidate", "--port", &port],
+        &record_path,
+        &log_path,
+    )?;
+    if let Err(error) =
+        wait_for_health_for_with(paths, &record_path, RUNTIME_KIND, &log_path, boundary)
+    {
+        if spawned {
+            boundary
+                .stop_managed_process(&record_path, RUNTIME_KIND)
+                .ok();
+        }
+        return Err(error);
+    }
+    boundary.ensure_herdr_dependency(paths, &log_path)?;
+    Ok(())
+}
+
+fn start_legacy_link_with(
+    paths: &WindowsPaths,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    if !boundary.health_once(paths.port) {
+        return Err("Windows Link activation requires a healthy local runtime".to_owned());
+    }
+    let record_path = paths.legacy_link_process();
+    let log_path = paths.legacy_link_log();
+    boundary.spawn_managed_process(paths, LINK_KIND, &["link", "run"], &record_path, &log_path)?;
+    boundary.post_link_spawn_delay();
+    if boundary.managed_process_active(&record_path, LINK_KIND)? {
+        Ok(())
+    } else {
+        remove_process_record(&record_path).ok();
+        Err(format!(
+            "Windows Link process exited during startup{}",
+            startup_log_diagnostic(&log_path)
+        ))
+    }
 }
 
 fn read_snapshot_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -508,7 +919,7 @@ fn legacy_migration(
     previous_generation: Option<&str>,
 ) -> Result<
     Option<(
-        crate::service_manager::ServiceMutationLease,
+        ServiceMutationLease,
         WindowsMigrationSnapshot,
         migration_journal::PersistedMigrationJournal,
     )>,
@@ -522,13 +933,16 @@ fn legacy_migration(
     if runtime.is_none() && link.is_none() {
         return Ok(None);
     }
-    let lease = crate::service_manager::ServiceMutationLease::acquire(&paths.config_dir)?;
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     let snapshot = WindowsMigrationSnapshot {
         current_generation: read_snapshot_file(&paths.current_generation)?,
         runtime_record: runtime,
         link_record: link,
         link_enabled: read_snapshot_file(&paths.link_enabled)?,
         startup_shortcut: read_snapshot_file(&paths.startup_shortcut)?,
+        runtime_control: read_snapshot_file(&paths.runtime_control_path())?,
+        runtime_status: read_snapshot_file(&paths.runtime_status_path())?,
+        enrolled_device: enrolled_device_id(paths)?,
     };
     let journal = executor::open_windows(
         &lease,
@@ -536,11 +950,24 @@ fn legacy_migration(
         previous_generation.to_owned(),
         HostOwnerMode::SeparateWindowsOwners,
     )?;
-    for step in [
-        MigrationStepKind::Inventory,
-        MigrationStepKind::StageGeneration,
-        MigrationStepKind::StageHostService,
-        MigrationStepKind::VerifyTccAuthorization,
+    let backup_digest = write_backup_snapshot(
+        &migration_journal::windows_backup_path(&paths.config_dir, &journal.journal.migration_id),
+        &snapshot,
+    )?;
+    for (step, detail) in [
+        (MigrationStepKind::Inventory, backup_digest),
+        (
+            MigrationStepKind::StageGeneration,
+            "not_applicable_on_windows".to_owned(),
+        ),
+        (
+            MigrationStepKind::StageHostService,
+            "not_applicable_on_windows".to_owned(),
+        ),
+        (
+            MigrationStepKind::VerifyTccAuthorization,
+            "not_applicable_on_windows".to_owned(),
+        ),
     ] {
         executor::begin_step(
             &paths.config_dir,
@@ -555,30 +982,297 @@ fn legacy_migration(
             &lease,
             &journal.journal.migration_id,
             step,
-            Some("not_applicable_on_windows".to_owned()),
+            Some(detail),
             unix_now_ms(),
         )?;
     }
     Ok(Some((lease, snapshot, journal)))
 }
 
+fn write_backup_snapshot(
+    path: &Path,
+    snapshot: &WindowsMigrationSnapshot,
+) -> Result<String, String> {
+    let bytes = serde_json::to_vec_pretty(snapshot)
+        .map_err(|error| format!("cannot encode Windows migration backup: {error}"))?;
+    if bytes.len() as u64 > MAX_WINDOWS_BACKUP_BYTES {
+        return Err("Windows migration backup exceeds the recovery size limit".to_owned());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create Windows migration backup dir: {error}"))?;
+    }
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = fs::remove_file(&temp);
+    fs::write(&temp, &bytes)
+        .map_err(|error| format!("cannot stage Windows migration backup: {error}"))?;
+    if path.exists() {
+        fs::remove_file(path)
+            .map_err(|error| format!("cannot replace Windows migration backup: {error}"))?;
+    }
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot persist Windows migration backup: {error}")
+    })?;
+    Ok(format!("sha256:{:x}", Sha256::digest(&bytes)))
+}
+
+fn read_backup_snapshot(
+    path: &Path,
+    journal: &crate::single_host::MigrationJournal,
+) -> Result<WindowsMigrationSnapshot, String> {
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "cannot inspect Windows migration backup {}: {error}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_WINDOWS_BACKUP_BYTES {
+        return Err(format!(
+            "Windows migration backup {} must be a bounded regular file",
+            path.display()
+        ));
+    }
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "cannot read Windows migration backup {}: {error}",
+            path.display()
+        )
+    })?;
+    if let Some(expected_digest) = journal
+        .steps
+        .iter()
+        .find(|step| step.step == MigrationStepKind::Inventory)
+        .and_then(|step| step.detail.as_deref())
+        .filter(|detail| detail.starts_with("sha256:"))
+    {
+        let actual_digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+        if actual_digest != expected_digest {
+            return Err("Windows migration backup checksum mismatch".to_owned());
+        }
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("cannot parse Windows migration backup: {error}"))
+}
+
+fn restore_split() -> Result<Value, String> {
+    let paths = WindowsPaths::discover()?;
+    let mut boundary = RealWindowsBoundary;
+    restore_split_with(&paths, &mut boundary)
+}
+
+fn restore_split_with(
+    paths: &WindowsPaths,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<Value, String> {
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+    if paths.legacy_runtime_process().exists() || paths.legacy_link_process().exists() {
+        return Err("reverse migration requires an installed Windows single host".to_owned());
+    }
+    let forward = executor::latest_windows_cutover(&paths.config_dir)?
+        .filter(|journal| journal.from_mode == HostOwnerMode::SeparateWindowsOwners)
+        .ok_or_else(|| "no committed Windows split-to-host migration to reverse".to_owned())?;
+    let snapshot = read_backup_snapshot(
+        &migration_journal::windows_backup_path(&paths.config_dir, &forward.migration_id),
+        &forward,
+    )?;
+    let enrolled = enrolled_device_id(paths)?;
+    if snapshot.enrolled_device != enrolled {
+        return Err(
+            "Windows enrollment changed since cutover; refusing to restore stale split topology"
+                .to_owned(),
+        );
+    }
+    let target_generation = forward.rollback.previous_generation.clone();
+    if !valid_generation_id(&target_generation) {
+        return Err("invalid previous generation in Windows migration journal".to_owned());
+    }
+    let target_binary = paths
+        .generations_dir
+        .join(&target_generation)
+        .join("herdr-mcp.exe");
+    file_sha256(&target_binary)?;
+
+    let current_gen = current_generation(paths)
+        .ok_or_else(|| "Windows runtime/current generation marker is missing".to_owned())?;
+    let current_snapshot = WindowsMigrationSnapshot {
+        current_generation: read_snapshot_file(&paths.current_generation)?,
+        runtime_record: None,
+        link_record: None,
+        link_enabled: read_snapshot_file(&paths.link_enabled)?,
+        startup_shortcut: read_snapshot_file(&paths.startup_shortcut)?,
+        runtime_control: read_snapshot_file(&paths.runtime_control_path())?,
+        runtime_status: read_snapshot_file(&paths.runtime_status_path())?,
+        enrolled_device: enrolled,
+    };
+
+    let reverse_journal = executor::open_windows(
+        &lease,
+        &target_generation,
+        current_gen.clone(),
+        HostOwnerMode::SingleHost,
+    )?;
+    let reverse_id = reverse_journal.journal.migration_id.clone();
+    for step in [
+        MigrationStepKind::Inventory,
+        MigrationStepKind::StageGeneration,
+        MigrationStepKind::StageHostService,
+        MigrationStepKind::VerifyTccAuthorization,
+    ] {
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &reverse_id,
+            step,
+            None,
+            unix_now_ms(),
+        )?;
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &reverse_id,
+            step,
+            Some("not_applicable_on_windows".to_owned()),
+            unix_now_ms(),
+        )?;
+    }
+    executor::begin_step(
+        &paths.config_dir,
+        &lease,
+        &reverse_id,
+        MigrationStepKind::CutoverServices,
+        None,
+        unix_now_ms(),
+    )?;
+
+    let reverse_result = (|| -> Result<(), String> {
+        boundary.stop_managed_process(&paths.host_process, HOST_KIND)?;
+        remove_process_record(&paths.host_process)?;
+        restore_generation(paths, Some(&target_generation))?;
+        restore_windows_migration(paths, &snapshot)?;
+        start_legacy_runtime_with(paths, boundary)?;
+        if snapshot.link_enabled.is_some() {
+            start_legacy_link_with(paths, boundary)?;
+        } else {
+            remove_process_record(&paths.legacy_link_process()).ok();
+        }
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &reverse_id,
+            MigrationStepKind::CutoverServices,
+            Some("legacy Windows split owners activated".to_owned()),
+            unix_now_ms(),
+        )?;
+        executor::begin_step(
+            &paths.config_dir,
+            &lease,
+            &reverse_id,
+            MigrationStepKind::VerifyPostCutover,
+            None,
+            unix_now_ms(),
+        )?;
+        if boundary.managed_process_active(&paths.host_process, HOST_KIND)?
+            || paths.host_process.exists()
+        {
+            return Err("Windows single-host process is still present after split restore".into());
+        }
+        if !boundary.managed_process_active(&paths.legacy_runtime_process(), RUNTIME_KIND)?
+            || !boundary.health_once(paths.port)
+        {
+            return Err("restored legacy Windows runtime is not healthy".into());
+        }
+        if snapshot.link_enabled.is_some()
+            && !boundary.managed_process_active(&paths.legacy_link_process(), LINK_KIND)?
+        {
+            return Err("restored legacy Windows Link process is not active".into());
+        }
+        executor::complete_step(
+            &paths.config_dir,
+            &lease,
+            &reverse_id,
+            MigrationStepKind::VerifyPostCutover,
+            Some("legacy Windows split topology verified".to_owned()),
+            unix_now_ms(),
+        )?;
+        Ok(())
+    })();
+
+    if let Err(error) = reverse_result {
+        let restore_single = if migration_journal::inspect_resume_state(&paths.config_dir)
+            .journal
+            .is_some_and(|persisted| persisted.journal.cutover_committed)
+        {
+            Err("reverse migration already committed".to_owned())
+        } else {
+            let _ = executor::begin_pre_commit_abort(
+                &paths.config_dir,
+                &lease,
+                &reverse_id,
+                "pre-commit split restore failed".to_owned(),
+                unix_now_ms(),
+            );
+            boundary
+                .stop_managed_process(&paths.legacy_link_process(), LINK_KIND)
+                .ok();
+            boundary
+                .stop_managed_process(&paths.legacy_runtime_process(), RUNTIME_KIND)
+                .ok();
+            remove_process_record(&paths.legacy_link_process()).ok();
+            remove_process_record(&paths.legacy_runtime_process()).ok();
+            restore_generation(paths, Some(&current_gen))
+                .and_then(|()| restore_windows_migration(paths, &current_snapshot))
+                .and_then(|()| start_runtime_with(paths, boundary))
+                .and_then(|()| {
+                    executor::complete_pre_commit_abort(
+                        &paths.config_dir,
+                        &lease,
+                        &reverse_id,
+                        "single-host Windows topology restored".to_owned(),
+                        unix_now_ms(),
+                    )
+                    .map(|_| ())
+                })
+        };
+        return match restore_single {
+            Ok(()) => Err(format!(
+                "Windows split restore failed and single-host topology was restored: {error}"
+            )),
+            Err(restore_error) => Err(format!(
+                "Windows split restore failed ({error}); failed to restore single-host topology: {restore_error}"
+            )),
+        };
+    }
+
+    Ok(json!({
+        "ok": true,
+        "action": "service_rollback_restore_split",
+        "implementation": IMPLEMENTATION,
+        "service_layout": "split_candidate_v1",
+        "restored_generation": target_generation,
+        "migration_id": reverse_id,
+    }))
+}
+
 fn restore_windows_migration(
     paths: &WindowsPaths,
     snapshot: &WindowsMigrationSnapshot,
 ) -> Result<(), String> {
-    stop_managed_process(&paths.host_process, HOST_KIND).ok();
     restore_artifact_bytes([
         (
             paths.current_generation.as_path(),
             &snapshot.current_generation,
         ),
-        (
-            paths.legacy_runtime_process().as_path(),
-            &snapshot.runtime_record,
-        ),
-        (paths.legacy_link_process().as_path(), &snapshot.link_record),
         (paths.link_enabled.as_path(), &snapshot.link_enabled),
         (paths.startup_shortcut.as_path(), &snapshot.startup_shortcut),
+        (
+            paths.runtime_control_path().as_path(),
+            &snapshot.runtime_control,
+        ),
+        (
+            paths.runtime_status_path().as_path(),
+            &snapshot.runtime_status,
+        ),
     ])
 }
 
@@ -589,6 +1283,15 @@ where
     for (path, contents) in artifacts {
         match contents {
             Some(bytes) => {
+                if let Ok(meta) = fs::symlink_metadata(path)
+                    && meta.is_file()
+                    && fs::read(path).is_ok_and(|existing| existing == *bytes)
+                {
+                    continue;
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
                 fs::write(path, bytes).map_err(|e| e.to_string())?;
             }
             None => {
@@ -664,17 +1367,33 @@ fn status_value() -> Result<Value, String> {
 }
 
 fn start_runtime(paths: &WindowsPaths) -> Result<(), String> {
+    let mut boundary = RealWindowsBoundary;
+    start_runtime_with(paths, &mut boundary)
+}
+
+fn start_runtime_with(
+    paths: &WindowsPaths,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
     let port = paths.port.to_string();
-    let spawned = start_managed_process(
+    let spawned = boundary.spawn_managed_process(
         paths,
         HOST_KIND,
         &["host", "run", "--port", &port],
         &paths.host_process,
         &paths.host_log,
     )?;
-    if let Err(error) = wait_for_health(paths) {
+    if let Err(error) = wait_for_health_for_with(
+        paths,
+        &paths.host_process,
+        HOST_KIND,
+        &paths.host_log,
+        boundary,
+    ) {
         if spawned {
-            stop_managed_process(&paths.host_process, HOST_KIND).ok();
+            boundary
+                .stop_managed_process(&paths.host_process, HOST_KIND)
+                .ok();
         }
         return Err(error);
     }
@@ -684,12 +1403,7 @@ fn start_runtime(paths: &WindowsPaths) -> Result<(), String> {
     // Windows login path automatically when `tui` is active and an installed
     // Herdr server is not running. EventCache remains responsible for
     // reconnecting after startup.
-    if crate::runtime_adapter::resolve_process_backend_selection()?.backend
-        == crate::config::RuntimeBackend::Tui
-        && let Err(error) = ensure_herdr_dependency_running(paths)
-    {
-        record_herdr_dependency_warning(paths, &error);
-    }
+    boundary.ensure_herdr_dependency(paths, &paths.host_log)?;
     Ok(())
 }
 
@@ -754,14 +1468,10 @@ fn herdr_dependency_reachable(paths: &WindowsPaths) -> bool {
         .is_ok()
 }
 
-fn record_herdr_dependency_warning(paths: &WindowsPaths, error: &str) {
+fn record_herdr_dependency_warning_to(log_path: &Path, error: &str) {
     let message = format!("warning: Herdr dependency startup did not complete: {error}");
     eprintln!("{message}");
-    if let Ok(mut log) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.host_log)
-    {
+    if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(log, "{message}");
     }
 }
@@ -807,6 +1517,11 @@ fn start_managed_process(
         .env("HERDR_RUNTIME_GENERATION", &generation);
     if let Some(instance) = paths.instance_name.as_deref() {
         command.env("HERDR_MCP_INSTANCE", instance);
+    }
+    if kind == HOST_KIND {
+        command.env(SERVICE_LAYOUT_ENV_KEY, ServiceLayout::SingleHostV1.as_str());
+    } else {
+        command.env_remove(SERVICE_LAYOUT_ENV_KEY);
     }
     let mut child = command
         .spawn()
@@ -1592,25 +2307,34 @@ fn current_account() -> Result<String, String> {
         .ok_or_else(|| "USERNAME is required for Windows service management".to_owned())
 }
 
-fn wait_for_health(paths: &WindowsPaths) -> Result<(), String> {
-    let deadline = Instant::now() + HEALTH_BUDGET;
-    while Instant::now() < deadline {
-        if health_once(paths.port) {
+fn wait_for_health_for_with(
+    paths: &WindowsPaths,
+    record_path: &Path,
+    kind: &str,
+    log_path: &Path,
+    boundary: &mut dyn WindowsLifecycleBoundary,
+) -> Result<(), String> {
+    let deadline = Instant::now() + boundary.health_budget();
+    loop {
+        if boundary.health_once(paths.port) {
             return Ok(());
         }
-        if !managed_process_active(&paths.host_process, HOST_KIND)? {
+        if !boundary.managed_process_active(record_path, kind)? {
             return Err(format!(
                 "Windows Herdr MCP runtime exited before becoming healthy on 127.0.0.1:{}{}",
                 paths.port,
-                startup_log_diagnostic(&paths.host_log)
+                startup_log_diagnostic(log_path)
             ));
         }
-        thread::sleep(Duration::from_millis(250));
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(boundary.poll_interval());
     }
     Err(format!(
         "Windows Herdr MCP runtime did not become healthy on 127.0.0.1:{}{}",
         paths.port,
-        startup_log_diagnostic(&paths.host_log)
+        startup_log_diagnostic(log_path)
     ))
 }
 
@@ -1661,17 +2385,35 @@ fn health_once(port: u16) -> bool {
 }
 
 fn health_link_ready(port: u16) -> bool {
-    reqwest::blocking::Client::builder()
+    inspect_health_link(port).is_ok_and(|obs| obs.ready)
+}
+
+fn inspect_health_link(port: u16) -> Result<LinkHealthObservation, String> {
+    let body = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .and_then(|client| client.get(format!("http://127.0.0.1:{port}/health")).send())
         .and_then(|response| response.error_for_status())
         .and_then(|response| response.json::<Value>())
-        .is_ok_and(|body| {
-            body.pointer("/single_host/subsystems/link/state")
-                .and_then(Value::as_str)
-                .is_some_and(|state| state == "ready")
-        })
+        .map_err(|error| format!("cannot inspect /health on 127.0.0.1:{port}: {error}"))?;
+    let state = body
+        .pointer("/single_host/subsystems/link/state")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let transport_state = body
+        .pointer("/single_host/subsystems/link/transport_state")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reason = body
+        .pointer("/single_host/subsystems/link/reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(LinkHealthObservation {
+        ready: state.as_deref() == Some("ready"),
+        state,
+        transport_state,
+        reason,
+    })
 }
 
 fn copy_verified(source: &Path, target: &Path, expected_sha: &str) -> Result<(), String> {
@@ -1841,5 +2583,976 @@ mod tests {
         assert_eq!(quote_windows_arg("two words"), "\"two words\"");
         assert_eq!(quote_windows_arg(""), "\"\"");
         assert_eq!(quote_windows_arg("a\\\"b"), "\"a\\\\\\\"b\"");
+    }
+
+    struct SpawnRecord {
+        binary_bytes: Vec<u8>,
+        kind: String,
+        args: Vec<String>,
+    }
+
+    struct FakeWindowsBoundary {
+        legacy_bytes: Vec<u8>,
+        new_bytes: Vec<u8>,
+        legacy_gen: String,
+        new_gen: String,
+        next_pid: u32,
+        active_records: std::collections::BTreeMap<PathBuf, ManagedProcessRecord>,
+        healthy_port: Option<u16>,
+        spawns: Vec<SpawnRecord>,
+        stops: Vec<(PathBuf, String)>,
+        fail_new_host_start: Option<String>,
+        fail_activate_for_generation: Option<(String, String)>,
+        fail_legacy_candidate_start: Option<String>,
+        fail_reconcile_link_after_control_write: Option<String>,
+        fail_link_ready: Option<String>,
+        config_dir: Option<PathBuf>,
+        legacy_supports_host: bool,
+    }
+
+    impl FakeWindowsBoundary {
+        fn new(legacy_gen: &str, new_gen: &str, legacy_bytes: &[u8], new_bytes: &[u8]) -> Self {
+            Self {
+                legacy_bytes: legacy_bytes.to_vec(),
+                new_bytes: new_bytes.to_vec(),
+                legacy_gen: legacy_gen.to_owned(),
+                new_gen: new_gen.to_owned(),
+                next_pid: 20_000,
+                active_records: std::collections::BTreeMap::new(),
+                healthy_port: None,
+                spawns: Vec::new(),
+                stops: Vec::new(),
+                fail_new_host_start: None,
+                fail_activate_for_generation: None,
+                fail_legacy_candidate_start: None,
+                fail_reconcile_link_after_control_write: None,
+                fail_link_ready: None,
+                config_dir: None,
+                legacy_supports_host: false,
+            }
+        }
+
+        fn seed_active(&mut self, record_path: &Path, record: &ManagedProcessRecord) {
+            write_process_record(record_path, record).unwrap();
+            self.active_records
+                .insert(record_path.to_path_buf(), record.clone());
+        }
+    }
+
+    impl WindowsLifecycleBoundary for FakeWindowsBoundary {
+        fn stop_managed_process(&mut self, path: &Path, kind: &str) -> Result<bool, String> {
+            self.stops.push((path.to_path_buf(), kind.to_owned()));
+            let was_active = self.active_records.remove(path).is_some();
+            remove_process_record(path)?;
+            if self.healthy_port.is_some() && matches!(kind, HOST_KIND | RUNTIME_KIND) {
+                self.healthy_port = None;
+            }
+            Ok(was_active)
+        }
+
+        fn managed_process_active(&mut self, path: &Path, kind: &str) -> Result<bool, String> {
+            let Some(disk) = read_process_record(path, kind)? else {
+                return Ok(false);
+            };
+            Ok(self.active_records.get(path) == Some(&disk))
+        }
+
+        fn spawn_managed_process(
+            &mut self,
+            paths: &WindowsPaths,
+            kind: &str,
+            args: &[&str],
+            record_path: &Path,
+            log_path: &Path,
+        ) -> Result<bool, String> {
+            let binary_bytes = fs::read(&paths.current_binary)
+                .map_err(|error| format!("cannot read current binary: {error}"))?;
+            self.spawns.push(SpawnRecord {
+                binary_bytes: binary_bytes.clone(),
+                kind: kind.to_owned(),
+                args: args.iter().map(|s| (*s).to_owned()).collect(),
+            });
+
+            if binary_bytes == self.new_bytes
+                && args.first().copied() == Some("host")
+                && let Some(err) = self.fail_new_host_start.clone()
+            {
+                return Err(err);
+            }
+
+            if binary_bytes == self.legacy_bytes
+                && args.first().copied() == Some("candidate")
+                && let Some(err) = self.fail_legacy_candidate_start.clone()
+            {
+                return Err(err);
+            }
+
+            // v1.4.1 has no `host` subcommand: it immediately exits non-zero.
+            if !self.legacy_supports_host
+                && binary_bytes == self.legacy_bytes
+                && args.first().copied() == Some("host")
+            {
+                if let Some(parent) = log_path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(log_path, b"error: unrecognized subcommand 'host'\n").unwrap();
+                let dead = ManagedProcessRecord {
+                    schema_version: PROCESS_RECORD_SCHEMA,
+                    kind: kind.to_owned(),
+                    pid: self.next_pid,
+                    creation_time_100ns: 1_000,
+                    generation: self.legacy_gen.clone(),
+                };
+                self.next_pid += 1;
+                write_process_record(record_path, &dead)?;
+                return Ok(true);
+            }
+
+            self.next_pid += 1;
+            let pid = self.next_pid;
+            let generation = current_generation(paths).unwrap_or_else(|| self.new_gen.clone());
+            let record = ManagedProcessRecord {
+                schema_version: PROCESS_RECORD_SCHEMA,
+                kind: kind.to_owned(),
+                pid,
+                creation_time_100ns: 9_000 + u64::from(pid),
+                generation,
+            };
+            write_process_record(record_path, &record)?;
+            self.active_records
+                .insert(record_path.to_path_buf(), record);
+
+            if (binary_bytes == self.legacy_bytes
+                && (args.first().copied() == Some("candidate")
+                    || (self.legacy_supports_host && args.first().copied() == Some("host"))))
+                || (binary_bytes == self.new_bytes && args.first().copied() == Some("host"))
+            {
+                self.healthy_port = Some(paths.port);
+            }
+            Ok(true)
+        }
+
+        fn health_once(&mut self, port: u16) -> bool {
+            self.healthy_port == Some(port)
+        }
+
+        fn link_required(&self, paths: &WindowsPaths) -> Result<bool, String> {
+            enrolled_device_id(paths).map(|device| device.is_some())
+        }
+
+        fn health_link_status(&mut self, _port: u16) -> Result<LinkHealthObservation, String> {
+            if let Some(reason) = &self.fail_link_ready {
+                return Ok(LinkHealthObservation {
+                    ready: false,
+                    state: Some("degraded".to_owned()),
+                    transport_state: Some("offline".to_owned()),
+                    reason: Some(reason.clone()),
+                });
+            }
+            if let Some(config_dir) = &self.config_dir {
+                let link_record_path = config_dir.join("runtime").join("windows-link-process.json");
+                let link_active = self.active_records.contains_key(&link_record_path);
+                let stop_proof = migration_journal::read_split_link_stop_proof(config_dir);
+                let require_stop_proof = !migration_journal::has_no_migration_journal(config_dir)
+                    || link_record_path.exists();
+                let probe = crate::link::handover::LegacyLinkHandoverProbe::with_probes(
+                    require_stop_proof,
+                    |_label| Some(false),
+                    Some(Box::new(move || Some(link_active))),
+                    stop_proof,
+                );
+                if let crate::link::handover::SplitToSingleHandover::Blocked(evidence) =
+                    probe.assess()
+                {
+                    return Ok(LinkHealthObservation {
+                        ready: false,
+                        state: Some("degraded".to_owned()),
+                        transport_state: Some("offline".to_owned()),
+                        reason: Some(format!(
+                            "{}:{}",
+                            crate::link::handover::HANDOVER_BLOCKED_REASON,
+                            evidence.join(",")
+                        )),
+                    });
+                }
+            }
+            Ok(LinkHealthObservation {
+                ready: true,
+                state: Some("ready".to_owned()),
+                transport_state: Some("online".to_owned()),
+                reason: None,
+            })
+        }
+
+        fn health_budget(&self) -> Duration {
+            Duration::from_millis(20)
+        }
+
+        fn link_ready_budget(&self) -> Duration {
+            Duration::from_millis(20)
+        }
+
+        fn poll_interval(&self) -> Duration {
+            Duration::from_millis(1)
+        }
+
+        fn post_link_spawn_delay(&mut self) {}
+
+        fn activate_generation(
+            &mut self,
+            paths: &WindowsPaths,
+            generation_binary: &Path,
+            generation_id: &str,
+            expected_sha: &str,
+        ) -> Result<(), String> {
+            if let Some((target_gen, err)) = &self.fail_activate_for_generation
+                && target_gen == generation_id
+            {
+                return Err(err.clone());
+            }
+            activate_generation(paths, generation_binary, generation_id, expected_sha)
+        }
+
+        fn ensure_startup_shortcut(&mut self, paths: &WindowsPaths) -> Result<(), String> {
+            ensure_startup_shortcut(paths)
+        }
+
+        fn delete_run_value(&mut self, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn restore_run_value(&mut self, _name: &str, _value: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn reconcile_link(&mut self, paths: &WindowsPaths) -> Result<(), String> {
+            if let Some(err) = self.fail_reconcile_link_after_control_write.clone() {
+                fs::write(
+                    paths.runtime_control_path(),
+                    format!("{{\"desired_active\":\"{}\"}}\n", self.new_gen),
+                )
+                .unwrap();
+                fs::write(
+                    paths.runtime_status_path(),
+                    format!("{{\"active_generation\":\"{}\"}}\n", self.new_gen),
+                )
+                .unwrap();
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        fn ensure_herdr_dependency(
+            &mut self,
+            _paths: &WindowsPaths,
+            _log_path: &Path,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct MigrationFixture {
+        root: PathBuf,
+        paths: WindowsPaths,
+        legacy_gen: String,
+        new_gen: String,
+        legacy_bytes: Vec<u8>,
+        new_bytes: Vec<u8>,
+        new_sha: String,
+        new_bin: PathBuf,
+        shortcut_bytes: Vec<u8>,
+        config_bytes: Vec<u8>,
+        state_db_bytes: Vec<u8>,
+    }
+
+    impl MigrationFixture {
+        fn new(name: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = env::temp_dir().join(format!(
+                "herdr-win-restore-{name}-{}-{unique}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let config_dir = root.join("config");
+            let runtime_root = config_dir.join("runtime");
+            let generations_dir = runtime_root.join("generations");
+            let current_dir = runtime_root.join("current");
+            let startup_dir = root.join("startup");
+            fs::create_dir_all(&generations_dir).unwrap();
+            fs::create_dir_all(&current_dir).unwrap();
+            fs::create_dir_all(&startup_dir).unwrap();
+
+            let legacy_bytes = b"fake-v1.4.1-exe".to_vec();
+            let new_bytes = b"fake-v1.5.0-exe".to_vec();
+            let legacy_sha = format!("{:x}", Sha256::digest(&legacy_bytes));
+            let new_sha = format!("{:x}", Sha256::digest(&new_bytes));
+            let legacy_gen = format!("rust-{}", &legacy_sha[..16]);
+            let new_gen = format!("rust-{}", &new_sha[..16]);
+
+            fs::create_dir_all(generations_dir.join(&legacy_gen)).unwrap();
+            fs::write(
+                generations_dir.join(&legacy_gen).join("herdr-mcp.exe"),
+                &legacy_bytes,
+            )
+            .unwrap();
+            fs::create_dir_all(generations_dir.join(&new_gen)).unwrap();
+            let new_bin = generations_dir.join(&new_gen).join("herdr-mcp.exe");
+            fs::write(&new_bin, &new_bytes).unwrap();
+
+            let current_binary = current_dir.join("herdr-mcp.exe");
+            let current_generation = current_dir.join("generation");
+            fs::write(&current_binary, &legacy_bytes).unwrap();
+            fs::write(&current_generation, format!("{legacy_gen}\n")).unwrap();
+
+            let config_bytes = b"{\"runtime\":{\"port\":18772}}\n".to_vec();
+            let state_db_bytes = b"SQLite format 3\0test-state".to_vec();
+            fs::write(config_dir.join("config.json"), &config_bytes).unwrap();
+            fs::write(config_dir.join("state.db"), &state_db_bytes).unwrap();
+
+            let paths = WindowsPaths {
+                home: root.join("home"),
+                config_dir: config_dir.clone(),
+                generations_dir,
+                current_dir: current_dir.clone(),
+                current_binary,
+                current_generation,
+                host_process: runtime_root.join("windows-host-process.json"),
+                host_log: runtime_root.join("windows-host-startup.log"),
+                link_enabled: runtime_root.join("windows-link-enabled"),
+                startup_shortcut: startup_dir.join("Herdr MCP Runtime.lnk"),
+                port: 18772,
+                herdr_socket: PathBuf::from(r"\\.\pipe\herdr-test"),
+                run_value_name: "Herdr MCP Runtime".to_owned(),
+                link_label: "Herdr MCP Link".to_owned(),
+                instance_name: None,
+            };
+
+            expected_startup_shortcut(&paths)
+                .save(&paths.startup_shortcut)
+                .unwrap();
+            let shortcut_bytes = fs::read(&paths.startup_shortcut).unwrap();
+
+            Self {
+                root,
+                paths,
+                legacy_gen,
+                new_gen,
+                legacy_bytes,
+                new_bytes,
+                new_sha,
+                new_bin,
+                shortcut_bytes,
+                config_bytes,
+                state_db_bytes,
+            }
+        }
+
+        fn seed_legacy_processes(&self, boundary: &mut FakeWindowsBoundary) {
+            boundary.seed_active(
+                &self.paths.legacy_runtime_process(),
+                &ManagedProcessRecord {
+                    schema_version: PROCESS_RECORD_SCHEMA,
+                    kind: RUNTIME_KIND.to_owned(),
+                    pid: 11_000,
+                    creation_time_100ns: 4_444,
+                    generation: self.legacy_gen.clone(),
+                },
+            );
+            boundary.seed_active(
+                &self.paths.legacy_link_process(),
+                &ManagedProcessRecord {
+                    schema_version: PROCESS_RECORD_SCHEMA,
+                    kind: LINK_KIND.to_owned(),
+                    pid: 10_972,
+                    creation_time_100ns: 3_333,
+                    generation: self.legacy_gen.clone(),
+                },
+            );
+        }
+
+        fn install_ctx<'a>(
+            &'a self,
+            migration: Option<(
+                crate::service_manager::ServiceMutationLease,
+                WindowsMigrationSnapshot,
+                migration_journal::PersistedMigrationJournal,
+            )>,
+        ) -> InstallContext<'a> {
+            InstallContext {
+                paths: &self.paths,
+                generation_binary: &self.new_bin,
+                generation_id: &self.new_gen,
+                sha: &self.new_sha,
+                previous_generation: Some(&self.legacy_gen),
+                previous_startup_shortcut: true,
+                previous_run_value: None,
+                previous_link_enabled: link_enabled(&self.paths).unwrap_or(false),
+                migration,
+            }
+        }
+    }
+
+    impl Drop for MigrationFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn legacy_migration_activation_failure_restores_and_restarts_legacy_topology() {
+        let fx = MigrationFixture::new("activate-fail");
+        set_link_enabled(&fx.paths, true).unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        fx.seed_legacy_processes(&mut boundary);
+        boundary.fail_new_host_start = Some("injected host activation failure".to_owned());
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        assert!(migration.is_some());
+
+        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+
+        assert!(
+            err.contains("injected host activation failure"),
+            "original error masked: {err}"
+        );
+        assert!(err.contains("restored"), "restore outcome missing: {err}");
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.legacy_bytes);
+        assert_eq!(
+            current_generation(&fx.paths).as_deref(),
+            Some(fx.legacy_gen.as_str())
+        );
+        assert_eq!(
+            fs::read(&fx.paths.startup_shortcut).unwrap(),
+            fx.shortcut_bytes
+        );
+
+        let port_str = fx.paths.port.to_string();
+        assert!(
+            boundary.spawns.iter().any(|spawn| {
+                spawn.binary_bytes == fx.legacy_bytes
+                    && spawn.kind == RUNTIME_KIND
+                    && spawn.args == ["candidate", "--port", port_str.as_str()]
+            }),
+            "restored exe must be spawned as legacy candidate"
+        );
+        assert!(
+            boundary.spawns.iter().any(|spawn| {
+                spawn.binary_bytes == fx.legacy_bytes
+                    && spawn.kind == LINK_KIND
+                    && spawn.args == ["link", "run"]
+            }),
+            "restored exe must be spawned as legacy link run"
+        );
+        assert!(
+            !boundary.spawns.iter().any(|spawn| {
+                spawn.binary_bytes == fx.legacy_bytes
+                    && spawn.args.first().map(String::as_str) == Some("host")
+            }),
+            "must never invoke `host` on restored 1.4.1 exe"
+        );
+        assert!(
+            boundary
+                .stops
+                .iter()
+                .any(|(path, kind)| path == &fx.paths.legacy_runtime_process()
+                    && kind == RUNTIME_KIND)
+        );
+
+        let runtime_rec = read_process_record(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+            .unwrap()
+            .expect("legacy runtime record should exist");
+        let link_rec = read_process_record(&fx.paths.legacy_link_process(), LINK_KIND)
+            .unwrap()
+            .expect("legacy link record should exist");
+        assert_ne!(runtime_rec.pid, 11_000);
+        assert_ne!(link_rec.pid, 10_972);
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+                .unwrap()
+        );
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_link_process(), LINK_KIND)
+                .unwrap()
+        );
+        assert!(!fx.paths.host_process.exists());
+        assert_eq!(
+            fs::read(fx.paths.config_dir.join("config.json")).unwrap(),
+            fx.config_bytes
+        );
+        assert_eq!(
+            fs::read(fx.paths.config_dir.join("state.db")).unwrap(),
+            fx.state_db_bytes
+        );
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::RolledBack
+        );
+
+        // Retry install must succeed after clean pre-commit rollback.
+        boundary.fail_new_host_start = None;
+        let retry_migration =
+            legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        assert!(retry_migration.is_some());
+        install_cutover_with(fx.install_ctx(retry_migration), &mut boundary).unwrap();
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::AlreadyCommitted
+        );
+    }
+
+    #[test]
+    fn legacy_migration_activation_failure_without_link_only_restarts_candidate() {
+        let fx = MigrationFixture::new("no-link");
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.seed_active(
+            &fx.paths.legacy_runtime_process(),
+            &ManagedProcessRecord {
+                schema_version: PROCESS_RECORD_SCHEMA,
+                kind: RUNTIME_KIND.to_owned(),
+                pid: 11_000,
+                creation_time_100ns: 4_444,
+                generation: fx.legacy_gen.clone(),
+            },
+        );
+        boundary.fail_new_host_start = Some("injected host activation failure".to_owned());
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+
+        assert!(err.contains("injected host activation failure"));
+        assert!(err.contains("restored"));
+        let port_str = fx.paths.port.to_string();
+        assert!(boundary.spawns.iter().any(|spawn| {
+            spawn.binary_bytes == fx.legacy_bytes
+                && spawn.kind == RUNTIME_KIND
+                && spawn.args == ["candidate", "--port", port_str.as_str()]
+        }));
+        assert!(
+            !boundary
+                .spawns
+                .iter()
+                .any(|spawn| spawn.kind == LINK_KIND && spawn.args == ["link", "run"])
+        );
+        assert!(!link_enabled(&fx.paths).unwrap());
+        assert!(!fx.paths.legacy_link_process().exists());
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_migration_activate_generation_failure_restores_legacy_topology() {
+        let fx = MigrationFixture::new("activate-gen-fail");
+        set_link_enabled(&fx.paths, true).unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        fx.seed_legacy_processes(&mut boundary);
+        boundary.fail_activate_for_generation = Some((
+            fx.new_gen.clone(),
+            "injected activate_generation failure".to_owned(),
+        ));
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+
+        assert!(err.contains("injected activate_generation failure"));
+        assert!(err.contains("restored"));
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.legacy_bytes);
+        assert_eq!(
+            current_generation(&fx.paths).as_deref(),
+            Some(fx.legacy_gen.as_str())
+        );
+        assert_eq!(
+            fs::read(&fx.paths.startup_shortcut).unwrap(),
+            fx.shortcut_bytes
+        );
+
+        let runtime_rec = read_process_record(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+            .unwrap()
+            .unwrap();
+        let link_rec = read_process_record(&fx.paths.legacy_link_process(), LINK_KIND)
+            .unwrap()
+            .unwrap();
+        assert_ne!(runtime_rec.pid, 11_000);
+        assert_ne!(link_rec.pid, 10_972);
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+                .unwrap()
+        );
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_link_process(), LINK_KIND)
+                .unwrap()
+        );
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::RolledBack
+        );
+    }
+
+    #[test]
+    fn legacy_migration_reconcile_link_failure_restores_runtime_control_and_legacy_topology() {
+        let fx = MigrationFixture::new("reconcile-fail");
+        set_link_enabled(&fx.paths, true).unwrap();
+        let orig_control = format!("{{\"desired_active\":\"{}\"}}\n", fx.legacy_gen).into_bytes();
+        let orig_status = format!("{{\"active_generation\":\"{}\"}}\n", fx.legacy_gen).into_bytes();
+        fs::write(fx.paths.runtime_control_path(), &orig_control).unwrap();
+        fs::write(fx.paths.runtime_status_path(), &orig_status).unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        fx.seed_legacy_processes(&mut boundary);
+        boundary.fail_reconcile_link_after_control_write =
+            Some("injected reconcile_link failure".to_owned());
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+
+        assert!(err.contains("injected reconcile_link failure"));
+        assert!(err.contains("restored"));
+        assert!(!fx.paths.host_process.exists());
+        assert_eq!(
+            fs::read(fx.paths.runtime_control_path()).unwrap(),
+            orig_control
+        );
+        assert_eq!(
+            fs::read(fx.paths.runtime_status_path()).unwrap(),
+            orig_status
+        );
+        assert_eq!(
+            fs::read(fx.paths.config_dir.join("config.json")).unwrap(),
+            fx.config_bytes
+        );
+        assert_eq!(
+            fs::read(fx.paths.config_dir.join("state.db")).unwrap(),
+            fx.state_db_bytes
+        );
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+                .unwrap()
+        );
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_link_process(), LINK_KIND)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_migration_restore_failure_surfaces_both_original_and_restore_errors() {
+        let fx = MigrationFixture::new("restore-fail");
+        set_link_enabled(&fx.paths, true).unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        fx.seed_legacy_processes(&mut boundary);
+        boundary.fail_new_host_start = Some("injected host activation failure".to_owned());
+        boundary.fail_legacy_candidate_start =
+            Some("injected legacy candidate restart failure".to_owned());
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+
+        assert!(err.contains("injected host activation failure"));
+        assert!(err.contains("injected legacy candidate restart failure"));
+        assert!(err.contains("failed to restore previous active generation"));
+        assert!(matches!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::Blocked {
+                reason: "migration_rollback_interrupted",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn single_host_upgrade_failure_keeps_single_host_restore_path() {
+        let fx = MigrationFixture::new("single-host-restore");
+        set_link_enabled(&fx.paths, true).unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        boundary.seed_active(
+            &fx.paths.host_process,
+            &ManagedProcessRecord {
+                schema_version: PROCESS_RECORD_SCHEMA,
+                kind: HOST_KIND.to_owned(),
+                pid: 12_000,
+                creation_time_100ns: 5_555,
+                generation: fx.legacy_gen.clone(),
+            },
+        );
+        boundary.fail_new_host_start = Some("injected single-host upgrade failure".to_owned());
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        assert!(migration.is_none());
+
+        let err = install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap_err();
+
+        assert!(err.contains("injected single-host upgrade failure"));
+        assert!(err.contains("restored"));
+        let port_str = fx.paths.port.to_string();
+        assert!(boundary.spawns.iter().any(|spawn| {
+            spawn.binary_bytes == fx.legacy_bytes
+                && spawn.kind == HOST_KIND
+                && spawn.args == ["host", "run", "--port", port_str.as_str()]
+        }));
+        assert!(
+            !boundary
+                .spawns
+                .iter()
+                .any(|spawn| matches!(spawn.kind.as_str(), RUNTIME_KIND | LINK_KIND))
+        );
+        assert!(!fx.paths.legacy_runtime_process().exists());
+        assert!(!fx.paths.legacy_link_process().exists());
+        let host_rec = read_process_record(&fx.paths.host_process, HOST_KIND)
+            .unwrap()
+            .expect("host process record should be restored");
+        assert_ne!(host_rec.pid, 12_000);
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.host_process, HOST_KIND)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_migration_success_records_split_link_stop_proof_and_admits_host_link() {
+        let fx = MigrationFixture::new("proof-success");
+        set_link_enabled(&fx.paths, true).unwrap();
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.config_dir = Some(fx.paths.config_dir.clone());
+        fx.seed_legacy_processes(&mut boundary);
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        assert!(migration.is_some());
+        install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap();
+
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::AlreadyCommitted
+        );
+        let proof = migration_journal::read_split_link_stop_proof(&fx.paths.config_dir)
+            .expect("split_link_stop_proof must be recorded in committed journal");
+        assert_eq!(proof.captured_pid, Some(10_972));
+        assert!(proof.pid_exited);
+        assert!(!fx.paths.legacy_link_process().exists());
+        assert!(!fx.paths.legacy_runtime_process().exists());
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.host_process, HOST_KIND)
+                .unwrap()
+        );
+
+        let probe = crate::link::handover::LegacyLinkHandoverProbe::with_probes(
+            true,
+            |_label| Some(false),
+            Some(Box::new(|| Some(false))),
+            Some(proof),
+        );
+        assert_eq!(
+            probe.assess(),
+            crate::link::handover::SplitToSingleHandover::Clear
+        );
+    }
+
+    #[test]
+    fn legacy_migration_post_cutover_link_failure_rolls_back_to_legacy_topology() {
+        let fx = MigrationFixture::new("link-verify-fail");
+        set_link_enabled(&fx.paths, true).unwrap();
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.config_dir = Some(fx.paths.config_dir.clone());
+        boundary.fail_link_ready =
+            Some("stale_external_link_owner:split_link_stop_proof_missing".to_owned());
+        fx.seed_legacy_processes(&mut boundary);
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+
+        assert!(err.contains("Windows single-host Link did not become ready"));
+        assert!(err.contains("restored"));
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::RolledBack
+        );
+        assert!(migration_journal::read_split_link_stop_proof(&fx.paths.config_dir).is_none());
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.legacy_bytes);
+        assert_eq!(
+            current_generation(&fx.paths).as_deref(),
+            Some(fx.legacy_gen.as_str())
+        );
+        assert!(!fx.paths.host_process.exists());
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+                .unwrap()
+        );
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_link_process(), LINK_KIND)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn committed_migration_restore_split_and_manual_rollback_allow_reinstall_without_manual_cleanup()
+     {
+        let fx = MigrationFixture::new("restore-split");
+        set_link_enabled(&fx.paths, true).unwrap();
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.config_dir = Some(fx.paths.config_dir.clone());
+        fx.seed_legacy_processes(&mut boundary);
+
+        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap();
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::AlreadyCommitted
+        );
+
+        // Sleep briefly so reverse commit timestamp strictly follows forward commit.
+        thread::sleep(Duration::from_millis(2));
+        let restore_result = restore_split_with(&fx.paths, &mut boundary).unwrap();
+        assert_eq!(restore_result["ok"], true);
+        assert_eq!(restore_result["service_layout"], "split_candidate_v1");
+        assert_eq!(restore_result["restored_generation"], fx.legacy_gen);
+        assert!(!fx.paths.host_process.exists());
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_runtime_process(), RUNTIME_KIND)
+                .unwrap()
+        );
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.legacy_link_process(), LINK_KIND)
+                .unwrap()
+        );
+        assert!(migration_journal::read_split_link_stop_proof(&fx.paths.config_dir).is_none());
+
+        // Reinstall 1.5 without touching migration/ directory.
+        thread::sleep(Duration::from_millis(2));
+        let retry = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        assert!(retry.is_some());
+        install_cutover_with(fx.install_ctx(retry), &mut boundary).unwrap();
+        assert!(migration_journal::read_split_link_stop_proof(&fx.paths.config_dir).is_some());
+
+        // Simulate manual T3 §4.6 rollback (leaving committed forward journal on disk)
+        // followed by 1.5 reinstall without manual journal cleanup.
+        boundary
+            .stop_managed_process(&fx.paths.host_process, HOST_KIND)
+            .unwrap();
+        restore_generation(&fx.paths, Some(&fx.legacy_gen)).unwrap();
+        fx.seed_legacy_processes(&mut boundary);
+        let manual_retry = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        assert!(manual_retry.is_some());
+        install_cutover_with(fx.install_ctx(manual_retry), &mut boundary).unwrap();
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.host_process, HOST_KIND)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn windows_fresh_install_without_journal_admits_link_and_blocks_live_legacy_link() {
+        let fx = MigrationFixture::new("fresh-no-journal");
+        // Clear legacy generation & processes to simulate a clean fresh Windows install.
+        let _ = fs::remove_file(&fx.paths.current_binary);
+        let _ = fs::remove_file(&fx.paths.current_generation);
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.config_dir = Some(fx.paths.config_dir.clone());
+        assert!(migration_journal::has_no_migration_journal(
+            &fx.paths.config_dir
+        ));
+        assert!(
+            legacy_migration(&fx.paths, &fx.new_gen, None)
+                .unwrap()
+                .is_none()
+        );
+
+        let fresh_ctx = InstallContext {
+            paths: &fx.paths,
+            generation_binary: &fx.new_bin,
+            generation_id: &fx.new_gen,
+            sha: &fx.new_sha,
+            previous_generation: None,
+            previous_startup_shortcut: false,
+            previous_run_value: None,
+            previous_link_enabled: false,
+            migration: None,
+        };
+        install_cutover_with(fresh_ctx, &mut boundary).unwrap();
+        assert!(
+            boundary
+                .managed_process_active(&fx.paths.host_process, HOST_KIND)
+                .unwrap()
+        );
+
+        let clean_probe = crate::link::handover::LegacyLinkHandoverProbe::with_probes(
+            false,
+            |_label| Some(false),
+            Some(Box::new(|| Some(false))),
+            None,
+        );
+        assert_eq!(
+            clean_probe.assess(),
+            crate::link::handover::SplitToSingleHandover::Clear
+        );
+
+        // If a real legacy split Link process is running, handover still blocks dual ownership.
+        let live_legacy_probe = crate::link::handover::LegacyLinkHandoverProbe::with_probes(
+            false,
+            |_label| Some(false),
+            Some(Box::new(|| Some(true))),
+            None,
+        );
+        assert_eq!(
+            live_legacy_probe.assess(),
+            crate::link::handover::SplitToSingleHandover::Blocked(vec![
+                "windows_legacy_link:process_active".to_owned()
+            ])
+        );
     }
 }

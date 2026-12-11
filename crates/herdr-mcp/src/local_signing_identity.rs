@@ -4,6 +4,10 @@
 //! but never returned or persisted. Persisted state contains only the
 //! certificate fingerprint, designated requirement, and expiry.
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub(crate) mod app_bundle;
+
 #[cfg(any(target_os = "macos", test))]
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +40,7 @@ pub(crate) fn identity_continuity(
 
 #[cfg(any(target_os = "macos", test))]
 impl SignedIdentity {
-    fn validated_requirement(&self) -> Option<&str> {
+    pub(super) fn validated_requirement(&self) -> Option<&str> {
         let (_, fingerprint) = parse_requirement(&self.designated_requirement)?;
         (fingerprint.eq_ignore_ascii_case(&self.certificate_fingerprint)
             && self.expires_at > crate::tcc_auth::unix_now_ms() / 1000)
@@ -81,7 +85,7 @@ pub(crate) mod macos {
     use crate::child_process::run_bounded_output;
     use crate::macos_privacy::STABLE_CODE_IDENTIFIER;
     use sha1::{Digest, Sha1};
-    use std::ffi::{CStr, CString, OsStr};
+    use std::ffi::{CStr, CString, OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -93,7 +97,11 @@ pub(crate) mod macos {
 
     const OPENSSL: &str = "/usr/bin/openssl";
     const SECURITY: &str = "/usr/bin/security";
-    const CODESIGN: &str = "/usr/bin/codesign";
+    pub(super) const CODESIGN: &str = "/usr/bin/codesign";
+    #[cfg(test)]
+    pub(super) const MISSING: &str =
+        "local signing identity is missing or not trusted for code signing";
+    #[cfg(not(test))]
     const MISSING: &str = "local signing identity is missing or not trusted for code signing";
 
     pub(crate) struct LocalSigner<'a> {
@@ -101,14 +109,12 @@ pub(crate) mod macos {
         pub identity: &'a SignedIdentity,
     }
 
-    pub(crate) fn resign_staged_generation(
+    pub(crate) fn load_local_signing_config(
         config_dir: &Path,
-        path: &Path,
-        stage: impl FnOnce() -> Result<(), String>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<(PathBuf, SignedIdentity)>, String> {
         let state = config_dir.join("local-signing-identity.json");
         let metadata = match std::fs::symlink_metadata(&state) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             other => other.map_err(|error| error.to_string())?,
         };
         if !metadata.is_file() || metadata.len() > 16 * 1024 {
@@ -123,6 +129,17 @@ pub(crate) mod macos {
             PathBuf::from(std::env::var_os("HOME").ok_or("cannot determine signing user's home")?)
                 .join("Library/Keychains/login.keychain-db")
         };
+        Ok(Some((keychain, identity)))
+    }
+
+    pub(crate) fn resign_staged_generation(
+        config_dir: &Path,
+        path: &Path,
+        stage: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some((keychain, identity)) = load_local_signing_config(config_dir)? else {
+            return Ok(false);
+        };
         stage()?;
         LocalSigner {
             keychain: &keychain,
@@ -132,23 +149,55 @@ pub(crate) mod macos {
         Ok(true)
     }
 
+    pub(crate) fn resign_staged_app_bundle(
+        config_dir: &Path,
+        bundle_dir: &Path,
+        stage: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<app_bundle::VerifiedAppBundle>, String> {
+        let Some((keychain, identity)) = load_local_signing_config(config_dir)? else {
+            return Ok(None);
+        };
+        stage()?;
+        let verified = LocalSigner {
+            keychain: &keychain,
+            identity: &identity,
+        }
+        .sign_app_bundle(bundle_dir)?;
+        Ok(Some(verified))
+    }
+
+    pub(super) fn codesign_sign_args(
+        keychain: &Path,
+        identity: &SignedIdentity,
+        target: &Path,
+    ) -> Vec<OsString> {
+        vec![
+            OsString::from("--force"),
+            OsString::from("--timestamp=none"),
+            OsString::from("--keychain"),
+            keychain.as_os_str().to_owned(),
+            OsString::from("--sign"),
+            OsString::from(&identity.certificate_fingerprint),
+            OsString::from("--identifier"),
+            OsString::from(STABLE_CODE_IDENTIFIER),
+            OsString::from(format!(
+                "-r=designated => {}",
+                identity.designated_requirement
+            )),
+            target.as_os_str().to_owned(),
+        ]
+    }
+
     impl LocalSigner<'_> {
         pub(crate) fn sign_generation(&self, path: &Path) -> Result<SignedIdentity, String> {
             self.find_identity()?;
             let path = path.canonicalize().map_err(|error| error.to_string())?;
             let requirement = &self.identity.designated_requirement;
-            run(Command::new(CODESIGN)
-                .args(["--force", "--timestamp=none", "--keychain"])
-                .arg(self.keychain)
-                .args([
-                    "--sign",
-                    &self.identity.certificate_fingerprint,
-                    "--identifier",
-                    STABLE_CODE_IDENTIFIER,
-                    "--requirements",
-                ])
-                .arg(format!("designated => {requirement}"))
-                .arg(&path))?;
+            run(Command::new(CODESIGN).args(codesign_sign_args(
+                self.keychain,
+                self.identity,
+                &path,
+            )))?;
             verify_requirement(&path, requirement)?;
             let displayed = run(Command::new(CODESIGN).args(["-d", "-r-"]).arg(&path))?;
             let embedded = displayed
@@ -160,6 +209,30 @@ pub(crate) mod macos {
                 );
             }
             Ok(self.identity.clone())
+        }
+
+        pub(crate) fn sign_app_bundle(
+            &self,
+            bundle_dir: &Path,
+        ) -> Result<app_bundle::VerifiedAppBundle, String> {
+            self.find_identity()?;
+            let exec_path = app_bundle::validate_app_bundle_layout(bundle_dir)?;
+            let architectures = app_bundle::inspect_macho_architectures(&exec_path)?;
+            let host_arch = app_bundle::host_macho_arch();
+            if !architectures.iter().any(|arch| arch == host_arch) {
+                return Err(format!(
+                    "app bundle executable does not include host architecture {host_arch}: {architectures:?}"
+                ));
+            }
+            let canonical_bundle = bundle_dir
+                .canonicalize()
+                .map_err(|error| format!("cannot canonicalize app bundle: {error}"))?;
+            run(Command::new(CODESIGN).args(codesign_sign_args(
+                self.keychain,
+                self.identity,
+                &canonical_bundle,
+            )))?;
+            app_bundle::verify_app_bundle(&canonical_bundle, self.identity, None, None)
         }
 
         pub(crate) fn find_identity(&self) -> Result<(), String> {
@@ -307,7 +380,7 @@ pub(crate) mod macos {
         })
     }
 
-    fn run(command: &mut Command) -> Result<String, String> {
+    pub(super) fn run(command: &mut Command) -> Result<String, String> {
         let tool = command.get_program().to_string_lossy().into_owned();
         let output = run_bounded_output(command, Duration::from_secs(15), 512 * 1024)
             .map_err(|error| format!("{tool}: {error}"))?
@@ -324,10 +397,13 @@ pub(crate) mod macos {
         ))
     }
 
+    #[cfg(test)]
+    pub(super) struct TempMaterial(pub(super) PathBuf);
+    #[cfg(not(test))]
     struct TempMaterial(PathBuf);
 
     impl TempMaterial {
-        fn new() -> Result<Self, String> {
+        pub(super) fn new() -> Result<Self, String> {
             let template = std::env::temp_dir().join("herdr-sign.XXXXXX");
             let mut bytes = CString::new(template.as_os_str().as_bytes())
                 .map_err(|error| error.to_string())?

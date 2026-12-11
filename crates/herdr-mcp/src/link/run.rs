@@ -40,11 +40,16 @@ const SERVER_PLIST_REL: &str = "Library/LaunchAgents/dev.herdr-mcp.server.plist"
 
 /// CLI entry: load config and run the staged daemon in the foreground.
 pub fn run() -> Result<ExitCode, String> {
+    #[cfg(target_os = "macos")]
+    precheck_bridge_admission_from_env(&env_map_from_process())?;
     let config = load_link_run_config().map_err(|error| error.to_string())?;
     let lock_dir = config
         .runtime_control_path
         .parent()
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(target_os = "macos")]
+    crate::updater::precheck_bridge_admission_for_link_start(&[lock_dir])
+        .map_err(|error| format!("herdr-mcp link run: {error}"))?;
     let _owner_lock = match super::ownership::LinkOwnerLock::try_acquire(
         lock_dir,
         "link_run",
@@ -91,6 +96,33 @@ pub fn run() -> Result<ExitCode, String> {
         .block_on(run_link_daemon(config))
         .map_err(|error| format!("herdr-mcp link run: {error}"))?;
     Ok(ExitCode::from(code as u8))
+}
+
+#[cfg(target_os = "macos")]
+fn precheck_bridge_admission_from_env(env_map: &HashMap<String, String>) -> Result<(), String> {
+    let mut dirs = Vec::<PathBuf>::new();
+    if let Ok(instance) = resolve_link_instance(env_map)
+        && let Some(dir) = instance_config_dir(env_map, &instance)
+    {
+        dirs.push(dir);
+    } else if let Some(dir) = optional_trimmed(env_map, "HERDR_MCP_CONFIG_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Some(dir) = optional_trimmed(env_map, "HERDR_MCP_STATE_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Some(dir) = optional_trimmed(env_map, "HERDR_RUNTIME_CONTROL_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Some(control_path) = optional_trimmed(env_map, "HERDR_RUNTIME_CONTROL_PATH")
+        && let Some(parent) = Path::new(&control_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    crate::updater::precheck_bridge_admission_for_link_start(&dir_refs)
+        .map_err(|error| format!("herdr-mcp link run: {error}"))
 }
 
 fn should_defer_contract_probe_to_hello(

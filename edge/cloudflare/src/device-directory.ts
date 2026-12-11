@@ -857,3 +857,37 @@ export async function listPublicDevices(
     } satisfies PublicDeviceSummary;
   }));
 }
+
+export interface ConsumeUpgradeBridgeInput {
+  device_id: string;
+  attempt_id: string;
+  instance: string;
+  epoch: number;
+  pair_digest: string;
+  phase?: "consume" | "complete";
+}
+
+export type ConsumeUpgradeBridgeResult = {
+  status: number;
+  body: Record<string, unknown>;
+};
+
+export async function consumeDeviceUpgradeBridge(
+  registry: FetchStub,
+  input: ConsumeUpgradeBridgeInput,
+): Promise<ConsumeUpgradeBridgeResult> {
+  try {
+    const response = await registry.fetch(new Request("https://registry.internal/internal/devices/upgrade-bridge/consume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }));
+    const body: unknown = await response.json();
+    if (!isRecord(body)) {
+      return { status: 503, body: { ok: false, code: "invalid_registry_response" } };
+    }
+    return { status: response.status, body };
+  } catch {
+    return { status: 503, body: { ok: false, code: "device_registry_unavailable" } };
+  }
+}

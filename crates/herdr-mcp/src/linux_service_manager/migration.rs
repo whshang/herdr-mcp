@@ -53,10 +53,11 @@ pub(super) fn read_artifact(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 impl Snapshot {
-    fn capture(
+    fn capture_with(
         paths: &LinuxPaths,
         backend: LinuxBackend,
         enrolled_device: Option<String>,
+        ops: &dyn LinuxServiceOps,
     ) -> Result<Self, String> {
         let current = match fs::read_link(&paths.current_link) {
             Ok(target) => Some(normalize_owned_current_target(
@@ -92,7 +93,7 @@ impl Snapshot {
                         3,
                         format!(
                             "ExecStart={binary} {} --port {}",
-                            service_shape(installed_layout(paths)?).0,
+                            service_shape(installed_layout(paths)?)?.0,
                             paths.port
                         ),
                     ),
@@ -109,15 +110,15 @@ impl Snapshot {
                         );
                     }
                 }
-                (unit_owner(paths, false)?, unit_owner(paths, true)?)
+                (ops.unit_owner(paths, false)?, ops.unit_owner(paths, true)?)
             }
             LinuxBackend::DetachedProcess => {
                 if files[3].is_some() || files[4].is_some() {
                     return Err("Linux detached install has systemd unit files".into());
                 }
                 (
-                    (owner_pid(paths, backend, false)?, false),
-                    (owner_pid(paths, backend, true)?, false),
+                    (ops.owner_pid(paths, backend, false)?, false),
+                    (ops.owner_pid(paths, backend, true)?, false),
                 )
             }
         };
@@ -142,10 +143,11 @@ impl Snapshot {
         self.current.as_ref()?.file_name()?.to_str()
     }
 
-    fn restore(
+    fn restore_with(
         &self,
         paths: &LinuxPaths,
         backend: LinuxBackend,
+        ops: &dyn LinuxServiceOps,
         verify: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         if self.files.len() != artifact_paths(paths).len() {
@@ -162,15 +164,15 @@ impl Snapshot {
                 );
             }
         }
-        stop_owner(paths, backend, true)?;
-        stop_owner(paths, backend, false)?;
+        ops.stop_owner(paths, backend, true)?;
+        ops.stop_owner(paths, backend, false)?;
         if backend == LinuxBackend::SystemdUser {
             for (link, unit, path) in [
                 (true, LINK_UNIT, &paths.link_unit),
                 (false, SERVICE_UNIT, &paths.service_unit),
             ] {
-                if read_artifact(path)?.is_some() && unit_owner(paths, link)?.1 {
-                    systemctl(&["disable", unit])?;
+                if read_artifact(path)?.is_some() && ops.unit_owner(paths, link)?.1 {
+                    ops.systemctl(&["disable", unit])?;
                 }
             }
         }
@@ -192,22 +194,22 @@ impl Snapshot {
         }
         sync_dir(&paths.runtime_root)?;
         if backend == LinuxBackend::SystemdUser {
-            systemctl(&["daemon-reload"])?;
+            ops.systemctl(&["daemon-reload"])?;
             if self.service_enabled {
-                systemctl(&["enable", SERVICE_UNIT])?;
+                ops.systemctl(&["enable", SERVICE_UNIT])?;
             }
             if self.link_enabled {
-                systemctl(&["enable", LINK_UNIT])?;
+                ops.systemctl(&["enable", LINK_UNIT])?;
             }
         }
         if self.service_active {
-            start_owner(paths, backend, false)?;
-            wait_for_health(paths)?;
+            ops.start_owner(paths, backend, false)?;
+            ops.wait_for_health(paths)?;
         }
         if self.link_active {
-            start_owner(paths, backend, true)?;
+            ops.start_owner(paths, backend, true)?;
             if backend == LinuxBackend::SystemdUser {
-                wait_for_unit_active(LINK_UNIT, HEALTH_BUDGET)?;
+                ops.wait_for_unit_active(LINK_UNIT, HEALTH_BUDGET)?;
             }
         }
         verify()
@@ -254,10 +256,11 @@ fn backup(paths: &LinuxPaths, journal: &MigrationJournal) -> Result<Snapshot, St
     Ok(snapshot)
 }
 
-fn abort(
+fn abort_with(
     paths: &LinuxPaths,
     lease: &ServiceMutationLease,
     journal: &MigrationJournal,
+    ops: &dyn LinuxServiceOps,
 ) -> Result<(), String> {
     let id = &journal.migration_id;
     if journal
@@ -268,7 +271,7 @@ fn abort(
         let snapshot = backup(paths, journal)?;
         let backend = backend_for_control(paths)?;
         executor::linux_abort_state(lease, id, false)?;
-        snapshot.restore(paths, backend, || Ok(()))?;
+        snapshot.restore_with(paths, backend, ops, || Ok(()))?;
     }
     executor::linux_abort_state(lease, id, true)
 }
@@ -276,6 +279,14 @@ fn abort(
 pub(super) fn recover_interrupted(
     paths: &LinuxPaths,
     lease: &ServiceMutationLease,
+) -> Result<(), String> {
+    recover_interrupted_with(paths, lease, &RealLinuxServiceOps)
+}
+
+pub(super) fn recover_interrupted_with(
+    paths: &LinuxPaths,
+    lease: &ServiceMutationLease,
+    ops: &dyn LinuxServiceOps,
 ) -> Result<(), String> {
     let state = migration_journal::inspect_resume_state(&paths.config_dir);
     if matches!(
@@ -293,15 +304,36 @@ pub(super) fn recover_interrupted(
     {
         return Err("active migration journal does not belong to the Linux service manager".into());
     }
-    abort(paths, lease, &journal)
+    abort_with(paths, lease, &journal, ops)
 }
 
+#[cfg(test)]
 fn cutover<T>(
     paths: &LinuxPaths,
     lease: &ServiceMutationLease,
     before: &Snapshot,
     target: &str,
     mode: HostOwnerMode,
+    execute: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    cutover_with(
+        paths,
+        lease,
+        before,
+        target,
+        mode,
+        &RealLinuxServiceOps,
+        execute,
+    )
+}
+
+fn cutover_with<T>(
+    paths: &LinuxPaths,
+    lease: &ServiceMutationLease,
+    before: &Snapshot,
+    target: &str,
+    mode: HostOwnerMode,
+    ops: &dyn LinuxServiceOps,
     execute: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let previous = before
@@ -343,6 +375,7 @@ fn cutover<T>(
         MigrationStepKind::VerifyTccAuthorization,
         "not_applicable_on_linux",
     )?;
+    let guardian = ops.arm_cutover_guardian(paths, id)?;
     executor::begin_step(
         &paths.config_dir,
         lease,
@@ -356,19 +389,30 @@ fn cutover<T>(
         Ok(result)
     });
     if let Err(error) = result {
+        #[cfg(test)]
+        if ops.simulated_crash() {
+            // Simulate SIGKILL inside cutover: leave the journal uncommitted,
+            // skip local abort(), and close the guardian pipe without disarming.
+            drop(guardian);
+            return Err(error);
+        }
         let persisted = migration_journal::inspect_resume_state(&paths.config_dir)
             .journal
             .ok_or_else(|| format!("{error}; cannot verify migration commit state"))?;
         if persisted.journal.cutover_committed {
+            guardian.disarm_and_reap();
             return Err(error);
         }
-        return match abort(paths, lease, &persisted.journal) {
+        let outcome = match abort_with(paths, lease, &persisted.journal, ops) {
             Ok(()) => Err(format!("{error}; restored prior Linux owner topology")),
             Err(recovery) => Err(format!(
                 "{error}; Linux recovery remains pending: {recovery}"
             )),
         };
+        guardian.disarm_and_reap();
+        return outcome;
     }
+    guardian.disarm_and_reap();
     result
 }
 
@@ -402,32 +446,52 @@ pub(super) fn activate<T>(
     config: &Config,
     finish: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    activate_with(
+        paths,
+        lease,
+        backend,
+        generation,
+        config,
+        &RealLinuxServiceOps,
+        finish,
+    )
+}
+
+pub(super) fn activate_with<T>(
+    paths: &LinuxPaths,
+    lease: &ServiceMutationLease,
+    backend: LinuxBackend,
+    generation: &str,
+    config: &Config,
+    ops: &dyn LinuxServiceOps,
+    finish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let source_layout = installed_layout(paths)?;
-    let before = Snapshot::capture(paths, backend, config.edge_device_id.clone())?;
+    let before = Snapshot::capture_with(paths, backend, config.edge_device_id.clone(), ops)?;
     let require_link = config.edge_device_id.is_some()
         && (before.link_active
             || before
                 .generation()
-                .and_then(|generation| verified_host(paths, backend, generation))
+                .and_then(|generation| ops.verified_host(paths, backend, generation))
                 .is_some_and(|health| {
                     health["single_host"]["subsystems"]["link"]["state"] == "ready"
                 }));
     let target = paths.generations_dir.join(generation);
     file_sha256(&target.join("herdr-mcp"))?;
     if source_layout == ServiceLayout::SingleHostV1 {
-        prove_external_link_absent(paths)?;
+        ops.prove_external_link_absent(paths)?;
     }
     let layout = ServiceLayout::SingleHostV1;
     let unit = (backend == LinuxBackend::SystemdUser)
         .then(|| service_unit_contents(paths, generation, layout))
         .transpose()?;
     let execute = || {
-        stop_owner(paths, backend, true)?;
+        ops.stop_owner(paths, backend, true)?;
         if backend == LinuxBackend::SystemdUser && read_artifact(&paths.link_unit)?.is_some() {
-            systemctl(&["disable", LINK_UNIT])?;
+            ops.systemctl(&["disable", LINK_UNIT])?;
         }
-        prove_external_link_absent(paths)?;
-        stop_owner(paths, backend, false)?;
+        ops.prove_external_link_absent(paths)?;
+        ops.stop_owner(paths, backend, false)?;
         switch_current(&paths.current_link, &target)?;
         sync_dir(&paths.runtime_root)?;
         atomic_write_fsynced(
@@ -438,14 +502,14 @@ pub(super) fn activate<T>(
         atomic_write_fsynced(&paths.layout_file(), layout.as_str().as_bytes(), 0o600)?;
         if let Some(unit) = &unit {
             atomic_write_fsynced(&paths.service_unit, unit.as_bytes(), 0o600)?;
-            systemctl(&["daemon-reload"])?;
-            systemctl(&["enable", SERVICE_UNIT])?;
+            ops.systemctl(&["daemon-reload"])?;
+            ops.systemctl(&["enable", SERVICE_UNIT])?;
         }
-        start_owner(paths, backend, false)?;
-        wait_for_host(paths, backend, generation, require_link)?;
+        ops.start_owner(paths, backend, false)?;
+        ops.wait_for_host(paths, backend, generation, require_link)?;
         remove_regular_if_exists(&paths.link_unit)?;
         if backend == LinuxBackend::SystemdUser {
-            systemctl(&["daemon-reload"])?;
+            ops.systemctl(&["daemon-reload"])?;
         }
         if source_layout == ServiceLayout::SplitCandidateV1 {
             remove_regular_if_exists(&paths.rollback_file())?;
@@ -457,22 +521,33 @@ pub(super) fn activate<T>(
         finish()
     };
     if source_layout == ServiceLayout::SplitCandidateV1 && before.current.is_some() {
-        return cutover(
+        return cutover_with(
             paths,
             lease,
             &before,
             generation,
             HostOwnerMode::SeparateLinuxOwners,
+            ops,
             execute,
         );
     }
-    execute().map_err(|error| match before.restore(paths, backend, || Ok(())) {
-        Ok(()) => format!("{error}; restored previous Linux service"),
-        Err(restore) => format!("{error}; Linux service restoration failed: {restore}"),
-    })
+    execute().map_err(
+        |error| match before.restore_with(paths, backend, ops, || Ok(())) {
+            Ok(()) => format!("{error}; restored previous Linux service"),
+            Err(restore) => format!("{error}; Linux service restoration failed: {restore}"),
+        },
+    )
 }
 
 pub(super) fn reverse(paths: &LinuxPaths, lease: &ServiceMutationLease) -> Result<(), String> {
+    reverse_with(paths, lease, &RealLinuxServiceOps)
+}
+
+pub(super) fn reverse_with(
+    paths: &LinuxPaths,
+    lease: &ServiceMutationLease,
+    ops: &dyn LinuxServiceOps,
+) -> Result<(), String> {
     if installed_layout(paths)? != ServiceLayout::SingleHostV1 {
         return Err("reverse migration requires an installed Linux single host".into());
     }
@@ -490,18 +565,19 @@ pub(super) fn reverse(paths: &LinuxPaths, lease: &ServiceMutationLease) -> Resul
         );
     }
     let backend = backend_for_control(paths)?;
-    prove_external_link_absent(paths)?;
-    let before = Snapshot::capture(paths, backend, enrolled)?;
-    cutover(
+    ops.prove_external_link_absent(paths)?;
+    let before = Snapshot::capture_with(paths, backend, enrolled, ops)?;
+    cutover_with(
         paths,
         lease,
         &before,
         &forward.rollback.previous_generation,
         HostOwnerMode::SingleHost,
+        ops,
         || {
-            split.restore(paths, backend, || {
-                if owner_pid(paths, backend, false)?.is_some() != split.service_active
-                    || owner_pid(paths, backend, true)?.is_some() != split.link_active
+            split.restore_with(paths, backend, ops, || {
+                if ops.owner_pid(paths, backend, false)?.is_some() != split.service_active
+                    || ops.owner_pid(paths, backend, true)?.is_some() != split.link_active
                 {
                     return Err("restored split owners do not match the migration backup".into());
                 }
@@ -641,10 +717,11 @@ mod tests {
         }
 
         fn split_snapshot(&self) -> Snapshot {
-            Snapshot::capture(
+            Snapshot::capture_with(
                 &self.paths,
                 LinuxBackend::DetachedProcess,
                 Some(ENROLLED_DEVICE.to_owned()),
+                &RealLinuxServiceOps,
             )
             .unwrap()
         }
@@ -797,10 +874,15 @@ mod tests {
 
         let mut verified = false;
         snapshot
-            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || {
-                verified = true;
-                Ok(())
-            })
+            .restore_with(
+                &fixture.paths,
+                LinuxBackend::DetachedProcess,
+                &RealLinuxServiceOps,
+                || {
+                    verified = true;
+                    Ok(())
+                },
+            )
             .unwrap();
 
         assert!(verified, "the restore verification callback must run");
@@ -824,7 +906,12 @@ mod tests {
         )
         .unwrap();
         let error = snapshot
-            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || Ok(()))
+            .restore_with(
+                &fixture.paths,
+                LinuxBackend::DetachedProcess,
+                &RealLinuxServiceOps,
+                || Ok(()),
+            )
             .unwrap_err();
         assert!(error.contains("no longer matches the backup"), "{error}");
 
@@ -862,7 +949,12 @@ mod tests {
             ],
         };
         units
-            .restore(&fixture.paths, LinuxBackend::DetachedProcess, || Ok(()))
+            .restore_with(
+                &fixture.paths,
+                LinuxBackend::DetachedProcess,
+                &RealLinuxServiceOps,
+                || Ok(()),
+            )
             .unwrap();
         assert_eq!(
             fs::read_to_string(&fixture.paths.service_unit).unwrap(),
@@ -1149,5 +1241,746 @@ mod tests {
         let error = recover_interrupted(&fixture.paths, &lease).unwrap_err();
         assert!(error.contains("unreadable"), "{error}");
         assert_eq!(fixture.artifact_bytes(), expected);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CutoverCheckpoint {
+        StopLink,
+        StopService,
+        RewriteUnitAndCurrent,
+        StartNewHost,
+        RemoveLinkUnit,
+    }
+
+    struct FakeSystemdState {
+        service_loaded: Option<String>,
+        link_loaded: Option<String>,
+        service_enabled: bool,
+        link_enabled: bool,
+        service_pid: Option<u32>,
+        link_pid: Option<u32>,
+        service_cmd: Option<String>,
+        service_generation: Option<String>,
+        link_generation: Option<String>,
+        next_pid: u32,
+        crash_at: Option<CutoverCheckpoint>,
+        crashed: bool,
+        caller_in_service_cgroup: bool,
+        fail_next_systemctl: Option<(String, String)>,
+        guardian_armed_ids: Vec<String>,
+        out_of_cgroup_recovery_calls: Vec<String>,
+    }
+
+    struct FakeSystemdBoundary {
+        paths: LinuxPaths,
+        state: std::cell::RefCell<FakeSystemdState>,
+    }
+
+    impl FakeSystemdBoundary {
+        fn new(paths: LinuxPaths) -> Self {
+            Self {
+                paths,
+                state: std::cell::RefCell::new(FakeSystemdState {
+                    service_loaded: None,
+                    link_loaded: None,
+                    service_enabled: false,
+                    link_enabled: false,
+                    service_pid: None,
+                    link_pid: None,
+                    service_cmd: None,
+                    service_generation: None,
+                    link_generation: None,
+                    next_pid: 10_000,
+                    crash_at: None,
+                    crashed: false,
+                    caller_in_service_cgroup: false,
+                    fail_next_systemctl: None,
+                    guardian_armed_ids: Vec::new(),
+                    out_of_cgroup_recovery_calls: Vec::new(),
+                }),
+            }
+        }
+
+        fn setup_split_systemd_baseline(&self, fixture: &Fixture) -> (String, String) {
+            let split_svc = service_unit_contents(
+                &fixture.paths,
+                SPLIT_GENERATION,
+                ServiceLayout::SplitCandidateV1,
+            )
+            .unwrap();
+            let split_link = link_unit_contents(&fixture.paths, SPLIT_GENERATION).unwrap();
+            fixture.marker(&fixture.paths.runtime_env, "HERDR_MCP_TOKEN=test-token\n");
+            fixture.marker(
+                &fixture.paths.backend_file,
+                LinuxBackend::SystemdUser.implementation(),
+            );
+            fixture.marker(
+                &fixture.paths.layout_file(),
+                ServiceLayout::SplitCandidateV1.as_str(),
+            );
+            fixture.clear([
+                &fixture.paths.rollback_file(),
+                &fixture.paths.service_process,
+                &fixture.paths.link_process,
+                &fixture.paths.service_unit,
+            ]);
+            fixture.marker(&fixture.paths.service_unit, &split_svc);
+            fixture.marker(&fixture.paths.link_unit, &split_link);
+            fixture.pointer(SPLIT_GENERATION);
+
+            self.systemctl(&["daemon-reload"]).unwrap();
+            self.systemctl(&["enable", SERVICE_UNIT]).unwrap();
+            self.systemctl(&["enable", LINK_UNIT]).unwrap();
+            self.start_owner(&fixture.paths, LinuxBackend::SystemdUser, false)
+                .unwrap();
+            self.start_owner(&fixture.paths, LinuxBackend::SystemdUser, true)
+                .unwrap();
+            (split_svc, split_link)
+        }
+
+        fn set_crash_at(&self, cp: Option<CutoverCheckpoint>) {
+            let mut st = self.state.borrow_mut();
+            st.crash_at = cp;
+            st.crashed = false;
+        }
+
+        fn maybe_crash(&self, cp: CutoverCheckpoint) -> Result<(), String> {
+            let mut st = self.state.borrow_mut();
+            if st.crash_at == Some(cp) {
+                st.crashed = true;
+                return Err(format!("SIGKILL simulated at {cp:?}"));
+            }
+            Ok(())
+        }
+
+        fn daemon_reload(&self) -> Result<(), String> {
+            let svc = fs::read_to_string(&self.paths.service_unit).ok();
+            let lnk = fs::read_to_string(&self.paths.link_unit).ok();
+            let mut st = self.state.borrow_mut();
+            st.service_loaded = svc;
+            st.link_loaded = lnk;
+            Ok(())
+        }
+
+        fn parse_cmd(unit: &str) -> Option<String> {
+            unit.lines()
+                .find(|line| line.starts_with("ExecStart="))
+                .map(|line| {
+                    if line.contains(" host run ") {
+                        "host run".to_owned()
+                    } else if line.contains(" candidate ") {
+                        "candidate".to_owned()
+                    } else if line.contains(" link run") {
+                        "link run".to_owned()
+                    } else {
+                        "unknown".to_owned()
+                    }
+                })
+        }
+    }
+
+    impl LinuxServiceOps for FakeSystemdBoundary {
+        fn systemctl(&self, args: &[&str]) -> Result<(), String> {
+            {
+                let mut st = self.state.borrow_mut();
+                if let Some((match_arg, err)) = st.fail_next_systemctl.as_ref()
+                    && args.iter().any(|arg| *arg == match_arg)
+                {
+                    let err = err.clone();
+                    st.fail_next_systemctl = None;
+                    return Err(err);
+                }
+            }
+            match args {
+                ["daemon-reload"] => {
+                    self.daemon_reload()?;
+                    let is_post_link_remove = {
+                        let st = self.state.borrow();
+                        st.service_cmd.as_deref() == Some("host run")
+                            && !self.paths.link_unit.exists()
+                    };
+                    if is_post_link_remove {
+                        self.maybe_crash(CutoverCheckpoint::RemoveLinkUnit)?;
+                    }
+                    Ok(())
+                }
+                ["enable", unit] if *unit == SERVICE_UNIT => {
+                    {
+                        let mut st = self.state.borrow_mut();
+                        if st.service_loaded.is_none() {
+                            return Err(format!("unit {unit} not loaded"));
+                        }
+                        st.service_enabled = true;
+                    }
+                    self.maybe_crash(CutoverCheckpoint::RewriteUnitAndCurrent)?;
+                    Ok(())
+                }
+                ["enable", unit] if *unit == LINK_UNIT => {
+                    let mut st = self.state.borrow_mut();
+                    if st.link_loaded.is_none() {
+                        return Err(format!("unit {unit} not loaded"));
+                    }
+                    st.link_enabled = true;
+                    Ok(())
+                }
+                ["disable", unit] if *unit == SERVICE_UNIT => {
+                    self.state.borrow_mut().service_enabled = false;
+                    Ok(())
+                }
+                ["disable", unit] if *unit == LINK_UNIT => {
+                    self.state.borrow_mut().link_enabled = false;
+                    self.maybe_crash(CutoverCheckpoint::StopLink)?;
+                    Ok(())
+                }
+                ["start", unit] if *unit == SERVICE_UNIT => {
+                    self.start_owner(&self.paths, LinuxBackend::SystemdUser, false)
+                }
+                ["start", unit] if *unit == LINK_UNIT => {
+                    self.start_owner(&self.paths, LinuxBackend::SystemdUser, true)
+                }
+                ["stop", unit] if *unit == SERVICE_UNIT => {
+                    self.stop_owner(&self.paths, LinuxBackend::SystemdUser, false)
+                }
+                ["stop", unit] if *unit == LINK_UNIT => {
+                    self.stop_owner(&self.paths, LinuxBackend::SystemdUser, true)
+                }
+                other => Err(format!("unexpected fake systemctl args: {other:?}")),
+            }
+        }
+
+        fn unit_owner(
+            &self,
+            _paths: &LinuxPaths,
+            link: bool,
+        ) -> Result<(Option<u32>, bool), String> {
+            let st = self.state.borrow();
+            if link {
+                if st.link_loaded.is_none() {
+                    Ok((None, false))
+                } else {
+                    Ok((st.link_pid, st.link_enabled))
+                }
+            } else if st.service_loaded.is_none() {
+                Ok((None, false))
+            } else {
+                Ok((st.service_pid, st.service_enabled))
+            }
+        }
+
+        fn owner_pid(
+            &self,
+            paths: &LinuxPaths,
+            _backend: LinuxBackend,
+            link: bool,
+        ) -> Result<Option<u32>, String> {
+            Ok(self.unit_owner(paths, link)?.0)
+        }
+
+        fn stop_owner(
+            &self,
+            _paths: &LinuxPaths,
+            _backend: LinuxBackend,
+            link: bool,
+        ) -> Result<(), String> {
+            {
+                let mut st = self.state.borrow_mut();
+                if link {
+                    st.link_pid = None;
+                } else {
+                    if st.caller_in_service_cgroup && st.service_pid.is_some() {
+                        st.service_pid = None;
+                        st.service_cmd = None;
+                        st.service_generation = None;
+                        st.crashed = true;
+                        return Err("V11 SIGTERM/SIGKILL: systemd stopped herdr-mcp.service cgroup including caller".to_owned());
+                    }
+                    st.service_pid = None;
+                    st.service_cmd = None;
+                    st.service_generation = None;
+                }
+            }
+            if !link {
+                self.maybe_crash(CutoverCheckpoint::StopService)?;
+            }
+            Ok(())
+        }
+
+        fn start_owner(
+            &self,
+            paths: &LinuxPaths,
+            _backend: LinuxBackend,
+            link: bool,
+        ) -> Result<(), String> {
+            let mut st = self.state.borrow_mut();
+            if link {
+                let loaded = st
+                    .link_loaded
+                    .as_deref()
+                    .ok_or("link unit not loaded")?
+                    .to_owned();
+                if st.link_pid.is_none() {
+                    st.next_pid += 1;
+                    st.link_pid = Some(st.next_pid);
+                    let _ = Self::parse_cmd(&loaded);
+                    st.link_generation = current_generation(paths);
+                }
+            } else {
+                let loaded = st
+                    .service_loaded
+                    .as_deref()
+                    .ok_or("service unit not loaded")?
+                    .to_owned();
+                if st.service_pid.is_none() {
+                    st.next_pid += 1;
+                    st.service_pid = Some(st.next_pid);
+                    st.service_cmd = Self::parse_cmd(&loaded);
+                    st.service_generation = current_generation(paths);
+                }
+            }
+            Ok(())
+        }
+
+        fn wait_for_health(&self, _paths: &LinuxPaths) -> Result<(), String> {
+            let st = self.state.borrow();
+            if st.service_pid.is_some() {
+                Ok(())
+            } else {
+                Err("service not active".to_owned())
+            }
+        }
+
+        fn wait_for_unit_active(&self, unit: &str, _budget: Duration) -> Result<(), String> {
+            let st = self.state.borrow();
+            let active = if unit == LINK_UNIT {
+                st.link_pid.is_some()
+            } else {
+                st.service_pid.is_some()
+            };
+            if active {
+                Ok(())
+            } else {
+                Err(format!("{unit} not active"))
+            }
+        }
+
+        fn verified_host(
+            &self,
+            _paths: &LinuxPaths,
+            _backend: LinuxBackend,
+            generation: &str,
+        ) -> Option<Value> {
+            let st = self.state.borrow();
+            let pid = st.service_pid?;
+            if st.service_cmd.as_deref() == Some("host run")
+                && st.service_generation.as_deref() == Some(generation)
+                && st.link_pid.is_none()
+            {
+                Some(json!({
+                    "runtime_generation": generation,
+                    "single_host": {
+                        "pid": pid,
+                        "mode": "single_host",
+                        "subsystems": {
+                            "mcp": { "state": "ready" },
+                            "link": { "state": "ready" },
+                        }
+                    }
+                }))
+            } else {
+                None
+            }
+        }
+
+        fn wait_for_host(
+            &self,
+            paths: &LinuxPaths,
+            backend: LinuxBackend,
+            generation: &str,
+            _link_required: bool,
+        ) -> Result<(), String> {
+            if self.verified_host(paths, backend, generation).is_none() {
+                return Err("fake host not ready".to_owned());
+            }
+            self.maybe_crash(CutoverCheckpoint::StartNewHost)?;
+            Ok(())
+        }
+
+        fn prove_external_link_absent(&self, paths: &LinuxPaths) -> Result<(), String> {
+            if self.unit_owner(paths, true)?.0.is_some() {
+                return Err("external Linux Link ownership has not been cleared".to_owned());
+            }
+            Ok(())
+        }
+
+        fn arm_cutover_guardian(
+            &self,
+            _paths: &LinuxPaths,
+            migration_id: &str,
+        ) -> Result<CutoverGuardianHandle, String> {
+            self.state
+                .borrow_mut()
+                .guardian_armed_ids
+                .push(migration_id.to_owned());
+            Ok(CutoverGuardianHandle::noop())
+        }
+
+        fn current_in_managed_service_cgroup(&self) -> bool {
+            self.state.borrow().caller_in_service_cgroup
+        }
+
+        fn spawn_out_of_cgroup_recovery(
+            &self,
+            paths: &LinuxPaths,
+            migration_id: &str,
+        ) -> Result<(), String> {
+            {
+                let mut st = self.state.borrow_mut();
+                st.out_of_cgroup_recovery_calls
+                    .push(migration_id.to_owned());
+                st.caller_in_service_cgroup = false;
+            }
+            run_cutover_guardian_with(paths, migration_id, self)
+        }
+
+        fn simulated_crash(&self) -> bool {
+            self.state.borrow().crashed
+        }
+    }
+
+    fn write_protected_business_files(fixture: &Fixture) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let config = Config {
+            edge_device_id: Some(ENROLLED_DEVICE.to_owned()),
+            ..Config::default()
+        };
+        let config_path = fixture.paths.config_dir.join("config.json");
+        config.save(&config_path).unwrap();
+        let state_db_path = fixture.paths.config_dir.join("state.db");
+        fs::write(&state_db_path, b"sqlite-business-db-v16-do-not-touch").unwrap();
+        let cred_path = fixture.paths.config_dir.join("edge-credential.bin");
+        fs::write(&cred_path, b"device-secret-do-not-touch").unwrap();
+        (
+            fs::read(&config_path).unwrap(),
+            fs::read(&state_db_path).unwrap(),
+            fs::read(&cred_path).unwrap(),
+        )
+    }
+
+    fn assert_protected_business_files_untouched(
+        fixture: &Fixture,
+        expected: &(Vec<u8>, Vec<u8>, Vec<u8>),
+    ) {
+        assert_eq!(
+            fs::read(fixture.paths.config_dir.join("config.json")).unwrap(),
+            expected.0
+        );
+        assert_eq!(
+            fs::read(fixture.paths.config_dir.join("state.db")).unwrap(),
+            expected.1
+        );
+        assert_eq!(
+            fs::read(fixture.paths.config_dir.join("edge-credential.bin")).unwrap(),
+            expected.2
+        );
+    }
+
+    #[test]
+    fn interrupted_cutover_converges_to_baseline_at_every_checkpoint_without_human_command() {
+        for cp in [
+            CutoverCheckpoint::StopLink,
+            CutoverCheckpoint::StopService,
+            CutoverCheckpoint::RewriteUnitAndCurrent,
+            CutoverCheckpoint::StartNewHost,
+            CutoverCheckpoint::RemoveLinkUnit,
+        ] {
+            let fixture = Fixture::new("converge-cp");
+            let boundary = FakeSystemdBoundary::new(fixture.paths.clone());
+            let (split_svc, split_link) = boundary.setup_split_systemd_baseline(&fixture);
+            let protected = write_protected_business_files(&fixture);
+            let config = Config::load(&fixture.paths.config_dir.join("config.json")).unwrap();
+            boundary.set_crash_at(Some(cp));
+
+            {
+                let lease = fixture.lease();
+                let err = activate_with(
+                    &fixture.paths,
+                    &lease,
+                    LinuxBackend::SystemdUser,
+                    HOST_GENERATION,
+                    &config,
+                    &boundary,
+                    || Ok(()),
+                )
+                .unwrap_err();
+                assert!(err.contains("SIGKILL simulated"), "{err}");
+            }
+
+            let armed = boundary.state.borrow().guardian_armed_ids.clone();
+            assert_eq!(
+                armed.len(),
+                1,
+                "cutover must arm guardian before destructive step at {cp:?}"
+            );
+            let migration_id = armed[0].clone();
+            boundary.set_crash_at(None);
+
+            // Read-only status inspection before convergence stays read-only and sees blocked.
+            let pre_summary = migration_journal::probe_doctor_summary(&fixture.paths.config_dir);
+            assert_eq!(pre_summary.resume_status, Some("blocked"));
+            assert_eq!(
+                pre_summary.reason,
+                Some("interrupted_during_destructive_cutover")
+            );
+            let svc_before = fs::read_to_string(&fixture.paths.service_unit).unwrap();
+
+            // Trigger guardian EOF convergence (zero human mutating commands).
+            run_cutover_guardian_with(&fixture.paths, &migration_id, &boundary).unwrap();
+
+            // Verify second read-only inspection didn't mutate anything & baseline converged.
+            let svc_after_probe = fs::read_to_string(&fixture.paths.service_unit).unwrap();
+            assert_ne!(svc_before, "");
+            assert_eq!(svc_after_probe, split_svc);
+            assert_eq!(
+                fs::read_to_string(&fixture.paths.link_unit).unwrap(),
+                split_link
+            );
+            assert_eq!(
+                installed_layout(&fixture.paths).unwrap(),
+                ServiceLayout::SplitCandidateV1
+            );
+            assert_eq!(
+                fixture.current_target(),
+                Path::new("generations").join(SPLIT_GENERATION)
+            );
+            assert_eq!(
+                migration_journal::inspect_resume_state(&fixture.paths.config_dir).outcome,
+                ResumeOutcome::RolledBack
+            );
+            let st = boundary.state.borrow();
+            assert!(st.service_pid.is_some(), "service must be active at {cp:?}");
+            assert!(st.link_pid.is_some(), "link must be active at {cp:?}");
+            assert!(st.service_enabled, "service must be enabled at {cp:?}");
+            assert!(st.link_enabled, "link must be enabled at {cp:?}");
+            assert_eq!(st.service_cmd.as_deref(), Some("candidate"));
+            assert_eq!(st.service_generation.as_deref(), Some(SPLIT_GENERATION));
+            assert_eq!(st.link_generation.as_deref(), Some(SPLIT_GENERATION));
+            drop(st);
+
+            // Idempotent re-invocation after convergence is a safe no-op.
+            run_cutover_guardian_with(&fixture.paths, &migration_id, &boundary).unwrap();
+            assert_protected_business_files_untouched(&fixture, &protected);
+        }
+    }
+
+    #[test]
+    fn host_start_converges_abandoned_cutover_and_allows_active_installer() {
+        for (cp, in_service_cgroup) in [
+            (CutoverCheckpoint::RewriteUnitAndCurrent, true),
+            (CutoverCheckpoint::StartNewHost, false),
+            (CutoverCheckpoint::RemoveLinkUnit, true),
+        ] {
+            let fixture = Fixture::new("host-start");
+            let boundary = FakeSystemdBoundary::new(fixture.paths.clone());
+            let (split_svc, split_link) = boundary.setup_split_systemd_baseline(&fixture);
+            let protected = write_protected_business_files(&fixture);
+            let config = Config::load(&fixture.paths.config_dir.join("config.json")).unwrap();
+            boundary.set_crash_at(Some(cp));
+
+            let active_lease = fixture.lease();
+            let err = activate_with(
+                &fixture.paths,
+                &active_lease,
+                LinuxBackend::SystemdUser,
+                HOST_GENERATION,
+                &config,
+                &boundary,
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert!(err.contains("SIGKILL simulated"), "{err}");
+            boundary.set_crash_at(None);
+
+            // While an active installer still holds ServiceMutationLease, host start proceeds.
+            assert_eq!(
+                recover_interrupted_on_host_start_with(&fixture.paths, true, &boundary).unwrap(),
+                LinuxHostStartAction::Proceed
+            );
+
+            // Once the installer lease is gone (power loss / missed guardian), host start converges!
+            drop(active_lease);
+            boundary.state.borrow_mut().caller_in_service_cgroup = in_service_cgroup;
+            assert_eq!(
+                recover_interrupted_on_host_start_with(&fixture.paths, true, &boundary).unwrap(),
+                LinuxHostStartAction::ConvergedToBaseline
+            );
+            if in_service_cgroup {
+                assert_eq!(
+                    boundary.state.borrow().out_of_cgroup_recovery_calls.len(),
+                    1
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(&fixture.paths.service_unit).unwrap(),
+                split_svc
+            );
+            assert_eq!(
+                fs::read_to_string(&fixture.paths.link_unit).unwrap(),
+                split_link
+            );
+            assert_eq!(
+                fixture.current_target(),
+                Path::new("generations").join(SPLIT_GENERATION)
+            );
+            assert_eq!(
+                migration_journal::inspect_resume_state(&fixture.paths.config_dir).outcome,
+                ResumeOutcome::RolledBack
+            );
+            let st = boundary.state.borrow();
+            assert!(st.service_pid.is_some());
+            assert!(st.link_pid.is_some());
+            assert_eq!(st.service_cmd.as_deref(), Some("candidate"));
+            drop(st);
+            assert_protected_business_files_untouched(&fixture, &protected);
+        }
+    }
+
+    #[test]
+    fn interrupted_cutover_convergence_failure_reports_blocked_state_not_half_migrated() {
+        // Subcase A: tampered/corrupt backup fails closed and leaves journal blocked.
+        let fixture = Fixture::new("fail-backup");
+        let boundary = FakeSystemdBoundary::new(fixture.paths.clone());
+        boundary.setup_split_systemd_baseline(&fixture);
+        let protected = write_protected_business_files(&fixture);
+        let config = Config::load(&fixture.paths.config_dir.join("config.json")).unwrap();
+        boundary.set_crash_at(Some(CutoverCheckpoint::RewriteUnitAndCurrent));
+        {
+            let lease = fixture.lease();
+            let _ = activate_with(
+                &fixture.paths,
+                &lease,
+                LinuxBackend::SystemdUser,
+                HOST_GENERATION,
+                &config,
+                &boundary,
+                || Ok(()),
+            )
+            .unwrap_err();
+        }
+        let migration_id = boundary.state.borrow().guardian_armed_ids[0].clone();
+        boundary.set_crash_at(None);
+        let backup_path =
+            migration_journal::linux_backup_path(&fixture.paths.config_dir, &migration_id);
+        fs::write(&backup_path, b"tampered-backup").unwrap();
+
+        let guardian_err =
+            run_cutover_guardian_with(&fixture.paths, &migration_id, &boundary).unwrap_err();
+        assert!(
+            guardian_err.contains("invalid Linux migration backup"),
+            "{guardian_err}"
+        );
+        let host_err =
+            recover_interrupted_on_host_start_with(&fixture.paths, true, &boundary).unwrap_err();
+        assert!(
+            host_err.contains("invalid Linux migration backup"),
+            "{host_err}"
+        );
+        let summary = migration_journal::probe_doctor_summary(&fixture.paths.config_dir);
+        assert_eq!(summary.resume_status, Some("blocked"));
+        assert_eq!(
+            summary.reason,
+            Some("interrupted_during_destructive_cutover")
+        );
+        assert_protected_business_files_untouched(&fixture, &protected);
+
+        // Subcase B: restore itself fails mid-way (e.g. systemctl failure during enable) -> RollingBack reported blocked.
+        let fixture_b = Fixture::new("fail-restore");
+        let boundary_b = FakeSystemdBoundary::new(fixture_b.paths.clone());
+        boundary_b.setup_split_systemd_baseline(&fixture_b);
+        let protected_b = write_protected_business_files(&fixture_b);
+        let config_b = Config::load(&fixture_b.paths.config_dir.join("config.json")).unwrap();
+        boundary_b.set_crash_at(Some(CutoverCheckpoint::RewriteUnitAndCurrent));
+        {
+            let lease = fixture_b.lease();
+            let _ = activate_with(
+                &fixture_b.paths,
+                &lease,
+                LinuxBackend::SystemdUser,
+                HOST_GENERATION,
+                &config_b,
+                &boundary_b,
+                || Ok(()),
+            )
+            .unwrap_err();
+        }
+        let migration_id_b = boundary_b.state.borrow().guardian_armed_ids[0].clone();
+        boundary_b.set_crash_at(None);
+        boundary_b.state.borrow_mut().fail_next_systemctl = Some((
+            "daemon-reload".to_owned(),
+            "simulated systemd failure during recovery".to_owned(),
+        ));
+        let restore_err =
+            run_cutover_guardian_with(&fixture_b.paths, &migration_id_b, &boundary_b).unwrap_err();
+        assert!(
+            restore_err.contains("simulated systemd failure during recovery"),
+            "{restore_err}"
+        );
+        let summary_b = migration_journal::probe_doctor_summary(&fixture_b.paths.config_dir);
+        assert_eq!(summary_b.resume_status, Some("blocked"));
+        assert_eq!(summary_b.reason, Some("migration_rollback_interrupted"));
+        assert_protected_business_files_untouched(&fixture_b, &protected_b);
+    }
+
+    #[test]
+    fn cutover_survives_service_stop_only_after_escaping_service_cgroup() {
+        let fixture = Fixture::new("v11-cgroup");
+        let boundary = FakeSystemdBoundary::new(fixture.paths.clone());
+        boundary.setup_split_systemd_baseline(&fixture);
+        let config = Config {
+            edge_device_id: Some(ENROLLED_DEVICE.to_owned()),
+            ..Config::default()
+        };
+        config
+            .save(&fixture.paths.config_dir.join("config.json"))
+            .unwrap();
+
+        // Inside herdr-mcp.service cgroup without escape, stopping herdr-mcp.service kills caller.
+        boundary.state.borrow_mut().caller_in_service_cgroup = true;
+        {
+            let lease = fixture.lease();
+            let err = activate_with(
+                &fixture.paths,
+                &lease,
+                LinuxBackend::SystemdUser,
+                HOST_GENERATION,
+                &config,
+                &boundary,
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert!(err.contains("V11 SIGTERM/SIGKILL"), "{err}");
+        }
+
+        // Once escaped to a sibling scope (outside herdr-mcp.service), recovery & cutover succeed.
+        boundary.state.borrow_mut().caller_in_service_cgroup = false;
+        let migration_id = boundary.state.borrow().guardian_armed_ids[0].clone();
+        run_cutover_guardian_with(&fixture.paths, &migration_id, &boundary).unwrap();
+        let lease = fixture.lease();
+        activate_with(
+            &fixture.paths,
+            &lease,
+            LinuxBackend::SystemdUser,
+            HOST_GENERATION,
+            &config,
+            &boundary,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            installed_layout(&fixture.paths).unwrap(),
+            ServiceLayout::SingleHostV1
+        );
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fixture.paths.config_dir).outcome,
+            ResumeOutcome::AlreadyCommitted
+        );
     }
 }

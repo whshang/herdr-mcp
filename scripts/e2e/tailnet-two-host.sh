@@ -263,7 +263,7 @@ pair_and_connect_host() {
     return
   fi
   pair_output="$(LANG=C LC_ALL=C "$HOME/.local/bin/herdr-mcp" worker pair --ttl-seconds 600 --name "$instance")"
-  pairing_address="$(printf '%s\n' "$pair_output" | sed -nE 's#.*(https://[^[:space:]]+/pair[^[:space:]]*).*#\1#p' | head -n 1)"
+  pairing_address="$(printf '%s\n' "$pair_output" | sed -nE 's/^[[:space:]]*herdr-mcp worker connect "([^"]+)"$/\1/p' | head -n 1)"
   pairing_code="$(printf '%s\n' "$pair_output" | sed -nE 's/.*(Verification code|验证码|確認コード):[[:space:]]*([0-9]{3})[[:space:]]*([0-9]{3}).*/\2\3/p' | head -n 1)"
   unset pair_output
   [[ "$pairing_address" == https://* ]] || die "worker pair did not return a pairing address"

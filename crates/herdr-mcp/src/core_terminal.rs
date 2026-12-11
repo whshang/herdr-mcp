@@ -1477,7 +1477,7 @@ pub(crate) fn open_default_state_store() -> Result<StateStore, String> {
         PathBuf::from(dir)
     } else {
         let paths = RuntimePaths::discover()?;
-        paths.dev_state_dir.join("candidate")
+        paths.default_candidate_state_dir()
     };
     StateStore::open_in_dir(&state_dir, "state")
 }

@@ -1,0 +1,12 @@
+{
+  "profile": "stock-1.4.1-split-v1",
+  "platform": "aarch64-apple-darwin",
+  "source_sha256": "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+  "target_sha256": "0dcc6336500f524fa9a020b5b4aa70cbb31badbafb371c4b550832a4c116526e",
+  "state_schema": 16,
+  "control_hash": "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
+  "data": "bidirectional-same-store-no-rewind",
+  "auth": "existing-broker-identity-no-prompt",
+  "layout": "split-candidate-no-host-migration",
+  "link": "preserve-existing-owner-and-credentials"
+}

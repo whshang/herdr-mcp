@@ -44,7 +44,7 @@ herdr-mcp worker pair
 
 - 包含高熵 pairing id 的配对地址；
 - 一次性 6 位验证码；
-- 精确过期时间；
+- 剩余有效分钟数加 UTC 过期时间；
 - 可直接复制到新电脑执行的 `herdr-mcp worker connect "<pairing-address>"` 命令。
 
 正常最长有效期为 600 秒，应立即使用，不要把它当成长期邀请链接保存。绝不能在正在安装的全新电脑上运行 `worker pair` 来探测是否已有 fleet。如果这是第一套 Herdr Worker、还不存在任何已登记设备，先完成 Cloudflare Worker 初始化再配对。

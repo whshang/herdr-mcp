@@ -44,7 +44,7 @@ herdr-mcp worker pair
 
 - the pairing address containing a high-entropy pairing id;
 - the single-use 6-digit verification code;
-- the exact expiry time; and
+- the remaining validity in minutes plus the UTC expiry time; and
 - the copyable `herdr-mcp worker connect "<pairing-address>"` command.
 
 The normal maximum TTL is 600 seconds. Use the pairing immediately instead of treating it as a durable invitation. Never run `worker pair` on the fresh computer as a detection probe. If this is the first Herdr Worker and no enrolled device exists yet, complete first-Worker Cloudflare bootstrap before pairing.

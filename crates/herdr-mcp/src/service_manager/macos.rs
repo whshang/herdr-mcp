@@ -1,5 +1,8 @@
 use super::*;
 use crate::instance::InstanceId;
+use crate::local_signing_identity::app_bundle::{
+    APP_BUNDLE_NAME, APP_EXECUTABLE_NAME, validate_app_bundle_layout,
+};
 use crate::paths::RuntimePaths;
 use crate::state_store::{
     GenerationTransitionRecord, RuntimeGenerationRecord, ServiceRollbackRecord, StateStore,
@@ -22,7 +25,14 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod app_tx;
+pub(super) use app_tx::precheck_orphan_before_lease;
 mod migrate;
+pub(crate) use app_tx::{
+    HostStartRecoveryAction, PrecommitHostDisposition, PrecommitPollOutcome, StagedHostAppUpdate,
+    ensure_no_conflicting_app_transaction, poll_precommit_candidate_status,
+    precheck_app_journal_before_host_reap_disposition, precheck_standalone_candidate,
+};
 pub(crate) use migrate::run_host_migrate;
 
 #[cfg(test)]
@@ -80,6 +90,9 @@ struct ServicePaths {
     generations_dir: PathBuf,
     current_link: PathBuf,
     current_binary: PathBuf,
+    applications_dir: PathBuf,
+    stable_app_bundle: PathBuf,
+    stable_app_executable: PathBuf,
     service_label: String,
     watchdog_label: String,
     health_watchdog_label: String,
@@ -233,6 +246,13 @@ fn run_with_optional_mutation_lock(
             None
         };
     let mutation_lock = external_mutation_lock.or(owned_mutation_lock.as_ref());
+    if let Some(lease) = mutation_lock {
+        app_tx::recover_unfinished_app_transaction_if_needed(
+            &paths,
+            lease,
+            &app_tx::RealAppTransactionOps,
+        )?;
+    }
     let result = match command {
         ServiceCommand::Install { adopt_node } => install_with_post_commit(
             &paths,
@@ -290,6 +310,11 @@ fn install_with_post_commit(
     adopt_node: bool,
     mutation_lock: &ServiceMutationLease,
 ) -> Result<Value, String> {
+    app_tx::recover_unfinished_app_transaction_if_needed(
+        paths,
+        mutation_lock,
+        &app_tx::RealAppTransactionOps,
+    )?;
     let trigger = crate::qualification::generation_trigger("service_install");
     crate::qualification::ensure_generation_change_allowed_in(&paths.config_dir, &trigger)?;
     crate::update_scheduler::preflight_service_install_fence()?;
@@ -419,6 +444,8 @@ fn resolve_executable_path(executable: &Path) -> Result<PathBuf, String> {
     })
 }
 
+pub(crate) use app_tx::first_grant::{grant_first_app, pending_first_app_bundle};
+
 impl ServicePaths {
     fn discover() -> Result<Self, String> {
         let home = env::var_os("HOME")
@@ -429,6 +456,25 @@ impl ServicePaths {
         let herdr_socket = runtime
             .herdr_socket
             .ok_or_else(|| "service manager requires a Herdr Unix socket path".to_owned())?;
+        Ok(Self::for_values(
+            runtime.instance,
+            home,
+            runtime.config_dir,
+            source_binary.clone(),
+            source_binary,
+            herdr_socket,
+        ))
+    }
+
+    fn discover_for_app_recovery() -> Result<Self, String> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "cannot determine user home directory".to_owned())?;
+        let runtime = RuntimePaths::discover()?;
+        let source_binary = resolved_current_executable()?;
+        let herdr_socket = runtime
+            .herdr_socket
+            .unwrap_or_else(|| runtime.config_dir.join("herdr.sock"));
         Ok(Self::for_values(
             runtime.instance,
             home,
@@ -496,6 +542,12 @@ impl ServicePaths {
         let generations_dir = runtime_root.join("generations");
         let current_link = runtime_root.join("current");
         let current_binary = current_link.join("herdr-mcp");
+        let applications_dir = home.join("Applications");
+        let stable_app_bundle = applications_dir.join(APP_BUNDLE_NAME);
+        let stable_app_executable = stable_app_bundle
+            .join("Contents")
+            .join("MacOS")
+            .join(APP_EXECUTABLE_NAME);
         let service_label = instance.service_label();
         let watchdog_label = instance.watchdog_label();
         let health_watchdog_label = instance.health_watchdog_label();
@@ -527,12 +579,30 @@ impl ServicePaths {
             generations_dir,
             current_link,
             current_binary,
+            applications_dir,
+            stable_app_bundle,
+            stable_app_executable,
             service_label,
             watchdog_label,
             health_watchdog_label,
             port,
             herdr_socket,
         }
+    }
+
+    fn generation_dir(&self, generation_id: &str) -> PathBuf {
+        self.generations_dir.join(generation_id)
+    }
+
+    fn generation_app_bundle(&self, generation_id: &str) -> PathBuf {
+        self.generation_dir(generation_id).join(APP_BUNDLE_NAME)
+    }
+
+    fn generation_app_executable(&self, generation_id: &str) -> PathBuf {
+        self.generation_app_bundle(generation_id)
+            .join("Contents")
+            .join("MacOS")
+            .join(APP_EXECUTABLE_NAME)
     }
 }
 
@@ -1532,6 +1602,85 @@ fn install(
     )
 }
 
+pub(crate) fn recover_app_transaction_on_host_start() -> Result<HostStartRecoveryAction, String> {
+    let runtime = RuntimePaths::discover()?;
+    let action = recover_app_transaction_on_host_start_for(&runtime.config_dir)?;
+    if action == HostStartRecoveryAction::Proceed {
+        let state_dir = runtime.effective_candidate_state_dir();
+        if state_dir != runtime.config_dir {
+            crate::updater::precheck_bridge_owner_takeover_paths(&runtime.config_dir, &state_dir)?;
+        }
+    }
+    Ok(action)
+}
+
+fn recover_app_transaction_on_host_start_for(
+    config_dir: &Path,
+) -> Result<HostStartRecoveryAction, String> {
+    let action = if !app_tx::has_active_app_transaction_file(config_dir)? {
+        HostStartRecoveryAction::Proceed
+    } else {
+        let paths = ServicePaths::discover_for_app_recovery()?;
+        let env_gen = env::var("HERDR_MCP_RUNTIME_GENERATION").ok();
+        app_tx::recover_app_transaction_on_host_start_in(
+            &paths,
+            &app_tx::RealAppTransactionOps,
+            u64::from(std::process::id()),
+            env_gen.as_deref(),
+        )?
+    };
+    if action == HostStartRecoveryAction::Proceed {
+        crate::updater::precheck_bridge_owner_takeover_paths(config_dir, config_dir)?;
+    }
+    Ok(action)
+}
+
+pub(crate) fn stage_host_app_update(
+    payload: &Path,
+    version: &str,
+) -> Result<StagedHostAppUpdate, String> {
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        return Err("host updates require an independent process".to_owned());
+    }
+    let paths = ServicePaths::discover()?;
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("service_install"),
+    )?;
+    app_tx::stage_app_bundle_update(&paths, payload, version, &app_tx::RealAppTransactionOps)
+}
+
+pub(crate) fn activate_staged_host_app_update(
+    staged: StagedHostAppUpdate,
+    mutation_lock: &ServiceMutationLease,
+) -> Result<ExitCode, String> {
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        staged.cleanup();
+        return Err("host updates require an independent process".to_owned());
+    }
+    let paths = match ServicePaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            staged.cleanup();
+            return Err(error);
+        }
+    };
+    if let Err(error) = crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &crate::qualification::generation_trigger("service_install"),
+    ) {
+        staged.cleanup();
+        return Err(error);
+    }
+    app_tx::commit_staged_app_bundle_update(
+        &paths,
+        mutation_lock,
+        staged,
+        &app_tx::RealAppTransactionOps,
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) fn activate_host_update(
     payload: &Path,
     mutation_lock: &ServiceMutationLease,
@@ -1540,13 +1689,72 @@ pub(crate) fn activate_host_update(
         return Err("host updates require an independent process".to_owned());
     }
     let mut paths = ServicePaths::discover()?;
+    app_tx::recover_unfinished_app_transaction_if_needed(
+        &paths,
+        mutation_lock,
+        &app_tx::RealAppTransactionOps,
+    )?;
     paths.source_binary = payload.to_path_buf();
     crate::qualification::ensure_generation_change_allowed_in(
         &paths.config_dir,
         &crate::qualification::generation_trigger("service_install"),
     )?;
+    let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
+    let existing = describe_service(existing_bytes.as_deref(), &paths)?;
+    let use_app_bundle = existing.layout == Some(ServiceLayout::SingleHostAppV1)
+        || paths
+            .config_dir
+            .join("local-signing-identity.json")
+            .exists();
+    if use_app_bundle {
+        app_tx::run_app_bundle_update(
+            &paths,
+            mutation_lock,
+            payload,
+            env!("CARGO_PKG_VERSION"),
+            &app_tx::RealAppTransactionOps,
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     install_transaction(&paths, false, mutation_lock, || false, || false, true)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn single_owner_excluded_sidecars_in(
+    paths: &ServicePaths,
+    include_health_watchdog: bool,
+) -> Vec<&str> {
+    let mut excluded = vec![paths.watchdog_label.as_str()];
+    if include_health_watchdog {
+        excluded.push(paths.health_watchdog_label.as_str());
+    }
+    if !paths.instance.is_named() {
+        excluded.extend([
+            crate::link::ownership::LINK_LABEL,
+            crate::link::ownership::LINK_PROD_LABEL,
+            crate::herdr_supervisor::LABEL,
+        ]);
+    }
+    excluded
+}
+
+fn verify_single_owner_sidecar_labels_absent(labels: &[&str]) -> Result<(), String> {
+    for &label in labels {
+        if crate::link::ownership::launchd_label_loaded_state(label) != Some(false) {
+            return Err(format!(
+                "single-host update cannot prove sidecar {label} is absent"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_single_owner_sidecars_absent_in(paths: &ServicePaths) -> Result<(), String> {
+    verify_single_owner_sidecar_labels_absent(&single_owner_excluded_sidecars_in(paths, true))
+}
+
+fn verify_non_health_watchdog_sidecars_absent_in(paths: &ServicePaths) -> Result<(), String> {
+    verify_single_owner_sidecar_labels_absent(&single_owner_excluded_sidecars_in(paths, false))
 }
 
 fn install_with_noop_checks<Loaded, Healthy>(
@@ -1583,7 +1791,7 @@ where
     }
     let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?;
     let existing = describe_service(existing_bytes.as_deref(), paths)?;
-    let existing_host = existing.layout == Some(ServiceLayout::SingleHostV1);
+    let existing_host = existing.layout.is_some_and(ServiceLayout::is_single_host);
     if existing_host && !host_update {
         return Err(
             "installed service is the single-host layout; service install must not rewrite it to the split candidate layout (returning to the four-process topology requires an explicit reverse migration)"
@@ -1609,24 +1817,7 @@ where
 
     let watchdog_bytes = read_optional_bounded(&paths.watchdog_plist, 256 * 1024)?;
     if host_update {
-        let mut excluded = vec![
-            paths.watchdog_label.as_str(),
-            paths.health_watchdog_label.as_str(),
-        ];
-        if !paths.instance.is_named() {
-            excluded.extend([
-                crate::link::ownership::LINK_LABEL,
-                crate::link::ownership::LINK_PROD_LABEL,
-                crate::herdr_supervisor::LABEL,
-            ]);
-        }
-        for label in excluded {
-            if crate::link::ownership::launchd_label_loaded_state(label) != Some(false) {
-                return Err(format!(
-                    "single-host update cannot prove sidecar {label} is absent"
-                ));
-            }
-        }
+        verify_single_owner_sidecars_absent_in(paths)?;
     }
     if watchdog_bytes.is_some() && !watchdog_is_legacy_owned(watchdog_bytes.as_deref())? {
         return Err("existing watchdog plist is not the legacy herdr-mcp watchdog".to_owned());
@@ -2279,8 +2470,10 @@ where
         ServiceKind::Node => "node",
         ServiceKind::Other => "other",
     };
-    Ok(json!({
-        "ok": descriptor.kind == ServiceKind::Rust && loaded && health,
+    let app_transaction = app_tx::inspect_app_transaction_status(paths);
+    let ok = descriptor.kind == ServiceKind::Rust && loaded && health && app_transaction.is_none();
+    let mut payload = json!({
+        "ok": ok,
         "label": paths.service_label,
         "implementation": implementation,
         "layout": descriptor.layout.map(ServiceLayout::as_str),
@@ -2295,7 +2488,13 @@ where
         "health_watchdog_label": paths.health_watchdog_label,
         "health_watchdog_present": paths.health_watchdog_plist.exists(),
         "health_watchdog_loaded": health_watchdog_loaded(),
-    }))
+    });
+    if let Some(app_transaction) = app_transaction
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("app_transaction".to_owned(), app_transaction);
+    }
+    Ok(payload)
 }
 
 fn start(paths: &ServicePaths) -> Result<Value, String> {
@@ -2366,6 +2565,10 @@ pub(super) fn rollback_target_runtime_binary() -> Result<Option<PathBuf>, String
     let generation_id = generation_id_from_target(&target).ok_or_else(|| {
         "Rust rollback source has no managed previous generation target".to_owned()
     })?;
+    let app_exec = paths.generation_app_executable(generation_id);
+    if app_exec.is_file() {
+        return Ok(Some(app_exec));
+    }
     let binary = paths.generations_dir.join(generation_id).join("herdr-mcp");
     if !binary.is_file() {
         return Err(format!(
@@ -2388,6 +2591,24 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
     let current_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
         .ok_or_else(|| "Rust service plist is missing".to_owned())?;
     let current = require_rust_service(paths)?;
+    if current.layout == Some(ServiceLayout::SingleHostAppV1) {
+        let mut result =
+            app_tx::rollback_app_bundle(paths, mutation_lock, &app_tx::RealAppTransactionOps)?;
+        let native_host_sync = if paths.instance.is_named() {
+            false
+        } else {
+            crate::native_host_install::sync_owned_runtime_from_active()
+                .map(|value| value.get("synced").and_then(Value::as_bool) == Some(true))
+                .unwrap_or(false)
+        };
+        if let Some(object) = result.as_object_mut() {
+            object.insert(
+                "native_host_runtime_synced".to_owned(),
+                json!(native_host_sync),
+            );
+        }
+        return Ok(result);
+    }
     let current_generation = current
         .env
         .get("HERDR_MCP_RUNTIME_GENERATION")
@@ -2400,7 +2621,7 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
     }
     let current_was_loaded = is_loaded(&paths.service_label);
     let current_host_pid =
-        if current_was_loaded && current.layout == Some(ServiceLayout::SingleHostV1) {
+        if current_was_loaded && current.layout.is_some_and(ServiceLayout::is_single_host) {
             Some(
                 launchd_service_pid(&paths.service_label)
                     .ok_or("cannot verify the running host PID for rollback")?,
@@ -2447,7 +2668,8 @@ fn rollback(paths: &ServicePaths, mutation_lock: &ServiceMutationLease) -> Resul
         Ok(source) => source,
         Err(error) => return reject_ready(error),
     };
-    if current.layout == Some(ServiceLayout::SingleHostV1) && source.layout != current.layout {
+    if current.layout.is_some_and(ServiceLayout::is_single_host) && source.layout != current.layout
+    {
         return reject_ready(
             "returning from single host to split requires an explicit reverse migration".to_owned(),
         );
@@ -2926,6 +3148,78 @@ fn update_host_plist(bytes: &[u8], generation: &str) -> Result<Vec<u8>, String> 
     Ok(updated)
 }
 
+const SYSTEM_TEMP_PREFIXES: [&str; 6] = [
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
+
+fn is_normalized_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+}
+
+fn is_bare_system_temp_root(path: &Path) -> bool {
+    SYSTEM_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| path == Path::new(prefix))
+}
+
+fn is_system_temp_path(path: &Path) -> bool {
+    SYSTEM_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn validate_stable_app_program(program: &str, paths: &ServicePaths) -> bool {
+    let program_path = Path::new(program);
+    if !is_normalized_absolute(program_path) || is_bare_system_temp_root(&paths.home) {
+        return false;
+    }
+    if program_path != paths.stable_app_executable {
+        return false;
+    }
+    let expected_rel_bundle = PathBuf::from("Applications").join(APP_BUNDLE_NAME);
+    if paths.stable_app_bundle.strip_prefix(&paths.home).ok() != Some(expected_rel_bundle.as_path())
+    {
+        return false;
+    }
+    let Ok(apps_meta) = fs::symlink_metadata(&paths.applications_dir) else {
+        return false;
+    };
+    if apps_meta.file_type().is_symlink() || !apps_meta.is_dir() {
+        return false;
+    }
+    if validate_app_bundle_layout(&paths.stable_app_bundle).is_err() {
+        return false;
+    }
+    let (Ok(canonical_home), Ok(canonical_bundle), Ok(canonical_exec)) = (
+        fs::canonicalize(&paths.home),
+        fs::canonicalize(&paths.stable_app_bundle),
+        fs::canonicalize(&paths.stable_app_executable),
+    ) else {
+        return false;
+    };
+    let expected_rel_exec = PathBuf::from("Contents")
+        .join("MacOS")
+        .join(APP_EXECUTABLE_NAME);
+    if canonical_exec.strip_prefix(&canonical_bundle).ok() != Some(expected_rel_exec.as_path()) {
+        return false;
+    }
+    if canonical_bundle.strip_prefix(&canonical_home).ok() != Some(expected_rel_bundle.as_path()) {
+        return false;
+    }
+    if !is_system_temp_path(&paths.home) && is_system_temp_path(&canonical_exec) {
+        return false;
+    }
+    true
+}
+
 /// Encode a managed plist for an explicit layout. Split output is byte-identical
 /// to the historical production plist; the host shape is only reachable through
 /// this internal option until a migration slice activates it.
@@ -2935,12 +3229,31 @@ fn encode_service_plist_for_layout(
     layout: ServiceLayout,
 ) -> Result<Vec<u8>, String> {
     let port = paths.port.to_string();
-    let arguments = match layout {
-        ServiceLayout::SplitCandidateV1 => vec!["candidate", "--port", port.as_str()],
-        ServiceLayout::SingleHostV1 => vec!["host", "run", "--port", port.as_str()],
+    let (program, arguments) = match layout {
+        ServiceLayout::SplitCandidateV1 => (
+            &paths.current_binary,
+            vec!["candidate", "--port", port.as_str()],
+        ),
+        ServiceLayout::SingleHostV1 => (
+            &paths.current_binary,
+            vec!["host", "run", "--port", port.as_str()],
+        ),
+        ServiceLayout::SingleHostAppV1 => {
+            if is_bare_system_temp_root(&paths.home)
+                || !is_normalized_absolute(&paths.stable_app_executable)
+            {
+                return Err(
+                    "stable app executable path is not valid for single_host_app_v1".to_owned(),
+                );
+            }
+            (
+                &paths.stable_app_executable,
+                vec!["host", "run", "--port", port.as_str()],
+            )
+        }
     };
     let mut env = env.clone();
-    if layout == ServiceLayout::SingleHostV1 {
+    if layout.is_single_host() {
         // The host owns TCC in-process; never persist the external broker mode
         // or broker expectation into a single-host plist.
         env.remove("HERDR_MCP_TCC_BROKER");
@@ -2957,7 +3270,7 @@ fn encode_service_plist_for_layout(
     root.insert(
         "ProgramArguments".to_owned(),
         PlistValue::Array(
-            std::iter::once(paths.current_binary.to_string_lossy().into_owned())
+            std::iter::once(program.to_string_lossy().into_owned())
                 .chain(arguments.iter().map(|value| (*value).to_owned()))
                 .map(PlistValue::String)
                 .collect(),
@@ -3045,28 +3358,41 @@ fn describe_service(
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
-    let rust_binary_owned = label == Some(paths.service_label.as_str())
-        && program_arguments.first().map(String::as_str)
-            == Some(paths.current_binary.to_string_lossy().as_ref())
+    let header_owned = label == Some(paths.service_label.as_str())
         && env.get("HERDR_MCP_SERVICE_IMPL").map(String::as_str) == Some(SERVICE_IMPL);
-    let shape = program_arguments.get(1).map(String::as_str);
-    let shape_layout = match (shape, program_arguments.get(2).map(String::as_str)) {
-        (Some("candidate"), _) => Some(ServiceLayout::SplitCandidateV1),
-        (Some("host"), Some("run")) => Some(ServiceLayout::SingleHostV1),
-        _ => None,
+    let program = program_arguments.first().map(String::as_str);
+    let current_binary = paths.current_binary.to_string_lossy();
+    let arg1 = program_arguments.get(1).map(String::as_str);
+    let arg2 = program_arguments.get(2).map(String::as_str);
+    let raw_layout = env.get(SERVICE_LAYOUT_ENV_KEY).map(String::as_str);
+    let declared_layout = raw_layout.and_then(ServiceLayout::parse);
+    // A declared marker must agree with the command shape and binary path. A
+    // missing marker is accepted only for the split shape, which predates the
+    // marker; host shapes are always explicit so a hand-edited plist cannot
+    // promote itself.
+    let layout = if !header_owned || (raw_layout.is_some() && declared_layout.is_none()) {
+        None
+    } else {
+        match (declared_layout, program, arg1, arg2) {
+            (None | Some(ServiceLayout::SplitCandidateV1), Some(prog), Some("candidate"), _)
+                if prog == current_binary.as_ref() =>
+            {
+                Some(ServiceLayout::SplitCandidateV1)
+            }
+            (Some(ServiceLayout::SingleHostV1), Some(prog), Some("host"), Some("run"))
+                if prog == current_binary.as_ref() =>
+            {
+                Some(ServiceLayout::SingleHostV1)
+            }
+            (Some(ServiceLayout::SingleHostAppV1), Some(prog), Some("host"), Some("run"))
+                if validate_stable_app_program(prog, paths) =>
+            {
+                Some(ServiceLayout::SingleHostAppV1)
+            }
+            _ => None,
+        }
     };
-    let declared_layout = env
-        .get(SERVICE_LAYOUT_ENV_KEY)
-        .and_then(|value| ServiceLayout::parse(value));
-    // A declared marker must agree with the command shape. A missing marker is
-    // accepted only for the split shape, which predates the marker; the host
-    // shape is always explicit so a hand-edited plist cannot promote itself.
-    let layout = match (declared_layout, shape_layout) {
-        (Some(declared), Some(shape)) if declared == shape => Some(shape),
-        (None, Some(ServiceLayout::SplitCandidateV1)) => shape_layout,
-        _ => None,
-    };
-    let rust_owned = rust_binary_owned && layout.is_some();
+    let rust_owned = layout.is_some();
     let node_owned = label == Some(paths.service_label.as_str())
         && program_arguments
             .first()
@@ -3124,6 +3450,37 @@ fn watchdog_is_legacy_owned(bytes: Option<&[u8]>) -> Result<bool, String> {
     Ok(runs_legacy_script && args.contains(&"once"))
 }
 
+fn health_watchdog_is_owned(bytes: Option<&[u8]>, expected_label: &str) -> Result<bool, String> {
+    let Some(bytes) = bytes else {
+        return Ok(false);
+    };
+    let value = PlistValue::from_reader(Cursor::new(bytes))
+        .map_err(|error| format!("cannot parse health watchdog plist: {error}"))?;
+    let Some(dict) = value.as_dictionary() else {
+        return Ok(false);
+    };
+    if dict.get("Label").and_then(PlistValue::as_string) != Some(expected_label) {
+        return Ok(false);
+    }
+    let args = dict
+        .get("ProgramArguments")
+        .and_then(PlistValue::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(PlistValue::as_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let runs_watchdog_script = args.iter().any(|value| {
+        Path::new(value)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| matches!(name, "health-watchdog.sh" | "watchdog.sh"))
+    });
+    Ok(runs_watchdog_script && args.contains(&"once"))
+}
+
 fn annotate_generation_gc(result: &mut Value, report: Result<GenerationGcReport, String>) {
     let Some(object) = result.as_object_mut() else {
         return;
@@ -3179,6 +3536,7 @@ fn prune_obsolete_generations(paths: &ServicePaths) -> Result<GenerationGcReport
             protect_generation_target(target, &mut protected);
         }
     }
+    protected.extend(app_tx::protected_app_transaction_generations(paths)?);
 
     match fs::symlink_metadata(&paths.guardians_dir) {
         Ok(metadata) => {
@@ -3324,7 +3682,11 @@ fn prepare_generation(paths: &ServicePaths) -> Result<PreparedGeneration, String
 }
 
 fn switch_current(paths: &ServicePaths, generation: &PreparedGeneration) -> Result<(), String> {
-    let target = PathBuf::from("generations").join(&generation.generation_id);
+    switch_current_generation_id(paths, &generation.generation_id)
+}
+
+fn switch_current_generation_id(paths: &ServicePaths, generation_id: &str) -> Result<(), String> {
+    let target = PathBuf::from("generations").join(generation_id);
     if let Some(existing) = current_target(paths)?
         && !is_owned_generation_target(&existing)
     {
@@ -3938,7 +4300,7 @@ fn wait_for_service_health(
     let deadline = Instant::now() + HEALTH_BUDGET;
     while Instant::now() < deadline {
         let healthy = match descriptor.kind {
-            ServiceKind::Rust if descriptor.layout == Some(ServiceLayout::SingleHostV1) => {
+            ServiceKind::Rust if descriptor.layout.is_some_and(ServiceLayout::is_single_host) => {
                 descriptor
                     .env
                     .get("HERDR_MCP_RUNTIME_GENERATION")
@@ -3968,6 +4330,56 @@ fn wait_for_service_health(
         service_kind_name(&descriptor.kind),
         HEALTH_BUDGET.as_secs()
     ))
+}
+
+fn wait_for_precommit_candidate_health(
+    port: u16,
+    service_label: &str,
+    expected_generation: &str,
+    tx_id: &str,
+) -> Result<u64, String> {
+    wait_for_launchd_started(service_label)?;
+    let deadline = Instant::now() + HEALTH_BUDGET;
+    while Instant::now() < deadline {
+        if let Some(pid) = launchd_service_pid(service_label)
+            && fetch_health_payload(port).is_some_and(|health| {
+                host_precommit_health_matches(&health, expected_generation, pid, tx_id)
+            })
+        {
+            return Ok(pid);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err(format!(
+        "precommit candidate host for transaction {tx_id} (generation {expected_generation}) did not become health-ready on 127.0.0.1:{port} within {}s",
+        HEALTH_BUDGET.as_secs()
+    ))
+}
+
+pub(crate) fn host_precommit_health_matches(
+    health: &Value,
+    generation: &str,
+    pid: u64,
+    tx_id: &str,
+) -> bool {
+    let host = &health["single_host"];
+    let precommit = &health["precommit"];
+    health_payload_matches_generation(health, Some(generation))
+        && host["mode"] == "single_host"
+        && host["pid"].as_u64() == Some(pid)
+        && host["precommit_health_only"] == true
+        && host["business_admitted"] == false
+        && host["supervision"]["crash_loop"] == false
+        && host["subsystems"]["mcp"]["state"] == "precommit_health_only"
+        && host["subsystems"]["mcp"]["running"] == false
+        && host["subsystems"]["supervisor"]["state"] == "absent"
+        && host["subsystems"]["link"]["state"] == "absent"
+        && host["subsystems"]["tcc"]["running"] == true
+        && precommit["mode"] == "health_only"
+        && precommit["transaction_id"] == tx_id
+        && precommit["generation_id"] == generation
+        && precommit["pid"].as_u64() == Some(pid)
+        && precommit["business_admitted"] == false
 }
 
 fn host_health_matches(health: &Value, generation: &str, pid: u64) -> bool {
@@ -4009,6 +4421,26 @@ fn wait_for_generation_health(
         "Rust service generation {generation} did not become healthy on 127.0.0.1:{port} within {}s",
         HEALTH_BUDGET.as_secs()
     ))
+}
+
+pub(super) fn project_lifecycle(
+    req: super::lifecycle_probe::LifecycleRequest<'_>,
+    home: &Path,
+    config: &Path,
+    instance: &InstanceId,
+    executable: &Path,
+    caller_state: Option<&Path>,
+    default_candidate: &Path,
+) -> super::lifecycle_probe::LifecycleIntent {
+    let p = ServicePaths::for_values(
+        instance.clone(),
+        home.into(),
+        config.into(),
+        executable.into(),
+        executable.into(),
+        config.join("herdr.sock"),
+    );
+    app_tx::lifecycle_intent::project_with_roots(&p, req, caller_state, default_candidate)
 }
 
 #[cfg(test)]
@@ -4993,6 +5425,246 @@ mod tests {
     }
 
     #[test]
+    fn single_host_app_layout_uses_stable_app_bundle_and_keeps_legacy_plists() {
+        let (root, paths) = fixture();
+        assert_eq!(
+            paths.stable_app_bundle,
+            paths.home.join("Applications").join("Herdr MCP.app")
+        );
+        assert_eq!(
+            paths.stable_app_executable,
+            paths
+                .home
+                .join("Applications")
+                .join("Herdr MCP.app/Contents/MacOS/herdr-mcp")
+        );
+        assert_eq!(
+            paths.generation_app_bundle("rust-abc"),
+            paths.generations_dir.join("rust-abc/Herdr MCP.app")
+        );
+        assert_eq!(
+            paths.generation_app_executable("rust-abc"),
+            paths
+                .generations_dir
+                .join("rust-abc/Herdr MCP.app/Contents/MacOS/herdr-mcp")
+        );
+
+        let generation = prepare_generation(&paths).unwrap();
+        let env = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+
+        // Build the stable ~/Applications/Herdr MCP.app bundle.
+        fs::create_dir_all(&paths.applications_dir).unwrap();
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &paths.stable_app_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+
+        let app_plist =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostAppV1).unwrap();
+        let app_descriptor = describe_service(Some(&app_plist), &paths).unwrap();
+        assert_eq!(app_descriptor.kind, ServiceKind::Rust);
+        assert_eq!(app_descriptor.layout, Some(ServiceLayout::SingleHostAppV1));
+        let (app_args, app_env) = plist_arguments_and_env(&app_plist);
+        assert_eq!(
+            app_args,
+            vec![
+                paths.stable_app_executable.to_string_lossy().into_owned(),
+                "host".to_owned(),
+                "run".to_owned(),
+                "--port".to_owned(),
+                paths.port.to_string(),
+            ]
+        );
+        assert_eq!(
+            app_env.get(SERVICE_LAYOUT_ENV_KEY).map(String::as_str),
+            Some("single_host_app_v1")
+        );
+        assert!(!app_env.contains_key("HERDR_MCP_TCC_BROKER"));
+        assert!(!layout_needs_separate_sidecars(Some(
+            ServiceLayout::SingleHostAppV1
+        )));
+
+        // Legacy split and current single-host plists remain recognized without rewriting.
+        let split = encode_service_plist(&paths, &env).unwrap();
+        let split_desc = describe_service(Some(&split), &paths).unwrap();
+        assert_eq!(split_desc.kind, ServiceKind::Rust);
+        assert_eq!(split_desc.layout, Some(ServiceLayout::SplitCandidateV1));
+
+        let host =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
+        let host_desc = describe_service(Some(&host), &paths).unwrap();
+        assert_eq!(host_desc.kind, ServiceKind::Rust);
+        assert_eq!(host_desc.layout, Some(ServiceLayout::SingleHostV1));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_host_app_layout_fails_closed_on_missing_bundle_temp_path_symlink_and_mismatch() {
+        let (root, paths) = fixture();
+        let generation = prepare_generation(&paths).unwrap();
+        let env = service_environment(&paths, &BTreeMap::new(), &generation).unwrap();
+
+        let app_plist =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostAppV1).unwrap();
+
+        // 1. Missing stable bundle on disk fails closed.
+        let missing_desc = describe_service(Some(&app_plist), &paths).unwrap();
+        assert_eq!(missing_desc.kind, ServiceKind::Other);
+        assert_eq!(missing_desc.layout, None);
+
+        // Build valid bundle for subsequent mismatch/path checks.
+        fs::create_dir_all(&paths.applications_dir).unwrap();
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &paths.stable_app_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+        assert_eq!(
+            describe_service(Some(&app_plist), &paths).unwrap().layout,
+            Some(ServiceLayout::SingleHostAppV1)
+        );
+
+        // 2. Marker / ProgramArguments / command shape mismatches fail closed.
+        let mut wrong_marker_on_current = env.clone();
+        wrong_marker_on_current.insert(
+            SERVICE_LAYOUT_ENV_KEY.to_owned(),
+            ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+        );
+        let split_with_app_marker = encode_service_plist(&paths, &wrong_marker_on_current).unwrap();
+        assert_eq!(
+            describe_service(Some(&split_with_app_marker), &paths)
+                .unwrap()
+                .kind,
+            ServiceKind::Other
+        );
+        let host_plist =
+            encode_service_plist_for_layout(&paths, &env, ServiceLayout::SingleHostV1).unwrap();
+        let host_with_app_marker = String::from_utf8(host_plist)
+            .unwrap()
+            .replace("single_host_v1", "single_host_app_v1");
+        let host_with_app_desc =
+            describe_service(Some(host_with_app_marker.as_bytes()), &paths).unwrap();
+        assert_eq!(host_with_app_desc.kind, ServiceKind::Other);
+        assert_eq!(host_with_app_desc.layout, None);
+        let app_plist_str = String::from_utf8(app_plist.clone()).unwrap();
+        let app_args_with_host_marker =
+            app_plist_str.replace("single_host_app_v1", "single_host_v1");
+        assert_eq!(
+            describe_service(Some(app_args_with_host_marker.as_bytes()), &paths)
+                .unwrap()
+                .kind,
+            ServiceKind::Other
+        );
+        let mut bad_cmd_plist = PlistValue::from_reader(Cursor::new(&app_plist)).unwrap();
+        bad_cmd_plist.as_dictionary_mut().unwrap().insert(
+            "ProgramArguments".to_owned(),
+            PlistValue::Array(vec![
+                PlistValue::String(paths.stable_app_executable.to_string_lossy().into_owned()),
+                PlistValue::String("candidate".to_owned()),
+                PlistValue::String("--port".to_owned()),
+                PlistValue::String(paths.port.to_string()),
+            ]),
+        );
+        let mut app_args_with_candidate = Vec::new();
+        bad_cmd_plist
+            .to_writer_xml(&mut app_args_with_candidate)
+            .unwrap();
+        assert_eq!(
+            describe_service(Some(&app_args_with_candidate), &paths)
+                .unwrap()
+                .kind,
+            ServiceKind::Other
+        );
+
+        // 3. Temporary / staging / generation paths fail closed even when marker matches.
+        let stable_exec_str = paths.stable_app_executable.to_string_lossy().into_owned();
+        for bad_program in [
+            "/tmp/Herdr MCP.app/Contents/MacOS/herdr-mcp".to_owned(),
+            paths
+                .applications_dir
+                .join(".Herdr MCP.app.tx1.new/Contents/MacOS/herdr-mcp")
+                .to_string_lossy()
+                .into_owned(),
+            paths
+                .stable_app_bundle
+                .join("herdr-mcp")
+                .to_string_lossy()
+                .into_owned(),
+            paths
+                .generation_app_executable(&generation.generation_id)
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let bad_plist = app_plist_str.replace(&stable_exec_str, &bad_program);
+            let bad_desc = describe_service(Some(bad_plist.as_bytes()), &paths).unwrap();
+            assert_eq!(
+                bad_desc.kind,
+                ServiceKind::Other,
+                "bad program path must fail closed: {bad_program}"
+            );
+            assert_eq!(bad_desc.layout, None);
+        }
+
+        // Bare /tmp home is rejected by both encoder and describe_service.
+        let tmp_home_paths = ServicePaths::for_values(
+            InstanceId::default_instance(),
+            PathBuf::from("/tmp"),
+            paths.config_dir.clone(),
+            paths.source_binary.clone(),
+            paths.orchestrator_binary.clone(),
+            paths.herdr_socket.clone(),
+        );
+        assert!(
+            encode_service_plist_for_layout(&tmp_home_paths, &env, ServiceLayout::SingleHostAppV1)
+                .is_err()
+        );
+
+        // 4. Symlinked executable or symlinked app bundle inside ~/Applications fails closed.
+        let exec_path = paths.stable_app_executable.clone();
+        fs::remove_file(&exec_path).unwrap();
+        std::os::unix::fs::symlink(&paths.source_binary, &exec_path).unwrap();
+        assert_eq!(
+            describe_service(Some(&app_plist), &paths).unwrap().kind,
+            ServiceKind::Other
+        );
+
+        fs::remove_dir_all(&paths.stable_app_bundle).unwrap();
+        let outside_bundle = root.join("outside.app");
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &outside_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_bundle, &paths.stable_app_bundle).unwrap();
+        assert_eq!(
+            describe_service(Some(&app_plist), &paths).unwrap().kind,
+            ServiceKind::Other
+        );
+
+        // 5. `service install` must never silently rewrite an installed single_host_app_v1 plist.
+        fs::remove_file(&paths.stable_app_bundle).unwrap();
+        crate::local_signing_identity::app_bundle::build_app_bundle(
+            &paths.source_binary,
+            &paths.stable_app_bundle,
+            "1.5.0",
+        )
+        .unwrap();
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        fs::write(&paths.plist, &app_plist).unwrap();
+        let lock = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let error = install_with_noop_checks(&paths, false, &lock, || false, || false).unwrap_err();
+        assert!(error.contains("single-host layout"));
+        assert_eq!(fs::read(&paths.plist).unwrap(), app_plist);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn generation_copy_is_content_addressed_and_current_pointer_is_managed() {
         let (root, paths) = fixture();
         let generation = prepare_generation(&paths).unwrap();
@@ -5360,7 +6032,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn watchdog_plist_bytes(label: &str, script: &str) -> Vec<u8> {
+    pub(super) fn watchdog_plist_bytes(label: &str, script: &str) -> Vec<u8> {
         let mut root = Dictionary::new();
         root.insert("Label".to_owned(), PlistValue::String(label.to_owned()));
         root.insert(
@@ -5445,6 +6117,107 @@ mod tests {
         assert_eq!(status["implementation"], "missing");
         assert_eq!(status["ok"], false);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn health_watchdog_identity_accepts_owned_plists_and_rejects_foreign_ones() {
+        let managed = watchdog_plist_bytes(
+            HEALTH_WATCHDOG_LABEL,
+            "/Users/example/.config/herdr-mcp/health-watchdog.sh",
+        );
+        assert!(health_watchdog_is_owned(Some(&managed), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let legacy_checkout = watchdog_plist_bytes(
+            HEALTH_WATCHDOG_LABEL,
+            "/Users/example/src/herdr-mcp/bin/watchdog.sh",
+        );
+        assert!(health_watchdog_is_owned(Some(&legacy_checkout), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let named_label = "dev.herdr-mcp.uat.health-watchdog";
+        let named = watchdog_plist_bytes(
+            named_label,
+            "/Users/example/.config/herdr-mcp/instances/uat/health-watchdog.sh",
+        );
+        assert!(health_watchdog_is_owned(Some(&named), named_label).unwrap());
+        assert!(!health_watchdog_is_owned(Some(&named), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let wrong_label = watchdog_plist_bytes(
+            WATCHDOG_LABEL,
+            "/Users/example/.config/herdr-mcp/health-watchdog.sh",
+        );
+        assert!(!health_watchdog_is_owned(Some(&wrong_label), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let foreign_script = watchdog_plist_bytes(
+            HEALTH_WATCHDOG_LABEL,
+            "/Users/example/bin/custom-watchdog.sh",
+        );
+        assert!(!health_watchdog_is_owned(Some(&foreign_script), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let mut missing_once = Dictionary::new();
+        missing_once.insert(
+            "Label".to_owned(),
+            PlistValue::String(HEALTH_WATCHDOG_LABEL.to_owned()),
+        );
+        missing_once.insert(
+            "ProgramArguments".to_owned(),
+            PlistValue::Array(vec![
+                PlistValue::String("/bin/bash".to_owned()),
+                PlistValue::String(
+                    "/Users/example/.config/herdr-mcp/health-watchdog.sh".to_owned(),
+                ),
+            ]),
+        );
+        let mut missing_once_bytes = Vec::new();
+        PlistValue::Dictionary(missing_once)
+            .to_writer_xml(&mut missing_once_bytes)
+            .unwrap();
+        assert!(
+            !health_watchdog_is_owned(Some(&missing_once_bytes), HEALTH_WATCHDOG_LABEL).unwrap()
+        );
+        assert!(!health_watchdog_is_owned(None, HEALTH_WATCHDOG_LABEL).unwrap());
+    }
+
+    #[test]
+    fn single_owner_sidecar_lists_keep_all_non_health_labels() {
+        let (root, paths) = fixture();
+        let all = single_owner_excluded_sidecars_in(&paths, true);
+        let without_health = single_owner_excluded_sidecars_in(&paths, false);
+        assert!(all.contains(&paths.watchdog_label.as_str()));
+        assert!(all.contains(&paths.health_watchdog_label.as_str()));
+        assert!(!without_health.contains(&paths.health_watchdog_label.as_str()));
+        assert!(without_health.contains(&paths.watchdog_label.as_str()));
+        assert_eq!(all.len(), without_health.len() + 1);
+
+        let default_paths = ServicePaths::for_values(
+            InstanceId::default_instance(),
+            root.join("home-default"),
+            root.join("cfg-default"),
+            root.join("src"),
+            root.join("orch"),
+            root.join("herdr.sock"),
+        );
+        let default_all = single_owner_excluded_sidecars_in(&default_paths, true);
+        let default_without_health = single_owner_excluded_sidecars_in(&default_paths, false);
+        assert_eq!(
+            default_all,
+            vec![
+                default_paths.watchdog_label.as_str(),
+                default_paths.health_watchdog_label.as_str(),
+                crate::link::ownership::LINK_LABEL,
+                crate::link::ownership::LINK_PROD_LABEL,
+                crate::herdr_supervisor::LABEL,
+            ]
+        );
+        assert_eq!(
+            default_without_health,
+            vec![
+                default_paths.watchdog_label.as_str(),
+                crate::link::ownership::LINK_LABEL,
+                crate::link::ownership::LINK_PROD_LABEL,
+                crate::herdr_supervisor::LABEL,
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

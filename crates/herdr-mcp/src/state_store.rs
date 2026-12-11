@@ -19,8 +19,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod bridge_open;
 pub(crate) mod decision_gates;
 pub mod mutation_leases;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod ro_snapshot;
 mod schema;
 pub(crate) mod work_journal;
 use mutation_leases::ensure_mutation_leases_auxiliary_schema;
@@ -844,6 +848,8 @@ pub struct BrowserDispatchResultRecord {
 pub struct StateStore {
     path: Option<PathBuf>,
     conn: Connection,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _temp_snapshot: Option<ro_snapshot::TempSnapshotDir>,
     /// #771: turns the extension delivered while their conversation had no
     /// session row yet (a brand-new chat). Memory only: it is diagnostic
     /// evidence for one `parent_session.reason`, never binding authority, and
@@ -865,6 +871,112 @@ struct UnregisteredSourceTurn {
     provider: String,
     user_text_sha256: String,
     recorded_at: i64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_SNAPSHOT_DB_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_SNAPSHOT_WAL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn resolve_snapshot_db_path(db_path: &Path) -> Result<PathBuf, String> {
+    if db_path.is_absolute() {
+        Ok(db_path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|error| format!("cannot resolve current directory: {error}"))?
+            .join(db_path))
+    }
+}
+
+/// Read an existing SQLite database at `db_path` inside a single read
+/// transaction using the strict read-only VFS (when `-wal` + `-shm` exist) or a
+/// `PENDING_BYTE` lock-proven private snapshot (when `-shm` is absent). Never
+/// creates sidecars or opens a live mutable file with `immutable=1`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn read_existing_sqlite_snapshot<T>(
+    db_path: &Path,
+    read_fn: impl FnMut(&Connection) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match std::fs::symlink_metadata(db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "state database {} must be a regular file",
+                    db_path.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect state database {}: {error}",
+                db_path.display()
+            ));
+        }
+    }
+    let abs_path = resolve_snapshot_db_path(db_path)?;
+    let parent = abs_path.parent().ok_or_else(|| {
+        format!(
+            "state database {} has no parent directory",
+            abs_path.display()
+        )
+    })?;
+    let file_name = abs_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("state database {} has invalid filename", abs_path.display()))?;
+    ro_snapshot::read_existing_db_in_single_ro_tx(
+        parent,
+        file_name,
+        MAX_SNAPSHOT_DB_BYTES,
+        MAX_SNAPSHOT_WAL_BYTES,
+        "state database",
+        read_fn,
+    )
+}
+
+/// Execute a single-read-transaction preflight query against `<dir>/state.db`
+/// using the strict read-only VFS / `PENDING_BYTE` lock protocol.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_existing_service_preflight<T>(
+    dir: &Path,
+    read_fn: impl FnMut(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    reject_symlink(dir, "state dir")?;
+    let abs_dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot resolve current directory: {error}"))?
+            .join(dir)
+    };
+    ro_snapshot::read_existing_db_in_single_ro_tx(
+        &abs_dir,
+        "state.db",
+        MAX_SNAPSHOT_DB_BYTES,
+        MAX_SNAPSHOT_WAL_BYTES,
+        "service state database",
+        read_fn,
+    )?
+    .ok_or_else(|| "service state database is missing".to_owned())
+}
+
+/// Stage a private writable copy of `db_path` (plus any `-wal`) under an
+/// exclusive `PENDING_BYTE` lock proof for `VACUUM INTO` without opening or
+/// creating sidecars on the source file.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn open_temp_snapshot_for_vacuum(
+    db_path: &Path,
+) -> Result<(Connection, ro_snapshot::TempSnapshotDir), String> {
+    reject_symlink(db_path, "database file")?;
+    let abs_path = resolve_snapshot_db_path(db_path)?;
+    ro_snapshot::open_existing_db_for_vacuum(
+        &abs_path,
+        MAX_SNAPSHOT_DB_BYTES,
+        MAX_SNAPSHOT_WAL_BYTES,
+        "state database",
+    )
 }
 
 /// Numbered migrations plus the additive auxiliary schema chain executed on
@@ -925,6 +1037,174 @@ fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), FirstOp
     Ok(())
 }
 
+/// Business stores proven by a bridge owner takeover in this process, keyed by
+/// canonical state dir: `(dir identity, state.db identity)`. Once bound, every
+/// by-path open in this process is decided by `bridge_governed_open`, so no
+/// later writer (exec registry, compactor, or any future one) can create or
+/// migrate a substituted business store.
+#[cfg(target_os = "macos")]
+type BridgeStoreBinding = ((u64, u64), (u64, u64));
+
+#[cfg(target_os = "macos")]
+fn bridge_bound_stores()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, BridgeStoreBinding>> {
+    static BOUND: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PathBuf, BridgeStoreBinding>>,
+    > = std::sync::OnceLock::new();
+    BOUND.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Record the takeover-proven identities of `state_dir` for this process. A
+/// second binding of the same dir object, under any spelling (firmlinks give
+/// one dir several canonical paths), must carry the same identities.
+#[cfg(target_os = "macos")]
+pub(crate) fn bind_bridge_business_store(
+    state_dir: &Path,
+    dir_id: (u64, u64),
+    store_id: (u64, u64),
+) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(state_dir)
+        .map_err(|error| format!("cannot canonicalize bound state dir: {error}"))?;
+    if object_identity(&canonical) != Some(dir_id) {
+        return Err("bound state dir is not the proven dir object".to_owned());
+    }
+    let mut bound = bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let same_object = bound
+        .iter()
+        .filter(|(key, binding)| **key == canonical || binding.0 == dir_id)
+        .map(|(_, binding)| *binding)
+        .collect::<Vec<_>>();
+    if same_object
+        .iter()
+        .any(|binding| *binding != (dir_id, store_id))
+    {
+        return Err("conflicting business store binding in this process".to_owned());
+    }
+    if same_object.is_empty() {
+        bound.insert(canonical, (dir_id, store_id));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn unbind_bridge_business_store_for_test(state_dir: &Path) {
+    let key = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+}
+
+/// `(dev, ino)` of `path` following symlinks, if it exists.
+#[cfg(target_os = "macos")]
+fn object_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// The directory `create_dir_all(dir)` would end in when `dir` does not resolve
+/// yet: the canonical nearest existing ancestor with the remaining components
+/// applied in order. Missing components cannot be symlinks, so `missing/..`
+/// collapses exactly as the kernel will once `missing` is created. The caller
+/// still decides by the identity of the resulting dir, never by its spelling.
+#[cfg(target_os = "macos")]
+fn dir_after_create(dir: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut existing = dir;
+    let mut remainder = Vec::new();
+    let base = loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            break canonical;
+        }
+        remainder.push(existing.components().next_back()?);
+        existing = existing
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    };
+    let mut resolved = base;
+    for component in remainder.into_iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => resolved.push(name),
+            _ => {}
+        }
+    }
+    Some(resolved)
+}
+
+#[cfg(target_os = "macos")]
+fn bridge_governed_open(path: &Path) -> Option<Result<StateStore, String>> {
+    let bound = bridge_bound_stores()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    governed_open_with(&bound, path)
+}
+
+/// Decide a by-path open of `path` against takeover bindings. Only object
+/// identity decides, never spelling, so case/Unicode variants, `..`, relative
+/// paths, symlinks, firmlinks and hard links all resolve the same way:
+/// - the target file is the proven store, or the target dir is the proven dir
+///   and the name is `state.db` (ASCII case-insensitive): bound open, which
+///   re-proves the dir at its canonical location and refuses if it moved;
+/// - any other name inside the proven dir: refused;
+/// - the proven dir is missing or replaced at its canonical location: every
+///   by-path open in this process is refused, since a new dir or store
+///   anywhere could be its substitute.
+///
+/// `None` means no binding governs the open. Never creates or migrates.
+#[cfg(target_os = "macos")]
+fn governed_open_with(
+    bound: &std::collections::BTreeMap<PathBuf, BridgeStoreBinding>,
+    path: &Path,
+) -> Option<Result<StateStore, String>> {
+    if bound.is_empty() {
+        return None;
+    }
+    let refuse = |reason: &str| {
+        Some(Err(format!(
+            "bridge_owner_takeover_refused:store_identity_mismatch:{reason}"
+        )))
+    };
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let target_dir = object_identity(parent)
+        .or_else(|| dir_after_create(parent).and_then(|dir| object_identity(&dir)));
+    let target_file = object_identity(path);
+    for (bound_dir, &(dir_id, store_id)) in bound {
+        let is_business_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("state.db"));
+        if target_file == Some(store_id) || (target_dir == Some(dir_id) && is_business_name) {
+            return Some(open_bridge_bound(bound_dir, (dir_id, store_id)));
+        }
+        if target_dir == Some(dir_id) {
+            return refuse("bound business state dir hosts only the business store");
+        }
+    }
+    for (bound_dir, &(dir_id, _)) in bound {
+        if object_identity(bound_dir) != Some(dir_id) {
+            return refuse("bound business state dir is missing or replaced");
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn open_bridge_bound(dir: &Path, binding: BridgeStoreBinding) -> Result<StateStore, String> {
+    StateStore::open_existing_bound(dir, binding.0, binding.1)
+        .map_err(|error| format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}"))
+}
+
 impl StateStore {
     /// Open (creating and migrating as needed) a database at `path`.
     ///
@@ -942,12 +1222,18 @@ impl StateStore {
             return Ok(Self {
                 path: None,
                 conn,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                _temp_snapshot: None,
                 unregistered_source_turns: Vec::new(),
                 request_ledger: crate::request_ledger::RequestLedger::default(),
                 durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
             });
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(governed) = bridge_governed_open(path) {
+            return governed;
+        }
         ensure_parent_dirs(path)?;
         prepare_db_file(path)?;
         let mut conn = open_connection_until(Some(path), deadline)?;
@@ -957,6 +1243,8 @@ impl StateStore {
         Ok(Self {
             path: Some(path.to_path_buf()),
             conn,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _temp_snapshot: None,
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
             durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -1045,11 +1333,15 @@ impl StateStore {
     pub fn open_in_dir(state_dir: impl AsRef<Path>, db_name: &str) -> Result<Self, String> {
         let dir = state_dir.as_ref();
         reject_symlink(dir, "state dir")?;
+        let file_name = db_file_name(db_name)?;
+        #[cfg(target_os = "macos")]
+        if let Some(governed) = bridge_governed_open(&dir.join(&file_name)) {
+            return governed;
+        }
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create state dir {}: {error}", dir.display()))?;
         #[cfg(unix)]
         secure_dir(dir)?;
-        let file_name = db_file_name(db_name)?;
         let path = dir.join(file_name);
         prepare_db_file(&path)?;
         let deadline = first_open_deadline();
@@ -1060,6 +1352,153 @@ impl StateStore {
         Ok(Self {
             path: Some(path),
             conn,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            _temp_snapshot: None,
+            unregistered_source_turns: Vec::new(),
+            request_ledger: crate::request_ledger::RequestLedger::default(),
+            durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
+        })
+    }
+
+    /// Open an existing `state.db` bound to the exact `(dev, ino)` directory and
+    /// file identities proven by bridge takeover admission. Refuses missing
+    /// files, symlinks, mismatched identities, or non-current schemas without
+    /// creating a file or running first-open migrations on a foreign object.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_existing_bound(
+        state_dir: &Path,
+        expected_dir_id: (u64, u64),
+        expected_store_id: (u64, u64),
+    ) -> Result<Self, String> {
+        use rusqlite::{OpenFlags, config::DbConfig};
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, statat};
+
+        reject_symlink(state_dir, "state dir")?;
+        let canonical = std::fs::canonicalize(state_dir).map_err(|error| {
+            format!(
+                "cannot canonicalize state dir {}: {error}",
+                state_dir.display()
+            )
+        })?;
+        if canonical != state_dir {
+            return Err(format!(
+                "state dir {} is not canonical",
+                state_dir.display()
+            ));
+        }
+        let dir_fd = open(
+            state_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("cannot pin state dir {}: {error}", state_dir.display()))?;
+        let verify_dir_and_db = || -> Result<(), String> {
+            let dir_stat =
+                fstat(&dir_fd).map_err(|error| format!("cannot stat pinned state dir: {error}"))?;
+            if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory
+                || (dir_stat.st_dev as u64, dir_stat.st_ino) != expected_dir_id
+            {
+                return Err("state directory identity mismatch".to_owned());
+            }
+            let db_stat = statat(&dir_fd, "state.db", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| format!("cannot inspect bound state store: {error}"))?;
+            if FileType::from_raw_mode(db_stat.st_mode) != FileType::RegularFile
+                || (db_stat.st_dev as u64, db_stat.st_ino) != expected_store_id
+            {
+                return Err("state store object identity mismatch".to_owned());
+            }
+            Ok(())
+        };
+        verify_dir_and_db()?;
+
+        let path = state_dir.join("state.db");
+        let mut conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| format!("cannot open bound state store {}: {error}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+            .map_err(|error| format!("cannot set busy_timeout: {error}"))?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)
+            .map_err(|error| format!("cannot enable foreign_keys: {error}"))?;
+        verify_dir_and_db()?;
+
+        let version = schema::i64_schema_version(&conn).map_err(|error| error.to_string())?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "bound state store schema version {version} does not match expected {SCHEMA_VERSION}"
+            ));
+        }
+
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|error| format!("cannot read bound state store journal_mode: {error}"))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64);
+            loop {
+                match conn.pragma_update(None, "journal_mode", "WAL") {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let locked = matches!(
+                            error,
+                            rusqlite::Error::SqliteFailure(
+                                rusqlite::ffi::Error {
+                                    code: rusqlite::ErrorCode::DatabaseBusy,
+                                    ..
+                                },
+                                _
+                            )
+                        );
+                        if !locked || std::time::Instant::now() >= deadline {
+                            return Err(format!("cannot enable WAL on bound store: {error}"));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        run_first_open_schema_chain(&mut conn, first_open_deadline())?;
+        verify_dir_and_db()?;
+
+        Ok(Self {
+            path: Some(path),
+            conn,
+            _temp_snapshot: None,
+            unregistered_source_turns: Vec::new(),
+            request_ledger: crate::request_ledger::RequestLedger::default(),
+            durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
+        })
+    }
+
+    /// Existing host-app ledger only: no directory creation, chmod, schema
+    /// migrations, WAL-mode transition, sidecar creation, or application writes
+    /// during preflight. Uses the strict read-only VFS when `-wal` + `-shm`
+    /// exist, or a `PENDING_BYTE`-locked private snapshot when `-shm` is absent.
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_existing_for_service_preflight(dir: &Path) -> Result<Self, String> {
+        reject_symlink(dir, "state dir")?;
+        let abs_dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("cannot resolve current directory: {error}"))?
+                .join(dir)
+        };
+        let (conn, temp_snapshot) = ro_snapshot::open_existing_db_readonly_connection(
+            &abs_dir,
+            "state.db",
+            MAX_SNAPSHOT_DB_BYTES,
+            MAX_SNAPSHOT_WAL_BYTES,
+            "service state database",
+        )?;
+        let canonical = std::fs::canonicalize(&abs_dir)
+            .map_err(|e| format!("cannot resolve existing service ledger directory: {e}"))?;
+        Ok(Self {
+            path: Some(canonical.join("state.db")),
+            conn,
+            _temp_snapshot: temp_snapshot,
             unregistered_source_turns: Vec::new(),
             request_ledger: crate::request_ledger::RequestLedger::default(),
             durable_boot_id: crate::durable_request_ledger::new_durable_boot_id(),
@@ -7984,8 +8423,9 @@ fn decode_browser_dispatch(stored: StoredBrowserDispatch) -> Result<BrowserDispa
 /// several current-generation sessions keeps every locator. Endpoints and
 /// providers are never crossed: the same URL on another browser profile or
 /// adapter is independent state.
-const RETIRE_STALE_BROWSER_SESSION_LOCATORS_SQL: &str = r#"
-DELETE FROM browser_resource_locators
+macro_rules! stale_locator_condition {
+    () => {
+        r#"
 WHERE EXISTS (
     SELECT 1
     FROM browser_resources stale
@@ -8012,7 +8452,19 @@ WHERE EXISTS (
             AND current_session.observation_generation = p.observation_generation
       )
 )
-"#;
+"#
+    };
+}
+const RETIRE_STALE_BROWSER_SESSION_LOCATORS_SQL: &str = concat!(
+    "DELETE FROM browser_resource_locators ",
+    stale_locator_condition!()
+);
+#[cfg(target_os = "macos")]
+const HAS_STALE_BROWSER_SESSION_LOCATORS_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM browser_resource_locators ",
+    stale_locator_condition!(),
+    ")"
+);
 
 /// Retire same-generation locators of the *same* conversation observed under a
 /// different parent (#740). Parameters: `?1` the just-written session ref,
@@ -9084,6 +9536,123 @@ pub struct ServiceRollbackRecord {
     pub state: String,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const META_APP_TX_COMMIT_OWNERSHIP: &str = "app_tx_commit_ownership";
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AppTxCommitOwnershipRecord {
+    pub transaction_id: String,
+    pub kind: String,
+    pub generation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_id: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn upsert_app_tx_commit_ownership(
+    tx: &rusqlite::Transaction<'_>,
+    record: &AppTxCommitOwnershipRecord,
+) -> Result<(), String> {
+    let value = serde_json::to_string(record)
+        .map_err(|error| format!("cannot encode app transaction commit ownership: {error}"))?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_APP_TX_COMMIT_OWNERSHIP, value],
+    )
+    .map_err(|error| format!("cannot record app transaction commit ownership: {error}"))?;
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn clear_app_tx_commit_ownership(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        [META_APP_TX_COMMIT_OWNERSHIP],
+    )
+    .map_err(|error| format!("cannot clear app transaction commit ownership: {error}"))?;
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_app_tx_commit_ownership_in(
+    conn: &Connection,
+) -> Result<Option<AppTxCommitOwnershipRecord>, String> {
+    let raw = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [META_APP_TX_COMMIT_OWNERSHIP],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("cannot read app transaction commit ownership: {error}"))?;
+    raw.map(|value| {
+        serde_json::from_str::<AppTxCommitOwnershipRecord>(&value)
+            .map_err(|error| format!("cannot decode app transaction commit ownership: {error}"))
+    })
+    .transpose()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_active_runtime_generation_in(
+    conn: &Connection,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    conn.query_row(
+        "SELECT generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+         FROM runtime_generations WHERE state = 'active'",
+        [],
+        |row| {
+            Ok(RuntimeGenerationRecord {
+                generation_id: row.get(0)?,
+                runtime_path: row.get(1)?,
+                sha256: row.get(2)?,
+                source: row.get(3)?,
+                state: row.get(4)?,
+                installed_at: row.get(5)?,
+                activated_at: row.get(6)?,
+                deactivated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| format!("cannot read active runtime generation: {error}"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_latest_ready_service_rollback_in(
+    conn: &Connection,
+) -> Result<Option<ServiceRollbackRecord>, String> {
+    conn.query_row(
+        "SELECT rollback_id, source_kind, activated_generation_id,
+                server_plist_backup, watchdog_plist_backup,
+                previous_current_target, server_was_loaded,
+                watchdog_was_loaded, created_at, state
+         FROM service_rollbacks
+         WHERE state = 'ready'
+         ORDER BY created_at DESC LIMIT 1",
+        [],
+        decode_service_rollback,
+    )
+    .optional()
+    .map_err(|error| format!("cannot read ready service rollback: {error}"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_service_rollback_state_in(
+    conn: &Connection,
+    rollback_id: &str,
+) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT state FROM service_rollbacks WHERE rollback_id = ?1",
+        [rollback_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| format!("cannot read service rollback state: {error}"))
+}
+
 impl StateStore {
     pub fn record_exec_running(
         &self,
@@ -9843,6 +10412,7 @@ impl StateStore {
             )
             .map_err(|error| format!("cannot record generation transition: {error}"))?;
         }
+        clear_app_tx_commit_ownership(&tx)?;
         tx.commit()
             .map_err(|error| format!("cannot commit generation activation: {error}"))
     }
@@ -9881,27 +10451,23 @@ impl StateStore {
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn active_runtime_generation(&self) -> Result<Option<RuntimeGenerationRecord>, String> {
+        read_active_runtime_generation_in(&self.conn)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn record_app_tx_commit_ownership_for_test(
+        &self,
+        record: &AppTxCommitOwnershipRecord,
+    ) -> Result<(), String> {
+        let value = serde_json::to_string(record).map_err(|error| error.to_string())?;
         self.conn
-            .query_row(
-                "SELECT generation_id, runtime_path, sha256, source, state,
-                        installed_at, activated_at, deactivated_at
-                 FROM runtime_generations WHERE state = 'active'",
-                [],
-                |row| {
-                    Ok(RuntimeGenerationRecord {
-                        generation_id: row.get(0)?,
-                        runtime_path: row.get(1)?,
-                        sha256: row.get(2)?,
-                        source: row.get(3)?,
-                        state: row.get(4)?,
-                        installed_at: row.get(5)?,
-                        activated_at: row.get(6)?,
-                        deactivated_at: row.get(7)?,
-                    })
-                },
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_APP_TX_COMMIT_OWNERSHIP, value],
             )
-            .optional()
-            .map_err(|error| format!("cannot read active runtime generation: {error}"))
+            .map_err(|error| format!("cannot record test app transaction ownership: {error}"))?;
+        Ok(())
     }
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service path
@@ -9952,6 +10518,242 @@ impl StateStore {
             )
             .map_err(|error| format!("cannot record generation transition: {error}"))?;
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn activate_bridge_runtime_generation_in(
+        tx: &rusqlite::Transaction<'_>,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        tx.execute(
+            "INSERT INTO runtime_generations (
+                generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+             ) VALUES (?1, ?2, ?3, 'legacy-bridge', 'staged', ?4, NULL, NULL)
+             ON CONFLICT(generation_id) DO UPDATE SET
+                runtime_path = excluded.runtime_path,
+                sha256 = excluded.sha256,
+                source = excluded.source,
+                installed_at = MIN(runtime_generations.installed_at, excluded.installed_at)",
+            params![generation_id, runtime_path, sha256, now_ms],
+        )
+        .map_err(|error| format!("cannot stage bridge runtime generation: {error}"))?;
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, generation_id],
+        )
+        .map_err(|error| format!("cannot demote previous active runtime generation: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE runtime_generations
+                 SET state = 'active', activated_at = COALESCE(activated_at, ?1),
+                     deactivated_at = NULL
+                 WHERE generation_id = ?2",
+                params![now_ms, generation_id],
+            )
+            .map_err(|error| format!("cannot activate bridge runtime generation: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "bridge runtime generation activation updated {changed} rows"
+            ));
+        }
+        tx.execute(
+            "UPDATE service_rollbacks SET state = 'superseded'
+             WHERE state = 'ready' AND activated_generation_id <> ?1",
+            [generation_id],
+        )
+        .map_err(|error| format!("cannot supersede stale service rollback: {error}"))?;
+        clear_app_tx_commit_ownership(tx)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bridge_runtime_ledger_matches(
+        conn: &Connection,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        let active_matches = read_active_runtime_generation_in(conn)?.is_some_and(|record| {
+            record.generation_id == generation_id
+                && record.runtime_path == runtime_path
+                && record.sha256 == sha256
+        });
+        if !active_matches {
+            return Ok(false);
+        }
+        let stale_ready_rollback = read_latest_ready_service_rollback_in(conn)?
+            .is_some_and(|rb| rb.activated_generation_id != generation_id);
+        Ok(!stale_ready_rollback)
+    }
+
+    /// Record a bridge owner takeover generation transition at most once per
+    /// `trigger` (which encodes the `job_id`), activate the target generation
+    /// in `runtime_generations` (superseding any stale `ready` rollback for
+    /// a prior generation), and always prove live store read/write health
+    /// inside an IMMEDIATE transaction. On retries for the same job, avoids
+    /// appending duplicate user-visible `service_events` rows by running an
+    /// ephemeral probe row in `meta`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn verify_and_record_bridge_generation_transition_once(
+        &mut self,
+        transition: &GenerationTransitionRecord,
+        target_runtime_path: &str,
+        target_sha256: &str,
+    ) -> Result<(), String> {
+        let target_generation = transition
+            .new_generation
+            .as_deref()
+            .ok_or_else(|| "bridge generation transition missing new_generation".to_owned())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin bridge store rw transaction: {error}"))?;
+        let already_recorded = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT detail FROM service_events
+                     WHERE action = 'generation_transition'
+                       AND outcome = 'committed'
+                       AND generation_id IS ?1
+                     ORDER BY event_id DESC",
+                )
+                .map_err(|error| format!("cannot query generation transitions: {error}"))?;
+            let mut rows = stmt
+                .query(params![transition.new_generation.as_deref()])
+                .map_err(|error| format!("cannot iterate generation transitions: {error}"))?;
+            let mut found = false;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| format!("cannot read generation transition row: {error}"))?
+            {
+                let detail: String = row.get(0).map_err(|error| {
+                    format!("cannot decode generation transition detail: {error}")
+                })?;
+                if let Ok(existing) = serde_json::from_str::<GenerationTransitionRecord>(&detail)
+                    && existing.trigger == transition.trigger
+                    && existing.previous_generation == transition.previous_generation
+                    && existing.new_generation == transition.new_generation
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if already_recorded {
+            if !Self::bridge_runtime_ledger_matches(
+                &tx,
+                target_generation,
+                target_runtime_path,
+                target_sha256,
+            )? {
+                Self::activate_bridge_runtime_generation_in(
+                    &tx,
+                    target_generation,
+                    target_runtime_path,
+                    target_sha256,
+                    transition.timestamp_ms,
+                )?;
+                if !Self::bridge_runtime_ledger_matches(
+                    &tx,
+                    target_generation,
+                    target_runtime_path,
+                    target_sha256,
+                )? {
+                    return Err("bridge runtime generation ledger readback mismatch".to_owned());
+                }
+            }
+            let probe_value = format!("{}:{}", transition.trigger, transition.timestamp_ms);
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('bridge_owner_rw_probe', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![&probe_value],
+            )
+            .map_err(|error| format!("cannot write business store rw probe: {error}"))?;
+            let readback: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'bridge_owner_rw_probe'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read back business store rw probe: {error}"))?;
+            if readback.as_deref() != Some(probe_value.as_str()) {
+                return Err("business state store rw probe readback mismatch".to_owned());
+            }
+            tx.execute("DELETE FROM meta WHERE key = 'bridge_owner_rw_probe'", [])
+                .map_err(|error| format!("cannot clean up business store rw probe: {error}"))?;
+        } else {
+            let prior_ts = tx
+                .query_row(
+                    "SELECT at FROM service_events
+                     WHERE action = 'generation_transition' AND outcome = 'committed'
+                     ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| format!("cannot read latest generation transition ts: {error}"))?
+                .unwrap_or(0);
+            let final_transition = GenerationTransitionRecord {
+                timestamp_ms: transition.timestamp_ms.max(prior_ts.saturating_add(1)),
+                ..transition.clone()
+            };
+            Self::activate_bridge_runtime_generation_in(
+                &tx,
+                target_generation,
+                target_runtime_path,
+                target_sha256,
+                final_transition.timestamp_ms,
+            )?;
+            let detail = serde_json::to_string(&final_transition)
+                .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+            if detail.len() > 512 {
+                return Err("generation transition detail exceeds service event bound".to_owned());
+            }
+            tx.execute(
+                "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+                 VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+                params![
+                    final_transition.new_generation.as_deref(),
+                    final_transition.timestamp_ms,
+                    &detail
+                ],
+            )
+            .map_err(|error| format!("cannot record generation transition: {error}"))?;
+            let readback_detail: String = tx
+                .query_row(
+                    "SELECT detail FROM service_events
+                     WHERE action = 'generation_transition' AND outcome = 'committed'
+                     ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("cannot read back generation transition: {error}"))?;
+            let readback: GenerationTransitionRecord = serde_json::from_str(&readback_detail)
+                .map_err(|error| {
+                    format!("cannot decode readback generation transition: {error}")
+                })?;
+            if readback != final_transition
+                || !Self::bridge_runtime_ledger_matches(
+                    &tx,
+                    target_generation,
+                    target_runtime_path,
+                    target_sha256,
+                )?
+            {
+                return Err("business state store readback verification failed".to_owned());
+            }
+        }
+
+        tx.commit()
+            .map_err(|error| format!("cannot commit bridge store rw verification: {error}"))
     }
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
@@ -10045,20 +10847,7 @@ impl StateStore {
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn latest_ready_service_rollback(&self) -> Result<Option<ServiceRollbackRecord>, String> {
-        self.conn
-            .query_row(
-                "SELECT rollback_id, source_kind, activated_generation_id,
-                        server_plist_backup, watchdog_plist_backup,
-                        previous_current_target, server_was_loaded,
-                        watchdog_was_loaded, created_at, state
-                 FROM service_rollbacks
-                 WHERE state = 'ready'
-                 ORDER BY created_at DESC LIMIT 1",
-                [],
-                decode_service_rollback,
-            )
-            .optional()
-            .map_err(|error| format!("cannot read ready service rollback: {error}"))
+        read_latest_ready_service_rollback_in(&self.conn)
     }
 
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS runtime-generation / service-rollback path
@@ -10291,8 +11080,235 @@ impl StateStore {
                 "service rollback consume expected one claimed row, updated {changed}"
             ));
         }
+        clear_app_tx_commit_ownership(&tx)?;
         tx.commit()
             .map_err(|error| format!("cannot commit completed service rollback: {error}"))
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_app_bundle_generation(
+        &mut self,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+        source: &str,
+        rollback: &ServiceRollbackRecord,
+        now_ms: i64,
+        transition: &GenerationTransitionRecord,
+        transaction_id: &str,
+    ) -> Result<(), String> {
+        if transition.new_generation.as_deref() != Some(generation_id) {
+            return Err(format!(
+                "generation transition new_generation {:?} does not match activation {generation_id}",
+                transition.new_generation
+            ));
+        }
+        let detail = serde_json::to_string(transition)
+            .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+        if detail.len() > 512 {
+            return Err("generation transition detail exceeds service event bound".to_owned());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin app bundle generation commit: {error}"))?;
+        tx.execute(
+            "INSERT INTO runtime_generations (
+                generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'staged', ?5, NULL, NULL)
+             ON CONFLICT(generation_id) DO UPDATE SET
+                runtime_path = excluded.runtime_path,
+                sha256 = excluded.sha256,
+                source = excluded.source,
+                installed_at = MIN(runtime_generations.installed_at, excluded.installed_at)",
+            params![generation_id, runtime_path, sha256, source, now_ms],
+        )
+        .map_err(|error| format!("cannot stage runtime generation: {error}"))?;
+        tx.execute(
+            "INSERT INTO service_rollbacks (
+                rollback_id, source_kind, activated_generation_id,
+                server_plist_backup, watchdog_plist_backup,
+                previous_current_target, server_was_loaded,
+                watchdog_was_loaded, created_at, state, consumed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'prepared', NULL)",
+            params![
+                rollback.rollback_id,
+                rollback.source_kind,
+                rollback.activated_generation_id,
+                rollback.server_plist_backup,
+                rollback.watchdog_plist_backup,
+                rollback.previous_current_target,
+                i64::from(rollback.server_was_loaded),
+                i64::from(rollback.watchdog_was_loaded),
+                rollback.created_at,
+            ],
+        )
+        .map_err(|error| format!("cannot prepare service rollback: {error}"))?;
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, generation_id],
+        )
+        .map_err(|error| format!("cannot demote active runtime generation: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE runtime_generations
+                 SET state = 'active', activated_at = COALESCE(activated_at, ?1),
+                     deactivated_at = NULL
+                 WHERE generation_id = ?2",
+                params![now_ms, generation_id],
+            )
+            .map_err(|error| format!("cannot activate runtime generation: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "runtime generation activation updated {changed} rows"
+            ));
+        }
+        tx.execute(
+            "UPDATE service_rollbacks SET state = 'superseded'
+             WHERE state = 'ready' AND rollback_id <> ?1",
+            [rollback.rollback_id.as_str()],
+        )
+        .map_err(|error| format!("cannot supersede previous service rollback: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE service_rollbacks SET state = 'ready'
+                 WHERE rollback_id = ?1 AND state = 'prepared'",
+                [rollback.rollback_id.as_str()],
+            )
+            .map_err(|error| format!("cannot mark service rollback ready: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "service rollback activation expected one prepared row, updated {changed}"
+            ));
+        }
+        tx.execute(
+            "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+             VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+            params![generation_id, transition.timestamp_ms, detail],
+        )
+        .map_err(|error| format!("cannot record generation transition: {error}"))?;
+        upsert_app_tx_commit_ownership(
+            &tx,
+            &AppTxCommitOwnershipRecord {
+                transaction_id: transaction_id.to_owned(),
+                kind: "update".to_owned(),
+                generation_id: generation_id.to_owned(),
+                rollback_id: Some(rollback.rollback_id.clone()),
+            },
+        )?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit app bundle generation activation: {error}"))
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    pub fn commit_ready_service_rollback(
+        &mut self,
+        rollback_id: &str,
+        activated_generation_id: &str,
+        previous_generation_id: Option<&str>,
+        at_ms: i64,
+        transition: &GenerationTransitionRecord,
+        transaction_id: &str,
+    ) -> Result<(), String> {
+        let detail = serde_json::to_string(transition)
+            .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+        if detail.len() > 512 {
+            return Err("generation transition detail exceeds service event bound".to_owned());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin ready service rollback commit: {error}"))?;
+        let active = tx
+            .query_row(
+                "SELECT generation_id FROM runtime_generations WHERE state = 'active'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot read active generation during rollback: {error}"))?;
+        if active.as_deref() != Some(activated_generation_id) {
+            return Err(format!(
+                "active generation changed before rollback completion: expected {activated_generation_id}, got {}",
+                active.as_deref().unwrap_or("none")
+            ));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE service_rollbacks
+                 SET state = 'consumed', consumed_at = ?2
+                 WHERE rollback_id = ?1 AND state = 'ready'",
+                params![rollback_id, at_ms],
+            )
+            .map_err(|error| format!("cannot consume service rollback: {error}"))?;
+        if changed != 1 {
+            return Err(format!("service rollback {rollback_id} is no longer ready"));
+        }
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'rolled_back', deactivated_at = ?1
+             WHERE generation_id = ?2 AND state = 'active'",
+            params![at_ms, activated_generation_id],
+        )
+        .map_err(|error| format!("cannot retire rolled-back generation: {error}"))?;
+        if let Some(previous_generation_id) = previous_generation_id {
+            let changed = tx
+                .execute(
+                    "UPDATE runtime_generations
+                     SET state = 'active', deactivated_at = NULL,
+                         activated_at = COALESCE(activated_at, ?1)
+                     WHERE generation_id = ?2",
+                    params![at_ms, previous_generation_id],
+                )
+                .map_err(|error| format!("cannot reactivate previous generation: {error}"))?;
+            if changed != 1 {
+                return Err(format!(
+                    "cannot reactivate previous generation {previous_generation_id}"
+                ));
+            }
+            tx.execute(
+                "UPDATE service_rollbacks
+                 SET state = 'ready', consumed_at = NULL
+                 WHERE rollback_id = (
+                     SELECT rollback_id FROM service_rollbacks
+                     WHERE activated_generation_id = ?1 AND state = 'superseded'
+                     ORDER BY created_at DESC LIMIT 1
+                 )",
+                [previous_generation_id],
+            )
+            .map_err(|error| {
+                format!(
+                    "cannot reactivate rollback chain for previous generation {previous_generation_id}: {error}"
+                )
+            })?;
+        }
+        tx.execute(
+            "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+             VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+            params![
+                transition.new_generation.as_deref(),
+                transition.timestamp_ms,
+                detail
+            ],
+        )
+        .map_err(|error| format!("cannot record generation transition: {error}"))?;
+        upsert_app_tx_commit_ownership(
+            &tx,
+            &AppTxCommitOwnershipRecord {
+                transaction_id: transaction_id.to_owned(),
+                kind: "rollback".to_owned(),
+                generation_id: previous_generation_id
+                    .unwrap_or(activated_generation_id)
+                    .to_owned(),
+                rollback_id: Some(rollback_id.to_owned()),
+            },
+        )?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit ready service rollback: {error}"))
     }
 }
 
@@ -10411,6 +11427,7 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    include!("state_store/bridge_open_tests.rs");
     use super::schema::{
         FirstOpenEvent, MIGRATION_V1, MIGRATION_V2, MIGRATIONS, migrate_to, open_connection,
         watch_first_open_events,
@@ -10881,6 +11898,73 @@ mod tests {
                 .as_deref(),
             Some("consumed")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn complete_service_rollback_clears_app_tx_commit_ownership_in_same_transaction() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        store
+            .stage_runtime_generation("rust-a", "/runtime/a", "sha-a", "install", 10)
+            .unwrap();
+        store.activate_runtime_generation("rust-a", 20).unwrap();
+
+        let rollback = ServiceRollbackRecord {
+            rollback_id: "rb-app-tx-1".to_owned(),
+            source_kind: "single_host_app_v1".to_owned(),
+            activated_generation_id: "rust-b".to_owned(),
+            server_plist_backup: Some("/backups/server.plist".to_owned()),
+            watchdog_plist_backup: None,
+            previous_current_target: Some("generations/rust-a".to_owned()),
+            server_was_loaded: true,
+            watchdog_was_loaded: false,
+            created_at: 30,
+            state: "prepared".to_owned(),
+        };
+        let transition = GenerationTransitionRecord {
+            timestamp_ms: 35,
+            previous_generation: Some("rust-a".to_owned()),
+            new_generation: Some("rust-b".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: crate::qualification::generation_trigger("service_install"),
+        };
+        store
+            .commit_app_bundle_generation(
+                "rust-b",
+                "/runtime/b",
+                "sha-b",
+                "host-app-update",
+                &rollback,
+                35,
+                &transition,
+                "aptx-test-ownership-clear",
+            )
+            .unwrap();
+        assert!(
+            read_app_tx_commit_ownership_in(&store.conn)
+                .unwrap()
+                .is_some()
+        );
+
+        let claimed = store
+            .begin_latest_service_rollback()
+            .unwrap()
+            .expect("ready rollback");
+        assert_eq!(claimed.rollback_id, "rb-app-tx-1");
+        store
+            .complete_service_rollback("rb-app-tx-1", "rust-b", Some("rust-a"), 45)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "rust-a"
+        );
+        assert_eq!(read_app_tx_commit_ownership_in(&store.conn).unwrap(), None);
     }
 
     #[test]
@@ -17626,6 +18710,160 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_preflight_reads_committed_wal_without_immutable_live_open_or_sidecars() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-preflight-wal-{}-{}",
+            std::process::id(),
+            crate::tcc_auth::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("gen-a", "/tmp/a", &"a".repeat(64), "test", 100)
+            .unwrap();
+        store.activate_runtime_generation("gen-a", 100).unwrap();
+        drop(store);
+
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        let preflight_a = StateStore::open_existing_for_service_preflight(&dir).unwrap();
+        assert_eq!(
+            preflight_a
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "gen-a"
+        );
+        drop(preflight_a);
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        // Keep an active WAL writer open with a committed generation B while
+        // state.db main file still reflects A. Preflight must observe B and
+        // leave the directory bytes untouched.
+        let mut writer = StateStore::open_in_dir(&dir, "state").unwrap();
+        writer
+            .stage_runtime_generation("gen-b", "/tmp/b", &"b".repeat(64), "test", 200)
+            .unwrap();
+        writer.activate_runtime_generation("gen-b", 200).unwrap();
+        assert!(dir.join("state.db-wal").exists());
+        let wal_before = std::fs::read(dir.join("state.db-wal")).unwrap();
+        let db_before = std::fs::read(dir.join("state.db")).unwrap();
+
+        let preflight_b = StateStore::open_existing_for_service_preflight(&dir).unwrap();
+        assert_eq!(
+            preflight_b
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "gen-b"
+        );
+        drop(preflight_b);
+        assert_eq!(std::fs::read(dir.join("state.db-wal")).unwrap(), wal_before);
+        assert_eq!(std::fs::read(dir.join("state.db")).unwrap(), db_before);
+
+        drop(writer);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_preflight_pending_byte_lock_refuses_live_writer_without_shm() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-preflight-pending-byte-{}-{}",
+            std::process::id(),
+            crate::tcc_auth::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("gen-a", "/tmp/a", &"a".repeat(64), "test", 100)
+            .unwrap();
+        store.activate_runtime_generation("gen-a", 100).unwrap();
+        drop(store);
+
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        // Hold SQLite's PENDING_BYTE write lock in a child process without -shm.
+        let db_path = dir.join("state.db");
+        let (parent_sock, child_sock) = UnixStream::pair().unwrap();
+        let (ready_tx, ready_rx) = UnixStream::pair().unwrap();
+        let child_sock_fd = child_sock.as_raw_fd();
+        let parent_sock_fd = parent_sock.as_raw_fd();
+        let ready_tx_fd = ready_tx.as_raw_fd();
+        let ready_rx_fd = ready_rx.as_raw_fd();
+        let db_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let db_fd = db_file.as_raw_fd();
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(parent_sock_fd);
+                libc::close(ready_rx_fd);
+                let fl = libc::flock {
+                    l_start: 0x4000_0000,
+                    l_len: 512,
+                    l_pid: 0,
+                    l_type: libc::F_WRLCK as libc::c_short,
+                    l_whence: libc::SEEK_SET as libc::c_short,
+                };
+                if libc::fcntl(db_fd, libc::F_SETLK, &fl) != 0 {
+                    libc::_exit(2);
+                }
+                let ok = [1u8];
+                let _ = libc::write(ready_tx_fd, ok.as_ptr().cast(), 1);
+                let mut buf = [0u8; 1];
+                let _ = libc::read(child_sock_fd, buf.as_mut_ptr().cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        drop(child_sock);
+        drop(ready_tx);
+        drop(db_file);
+
+        let mut ready = [0u8; 1];
+        use std::io::Read as _;
+        let mut ready_reader = ready_rx;
+        ready_reader.read_exact(&mut ready).unwrap();
+        assert_eq!(ready[0], 1);
+
+        let err =
+            read_existing_service_preflight(&dir, read_active_runtime_generation_in).unwrap_err();
+        assert!(
+            err.contains("locked by an active connection"),
+            "unexpected error: {err}"
+        );
+
+        let _ = parent_sock.shutdown(std::net::Shutdown::Write);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+
+        // Once the writer lock clears, the single-tx preflight succeeds cleanly without sidecars.
+        let gen_record = read_existing_service_preflight(&dir, read_active_runtime_generation_in)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen_record.generation_id, "gen-a");
+        assert!(!dir.join("state.db-wal").exists());
+        assert!(!dir.join("state.db-shm").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn first_open_converges_after_a_peer_holds_the_write_lock_past_busy_timeout() {
         // A peer's bootstrap can hold the write lock longer than this
@@ -17741,5 +18979,112 @@ mod tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod bridge_binding_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    fn ids(path: &Path) -> (u64, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// Uses a local binding map, never the process registry, so moving the
+    /// bound dir cannot disturb stores opened by concurrent tests.
+    #[test]
+    fn bridge_binding_is_decided_by_identity_not_spelling() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-binding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("statecfg");
+        drop(StateStore::open_in_dir(&dir, "state").unwrap());
+        let mut bound = BTreeMap::new();
+        bound.insert(dir.clone(), (ids(&dir), ids(&dir.join("state.db"))));
+        let open = |path: PathBuf| governed_open_with(&bound, &path);
+
+        // Unrelated stores elsewhere stay ungoverned while the bound dir is intact.
+        assert!(open(root.join("other").join("state.db")).is_none());
+        // Spelling aliases of the intact dir resolve to the same identity.
+        assert!(matches!(open(dir.join("STATE.db")), Some(Ok(_))));
+        assert!(matches!(
+            open(root.join(".").join("statecfg").join("state.db")),
+            Some(Ok(_))
+        ));
+        let firmlink = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
+        if object_identity(&firmlink) == Some(ids(&dir)) {
+            assert!(matches!(open(firmlink.join("state.db")), Some(Ok(_))));
+        }
+        assert!(matches!(open(dir.join("other.db")), Some(Err(_))));
+        // A missing intermediate followed by `..` lands in the bound dir once
+        // the open creates it, so it is governed before anything is created.
+        let detour = dir.join("missing").join("..").join("state.db");
+        assert!(matches!(open(detour), Some(Ok(_))));
+        assert!(!dir.join("missing").exists(), "governance creates nothing");
+        assert!(matches!(
+            open(dir.join("missing").join("..").join("other.db")),
+            Some(Err(_))
+        ));
+
+        // Moved away: the same dir object refuses (bound open re-proves the
+        // canonical location), and so does every other spelling or location.
+        let moved = root.join("moved-away");
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::remove_file(moved.join("state.db")).unwrap();
+        assert!(matches!(open(moved.join("state.db")), Some(Err(_))));
+        assert!(matches!(
+            open(root.join("\u{17f}tatecfg").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("STATECFG").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            open(root.join("anything").join("state.db")),
+            Some(Err(_))
+        ));
+        assert!(
+            !moved.join("state.db").exists(),
+            "never recreated in the moved dir"
+        );
+        assert!(!dir.exists(), "never recreated at the bound location");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bridge_binding_refuses_conflicting_rebind() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("bridge-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The real dir identity keeps the registry consistent for concurrent
+        // tests; only the store identity differs between the two bindings.
+        let dir_id = ids(&root);
+        assert!(
+            bind_bridge_business_store(&root, (dir_id.0, dir_id.1 ^ 1), (dir_id.0, u64::MAX))
+                .is_err(),
+            "a binding must name the dir object it is registered for"
+        );
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        assert!(bind_bridge_business_store(&root, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        // Another spelling of the same dir object (a firmlink when available,
+        // otherwise any path carrying the same dir identity) is the same binding.
+        let firmlink = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        let alias = if object_identity(&firmlink) == Some(dir_id) {
+            firmlink
+        } else {
+            std::env::temp_dir()
+        };
+        assert!(bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX - 1)).is_err());
+        bind_bridge_business_store(&alias, dir_id, (dir_id.0, u64::MAX)).unwrap();
+        unbind_bridge_business_store_for_test(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

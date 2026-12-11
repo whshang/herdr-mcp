@@ -63,6 +63,8 @@ pub(crate) struct ServiceMutationLease {
 impl ServiceMutationLease {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn acquire(config_dir: &std::path::Path) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        macos::precheck_orphan_before_lease(config_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -192,6 +194,20 @@ pub(crate) fn atomic_write_fsynced(
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), String> {
+    atomic_write_fsynced_with_parent_sync(path, bytes, mode, || {}, sync_dir)
+}
+
+/// Durable artifact write that runs `on_renamed` immediately after `rename`
+/// makes `path` visible on disk, before `sync_parent` completes. Callers that
+/// persist recovery evidence use `on_renamed` to mark the file as durable
+/// evidence so a subsequent `sync_parent` failure never deletes the snapshot.
+pub(crate) fn atomic_write_fsynced_with_parent_sync(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: u32,
+    on_renamed: impl FnOnce(),
+    sync_parent: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
     use std::io::Write;
 
     let parent = path
@@ -263,7 +279,8 @@ pub(crate) fn atomic_write_fsynced(
         let _ = std::fs::remove_file(&temp);
         return Err(format!("cannot replace {}: {error}", path.display()));
     }
-    sync_dir(parent)
+    on_renamed();
+    sync_parent(parent)
 }
 
 pub(crate) fn run_with_mutation_lock(
@@ -324,13 +341,16 @@ pub fn rollback_target_runtime_binary() -> Result<Option<std::path::PathBuf>, St
 /// `SplitCandidateV1` is the historical four-process topology (a `candidate`
 /// launchd job plus separate supervisor and production Link owners).
 /// `SingleHostV1` is the single host that owns every subsystem in one process.
+/// `SingleHostAppV1` runs the single host from the stable macOS
+/// `~/Applications/Herdr MCP.app` bundle.
 /// The layout is recorded in the managed plist so read-only inspection can
-/// distinguish the two shapes without guessing from process or health state.
+/// distinguish the shapes without guessing from process or health state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum ServiceLayout {
     SplitCandidateV1,
     SingleHostV1,
+    SingleHostAppV1,
 }
 
 impl ServiceLayout {
@@ -339,6 +359,7 @@ impl ServiceLayout {
         match self {
             Self::SplitCandidateV1 => "split_candidate_v1",
             Self::SingleHostV1 => "single_host_v1",
+            Self::SingleHostAppV1 => "single_host_app_v1",
         }
     }
 
@@ -346,8 +367,13 @@ impl ServiceLayout {
         match raw {
             "split_candidate_v1" => Some(Self::SplitCandidateV1),
             "single_host_v1" => Some(Self::SingleHostV1),
+            "single_host_app_v1" => Some(Self::SingleHostAppV1),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_single_host(self) -> bool {
+        matches!(self, Self::SingleHostV1 | Self::SingleHostAppV1)
     }
 }
 
@@ -361,7 +387,7 @@ pub(crate) const SERVICE_LAYOUT_ENV_KEY: &str = "HERDR_MCP_SERVICE_LAYOUT";
 /// shape today is always split.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn layout_needs_separate_sidecars(layout: Option<ServiceLayout>) -> bool {
-    layout != Some(ServiceLayout::SingleHostV1)
+    !layout.is_some_and(ServiceLayout::is_single_host)
 }
 
 /// Read-only layout of the installed managed service artifact. `None` means
@@ -385,7 +411,13 @@ pub(crate) fn installed_service_layout(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{activate_host_update, run_host_migrate};
+pub(crate) use macos::{
+    HostStartRecoveryAction, PrecommitHostDisposition, PrecommitPollOutcome, activate_host_update,
+    activate_staged_host_app_update, ensure_no_conflicting_app_transaction, grant_first_app,
+    pending_first_app_bundle, poll_precommit_candidate_status,
+    precheck_app_journal_before_host_reap_disposition, precheck_standalone_candidate,
+    recover_app_transaction_on_host_start, run_host_migrate, stage_host_app_update,
+};
 
 #[cfg(target_os = "macos")]
 pub(crate) fn installed_single_host(paths: &crate::paths::RuntimePaths) -> bool {
@@ -394,7 +426,8 @@ pub(crate) fn installed_single_host(paths: &crate::paths::RuntimePaths) -> bool 
             std::path::Path::new(&home),
             &paths.config_dir,
             &paths.instance,
-        ) == Some(ServiceLayout::SingleHostV1)
+        )
+        .is_some_and(ServiceLayout::is_single_host)
     })
 }
 
@@ -920,5 +953,6 @@ mod post_commit_tests {
     }
 }
 
+pub(crate) mod lifecycle_probe;
 #[cfg(target_os = "macos")]
 mod macos;

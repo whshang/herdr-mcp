@@ -43,6 +43,8 @@ pub enum Command {
     Uninstall,
     Reinstall,
     DocumentsProbe,
+    #[cfg(target_os = "macos")]
+    FirstAppFdaProbe,
     DocumentsAliasProbe(String, String),
     DocumentsAliasEnsure(String, String),
     HerdrSupervisor(HerdrSupervisorCommand),
@@ -578,7 +580,7 @@ pub enum ServiceCommand {
     Restart,
     Rollback,
     Uninstall,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     RestoreSplit,
     Guardian {
         transaction_id: String,
@@ -608,6 +610,9 @@ pub enum UpdateCommand {
     Auto,
     Status,
     Worker {
+        job_id: String,
+    },
+    BridgeHandoffRecover {
         job_id: String,
     },
 }
@@ -707,6 +712,8 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "status" => parse_status(&args[1..]),
         "doctor" => parse_doctor(&args[1..]),
         "network" => parse_network(&args[1..]),
+        #[cfg(target_os = "macos")]
+        "__first-app-fda-probe" => no_extra(args, Command::FirstAppFdaProbe),
         "__documents-probe" => no_extra(args, Command::DocumentsProbe),
         "__documents-alias-ensure" => match &args[1..] {
             [path, expected] => Ok(Command::DocumentsAliasEnsure(
@@ -3207,7 +3214,7 @@ fn parse_service(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "stop" => Ok(Command::Service(ServiceCommand::Stop)),
         [subcommand] if subcommand == "restart" => Ok(Command::Service(ServiceCommand::Restart)),
         [subcommand] if subcommand == "rollback" => Ok(Command::Service(ServiceCommand::Rollback)),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         [subcommand, flag] if subcommand == "rollback" && flag == "--restore-split" => {
             Ok(Command::Service(ServiceCommand::RestoreSplit))
         }
@@ -3347,6 +3354,15 @@ fn parse_update(args: &[String]) -> Result<Command, String> {
         [subcommand] if subcommand == "status" => Ok(Command::Update(UpdateCommand::Status)),
         [subcommand, flag, value] if subcommand == "worker" && flag == "--job" => {
             Ok(Command::Update(UpdateCommand::Worker {
+                job_id: value.clone(),
+            }))
+        }
+        [subcommand, flag, value, recover_flag]
+            if subcommand == "worker"
+                && flag == "--job"
+                && recover_flag == "--bridge-handoff-recovery" =>
+        {
+            Ok(Command::Update(UpdateCommand::BridgeHandoffRecover {
                 job_id: value.clone(),
             }))
         }
@@ -3640,7 +3656,7 @@ Advanced / internal:\n\
   herdr-mcp version\n\
   herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n\
   herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n\
-  herdr-mcp service rollback --restore-split  (Linux only; explicit topology rollback)\n\
+  herdr-mcp service rollback --restore-split  (Linux & Windows; explicit topology rollback)\n\
   herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n\
   herdr-mcp link status\n\
   herdr-mcp link run\n\

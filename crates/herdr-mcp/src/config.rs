@@ -523,6 +523,19 @@ impl Config {
         }
     }
 
+    /// Parse JSON config contents for `instance` without touching the filesystem or migrating
+    /// legacy `config.toml`.
+    ///
+    /// Only the macOS edge-CAS initialiser (`updater::edge_cas`) parses config this way;
+    /// every other caller goes through `read_only_for_instance`/`load_for_instance`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn parse_json_for_instance(
+        content: &str,
+        instance: &InstanceId,
+    ) -> Result<Self, String> {
+        parse_json(content, instance)
+    }
+
     pub fn load_for_instance(path: &Path, instance: &InstanceId) -> Result<Self, String> {
         let content = match fs::read_to_string(path) {
             Ok(content) => content,
