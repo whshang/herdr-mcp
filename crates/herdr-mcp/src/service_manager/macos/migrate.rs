@@ -93,6 +93,7 @@ struct LaunchdProbeSnapshot {
     supervisor_label: String,
     mcp_loaded: Option<bool>,
     watchdog_loaded: Option<bool>,
+    health_watchdog_loaded: Option<bool>,
     link_loaded: Option<bool>,
     legacy_link_loaded: Option<bool>,
     supervisor_loaded: Option<bool>,
@@ -106,6 +107,7 @@ impl LaunchdProbeSnapshot {
         Self {
             mcp_loaded: launchd_label_loaded_state(&paths.service_label),
             watchdog_loaded: launchd_label_loaded_state(&paths.watchdog_label),
+            health_watchdog_loaded: launchd_label_loaded_state(&paths.health_watchdog_label),
             link_loaded: launchd_label_loaded_state(&link_prod_label),
             legacy_link_loaded: launchd_label_loaded_state(&legacy_link_label),
             supervisor_loaded: launchd_label_loaded_state(&supervisor_label),
@@ -131,6 +133,9 @@ impl LaunchdProbeSnapshot {
         if self.watchdog_loaded.is_none() {
             return Err("launchd state is unknown for watchdog".to_owned());
         }
+        if self.health_watchdog_loaded.is_none() {
+            return Err("launchd state is unknown for health-watchdog".to_owned());
+        }
         Ok(())
     }
 }
@@ -141,6 +146,8 @@ struct TopologyBackup {
     server_descriptor: ServiceDescriptor,
     watchdog_plist: Option<Vec<u8>>,
     watchdog_was_loaded: bool,
+    health_watchdog_plist: Option<Vec<u8>>,
+    health_watchdog_was_loaded: bool,
     link_prod_plist: Option<Vec<u8>>,
     link_prod_was_loaded: bool,
     legacy_link_plist: Option<Vec<u8>>,
@@ -155,6 +162,7 @@ struct TopologyBackup {
 
 #[derive(Default)]
 struct CutoverProgress {
+    old_health_watchdog_stopped: bool,
     old_link_stopped: bool,
     old_legacy_link_stopped: bool,
     old_watchdog_stopped: bool,
@@ -242,13 +250,14 @@ fn capture_live_preflight(
         runtime_tcc_auth: Some(tcc_snapshot),
         ..SingleHostLiveProbes::default()
     };
-    preflight::capture_preflight_inventory(
+    preflight::capture_preflight_inventory_with_health_watchdog(
         &paths.home,
         &paths.config_dir,
         &paths.instance,
         config,
         &probes,
         launchd.watchdog_loaded,
+        launchd.health_watchdog_loaded,
         now_ms_u64(),
     )
 }
@@ -387,6 +396,18 @@ fn capture_topology_backup(
     if watchdog_plist.is_some() && !watchdog_is_legacy_owned(watchdog_plist.as_deref())? {
         return Err("existing watchdog plist is not owned by herdr-mcp".to_owned());
     }
+    let health_watchdog_plist = read_optional_bounded(&paths.health_watchdog_plist, 256 * 1024)?;
+    if health_watchdog_plist.is_none() && launchd.health_watchdog_loaded == Some(true) {
+        return Err("health watchdog is loaded without an inspectable plist".to_owned());
+    }
+    if health_watchdog_plist.is_some()
+        && !health_watchdog_is_owned(
+            health_watchdog_plist.as_deref(),
+            &paths.health_watchdog_label,
+        )?
+    {
+        return Err("existing health watchdog plist is not owned by herdr-mcp".to_owned());
+    }
     let link_prod_plist =
         read_optional_bounded(&plist_path_for(paths, &launchd.link_prod_label), 256 * 1024)?;
     let legacy_link_plist = read_optional_bounded(
@@ -408,6 +429,7 @@ fn capture_topology_backup(
     for (key, bytes) in [
         ("server", Some(server_plist.as_slice())),
         ("watchdog", watchdog_plist.as_deref()),
+        ("health_watchdog", health_watchdog_plist.as_deref()),
         ("link_prod", link_prod_plist.as_deref()),
         ("legacy_link", legacy_link_plist.as_deref()),
         ("supervisor", supervisor_plist.as_deref()),
@@ -420,6 +442,8 @@ fn capture_topology_backup(
         server_descriptor,
         watchdog_plist,
         watchdog_was_loaded: launchd.watchdog_loaded == Some(true),
+        health_watchdog_plist,
+        health_watchdog_was_loaded: launchd.health_watchdog_loaded == Some(true),
         link_prod_plist,
         link_prod_was_loaded: launchd.link_loaded == Some(true),
         legacy_link_plist,
@@ -503,6 +527,13 @@ fn verify_inventory_matches_backup(
         expected.server_plist.sha256.as_deref(),
         "server plist",
     )?;
+    if let Some(expected_hw) = expected.health_watchdog_plist.as_ref() {
+        check_hash(
+            &paths.health_watchdog_plist,
+            expected_hw.sha256.as_deref(),
+            "health watchdog plist",
+        )?;
+    }
     check_hash(
         &plist_path_for(paths, &launchd.link_prod_label),
         expected.link_prod_plist.sha256.as_deref(),
@@ -594,6 +625,10 @@ fn restore_topology_artifacts(
     restore_current(paths, backup.previous_current.as_deref())?;
     restore_optional_plist(&paths.watchdog_plist, backup.watchdog_plist.as_deref())?;
     restore_optional_plist(
+        &paths.health_watchdog_plist,
+        backup.health_watchdog_plist.as_deref(),
+    )?;
+    restore_optional_plist(
         &plist_path_for(paths, &launchd.link_prod_label),
         backup.link_prod_plist.as_deref(),
     )?;
@@ -616,54 +651,86 @@ fn restore_topology_artifacts(
     Ok(())
 }
 
+fn start_topology_services_with<Loaded, Bootstrap, WaitHealth, WaitStarted>(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &TopologyBackup,
+    loaded: Loaded,
+    mut bootstrap: Bootstrap,
+    mut wait_health: WaitHealth,
+    mut wait_started: WaitStarted,
+) -> Result<(), String>
+where
+    Loaded: Fn(&str) -> Option<bool>,
+    Bootstrap: FnMut(&Path, &str) -> Result<(), String>,
+    WaitHealth: FnMut(&ServiceDescriptor, u16, &str) -> Result<(), String>,
+    WaitStarted: FnMut(&str) -> Result<(), String>,
+{
+    if backup.server_was_loaded {
+        if loaded(&paths.service_label) != Some(true) {
+            bootstrap(&paths.plist, &paths.service_label)?;
+        }
+        wait_health(&backup.server_descriptor, paths.port, &paths.service_label)?;
+    }
+    if backup.watchdog_was_loaded
+        && backup.watchdog_plist.is_some()
+        && loaded(&paths.watchdog_label) != Some(true)
+    {
+        bootstrap(&paths.watchdog_plist, &paths.watchdog_label)?;
+    }
+    if backup.health_watchdog_was_loaded
+        && backup.health_watchdog_plist.is_some()
+        && loaded(&paths.health_watchdog_label) != Some(true)
+    {
+        bootstrap(&paths.health_watchdog_plist, &paths.health_watchdog_label)?;
+    }
+    if backup.supervisor_was_loaded
+        && backup.supervisor_plist.is_some()
+        && loaded(&launchd.supervisor_label) != Some(true)
+    {
+        bootstrap(
+            &plist_path_for(paths, &launchd.supervisor_label),
+            &launchd.supervisor_label,
+        )?;
+        wait_started(&launchd.supervisor_label)?;
+    }
+    if backup.link_prod_was_loaded
+        && backup.link_prod_plist.is_some()
+        && loaded(&launchd.link_prod_label) != Some(true)
+    {
+        bootstrap(
+            &plist_path_for(paths, &launchd.link_prod_label),
+            &launchd.link_prod_label,
+        )?;
+        wait_started(&launchd.link_prod_label)?;
+    }
+    if backup.legacy_link_was_loaded
+        && backup.legacy_link_plist.is_some()
+        && loaded(&launchd.legacy_link_label) != Some(true)
+    {
+        bootstrap(
+            &plist_path_for(paths, &launchd.legacy_link_label),
+            &launchd.legacy_link_label,
+        )?;
+        wait_started(&launchd.legacy_link_label)?;
+    }
+    Ok(())
+}
+
 fn start_topology_services(
     paths: &ServicePaths,
     launchd: &LaunchdProbeSnapshot,
     backup: &TopologyBackup,
 ) -> Result<(), String> {
-    if backup.server_was_loaded {
-        if launchd_label_loaded_state(&paths.service_label) != Some(true) {
-            bootstrap_with_retry(&paths.plist, &paths.service_label)?;
-        }
-        wait_for_service_health(&backup.server_descriptor, paths.port, &paths.service_label)?;
-    }
-    if backup.watchdog_was_loaded
-        && backup.watchdog_plist.is_some()
-        && launchd_label_loaded_state(&paths.watchdog_label) != Some(true)
-    {
-        bootstrap_with_retry(&paths.watchdog_plist, &paths.watchdog_label)?;
-    }
-    if backup.supervisor_was_loaded
-        && backup.supervisor_plist.is_some()
-        && launchd_label_loaded_state(&launchd.supervisor_label) != Some(true)
-    {
-        bootstrap_with_retry(
-            &plist_path_for(paths, &launchd.supervisor_label),
-            &launchd.supervisor_label,
-        )?;
-        wait_for_launchd_started(&launchd.supervisor_label)?;
-    }
-    if backup.link_prod_was_loaded
-        && backup.link_prod_plist.is_some()
-        && launchd_label_loaded_state(&launchd.link_prod_label) != Some(true)
-    {
-        bootstrap_with_retry(
-            &plist_path_for(paths, &launchd.link_prod_label),
-            &launchd.link_prod_label,
-        )?;
-        wait_for_launchd_started(&launchd.link_prod_label)?;
-    }
-    if backup.legacy_link_was_loaded
-        && backup.legacy_link_plist.is_some()
-        && launchd_label_loaded_state(&launchd.legacy_link_label) != Some(true)
-    {
-        bootstrap_with_retry(
-            &plist_path_for(paths, &launchd.legacy_link_label),
-            &launchd.legacy_link_label,
-        )?;
-        wait_for_launchd_started(&launchd.legacy_link_label)?;
-    }
-    Ok(())
+    start_topology_services_with(
+        paths,
+        launchd,
+        backup,
+        launchd_label_loaded_state,
+        bootstrap_with_retry,
+        wait_for_service_health,
+        wait_for_launchd_started,
+    )
 }
 
 fn restore_topology_backup(
@@ -690,16 +757,25 @@ fn verify_file_bytes(path: &Path, expected: Option<&[u8]>, name: &str) -> Result
     Ok(())
 }
 
-fn verify_topology_matches_backup(
+fn verify_topology_matches_backup_with<Loaded>(
     paths: &ServicePaths,
     launchd: &LaunchdProbeSnapshot,
     backup: &TopologyBackup,
-) -> Result<(), String> {
+    loaded: Loaded,
+) -> Result<(), String>
+where
+    Loaded: Fn(&str) -> Option<bool>,
+{
     verify_file_bytes(&paths.plist, Some(&backup.server_plist), "server plist")?;
     verify_file_bytes(
         &paths.watchdog_plist,
         backup.watchdog_plist.as_deref(),
         "watchdog plist",
+    )?;
+    verify_file_bytes(
+        &paths.health_watchdog_plist,
+        backup.health_watchdog_plist.as_deref(),
+        "health watchdog plist",
     )?;
     verify_file_bytes(
         &plist_path_for(paths, &launchd.link_prod_label),
@@ -735,11 +811,15 @@ fn verify_topology_matches_backup(
     for (label, expected) in [
         (&paths.service_label, backup.server_was_loaded),
         (&paths.watchdog_label, backup.watchdog_was_loaded),
+        (
+            &paths.health_watchdog_label,
+            backup.health_watchdog_was_loaded,
+        ),
         (&launchd.link_prod_label, backup.link_prod_was_loaded),
         (&launchd.legacy_link_label, backup.legacy_link_was_loaded),
         (&launchd.supervisor_label, backup.supervisor_was_loaded),
     ] {
-        if launchd_label_loaded_state(label) != Some(expected) {
+        if loaded(label) != Some(expected) {
             return Err(format!(
                 "launchd loaded state for {label} does not match the migration backup"
             ));
@@ -748,23 +828,67 @@ fn verify_topology_matches_backup(
     Ok(())
 }
 
-fn stop_split_topology(paths: &ServicePaths, launchd: &LaunchdProbeSnapshot) -> Result<(), String> {
+fn verify_topology_matches_backup(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    backup: &TopologyBackup,
+) -> Result<(), String> {
+    verify_topology_matches_backup_with(paths, launchd, backup, launchd_label_loaded_state)
+}
+
+fn stop_split_topology_with<Loaded, StopJob>(
+    paths: &ServicePaths,
+    launchd: &LaunchdProbeSnapshot,
+    loaded: Loaded,
+    mut stop_job: StopJob,
+) -> Result<(), String>
+where
+    Loaded: Fn(&str) -> Option<bool>,
+    StopJob: FnMut(&str) -> Result<Option<u64>, String>,
+{
     for label in [
+        &paths.health_watchdog_label,
         &launchd.link_prod_label,
         &launchd.legacy_link_label,
         &launchd.supervisor_label,
         &paths.watchdog_label,
         &paths.service_label,
     ] {
-        match launchd_label_loaded_state(label) {
+        match loaded(label) {
             Some(true) => {
-                stop_launchd_job_and_wait(label)?;
+                stop_job(label)?;
             }
             Some(false) => {}
             None => return Err(format!("launchd state is unknown for {label}")),
         }
     }
     Ok(())
+}
+
+fn stop_split_topology(paths: &ServicePaths, launchd: &LaunchdProbeSnapshot) -> Result<(), String> {
+    stop_split_topology_with(
+        paths,
+        launchd,
+        launchd_label_loaded_state,
+        stop_launchd_job_and_wait,
+    )
+}
+
+fn retire_health_watchdog_in_cutover_with<Loaded, StopJob>(
+    paths: &ServicePaths,
+    launchd_loaded: Option<bool>,
+    loaded: Loaded,
+    mut stop_job: StopJob,
+) -> Result<bool, String>
+where
+    Loaded: Fn(&str) -> Option<bool>,
+    StopJob: FnMut(&str) -> Result<Option<u64>, String>,
+{
+    if launchd_loaded == Some(true) || loaded(&paths.health_watchdog_label) == Some(true) {
+        stop_job(&paths.health_watchdog_label)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn staged_plist_path_for(paths: &ServicePaths, migration_id: &str) -> PathBuf {
@@ -871,6 +995,10 @@ fn write_forward_archive(
     for (file_name, bytes) in [
         ("server.plist", Some(backup.server_plist.as_slice())),
         ("watchdog.plist", backup.watchdog_plist.as_deref()),
+        (
+            "health-watchdog.plist",
+            backup.health_watchdog_plist.as_deref(),
+        ),
         ("link-prod.plist", backup.link_prod_plist.as_deref()),
         ("legacy-link.plist", backup.legacy_link_plist.as_deref()),
         ("supervisor.plist", backup.supervisor_plist.as_deref()),
@@ -953,6 +1081,7 @@ fn collect_plist_hashes_after(
     for (key, path) in [
         ("server", paths.plist.clone()),
         ("watchdog", paths.watchdog_plist.clone()),
+        ("health_watchdog", paths.health_watchdog_plist.clone()),
         ("link_prod", plist_path_for(paths, &launchd.link_prod_label)),
         (
             "legacy_link",
@@ -1481,6 +1610,14 @@ pub(super) fn execute_host_migration(
     )?;
     let mut progress = CutoverProgress::default();
     let commit_result: Result<(u64, Value), String> = (|| {
+        if retire_health_watchdog_in_cutover_with(
+            paths,
+            launchd.health_watchdog_loaded,
+            launchd_label_loaded_state,
+            stop_launchd_job_and_wait,
+        )? {
+            progress.old_health_watchdog_stopped = true;
+        }
         let mut captured_link_pid = None;
         if launchd.link_loaded == Some(true)
             || launchd_label_loaded_state(&launchd.link_prod_label) == Some(true)
@@ -1586,6 +1723,9 @@ pub(super) fn execute_host_migration(
         if backup.watchdog_plist.is_some() {
             remove_regular_file(&paths.watchdog_plist)?;
         }
+        if backup.health_watchdog_plist.is_some() {
+            remove_regular_file(&paths.health_watchdog_plist)?;
+        }
         atomic_write_fsynced(&paths.plist, &staged_host_plist, 0o600)?;
         switch_current(paths, &target_gen)?;
         if let Some(app) = staged_app.as_ref() {
@@ -1666,6 +1806,8 @@ pub(super) fn execute_host_migration(
             return Err("single-host MCP discover probe failed".to_owned());
         }
         for label in [
+            &paths.watchdog_label,
+            &paths.health_watchdog_label,
             &launchd.link_prod_label,
             &launchd.legacy_link_label,
             &launchd.supervisor_label,
@@ -1890,6 +2032,16 @@ fn load_forward_split_backup(
         "watchdog.plist",
         inventory.watchdog_plist.sha256.as_deref(),
     )?;
+    let (health_watchdog_plist, health_watchdog_was_loaded) = if let Some(hw_inv) =
+        inventory.health_watchdog_plist.as_ref()
+    {
+        let plist =
+            read_archive_artifact(&archive, "health-watchdog.plist", hw_inv.sha256.as_deref())?;
+        let was_loaded = archived_loaded_state(plist.is_some(), hw_inv.loaded, "health-watchdog")?;
+        (plist, was_loaded)
+    } else {
+        (None, false)
+    };
     let link_prod_plist = read_archive_artifact(
         &archive,
         "link-prod.plist",
@@ -1948,6 +2100,7 @@ fn load_forward_split_backup(
     for (key, bytes) in [
         ("server", Some(server_plist.as_slice())),
         ("watchdog", watchdog_plist.as_deref()),
+        ("health_watchdog", health_watchdog_plist.as_deref()),
         ("link_prod", link_prod_plist.as_deref()),
         ("legacy_link", legacy_link_plist.as_deref()),
         ("supervisor", supervisor_plist.as_deref()),
@@ -1960,6 +2113,8 @@ fn load_forward_split_backup(
         server_descriptor,
         watchdog_plist,
         watchdog_was_loaded,
+        health_watchdog_plist,
+        health_watchdog_was_loaded,
         link_prod_plist,
         link_prod_was_loaded,
         legacy_link_plist,
@@ -2645,6 +2800,7 @@ mod tests {
                     supervisor_label.clone(),
                     paths.service_label.clone(),
                     paths.watchdog_label.clone(),
+                    paths.health_watchdog_label.clone(),
                 ],
             };
             for label in [
@@ -3483,5 +3639,370 @@ mod tests {
         assert_eq!(reverse_evidence.1["single_host_restore_succeeded"], true);
         assert!(!reverse_evidence.0.contains("isolated-link-token"));
         assert!(!reverse_evidence.0.contains("/Users/"));
+    }
+
+    #[test]
+    fn user_migrates_split_topology_retiring_health_watchdog_and_restores_on_abort_or_reverse() {
+        let seq = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let instance_name = format!("hw-mig-{}-{seq}", std::process::id());
+        let instance = InstanceId::parse(&instance_name).unwrap();
+        let root = super::super::tests::root("hw-migrate");
+        let home = root.join("home");
+        let config = root.join("config");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let source_bin = bin_dir.join("herdr-mcp");
+        let orch_bin = bin_dir.join("herdr-mcp-orch");
+        atomic_write_fsynced(&source_bin, b"fake-source-binary-v1", 0o700).unwrap();
+        atomic_write_fsynced(&orch_bin, b"fake-orch-binary-v1", 0o700).unwrap();
+
+        let paths = ServicePaths::for_values(
+            instance.clone(),
+            home,
+            config.clone(),
+            source_bin,
+            orch_bin,
+            root.join("herdr.sock"),
+        );
+        let link_prod_label = instance.link_prod_label();
+        let legacy_link_label = instance.legacy_link_label();
+        let supervisor_label = instance.supervisor_label();
+
+        let cfg_json = json!({
+            "runtime": { "backend": "none", "port": paths.port },
+            "edge": { "device_id": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV" }
+        });
+        atomic_write_fsynced(
+            &config.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json).unwrap().as_bytes(),
+            0o600,
+        )
+        .unwrap();
+
+        let initial = prepare_generation(&paths).unwrap();
+        switch_current(&paths, &initial).unwrap();
+        {
+            let mut state = StateStore::open_in_dir(&config, "state").unwrap();
+            state
+                .stage_runtime_generation(
+                    &initial.generation_id,
+                    initial.binary.to_string_lossy().as_ref(),
+                    &initial.sha256,
+                    "test",
+                    1,
+                )
+                .unwrap();
+            state
+                .activate_runtime_generation(&initial.generation_id, 2)
+                .unwrap();
+        }
+
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        let server_env = service_environment(&paths, &BTreeMap::new(), &initial).unwrap();
+        let server_plist =
+            encode_service_plist_for_layout(&paths, &server_env, ServiceLayout::SplitCandidateV1)
+                .unwrap();
+        atomic_write_fsynced(&paths.plist, &server_plist, 0o600).unwrap();
+        let link_prod_plist = plist_path_for(&paths, &link_prod_label);
+        atomic_write_fsynced(
+            &link_prod_plist,
+            &IsolatedFourProcessFixture::encode_link_plist(
+                &paths,
+                &link_prod_label,
+                "ws://127.0.0.1:9/ws",
+                "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                server_env.get("HERDR_MCP_TOKEN").unwrap(),
+            ),
+            0o600,
+        )
+        .unwrap();
+        let supervisor_plist = plist_path_for(&paths, &supervisor_label);
+        atomic_write_fsynced(
+            &supervisor_plist,
+            &IsolatedFourProcessFixture::encode_supervisor_plist(&paths, &supervisor_label),
+            0o600,
+        )
+        .unwrap();
+
+        let health_watchdog_bytes = super::super::tests::watchdog_plist_bytes(
+            &paths.health_watchdog_label,
+            &config.join("health-watchdog.sh").to_string_lossy(),
+        );
+
+        let loaded_map = std::cell::RefCell::new(BTreeMap::from([
+            (paths.service_label.clone(), true),
+            (paths.watchdog_label.clone(), false),
+            (paths.health_watchdog_label.clone(), true),
+            (link_prod_label.clone(), true),
+            (legacy_link_label.clone(), false),
+            (supervisor_label.clone(), true),
+        ]));
+        let snapshot_from = |map: &std::cell::RefCell<BTreeMap<String, bool>>| {
+            let map = map.borrow();
+            LaunchdProbeSnapshot {
+                link_prod_label: link_prod_label.clone(),
+                legacy_link_label: legacy_link_label.clone(),
+                supervisor_label: supervisor_label.clone(),
+                mcp_loaded: map.get(&paths.service_label).copied(),
+                watchdog_loaded: map.get(&paths.watchdog_label).copied(),
+                health_watchdog_loaded: map.get(&paths.health_watchdog_label).copied(),
+                link_loaded: map.get(&link_prod_label).copied(),
+                legacy_link_loaded: map.get(&legacy_link_label).copied(),
+                supervisor_loaded: map.get(&supervisor_label).copied(),
+            }
+        };
+
+        // 1. Loaded without plist fails closed.
+        let missing_plist_err = capture_topology_backup(
+            &paths,
+            &snapshot_from(&loaded_map),
+            &initial.generation_id,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(missing_plist_err.contains("without an inspectable plist"));
+
+        // 2. Foreign/unowned health-watchdog plist fails closed.
+        let foreign_hw = super::super::tests::watchdog_plist_bytes(
+            &paths.health_watchdog_label,
+            "/tmp/foreign-agent.sh",
+        );
+        atomic_write_fsynced(&paths.health_watchdog_plist, &foreign_hw, 0o600).unwrap();
+        let foreign_err = capture_topology_backup(
+            &paths,
+            &snapshot_from(&loaded_map),
+            &initial.generation_id,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(foreign_err.contains("not owned by herdr-mcp"));
+
+        // 3. Valid owned health-watchdog plist is captured in preflight & backup.
+        atomic_write_fsynced(&paths.health_watchdog_plist, &health_watchdog_bytes, 0o600).unwrap();
+        let launchd = snapshot_from(&loaded_map);
+        launchd.require_all_known().unwrap();
+
+        let probes = SingleHostLiveProbes {
+            mcp_loaded: launchd.mcp_loaded,
+            mcp_running: Some(true),
+            link_loaded: launchd.link_loaded,
+            supervisor_loaded: launchd.supervisor_loaded,
+            ..SingleHostLiveProbes::default()
+        };
+        let inventory = preflight::capture_preflight_inventory_with_health_watchdog(
+            &paths.home,
+            &paths.config_dir,
+            &paths.instance,
+            None,
+            &probes,
+            launchd.watchdog_loaded,
+            launchd.health_watchdog_loaded,
+            1_700_000_000_000,
+        );
+        assert!(
+            inventory.preflight_ok,
+            "unexpected preflight issues: {:?}",
+            inventory.preflight_issues
+        );
+        let hw_inv = inventory.health_watchdog_plist.as_ref().unwrap();
+        assert!(hw_inv.present);
+        assert_eq!(hw_inv.loaded, Some(true));
+        assert_eq!(
+            hw_inv.sha256.as_deref(),
+            Some(sha256_hex(&health_watchdog_bytes).as_str())
+        );
+
+        let backup =
+            capture_topology_backup(&paths, &launchd, &initial.generation_id, false).unwrap();
+        assert_eq!(
+            backup.health_watchdog_plist.as_deref(),
+            Some(health_watchdog_bytes.as_slice())
+        );
+        assert!(backup.health_watchdog_was_loaded);
+
+        let lease = ServiceMutationLease::acquire(&config).unwrap();
+        let opened = migration_journal::executor::open_planned(
+            &config,
+            &lease,
+            &initial.generation_id,
+            &inventory,
+            1_700_000_000_001,
+        )
+        .unwrap();
+        let migration_id = opened.journal.migration_id.clone();
+        write_forward_archive(&paths, &migration_id, &backup).unwrap();
+
+        // 4. Cutover stops and removes health-watchdog along with other split sidecars.
+        let mut stopped = Vec::new();
+        let hw_stopped = retire_health_watchdog_in_cutover_with(
+            &paths,
+            launchd.health_watchdog_loaded,
+            |label| loaded_map.borrow().get(label).copied(),
+            |label| {
+                stopped.push(label.to_owned());
+                loaded_map.borrow_mut().insert(label.to_owned(), false);
+                Ok(Some(7001))
+            },
+        )
+        .unwrap();
+        assert!(hw_stopped);
+        assert_eq!(stopped, vec![paths.health_watchdog_label.clone()]);
+        stop_split_topology_with(
+            &paths,
+            &launchd,
+            |label| loaded_map.borrow().get(label).copied(),
+            |label| {
+                stopped.push(label.to_owned());
+                loaded_map.borrow_mut().insert(label.to_owned(), false);
+                Ok(Some(7002))
+            },
+        )
+        .unwrap();
+        remove_regular_file(&paths.health_watchdog_plist).unwrap();
+        remove_regular_file(&link_prod_plist).unwrap();
+        remove_regular_file(&supervisor_plist).unwrap();
+        let host_plist =
+            encode_service_plist_for_layout(&paths, &server_env, ServiceLayout::SingleHostV1)
+                .unwrap();
+        atomic_write_fsynced(&paths.plist, &host_plist, 0o600).unwrap();
+        loaded_map
+            .borrow_mut()
+            .insert(paths.service_label.clone(), true);
+        assert!(!paths.health_watchdog_plist.exists());
+        assert!(!loaded_map.borrow()[&paths.health_watchdog_label]);
+
+        // 5. Pre-commit abort restore brings health-watchdog plist and loaded state back byte-for-byte.
+        restore_topology_artifacts(&paths, &launchd, &backup).unwrap();
+        let mut bootstrapped = Vec::new();
+        start_topology_services_with(
+            &paths,
+            &launchd,
+            &backup,
+            |label| loaded_map.borrow().get(label).copied(),
+            |plist, label| {
+                assert!(plist.is_file());
+                bootstrapped.push(label.to_owned());
+                loaded_map.borrow_mut().insert(label.to_owned(), true);
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(bootstrapped.contains(&paths.health_watchdog_label));
+        verify_topology_matches_backup_with(&paths, &launchd, &backup, |label| {
+            loaded_map.borrow().get(label).copied()
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(&paths.health_watchdog_plist).unwrap(),
+            health_watchdog_bytes
+        );
+
+        // 6. Post-commit reverse loads health-watchdog from forward archive and restores it byte-for-byte.
+        stop_split_topology_with(
+            &paths,
+            &launchd,
+            |label| loaded_map.borrow().get(label).copied(),
+            |label| {
+                loaded_map.borrow_mut().insert(label.to_owned(), false);
+                Ok(None)
+            },
+        )
+        .unwrap();
+        remove_regular_file(&paths.health_watchdog_plist).unwrap();
+        remove_regular_file(&link_prod_plist).unwrap();
+        remove_regular_file(&supervisor_plist).unwrap();
+        atomic_write_fsynced(&paths.plist, &host_plist, 0o600).unwrap();
+        loaded_map
+            .borrow_mut()
+            .insert(paths.service_label.clone(), true);
+
+        let split_backup = load_forward_split_backup(&paths, &opened).unwrap();
+        assert_eq!(
+            split_backup.health_watchdog_plist.as_deref(),
+            Some(health_watchdog_bytes.as_slice())
+        );
+        assert!(split_backup.health_watchdog_was_loaded);
+
+        restore_topology_artifacts(&paths, &launchd, &split_backup).unwrap();
+        start_topology_services_with(
+            &paths,
+            &launchd,
+            &split_backup,
+            |label| loaded_map.borrow().get(label).copied(),
+            |_, label| {
+                loaded_map.borrow_mut().insert(label.to_owned(), true);
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        verify_topology_matches_backup_with(&paths, &launchd, &split_backup, |label| {
+            loaded_map.borrow().get(label).copied()
+        })
+        .unwrap();
+        let hashes_after = collect_plist_hashes_after(&paths, &launchd);
+        assert_eq!(hashes_after, split_backup.plist_hashes_before);
+
+        // 7. Failed reverse recovery stops split (including health-watchdog) and restores single-host cleanly.
+        let host_launchd = LaunchdProbeSnapshot {
+            mcp_loaded: Some(true),
+            watchdog_loaded: Some(false),
+            health_watchdog_loaded: Some(false),
+            link_loaded: Some(false),
+            legacy_link_loaded: Some(false),
+            supervisor_loaded: Some(false),
+            link_prod_label: link_prod_label.clone(),
+            legacy_link_label: legacy_link_label.clone(),
+            supervisor_label: supervisor_label.clone(),
+        };
+        remove_regular_file(&paths.health_watchdog_plist).unwrap();
+        atomic_write_fsynced(&paths.plist, &host_plist, 0o600).unwrap();
+        let host_backup =
+            capture_topology_backup(&paths, &host_launchd, &initial.generation_id, true).unwrap();
+        // Simulate split already started before failure checkpoint.
+        atomic_write_fsynced(&paths.plist, &server_plist, 0o600).unwrap();
+        atomic_write_fsynced(&paths.health_watchdog_plist, &health_watchdog_bytes, 0o600).unwrap();
+        loaded_map
+            .borrow_mut()
+            .insert(paths.health_watchdog_label.clone(), true);
+        stop_split_topology_with(
+            &paths,
+            &launchd,
+            |label| loaded_map.borrow().get(label).copied(),
+            |label| {
+                loaded_map.borrow_mut().insert(label.to_owned(), false);
+                Ok(None)
+            },
+        )
+        .unwrap();
+        restore_topology_artifacts(&paths, &host_launchd, &host_backup).unwrap();
+        start_topology_services_with(
+            &paths,
+            &host_launchd,
+            &host_backup,
+            |label| loaded_map.borrow().get(label).copied(),
+            |_, label| {
+                loaded_map.borrow_mut().insert(label.to_owned(), true);
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        verify_topology_matches_backup_with(&paths, &host_launchd, &host_backup, |label| {
+            loaded_map.borrow().get(label).copied()
+        })
+        .unwrap();
+        assert!(!paths.health_watchdog_plist.exists());
+        assert!(!loaded_map.borrow()[&paths.health_watchdog_label]);
+
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
     }
 }

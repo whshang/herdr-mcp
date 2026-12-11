@@ -105,6 +105,16 @@ pub(super) struct AppTransactionRecoveryContext {
     pub rollback_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_backup_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_watchdog_snapshot_sha256: Option<String>,
+    #[serde(default)]
+    pub health_watchdog_was_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_watchdog_backup_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_restore_health_watchdog_sha256: Option<String>,
+    #[serde(default)]
+    pub rollback_restore_health_watchdog_loaded: bool,
     #[serde(default)]
     pub ledger_restore_proven: bool,
 }
@@ -267,6 +277,10 @@ pub(super) trait AppTransactionOps {
         self.verify_running_host(descriptor, port, label, expected_generation)
     }
     fn verify_single_owner_sidecars_absent(&self, paths: &ServicePaths) -> Result<(), String>;
+    fn verify_non_health_watchdog_sidecars_absent(
+        &self,
+        paths: &ServicePaths,
+    ) -> Result<(), String>;
     fn rename_path(&self, from: &Path, to: &Path) -> Result<(), String> {
         fs::rename(from, to).map_err(|error| {
             format!(
@@ -416,6 +430,13 @@ impl AppTransactionOps for RealAppTransactionOps {
 
     fn verify_single_owner_sidecars_absent(&self, paths: &ServicePaths) -> Result<(), String> {
         verify_single_owner_sidecars_absent_in(paths)
+    }
+
+    fn verify_non_health_watchdog_sidecars_absent(
+        &self,
+        paths: &ServicePaths,
+    ) -> Result<(), String> {
+        verify_non_health_watchdog_sidecars_absent_in(paths)
     }
 }
 
@@ -1660,31 +1681,52 @@ fn reap_terminal_artifacts(
         .map_err(&pending)?;
     if journal.state == AppTransactionState::RolledBack
         && journal.kind == AppTransactionKind::Update
-        && let Some(name) = &recovery.server_backup_file
         && fs::symlink_metadata(&snap).is_ok()
     {
-        let prefix = format!("{}.rust-server.", paths.service_label);
-        let timestamp = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".plist"));
-        if !timestamp.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
-            return Err(pending("invalid generated server backup name".into()));
-        }
-        let meta = fs::symlink_metadata(&paths.backups_dir).map_err(|e| pending(e.to_string()))?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(pending("unsafe backup directory".into()));
-        }
-        let path = paths.backups_dir.join(name);
-        if let Some(bytes) = read_optional_bounded(&path, 256 * 1024).map_err(&pending)? {
-            if sha256_bytes(&bytes) != recovery.plist_snapshot_sha256 {
-                return Err(pending(
-                    "rollback backup digest no longer matches transaction".into(),
-                ));
+        let cleanup_specs = [
+            (
+                recovery.server_backup_file.as_deref(),
+                format!("{}.rust-server.", paths.service_label),
+                Some(recovery.plist_snapshot_sha256.as_str()),
+            ),
+            (
+                recovery.health_watchdog_backup_file.as_deref(),
+                format!("{}.health-watchdog.", paths.service_label),
+                recovery.health_watchdog_snapshot_sha256.as_deref(),
+            ),
+        ];
+        let has_any_backup = cleanup_specs.iter().any(|(name, _, _)| name.is_some());
+        if has_any_backup {
+            let meta =
+                fs::symlink_metadata(&paths.backups_dir).map_err(|e| pending(e.to_string()))?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(pending("unsafe backup directory".into()));
             }
-            remove_regular_file(&path).map_err(&pending)?;
+            for (maybe_name, prefix, expected_sha) in cleanup_specs {
+                let Some(name) = maybe_name else {
+                    continue;
+                };
+                let timestamp = name
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix(".plist"));
+                if !timestamp
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Err(pending("invalid generated backup name".into()));
+                }
+                let path = paths.backups_dir.join(name);
+                if let Some(bytes) = read_optional_bounded(&path, 256 * 1024).map_err(&pending)? {
+                    if Some(sha256_bytes(&bytes).as_str()) != expected_sha {
+                        return Err(pending(
+                            "rollback backup digest no longer matches transaction".into(),
+                        ));
+                    }
+                    remove_regular_file(&path).map_err(&pending)?;
+                }
+            }
+            ops.sync_cleanup_parent(journal, &paths.backups_dir)
+                .map_err(&pending)?;
         }
-        ops.sync_cleanup_parent(journal, &paths.backups_dir)
-            .map_err(&pending)?;
     }
     remove_dir_if_present(&snap).map_err(&pending)?;
     ops.sync_cleanup_parent(journal, &app_transactions_dir(paths))
@@ -1800,6 +1842,12 @@ fn resolve_tx_snapshot_dir(
     Ok(snapshot_dir)
 }
 
+#[derive(Default)]
+struct HealthWatchdogSnapshotInput<'a> {
+    update_retire: Option<(&'a [u8], bool, Option<&'a str>)>,
+    rollback_restore: Option<(&'a [u8], bool)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn persist_tx_snapshot(
     paths: &ServicePaths,
@@ -1815,6 +1863,7 @@ fn persist_tx_snapshot(
     new_executable_sha256: &str,
     rollback_id: Option<&str>,
     server_backup_file: Option<&str>,
+    health_watchdog: HealthWatchdogSnapshotInput<'_>,
     ops: &dyn AppTransactionOps,
 ) -> Result<AppTransactionRecoveryContext, String> {
     if !valid_app_tx_id(tx_id) {
@@ -1861,6 +1910,37 @@ fn persist_tx_snapshot(
             }
             None => None,
         };
+        let (
+            health_watchdog_snapshot_sha256,
+            health_watchdog_was_loaded,
+            health_watchdog_backup_file,
+        ) = match health_watchdog.update_retire {
+            Some((bytes, was_loaded, backup_file)) => {
+                atomic_write_fsynced(
+                    &snapshot_dir.join("health-watchdog.plist.bak"),
+                    bytes,
+                    0o600,
+                )?;
+                (
+                    Some(sha256_bytes(bytes)),
+                    was_loaded,
+                    backup_file.map(str::to_owned),
+                )
+            }
+            None => (None, false, None),
+        };
+        let (rollback_restore_health_watchdog_sha256, rollback_restore_health_watchdog_loaded) =
+            match health_watchdog.rollback_restore {
+                Some((bytes, was_loaded)) => {
+                    atomic_write_fsynced(
+                        &snapshot_dir.join("rollback-health-watchdog.plist.bak"),
+                        bytes,
+                        0o600,
+                    )?;
+                    (Some(sha256_bytes(bytes)), was_loaded)
+                }
+                None => (None, false),
+            };
 
         let mut ledger_files = Vec::new();
         if let Some(ledger_snapshot) = ledger_snapshot {
@@ -1904,6 +1984,11 @@ fn persist_tx_snapshot(
             new_executable_sha256: new_executable_sha256.to_owned(),
             rollback_id: rollback_id.map(str::to_owned),
             server_backup_file: server_backup_file.map(str::to_owned),
+            health_watchdog_snapshot_sha256,
+            health_watchdog_was_loaded,
+            health_watchdog_backup_file,
+            rollback_restore_health_watchdog_sha256,
+            rollback_restore_health_watchdog_loaded,
             ledger_restore_proven,
         })
     })();
@@ -2536,6 +2621,11 @@ fn inspect_existing_stable_app_for_update(
     }
 }
 
+struct HealthWatchdogBackup {
+    plist_bytes: Vec<u8>,
+    was_loaded: bool,
+}
+
 struct UpdatePreflightState {
     existing_bytes: Vec<u8>,
     existing: ServiceDescriptor,
@@ -2543,6 +2633,7 @@ struct UpdatePreflightState {
     previous_generation: String,
     old_pid: u64,
     old_bundle_sha256: Option<String>,
+    retire_health_watchdog: Option<HealthWatchdogBackup>,
 }
 
 struct PreparedAppUpdate {
@@ -2552,7 +2643,70 @@ struct PreparedAppUpdate {
     tx_id: String,
     recovery: AppTransactionRecoveryContext,
     server_backup: String,
+    health_watchdog_backup: Option<String>,
     prepared_at: i64,
+}
+
+fn ensure_health_watchdog_absent(
+    paths: &ServicePaths,
+    ops: &dyn AppTransactionOps,
+    context: &str,
+) -> Result<(), String> {
+    match ops.label_loaded_state(&paths.health_watchdog_label) {
+        Some(true) => {
+            let pid = ops.service_pid(&paths.health_watchdog_label);
+            ops.stop_and_prove_exit(&paths.health_watchdog_label, pid)?;
+        }
+        Some(false) => {}
+        None => {
+            return Err(format!(
+                "cannot determine launchd state for {} during {context}",
+                paths.health_watchdog_label
+            ));
+        }
+    }
+    remove_regular_file(&paths.health_watchdog_plist)
+}
+
+fn restore_health_watchdog_from_snapshot(
+    paths: &ServicePaths,
+    snapshot_path: &Path,
+    expected_sha256: &str,
+    was_loaded: bool,
+    ops: &dyn AppTransactionOps,
+    context: &str,
+) -> Result<(), String> {
+    let hw_bytes = read_optional_bounded(snapshot_path, 256 * 1024)?
+        .ok_or_else(|| format!("{} is missing", snapshot_path.display()))?;
+    if sha256_bytes(&hw_bytes) != expected_sha256 {
+        return Err(format!("{} sha256 mismatch", snapshot_path.display()));
+    }
+    if !health_watchdog_is_owned(Some(&hw_bytes), &paths.health_watchdog_label)? {
+        return Err(format!(
+            "{} is not owned by herdr-mcp",
+            snapshot_path.display()
+        ));
+    }
+    if read_optional_bounded(&paths.health_watchdog_plist, 256 * 1024)?.as_deref()
+        != Some(hw_bytes.as_slice())
+    {
+        atomic_write_fsynced(&paths.health_watchdog_plist, &hw_bytes, 0o600)?;
+    }
+    if was_loaded {
+        match ops.label_loaded_state(&paths.health_watchdog_label) {
+            Some(false) => {
+                ops.bootstrap(&paths.health_watchdog_plist, &paths.health_watchdog_label)?
+            }
+            Some(true) => {}
+            None => {
+                return Err(format!(
+                    "cannot determine launchd state for {} during {context}",
+                    paths.health_watchdog_label
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_stable_app_absence_or_reject(path: &Path) -> Result<(), String> {
@@ -2887,6 +3041,11 @@ fn recover_pre_commit_from_journal(
                 }
             }
         }
+        if journal.kind == AppTransactionKind::Rollback
+            && recovery.rollback_restore_health_watchdog_sha256.is_some()
+        {
+            ensure_health_watchdog_absent(paths, ops, "rollback pre-commit recovery")?;
+        }
 
         restore_bundle_state_for_pre_commit(paths, journal, ops, was_in_progress)?;
         // Validate old_descriptor after bundle restoration because `describe_service`
@@ -2922,6 +3081,18 @@ fn recover_pre_commit_from_journal(
                 paths.port,
                 &paths.service_label,
                 old_generation_id,
+            )?;
+        }
+        if journal.kind == AppTransactionKind::Update
+            && let Some(expected_hw_sha) = recovery.health_watchdog_snapshot_sha256.as_deref()
+        {
+            restore_health_watchdog_from_snapshot(
+                paths,
+                &snapshot_dir.join("health-watchdog.plist.bak"),
+                expected_hw_sha,
+                recovery.health_watchdog_was_loaded,
+                ops,
+                "pre-commit recovery",
             )?;
         }
 
@@ -3086,7 +3257,16 @@ fn recover_post_commit_forward(
             write_app_layout_marker(paths, &marker)?;
         }
 
-        ops.verify_single_owner_sidecars_absent(paths)?;
+        let restore_hw_sha = if journal.kind == AppTransactionKind::Rollback {
+            recovery.rollback_restore_health_watchdog_sha256.as_deref()
+        } else {
+            None
+        };
+        if restore_hw_sha.is_some() {
+            ops.verify_non_health_watchdog_sidecars_absent(paths)?;
+        } else {
+            ops.verify_single_owner_sidecars_absent(paths)?;
+        }
         if let Some(self_pid) = self_host_pid {
             journal.app_bundle.new_owner_pid = Some(self_pid);
         } else if recovery.new_was_loaded {
@@ -3109,6 +3289,16 @@ fn recover_post_commit_forward(
                 &new_generation_id,
             )?;
             journal.app_bundle.new_owner_pid = Some(pid);
+        }
+        if let Some(expected_hw_sha) = restore_hw_sha {
+            restore_health_watchdog_from_snapshot(
+                paths,
+                &snapshot_dir.join("rollback-health-watchdog.plist.bak"),
+                expected_hw_sha,
+                recovery.rollback_restore_health_watchdog_loaded,
+                ops,
+                "rollback forward recovery",
+            )?;
         }
 
         Ok(())
@@ -3479,7 +3669,31 @@ pub(super) fn commit_staged_app_bundle_update(
                 "host app update requires an existing owned single-host service".to_owned(),
             );
         }
-        ops.verify_single_owner_sidecars_absent(paths)?;
+        ops.verify_non_health_watchdog_sidecars_absent(paths)?;
+        let hw_loaded = ops
+            .label_loaded_state(&paths.health_watchdog_label)
+            .ok_or_else(|| {
+                format!(
+                    "single-host update cannot prove sidecar {} is absent",
+                    paths.health_watchdog_label
+                )
+            })?;
+        let hw_plist = read_optional_bounded(&paths.health_watchdog_plist, 256 * 1024)?;
+        if hw_loaded && hw_plist.is_none() {
+            return Err(format!(
+                "single-host update found loaded sidecar {} without an inspectable plist",
+                paths.health_watchdog_label
+            ));
+        }
+        if hw_plist.is_some()
+            && !health_watchdog_is_owned(hw_plist.as_deref(), &paths.health_watchdog_label)?
+        {
+            return Err("existing health watchdog plist is not owned by herdr-mcp".to_owned());
+        }
+        let retire_health_watchdog = hw_plist.map(|plist_bytes| HealthWatchdogBackup {
+            plist_bytes,
+            was_loaded: hw_loaded,
+        });
         let previous_current = current_target(paths)?
             .ok_or_else(|| "single-host runtime/current pointer is missing".to_owned())?;
         let previous_generation = generation_id_from_target(&previous_current)
@@ -3549,6 +3763,7 @@ pub(super) fn commit_staged_app_bundle_update(
             previous_generation,
             old_pid,
             old_bundle_sha256,
+            retire_health_watchdog,
         })
     })();
 
@@ -3559,6 +3774,7 @@ pub(super) fn commit_staged_app_bundle_update(
         previous_generation,
         old_pid,
         old_bundle_sha256,
+        retire_health_watchdog,
     } = match preflight {
         Ok(ok) => ok,
         Err(error) => {
@@ -3619,6 +3835,22 @@ pub(super) fn commit_staged_app_bundle_update(
             .file_name()
             .and_then(|value| value.to_str())
             .map(str::to_owned);
+        let health_watchdog_backup = retire_health_watchdog
+            .as_ref()
+            .map(|hw| backup_bytes(paths, "health-watchdog", &hw.plist_bytes))
+            .transpose()?;
+        let health_watchdog_backup_file = health_watchdog_backup
+            .as_deref()
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|value| value.to_str())
+            .map(str::to_owned);
+        let hw_snapshot = retire_health_watchdog.as_ref().map(|hw| {
+            (
+                hw.plist_bytes.as_slice(),
+                hw.was_loaded,
+                health_watchdog_backup_file.as_deref(),
+            )
+        });
         let recovery = persist_tx_snapshot(
             paths,
             &staged.tx_id,
@@ -3633,6 +3865,10 @@ pub(super) fn commit_staged_app_bundle_update(
             &re_verified.executable_sha256,
             Some(&rollback_id),
             server_backup_file.as_deref(),
+            HealthWatchdogSnapshotInput {
+                update_retire: hw_snapshot,
+                rollback_restore: None,
+            },
             ops,
         )?;
 
@@ -3643,6 +3879,7 @@ pub(super) fn commit_staged_app_bundle_update(
             tx_id: staged.tx_id.clone(),
             recovery,
             server_backup,
+            health_watchdog_backup,
             prepared_at: now,
         })
     })();
@@ -3654,6 +3891,7 @@ pub(super) fn commit_staged_app_bundle_update(
         tx_id,
         recovery,
         server_backup,
+        health_watchdog_backup,
         prepared_at,
     } = match prep {
         Ok(ok) => ok,
@@ -3730,11 +3968,22 @@ pub(super) fn commit_staged_app_bundle_update(
     };
 
     enum ActivationError {
+        HealthWatchdogRetireFailed(String),
         PreCommit(String),
         PostDbCommitJournalFailed(String),
     }
 
     let activation = (|| -> Result<u64, ActivationError> {
+        if let Some(hw) = retire_health_watchdog.as_ref() {
+            if hw.was_loaded {
+                let hw_pid = ops.service_pid(&paths.health_watchdog_label);
+                ops.stop_and_prove_exit(&paths.health_watchdog_label, hw_pid)
+                    .map_err(ActivationError::HealthWatchdogRetireFailed)?;
+            }
+            remove_regular_file(&paths.health_watchdog_plist)
+                .map_err(ActivationError::HealthWatchdogRetireFailed)?;
+        }
+
         journal.app_bundle.rename_stage = AppBundleRenameStage::OldHostStopped;
         journal.updated_at_ms = now_ms_u64();
         write_app_transaction_journal(paths, &journal).map_err(ActivationError::PreCommit)?;
@@ -3854,10 +4103,12 @@ pub(super) fn commit_staged_app_bundle_update(
                 source_kind: "rust".to_owned(),
                 activated_generation_id: staged.generation_id.clone(),
                 server_plist_backup: Some(server_backup),
-                watchdog_plist_backup: None,
+                watchdog_plist_backup: health_watchdog_backup,
                 previous_current_target: Some(previous_current.to_string_lossy().into_owned()),
                 server_was_loaded: true,
-                watchdog_was_loaded: false,
+                watchdog_was_loaded: retire_health_watchdog
+                    .as_ref()
+                    .is_some_and(|hw| hw.was_loaded),
                 created_at: prepared_at,
                 state: "prepared".to_owned(),
             };
@@ -3895,6 +4146,33 @@ pub(super) fn commit_staged_app_bundle_update(
 
     let new_pid = match activation {
         Ok(pid) => pid,
+        Err(ActivationError::HealthWatchdogRetireFailed(error)) => {
+            if let Some(hw) = retire_health_watchdog.as_ref() {
+                if read_optional_bounded(&paths.health_watchdog_plist, 256 * 1024)?.as_deref()
+                    != Some(hw.plist_bytes.as_slice())
+                {
+                    atomic_write_fsynced(&paths.health_watchdog_plist, &hw.plist_bytes, 0o600)?;
+                }
+                if hw.was_loaded
+                    && ops.label_loaded_state(&paths.health_watchdog_label) == Some(false)
+                {
+                    let _ =
+                        ops.bootstrap(&paths.health_watchdog_plist, &paths.health_watchdog_label);
+                }
+            }
+            journal.app_bundle.rename_stage = AppBundleRenameStage::RestoredOld;
+            journal.state = AppTransactionState::RolledBack;
+            journal.next_step = None;
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail = Some(format!(
+                "aborted before host cutover while retiring health watchdog: {error}"
+            ));
+            persist_terminal_journal(paths, &journal, ops)?;
+            reap_terminal_artifacts(paths, &journal, ops)?;
+            return Err(format!(
+                "Herdr MCP.app update aborted before host cutover: {error}"
+            ));
+        }
         Err(ActivationError::PreCommit(error)) => {
             recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false, None)?;
             return Err(format!(
@@ -3939,6 +4217,7 @@ pub(super) fn commit_staged_app_bundle_update(
         "host_pid": new_pid,
         "rollback_id": rollback_id,
         "rollback_ready": true,
+        "retired_health_watchdog": retire_health_watchdog.is_some(),
         "backup_bundle_gc_ok": cleanup_error.is_none(),
     });
     if let Some(error) = cleanup_error {
@@ -4061,6 +4340,23 @@ pub(super) fn rollback_app_bundle(
                     .to_owned(),
             );
         }
+        let restore_health_watchdog = match rollback.watchdog_plist_backup.as_deref() {
+            Some(path) => {
+                let bytes = read_owned_backup(paths, path)?;
+                if !health_watchdog_is_owned(Some(&bytes), &paths.health_watchdog_label)? {
+                    return Err(
+                        "rollback health watchdog backup is not owned by herdr-mcp".to_owned()
+                    );
+                }
+                Some((bytes, rollback.watchdog_was_loaded))
+            }
+            None if rollback.watchdog_was_loaded => {
+                return Err(
+                    "rollback expected a loaded health watchdog but has no backup".to_owned(),
+                );
+            }
+            None => None,
+        };
 
         let previous_target = rollback
             .previous_current_target
@@ -4130,6 +4426,12 @@ pub(super) fn rollback_app_bundle(
             &verified_archive.executable_sha256,
             Some(&rollback.rollback_id),
             None,
+            HealthWatchdogSnapshotInput {
+                update_retire: None,
+                rollback_restore: restore_health_watchdog
+                    .as_ref()
+                    .map(|(bytes, was_loaded)| (bytes.as_slice(), *was_loaded)),
+            },
             ops,
         ) {
             Ok(ctx) => ctx,
@@ -4151,6 +4453,7 @@ pub(super) fn rollback_app_bundle(
             current_host_pid,
             rollback,
             source_bytes,
+            restore_health_watchdog,
             previous_target,
             previous_generation_id,
             verified_archive,
@@ -4170,6 +4473,7 @@ pub(super) fn rollback_app_bundle(
         current_host_pid,
         rollback,
         source_bytes,
+        restore_health_watchdog,
         previous_target,
         previous_generation_id,
         verified_archive,
@@ -4319,6 +4623,16 @@ pub(super) fn rollback_app_bundle(
             None
         };
 
+        if let Some((hw_bytes, hw_was_loaded)) = restore_health_watchdog.as_ref() {
+            atomic_write_fsynced(&paths.health_watchdog_plist, hw_bytes, 0o600)
+                .map_err(RollbackApplyError::PreCommit)?;
+            if *hw_was_loaded && ops.label_loaded_state(&paths.health_watchdog_label) != Some(true)
+            {
+                ops.bootstrap(&paths.health_watchdog_plist, &paths.health_watchdog_label)
+                    .map_err(RollbackApplyError::PreCommit)?;
+            }
+        }
+
         ops.checkpoint(AppTxFailurePoint::Commit)
             .map_err(RollbackApplyError::PreCommit)?;
         {
@@ -4402,6 +4716,7 @@ pub(super) fn rollback_app_bundle(
         "to_generation": previous_generation_id,
         "restored_implementation": rollback.source_kind,
         "restored_loaded": rollback.server_was_loaded,
+        "restored_health_watchdog": restore_health_watchdog.is_some(),
         "host_pid": new_pid,
         "evidence_recorded": evidence_recorded,
         "generation_transition_recorded": true,
@@ -4537,6 +4852,9 @@ mod tests {
         next_pid: u64,
         running_generation: Option<String>,
         sidecars_present: bool,
+        health_watchdog_loaded: bool,
+        health_watchdog_loaded_unknown: bool,
+        health_watchdog_stop_error: Option<String>,
         /// Simulates `launchctl print` being unavailable, so the label state is unknown.
         loaded_unknown: bool,
         fail_at: Option<AppTxFailurePoint>,
@@ -4625,6 +4943,9 @@ mod tests {
                     next_pid: 1000,
                     running_generation: None,
                     sidecars_present: false,
+                    health_watchdog_loaded: false,
+                    health_watchdog_loaded_unknown: false,
+                    health_watchdog_stop_error: None,
                     loaded_unknown: false,
                     fail_at: None,
                     stop_calls: Vec::new(),
@@ -4687,17 +5008,28 @@ mod tests {
             )
         }
 
-        fn label_loaded_state(&self, _label: &str) -> Option<bool> {
+        fn label_loaded_state(&self, label: &str) -> Option<bool> {
             let guard = self.state.lock().unwrap();
-            if guard.loaded_unknown {
+            if label.ends_with(".health-watchdog") {
+                if guard.health_watchdog_loaded_unknown {
+                    None
+                } else {
+                    Some(guard.health_watchdog_loaded)
+                }
+            } else if guard.loaded_unknown {
                 None
             } else {
                 Some(guard.loaded)
             }
         }
 
-        fn service_pid(&self, _label: &str) -> Option<u64> {
-            self.state.lock().unwrap().pid
+        fn service_pid(&self, label: &str) -> Option<u64> {
+            let guard = self.state.lock().unwrap();
+            if label.ends_with(".health-watchdog") {
+                guard.health_watchdog_loaded.then_some(9001)
+            } else {
+                guard.pid
+            }
         }
 
         fn stop_and_prove_exit(
@@ -4705,6 +5037,15 @@ mod tests {
             label: &str,
             expected_pid: Option<u64>,
         ) -> Result<(), String> {
+            if label.ends_with(".health-watchdog") {
+                let mut guard = self.state.lock().unwrap();
+                guard.stop_calls.push((label.to_owned(), expected_pid));
+                if let Some(error) = guard.health_watchdog_stop_error.clone() {
+                    return Err(error);
+                }
+                guard.health_watchdog_loaded = false;
+                return Ok(());
+            }
             if let Some(p) = self.fence_probe.lock().unwrap().as_mut() {
                 p.reach("owner", expected_pid, false);
             }
@@ -4726,6 +5067,15 @@ mod tests {
 
         fn bootstrap(&self, plist: &Path, label: &str) -> Result<(), String> {
             let bytes = fs::read(plist).map_err(|e| format!("missing plist: {e}"))?;
+            if label.ends_with(".health-watchdog") {
+                if !health_watchdog_is_owned(Some(&bytes), label)? {
+                    return Err("fake bootstrap rejected unowned health watchdog plist".to_owned());
+                }
+                let mut guard = self.state.lock().unwrap();
+                guard.health_watchdog_loaded = true;
+                guard.bootstrap_calls.push(label.to_owned());
+                return Ok(());
+            }
             let val = PlistValue::from_reader(Cursor::new(&bytes)).map_err(|e| e.to_string())?;
             let dict = val.as_dictionary().ok_or("plist not dict")?;
             let prog = dict
@@ -4919,6 +5269,21 @@ mod tests {
         }
 
         fn verify_single_owner_sidecars_absent(&self, _paths: &ServicePaths) -> Result<(), String> {
+            self.interleave_ledger_writer("preflight")?;
+            let guard = self.state.lock().unwrap();
+            if guard.sidecars_present
+                || guard.health_watchdog_loaded
+                || guard.health_watchdog_loaded_unknown
+            {
+                return Err("sidecar still loaded".to_owned());
+            }
+            Ok(())
+        }
+
+        fn verify_non_health_watchdog_sidecars_absent(
+            &self,
+            _paths: &ServicePaths,
+        ) -> Result<(), String> {
             self.interleave_ledger_writer("preflight")?;
             if self.state.lock().unwrap().sidecars_present {
                 return Err("sidecar still loaded".to_owned());
@@ -5229,6 +5594,7 @@ mod tests {
             &staged.verified.executable_sha256,
             Some(&rollback_id),
             Some(&server_backup_file),
+            HealthWatchdogSnapshotInput::default(),
             &env.ops,
         )
         .unwrap();
@@ -7550,6 +7916,12 @@ mod tests {
         fn verify_single_owner_sidecars_absent(&self, _: &ServicePaths) -> Result<(), String> {
             unreachable!("not used in precommit startup helper")
         }
+        fn verify_non_health_watchdog_sidecars_absent(
+            &self,
+            _: &ServicePaths,
+        ) -> Result<(), String> {
+            unreachable!("not used in precommit startup helper")
+        }
     }
 
     #[test]
@@ -9105,5 +9477,236 @@ mod tests {
             err.contains("bridge_owner_takeover_refused:corrupt_journal"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn user_converges_single_host_app_update_with_loaded_health_watchdog_and_restores_on_rollback()
+    {
+        let e = setup_active_app_env("health-watchdog-converge");
+        let hw_bytes = super::super::tests::watchdog_plist_bytes(
+            &e.paths.health_watchdog_label,
+            &e.paths
+                .config_dir
+                .join("health-watchdog.sh")
+                .to_string_lossy(),
+        );
+        fs::create_dir_all(e.paths.health_watchdog_plist.parent().unwrap()).unwrap();
+        atomic_write_fsynced(&e.paths.health_watchdog_plist, &hw_bytes, 0o600).unwrap();
+        e.ops.state.lock().unwrap().health_watchdog_loaded = true;
+
+        // 1. Pre-commit failure during update restores old host AND health-watchdog byte-for-byte.
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Start);
+        let pre_err =
+            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(pre_err.contains("injected failure at Start"), "{pre_err}");
+        e.ops.state.lock().unwrap().fail_at = None;
+        assert_eq!(
+            fs::read(&e.paths.health_watchdog_plist).unwrap(),
+            hw_bytes,
+            "health-watchdog plist must be restored after pre-commit abort"
+        );
+        assert!(e.ops.state.lock().unwrap().health_watchdog_loaded);
+        assert_eq!(
+            bundle_manifest_sha256(&e.paths.stable_app_bundle).unwrap(),
+            e.manifest_a
+        );
+        let journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+        assert_eq!(journal.state, AppTransactionState::RolledBack);
+        assert!(!journal.cutover_committed);
+        assert_eq!(
+            journal.app_bundle.rename_stage,
+            AppBundleRenameStage::RestoredOld
+        );
+        assert!(inspect_app_transaction_status(&e.paths).is_none());
+        let leftover_hw_backups = fs::read_dir(&e.paths.backups_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".health-watchdog.")
+            })
+            .count();
+        assert_eq!(
+            leftover_hw_backups, 0,
+            "unused health-watchdog backup must be reaped after pre-commit rollback"
+        );
+
+        // 2. Unattended App update converges by retiring health-watchdog before stopping host.
+        e.ops.state.lock().unwrap().stop_calls.clear();
+        e.ops.state.lock().unwrap().bootstrap_calls.clear();
+        let updated = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+        assert_eq!(updated["ok"], true);
+        assert_eq!(updated["retired_health_watchdog"], true);
+        assert!(!e.paths.health_watchdog_plist.exists());
+        assert!(!e.ops.state.lock().unwrap().health_watchdog_loaded);
+        let new_gen = updated["generation"].as_str().unwrap().to_owned();
+        assert_ne!(new_gen, e.gen_a);
+
+        let stop_calls = e.ops.state.lock().unwrap().stop_calls.clone();
+        let hw_stop_idx = stop_calls
+            .iter()
+            .position(|(label, _)| label == &e.paths.health_watchdog_label)
+            .expect("health-watchdog must be stopped during update");
+        let host_stop_idx = stop_calls
+            .iter()
+            .position(|(label, _)| label == &e.paths.service_label)
+            .expect("host must be stopped during update");
+        assert!(
+            hw_stop_idx < host_stop_idx,
+            "health-watchdog must stop before host service"
+        );
+
+        let store = StateStore::open_in_dir(&e.paths.config_dir, "state").unwrap();
+        let rb = store.latest_ready_service_rollback().unwrap().unwrap();
+        assert!(rb.watchdog_plist_backup.is_some());
+        assert!(rb.watchdog_was_loaded);
+
+        // 3. Rollback restores previous generation AND health-watchdog plist + loaded state.
+        e.ops.state.lock().unwrap().bootstrap_calls.clear();
+        let rolled = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap();
+        assert_eq!(rolled["ok"], true);
+        assert_eq!(rolled["restored_health_watchdog"], true);
+        assert_eq!(rolled["to_generation"], e.gen_a);
+        assert_eq!(fs::read(&e.paths.health_watchdog_plist).unwrap(), hw_bytes);
+        assert!(e.ops.state.lock().unwrap().health_watchdog_loaded);
+        assert!(
+            e.ops
+                .state
+                .lock()
+                .unwrap()
+                .bootstrap_calls
+                .contains(&e.paths.health_watchdog_label)
+        );
+        assert_eq!(
+            bundle_manifest_sha256(&e.paths.stable_app_bundle).unwrap(),
+            e.manifest_a
+        );
+
+        // 4. Pre-commit failure of rollback cleans up health-watchdog and keeps post-update state intact.
+        let _ = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap();
+        assert!(!e.paths.health_watchdog_plist.exists());
+        assert!(!e.ops.state.lock().unwrap().health_watchdog_loaded);
+        e.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Commit);
+        let rb_err = rollback_app_bundle(&e.paths, &e.lease, &e.ops).unwrap_err();
+        assert!(rb_err.contains("injected failure at Commit"), "{rb_err}");
+        e.ops.state.lock().unwrap().fail_at = None;
+        assert!(!e.paths.health_watchdog_plist.exists());
+        assert!(!e.ops.state.lock().unwrap().health_watchdog_loaded);
+        assert_eq!(
+            e.ops.state.lock().unwrap().running_generation.as_deref(),
+            Some(new_gen.as_str())
+        );
+    }
+
+    #[test]
+    fn user_aborts_single_host_app_update_without_changes_when_health_watchdog_stop_fails() {
+        let e = setup_active_app_env("health-watchdog-stop-fail");
+        let hw_bytes = super::super::tests::watchdog_plist_bytes(
+            &e.paths.health_watchdog_label,
+            &e.paths
+                .config_dir
+                .join("health-watchdog.sh")
+                .to_string_lossy(),
+        );
+        fs::create_dir_all(e.paths.health_watchdog_plist.parent().unwrap()).unwrap();
+        atomic_write_fsynced(&e.paths.health_watchdog_plist, &hw_bytes, 0o600).unwrap();
+
+        {
+            let mut guard = e.ops.state.lock().unwrap();
+            guard.stop_calls.clear();
+            guard.bootstrap_calls.clear();
+            guard.health_watchdog_loaded = true;
+            guard.health_watchdog_stop_error =
+                Some("injected health watchdog bootout failure".to_owned());
+        }
+
+        let pid_before = e.ops.service_pid(&e.paths.service_label).unwrap();
+        let bundle_before = snapshot_dir_bytes(&e.paths.stable_app_bundle);
+        let plist_before = fs::read(&e.paths.plist).unwrap();
+        let current_before = current_target(&e.paths).unwrap();
+        let marker_before = fs::read(app_layout_marker_path(&e.paths)).unwrap();
+        let ledger_before = snapshot_ledger_bytes(&e.paths.config_dir);
+
+        let err = run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(err.contains("aborted before host cutover"), "{err}");
+        assert!(
+            err.contains("injected health watchdog bootout failure"),
+            "{err}"
+        );
+
+        assert_eq!(e.ops.service_pid(&e.paths.service_label), Some(pid_before));
+        assert_eq!(
+            snapshot_dir_bytes(&e.paths.stable_app_bundle),
+            bundle_before
+        );
+        assert_eq!(fs::read(&e.paths.plist).unwrap(), plist_before);
+        assert_eq!(current_target(&e.paths).unwrap(), current_before);
+        assert_eq!(
+            fs::read(app_layout_marker_path(&e.paths)).unwrap(),
+            marker_before
+        );
+        assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+        assert_eq!(fs::read(&e.paths.health_watchdog_plist).unwrap(), hw_bytes);
+        let aborted_journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+        assert_eq!(aborted_journal.state, AppTransactionState::RolledBack);
+        assert!(!aborted_journal.cutover_committed);
+        assert_eq!(
+            aborted_journal.app_bundle.rename_stage,
+            AppBundleRenameStage::RestoredOld
+        );
+        assert!(inspect_app_transaction_status(&e.paths).is_none());
+        assert!(sibling_temp_entries(&e.paths.applications_dir).is_empty());
+
+        let guard = e.ops.state.lock().unwrap();
+        assert!(guard.health_watchdog_loaded);
+        assert!(guard.bootstrap_calls.is_empty());
+        assert_eq!(
+            guard.stop_calls,
+            vec![(e.paths.health_watchdog_label.clone(), Some(9001))]
+        );
+        drop(guard);
+
+        // Non-health-watchdog sidecars, loaded-without-plist, and unowned plists fail closed with zero mutations.
+        {
+            let mut guard = e.ops.state.lock().unwrap();
+            guard.health_watchdog_stop_error = None;
+            guard.sidecars_present = true;
+            guard.stop_calls.clear();
+        }
+        let sidecar_err =
+            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(
+            sidecar_err.contains("sidecar still loaded"),
+            "{sidecar_err}"
+        );
+        assert!(e.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+
+        e.ops.state.lock().unwrap().sidecars_present = false;
+        let foreign_hw = super::super::tests::watchdog_plist_bytes(
+            &e.paths.health_watchdog_label,
+            "/tmp/foreign-health-watchdog.sh",
+        );
+        atomic_write_fsynced(&e.paths.health_watchdog_plist, &foreign_hw, 0o600).unwrap();
+        let foreign_err =
+            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(
+            foreign_err.contains("not owned by herdr-mcp"),
+            "{foreign_err}"
+        );
+        assert!(e.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+
+        fs::remove_file(&e.paths.health_watchdog_plist).unwrap();
+        let missing_plist_err =
+            run_app_bundle_update(&e.paths, &e.lease, &e.bin_b, "1.5.1", &e.ops).unwrap_err();
+        assert!(
+            missing_plist_err.contains("without an inspectable plist"),
+            "{missing_plist_err}"
+        );
+        assert!(e.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
     }
 }

@@ -1720,11 +1720,14 @@ pub(crate) fn activate_host_update(
     Ok(ExitCode::SUCCESS)
 }
 
-fn verify_single_owner_sidecars_absent_in(paths: &ServicePaths) -> Result<(), String> {
-    let mut excluded = vec![
-        paths.watchdog_label.as_str(),
-        paths.health_watchdog_label.as_str(),
-    ];
+fn single_owner_excluded_sidecars_in(
+    paths: &ServicePaths,
+    include_health_watchdog: bool,
+) -> Vec<&str> {
+    let mut excluded = vec![paths.watchdog_label.as_str()];
+    if include_health_watchdog {
+        excluded.push(paths.health_watchdog_label.as_str());
+    }
     if !paths.instance.is_named() {
         excluded.extend([
             crate::link::ownership::LINK_LABEL,
@@ -1732,7 +1735,11 @@ fn verify_single_owner_sidecars_absent_in(paths: &ServicePaths) -> Result<(), St
             crate::herdr_supervisor::LABEL,
         ]);
     }
-    for label in excluded {
+    excluded
+}
+
+fn verify_single_owner_sidecar_labels_absent(labels: &[&str]) -> Result<(), String> {
+    for &label in labels {
         if crate::link::ownership::launchd_label_loaded_state(label) != Some(false) {
             return Err(format!(
                 "single-host update cannot prove sidecar {label} is absent"
@@ -1740,6 +1747,14 @@ fn verify_single_owner_sidecars_absent_in(paths: &ServicePaths) -> Result<(), St
         }
     }
     Ok(())
+}
+
+fn verify_single_owner_sidecars_absent_in(paths: &ServicePaths) -> Result<(), String> {
+    verify_single_owner_sidecar_labels_absent(&single_owner_excluded_sidecars_in(paths, true))
+}
+
+fn verify_non_health_watchdog_sidecars_absent_in(paths: &ServicePaths) -> Result<(), String> {
+    verify_single_owner_sidecar_labels_absent(&single_owner_excluded_sidecars_in(paths, false))
 }
 
 fn install_with_noop_checks<Loaded, Healthy>(
@@ -3433,6 +3448,37 @@ fn watchdog_is_legacy_owned(bytes: Option<&[u8]>) -> Result<bool, String> {
             .is_some_and(|name| name == OsStr::new("watchdog.sh"))
     });
     Ok(runs_legacy_script && args.contains(&"once"))
+}
+
+fn health_watchdog_is_owned(bytes: Option<&[u8]>, expected_label: &str) -> Result<bool, String> {
+    let Some(bytes) = bytes else {
+        return Ok(false);
+    };
+    let value = PlistValue::from_reader(Cursor::new(bytes))
+        .map_err(|error| format!("cannot parse health watchdog plist: {error}"))?;
+    let Some(dict) = value.as_dictionary() else {
+        return Ok(false);
+    };
+    if dict.get("Label").and_then(PlistValue::as_string) != Some(expected_label) {
+        return Ok(false);
+    }
+    let args = dict
+        .get("ProgramArguments")
+        .and_then(PlistValue::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(PlistValue::as_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let runs_watchdog_script = args.iter().any(|value| {
+        Path::new(value)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| matches!(name, "health-watchdog.sh" | "watchdog.sh"))
+    });
+    Ok(runs_watchdog_script && args.contains(&"once"))
 }
 
 fn annotate_generation_gc(result: &mut Value, report: Result<GenerationGcReport, String>) {
@@ -5986,7 +6032,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn watchdog_plist_bytes(label: &str, script: &str) -> Vec<u8> {
+    pub(super) fn watchdog_plist_bytes(label: &str, script: &str) -> Vec<u8> {
         let mut root = Dictionary::new();
         root.insert("Label".to_owned(), PlistValue::String(label.to_owned()));
         root.insert(
@@ -6071,6 +6117,107 @@ mod tests {
         assert_eq!(status["implementation"], "missing");
         assert_eq!(status["ok"], false);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn health_watchdog_identity_accepts_owned_plists_and_rejects_foreign_ones() {
+        let managed = watchdog_plist_bytes(
+            HEALTH_WATCHDOG_LABEL,
+            "/Users/example/.config/herdr-mcp/health-watchdog.sh",
+        );
+        assert!(health_watchdog_is_owned(Some(&managed), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let legacy_checkout = watchdog_plist_bytes(
+            HEALTH_WATCHDOG_LABEL,
+            "/Users/example/src/herdr-mcp/bin/watchdog.sh",
+        );
+        assert!(health_watchdog_is_owned(Some(&legacy_checkout), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let named_label = "dev.herdr-mcp.uat.health-watchdog";
+        let named = watchdog_plist_bytes(
+            named_label,
+            "/Users/example/.config/herdr-mcp/instances/uat/health-watchdog.sh",
+        );
+        assert!(health_watchdog_is_owned(Some(&named), named_label).unwrap());
+        assert!(!health_watchdog_is_owned(Some(&named), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let wrong_label = watchdog_plist_bytes(
+            WATCHDOG_LABEL,
+            "/Users/example/.config/herdr-mcp/health-watchdog.sh",
+        );
+        assert!(!health_watchdog_is_owned(Some(&wrong_label), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let foreign_script = watchdog_plist_bytes(
+            HEALTH_WATCHDOG_LABEL,
+            "/Users/example/bin/custom-watchdog.sh",
+        );
+        assert!(!health_watchdog_is_owned(Some(&foreign_script), HEALTH_WATCHDOG_LABEL).unwrap());
+
+        let mut missing_once = Dictionary::new();
+        missing_once.insert(
+            "Label".to_owned(),
+            PlistValue::String(HEALTH_WATCHDOG_LABEL.to_owned()),
+        );
+        missing_once.insert(
+            "ProgramArguments".to_owned(),
+            PlistValue::Array(vec![
+                PlistValue::String("/bin/bash".to_owned()),
+                PlistValue::String(
+                    "/Users/example/.config/herdr-mcp/health-watchdog.sh".to_owned(),
+                ),
+            ]),
+        );
+        let mut missing_once_bytes = Vec::new();
+        PlistValue::Dictionary(missing_once)
+            .to_writer_xml(&mut missing_once_bytes)
+            .unwrap();
+        assert!(
+            !health_watchdog_is_owned(Some(&missing_once_bytes), HEALTH_WATCHDOG_LABEL).unwrap()
+        );
+        assert!(!health_watchdog_is_owned(None, HEALTH_WATCHDOG_LABEL).unwrap());
+    }
+
+    #[test]
+    fn single_owner_sidecar_lists_keep_all_non_health_labels() {
+        let (root, paths) = fixture();
+        let all = single_owner_excluded_sidecars_in(&paths, true);
+        let without_health = single_owner_excluded_sidecars_in(&paths, false);
+        assert!(all.contains(&paths.watchdog_label.as_str()));
+        assert!(all.contains(&paths.health_watchdog_label.as_str()));
+        assert!(!without_health.contains(&paths.health_watchdog_label.as_str()));
+        assert!(without_health.contains(&paths.watchdog_label.as_str()));
+        assert_eq!(all.len(), without_health.len() + 1);
+
+        let default_paths = ServicePaths::for_values(
+            InstanceId::default_instance(),
+            root.join("home-default"),
+            root.join("cfg-default"),
+            root.join("src"),
+            root.join("orch"),
+            root.join("herdr.sock"),
+        );
+        let default_all = single_owner_excluded_sidecars_in(&default_paths, true);
+        let default_without_health = single_owner_excluded_sidecars_in(&default_paths, false);
+        assert_eq!(
+            default_all,
+            vec![
+                default_paths.watchdog_label.as_str(),
+                default_paths.health_watchdog_label.as_str(),
+                crate::link::ownership::LINK_LABEL,
+                crate::link::ownership::LINK_PROD_LABEL,
+                crate::herdr_supervisor::LABEL,
+            ]
+        );
+        assert_eq!(
+            default_without_health,
+            vec![
+                default_paths.watchdog_label.as_str(),
+                crate::link::ownership::LINK_LABEL,
+                crate::link::ownership::LINK_PROD_LABEL,
+                crate::herdr_supervisor::LABEL,
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

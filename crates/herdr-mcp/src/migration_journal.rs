@@ -762,6 +762,8 @@ pub(crate) mod preflight {
         pub(crate) owner_mode: HostOwnerMode,
         pub(crate) server_plist: PlistInventory,
         pub(crate) watchdog_plist: PlistInventory,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(crate) health_watchdog_plist: Option<PlistInventory>,
         pub(crate) link_prod_plist: PlistInventory,
         pub(crate) legacy_link_plist: PlistInventory,
         pub(crate) supervisor_plist: PlistInventory,
@@ -847,6 +849,7 @@ pub(crate) mod preflight {
         pub(crate) ledger_error: Option<String>,
     }
 
+    #[cfg(test)]
     pub(crate) fn capture_preflight_inventory(
         home: &Path,
         config_dir: &Path,
@@ -854,6 +857,29 @@ pub(crate) mod preflight {
         config: Option<&Config>,
         probes: &SingleHostLiveProbes<'_>,
         watchdog_loaded: Option<bool>,
+        now_ms: u64,
+    ) -> PreflightInventory {
+        capture_preflight_inventory_with_health_watchdog(
+            home,
+            config_dir,
+            instance,
+            config,
+            probes,
+            watchdog_loaded,
+            None,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_preflight_inventory_with_health_watchdog(
+        home: &Path,
+        config_dir: &Path,
+        instance: &InstanceId,
+        config: Option<&Config>,
+        probes: &SingleHostLiveProbes<'_>,
+        watchdog_loaded: Option<bool>,
+        health_watchdog_loaded: Option<bool>,
         now_ms: u64,
     ) -> PreflightInventory {
         let single_host =
@@ -886,6 +912,13 @@ pub(crate) mod preflight {
             &launch_agents.join(format!("{watchdog_label}.plist")),
             &watchdog_label,
             watchdog_loaded,
+        );
+
+        let health_watchdog_label = instance.health_watchdog_label();
+        let health_watchdog_plist = inspect_plist(
+            &launch_agents.join(format!("{health_watchdog_label}.plist")),
+            &health_watchdog_label,
+            health_watchdog_loaded,
         );
 
         let link_prod_label = instance.link_prod_label();
@@ -943,6 +976,7 @@ pub(crate) mod preflight {
             owner_mode: single_host.owner.mode,
             server_plist,
             watchdog_plist,
+            health_watchdog_plist: Some(health_watchdog_plist),
             link_prod_plist: link_prod,
             legacy_link_plist: legacy_link,
             supervisor_plist,
@@ -1351,6 +1385,13 @@ pub(crate) mod preflight {
             if plist.error.is_some() {
                 issues.push(code.to_owned());
             }
+        }
+        if inventory
+            .health_watchdog_plist
+            .as_ref()
+            .is_some_and(|plist| plist.error.is_some())
+        {
+            issues.push("health_watchdog_plist_unreadable".to_owned());
         }
 
         let broker = &inventory.broker;
@@ -2207,6 +2248,7 @@ pub(crate) mod tests {
                 loaded: Some(false),
                 ..preflight::PlistInventory::default()
             },
+            health_watchdog_plist: None,
             link_prod_plist: preflight::PlistInventory {
                 device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
                 plist_generation: Some(previous_generation.to_owned()),
