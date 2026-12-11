@@ -305,6 +305,14 @@ pub fn run(command: UpdateCommand) -> Result<ExitCode, String> {
         UpdateCommand::Auto => auto(),
         UpdateCommand::Status => status(),
         UpdateCommand::Worker { job_id } => worker(&job_id),
+        #[cfg(target_os = "macos")]
+        UpdateCommand::BridgeHandoffRecover { job_id } => {
+            legacy_worker::run_bridge_handoff_recovery(&job_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        UpdateCommand::BridgeHandoffRecover { .. } => {
+            Err("bridge handoff recovery is supported on macOS only".to_owned())
+        }
     }
 }
 
@@ -1206,6 +1214,15 @@ fn auto() -> Result<ExitCode, String> {
         }))?;
         return Ok(ExitCode::SUCCESS);
     }
+    #[cfg(target_os = "macos")]
+    if legacy_worker::has_pending_bridge_handoff_journal(&paths)? {
+        crate::update_scheduler::ensure_updates_allowed()?;
+        if let Some(code) =
+            legacy_worker::recover_pending_bridge_handoff_before_release_check(&paths)?
+        {
+            return Ok(code);
+        }
+    }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     if let AutoUpdatePolicy::Skip(reason) = auto_update_policy(
         false,
@@ -1334,6 +1351,12 @@ fn apply_inner(
         };
         crate::update_scheduler::ensure_updates_allowed()?;
         let paths = RuntimePaths::discover()?;
+        #[cfg(target_os = "macos")]
+        if let Some(code) =
+            legacy_worker::recover_pending_bridge_handoff_before_release_check(&paths)?
+        {
+            return Ok(code);
+        }
         let channel = match channel_override {
             Some(channel) => channel,
             None => Config::load(&paths.config_file)?.update_channel,
@@ -1747,93 +1770,122 @@ fn apply_inner(
         };
 
         if progress.enabled {
-            if let Some(job) = watch_update_job(&store, &job_id, &mut child, &mut progress)? {
-                if job.state == "paused" {
-                    let mut payload = json!({"ok": false, "paused": true, "switched": false, "job": public_job_view(&job)});
-                    crate::tcc_auth::attach_tcc_update_pause_to_status(
-                        payload.as_object_mut().expect("update result object"),
-                        &paths.config_dir,
+            match watch_update_job(&store, &job_id, &mut child, &mut progress)? {
+                WatchUpdateOutcome::Terminal { job, worker_exited } => {
+                    if job.state == "paused" {
+                        let mut payload = json!({"ok": false, "paused": true, "switched": false, "job": public_job_view(&job)});
+                        crate::tcc_auth::attach_tcc_update_pause_to_status(
+                            payload.as_object_mut().expect("update result object"),
+                            &paths.config_dir,
+                        );
+                        print_json(&payload)?;
+                        return Ok(ExitCode::from(2));
+                    }
+                    if matches!(
+                        job.state.as_str(),
+                        "program_chosen_pending_new_owner" | "superseded"
+                    ) {
+                        progress.phase(
+                            "Installer recorded a bridge program choice pending new-owner activation.",
+                        );
+                        let mut payload = json!({
+                            "ok": true,
+                            "code": job.state,
+                            "runtime_outcome": runtime_job_outcome(&job.state),
+                            "switched": false,
+                            "business_admitted": false,
+                            "worker_exited": worker_exited,
+                            "watch_timed_out": false,
+                            "job": public_job_view(&job),
+                        });
+                        attach_manifest_source(&mut payload, manifest_source);
+                        attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
+                        print_json(&payload)?;
+                        return Ok(ExitCode::from(75));
+                    }
+                    let target_version = plan.version.to_string();
+                    if worker_chain == WorkerChain::WithWorker {
+                        progress.phase(
+                            "Runtime update succeeded. Reconciling the fleet Worker because --with-worker was given...",
+                        );
+                    } else {
+                        progress.phase(
+                            "Runtime update succeeded. Checking the fleet Worker release...",
+                        );
+                    }
+                    // Runtime-only by default: this only reads the Worker status
+                    // and reports drift. `worker update` runs solely for the
+                    // explicit `--with-worker` opt-in, and then against the
+                    // just-activated runtime/current binary so future
+                    // same-contract releases can evolve their Worker metadata.
+                    let worker_update = resolve_worker_update_after_runtime_commit(
+                        &paths,
+                        &target_version,
+                        worker_chain,
+                        || reconcile_worker_with_active_runtime(&paths),
                     );
-                    print_json(&payload)?;
-                    return Ok(ExitCode::from(2));
-                }
-                if matches!(
-                    job.state.as_str(),
-                    "program_chosen_pending_new_owner" | "superseded"
-                ) {
-                    progress.phase(
-                        "Installer recorded a bridge program choice pending new-owner activation.",
-                    );
-                    let mut payload = json!({
-                        "ok": true,
-                        "code": job.state,
-                        "runtime_outcome": runtime_job_outcome(&job.state),
-                        "switched": false,
-                        "business_admitted": false,
-                        "job": public_job_view(&job),
-                    });
+                    report_worker_update_notice(&worker_update, worker_chain);
+                    // The detached worker already staged the extension and persisted
+                    // the result. This process is the previous release: staging again
+                    // would probe the Chrome-facing `~/Documents` alias a second time
+                    // in the same upgrade, so it only reports what was recorded.
+                    let extension =
+                        standalone_extension_report(&paths, Some(&plan.identity.source_commit));
+                    let reported_worker_pid = job.worker_pid.or(child.pid()).unwrap_or(0);
+                    let (mut payload, code) =
+                        runtime_update_succeeded_result(RuntimeUpdateOutcome {
+                            target_version,
+                            target: plan.asset.target.clone(),
+                            asset: plan.asset.name.clone(),
+                            job_id: job_id.clone(),
+                            worker_pid: reported_worker_pid,
+                            worker_pid_persisted: worker_pid_persisted || job.worker_pid.is_some(),
+                            job: public_job_view(&job),
+                            migration: plan.state_schema_migration.as_ref(),
+                            worker_update,
+                            worker_chain,
+                            extension,
+                            // The worker owns staging; this process reports only.
+                            extension_staging: None,
+                        });
+                    // #844: the worker (the newly activated binary) already ran the
+                    // migrate-then-preflight step and persisted both records. This
+                    // foreground process is the previous release: it must not migrate
+                    // or probe again, or the operator answers a second Documents
+                    // prompt. Report what the worker recorded.
+                    attach_persisted_tcc_records(&mut payload, &paths.config_dir);
                     attach_manifest_source(&mut payload, manifest_source);
                     attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
                     print_json(&payload)?;
-                    return Ok(ExitCode::from(75));
+                    return Ok(code);
                 }
-                let target_version = plan.version.to_string();
-                if worker_chain == WorkerChain::WithWorker {
+                WatchUpdateOutcome::TimedOut { last_job } => {
+                    if last_job.state == "program_chosen_pending_new_owner" {
+                        progress.phase(
+                            "Bounded wait expired while bridge worker is still completing launchd handoff in the background; worker was not terminated. Use `herdr-mcp update status` to verify completion.",
+                        );
+                        let mut payload = json!({
+                            "ok": true,
+                            "code": "program_chosen_pending_new_owner",
+                            "runtime_outcome": runtime_job_outcome(&last_job.state),
+                            "switched": false,
+                            "business_admitted": false,
+                            "worker_exited": false,
+                            "watch_timed_out": true,
+                            "warning": "bounded wait expired before bridge worker exited; launchd handoff may still be in progress and worker was left running",
+                            "job": public_job_view(&last_job),
+                            "next_action": "herdr-mcp update status",
+                        });
+                        attach_manifest_source(&mut payload, manifest_source);
+                        attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
+                        print_json(&payload)?;
+                        return Ok(ExitCode::from(75));
+                    }
                     progress.phase(
-                        "Runtime update succeeded. Reconciling the fleet Worker because --with-worker was given...",
+                        "Installer is still running in the background; use `herdr-mcp update status` for the final state.",
                     );
-                } else {
-                    progress
-                        .phase("Runtime update succeeded. Checking the fleet Worker release...");
                 }
-                // Runtime-only by default: this only reads the Worker status
-                // and reports drift. `worker update` runs solely for the
-                // explicit `--with-worker` opt-in, and then against the
-                // just-activated runtime/current binary so future
-                // same-contract releases can evolve their Worker metadata.
-                let worker_update = resolve_worker_update_after_runtime_commit(
-                    &paths,
-                    &target_version,
-                    worker_chain,
-                    || reconcile_worker_with_active_runtime(&paths),
-                );
-                report_worker_update_notice(&worker_update, worker_chain);
-                // The detached worker already staged the extension and persisted
-                // the result. This process is the previous release: staging again
-                // would probe the Chrome-facing `~/Documents` alias a second time
-                // in the same upgrade, so it only reports what was recorded.
-                let extension =
-                    standalone_extension_report(&paths, Some(&plan.identity.source_commit));
-                let reported_worker_pid = job.worker_pid.or(child.pid()).unwrap_or(0);
-                let (mut payload, code) = runtime_update_succeeded_result(RuntimeUpdateOutcome {
-                    target_version,
-                    target: plan.asset.target.clone(),
-                    asset: plan.asset.name.clone(),
-                    job_id: job_id.clone(),
-                    worker_pid: reported_worker_pid,
-                    worker_pid_persisted: worker_pid_persisted || job.worker_pid.is_some(),
-                    job: public_job_view(&job),
-                    migration: plan.state_schema_migration.as_ref(),
-                    worker_update,
-                    worker_chain,
-                    extension,
-                    // The worker owns staging; this process reports only.
-                    extension_staging: None,
-                });
-                // #844: the worker (the newly activated binary) already ran the
-                // migrate-then-preflight step and persisted both records. This
-                // foreground process is the previous release: it must not migrate
-                // or probe again, or the operator answers a second Documents
-                // prompt. Report what the worker recorded.
-                attach_persisted_tcc_records(&mut payload, &paths.config_dir);
-                attach_manifest_source(&mut payload, manifest_source);
-                attach_upgrade_ladder(&mut payload, bridge_ladder.as_ref());
-                print_json(&payload)?;
-                return Ok(code);
             }
-            progress.phase(
-                "Installer is still running in the background; use `herdr-mcp update status` for the final state.",
-            );
         }
 
         let latest_pid = store
@@ -4547,7 +4599,9 @@ pub(crate) fn recover_or_reject_active_update(
         return Ok(ActiveUpdateRecovery::Ready);
     };
     #[cfg(target_os = "macos")]
-    if legacy_worker::is_bridge_claim_detail(active.detail.as_deref()) {
+    if legacy_worker::is_bridge_claim_detail(active.detail.as_deref())
+        || legacy_worker::is_bridge_chosen_detail(active.detail.as_deref())
+    {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
     let now = now_ms_i64();
@@ -4722,6 +4776,12 @@ enum SpawnedUpdateWorker {
         plist_path: PathBuf,
         pid: Option<u32>,
     },
+    #[cfg(test)]
+    Fake {
+        exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        cleanup_called: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        pid: Option<u32>,
+    },
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4733,6 +4793,8 @@ impl SpawnedUpdateWorker {
             Self::GuiLaunchAgent { pid, label, .. } => {
                 pid.or_else(|| crate::service_lifecycle::query_gui_worker_pid(label))
             }
+            #[cfg(test)]
+            Self::Fake { pid, .. } => *pid,
         }
     }
 
@@ -4749,19 +4811,39 @@ impl SpawnedUpdateWorker {
                 }
                 Ok(crate::service_lifecycle::gui_worker_has_exited(label))
             }
+            #[cfg(test)]
+            Self::Fake { exited, .. } => Ok(exited.load(std::sync::atomic::Ordering::SeqCst)),
         }
     }
 
     fn cleanup_after_exit(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Self::GuiLaunchAgent {
-            label, plist_path, ..
-        } = self
-        {
-            let _ = crate::service_lifecycle::bootout_gui_worker_label(label);
-            let _ = fs::remove_file(&*plist_path);
+        match self {
+            Self::Direct(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::GuiLaunchAgent {
+                label, plist_path, ..
+            } => {
+                let _ = crate::service_lifecycle::bootout_gui_worker_label(label);
+                let _ = fs::remove_file(&*plist_path);
+            }
+            #[cfg(test)]
+            Self::Fake { cleanup_called, .. } => {
+                cleanup_called.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+enum WatchUpdateOutcome {
+    Terminal {
+        job: UpdateJobRecord,
+        worker_exited: bool,
+    },
+    TimedOut {
+        last_job: UpdateJobRecord,
+    },
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4770,7 +4852,18 @@ fn watch_update_job<W: Write>(
     job_id: &str,
     child: &mut SpawnedUpdateWorker,
     progress: &mut UpdateProgress<W>,
-) -> Result<Option<UpdateJobRecord>, String> {
+) -> Result<WatchUpdateOutcome, String> {
+    watch_update_job_with_timeout(store, job_id, child, progress, UPDATE_WATCH_TIMEOUT)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn watch_update_job_with_timeout<W: Write>(
+    store: &UpdateStore,
+    job_id: &str,
+    child: &mut SpawnedUpdateWorker,
+    progress: &mut UpdateProgress<W>,
+    timeout: Duration,
+) -> Result<WatchUpdateOutcome, String> {
     let started = Instant::now();
     loop {
         let job = store.update_job(job_id)?.ok_or_else(|| {
@@ -4778,9 +4871,12 @@ fn watch_update_job<W: Write>(
         })?;
         progress.job(&job);
         match job.state.as_str() {
-            "succeeded" | "paused" | "program_chosen_pending_new_owner" | "superseded" => {
+            "succeeded" | "paused" | "superseded" => {
                 child.cleanup_after_exit();
-                return Ok(Some(job));
+                return Ok(WatchUpdateOutcome::Terminal {
+                    job,
+                    worker_exited: false,
+                });
             }
             "failed" => {
                 child.cleanup_after_exit();
@@ -4789,7 +4885,10 @@ fn watch_update_job<W: Write>(
                     job.detail.as_deref().unwrap_or("no detail")
                 ));
             }
-            "queued" | "installing" => {}
+            // During `program_chosen_pending_new_owner`, the worker persists the durable
+            // DB row first and performs `launchctl bootout/bootstrap` AFTERWARD. Never clean
+            // up or boot out a still-running worker before it actually exits.
+            "queued" | "installing" | "program_chosen_pending_new_owner" => {}
             other => {
                 child.cleanup_after_exit();
                 return Err(format!(
@@ -4798,9 +4897,6 @@ fn watch_update_job<W: Write>(
             }
         }
 
-        if started.elapsed() >= UPDATE_WATCH_TIMEOUT {
-            return Ok(None);
-        }
         if child.try_wait()? {
             std::thread::sleep(UPDATE_WATCH_POLL_INTERVAL);
             child.cleanup_after_exit();
@@ -4810,7 +4906,10 @@ fn watch_update_job<W: Write>(
             progress.job(&final_job);
             return match final_job.state.as_str() {
                 "succeeded" | "paused" | "program_chosen_pending_new_owner" | "superseded" => {
-                    Ok(Some(final_job))
+                    Ok(WatchUpdateOutcome::Terminal {
+                        job: final_job,
+                        worker_exited: true,
+                    })
                 }
                 "failed" => Err(format!(
                     "update job {job_id} failed: {}",
@@ -4820,6 +4919,9 @@ fn watch_update_job<W: Write>(
                     "update worker exited while job {job_id} was still {other}; inspect with `herdr-mcp update status`"
                 )),
             };
+        }
+        if started.elapsed() >= timeout {
+            return Ok(WatchUpdateOutcome::TimedOut { last_job: job });
         }
         std::thread::sleep(UPDATE_WATCH_POLL_INTERVAL);
     }
@@ -9697,27 +9799,27 @@ mod tests {
         let paths = test_runtime_paths(&root);
         let store = UpdateStore::open(&paths).unwrap();
 
-        for terminal_state in ["program_chosen_pending_new_owner", "superseded"] {
-            // Polling loop branch (worker still running while state is already terminal).
-            let poll_job_id = format!("upd-watch-poll-{terminal_state}");
+        // `superseded` still completes immediately even while the worker handle is running.
+        {
+            let poll_job_id = "upd-watch-poll-superseded";
             let created_ms = now_ms_i64();
             store
                 .create_update_job(&UpdateJobRecord {
-                    job_id: poll_job_id.clone(),
+                    job_id: poll_job_id.to_owned(),
                     version: "1.5.0".to_owned(),
                     target: current_target().unwrap().to_owned(),
                     asset_name: "candidate".to_owned(),
                     sha256: "a".repeat(64),
                     binary_path: root
                         .join("update/jobs")
-                        .join(&poll_job_id)
+                        .join(poll_job_id)
                         .join("herdr-mcp-candidate")
                         .to_string_lossy()
                         .into_owned(),
                     state_schema_source: SCHEMA_VERSION,
                     state_schema_target: SCHEMA_VERSION,
-                    state: terminal_state.to_owned(),
-                    detail: Some(format!("terminal {terminal_state}")),
+                    state: "superseded".to_owned(),
+                    detail: Some("terminal superseded".to_owned()),
                     worker_pid: Some(std::process::id()),
                     created_at: created_ms,
                     updated_at: created_ms,
@@ -9730,18 +9832,25 @@ mod tests {
                     .unwrap(),
             );
             let mut progress = UpdateProgress::new(Vec::<u8>::new(), true);
-            let watched = watch_update_job(&store, &poll_job_id, &mut running, &mut progress);
+            let watched = watch_update_job(&store, poll_job_id, &mut running, &mut progress);
             if let SpawnedUpdateWorker::Direct(mut child) = running {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            let job = watched
-                .unwrap_or_else(|e| panic!("polling {terminal_state} failed: {e}"))
-                .expect("terminal bridge state must return Some(job)");
-            assert_eq!(job.state, terminal_state);
+            let WatchUpdateOutcome::Terminal { job, worker_exited } = watched.unwrap() else {
+                panic!("superseded must return Terminal immediately");
+            };
+            assert_eq!(job.state, "superseded");
+            assert!(
+                !worker_exited,
+                "immediate poll superseded without waiting for worker exit must report worker_exited=false"
+            );
+        }
 
+        for terminal_state in ["program_chosen_pending_new_owner", "superseded"] {
             // Post-exit `child.try_wait()?` branch (job queued on initial poll, child exited,
             // state flips to terminal before post-exit read).
+            let created_ms = now_ms_i64();
             let exit_job_id = format!("upd-watch-exit-{terminal_state}");
             store
                 .create_update_job(&UpdateJobRecord {
@@ -9790,11 +9899,290 @@ mod tests {
             let watched_exit =
                 watch_update_job(&store, &exit_job_id, &mut exited_child, &mut progress2);
             updater_thread.join().unwrap();
-            let final_job = watched_exit
-                .unwrap_or_else(|e| panic!("post-exit {terminal_state} failed: {e}"))
-                .expect("post-exit terminal bridge state must return Some(job)");
+            let WatchUpdateOutcome::Terminal {
+                job: final_job,
+                worker_exited,
+            } = watched_exit.unwrap_or_else(|e| panic!("post-exit {terminal_state} failed: {e}"))
+            else {
+                panic!("post-exit {terminal_state} must return Terminal");
+            };
             assert_eq!(final_job.state, terminal_state);
+            assert!(worker_exited);
         }
+
+        drop(store);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn watch_update_job_waits_for_worker_exit_during_program_chosen_handoff() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-watch-wait-handoff-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let store = UpdateStore::open(&paths).unwrap();
+        let created_ms = now_ms_i64();
+
+        // 1) Fake GUI-like worker: while state is `program_chosen_pending_new_owner` and
+        // worker has not exited yet, `cleanup_after_exit` must NOT be called and watcher must wait.
+        let fake_job_id = "upd-watch-fake-handoff";
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: fake_job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: root
+                    .join("update/jobs")
+                    .join(fake_job_id)
+                    .join("herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "program_chosen_pending_new_owner".to_owned(),
+                detail: Some("bridge_chosen:handoff_in_progress".to_owned()),
+                worker_pid: Some(42_424),
+                created_at: created_ms,
+                updated_at: created_ms,
+            })
+            .unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let cleanup_called = Arc::new(AtomicBool::new(false));
+        let exited_bg = Arc::clone(&exited);
+        let cleanup_bg = Arc::clone(&cleanup_called);
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(160));
+            assert!(
+                !cleanup_bg.load(Ordering::SeqCst),
+                "watcher must NOT call cleanup_after_exit while worker is still running"
+            );
+            exited_bg.store(true, Ordering::SeqCst);
+        });
+        let mut fake_worker = SpawnedUpdateWorker::Fake {
+            exited: Arc::clone(&exited),
+            cleanup_called: Arc::clone(&cleanup_called),
+            pid: Some(42_424),
+        };
+        let mut progress = UpdateProgress::new(Vec::<u8>::new(), true);
+        let started = Instant::now();
+        let outcome = watch_update_job_with_timeout(
+            &store,
+            fake_job_id,
+            &mut fake_worker,
+            &mut progress,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        bg.join().unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "watcher returned early before worker exited"
+        );
+        assert!(exited.load(Ordering::SeqCst));
+        assert!(
+            cleanup_called.load(Ordering::SeqCst),
+            "cleanup_after_exit must run after worker exits"
+        );
+        let WatchUpdateOutcome::Terminal { job, worker_exited } = outcome else {
+            panic!("expected Terminal after worker exited");
+        };
+        assert_eq!(job.state, "program_chosen_pending_new_owner");
+        assert!(worker_exited);
+
+        // 2) Real child process (`Direct`): watcher blocks until the process actually exits.
+        let direct_job_id = "upd-watch-direct-handoff";
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: direct_job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: root
+                    .join("update/jobs")
+                    .join(direct_job_id)
+                    .join("herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "program_chosen_pending_new_owner".to_owned(),
+                detail: Some("bridge_chosen:handoff_in_progress".to_owned()),
+                worker_pid: Some(std::process::id()),
+                created_at: created_ms,
+                updated_at: created_ms,
+            })
+            .unwrap();
+        let mut direct_worker = SpawnedUpdateWorker::Direct(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 0.25"])
+                .spawn()
+                .unwrap(),
+        );
+        let started_direct = Instant::now();
+        let mut progress_direct = UpdateProgress::new(Vec::<u8>::new(), true);
+        let direct_outcome = watch_update_job_with_timeout(
+            &store,
+            direct_job_id,
+            &mut direct_worker,
+            &mut progress_direct,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            started_direct.elapsed() >= Duration::from_millis(200),
+            "watcher must wait for real Direct worker exit"
+        );
+        let WatchUpdateOutcome::Terminal {
+            job: direct_job,
+            worker_exited: direct_exited,
+        } = direct_outcome
+        else {
+            panic!("expected Terminal after Direct worker exited");
+        };
+        assert_eq!(direct_job.state, "program_chosen_pending_new_owner");
+        assert!(direct_exited);
+
+        drop(store);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn watch_update_job_program_chosen_timeout_does_not_cleanup_and_failed_row_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-watch-timeout-fail-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let paths = test_runtime_paths(&root);
+        let store = UpdateStore::open(&paths).unwrap();
+        let created_ms = now_ms_i64();
+
+        // Subcase A: bounded wait expires while worker is still running -> TimedOut,
+        // and cleanup_after_exit MUST NOT be called (worker is never booted out mid-handoff).
+        let timeout_job_id = "upd-watch-timeout-handoff";
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: timeout_job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: root
+                    .join("update/jobs")
+                    .join(timeout_job_id)
+                    .join("herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "program_chosen_pending_new_owner".to_owned(),
+                detail: Some("bridge_chosen:handoff_in_progress".to_owned()),
+                worker_pid: Some(55_555),
+                created_at: created_ms,
+                updated_at: created_ms,
+            })
+            .unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let cleanup_called = Arc::new(AtomicBool::new(false));
+        let mut fake_worker = SpawnedUpdateWorker::Fake {
+            exited: Arc::clone(&exited),
+            cleanup_called: Arc::clone(&cleanup_called),
+            pid: Some(55_555),
+        };
+        let mut progress = UpdateProgress::new(Vec::<u8>::new(), true);
+        let outcome = watch_update_job_with_timeout(
+            &store,
+            timeout_job_id,
+            &mut fake_worker,
+            &mut progress,
+            Duration::from_millis(160),
+        )
+        .unwrap();
+        assert!(
+            !cleanup_called.load(Ordering::SeqCst),
+            "bounded wait expiry must NOT boot out / cleanup a still-running worker"
+        );
+        let WatchUpdateOutcome::TimedOut { last_job } = outcome else {
+            panic!("expected TimedOut when bounded wait expires");
+        };
+        assert_eq!(last_job.state, "program_chosen_pending_new_owner");
+
+        // Subcase B: handoff fails and worker flips row to `failed` before exiting ->
+        // watcher returns Err (never 75) and runs cleanup after exit.
+        let fail_job_id = "upd-watch-fail-handoff";
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: fail_job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: root
+                    .join("update/jobs")
+                    .join(fail_job_id)
+                    .join("herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "program_chosen_pending_new_owner".to_owned(),
+                detail: Some("bridge_chosen:handoff_in_progress".to_owned()),
+                worker_pid: Some(66_666),
+                created_at: created_ms,
+                updated_at: created_ms,
+            })
+            .unwrap();
+        let exited_fail = Arc::new(AtomicBool::new(false));
+        let cleanup_fail = Arc::new(AtomicBool::new(false));
+        let exited_fail_bg = Arc::clone(&exited_fail);
+        let paths_clone = paths.clone();
+        let fail_job_clone = fail_job_id.to_owned();
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let bg_store = UpdateStore::open(&paths_clone).unwrap();
+            bg_store
+                .update_update_job(
+                    &fail_job_clone,
+                    "failed",
+                    Some("handoff failed: simulated bootout error"),
+                    None,
+                    now_ms_i64(),
+                )
+                .unwrap();
+            exited_fail_bg.store(true, Ordering::SeqCst);
+        });
+        let mut fail_worker = SpawnedUpdateWorker::Fake {
+            exited: Arc::clone(&exited_fail),
+            cleanup_called: Arc::clone(&cleanup_fail),
+            pid: Some(66_666),
+        };
+        let mut progress_fail = UpdateProgress::new(Vec::<u8>::new(), true);
+        let err = watch_update_job_with_timeout(
+            &store,
+            fail_job_id,
+            &mut fail_worker,
+            &mut progress_fail,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        bg.join().unwrap();
+        assert!(err.contains("handoff failed"), "unexpected error: {err}");
+        assert!(cleanup_fail.load(Ordering::SeqCst));
 
         drop(store);
         fs::remove_dir_all(root).ok();
@@ -9889,5 +10277,175 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert_eq!(direct_args, vec!["update", "worker", "--job", "job-v11"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn h3w10_probe_print_denied_live_worker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PathAndChildGuard {
+            _env_guard: crate::test_env::TestEnvGuard,
+            original_path: Option<String>,
+            child: std::process::Child,
+            root: PathBuf,
+        }
+        impl Drop for PathAndChildGuard {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                match &self.original_path {
+                    Some(prev) => unsafe { std::env::set_var("PATH", prev) },
+                    None => unsafe { std::env::remove_var("PATH") },
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let env_guard = crate::test_env::lock();
+        let root = env::temp_dir().canonicalize().unwrap().join(format!(
+            "herdr-probe-print-denied-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let log_path = root.join("launchctl.log");
+        let mode_path = root.join("launchctl.mode");
+        let fake_launchctl = bin_dir.join("launchctl");
+        let uid = unsafe { libc::geteuid() };
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             mode=$(cat \"{}\" 2>/dev/null || echo denied)\n\
+             cmd=\"$1\"\n\
+             if [ \"$cmd\" = \"print\" ]; then\n\
+               if [ \"$mode\" = \"denied\" ]; then\n\
+                 printf 'Operation not permitted\\n' >&2\n\
+                 exit 77\n\
+               elif [ \"$mode\" = \"not_found\" ]; then\n\
+                 printf 'Could not find service \"test-only\" in domain for user gui: {uid}\\n' >&2\n\
+                 exit 113\n\
+               elif [ \"$mode\" = \"stopped\" ]; then\n\
+                 printf 'state = not running\\nlast exit code = 0\\n'\n\
+                 exit 0\n\
+               elif [ \"$mode\" = \"running\" ]; then\n\
+                 printf 'pid = 4242\\nstate = running\\n'\n\
+                 exit 0\n\
+               else\n\
+                 printf 'transient error\\n' >&2\n\
+                 exit 1\n\
+               fi\n\
+             fi\n\
+             exit 0\n",
+            log_path.display(),
+            mode_path.display(),
+        );
+        fs::write(&fake_launchctl, script.as_bytes()).unwrap();
+        fs::set_permissions(&fake_launchctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original_path = env::var("PATH").ok();
+        let new_path = match &original_path {
+            Some(prev) => format!("{}:{prev}", bin_dir.display()),
+            None => bin_dir.display().to_string(),
+        };
+        unsafe { std::env::set_var("PATH", &new_path) };
+
+        let sleep_child = std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let sleep_pid = sleep_child.id();
+        let mut guard = PathAndChildGuard {
+            _env_guard: env_guard,
+            original_path,
+            child: sleep_child,
+            root: root.clone(),
+        };
+
+        // 1. Permission denied (exit 77) on `launchctl print` -> unknown (false), live worker
+        //    stays running, and GuiLaunchAgent watcher times out without calling `bootout`.
+        fs::write(&mode_path, "denied").unwrap();
+        assert!(
+            !crate::service_lifecycle::gui_worker_has_exited("test-only"),
+            "exit 77 permission failure must not be treated as worker exited"
+        );
+        assert!(
+            guard.child.try_wait().unwrap().is_none(),
+            "live worker process must still be running"
+        );
+
+        let paths = test_runtime_paths(&root);
+        let store = UpdateStore::open(&paths).unwrap();
+        let job_id = "upd-probe-gui-denied";
+        let now_ms = now_ms_i64();
+        store
+            .create_update_job(&UpdateJobRecord {
+                job_id: job_id.to_owned(),
+                version: "1.5.0".to_owned(),
+                target: current_target().unwrap().to_owned(),
+                asset_name: "candidate".to_owned(),
+                sha256: "a".repeat(64),
+                binary_path: root
+                    .join("update/jobs")
+                    .join(job_id)
+                    .join("herdr-mcp-candidate")
+                    .to_string_lossy()
+                    .into_owned(),
+                state_schema_source: SCHEMA_VERSION,
+                state_schema_target: SCHEMA_VERSION,
+                state: "installing".to_owned(),
+                detail: Some("bridge handoff in progress".to_owned()),
+                worker_pid: Some(sleep_pid),
+                created_at: now_ms,
+                updated_at: now_ms,
+            })
+            .unwrap();
+        let plist_path = root.join("gui-worker.plist");
+        fs::write(&plist_path, b"plist").unwrap();
+        let mut gui_worker = SpawnedUpdateWorker::GuiLaunchAgent {
+            label: "test-only".to_owned(),
+            plist_path: plist_path.clone(),
+            pid: Some(sleep_pid),
+        };
+        let mut progress = UpdateProgress::new(Vec::<u8>::new(), true);
+        let outcome = watch_update_job_with_timeout(
+            &store,
+            job_id,
+            &mut gui_worker,
+            &mut progress,
+            Duration::from_millis(160),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, WatchUpdateOutcome::TimedOut { .. }),
+            "watcher must time out rather than cleaning up on exit 77"
+        );
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(log.contains(&format!("print gui/{uid}/test-only")));
+        assert!(
+            !log.contains("bootout"),
+            "watcher must NOT bootout worker on print exit 77: {log}"
+        );
+        assert!(
+            plist_path.exists(),
+            "plist must not be deleted on print exit 77"
+        );
+
+        // 2. Explicit not-found -> true.
+        fs::write(&mode_path, "not_found").unwrap();
+        assert!(crate::service_lifecycle::gui_worker_has_exited("test-only"));
+
+        // 3. Successful print with stopped vs running, and generic transient error.
+        fs::write(&mode_path, "stopped").unwrap();
+        assert!(crate::service_lifecycle::gui_worker_has_exited("test-only"));
+        fs::write(&mode_path, "running").unwrap();
+        assert!(!crate::service_lifecycle::gui_worker_has_exited(
+            "test-only"
+        ));
+        fs::write(&mode_path, "transient").unwrap();
+        assert!(!crate::service_lifecycle::gui_worker_has_exited(
+            "test-only"
+        ));
     }
 }

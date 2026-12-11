@@ -944,12 +944,14 @@ pub(crate) fn deterministic_gui_worker_path() -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn encode_one_shot_gui_worker_plist(
+fn encode_gui_worker_plist_inner(
     label: &str,
     program_arguments: &[String],
     environment: &BTreeMap<String, String>,
     stdout_path: &Path,
     stderr_path: &Path,
+    run_at_load: bool,
+    start_interval_secs: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     if label.trim().is_empty() {
         return Err("one-shot GUI worker LaunchAgent label must not be empty".to_owned());
@@ -990,8 +992,18 @@ pub(crate) fn encode_one_shot_gui_worker_plist(
         "EnvironmentVariables".to_owned(),
         PlistValue::Dictionary(env_dict),
     );
-    root.insert("RunAtLoad".to_owned(), PlistValue::Boolean(true));
+    root.insert("RunAtLoad".to_owned(), PlistValue::Boolean(run_at_load));
     root.insert("KeepAlive".to_owned(), PlistValue::Boolean(false));
+    if let Some(secs) = start_interval_secs {
+        let interval = i64::try_from(secs)
+            .ok()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| "GUI recovery worker StartInterval must be >= 1 second".to_owned())?;
+        root.insert(
+            "StartInterval".to_owned(),
+            PlistValue::Integer(interval.into()),
+        );
+    }
     root.insert(
         "StandardOutPath".to_owned(),
         PlistValue::String(stdout_path.to_string_lossy().into_owned()),
@@ -1005,6 +1017,45 @@ pub(crate) fn encode_one_shot_gui_worker_plist(
         .to_writer_xml(&mut bytes)
         .map_err(|error| format!("cannot encode one-shot GUI worker LaunchAgent: {error}"))?;
     Ok(bytes)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn encode_one_shot_gui_worker_plist(
+    label: &str,
+    program_arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<Vec<u8>, String> {
+    encode_gui_worker_plist_inner(
+        label,
+        program_arguments,
+        environment,
+        stdout_path,
+        stderr_path,
+        true,
+        None,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn encode_bounded_recovery_gui_worker_plist(
+    label: &str,
+    program_arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    start_interval_secs: u64,
+) -> Result<Vec<u8>, String> {
+    encode_gui_worker_plist_inner(
+        label,
+        program_arguments,
+        environment,
+        stdout_path,
+        stderr_path,
+        false,
+        Some(start_interval_secs),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1071,7 +1122,7 @@ pub(crate) fn bootstrap_gui_worker_plist(
 pub(crate) fn bootout_gui_worker_label(label: &str) -> Result<(), String> {
     let target = format!("{}/{label}", gui_domain_target());
     let mut command = Command::new("launchctl");
-    command.args(["bootout", &target]);
+    command.args(["bootout", &target]).env("LC_ALL", "C");
     let output =
         crate::child_process::run_bounded_output(&mut command, Duration::from_secs(5), 16 * 1024)
             .map_err(|error| format!("cannot bootout one-shot GUI worker {label}: {error}"))?
@@ -1079,7 +1130,21 @@ pub(crate) fn bootout_gui_worker_label(label: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        )
+        .trim()
+        .to_owned();
+        if detail.is_empty() {
+            Err(format!(
+                "launchctl bootout {target} exited with {}",
+                output.status
+            ))
+        } else {
+            Err(detail)
+        }
     }
 }
 
@@ -1132,25 +1197,52 @@ fn parse_launchctl_print_exit_status(text: &str) -> Option<i32> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_launchd_print_not_found_detail(detail: &str, label: &str, uid: u32) -> bool {
+    let prefix = format!("Could not find service \"{label}\" in domain for ");
+    let suffix = format!(": {uid}");
+    detail.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with(&prefix) && trimmed.ends_with(&suffix)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_launchd_bootout_not_found_detail(detail: &str, label: &str, uid: u32) -> bool {
+    is_launchd_print_not_found_detail(detail, label, uid)
+        || detail
+            .lines()
+            .any(|line| line.trim() == "Boot-out failed: 3: No such process")
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn gui_worker_has_exited(label: &str) -> bool {
-    let target = format!("{}/{label}", gui_domain_target());
+    let uid = unsafe { libc::geteuid() };
+    let target = format!("gui/{uid}/{label}");
     let mut command = Command::new("launchctl");
-    command.args(["print", &target]);
+    command.args(["print", &target]).env("LC_ALL", "C");
     let Ok(Some(output)) =
         crate::child_process::run_bounded_output(&mut command, Duration::from_secs(3), 32 * 1024)
     else {
         return false;
     };
     if !output.status.success() {
-        return true;
+        // A non-zero `launchctl print` result may be a permission or transient
+        // failure. Only an explicit service-not-found response or a successful
+        // print with `state = not running` and an exit code proves exit.
+        let detail = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        return is_launchd_print_not_found_detail(&detail, label, uid);
     }
     let text = String::from_utf8_lossy(&output.stdout);
     parse_launchctl_print_exit_status(&text).is_some()
 }
 
 #[cfg(target_os = "macos")]
-fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
