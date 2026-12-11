@@ -13725,10 +13725,68 @@ mod tests {
         }
     }
 
+    /// Provider inventory and four-provider routing, including the managed
+    /// `label` projection that every `terminal.list`/`terminal.get` row passes
+    /// through.
+    ///
+    /// That projection opens the canonical runtime state store, which is
+    /// resolved from `HERDR_MCP_STATE_DIR`. In one process the variable belongs
+    /// to whichever test currently holds the crate-wide env guard, so a reader
+    /// that does not own it inherits a sibling's temp root: `--test-threads`
+    /// runs this test beside `b7_tmux_managed_*` and `cross_provider_canonical_*`
+    /// whose `RestoreEnvVar` windows point at roots they delete on drop, and an
+    /// open that lands inside that deletion fails with `cannot enable WAL: disk
+    /// I/O error`. The scenario therefore runs in a child process that starts
+    /// with its own state directory already exported, so no concurrent env
+    /// window can redirect it. Same shape as
+    /// `mp2_legacy_tools_follow_only_runtime_backend_while_explicit_terminal_read_crosses`.
     #[cfg(all(test, unix))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mp1_provider_inventory_projection_and_isolated_four_provider_routing() {
-        let fx = Mp1Providers::launch_mp1("mp1-inventory").await;
+        const CHILD_ROOT: &str = "HERDR_MP1_CHILD_ROOT";
+        const TEST_NAME: &str = "terminal_router::tests::mp1_provider_inventory_projection_and_isolated_four_provider_routing";
+
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("mp1-child-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                // A cleared environment is the point: nothing the parent (or a
+                // test that ran before it) left behind can reach this scenario.
+                .env_clear()
+                .env(CHILD_ROOT, &root)
+                .env("HOME", &root)
+                .env("TMPDIR", &root)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                // The fixture binds exactly these paths, and the router reads
+                // the TUI endpoint and the state store from the environment.
+                .env("HERDR_SOCKET_PATH", root.join("sockets").join("tui.sock"))
+                .env("HERDR_MCP_STATE_DIR", root.join("state"))
+                .env("HERDR_MCP_DEV_STATE_DIR", root.join("dev-state"))
+                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+                .env("XDG_STATE_HOME", root.join("xdg-state"));
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(output.status.success(), "child failed:\n{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("mp1 child ok"),
+                "child test did not run: {stdout}"
+            );
+            return;
+        };
+
+        // The fixture owns the state store this scenario opens; a sibling's env
+        // window must never be able to redirect the label projection.
+        assert_eq!(
+            std::env::var_os("HERDR_MCP_STATE_DIR").map(std::path::PathBuf::from),
+            Some(root.join("state")),
+            "fixture state dir and exported HERDR_MCP_STATE_DIR must agree"
+        );
+        let fx = Mp1Providers::launch_mp1_in(root.join("sockets")).await;
         let terminals = fx.terminals();
 
         // 1. Bare terminal.list aggregates all four providers and projects provider inventory.
@@ -14022,6 +14080,10 @@ mod tests {
         );
         assert_eq!(by_ref["ok"], json!(true), "{by_ref}");
         assert_eq!(by_ref["target"], json!("core:t7"), "{by_ref}");
+
+        // The parent asserts on this marker: it proves the child ran the
+        // scenario instead of being filtered out.
+        println!("mp1 child ok");
     }
 
     #[cfg(all(test, unix))]
