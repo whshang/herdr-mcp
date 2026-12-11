@@ -44,7 +44,7 @@ herdr-mcp worker pair
 
 - 高エントロピーの pairing id を含む pairing アドレス。
 - 単回使用の 6 桁検証コード。
-- 正確な有効期限。
+- 残り有効時間（分）と UTC の有効期限。
 - コピー可能な `herdr-mcp worker connect "<pairing-address>"` コマンド。
 
 通常の最大 TTL は 600 秒です。pairing は永続的な招待として扱わず、ただちに使ってください。検出の探査として、新しいコンピュータで `worker pair` を実行してはいけません。これが最初の Herdr Worker で、enrollment 済みデバイスがまだ存在しない場合は、pairing の前に最初の Worker の Cloudflare bootstrap を完了してください。

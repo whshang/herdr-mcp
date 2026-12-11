@@ -1225,7 +1225,6 @@ fn create_pairing(
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn pairing_created_text(
     language: Locale,
-    edge_origin: &str,
     pairing_address: &str,
     code: &str,
     expires_at: Option<&str>,
@@ -1236,54 +1235,56 @@ fn pairing_created_text(
         Locale::ZhCn => "zh-CN",
         Locale::Ja => "ja",
     };
-    let created = match language {
-        Locale::En => format!("Pairing created for Worker {edge_origin}"),
-        Locale::ZhCn => format!("已为 Worker {edge_origin} 创建配对"),
-        Locale::Ja => format!("Worker {edge_origin} の pairing を作成しました"),
-    };
-    let validity = match language {
-        Locale::En => format!("Valid for at most {ttl_seconds} seconds; use it immediately."),
-        Locale::ZhCn => format!("最多有效 {ttl_seconds} 秒，请立即使用。"),
-        Locale::Ja => format!("有効時間は最大 {ttl_seconds} 秒です。すぐに使用してください。"),
+    let docs_url = format!(
+        "https://github.com/whshang/herdr-mcp/blob/main/docs/i18n/{docs_locale}/existing-worker-connect.md"
+    );
+    // The verification code is never part of either copyable line.
+    let connect_command = format!("herdr-mcp worker connect \"{pairing_address}\"");
+    // Round up so a sub-minute TTL still reads as a usable window.
+    let remaining_minutes = ttl_seconds.max(1).saturating_add(59) / 60;
+    let expires_clock = expires_at
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .map(|value| format!("{:02}:{:02} UTC", value.hour(), value.minute()));
+    let heading = match language {
+        Locale::En => match expires_clock.as_deref() {
+            Some(clock) => format!("Pairing ready · expires in {remaining_minutes} min ({clock})"),
+            None => format!("Pairing ready · expires in {remaining_minutes} min"),
+        },
+        Locale::ZhCn => match expires_clock.as_deref() {
+            Some(clock) => format!("配对就绪 · {remaining_minutes} 分钟内有效（{clock}）"),
+            None => format!("配对就绪 · {remaining_minutes} 分钟内有效"),
+        },
+        Locale::Ja => match expires_clock.as_deref() {
+            Some(clock) => format!("pairing 準備完了 · {remaining_minutes} 分で失効（{clock}）"),
+            None => format!("pairing 準備完了 · {remaining_minutes} 分で失効"),
+        },
     };
     let agent_prompt = match language {
         Locale::En => format!(
-            "Read and follow https://github.com/whshang/herdr-mcp/blob/main/docs/i18n/{docs_locale}/existing-worker-connect.md to connect this computer to my existing Herdr Worker. Pairing address: {pairing_address}  Then enter the separately displayed 6-digit verification code at the visible CLI prompt (the code is never part of the copyable command)."
+            "Follow {docs_url} and run: {connect_command} — then type the verification code I read out."
         ),
-        Locale::ZhCn => format!(
-            "请按照 https://github.com/whshang/herdr-mcp/blob/main/docs/i18n/{docs_locale}/existing-worker-connect.md 把这台电脑连接到我现有的 Herdr Worker。配对地址：{pairing_address}  然后只在可见的 CLI 提示中输入单独显示的 6 位验证码（验证码绝不会包含在可复制命令中）。"
-        ),
+        Locale::ZhCn => {
+            format!("按照 {docs_url} 执行：{connect_command}，然后输入我口述的验证码。")
+        }
         Locale::Ja => format!(
-            "https://github.com/whshang/herdr-mcp/blob/main/docs/i18n/{docs_locale}/existing-worker-connect.md に従い、このコンピュータを既存の Herdr Worker に接続してください。Pairing アドレス: {pairing_address}  その後、別に表示された 6 桁の確認コードを可視の CLI プロンプトにだけ入力してください（コードはコピー可能なコマンドには含まれません）。"
+            "{docs_url} に従って {connect_command} を実行し、私が読み上げる確認コードを入力してください。"
         ),
     };
-    let mut out = format!(
-        "{created}\n\n{}: {pairing_address}\n{}: {}\n",
-        language.text("Pairing address", "配对地址", "Pairing アドレス"),
+    format!(
+        "{heading}\n\n  {}: {}\n\n{}\n  {connect_command}\n\n{}\n  {agent_prompt}\n",
         language.text("Verification code", "验证码", "確認コード"),
         format_pairing_code(code),
-    );
-    if let Some(expires_at) = expires_at {
-        out.push_str(&format!(
-            "{}: {expires_at} (UTC)\n",
-            language.text("Expires at", "过期时间", "有効期限")
-        ));
-    }
-    out.push_str(&format!(
-        "{validity}\n\n{}\n  herdr-mcp worker connect \"{pairing_address}\"\n{}\n\n{}\n{agent_prompt}\n",
-        language.text("On the new computer, run:", "在新电脑上运行：", "新しいコンピュータで実行してください："),
         language.text(
-            "and enter the verification code when prompted.",
-            "然后在提示时输入验证码。",
-            "その後、プロンプトに従って確認コードを入力してください。",
+            "Run on the new computer:",
+            "在新电脑上运行：",
+            "新しいコンピュータで実行:"
         ),
         language.text(
-            "Agent prompt (copy to the new computer's Coding Agent):",
-            "Agent 提示词（复制到新电脑的 Coding Agent）：",
-            "Agent プロンプト（新しいコンピュータの Coding Agent にコピー）：",
+            "Or give its coding agent:",
+            "或交给它的 Coding Agent：",
+            "またはその Coding Agent に渡す:"
         ),
-    ));
-    out
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -1383,7 +1384,6 @@ fn create_pairing(
         "{}",
         pairing_created_text(
             language,
-            &pairing.edge_origin,
             &pairing_address,
             &pairing.code,
             expires_at.as_deref(),
@@ -7316,35 +7316,78 @@ mod tests {
     }
 
     #[test]
-    fn pairing_human_output_tracks_cli_locale_and_docs_locale() {
+    fn pairing_output_focuses_command_and_code() {
+        let address = "https://edge.example/pair#pair_test";
         let cases = [
             (
                 Locale::En,
-                "Pairing created",
-                "/i18n/en/",
                 "Verification code",
+                "/i18n/en/",
+                "Pairing ready",
+                "expires in 10 min (03:00 UTC)",
             ),
-            (Locale::ZhCn, "创建配对", "/i18n/zh-CN/", "验证码"),
-            (Locale::Ja, "pairing を作成", "/i18n/ja/", "確認コード"),
+            (
+                Locale::ZhCn,
+                "验证码",
+                "/i18n/zh-CN/",
+                "配对就绪",
+                "10 分钟内有效（03:00 UTC）",
+            ),
+            (
+                Locale::Ja,
+                "確認コード",
+                "/i18n/ja/",
+                "pairing 準備完了",
+                "10 分で失効（03:00 UTC）",
+            ),
         ];
-        for (language, marker, docs_locale, code_label) in cases {
+        for (language, code_label, docs_locale, heading, expiry_phrase) in cases {
             let text = pairing_created_text(
                 language,
-                "https://edge.example",
-                "https://edge.example/pair#pair_test",
+                address,
                 "123456",
                 Some("2026-09-17T03:00:00Z"),
                 600,
             );
-            assert!(text.contains(marker), "{language:?}: {text}");
-            assert!(text.contains(docs_locale), "{language:?}: {text}");
-            assert!(text.contains(code_label), "{language:?}: {text}");
-            assert!(text.contains("123 456"), "{language:?}: {text}");
+            assert!(text.starts_with(heading), "{language:?}: {text}");
+            assert!(text.contains(expiry_phrase), "{language:?}: {text}");
             assert!(
-                text.contains("herdr-mcp worker connect"),
+                text.contains(&format!("{code_label}: 123 456")),
                 "{language:?}: {text}"
             );
+            assert!(text.contains(docs_locale), "{language:?}: {text}");
+            // The long address is printed only inside the two copyable lines.
+            assert_eq!(text.matches(address).count(), 2, "{language:?}: {text}");
+            let copyable: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains("herdr-mcp worker connect"))
+                .collect();
+            assert_eq!(copyable.len(), 2, "{language:?}: {text}");
+            for line in copyable {
+                assert!(!line.contains("123456"), "{language:?}: {text}");
+                assert!(!line.contains("123 456"), "{language:?}: {text}");
+            }
         }
+    }
+
+    #[test]
+    fn pairing_output_falls_back_to_ttl_without_expiry() {
+        let address = "https://edge.example/pair#pair_test";
+        for expires_at in [None, Some("not-a-timestamp")] {
+            let text = pairing_created_text(Locale::En, address, "123456", expires_at, 600);
+            assert_eq!(
+                text.lines().next(),
+                Some("Pairing ready · expires in 10 min"),
+                "{expires_at:?}: {text}"
+            );
+            assert!(!text.contains("UTC"), "{expires_at:?}: {text}");
+            assert_eq!(text.matches(address).count(), 2, "{expires_at:?}: {text}");
+        }
+        let short = pairing_created_text(Locale::En, address, "123456", None, 45);
+        assert!(
+            short.starts_with("Pairing ready · expires in 1 min"),
+            "{short}"
+        );
     }
 
     #[test]
