@@ -15,7 +15,7 @@ routes = []
 [vars]
 EDGE_ENV = "prod"
 EDGE_PROJECT = "herdr-edge-prod"
-EDGE_VERSION = "1.5.0-rc.1"
+EDGE_VERSION = "1.5.0-rc.2"
 DEFAULT_WORKSTATION_ID = "prod-real-runtime"
 OAUTH_ISSUER = "https://herdr-mcp.agentforme.cc.cd"
 LINK_UPSTREAM_ORIGIN = "https://herdr-edge-prod.whshang.workers.dev"
