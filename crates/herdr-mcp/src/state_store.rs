@@ -10520,16 +10520,95 @@ impl StateStore {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn activate_bridge_runtime_generation_in(
+        tx: &rusqlite::Transaction<'_>,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        tx.execute(
+            "INSERT INTO runtime_generations (
+                generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+             ) VALUES (?1, ?2, ?3, 'legacy-bridge', 'staged', ?4, NULL, NULL)
+             ON CONFLICT(generation_id) DO UPDATE SET
+                runtime_path = excluded.runtime_path,
+                sha256 = excluded.sha256,
+                source = excluded.source,
+                installed_at = MIN(runtime_generations.installed_at, excluded.installed_at)",
+            params![generation_id, runtime_path, sha256, now_ms],
+        )
+        .map_err(|error| format!("cannot stage bridge runtime generation: {error}"))?;
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, generation_id],
+        )
+        .map_err(|error| format!("cannot demote previous active runtime generation: {error}"))?;
+        let changed = tx
+            .execute(
+                "UPDATE runtime_generations
+                 SET state = 'active', activated_at = COALESCE(activated_at, ?1),
+                     deactivated_at = NULL
+                 WHERE generation_id = ?2",
+                params![now_ms, generation_id],
+            )
+            .map_err(|error| format!("cannot activate bridge runtime generation: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "bridge runtime generation activation updated {changed} rows"
+            ));
+        }
+        tx.execute(
+            "UPDATE service_rollbacks SET state = 'superseded'
+             WHERE state = 'ready' AND activated_generation_id <> ?1",
+            [generation_id],
+        )
+        .map_err(|error| format!("cannot supersede stale service rollback: {error}"))?;
+        clear_app_tx_commit_ownership(tx)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bridge_runtime_ledger_matches(
+        conn: &Connection,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        let active_matches = read_active_runtime_generation_in(conn)?.is_some_and(|record| {
+            record.generation_id == generation_id
+                && record.runtime_path == runtime_path
+                && record.sha256 == sha256
+        });
+        if !active_matches {
+            return Ok(false);
+        }
+        let stale_ready_rollback = read_latest_ready_service_rollback_in(conn)?
+            .is_some_and(|rb| rb.activated_generation_id != generation_id);
+        Ok(!stale_ready_rollback)
+    }
+
     /// Record a bridge owner takeover generation transition at most once per
-    /// `trigger` (which encodes the `job_id`), and always prove live store
-    /// read/write health inside an IMMEDIATE transaction. On retries for the
-    /// same job, avoids appending duplicate user-visible `service_events` rows
-    /// by running an ephemeral probe row in `meta`.
+    /// `trigger` (which encodes the `job_id`), activate the target generation
+    /// in `runtime_generations` (superseding any stale `ready` rollback for
+    /// a prior generation), and always prove live store read/write health
+    /// inside an IMMEDIATE transaction. On retries for the same job, avoids
+    /// appending duplicate user-visible `service_events` rows by running an
+    /// ephemeral probe row in `meta`.
     #[cfg(target_os = "macos")]
     pub(crate) fn verify_and_record_bridge_generation_transition_once(
         &mut self,
         transition: &GenerationTransitionRecord,
+        target_runtime_path: &str,
+        target_sha256: &str,
     ) -> Result<(), String> {
+        let target_generation = transition
+            .new_generation
+            .as_deref()
+            .ok_or_else(|| "bridge generation transition missing new_generation".to_owned())?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -10568,6 +10647,28 @@ impl StateStore {
         };
 
         if already_recorded {
+            if !Self::bridge_runtime_ledger_matches(
+                &tx,
+                target_generation,
+                target_runtime_path,
+                target_sha256,
+            )? {
+                Self::activate_bridge_runtime_generation_in(
+                    &tx,
+                    target_generation,
+                    target_runtime_path,
+                    target_sha256,
+                    transition.timestamp_ms,
+                )?;
+                if !Self::bridge_runtime_ledger_matches(
+                    &tx,
+                    target_generation,
+                    target_runtime_path,
+                    target_sha256,
+                )? {
+                    return Err("bridge runtime generation ledger readback mismatch".to_owned());
+                }
+            }
             let probe_value = format!("{}:{}", transition.trigger, transition.timestamp_ms);
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('bridge_owner_rw_probe', ?1)
@@ -10604,6 +10705,13 @@ impl StateStore {
                 timestamp_ms: transition.timestamp_ms.max(prior_ts.saturating_add(1)),
                 ..transition.clone()
             };
+            Self::activate_bridge_runtime_generation_in(
+                &tx,
+                target_generation,
+                target_runtime_path,
+                target_sha256,
+                final_transition.timestamp_ms,
+            )?;
             let detail = serde_json::to_string(&final_transition)
                 .map_err(|error| format!("cannot encode generation transition: {error}"))?;
             if detail.len() > 512 {
@@ -10632,7 +10740,14 @@ impl StateStore {
                 .map_err(|error| {
                     format!("cannot decode readback generation transition: {error}")
                 })?;
-            if readback != final_transition {
+            if readback != final_transition
+                || !Self::bridge_runtime_ledger_matches(
+                    &tx,
+                    target_generation,
+                    target_runtime_path,
+                    target_sha256,
+                )?
+            {
                 return Err("business state store readback verification failed".to_owned());
             }
         }

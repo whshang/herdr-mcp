@@ -13482,4 +13482,339 @@ gui/501/dev.herdr-mcp.server = {
             );
         }
     }
+
+    #[test]
+    fn legacy_worker_bridge_takeover_updates_runtime_generation_ledger_for_host_migrate() {
+        let _guard = crate::test_env::lock();
+        let mut rig = ProductionBridgeRig::new();
+        let source_sha = sha256_bytes(&rig.source_bytes);
+        let target_sha = sha256_bytes(&rig.target_bytes);
+        let gen_a_bin = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.gen_a)
+            .join("herdr-mcp");
+        rig.writer
+            .stage_runtime_generation(
+                &rig.gen_a,
+                &gen_a_bin.to_string_lossy(),
+                &source_sha,
+                "service-install",
+                10,
+            )
+            .unwrap();
+        rig.writer
+            .prepare_service_rollback(&crate::state_store::ServiceRollbackRecord {
+                rollback_id: "rb-pre-bridge-source".to_owned(),
+                source_kind: "rust".to_owned(),
+                activated_generation_id: rig.gen_a.clone(),
+                server_plist_backup: None,
+                watchdog_plist_backup: None,
+                previous_current_target: None,
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: 10,
+                state: "prepared".to_owned(),
+            })
+            .unwrap();
+        rig.writer
+            .activate_runtime_generation_with_rollback(&rig.gen_a, Some("rb-pre-bridge-source"), 11)
+            .unwrap();
+
+        let owner_pid = rig.owner_child.0.id() as libc::pid_t;
+        let old_child = std::mem::replace(
+            &mut rig.owner_child,
+            ChildGuard(Command::new("/usr/bin/true").spawn().unwrap()),
+        );
+        let state = Arc::new(Mutex::new(FakeEdgeServerState {
+            records: HashMap::new(),
+            consume_calls: 0,
+            complete_calls: 0,
+            mismatch_complete_echo: false,
+            fail_complete: false,
+        }));
+        let origin = spawn_fake_edge_cas_server(
+            Arc::clone(&state),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "sec_edge_test_credential",
+        );
+        let cas_client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+        let owner_cas_client = EdgeCasClient::new(
+            Url::parse(&origin).unwrap(),
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+            "sec_edge_test_credential".to_owned(),
+        )
+        .unwrap();
+
+        let owner_launchd_pid = Arc::new(Mutex::new(Some(owner_pid)));
+        struct SplitHandoffLaunchd {
+            config_dir: PathBuf,
+            gen_b: String,
+            old_owner: Mutex<Option<ChildGuard>>,
+            loaded: Mutex<bool>,
+            pid: Arc<Mutex<Option<libc::pid_t>>>,
+            loaded_generation: Mutex<Option<String>>,
+        }
+        impl BridgeLaunchdOps for SplitHandoffLaunchd {
+            fn inspect_job(&self, _label: &str) -> Result<BridgeLaunchdJobState, String> {
+                let loaded = *self.loaded.lock().unwrap();
+                let pid = *self.pid.lock().unwrap();
+                Ok(BridgeLaunchdJobState {
+                    loaded,
+                    running: loaded && pid.is_some(),
+                    pid,
+                    loaded_generation: self.loaded_generation.lock().unwrap().clone(),
+                })
+            }
+
+            fn bootout(
+                &self,
+                _label: &str,
+                on_observed_pid: &mut dyn FnMut(libc::pid_t) -> Result<(), String>,
+            ) -> Result<(), legacy_worker::LaunchdOpError> {
+                let current_pid = *self.pid.lock().unwrap();
+                if let Some(pid) = current_pid {
+                    on_observed_pid(pid).map_err(legacy_worker::LaunchdOpError::Unknown)?;
+                }
+                if let Some(mut child) = self.old_owner.lock().unwrap().take() {
+                    let _ = child.0.kill();
+                    let _ = child.0.wait();
+                }
+                *self.loaded.lock().unwrap() = false;
+                *self.pid.lock().unwrap() = None;
+                *self.loaded_generation.lock().unwrap() = None;
+                Ok(())
+            }
+
+            fn wait_owner_exited(
+                &self,
+                pid: u32,
+                _start_sec: Option<u64>,
+                _start_usec: Option<u64>,
+            ) -> Result<(), String> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    match crate::platform_observe_macos::observe_pid(pid as libc::pid_t) {
+                        Err(crate::platform_observe_macos::ObserveError::ProcessGone) => {
+                            return Ok(());
+                        }
+                        _ if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        other => {
+                            return Err(format!("old owner {pid} did not exit: {other:?}"));
+                        }
+                    }
+                }
+            }
+
+            fn bootstrap(
+                &self,
+                plist: &Path,
+                _label: &str,
+            ) -> Result<(), legacy_worker::LaunchdOpError> {
+                let _ = &self.config_dir;
+                let plist_gen = read_plist_runtime_generation(plist)
+                    .map_err(legacy_worker::LaunchdOpError::Failed)?;
+                assert_eq!(plist_gen.as_deref(), Some(self.gen_b.as_str()));
+                *self.loaded.lock().unwrap() = true;
+                *self.pid.lock().unwrap() = Some(std::process::id() as libc::pid_t);
+                *self.loaded_generation.lock().unwrap() = plist_gen;
+                Ok(())
+            }
+        }
+
+        let fake_launchd = Arc::new(SplitHandoffLaunchd {
+            config_dir: rig.config.clone(),
+            gen_b: rig.gen_b.clone(),
+            old_owner: Mutex::new(Some(old_child)),
+            loaded: Mutex::new(true),
+            pid: Arc::clone(&owner_launchd_pid),
+            loaded_generation: Mutex::new(Some(rig.gen_a.clone())),
+        });
+        let (verified, material) = rig.build_release_material(None);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let (result, _) = crate::updater::capture_json_output_for_test(|| {
+            legacy_worker::with_declared_bridge_context(
+                legacy_worker::DeclaredBridgeTestContext {
+                    target_version: rig.target_version.clone(),
+                    target_manifest: verified,
+                    owner_pid: Some(owner_pid),
+                    owner_pid_under_lease: None,
+                    allow_named_instance: false,
+                    worker_vnode_from_staged: true,
+                    release_material: Some(material),
+                    cas_client_override: Some(cas_client),
+                    crash_point: None,
+                    step_trace: trace,
+                    after_no_journal_hook: None,
+                    sync_events: None,
+                    launchd_override: Some(fake_launchd as Arc<dyn BridgeLaunchdOps>),
+                },
+                || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &rig.job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                },
+            )
+        });
+        assert_eq!(result.unwrap(), ExitCode::from(75));
+
+        // Before OwnerConfirmed / takeover finalization, worker must NOT mutate state.db ledger.
+        assert_eq!(
+            rig.writer
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            rig.gen_a
+        );
+        assert_eq!(
+            rig.writer
+                .latest_ready_service_rollback()
+                .unwrap()
+                .unwrap()
+                .rollback_id,
+            "rb-pre-bridge-source"
+        );
+
+        let owner_hook = Arc::new(BridgeOwnerTestHook {
+            allow_named_instance: false,
+            target_version: Some(rig.target_version.clone()),
+            launchd_pid: Arc::clone(&owner_launchd_pid),
+            match_self_vnode_to_target: true,
+            cas_client_override: Some(owner_cas_client),
+            link_health_override: Some(Ok(())),
+            skip_split_link_reconcile: true,
+            split_link_wait_override: None,
+            retry_backoff_override: None,
+            before_state_store_open_hook: Mutex::new(None),
+            before_exec_store_open_hook: Mutex::new(None),
+            crash_point: Mutex::new(None),
+            steps: Arc::new(Mutex::new(Vec::new())),
+            finalization_done_tx: Mutex::new(None),
+        });
+        let _owner_guard = install_bridge_owner_test_hook(&rig.config, owner_hook);
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let takeover = takeover_bridge_owner_before_business(&paths, &rig.config)
+            .expect("new owner takeover must succeed after handoff")
+            .expect("active bridge journal must admit takeover");
+
+        // Bind a tiny local /health server for finalize_bridge_owner_takeover.
+        let health_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound_port = health_listener.local_addr().unwrap().port();
+        let health_thread = std::thread::spawn(move || {
+            use std::io::Write;
+            if let Ok((mut stream, _)) = health_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                );
+            }
+        });
+
+        let bound_store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&rig.config, "state").unwrap(),
+        ));
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        legacy_worker::finalize_bridge_owner_takeover(
+            &takeover,
+            &bound_store,
+            bound_port,
+            &shutdown_rx,
+            || Ok(()),
+        )
+        .expect("bridge owner finalization must succeed");
+        health_thread.join().unwrap();
+
+        let store = bound_store.lock().unwrap();
+        let active = store
+            .active_runtime_generation()
+            .unwrap()
+            .expect("active runtime generation after bridge");
+        let expected_target_path = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.gen_b)
+            .join("herdr-mcp");
+        assert_eq!(active.generation_id, rig.gen_b);
+        assert_eq!(active.sha256, target_sha);
+        assert_eq!(
+            active.runtime_path,
+            expected_target_path.to_string_lossy().as_ref()
+        );
+        assert_eq!(active.source, "legacy-bridge");
+        assert!(store.latest_ready_service_rollback().unwrap().is_none());
+        drop(store);
+
+        let conn = rusqlite::Connection::open(rig.config.join("state.db")).unwrap();
+        let (prev_state, prev_deactivated): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT state, deactivated_at FROM runtime_generations WHERE generation_id = ?1",
+                [&rig.gen_a],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(prev_state, "previous");
+        assert!(prev_deactivated.is_some());
+        let rb_state: String = conn
+            .query_row(
+                "SELECT state FROM service_rollbacks WHERE rollback_id = 'rb-pre-bridge-source'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rb_state, "superseded");
+
+        let home = rig.root.join("home");
+        let (cfg, _) =
+            crate::config::Config::read_only_for_instance(&paths.config_file, &paths.instance)
+                .unwrap();
+        let probes = crate::single_host::SingleHostLiveProbes {
+            mcp_loaded: Some(true),
+            mcp_running: Some(true),
+            link_loaded: Some(true),
+            ..Default::default()
+        };
+        let inventory = crate::migration_journal::preflight::capture_preflight_inventory(
+            &home,
+            &rig.config,
+            &paths.instance,
+            Some(&cfg),
+            &probes,
+            Some(false),
+            1_000,
+        );
+        assert_eq!(
+            inventory.generation_ledger.current_generation.as_deref(),
+            Some(rig.gen_b.as_str())
+        );
+        assert_eq!(
+            inventory
+                .generation_ledger
+                .ledger_active_generation
+                .as_deref(),
+            Some(rig.gen_b.as_str())
+        );
+        assert_eq!(
+            inventory.generation_ledger.ledger_active_sha256.as_deref(),
+            Some(target_sha.as_str())
+        );
+        assert!(inventory.generation_ledger.ready_rollback_id.is_none());
+        assert!(
+            !inventory
+                .preflight_issues
+                .iter()
+                .any(|issue| issue == "generation_ledger_mismatch"),
+            "unexpected generation_ledger_mismatch: {:?}",
+            inventory.preflight_issues
+        );
+    }
 }

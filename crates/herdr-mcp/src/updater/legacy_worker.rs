@@ -7457,6 +7457,7 @@ fn verify_loopback_health_once(bound_port: u16) -> Result<(), String> {
 
 fn verify_business_store_rw(
     state_store: &Arc<Mutex<StateStore>>,
+    paths: &RuntimePaths,
     journal: &BridgeProgramTxJournal,
 ) -> Result<(), String> {
     let mut store = state_store
@@ -7469,6 +7470,12 @@ fn verify_business_store_rw(
             crate::state_store::SCHEMA_VERSION
         ));
     }
+    let target_runtime_path = paths
+        .config_dir
+        .join("runtime")
+        .join("generations")
+        .join(&journal.target_generation)
+        .join("herdr-mcp");
     let transition = GenerationTransitionRecord {
         timestamp_ms: super::now_ms_i64(),
         previous_generation: Some(journal.source_generation.clone()),
@@ -7477,7 +7484,11 @@ fn verify_business_store_rw(
         new_source_commit: crate::runtime_meta::compiled_source_commit().map(str::to_owned),
         trigger: format!("legacy_bridge_owner_takeover:{}", journal.job_id),
     };
-    store.verify_and_record_bridge_generation_transition_once(&transition)
+    store.verify_and_record_bridge_generation_transition_once(
+        &transition,
+        &target_runtime_path.to_string_lossy(),
+        &journal.target_sha256,
+    )
 }
 
 const BRIDGE_FINALIZE_STATUS_FILE: &str = "finalize-status.json";
@@ -7731,7 +7742,7 @@ fn finalize_bridge_owner_takeover_inner(
     let hook: Option<Arc<BridgeOwnerTestHook>> = None;
 
     stop_if_shutdown(shutdown)?;
-    verify_business_store_rw(state_store, &takeover.confirmed_journal)?;
+    verify_business_store_rw(state_store, &takeover.paths, &takeover.confirmed_journal)?;
     verify_loopback_health_once(bound_port)?;
     #[cfg(test)]
     record_bridge_owner_test_step(&takeover.paths.config_dir, "business_rw_verified");

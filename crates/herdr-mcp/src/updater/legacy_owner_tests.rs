@@ -2255,3 +2255,272 @@ fn legacy_owner_downgrade_to_stock_v141_after_success_keeps_every_new_ack() {
     );
     assert_eq!(edge.calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn legacy_owner_takeover_updates_generation_ledger_idempotently_and_preserves_before_admission() {
+    let _env_guard = crate::test_env::lock();
+
+    // Subcase A: retry idempotency + pre-existing target generation reactivation + host_migrate preflight passes.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("ledger-retry-idempotent", dead_old_owner);
+        rig.write_journal(BridgeTxPhase::Chosen, false, dead_old_owner, true);
+        let source_bin = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.source_gen)
+            .join("herdr-mcp");
+        let target_bin = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.target_gen)
+            .join("herdr-mcp");
+        {
+            let mut store = StateStore::open_in_dir(&rig.config, "state").unwrap();
+            store
+                .stage_runtime_generation(
+                    &rig.source_gen,
+                    &source_bin.to_string_lossy(),
+                    &rig.source_sha,
+                    "service-install",
+                    10,
+                )
+                .unwrap();
+            store
+                .prepare_service_rollback(&crate::state_store::ServiceRollbackRecord {
+                    rollback_id: "rb-source-pre-bridge".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: rig.source_gen.clone(),
+                    server_plist_backup: None,
+                    watchdog_plist_backup: None,
+                    previous_current_target: None,
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 10,
+                    state: "prepared".to_owned(),
+                })
+                .unwrap();
+            store
+                .activate_runtime_generation_with_rollback(
+                    &rig.source_gen,
+                    Some("rb-source-pre-bridge"),
+                    20,
+                )
+                .unwrap();
+            // Pre-existing target row from an earlier downgrade-then-rebridge (installed_at=5 must be preserved).
+            store
+                .stage_runtime_generation(
+                    &rig.target_gen,
+                    &target_bin.to_string_lossy(),
+                    &rig.target_sha,
+                    "service-install",
+                    5,
+                )
+                .unwrap();
+        }
+        let conn = rusqlite::Connection::open(rig.config.join("state.db")).unwrap();
+        conn.execute(
+            "UPDATE runtime_generations SET state = 'previous', deactivated_at = 9 WHERE generation_id = ?1",
+            [&rig.target_gen],
+        )
+        .unwrap();
+        drop(conn);
+
+        let edge = FakeEdgeCompleteServer::start(true);
+        let (tx, rx) = mpsc::channel();
+        let hook = Arc::new(BridgeOwnerTestHook {
+            allow_named_instance: false,
+            target_version: Some("1.5.0".to_owned()),
+            launchd_pid: Arc::new(Mutex::new(Some(std::process::id() as libc::pid_t))),
+            match_self_vnode_to_target: true,
+            cas_client_override: Some(edge.client()),
+            link_health_override: Some(Ok(())),
+            skip_split_link_reconcile: false,
+            split_link_wait_override: None,
+            retry_backoff_override: Some(Duration::from_millis(25)),
+            before_state_store_open_hook: Mutex::new(None),
+            before_exec_store_open_hook: Mutex::new(None),
+            crash_point: Mutex::new(None),
+            steps: Arc::new(Mutex::new(Vec::new())),
+            finalization_done_tx: Mutex::new(Some(tx)),
+        });
+        let _guard = install_bridge_owner_test_hook(&rig.config, Arc::clone(&hook));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let edge_fail_flag = Arc::clone(&edge.fail_complete);
+        let coordinator = std::thread::spawn(move || {
+            let r1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(r1.unwrap_err().contains("edge_complete_unconfirmed"));
+            edge_fail_flag.store(false, Ordering::SeqCst);
+            let mut succeeded = false;
+            for _ in 0..8 {
+                if rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok() {
+                    succeeded = true;
+                    break;
+                }
+            }
+            assert!(succeeded, "retry in running host failed");
+            let _ = done_tx.send(Ok(()));
+        });
+
+        run_host_entry(Some(done_rx)).unwrap();
+        coordinator.join().unwrap();
+
+        assert!(edge.calls.load(Ordering::SeqCst) >= 2);
+        let conn = rusqlite::Connection::open(rig.config.join("state.db")).unwrap();
+        let (target_state, target_installed_at, target_deactivated): (String, i64, Option<i64>) =
+            conn.query_row(
+                "SELECT state, installed_at, deactivated_at FROM runtime_generations WHERE generation_id = ?1",
+                [&rig.target_gen],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(target_state, "active");
+        assert_eq!(
+            target_installed_at, 5,
+            "MIN(installed_at) must be preserved"
+        );
+        assert!(target_deactivated.is_none());
+
+        let (source_state, source_deactivated): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT state, deactivated_at FROM runtime_generations WHERE generation_id = ?1",
+                [&rig.source_gen],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source_state, "previous");
+        assert!(source_deactivated.is_some());
+
+        let rb_state: String = conn
+            .query_row(
+                "SELECT state FROM service_rollbacks WHERE rollback_id = 'rb-source-pre-bridge'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rb_state, "superseded");
+
+        let transition_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM service_events WHERE action = 'generation_transition' AND outcome = 'committed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(transition_count, 1);
+
+        let probe_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key = 'bridge_owner_rw_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(probe_count, 0);
+
+        let home = rig.root.join("home");
+        let paths = RuntimePaths::discover().unwrap();
+        let (cfg, _) = Config::read_only_for_instance(&paths.config_file, &paths.instance).unwrap();
+        let probes = crate::single_host::SingleHostLiveProbes {
+            mcp_loaded: Some(true),
+            mcp_running: Some(true),
+            link_loaded: Some(false),
+            supervisor_loaded: Some(false),
+            ..Default::default()
+        };
+        let inventory = crate::migration_journal::preflight::capture_preflight_inventory(
+            &home,
+            &rig.config,
+            &paths.instance,
+            Some(&cfg),
+            &probes,
+            Some(false),
+            1_000,
+        );
+        assert!(
+            inventory.preflight_ok,
+            "expected preflight_ok=true after bridge takeover, issues={:?}",
+            inventory.preflight_issues
+        );
+    }
+
+    // Subcase B: refused takeover before OwnerConfirmed leaves runtime_generations & service_rollbacks untouched.
+    {
+        let dead_old_owner = exited_true_pid();
+        let rig = OwnerRig::new("ledger-refused-no-mutation", dead_old_owner);
+        let source_bin = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.source_gen)
+            .join("herdr-mcp");
+        {
+            let mut store = StateStore::open_in_dir(&rig.config, "state").unwrap();
+            store
+                .stage_runtime_generation(
+                    &rig.source_gen,
+                    &source_bin.to_string_lossy(),
+                    &rig.source_sha,
+                    "service-install",
+                    10,
+                )
+                .unwrap();
+            store
+                .prepare_service_rollback(&crate::state_store::ServiceRollbackRecord {
+                    rollback_id: "rb-source-intact".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: rig.source_gen.clone(),
+                    server_plist_backup: None,
+                    watchdog_plist_backup: None,
+                    previous_current_target: None,
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 10,
+                    state: "prepared".to_owned(),
+                })
+                .unwrap();
+            store
+                .activate_runtime_generation_with_rollback(
+                    &rig.source_gen,
+                    Some("rb-source-intact"),
+                    20,
+                )
+                .unwrap();
+        }
+        // Corrupt target binary digest so takeover refuses before OwnerConfirmed / business store open.
+        let target_bin = rig
+            .config
+            .join("runtime/generations")
+            .join(&rig.target_gen)
+            .join("herdr-mcp");
+        fs::write(&target_bin, b"tampered-target-binary").unwrap();
+
+        let (_hook, _hook_guard, _rx) = rig.hook(
+            true,
+            Some(std::process::id() as libc::pid_t),
+            None,
+            Some(Ok(())),
+            None,
+        );
+        let err = run_host_entry(None).unwrap_err();
+        assert!(err.starts_with("bridge_owner_takeover_refused:"), "{err}");
+
+        let store = StateStore::open_in_dir(&rig.config, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            rig.source_gen
+        );
+        assert_eq!(
+            store
+                .latest_ready_service_rollback()
+                .unwrap()
+                .unwrap()
+                .rollback_id,
+            "rb-source-intact"
+        );
+    }
+}
