@@ -4517,6 +4517,16 @@ mod tests {
         assert!(parse(args(&["webchat", "stop", "bd_dispatch_1", "--bogus", "1"])).is_err());
         assert!(webchat_help().contains("herdr-mcp webchat stop <dispatch_id>"));
         assert!(crate::cli::help().contains("dispatch-status|stop|"));
+        for flag in ["--help", "-h"] {
+            assert!(matches!(
+                parse(args(&["webchat", "dispatch-status", flag]))
+                    .unwrap()
+                    .command,
+                Command::Help {
+                    section: HelpSection::WebChat
+                }
+            ));
+        }
     }
 
     #[test]

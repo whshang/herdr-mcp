@@ -27,6 +27,11 @@ pub(super) fn parse_webchat(args: &[String]) -> Result<Command, String> {
         }
         Some("create") => parse_webchat_create(&args[1..]),
         Some("send") => parse_webchat_send(&args[1..]),
+        Some("dispatch-status") if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
+            Ok(Command::Help {
+                section: HelpSection::WebChat,
+            })
+        }
         Some("dispatch-status") if args.get(1).map(String::as_str) == Some("--work-chain-id") => {
             if args.len() != 3 || args[2].is_empty() {
                 return Err("webchat dispatch-status --work-chain-id requires <work_chain_id>".to_owned());
