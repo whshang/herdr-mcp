@@ -1232,10 +1232,11 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn shipped_helper_allowlist_covers_attested_historical_releases() {
-        // Releases that install the stable helper once and preserve it across
-        // upgrades, each digest verified against its Sigstore attestation.
-        for digest in [
+    fn shipped_helper_allowlist_holds_only_attested_release_assets() {
+        // Each entry is the macOS release asset of a tagged release whose
+        // `COMPAT_REVISION = 1` helper is preserved across later upgrades, and
+        // whose digest the repository's Sigstore attestation binds to that tag.
+        let mut expected = vec![
             "9d973285cc08504027f112fac1dfab5ba102fbbc7343e965f8e5b4a306a0924e", // v0.4.3
             "c4674b730b8fd0fde25ffb2b30947673ffecfb012c90d6ab8372376b83de9777", // v0.4.8
             "5eefe0662768a22a9486a385dbe2a9002bc03d52ea8c1c6842c1fe998fd8f12a", // v0.4.9
@@ -1244,14 +1245,33 @@ mod tests {
             "cef094becbdbe2d51106379533ff075a170363d7bf57cad030f862c5081a0453", // v1.0.2
             "4d0e372033f047587203fde64f2f236bc6c183c1d9ed8f7b38a3f1a360480f6d", // v1.0.3
             "60c1ef7e9f6c7f6a10de680bc7efcd8f0f9096375e090fbf1cecd5e22d7c477f", // v1.0.4
+            "4aec2f56e015fcae960ba811db9d21e9271e1b958152186964b20f956e1ce45c", // v1.0.5
             "71a403e1fba888c20253c6a877f80c874f4e42d1a4d822b184d82c9bb626ffef", // v1.1.0
+            "402904fc2c50caf43af4aa234ddc2cf9598e231ee0cf65f0c22b5eedaf9ab59c", // v1.1.1
             "f9df5bf01db733d46b7103c01f272f1905c736348253f01b98d32bcc2da8d028", // v1.2.0
+            "d1e852c867c6f6b15ea2d99bd969b883db0192fc75b1e1f2c77ae487ce68a14f", // v1.2.1
+            "40f80d44ce7550ea3812a23d9d1dcd1c8909cd7351b91bc3955f045a5b9cfd0f", // v1.3.0
+            "b1e58c0aee566b9f4b5f86fb2fdd0fbe3ac2a2187f5a890cb9e10c18776d2b6b", // v1.4.0
+            "5d6ee9605261768efd37905d851eee34d23ea7e9a5c8ef871f92ad6c35a020bb", // v1.4.1-rc.1
+            "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c", // v1.4.1
             "d8212a0bd0b2b7c552f8fa1cac7ab4a6c4a1cbf4798c3aaae0900dc2ab9b6c9f", // v1.5.0
-        ] {
+        ];
+        expected.sort_unstable();
+        let mut actual = SHIPPED_HELPER_SHA256.to_vec();
+        actual.sort_unstable();
+        for digest in &actual {
+            assert_eq!(digest.len(), 64, "not a raw SHA-256 hex digest: {digest}");
             assert!(
-                SHIPPED_HELPER_SHA256.contains(&digest),
-                "missing attested release helper digest: {digest}"
+                digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "not a lowercase-hex digest: {digest}"
             );
         }
+        assert_eq!(
+            actual, expected,
+            "the allowlist must hold exactly the attested shipped release helpers: \
+             a development-build digest or an unverified digest must never be added"
+        );
     }
 }
