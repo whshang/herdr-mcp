@@ -172,7 +172,7 @@ pub(crate) fn lock_is_owned_by_current_test() -> bool {
 /// test already holds it. Env-mutating tests only ever change env under the
 /// lock, so a reader holding it sees one consistent environment for its whole
 /// call instead of another test's temporary HOME or state dir.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn lock_unless_owned() -> Option<TestEnvGuard> {
     (!lock_is_owned_by_current_test()).then(lock)
 }
