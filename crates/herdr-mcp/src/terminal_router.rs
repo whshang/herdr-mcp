@@ -717,8 +717,7 @@ impl ProviderInventory {
                 .cmp(provider_kind_str(b.kind))
                 .then_with(|| a.instance.cmp(&b.instance))
         });
-        let writes_allowed = !crate::mutation::readonly_mode()
-            && matches!(access, TerminalReadAccess::LoopbackUnrestricted);
+        let writes_allowed = access.writes_allowed();
         self.0
             .into_iter()
             .map(|e| {
@@ -1060,6 +1059,14 @@ pub(crate) enum TerminalReadAccess<'a> {
 }
 
 impl<'a> TerminalReadAccess<'a> {
+    /// Single decision point for whether capability projections may report
+    /// write verbs as usable: writes are local-loopback-only and closed in
+    /// readonly mode.
+    fn writes_allowed(&self) -> bool {
+        !crate::mutation::readonly_mode()
+            && matches!(self, TerminalReadAccess::LoopbackUnrestricted)
+    }
+
     fn allows_endpoint(&self, alias: &str) -> bool {
         match self {
             Self::LoopbackUnrestricted => true,
@@ -3465,8 +3472,7 @@ fn handle_get_with_options(
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
-    let write_enabled = !crate::mutation::readonly_mode()
-        && matches!(access, TerminalReadAccess::LoopbackUnrestricted);
+    let write_enabled = access.writes_allowed();
     match route {
         SingleRoute::Core => {
             let socket_path = match core_config {
@@ -4718,9 +4724,7 @@ fn handle_list_with_builtins_and_options(
                             "tmux_version": probe.tmux_version,
                             "pane_count": visible_panes.len(),
                             "capabilities": tmux_endpoint_capabilities_json(
-                                terminals.tmux_write_opt_in.contains(*alias)
-                                    && !crate::mutation::readonly_mode()
-                                    && matches!(access, TerminalReadAccess::LoopbackUnrestricted),
+                                terminals.tmux_write_opt_in.contains(*alias) && access.writes_allowed(),
                             ),
                         }));
                         for pane in visible_panes {
@@ -4962,7 +4966,7 @@ fn handle_list_with_builtins_and_options(
                         );
                         endpoint_summaries.push(json!({"ok": true, "backend_kind":"pty", "backend_instance":"pty",
                             "endpoint_identity":identity, "endpoint_generation":generation, "terminal_count":entries.len(),
-                            "capabilities":provider_capabilities_json(K::Pty, true, !crate::mutation::readonly_mode() && matches!(access, TerminalReadAccess::LoopbackUnrestricted))}));
+                            "capabilities":provider_capabilities_json(K::Pty, true, access.writes_allowed())}));
                         all_panes.extend(entries);
                     }
                     Err(err) => {
