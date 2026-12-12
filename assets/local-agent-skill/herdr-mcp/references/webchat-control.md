@@ -73,7 +73,7 @@ herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key 
 ```
 
 - When `dispatch-status` observes a settled dispatch within caller scope, `dispatch.result.answer` returns `{text, truncated, bytes, assistant_message_ref, evidence_id}`, where `bytes` is the full original assistant text byte length and `text` is the bounded UTF-8 prefix (64 KiB projection cap from a Work Memory turn stored up to 256 KiB). Non-local callers require a matching provider-scope grant and matching caller authorization when `authorization_principal_ref` is recorded (missing caller authorization is denied); the trusted local loopback/IPC CLI path is allowed and resolves the session grant locally. When no answer can be projected, `dispatch.result.answer_unavailable` reports a reason in two groups — fixable: `caller_grant_missing`; not fixable: `scope_unavailable`, `no_turn`, `store_error`. Unsettled or `uncertain` dispatches never return partial text or `answer`.
-- `webchat stop` wraps `herdr_mcp.browser_dispatch.stop` and reports `stop_outcome` (`stopped`, `stop_requested`, `already_settled`, `not_stopped`) strictly from real extension stop evidence (`generation_stopped` / `rejected`). Already-settled dispatches keep their terminal settled state untouched.
+- `webchat stop` wraps `herdr_mcp.browser_dispatch.stop` and reports `stop_outcome` (`stopped`, `stop_requested`, `already_settled`, `not_stopped`) from real extension stop evidence (`generation_stopped` / `rejected`), except `already_settled`, which comes from the dispatch's durable settled state. Already-settled dispatches keep their terminal settled state untouched.
 
 Open an existing session without submitting a message:
 
