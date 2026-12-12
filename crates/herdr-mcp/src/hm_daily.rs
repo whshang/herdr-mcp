@@ -11,7 +11,7 @@ use crate::macos_permissions::PermissionState;
 use crate::macos_permissions::{self, PermissionReport};
 use crate::mcp;
 use crate::mcp_http::TAILNET_WAIT_CLAMP_MS;
-use crate::progressive_skills::TERMINAL_KILL_METHOD;
+use crate::progressive_skills::{TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_RM_METHOD};
 use crate::prompt;
 use crate::request_ledger;
 use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
@@ -2303,23 +2303,53 @@ pub(super) fn handle_kill(
     run_kill(rest, on_device, fmt, ctx).unwrap_or_else(|e| e)
 }
 
-fn run_kill(
+struct WritePreludeSpec {
+    verb: &'static str,
+    usage: &'static str,
+    require_confirm: bool,
+    allow_tmux: bool,
+    extra_positionals: usize,
+    missing_all_msg: &'static str,
+    missing_extra_msg: Option<&'static str>,
+}
+
+struct WritePrelude {
+    target: LocalSingleTarget,
+    runtime_label: &'static str,
+    endpoint_flag: Option<String>,
+    expected_gen: Option<String>,
+    extra_positionals: Vec<String>,
+    cmd: &'static str,
+    usage: &'static str,
+    fmt: OutputFormat,
+}
+
+impl WritePrelude {
+    fn usage_err(&self, target: Option<&str>, msg: impl Into<String>) -> HmResponse {
+        usage_error_response(self.cmd, target, msg, self.usage, self.fmt)
+    }
+}
+
+type CoreWriteFn = fn(&CoreEndpointConfig, &mut StateStore, &Map<String, Value>, Instant) -> Value;
+type TmuxWriteFn =
+    fn(&TerminalsConfig, &Path, &mut StateStore, &Map<String, Value>, Instant) -> Value;
+
+fn parse_write_prelude(
+    spec: &WritePreludeSpec,
     rest: &[String],
     on_device: Option<&str>,
     fmt: OutputFormat,
     ctx: &HmLocalCoreContext,
-) -> Result<HmResponse, HmResponse> {
-    const USAGE: &str =
-        "Usage: hm kill <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]";
-    let mut s = FlagScanner::new("kill", rest, on_device, USAGE, fmt);
-    let (mut endpoint_flag, mut expected_gen) = (None, None);
-    let (mut confirm, mut pos) = (false, Vec::new());
+) -> Result<WritePrelude, HmResponse> {
+    let mut s = FlagScanner::new(spec.verb, rest, on_device, spec.usage, fmt);
+    let (mut endpoint_flag, mut expected_gen, mut confirm, mut pos) =
+        (None, None, false, Vec::new());
     while let Some(arg) = s.cur() {
         if arg == "--" {
             pos.extend(rest[s.i + 1..].iter().cloned());
             break;
         }
-        if s.bool_flag("--confirm", &mut confirm)? {
+        if spec.require_confirm && s.bool_flag("--confirm", &mut confirm)? {
             continue;
         }
         if let Some(val) = s.value(
@@ -2327,7 +2357,7 @@ fn run_kill(
             endpoint_flag.is_some(),
             "'--endpoint' requires an endpoint alias",
         )? {
-            endpoint_flag = Some(parse_endpoint_flag("kill", val, fmt)?);
+            endpoint_flag = Some(parse_endpoint_flag(spec.verb, val, fmt)?);
             continue;
         }
         if let Some(val) = s.value(
@@ -2335,15 +2365,16 @@ fn run_kill(
             expected_gen.is_some(),
             "'--expected-generation' requires a value",
         )? {
-            expected_gen = Some(parse_expected_generation_flag("kill", val, fmt)?);
+            expected_gen = Some(parse_expected_generation_flag(spec.verb, val, fmt)?);
             continue;
         }
         if arg.starts_with('-') {
             return Err(s.usage_err(
                 on_device,
                 format!(
-                    "unknown option '{}' for 'hm kill'",
-                    sanitize_for_message(arg)
+                    "unknown option '{}' for 'hm {}'",
+                    sanitize_for_message(arg),
+                    spec.verb
                 ),
             ));
         }
@@ -2351,14 +2382,26 @@ fn run_kill(
         s.i += 1;
     }
 
-    let raw_target = match pos.as_slice() {
-        [t] => t.as_str(),
-        [] => return Err(s.usage_err(on_device, "'hm kill' requires a terminal target")),
-        _ => return Err(s.usage_err(on_device, "too many positional arguments for 'hm kill'")),
-    };
+    let expected_len = 1 + spec.extra_positionals;
+    if pos.is_empty() {
+        return Err(s.usage_err(on_device, spec.missing_all_msg));
+    }
+    if pos.len() < expected_len {
+        return Err(s.usage_err(
+            on_device,
+            spec.missing_extra_msg.unwrap_or(spec.missing_all_msg),
+        ));
+    }
+    if pos.len() > expected_len {
+        return Err(s.usage_err(
+            on_device,
+            format!("too many positional arguments for 'hm {}'", spec.verb),
+        ));
+    }
 
+    let raw_target = pos[0].as_str();
     let target = match parse_single_target_maybe_remote(
-        "kill",
+        spec.verb,
         raw_target,
         on_device,
         endpoint_flag.as_deref(),
@@ -2367,8 +2410,8 @@ fn run_kill(
     )? {
         SingleTargetDispatch::Local(target) => target,
         SingleTargetDispatch::Remote(remote) => {
-            return Ok(cross_device_unsupported_response(
-                "kill",
+            return Err(cross_device_unsupported_response(
+                spec.verb,
                 &remote.device,
                 Some(&remote.local_target),
                 remote.target_namespace,
@@ -2381,94 +2424,287 @@ fn run_kill(
 
     let runtime_label = if is_core_local_target(&target) {
         "core"
-    } else if local_target_namespace(&target) == "tmux" {
+    } else if spec.allow_tmux && local_target_namespace(&target) == "tmux" {
         "tmux"
     } else {
-        return Ok(local_write_unsupported_response(
-            "kill",
+        return Err(local_write_unsupported_response(
+            spec.verb,
             Some(target.raw()),
             local_target_namespace(&target),
             fmt,
         ));
     };
 
-    if !confirm {
-        return Ok(err_resp(
-            "kill",
+    if spec.require_confirm && !confirm {
+        return Err(err_resp(
+            spec.verb,
             Some(target.raw()),
             "confirmation_required",
             runtime_label,
-            "'hm kill' is a high-risk write and requires '--confirm'",
+            format!(
+                "'hm {}' is a high-risk write and requires '--confirm'",
+                spec.verb
+            ),
             fmt,
         ));
     }
 
-    let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
-    if runtime_label == "core" {
-        check_readonly_for_hm(
-            "kill",
-            Some(target.raw()),
-            TERMINAL_KILL_METHOD,
-            "core",
-            fmt,
-        )?;
-        core_socket_from_context("kill", Some(target.raw()), ctx, fmt)?;
-        let mut store = ctx.open_state_store().map_err(|e| {
-            state_store_unavailable_response("kill", Some(target.raw()), "core", &e, fmt)
-        })?;
-        let mut params = Map::new();
-        target.insert_into_params(&mut params);
-        params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
-        if let Some(expected) = expected_gen {
-            params.insert("expected_generation".to_owned(), json!(expected));
-        }
-        let raw = core_terminal::handle_kill(&ctx.core_config, &mut store, &params, deadline);
-        return Ok(project_tool_response(
-            "kill",
-            Some(target.raw()),
-            sanitize_context_sockets(raw, ctx),
-            fmt,
-        ));
-    }
-
-    // `runtime_label == "tmux"`
-    check_readonly_for_hm(
-        "kill",
-        Some(target.raw()),
-        TERMINAL_KILL_METHOD,
-        "tmux",
+    Ok(WritePrelude {
+        target,
+        runtime_label,
+        endpoint_flag,
+        expected_gen,
+        extra_positionals: pos.into_iter().skip(1).collect(),
+        cmd: spec.verb,
+        usage: spec.usage,
         fmt,
-    )?;
-    ensure_local_config_loaded("kill", Some(target.raw()), ctx, fmt)?;
-    let tmux_bin = match ctx.tmux_bin_override.clone() {
-        Some(bin) => bin,
-        None => tmux_terminal::resolve_tmux_binary().map_err(|err| {
-            project_tool_response(
-                "kill",
-                Some(target.raw()),
-                err.into_json(TERMINAL_KILL_METHOD),
-                fmt,
-            )
-        })?,
-    };
-    let mut store = ctx.open_state_store().map_err(|e| {
-        state_store_unavailable_response("kill", Some(target.raw()), "tmux", &e, fmt)
-    })?;
-    let mut params = Map::new();
-    target.insert_into_params(&mut params);
-    if let Some(ep) = endpoint_flag {
-        params.insert("backend_instance".to_owned(), json!(ep));
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_receipt_write(
+    verb: &str,
+    method: &str,
+    prelude: WritePrelude,
+    extra_param: Option<(&str, Value)>,
+    core_fn: CoreWriteFn,
+    tmux_fn: Option<TmuxWriteFn>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    let target_raw = prelude.target.raw().to_owned();
+    check_readonly_for_hm(verb, Some(&target_raw), method, prelude.runtime_label, fmt)?;
+
+    // Single none-admission site in the shared write path, after argument
+    // parsing and the readonly guard (same order as `hm agent dispatch`).
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        let mut admission_params = Map::new();
+        prelude.target.insert_into_params(&mut admission_params);
+        if let Some(ep) = prelude.endpoint_flag.as_deref() {
+            admission_params.insert("backend_instance".to_owned(), json!(ep));
+        }
+        if let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+            &ctx.terminals,
+            method,
+            &Value::Object(admission_params),
+        ) {
+            return Err(project_tool_response(verb, Some(&target_raw), err, fmt));
+        }
     }
-    if let Some(expected) = expected_gen {
+
+    let mut params = Map::new();
+    prelude.target.insert_into_params(&mut params);
+    if let Some((key, val)) = extra_param {
+        params.insert(key.to_owned(), val);
+    }
+    if let Some(expected) = prelude.expected_gen {
         params.insert("expected_generation".to_owned(), json!(expected));
     }
-    let raw = tmux_terminal::handle_kill(&ctx.terminals, &tmux_bin, &mut store, &params, deadline);
+
+    let raw = if prelude.runtime_label == "core" {
+        core_socket_from_context(verb, Some(&target_raw), ctx, fmt)?;
+        let mut store = ctx.open_state_store().map_err(|e| {
+            state_store_unavailable_response(verb, Some(&target_raw), "core", &e, fmt)
+        })?;
+        params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+        core_fn(&ctx.core_config, &mut store, &params, deadline())
+    } else {
+        ensure_local_config_loaded(verb, Some(&target_raw), ctx, fmt)?;
+        let tmux_bin = match ctx.tmux_bin_override.clone() {
+            Some(bin) => bin,
+            None => tmux_terminal::resolve_tmux_binary().map_err(|err| {
+                project_tool_response(verb, Some(&target_raw), err.into_json(method), fmt)
+            })?,
+        };
+        let mut store = ctx.open_state_store().map_err(|e| {
+            state_store_unavailable_response(verb, Some(&target_raw), "tmux", &e, fmt)
+        })?;
+        if let Some(ep) = prelude.endpoint_flag {
+            params.insert("backend_instance".to_owned(), json!(ep));
+        }
+        let tmux_handler = tmux_fn.ok_or_else(|| {
+            local_write_unsupported_response(verb, Some(&target_raw), "tmux", fmt)
+        })?;
+        tmux_handler(&ctx.terminals, &tmux_bin, &mut store, &params, deadline())
+    };
+
     Ok(project_tool_response(
-        "kill",
-        Some(target.raw()),
+        verb,
+        Some(&target_raw),
         sanitize_context_sockets(raw, ctx),
         fmt,
     ))
+}
+
+fn run_kill(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const SPEC: WritePreludeSpec = WritePreludeSpec {
+        verb: "kill",
+        usage: "Usage: hm kill <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]",
+        require_confirm: true,
+        allow_tmux: true,
+        extra_positionals: 0,
+        missing_all_msg: "'hm kill' requires a terminal target",
+        missing_extra_msg: None,
+    };
+    let prelude = parse_write_prelude(&SPEC, rest, on_device, fmt, ctx)?;
+    exec_receipt_write(
+        "kill",
+        TERMINAL_KILL_METHOD,
+        prelude,
+        None,
+        core_terminal::handle_kill,
+        Some(tmux_terminal::handle_kill),
+        fmt,
+        ctx,
+    )
+}
+
+/// `hm rm <target> --confirm` — remove a receipt-owned terminal through the
+/// same `terminal.rm` backend path as MCP (core only; tmux/rex have no rm verb).
+pub(super) fn handle_rm(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_rm(rest, on_device, format, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_rm(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const SPEC: WritePreludeSpec = WritePreludeSpec {
+        verb: "rm",
+        usage: "Usage: hm rm <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]",
+        require_confirm: true,
+        allow_tmux: false,
+        extra_positionals: 0,
+        missing_all_msg: "'hm rm' requires a terminal target",
+        missing_extra_msg: None,
+    };
+    let prelude = parse_write_prelude(&SPEC, rest, on_device, format, ctx)?;
+    exec_receipt_write(
+        "rm",
+        TERMINAL_RM_METHOD,
+        prelude,
+        None,
+        core_terminal::handle_rm,
+        None,
+        format,
+        ctx,
+    )
+}
+
+/// `hm label <target> <label>` — set runtime-managed metadata through
+/// the same `terminal.label` backend path as MCP (core + tmux; receipt-gated).
+pub(super) fn handle_label(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_label(rest, on_device, format, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_label(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const SPEC: WritePreludeSpec = WritePreludeSpec {
+        verb: "label",
+        usage: "Usage: hm label <target> <label> [--endpoint <alias>] [--expected-generation <gen>]",
+        require_confirm: false,
+        allow_tmux: true,
+        extra_positionals: 1,
+        missing_all_msg: "'hm label' requires a terminal target and a label",
+        missing_extra_msg: Some("'hm label' requires a label string"),
+    };
+    let prelude = parse_write_prelude(&SPEC, rest, on_device, format, ctx)?;
+    let label = prelude.extra_positionals[0].clone();
+    if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+        return Err(prelude.usage_err(
+            on_device,
+            "label must be a 1..=128 byte string without control characters",
+        ));
+    }
+    exec_receipt_write(
+        "label",
+        TERMINAL_LABEL_METHOD,
+        prelude,
+        Some(("label", json!(label))),
+        core_terminal::handle_label,
+        Some(tmux_terminal::handle_label),
+        format,
+        ctx,
+    )
+}
+
+/// `hm interrupt <target>` — explicit interrupt through the existing
+/// `hm keys ctrl+c --allow-interrupt` gate; no new backend verb is introduced.
+pub(super) fn handle_interrupt(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_interrupt(rest, on_device, format, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_interrupt(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const SPEC: WritePreludeSpec = WritePreludeSpec {
+        verb: "interrupt",
+        usage: "Usage: hm interrupt <target> [--endpoint <alias>] [--expected-generation <gen>]",
+        require_confirm: false,
+        allow_tmux: false,
+        extra_positionals: 0,
+        missing_all_msg: "'hm interrupt' requires a terminal target",
+        missing_extra_msg: None,
+    };
+    let prelude = parse_write_prelude(&SPEC, rest, on_device, format, ctx)?;
+    let mut key_args = vec![
+        prelude.target.raw().to_owned(),
+        "ctrl+c".to_owned(),
+        "--allow-interrupt".to_owned(),
+    ];
+    if let Some(ep) = prelude.endpoint_flag {
+        key_args.push("--endpoint".to_owned());
+        key_args.push(ep);
+    }
+    if let Some(generation) = prelude.expected_gen {
+        key_args.push("--expected-generation".to_owned());
+        key_args.push(generation);
+    }
+    let mut resp = super::handle_keys(&key_args, None, format, ctx);
+    if resp.payload.get("command").and_then(Value::as_str) == Some("keys") {
+        resp.payload["command"] = json!("interrupt");
+        let (stdout, stderr) = super::render_payload(&resp.payload, format);
+        resp.stdout = stdout;
+        resp.stderr = stderr;
+    }
+    Ok(resp)
+}
+
+fn deadline() -> Instant {
+    Instant::now() + TERMINAL_OVERALL_DEADLINE
 }
 
 fn render_file_mutation_text(kind: &str, metric: &str, payload: &Value) -> String {
