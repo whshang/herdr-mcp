@@ -1314,16 +1314,27 @@ fn prune_unselected_skill(
                     backup_path: marker.previous_unmanaged_backup,
                 });
             }
-            if let Err(error) = fs::remove_dir_all(&staging) {
-                return Err(format!(
-                    "cannot remove deselected agent Skill {} (partially removed copy left at {}): {error}",
+            let mut warnings = Vec::new();
+            let removal = read_marked_manifest(&staging, spec, &marker)
+                .map_err(std::io::Error::other)
+                .and_then(|manifest| remove_owned_entries(&staging, &manifest));
+            match removal {
+                Ok(true) => {}
+                Ok(false) => warnings.push(format!(
+                    "removed {} but kept files added during removal at {}",
                     target.display(),
                     staging.display()
-                ));
+                )),
+                Err(error) => {
+                    return Err(format!(
+                        "cannot remove deselected agent Skill {} (remaining copy left at {}): {error}",
+                        target.display(),
+                        staging.display()
+                    ));
+                }
             }
 
             let mut removed_links = Vec::new();
-            let mut warnings = Vec::new();
             for (link, recorded) in owned_links {
                 match prune_recorded_link(&link, &recorded) {
                     Ok(true) => removed_links.push(link.display().to_string()),
@@ -1459,6 +1470,16 @@ fn verify_owned_tree(
     spec: SkillSpec,
     marker: &InstalledMarker,
 ) -> Result<(), String> {
+    let manifest = read_marked_manifest(target, spec, marker)?;
+    verify_installed_files(target, &manifest)?;
+    verify_no_unlisted_entries(target, &manifest)
+}
+
+fn read_marked_manifest(
+    target: &Path,
+    spec: SkillSpec,
+    marker: &InstalledMarker,
+) -> Result<SkillManifest, String> {
     let manifest_bytes =
         read_bounded_regular_file(&target.join(INSTALLED_MANIFEST), MAX_MANIFEST_BYTES)
             .map_err(|error| format!("installed source manifest is unreadable: {error}"))?;
@@ -1468,29 +1489,58 @@ fn verify_owned_tree(
     let manifest: SkillManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("installed source manifest is invalid JSON: {error}"))?;
     validate_manifest_for(&manifest, spec.name)?;
-    verify_installed_files(target, &manifest)?;
-    verify_no_unlisted_entries(target, &manifest)
+    Ok(manifest)
+}
+
+/// Files and directories (relative, `/`-separated) a managed install owns.
+fn owned_entries(manifest: &SkillManifest) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut files: BTreeSet<String> = manifest
+        .files
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    files.insert(INSTALLED_MARKER.to_owned());
+    files.insert(INSTALLED_MANIFEST.to_owned());
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for path in &files {
+        let mut remainder = path.as_str();
+        while let Some((parent, _)) = remainder.rsplit_once('/') {
+            dirs.insert(parent.to_owned());
+            remainder = parent;
+        }
+    }
+    (files, dirs)
+}
+
+/// Deletes only the entries the install owns, then removes directories
+/// non-recursively, so anything written into the tree after verification
+/// survives. Returns `Ok(false)` when unlisted entries kept `root` in place.
+fn remove_owned_entries(root: &Path, manifest: &SkillManifest) -> std::io::Result<bool> {
+    let (files, dirs) = owned_entries(manifest);
+    for file in &files {
+        match fs::remove_file(root.join(file)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut dirs: Vec<&String> = dirs.iter().collect();
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
+    for dir in dirs {
+        let _ = fs::remove_dir(root.join(dir));
+    }
+    match fs::remove_dir(root) {
+        Ok(()) => Ok(true),
+        Err(_) if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Walk the installed tree and reject anything the manifest does not list. Extra
 /// files, extra directories, and symlinks mean the tree can no longer be proven
 /// ours, so it is treated as modified rather than removable.
 fn verify_no_unlisted_entries(target: &Path, manifest: &SkillManifest) -> Result<(), String> {
-    let mut allowed_files: BTreeSet<String> = manifest
-        .files
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    allowed_files.insert(INSTALLED_MARKER.to_owned());
-    allowed_files.insert(INSTALLED_MANIFEST.to_owned());
-    let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
-    for path in &allowed_files {
-        let mut remainder = path.as_str();
-        while let Some((parent, _)) = remainder.rsplit_once('/') {
-            allowed_dirs.insert(parent.to_owned());
-            remainder = parent;
-        }
-    }
+    let (allowed_files, allowed_dirs) = owned_entries(manifest);
     walk_installed_tree(target, "", 0, &allowed_files, &allowed_dirs)
 }
 
@@ -2847,6 +2897,36 @@ mod tests {
         let notice = removal_notice("herdr");
         assert!(notice.contains("'herdr'"));
         assert!(notice.contains("agent_skill.targets in config.json"));
+    }
+
+    #[test]
+    fn remove_owned_entries_keeps_files_added_after_verification() {
+        let root = test_dir("remove-owned-entries");
+        let manifest = SkillManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            skill: "herdr".to_owned(),
+            files: vec![SkillManifestFile {
+                path: "references/a.md".to_owned(),
+                sha256: String::new(),
+            }],
+        };
+        fs::create_dir_all(root.join("references")).unwrap();
+        for file in ["references/a.md", INSTALLED_MARKER, INSTALLED_MANIFEST] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        fs::write(root.join("references/late.md"), "user").unwrap();
+
+        assert!(!remove_owned_entries(&root, &manifest).unwrap());
+        assert!(!root.join("references/a.md").exists());
+        assert!(!root.join(INSTALLED_MARKER).exists());
+        assert_eq!(
+            fs::read_to_string(root.join("references/late.md")).unwrap(),
+            "user"
+        );
+
+        fs::remove_file(root.join("references/late.md")).unwrap();
+        assert!(remove_owned_entries(&root, &manifest).unwrap());
+        assert!(!root.exists());
     }
 
     #[test]
