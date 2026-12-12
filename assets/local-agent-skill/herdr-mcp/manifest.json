@@ -4,7 +4,7 @@
   "files": [
     {
       "path": "SKILL.md",
-      "sha256": "e26306ddf9d86e53132427d6aa3b809696e771953a1aad87f73eea7f59089f8f"
+      "sha256": "1aeb41b69119d8ed331969b5ac2997195f6aa1985b82a34c8ecc9ff79b8bbe19"
     },
     {
       "path": "references/browser-control.md",
@@ -12,7 +12,7 @@
     },
     {
       "path": "references/herdr-runtime.md",
-      "sha256": "50427aa5813a5d9000be7da1de0cb8209de415941dd1a381b6108d038e6742a2"
+      "sha256": "19adabcd9b7615047c7af2343d2c3bc393b27af7ec1208c3b46d4aeb668d3133"
     },
     {
       "path": "references/memory.md",
