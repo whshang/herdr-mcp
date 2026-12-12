@@ -6468,10 +6468,15 @@ mod tests {
             tmux_bin: PathBuf,
             dir: PathBuf,
             socket: PathBuf,
+            // Last field: released after the server is torn down.
+            _env_guard: Option<crate::test_env::TestEnvGuard>,
         }
 
         impl TestTmuxServer {
             pub(super) fn new(tmux_bin: &Path, tag: &str) -> Self {
+                // Reads through this server open the default state store from
+                // process env; hold the env lock for the server's lifetime.
+                let env_guard = crate::test_env::lock_unless_owned();
                 let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
                 let base = if Path::new("/private/tmp").is_dir() {
                     PathBuf::from("/private/tmp")
@@ -6486,6 +6491,7 @@ mod tests {
                     tmux_bin: tmux_bin.to_path_buf(),
                     dir,
                     socket,
+                    _env_guard: env_guard,
                 }
             }
 
@@ -7214,13 +7220,36 @@ mod tests {
     /// Starts one full-behavior mock rex server on a multi-threaded runtime
     /// and returns it together with its registered socket path string.
     #[cfg(all(test, unix))]
-    async fn start_mock_rex(
-        content: &'static str,
-    ) -> (crate::rex_terminal::mock::MockServer, String) {
+    async fn start_mock_rex(content: &'static str) -> (MockRexFixture, String) {
         use crate::rex_terminal::mock::{MockServer, full_behavior};
+        // Reads through this server open the default state store from process
+        // env; hold the env lock for the server's lifetime.
+        let env_guard = crate::test_env::lock_unless_owned();
         let server = MockServer::start(full_behavior(content)).await;
         let socket = server.socket_path.to_string_lossy().into_owned();
-        (server, socket)
+        (
+            MockRexFixture {
+                server,
+                _env_guard: env_guard,
+            },
+            socket,
+        )
+    }
+
+    #[cfg(all(test, unix))]
+    struct MockRexFixture {
+        server: crate::rex_terminal::mock::MockServer,
+        // Last field: released after the server is dropped.
+        _env_guard: Option<crate::test_env::TestEnvGuard>,
+    }
+
+    #[cfg(all(test, unix))]
+    impl std::ops::Deref for MockRexFixture {
+        type Target = crate::rex_terminal::mock::MockServer;
+
+        fn deref(&self) -> &Self::Target {
+            &self.server
+        }
     }
 
     #[cfg(all(test, unix))]
@@ -7535,6 +7564,11 @@ mod tests {
         use crate::rex_terminal::mock::{CANNED_SCREEN, MockServer, full_behavior};
         use crate::tmux_terminal::resolve_tmux_binary;
 
+        // Both backends open the default state store from process env while
+        // answering, and this test starts the tmux server itself instead of
+        // through a fixture that would hold the lock.
+        let _env_guard = crate::test_env::lock_unless_owned();
+
         let Some(tmux_bin) = resolve_tmux_binary().ok() else {
             eprintln!("skip: no tmux binary");
             return;
@@ -7678,6 +7712,7 @@ mod tests {
     async fn rex_block_env_never_upgrades_nesting() {
         // REX_BLOCK env leftovers are explicitly banned as nesting evidence:
         // with or without it, nesting stays unknown.
+        let _env_guard = crate::test_env::lock();
         unsafe { std::env::set_var("REX_BLOCK", "block:whatever") };
         let (server, socket) = start_mock_rex(crate::rex_terminal::mock::CANNED_SCREEN).await;
         let mut terminals = TerminalsConfig::default();
@@ -7788,6 +7823,10 @@ mod tests {
         // into a failure summary while the rex endpoint still answers — in
         // both list and aggregate search.
         use crate::rex_terminal::mock::{MockServer, full_behavior};
+        // The rex read opens the default state store from process env; hold the
+        // lock for the whole body, including the tmux-only tail after the
+        // server is dropped.
+        let _env_guard = crate::test_env::lock_unless_owned();
         let server =
             MockServer::start(full_behavior(crate::rex_terminal::mock::CANNED_SCREEN)).await;
         let socket = server.socket_path.to_string_lossy().into_owned();
@@ -13601,9 +13640,12 @@ mod tests {
         tmux_wrapper: std::path::PathBuf,
         tmux_counter_file: std::path::PathBuf,
         rex_socket: String,
-        rex: crate::rex_terminal::mock::MockServer,
+        rex: MockRexFixture,
         _tmux_listener: std::os::unix::net::UnixListener,
         _guards: [crate::test_env::TempUnixSocketGuard; 3],
+        // Last field: reads through these providers open the default state
+        // store from process env; hold the env lock until teardown.
+        _env_guard: Option<crate::test_env::TestEnvGuard>,
     }
 
     #[cfg(unix)]
@@ -13630,6 +13672,7 @@ mod tests {
             };
             use std::os::unix::fs::PermissionsExt;
 
+            let env_guard = crate::test_env::lock_unless_owned();
             std::fs::create_dir_all(&root).expect("create fixture socket dir");
             let core_sock = root.join("core.sock");
             let tui_sock = root.join("tui.sock");
@@ -13689,6 +13732,7 @@ mod tests {
                 rex,
                 _tmux_listener: tmux_listener,
                 _guards: guards,
+                _env_guard: env_guard,
             }
         }
 

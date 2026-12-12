@@ -168,6 +168,15 @@ pub(crate) fn lock_is_owned_by_current_test() -> bool {
     lock_token_if_owned().is_some()
 }
 
+/// Hold [`lock`] for a call that resolves state from process env, unless this
+/// test already holds it. Env-mutating tests only ever change env under the
+/// lock, so a reader holding it sees one consistent environment for its whole
+/// call instead of another test's temporary HOME or state dir.
+#[cfg(all(test, unix))]
+pub(crate) fn lock_unless_owned() -> Option<TestEnvGuard> {
+    (!lock_is_owned_by_current_test()).then(lock)
+}
+
 /// #936: the backend a default test runtime admitted at startup.
 ///
 /// Test routers carry this unless the test explicitly adopts another backend,
