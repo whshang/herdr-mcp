@@ -60,8 +60,8 @@ use crate::mutation;
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_STATUS_METHOD, CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD,
-    CORE_TERMINALS_READ_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    CORE_TERMINALS_READ_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_LIST_METHOD,
+    TERMINAL_READ_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
 };
 use crate::projects;
 use crate::rex_terminal;
@@ -289,7 +289,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Terminals,
         name: "label",
         alias: Some("terminal label"),
-        usage: "label <target> <label> --confirm",
+        usage: "label <target> <label>",
         summary: "set a runtime-managed label on a receipt-owned terminal",
         status: CommandStatus::Implemented,
         mutating: true,
@@ -320,7 +320,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Talk,
         name: "interrupt",
         alias: Some("terminal interrupt"),
-        usage: "interrupt <target> --confirm",
+        usage: "interrupt <target>",
         summary: "send Ctrl+C through the keys interrupt gate",
         status: CommandStatus::Implemented,
         mutating: true,
@@ -1690,7 +1690,6 @@ fn verb_takes_target(name: &str) -> bool {
             | "kill"
             | "rm"
             | "label"
-            | "keep"
             | "send"
             | "keys"
             | "interrupt"
@@ -2235,30 +2234,6 @@ fn is_explicit_terminal_selector(raw: &str) -> bool {
         || is_opaque_ref_prefix(raw)
 }
 
-/// Refuse terminal verbs that cannot work when `runtime.backend=none`, with the
-/// shared explicit code + hint instead of a misleading `endpoint_not_registered`.
-fn none_backend_terminal_refusal(
-    command: &str,
-    method: &str,
-    target: Option<&str>,
-    format: OutputFormat,
-    ctx: &HmLocalCoreContext,
-) -> Option<HmResponse> {
-    if ctx
-        .backend_selection
-        .as_ref()
-        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
-    {
-        return Some(project_tool_response(
-            command,
-            target,
-            runtime_adapter::terminal_runtime_not_configured_error(method),
-            format,
-        ));
-    }
-    None
-}
-
 /// `hm ls [--all] [--limit <n>] [selector]` / `hm terminal ls ...`
 ///
 /// Reuses `terminal_router::terminal_readonly_list_for_cli` (fanning out across
@@ -2789,15 +2764,6 @@ fn handle_get(
         Err(resp) => return resp,
     };
 
-    if let Some(resp) = none_backend_terminal_refusal(
-        "get",
-        CORE_TERMINALS_GET_METHOD,
-        Some(target.raw()),
-        format,
-        ctx,
-    ) {
-        return resp;
-    }
     if let Err(resp) = ensure_local_config_loaded("get", Some(target.raw()), ctx, format) {
         return resp;
     }
@@ -2810,13 +2776,27 @@ fn handle_get(
     if let Some(expected) = expected_generation {
         params.insert("expected_generation".to_owned(), json!(expected));
     }
+    let params = Value::Object(params);
+
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+        && let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+            &ctx.terminals,
+            TERMINAL_GET_METHOD,
+            &params,
+        )
+    {
+        return project_tool_response("get", Some(target.raw()), err, format);
+    }
 
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
     let raw = terminal_router::terminal_readonly_get_for_cli(
         &ctx.terminals,
         &ctx.core_config,
         &ctx.tui_config,
-        &Value::Object(params),
+        &params,
         deadline,
         ctx.tmux_bin_override.as_deref(),
     );
@@ -3133,15 +3113,6 @@ fn handle_read(
         Err(resp) => return resp,
     };
 
-    if let Some(resp) = none_backend_terminal_refusal(
-        "read",
-        TERMINAL_READ_METHOD,
-        Some(target.raw()),
-        format,
-        ctx,
-    ) {
-        return resp;
-    }
     if let Err(resp) = ensure_local_config_loaded("read", Some(target.raw()), ctx, format) {
         return resp;
     }
@@ -3165,13 +3136,27 @@ fn handle_read(
     params.insert("source".to_owned(), json!(source.as_str()));
     params.insert("lines".to_owned(), json!(lines));
     params.insert("max_bytes".to_owned(), json!(max_bytes));
+    let params = Value::Object(params);
+
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+        && let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+            &ctx.terminals,
+            TERMINAL_READ_METHOD,
+            &params,
+        )
+    {
+        return project_tool_response("read", Some(target.raw()), err, format);
+    }
 
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
     let mut raw = terminal_router::terminal_readonly_read_for_cli(
         &ctx.terminals,
         &ctx.core_config,
         &ctx.tui_config,
-        &Value::Object(params),
+        &params,
         deadline,
         ctx.tmux_bin_override.as_deref(),
     );
@@ -4520,6 +4505,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "herdr_tui_unreachable"
         | "herdr_tui_socket_unconfigured"
         | "tmux_not_installed"
+        | "terminal_runtime_not_configured"
         | "service_unavailable" => exit_code::RUNTIME_UNAVAILABLE,
 
         // 1: confirmed business failure or target refusal (no target write occurred)
@@ -4679,6 +4665,9 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         }
         "invalid_runtime_backend" | "runtime_unavailable" | "active_runtime_unavailable" => {
             "Run 'herdr-mcp doctor' to inspect active runtime ownership and backend configuration.".to_owned()
+        }
+        "terminal_runtime_not_configured" => {
+            "Configure 'runtime.backend' (e.g. 'herdr-core' or 'tui') or register a tmux/rex endpoint, start Herdr, and retry.".to_owned()
         }
         "deadline_exceeded" | "timeout" => {
             "Check target state before retrying; write commands must not be retried blindly.".to_owned()
@@ -4884,25 +4873,6 @@ fn help_overview_json() -> Value {
     })
 }
 
-/// Narrow terminals must not wrap the fixed-column command table: clamp to
-/// `COLUMNS` with an ellipsis (no new output framework or crate).
-fn help_width() -> Option<usize> {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|width| *width >= 40)
-}
-
-fn truncate_help_line(line: &str, width: usize) -> String {
-    if line.chars().count() <= width {
-        return line.to_owned();
-    }
-    let mut chars: Vec<char> = line.chars().collect();
-    chars.truncate(width.saturating_sub(1));
-    chars.push('…');
-    chars.into_iter().collect()
-}
-
 fn render_help_text(payload: &Value) -> String {
     // Per-command help when `data.command` is present.
     if let Some(data) = payload.get("data").and_then(Value::as_object)
@@ -4937,6 +4907,12 @@ fn render_help_text(payload: &Value) -> String {
     out.push_str("Usage: hm [--json] [--on <device>] <command> [options]\n");
     out.push_str("       hm <command> <target> [options]\n\n");
 
+    let usage_width = COMMAND_CATALOG
+        .iter()
+        .map(|spec| spec.usage.chars().count())
+        .max()
+        .unwrap_or(28);
+
     for group in CommandGroupId::ALL {
         out.push_str(group.title());
         out.push('\n');
@@ -4945,7 +4921,12 @@ fn render_help_text(payload: &Value) -> String {
                 CommandStatus::Implemented => "",
                 CommandStatus::Planned => " [planned]",
             };
-            out.push_str(&format!("  {:<28} {}{tag}\n", spec.usage, spec.summary));
+            out.push_str(&format!(
+                "  {:<width$} {}{tag}\n",
+                spec.usage,
+                spec.summary,
+                width = usage_width
+            ));
         }
         out.push('\n');
     }
@@ -4958,18 +4939,7 @@ fn render_help_text(payload: &Value) -> String {
     out.push_str("Planned verbs marked [planned] fail closed with code 'unsupported' (exit 3).\n");
     out.push_str("Service lifecycle, install/uninstall, update apply, Link, credentials, and\n");
     out.push_str("permission setup remain on 'herdr-mcp' (run 'herdr-mcp --help').\n");
-    match help_width() {
-        Some(width) => {
-            let mut clamped = out
-                .lines()
-                .map(|line| truncate_help_line(line, width))
-                .collect::<Vec<_>>()
-                .join("\n");
-            clamped.push('\n');
-            clamped
-        }
-        None => out,
-    }
+    out
 }
 
 fn render_ls_text(payload: &Value) -> String {
@@ -5890,14 +5860,20 @@ fn handle_run(
             ctx,
         );
     }
-    if let Some(resp) = none_backend_terminal_refusal(
-        "run",
-        TERMINAL_RUN_METHOD,
-        Some(CORE_BUILTIN_ALIAS),
-        format,
-        ctx,
-    ) {
-        return resp;
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        let target_alias = endpoint_flag.as_deref().unwrap_or(CORE_BUILTIN_ALIAS);
+        let admission_params = json!({ "backend_instance": target_alias });
+        if let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+            &ctx.terminals,
+            TERMINAL_RUN_METHOD,
+            &admission_params,
+        ) {
+            return project_tool_response("run", Some(target_alias), err, format);
+        }
     }
     if let Some(ep) = endpoint_flag.as_deref()
         && ep != CORE_BUILTIN_ALIAS
@@ -15009,7 +14985,7 @@ for cmd in cmds:
         assert_eq!(label_run.exit_code, exit_code::OK, "{}", label_run.payload);
         let label_target = label_run.payload["target"].as_str().unwrap().to_owned();
         let label_resp = execute_with_context(
-            &args(&["label", &label_target, "release", "--confirm"]),
+            &args(&["label", &label_target, "release"]),
             false,
             &core_ctx,
         );
@@ -15174,11 +15150,11 @@ for cmd in cmds:
         assert_eq!(kill_user.payload["code"], json!("creation_receipt_missing"));
         assert_eq!(kill_user.payload["delivery_state"], json!("not_delivered"));
 
-        // Wired writes reach the same creation-receipt gate once confirmed.
+        // Wired writes reach the same creation-receipt gate (`rm` requires --confirm; `label`/`interrupt` do not).
         for argv in [
             &["rm", "core:t1", "--confirm"][..],
-            &["label", "core:t1", "release", "--confirm"][..],
-            &["interrupt", "core:t1", "--confirm"][..],
+            &["label", "core:t1", "release"][..],
+            &["interrupt", "core:t1"][..],
         ] {
             let resp = execute_with_context(&args(argv), false, &ctx);
             assert_eq!(
@@ -15247,7 +15223,7 @@ for cmd in cmds:
     }
 
     #[test]
-    fn hm_wired_writes_none_mode_and_narrow_help() {
+    fn hm_wired_writes_none_mode_and_help_alignment() {
         use fake_core::EnvVarGuard;
 
         let _env_guard = crate::test_env::lock();
@@ -15260,29 +15236,50 @@ for cmd in cmds:
         std::fs::create_dir_all(&state).unwrap();
         let ctx = HmLocalCoreContext::for_none(Vec::new(), state.clone());
 
-        // Failure path: wired writes refuse before any write when --confirm is absent.
-        for argv in [
-            &["rm", "core:t1"][..],
-            &["label", "core:t1", "release"][..],
-            &["interrupt", "core:t1"][..],
-        ] {
-            let resp = execute_with_context(&args(argv), false, &ctx);
-            assert_eq!(
-                resp.exit_code,
-                exit_code::PERMISSION_OR_UNSUPPORTED,
-                "{argv:?}"
-            );
-            assert_eq!(resp.payload["code"], json!("confirmation_required"));
-            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
-        }
+        // F3 gates: only lifecycle verbs (kill, rm) require --confirm.
+        let rm_unconfirmed = execute_with_context(&args(&["rm", "core:t1"]), false, &ctx);
+        assert_eq!(
+            rm_unconfirmed.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(
+            rm_unconfirmed.payload["code"],
+            json!("confirmation_required")
+        );
 
-        // none backend: terminal verbs that cannot work state the code + hint.
+        let label_confirm_rejected = execute_with_context(
+            &args(&["label", "core:t1", "release", "--confirm"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(label_confirm_rejected.exit_code, exit_code::USAGE);
+        assert_eq!(
+            label_confirm_rejected.payload["code"],
+            json!("invalid_argument")
+        );
+
+        let interrupt_tmux = execute_with_context(&args(&["interrupt", "tmux:%1"]), false, &ctx);
+        assert_eq!(
+            interrupt_tmux.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(interrupt_tmux.payload["code"], json!("unsupported"));
+        assert_eq!(interrupt_tmux.payload["runtime"], json!("hm"));
+        assert!(
+            interrupt_tmux.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'tmux'")
+        );
+
+        // F1 + F5 failure path: core/tui/unselected under none -> exit 5 + concrete next_step.
         for argv in [
             &["get", "core:t1"][..],
             &["read", "core:t1"][..],
             &["run", "--", "echo", "hi"][..],
         ] {
             let resp = execute_with_context(&args(argv), false, &ctx);
+            assert_eq!(resp.exit_code, exit_code::RUNTIME_UNAVAILABLE, "{argv:?}");
             assert_eq!(
                 resp.payload["code"],
                 json!("terminal_runtime_not_configured"),
@@ -15291,19 +15288,70 @@ for cmd in cmds:
             assert_eq!(resp.payload["runtime"], json!("none"));
             assert_eq!(resp.payload["fallback_allowed"], json!(false));
             assert!(
-                resp.payload["message"]
+                resp.payload["next_step"]
                     .as_str()
                     .unwrap_or_default()
-                    .contains("No terminal runtime is configured")
+                    .contains("runtime.backend")
             );
         }
 
-        // Narrow terminal: help table is clamped to COLUMNS with an ellipsis.
+        // F1 main path: registered tmux endpoint remains reachable under backend none.
+        let mut ctx_tmux = HmLocalCoreContext::for_none(Vec::new(), state.clone());
+        ctx_tmux.terminals.tmux.insert(
+            "work".to_owned(),
+            state
+                .join("missing-tmux.sock")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        ctx_tmux.tmux_bin_override = Some(std::env::current_exe().unwrap());
+        for argv in [&["get", "tmux:%1"][..], &["read", "tmux:%1"][..]] {
+            let resp = execute_with_context(&args(argv), false, &ctx_tmux);
+            assert_eq!(resp.payload["runtime"], json!("tmux"), "{argv:?}");
+            assert_ne!(
+                resp.payload["code"],
+                json!("terminal_runtime_not_configured"),
+                "{argv:?}"
+            );
+            #[cfg(unix)]
+            assert_eq!(resp.payload["code"], json!("socket_not_found"), "{argv:?}");
+        }
+
+        // F2 help alignment & no COLUMNS truncation.
         let _cols = EnvVarGuard::set("COLUMNS", "60");
-        let narrow = execute(&args(&["--help"]), true);
-        assert!(narrow.stdout.lines().all(|line| line.chars().count() <= 60));
-        assert!(narrow.stdout.contains('…'));
+        let help = execute(&args(&["--help"]), true);
+        assert!(!help.stdout.contains('…'));
+        assert!(help.stdout.contains("--allow-interrupt"));
+        let usage_width = COMMAND_CATALOG
+            .iter()
+            .map(|spec| spec.usage.chars().count())
+            .max()
+            .unwrap_or(28);
+        let summary_col = 2 + usage_width + 1;
+        for spec in COMMAND_CATALOG {
+            let line = help
+                .stdout
+                .lines()
+                .find(|l| l.starts_with(&format!("  {} ", spec.usage)))
+                .unwrap_or_else(|| panic!("missing help row for {}", spec.name));
+            assert_eq!(
+                line.chars().skip(summary_col).collect::<String>(),
+                format!(
+                    "{}{}",
+                    spec.summary,
+                    match spec.status {
+                        CommandStatus::Implemented => "",
+                        CommandStatus::Planned => " [planned]",
+                    }
+                ),
+                "misaligned summary for {}",
+                spec.name
+            );
+        }
         drop(_cols);
+
+        // F7: dead verb_takes_target entry removed.
+        assert!(!verb_takes_target("keep"));
 
         let _ = std::fs::remove_dir_all(&state);
     }
