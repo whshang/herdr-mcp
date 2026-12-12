@@ -182,9 +182,24 @@ pub(crate) fn sync_after_install_best_effort() {
     if paths.instance.is_named() {
         return;
     }
-    if let Err(error) = sync_from_runtime() {
-        eprintln!("herdr-mcp: local agent Skill refresh skipped: {error}");
+    match sync_from_runtime() {
+        Ok(result) => {
+            if let Some(skills) = result.get("skills").and_then(Value::as_object) {
+                for (name, entry) in skills {
+                    if entry.get("action").and_then(Value::as_str) == Some("removed") {
+                        eprintln!("{}", removal_notice(name));
+                    }
+                }
+            }
+        }
+        Err(error) => eprintln!("herdr-mcp: local agent Skill refresh skipped: {error}"),
     }
+}
+
+fn removal_notice(skill: &str) -> String {
+    format!(
+        "herdr-mcp: removed local agent Skill '{skill}' during refresh; to keep it, add it to agent_skill.targets in config.json (herdr-mcp config path)"
+    )
 }
 
 pub(crate) fn status_line() -> String {
@@ -215,10 +230,11 @@ pub(crate) fn status_json() -> Result<Value, String> {
     let home = user_home_dir()?;
     // A corrupt or unknown selection must fail closed before reporting a state
     // that would invite a sync the runtime cannot honour.
-    let config = configured_agent_skill(&paths.config_file, &paths.instance)?;
+    let full_config = read_config_for_skill(&paths.config_file, &paths.instance)?;
+    let config = full_config.agent_skill.clone();
     // `none` never needs the runtime identity: nothing is installed or verified.
     let expected = if config.is_enabled() {
-        current_source_identity(&paths.config_file, &paths.instance)
+        current_source_identity(&full_config)
     } else {
         Err("agent Skill installation is disabled by agent_skill.targets".to_owned())
     };
@@ -234,13 +250,26 @@ fn status_json_for_home(
     let mut skills = serde_json::Map::new();
     let mut backups = Vec::new();
     let mut selected_current = true;
+    let mut remove_pending = false;
+    let mut install_link_names: Vec<&str> = Vec::new();
+    let mut removal_link_names: Vec<&str> = Vec::new();
 
     for spec in MANAGED_SPECS {
-        let entry = skill_status_json(&managed_root.join(spec.name), spec, config, expected);
-        if config.selects(spec.target)
-            && entry.get("current").and_then(Value::as_bool) != Some(true)
-        {
-            selected_current = false;
+        let (entry, owned_intact) =
+            skill_status_json(&managed_root.join(spec.name), spec, config, expected);
+        let entry_current = entry.get("current").and_then(Value::as_bool) == Some(true);
+        if config.selects(spec.target) {
+            if !entry_current {
+                selected_current = false;
+            }
+            // Match the set sync installs: only an owned, intact directory can
+            // receive a visibility link.
+            if owned_intact {
+                install_link_names.push(spec.name);
+            }
+        } else if entry.get("state").and_then(Value::as_str) == Some("remove_pending") {
+            remove_pending = true;
+            removal_link_names.push(spec.name);
         }
         if let Some(backup) = entry.get("backup_path").and_then(Value::as_str) {
             backups.push(backup.to_owned());
@@ -248,16 +277,24 @@ fn status_json_for_home(
         skills.insert(spec.name.to_owned(), entry);
     }
 
-    let installed_names: Vec<&str> = selected_specs(config)
-        .into_iter()
-        .map(|spec| spec.name)
-        .collect();
-    let (symlinks, preserved_symlinks) = inspect_skill_symlinks(
+    let (mut symlinks, preserved_symlinks) = inspect_skill_symlinks(
         home,
         &managed_root,
-        &installed_names,
+        &install_link_names,
         &DEFAULT_AGENT_SKILL_LINK_DIRS,
     );
+    if !removal_link_names.is_empty() {
+        let (mut pending, _) = inspect_skill_symlinks(
+            home,
+            &managed_root,
+            &removal_link_names,
+            &DEFAULT_AGENT_SKILL_LINK_DIRS,
+        );
+        for entry in &mut pending {
+            entry["remove_pending"] = json!(true);
+        }
+        symlinks.append(&mut pending);
+    }
 
     let primary = skills
         .get(HERDR_MCP_SPEC.name)
@@ -265,11 +302,18 @@ fn status_json_for_home(
         .unwrap_or_else(|| json!({}));
     let mut combined = primary;
     if let Some(object) = combined.as_object_mut() {
-        object.insert("current".to_owned(), json!(selected_current));
+        object.insert(
+            "current".to_owned(),
+            json!(selected_current && !remove_pending),
+        );
         object.insert("enabled".to_owned(), json!(config.is_enabled()));
         object.insert("mode".to_owned(), json!(selection_mode(config)));
         object.insert("targets".to_owned(), json!(config.targets));
-        if !config.is_enabled() {
+        if remove_pending {
+            // A deselected Skill still owned and intact is a real pending
+            // mutation, even when `targets` is empty; doctor must advise sync.
+            object.insert("state".to_owned(), json!("remove_pending"));
+        } else if !config.is_enabled() {
             // Report the disabled selection under one explicit state so status
             // summaries and doctor output never imply a missing installation.
             object.insert("state".to_owned(), json!("disabled"));
@@ -291,7 +335,7 @@ fn skill_status_json(
     spec: SkillSpec,
     config: &AgentSkillConfig,
     expected: &Result<SourceIdentity, String>,
-) -> Value {
+) -> (Value, bool) {
     let selected = config.selects(spec.target);
     let mut entry = json!({
         "ok": true,
@@ -299,8 +343,10 @@ fn skill_status_json(
         "selected": selected,
         "path": target,
     });
+    let inspection = inspect_managed_tree(target, spec);
+    let owned_intact = matches!(&inspection, TreeInspection::OwnedIntact(_));
     if !selected {
-        let (state, current, reason) = match inspect_managed_tree(target, spec) {
+        let (state, current, reason) = match inspection {
             TreeInspection::Absent => ("not_selected", true, None),
             TreeInspection::OwnedIntact(marker) => {
                 entry["installed_source_commit"] = json!(marker.source_commit);
@@ -322,10 +368,10 @@ fn skill_status_json(
         if let Some(reason) = reason {
             entry["reason"] = json!(one_line(&reason));
         }
-        return entry;
+        return (entry, owned_intact);
     }
 
-    let (state, current, reason, marker) = match inspect_managed_tree(target, spec) {
+    let (state, current, reason, marker) = match inspection {
         TreeInspection::Absent => {
             entry["state"] = json!("missing");
             entry["current"] = json!(false);
@@ -343,7 +389,7 @@ fn skill_status_json(
             );
             entry["runtime_identity_error"] =
                 json!(expected.as_ref().err().map(|error| one_line(error)));
-            return entry;
+            return (entry, owned_intact);
         }
         TreeInspection::Unmanaged => (
             "unmanaged_or_corrupt",
@@ -402,7 +448,7 @@ fn skill_status_json(
             entry["backup_path"] = json!(backup);
         }
     }
-    entry
+    (entry, owned_intact)
 }
 
 /// Classify a provably owned, unmodified Skill without conflating content
@@ -421,26 +467,34 @@ fn classify_intact_skill(
     }
 }
 
+fn read_config_for_skill(
+    config_file: &Path,
+    instance: &InstanceId,
+) -> Result<crate::config::Config, String> {
+    // Read-only: a status or sync must never migrate `config.toml` or rewrite
+    // the user's configuration file. Validation inside the parser rejects a
+    // corrupt or unsupported selection before anything is fetched or mutated.
+    Ok(crate::config::Config::read_only_for_instance(config_file, instance)?.0)
+}
+
+#[cfg(test)]
 fn configured_agent_skill(
     config_file: &Path,
     instance: &InstanceId,
 ) -> Result<AgentSkillConfig, String> {
-    // Read-only: a status or sync must never migrate `config.toml` or rewrite
-    // the user's configuration file. Validation inside the parser rejects a
-    // corrupt or unsupported selection before anything is fetched or mutated.
-    let (config, _source) = crate::config::Config::read_only_for_instance(config_file, instance)?;
-    Ok(config.agent_skill)
+    Ok(read_config_for_skill(config_file, instance)?.agent_skill)
 }
 
 fn sync_from_runtime() -> Result<Value, String> {
     let paths = RuntimePaths::discover()?;
-    let config = configured_agent_skill(&paths.config_file, &paths.instance)?;
+    let full_config = read_config_for_skill(&paths.config_file, &paths.instance)?;
+    let config = full_config.agent_skill.clone();
     let home = user_home_dir()?;
     if !config.is_enabled() {
         // `none` reconciles locally: no runtime identity probe, no bundle fetch.
         return sync_disabled_with(&home);
     }
-    let source = current_source_identity(&paths.config_file, &paths.instance)?;
+    let source = current_source_identity(&full_config)?;
     let source_commit = source.source_commit.clone();
     let local_dev_repo = if source.runtime_channel == "dev" {
         crate::dev::local_agent_skill_source_repo(&source_commit)?
@@ -545,14 +599,15 @@ where
         }
         let pruned = prune_unselected_skill(home, &managed_root, spec)?;
         warnings.extend(pruned.warnings.iter().cloned());
-        skills.insert(
-            spec.name.to_owned(),
-            json!({
-                "action": pruned.action,
-                "path": managed_root.join(spec.name),
-                "removed_links": pruned.removed_links,
-            }),
-        );
+        let mut entry = json!({
+            "action": pruned.action,
+            "path": managed_root.join(spec.name),
+            "removed_links": pruned.removed_links,
+        });
+        if let Some(backup) = pruned.backup_path.as_deref() {
+            entry["backup_path"] = json!(backup);
+        }
+        skills.insert(spec.name.to_owned(), entry);
     }
 
     let symlink_outcomes = reconcile_skill_symlinks(
@@ -610,14 +665,15 @@ fn sync_disabled_with(home: &Path) -> Result<Value, String> {
         let pruned = prune_unselected_skill(home, &managed_root, spec)?;
         warnings.extend(pruned.warnings.iter().cloned());
         removed_links.extend(pruned.removed_links.iter().cloned());
-        skills.insert(
-            spec.name.to_owned(),
-            json!({
-                "action": pruned.action,
-                "path": managed_root.join(spec.name),
-                "removed_links": pruned.removed_links,
-            }),
-        );
+        let mut entry = json!({
+            "action": pruned.action,
+            "path": managed_root.join(spec.name),
+            "removed_links": pruned.removed_links,
+        });
+        if let Some(backup) = pruned.backup_path.as_deref() {
+            entry["backup_path"] = json!(backup);
+        }
+        skills.insert(spec.name.to_owned(), entry);
     }
     let mut result = json!({
         "ok": true,
@@ -634,11 +690,7 @@ fn sync_disabled_with(home: &Path) -> Result<Value, String> {
     Ok(result)
 }
 
-fn current_source_identity(
-    config_file: &Path,
-    instance: &InstanceId,
-) -> Result<SourceIdentity, String> {
-    let config = crate::config::Config::read_only_for_instance(config_file, instance)?.0;
+fn current_source_identity(config: &crate::config::Config) -> Result<SourceIdentity, String> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
@@ -975,6 +1027,7 @@ struct PruneOutcome {
     action: &'static str,
     removed_links: Vec<String>,
     warnings: Vec<String>,
+    backup_path: Option<String>,
 }
 
 #[cfg(test)]
@@ -1179,6 +1232,7 @@ fn prune_unselected_skill(
             action: "not_installed",
             removed_links: Vec::new(),
             warnings: Vec::new(),
+            backup_path: None,
         }),
         TreeInspection::Unmanaged => Ok(PruneOutcome {
             action: "preserved_unmanaged",
@@ -1187,46 +1241,101 @@ fn prune_unselected_skill(
                 "kept {} because it is not marked as Herdr-MCP managed",
                 target.display()
             )],
+            backup_path: None,
         }),
-        TreeInspection::OwnedModified { reason, .. } => Ok(PruneOutcome {
+        TreeInspection::OwnedModified { marker, reason } => Ok(PruneOutcome {
             action: "preserved_modified",
             removed_links: Vec::new(),
             warnings: vec![format!(
                 "kept {} because it was modified or extended after install: {reason}",
                 target.display()
             )],
+            backup_path: marker.previous_unmanaged_backup,
         }),
-        TreeInspection::OwnedIntact(_) => {
+        TreeInspection::OwnedIntact(marker) => {
             // Collect the visibility links first, while the managed directory
             // still exists so a link can be proven to resolve to it.
             let owned_links = owned_skill_links(home, managed_root, spec.name);
-            fs::remove_dir_all(&target).map_err(|error| {
+            // Re-prove ownership immediately before deletion, then stage the
+            // directory so no partially removed tree is ever left in place.
+            let rechecked = inspect_managed_tree(&target, spec);
+            if !matches!(&rechecked, TreeInspection::OwnedIntact(now) if now == &marker) {
+                let (action, warning) = match rechecked {
+                    TreeInspection::OwnedModified { reason, .. } => (
+                        "preserved_modified",
+                        format!(
+                            "kept {} because ownership could not be re-verified before removal: {reason}",
+                            target.display()
+                        ),
+                    ),
+                    _ => (
+                        "preserved_unmanaged",
+                        format!(
+                            "kept {} because ownership could not be re-verified before removal",
+                            target.display()
+                        ),
+                    ),
+                };
+                return Ok(PruneOutcome {
+                    action,
+                    removed_links: Vec::new(),
+                    warnings: vec![warning],
+                    backup_path: marker.previous_unmanaged_backup,
+                });
+            }
+            let parent = target
+                .parent()
+                .ok_or_else(|| "agent Skill target has no parent directory".to_owned())?;
+            let staging = parent.join(format!(".{}.prune-{}", spec.name, next_nonce()));
+            if fs::symlink_metadata(&staging).is_ok() {
+                return Err("agent Skill prune staging path collision".to_owned());
+            }
+            fs::rename(&target, &staging).map_err(|error| {
                 format!(
-                    "cannot remove deselected agent Skill {}: {error}",
+                    "cannot stage deselected agent Skill {} for removal: {error}",
                     target.display()
                 )
             })?;
+            if let Err(error) = fs::remove_dir_all(&staging) {
+                if fs::symlink_metadata(&staging).is_ok() && fs::symlink_metadata(&target).is_err()
+                {
+                    let _ = fs::rename(&staging, &target);
+                }
+                return Err(format!(
+                    "cannot remove deselected agent Skill {}: {error}",
+                    target.display()
+                ));
+            }
+
             let mut removed_links = Vec::new();
+            let mut warnings = Vec::new();
             for link in owned_links {
-                match fs::remove_file(&link) {
-                    Ok(()) => removed_links.push(link.display().to_string()),
-                    Err(error) => {
-                        return Ok(PruneOutcome {
-                            action: "removed",
-                            removed_links,
-                            warnings: vec![format!(
-                                "removed {} but could not remove its link {}: {error}",
-                                target.display(),
-                                link.display()
-                            )],
-                        });
-                    }
+                match fs::symlink_metadata(&link) {
+                    Ok(meta) if meta.file_type().is_symlink() => match remove_symlink(&link) {
+                        Ok(()) => removed_links.push(link.display().to_string()),
+                        Err(error) => warnings.push(format!(
+                            "removed {} but could not remove its link {}: {error}",
+                            target.display(),
+                            link.display()
+                        )),
+                    },
+                    Ok(_) => warnings.push(format!(
+                        "removed {} but its link path {} is no longer a symlink; left untouched",
+                        target.display(),
+                        link.display()
+                    )),
+                    Err(error) => warnings.push(format!(
+                        "removed {} but could not inspect its link {}: {error}",
+                        target.display(),
+                        link.display()
+                    )),
                 }
             }
             Ok(PruneOutcome {
                 action: "removed",
                 removed_links,
-                warnings: Vec::new(),
+                warnings,
+                backup_path: marker.previous_unmanaged_backup,
             })
         }
     }
@@ -1236,23 +1345,14 @@ fn owned_skill_links(home: &Path, managed_root: &Path, skill: &str) -> Vec<PathB
     let Some(canonical_target) = fs::canonicalize(managed_root.join(skill)).ok() else {
         return Vec::new();
     };
-    let canonical_managed_root = fs::canonicalize(managed_root).ok();
     let mut links = Vec::new();
-    for rel_dir in DEFAULT_AGENT_SKILL_LINK_DIRS {
-        let dir = home.join(rel_dir);
-        let Ok(dir_meta) = fs::metadata(&dir) else {
-            continue;
-        };
-        if !dir_meta.is_dir() {
-            continue;
-        }
+    for link_dir in agent_link_dirs(home, managed_root, &DEFAULT_AGENT_SKILL_LINK_DIRS) {
         // A directory that resolves to the managed root already exposes the
         // Skill; it holds no per-skill link this runtime created.
-        if canonical_managed_root.is_some() && fs::canonicalize(&dir).ok() == canonical_managed_root
-        {
+        if link_dir.covers_managed_root {
             continue;
         }
-        let link = dir.join(skill);
+        let link = link_dir.dir.join(skill);
         match fs::symlink_metadata(&link) {
             Ok(meta)
                 if meta.file_type().is_symlink()
@@ -1309,8 +1409,9 @@ fn verify_owned_tree(
     spec: SkillSpec,
     marker: &InstalledMarker,
 ) -> Result<(), String> {
-    let manifest_bytes = fs::read(target.join(INSTALLED_MANIFEST))
-        .map_err(|error| format!("installed source manifest is unreadable: {error}"))?;
+    let manifest_bytes =
+        read_bounded_regular_file(&target.join(INSTALLED_MANIFEST), MAX_MANIFEST_BYTES)
+            .map_err(|error| format!("installed source manifest is unreadable: {error}"))?;
     if sha256_bytes(&manifest_bytes) != marker.manifest_sha256 {
         return Err("installed source manifest does not match the ownership marker".to_owned());
     }
@@ -1334,13 +1435,10 @@ fn verify_no_unlisted_entries(target: &Path, manifest: &SkillManifest) -> Result
     allowed_files.insert(INSTALLED_MANIFEST.to_owned());
     let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
     for path in &allowed_files {
-        let mut parent = Path::new(path).parent();
-        while let Some(dir) = parent {
-            if dir.as_os_str().is_empty() {
-                break;
-            }
-            allowed_dirs.insert(normalize_relative_path(dir)?);
-            parent = dir.parent();
+        let mut remainder = path.as_str();
+        while let Some((parent, _)) = remainder.rsplit_once('/') {
+            allowed_dirs.insert(parent.to_owned());
+            remainder = parent;
         }
     }
     walk_installed_tree(target, "", 0, &allowed_files, &allowed_dirs)
@@ -1448,6 +1546,32 @@ fn stage_bundle(
     Ok(())
 }
 
+struct AgentLinkDir {
+    dir: PathBuf,
+    /// The directory itself resolves to the managed root, so it already holds
+    /// every managed Skill and must never be mutated.
+    covers_managed_root: bool,
+}
+
+fn agent_link_dirs(home: &Path, managed_root: &Path, link_dirs: &[&str]) -> Vec<AgentLinkDir> {
+    let canonical_managed_root = fs::canonicalize(managed_root).ok();
+    link_dirs
+        .iter()
+        .filter_map(|rel_dir| {
+            let dir = home.join(rel_dir);
+            if !fs::metadata(&dir).ok()?.is_dir() {
+                return None;
+            }
+            let covers_managed_root = canonical_managed_root.is_some()
+                && fs::canonicalize(&dir).ok() == canonical_managed_root;
+            Some(AgentLinkDir {
+                dir,
+                covers_managed_root,
+            })
+        })
+        .collect()
+}
+
 /// Create a visibility link only where no path exists yet, and leave every
 /// existing path alone. A link that already resolves to the managed Skill needs
 /// no change; a foreign link or a real directory stays untouched because a
@@ -1458,22 +1582,11 @@ fn reconcile_skill_symlinks(
     installed: &[&'static str],
     link_dirs: &[&str],
 ) -> Result<Vec<SymlinkOutcome>, String> {
-    let canonical_managed_root = fs::canonicalize(managed_root).ok();
     let mut outcomes = Vec::new();
-    for rel_dir in link_dirs {
-        let dir = home.join(rel_dir);
-        let Ok(dir_meta) = fs::metadata(&dir) else {
-            // Directory does not exist: never create it.
-            continue;
-        };
-        if !dir_meta.is_dir() {
-            continue;
-        }
-        let canonical_dir = fs::canonicalize(&dir).ok();
-        // If the agent skills directory itself resolves to managed_root
-        // (e.g. ~/.claude/skills -> ~/.agents/skills), every managed skill is
-        // already visible there; never mutate anything inside it.
-        if canonical_managed_root.is_some() && canonical_dir == canonical_managed_root {
+    for link_dir in agent_link_dirs(home, managed_root, link_dirs) {
+        let dir = link_dir.dir;
+        // A dir symlink to managed_root already exposes every managed Skill.
+        if link_dir.covers_managed_root {
             for &skill_name in installed {
                 outcomes.push(SymlinkOutcome {
                     skill: skill_name.to_owned(),
@@ -1537,19 +1650,11 @@ fn inspect_skill_symlinks(
     skill_names: &[&str],
     link_dirs: &[&str],
 ) -> (Vec<Value>, Vec<Value>) {
-    let canonical_managed_root = fs::canonicalize(managed_root).ok();
     let mut managed = Vec::new();
     let mut preserved = Vec::new();
-    for rel_dir in link_dirs {
-        let dir = home.join(rel_dir);
-        let Ok(dir_meta) = fs::metadata(&dir) else {
-            continue;
-        };
-        if !dir_meta.is_dir() {
-            continue;
-        }
-        let canonical_dir = fs::canonicalize(&dir).ok();
-        if canonical_managed_root.is_some() && canonical_dir == canonical_managed_root {
+    for link_dir in agent_link_dirs(home, managed_root, link_dirs) {
+        let dir = link_dir.dir;
+        if link_dir.covers_managed_root {
             let dir_target = fs::read_link(&dir)
                 .ok()
                 .map(|path| path.display().to_string());
@@ -1650,9 +1755,38 @@ fn create_symlink(target: &Path, link: &Path) -> Result<(), String> {
     }
 }
 
+/// Read an ownership/metadata file only when it is a real, bounded regular file.
+/// A symlink or an oversized path must fail closed before any bytes are read.
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("{} is unreadable: {error}", path.display()))?;
+    let file_type = meta.file_type();
+    if !file_type.is_file() || file_type.is_symlink() || meta.len() > max_bytes as u64 {
+        return Err(format!("{} is not a regular bounded file", path.display()));
+    }
+    let bytes =
+        fs::read(path).map_err(|error| format!("{} is unreadable: {error}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{} exceeds the size limit", path.display()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    // `create_symlink` uses `symlink_dir`; RemoveFileW cannot unlink a directory
+    // symlink, so Windows must use RemoveDirectoryW instead.
+    fs::remove_dir(path)
+}
+
+#[cfg(unix)]
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
 fn read_marker(target: &Path) -> Result<InstalledMarker, String> {
     let path = target.join(INSTALLED_MARKER);
-    let bytes = fs::read(&path).map_err(|_| {
+    let bytes = read_bounded_regular_file(&path, MAX_MANIFEST_BYTES).map_err(|_| {
         format!(
             "refusing to replace existing {} because it is not marked as Herdr-MCP managed",
             target.display()
@@ -1703,17 +1837,6 @@ fn user_home_dir() -> Result<PathBuf, String> {
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or_else(|| "cannot determine user home directory for agent Skill".to_owned())
-}
-
-fn normalize_relative_path(path: &Path) -> Result<String, String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            _ => return Err("agent Skill path is not a plain relative path".to_owned()),
-        }
-    }
-    Ok(parts.join("/"))
 }
 
 fn valid_skill_relative_path(value: &str) -> bool {
@@ -2666,6 +2789,188 @@ mod tests {
             configured_agent_skill(&config_file, &InstanceId::default_instance()).unwrap();
         assert!(!disabled.is_enabled());
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removal_notice_names_the_skill_and_its_config_escape_hatch() {
+        let notice = removal_notice("herdr");
+        assert!(notice.contains("'herdr'"));
+        assert!(notice.contains("agent_skill.targets in config.json"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_continues_after_a_failed_link_removal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_dir("prune-link-failure");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let claude = home.join(".claude/skills");
+        let pi = home.join(".pi/agent/skills");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&pi).unwrap();
+        sync_all_with(
+            &home,
+            &both_config(),
+            &source(),
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert!(claude.join("herdr").is_symlink());
+
+        let mut perms = fs::metadata(&claude).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&claude, perms).unwrap();
+        let outcome = prune_unselected_skill(&home, &home.join(".agents/skills"), HERDR_SPEC);
+        let mut perms = fs::metadata(&claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&claude, perms).unwrap();
+        let outcome = outcome.unwrap();
+
+        assert_eq!(outcome.action, "removed");
+        assert!(
+            outcome
+                .removed_links
+                .iter()
+                .any(|link| link == &pi.join("herdr").display().to_string()),
+            "a failed first link must not abandon the remaining owned links: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.warnings.len(),
+            1,
+            "the failed link must be reported"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_rolls_up_deselected_remove_pending_skills() {
+        let root = test_dir("status-remove-pending");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+
+        for config in [default_config(), none_config()] {
+            let status = status_json_for_home(&home, &config, &Ok(src.clone()));
+            assert_eq!(
+                status["current"],
+                json!(false),
+                "remove_pending must not report current: {status}"
+            );
+            assert_eq!(
+                status["state"],
+                json!("remove_pending"),
+                "a pending removal must not be masked as disabled/current: {status}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_ignores_links_for_selected_skills_that_sync_would_skip() {
+        let root = test_dir("status-skipped-links");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let claude = home.join(".claude/skills");
+        fs::create_dir_all(&claude).unwrap();
+        let unmanaged = home.join(".agents/skills/herdr");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("SKILL.md"), b"unmanaged").unwrap();
+
+        let result = sync_all_with(
+            &home,
+            &both_config(),
+            &source(),
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(
+            result["skills"]["herdr"]["action"],
+            json!("skipped_unmanaged")
+        );
+        let status = status_json_for_home(&home, &both_config(), &Ok(source()));
+        let links = status["symlinks"].as_array().unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|entry| entry["skill"] == json!("herdr-mcp"))
+        );
+        assert!(
+            !links.iter().any(|entry| entry["skill"] == json!("herdr")),
+            "sync never links a skipped unmanaged Skill, so status must not report it as missing: {links:?}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_lists_remove_pending_links_and_prune_echoes_inherited_backup() {
+        let root = test_dir("remove-pending-reporting");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+        let claude = home.join(".claude/skills");
+        fs::create_dir_all(&claude).unwrap();
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+
+        let backup = root.join("prior-unmanaged-backup");
+        let marker_path = home.join(".agents/skills/herdr").join(INSTALLED_MARKER);
+        let mut marker: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+        marker["previous_unmanaged_backup"] = json!(backup.display().to_string());
+        fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+
+        let status = status_json_for_home(&home, &default_config(), &Ok(src.clone()));
+        let links = status["symlinks"].as_array().unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|entry| entry["skill"] == json!("herdr") && entry["state"] == json!("linked")),
+            "pre-sync status must list links that removal will delete: {links:?}"
+        );
+        assert_eq!(
+            status["skills"]["herdr"]["backup_path"],
+            json!(backup.display().to_string())
+        );
+
+        let pruned = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(
+            pruned["skills"]["herdr"]["backup_path"],
+            json!(backup.display().to_string())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_ownership_marker_fails_closed_before_reading_it() {
+        let root = test_dir("marker-symlink");
+        let target = root.join(SKILL_NAME);
+        let bundle = bundle(&[("SKILL.md", b"skill")]);
+        install_bundle(&target, &source(), &bundle).unwrap();
+        let marker = target.join(INSTALLED_MARKER);
+        let marker_bytes = fs::read(&marker).unwrap();
+        let outside = root.join("outside-marker.json");
+        fs::write(&outside, &marker_bytes).unwrap();
+        fs::remove_file(&marker).unwrap();
+        create_symlink(&outside, &marker).unwrap();
+
+        assert_eq!(
+            inspect_managed_tree(&target, HERDR_MCP_SPEC),
+            TreeInspection::Unmanaged,
+            "a symlink must never be accepted as the ownership marker"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), marker_bytes);
         let _ = fs::remove_dir_all(root);
     }
 }

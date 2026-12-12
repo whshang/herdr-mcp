@@ -1856,27 +1856,11 @@ fn build_doctor_repair_guide(
                 )
             })
             .count();
-        let has_real_path = symlinks
-            .iter()
-            .any(|entry| entry.get("state").and_then(Value::as_str) == Some("real_path"));
         if drifted_links > 0 {
             let status = if !current {
                 "skill_and_links_drifted"
             } else {
                 "links_drifted"
-            };
-            let consequence = if has_real_path {
-                Some(
-                    language
-                        .text(
-                            "Unmanaged files at agent skill link paths are backed up under `~/.config/herdr-mcp/backups/` before symlinking.",
-                            "链接路径上已有的非托管文件会先备份到 `~/.config/herdr-mcp/backups/` 再创建软链。",
-                            "リンク先にある未管理ファイルは `~/.config/herdr-mcp/backups/` にバックアップしてからシンボリックリンクを作成します。",
-                        )
-                        .to_owned(),
-                )
-            } else {
-                None
             };
             items.push(DoctorRepairItem {
                 id: "agent_skill",
@@ -1895,7 +1879,7 @@ fn build_doctor_repair_guide(
                     }
                 },
                 command: "herdr-mcp agent-skill sync".to_owned(),
-                consequence,
+                consequence: None,
             });
         } else if !current {
             if state == "runtime_unavailable" {

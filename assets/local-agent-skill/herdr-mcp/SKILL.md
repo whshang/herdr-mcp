@@ -111,9 +111,12 @@ Ownership is strict. `herdr-mcp` only replaces or removes a Skill directory whos
 own marker and installed manifest still verify every listed file, with no extra
 file, directory, or symlink. A directory that is unmanaged, edited, or extended is
 kept verbatim and reported (`preserved_unmanaged`, `preserved_modified`,
-`skipped_modified`). Foreign links and real directories at agent link paths are
-kept as they are; the runtime only creates a link where nothing exists yet. Other
-agents' Skills and user files are never touched.
+`skipped_unmanaged`, `skipped_modified`). An unmanaged or modified primary
+`herdr-mcp` makes `sync` fail closed; an unmanaged or modified optional `herdr`
+is skipped without failing the rest of the sync. Foreign links and real
+directories at agent link paths are kept as they are; the runtime only creates a
+link where nothing exists yet. Other agents' Skills and user files are never
+touched.
 
 Deselecting a bundle removes it only when that same proof holds, including the
 links that resolve to it. Use `herdr-mcp agent-skill status` to see the current
