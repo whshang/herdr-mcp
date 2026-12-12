@@ -1514,10 +1514,76 @@ fn owned_entries(manifest: &SkillManifest) -> (BTreeSet<String>, BTreeSet<String
 
 /// Deletes only the entries the install owns, then removes directories
 /// non-recursively, so anything written into the tree after verification
-/// survives. Returns `Ok(false)` when unlisted entries kept `root` in place.
+/// survives. Every entry is reached from a descriptor pinned on `root` without
+/// following symlinks, so a directory swapped for a symlink after verification
+/// can never redirect a deletion outside the tree. Returns `Ok(false)` when
+/// unlisted or replaced entries kept `root` in place.
+#[cfg(unix)]
 fn remove_owned_entries(root: &Path, manifest: &SkillManifest) -> std::io::Result<bool> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+    use std::os::fd::OwnedFd;
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let root_fd = openat(rustix::fs::CWD, root, dir_flags, Mode::empty())?;
+    // Opens the parent of `rel` one component at a time; a component that is
+    // no longer a real directory fails the walk and the entry is skipped.
+    let open_parent = |rel: &str| -> Option<(OwnedFd, String)> {
+        let (parents, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let mut fd = openat(&root_fd, ".", dir_flags, Mode::empty()).ok()?;
+        for component in parents.split('/').filter(|part| !part.is_empty()) {
+            fd = openat(&fd, component, dir_flags, Mode::empty()).ok()?;
+        }
+        Some((fd, name.to_owned()))
+    };
+
     let (files, dirs) = owned_entries(manifest);
     for file in &files {
+        let Some((parent, name)) = open_parent(file) else {
+            continue;
+        };
+        match unlinkat(&parent, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut dirs: Vec<&String> = dirs.iter().collect();
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
+    for dir in dirs {
+        if let Some((parent, name)) = open_parent(dir) {
+            let _ = unlinkat(&parent, name.as_str(), AtFlags::REMOVEDIR);
+        }
+    }
+    drop(root_fd);
+    match fs::remove_dir(root) {
+        Ok(()) => Ok(true),
+        Err(_) if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Windows variant: refuses to delete through any path component that is not
+/// a real directory. Unlike the Unix descriptor walk this is check-then-act;
+/// creating the racing symlink needs symlink privilege on Windows.
+#[cfg(not(unix))]
+fn remove_owned_entries(root: &Path, manifest: &SkillManifest) -> std::io::Result<bool> {
+    let real_dirs_only = |rel: &str| {
+        let mut path = root.to_path_buf();
+        let parents = rel.rsplit_once('/').map_or("", |(parents, _)| parents);
+        std::iter::once("")
+            .chain(parents.split('/').filter(|part| !part.is_empty()))
+            .all(|component| {
+                if !component.is_empty() {
+                    path.push(component);
+                }
+                fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            })
+    };
+    let (files, dirs) = owned_entries(manifest);
+    for file in &files {
+        if !real_dirs_only(file) {
+            continue;
+        }
         match fs::remove_file(root.join(file)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1527,7 +1593,9 @@ fn remove_owned_entries(root: &Path, manifest: &SkillManifest) -> std::io::Resul
     let mut dirs: Vec<&String> = dirs.iter().collect();
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
     for dir in dirs {
-        let _ = fs::remove_dir(root.join(dir));
+        if real_dirs_only(dir) {
+            let _ = fs::remove_dir(root.join(dir));
+        }
     }
     match fs::remove_dir(root) {
         Ok(()) => Ok(true),
@@ -2927,6 +2995,30 @@ mod tests {
         fs::remove_file(root.join("references/late.md")).unwrap();
         assert!(remove_owned_entries(&root, &manifest).unwrap());
         assert!(!root.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn remove_owned_entries_never_follows_a_swapped_directory_symlink() {
+        let root = test_dir("remove-owned-symlink");
+        let outside = test_dir("remove-owned-outside");
+        let manifest = SkillManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            skill: "herdr".to_owned(),
+            files: vec![SkillManifestFile {
+                path: "references/a.md".to_owned(),
+                sha256: String::new(),
+            }],
+        };
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("a.md"), "user").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("references")).unwrap();
+
+        assert!(!remove_owned_entries(&root, &manifest).unwrap());
+        assert_eq!(fs::read_to_string(outside.join("a.md")).unwrap(), "user");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
