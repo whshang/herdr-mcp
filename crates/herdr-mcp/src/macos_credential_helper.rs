@@ -544,26 +544,51 @@ fn call_in(
     run_helper(&helper, &request)
 }
 
-/// SHA-256 of every macOS build whose executable may legitimately stand at the
-/// stable helper path.
+/// SHA-256 of every shipped macOS build whose executable may legitimately stand
+/// at the stable helper path.
 ///
 /// The helper is installed by copying the running runtime executable, so an
-/// installed helper is byte-identical to a shipped release executable. These are
-/// the macOS release executables published by this repository (every release that
-/// carries this helper); each digest is taken from the release `runtime-manifest.json`
-/// and matches the digest GitHub publishes for the same release asset (the newest
-/// entry was additionally verified by downloading the asset and hashing it).
-/// Releases ship an ad-hoc, linker-signed Mach-O without a TeamIdentifier, so a
-/// designated requirement or cdhash adds nothing beyond these bytes themselves.
+/// installed helper is byte-identical to a shipped release executable. Starting
+/// with v0.4.3 a release installs the helper once and then preserves it across
+/// later upgrades (`COMPAT_REVISION` never changed), so a helper first installed
+/// by an older release survives to the current version and must stay allowlisted
+/// here for an unattended update to be able to read credentials.
 ///
-/// A helper built by a checkout or development build is deliberately absent: it is
-/// not a shipped helper build and this mode must then refuse instead of spawning.
+/// The v0.4.3–v1.2.0 entries are the release assets recorded by this repository's
+/// Sigstore attestations (subject `herdr-mcp-<version>-aarch64-apple-darwin` bound
+/// to `refs/tags/<version>` and its commit); the newer entries keep their existing
+/// release-manifest provenance.
+///
+/// v0.4.4–v0.4.7 are deliberately absent: their GitHub releases were deleted and
+/// no verifiable full digest remains in the repository. A helper built by a
+/// checkout or development build is absent as well: it is not a shipped helper
+/// build and this mode must then refuse instead of spawning.
 #[cfg(target_os = "macos")]
-const SHIPPED_HELPER_SHA256: [&str; 7] = [
+const SHIPPED_HELPER_SHA256: [&str; 18] = [
+    // v0.4.3
+    "9d973285cc08504027f112fac1dfab5ba102fbbc7343e965f8e5b4a306a0924e",
+    // v0.4.8
+    "c4674b730b8fd0fde25ffb2b30947673ffecfb012c90d6ab8372376b83de9777",
+    // v0.4.9
+    "5eefe0662768a22a9486a385dbe2a9002bc03d52ea8c1c6842c1fe998fd8f12a",
+    // v1.0.0
+    "5cafe48e50dac56408acc2b9d9535273d68b905609209321b936a36cae3a01ab",
+    // v1.0.1
+    "da357e252c605ccd6632bf1c5cb3823b26344354462c1e5288867bfe9c5690c8",
+    // v1.0.2
+    "cef094becbdbe2d51106379533ff075a170363d7bf57cad030f862c5081a0453",
+    // v1.0.3
+    "4d0e372033f047587203fde64f2f236bc6c183c1d9ed8f7b38a3f1a360480f6d",
+    // v1.0.4
+    "60c1ef7e9f6c7f6a10de680bc7efcd8f0f9096375e090fbf1cecd5e22d7c477f",
     // v1.0.5
     "4aec2f56e015fcae960ba811db9d21e9271e1b958152186964b20f956e1ce45c",
+    // v1.1.0
+    "71a403e1fba888c20253c6a877f80c874f4e42d1a4d822b184d82c9bb626ffef",
     // v1.1.1
     "402904fc2c50caf43af4aa234ddc2cf9598e231ee0cf65f0c22b5eedaf9ab59c",
+    // v1.2.0
+    "f9df5bf01db733d46b7103c01f272f1905c736348253f01b98d32bcc2da8d028",
     // v1.2.1
     "d1e852c867c6f6b15ea2d99bd969b883db0192fc75b1e1f2c77ae487ce68a14f",
     // v1.3.0
@@ -574,6 +599,8 @@ const SHIPPED_HELPER_SHA256: [&str; 7] = [
     "5d6ee9605261768efd37905d851eee34d23ea7e9a5c8ef871f92ad6c35a020bb",
     // v1.4.1
     "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
+    // v1.5.0
+    "d8212a0bd0b2b7c552f8fa1cac7ab4a6c4a1cbf4798c3aaae0900dc2ab9b6c9f",
 ];
 
 /// Why the installed-only read mode could not return a secret.
@@ -1201,5 +1228,30 @@ mod tests {
         assert!(preserve_or_install_from(&dir, &source).is_err());
         assert!(!helper_path(&dir).exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shipped_helper_allowlist_covers_attested_historical_releases() {
+        // Releases that install the stable helper once and preserve it across
+        // upgrades, each digest verified against its Sigstore attestation.
+        for digest in [
+            "9d973285cc08504027f112fac1dfab5ba102fbbc7343e965f8e5b4a306a0924e", // v0.4.3
+            "c4674b730b8fd0fde25ffb2b30947673ffecfb012c90d6ab8372376b83de9777", // v0.4.8
+            "5eefe0662768a22a9486a385dbe2a9002bc03d52ea8c1c6842c1fe998fd8f12a", // v0.4.9
+            "5cafe48e50dac56408acc2b9d9535273d68b905609209321b936a36cae3a01ab", // v1.0.0
+            "da357e252c605ccd6632bf1c5cb3823b26344354462c1e5288867bfe9c5690c8", // v1.0.1
+            "cef094becbdbe2d51106379533ff075a170363d7bf57cad030f862c5081a0453", // v1.0.2
+            "4d0e372033f047587203fde64f2f236bc6c183c1d9ed8f7b38a3f1a360480f6d", // v1.0.3
+            "60c1ef7e9f6c7f6a10de680bc7efcd8f0f9096375e090fbf1cecd5e22d7c477f", // v1.0.4
+            "71a403e1fba888c20253c6a877f80c874f4e42d1a4d822b184d82c9bb626ffef", // v1.1.0
+            "f9df5bf01db733d46b7103c01f272f1905c736348253f01b98d32bcc2da8d028", // v1.2.0
+            "d8212a0bd0b2b7c552f8fa1cac7ab4a6c4a1cbf4798c3aaae0900dc2ab9b6c9f", // v1.5.0
+        ] {
+            assert!(
+                SHIPPED_HELPER_SHA256.contains(&digest),
+                "missing attested release helper digest: {digest}"
+            );
+        }
     }
 }
