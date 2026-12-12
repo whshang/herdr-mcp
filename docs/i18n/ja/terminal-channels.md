@@ -77,6 +77,8 @@
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
+`terminal.list`・`herdr_methods`・`herdr_inspect` の `delivery_state_max` は書き込み動詞のプロトコル上限を示し、現在のエンドポイント利用可否ではありません。現在の利用可否は `capabilities` を確認してください（例：未オプトインの `tmux` 書き込み動詞は `unavailable` を返します）。
+
 ### プロバイダ別の詳細と安全境界
 
 - **組み込み PTY（`pty`、macOS / Linux 限定）**：

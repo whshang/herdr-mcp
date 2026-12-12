@@ -77,6 +77,8 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
+In `terminal.list`, `herdr_methods`, and `herdr_inspect`, `delivery_state_max` reports the protocol upper bound for a write verb, not current endpoint availability—check `capabilities` for live availability (for example, unopted `tmux` write verbs report `unavailable`).
+
 ### Provider details & safety boundaries
 
 - **Built-in PTY (`pty`, macOS/Linux only)**:
