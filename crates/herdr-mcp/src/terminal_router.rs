@@ -301,6 +301,29 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
     },
 ];
 
+/// The one capability state used by every projection: declared support first,
+/// then the endpoint's write opt-in (a tmux write verb without opt-in is
+/// `unavailable`, never `supported`), then endpoint availability.
+fn capability_state(
+    desc: &TerminalVerbDescriptor,
+    kind: TerminalBackendKind,
+    available: bool,
+    write_enabled: bool,
+) -> &'static str {
+    if !desc.is_supported(kind) {
+        "unsupported"
+    } else if kind == TerminalBackendKind::Tmux
+        && matches!(desc.support(kind), VerbSupport::Write(_))
+        && !write_enabled
+    {
+        "unavailable"
+    } else if available {
+        "supported"
+    } else {
+        "unavailable"
+    }
+}
+
 fn provider_capabilities_json(
     kind: TerminalBackendKind,
     available: bool,
@@ -310,24 +333,40 @@ fn provider_capabilities_json(
         .iter()
         .filter(|desc| desc.support(kind) != VerbSupport::Undeclared)
         .map(|desc| {
-            let state = if desc.is_supported(kind) {
-                if kind == TerminalBackendKind::Tmux
-                    && matches!(desc.support(kind), VerbSupport::Write(_))
-                    && !write_enabled
-                {
-                    "unavailable"
-                } else if available {
-                    "supported"
-                } else {
-                    "unavailable"
-                }
-            } else {
-                "unsupported"
-            };
+            let state = capability_state(desc, kind, available, write_enabled);
             (desc.verb.to_owned(), json!(state))
         })
         .collect();
     Value::Object(map)
+}
+
+/// Endpoint-scoped capability projection for a single tmux endpoint
+/// (`terminal.list` `endpoints[]`, `terminal.get`). It keeps the declared tmux
+/// matrix's own key set (`send_keys`/`send_text` stay `unsupported`) but routes
+/// every write verb through `capability_state`, so it can never advertise a
+/// write verb the endpoint's write opt-in refuses.
+fn tmux_endpoint_capabilities_json(write_opt_in: bool) -> Value {
+    let mut capabilities = tmux_terminal::capabilities_json();
+    let Some(map) = capabilities.as_object_mut() else {
+        return capabilities;
+    };
+    for desc in TERMINAL_VERB_DESCRIPTORS {
+        if !matches!(
+            desc.support(TerminalBackendKind::Tmux),
+            VerbSupport::Write(_)
+        ) {
+            continue;
+        }
+        if let Some(state) = map.get_mut(desc.verb) {
+            *state = json!(capability_state(
+                desc,
+                TerminalBackendKind::Tmux,
+                true,
+                write_opt_in
+            ));
+        }
+    }
+    capabilities
 }
 
 fn resolved_tmux_write_alias(
@@ -3529,7 +3568,9 @@ fn handle_get_with_options(
                 obj.insert("previous_endpoint_generation".to_owned(), Value::Null);
                 obj.insert(
                     "capabilities".to_owned(),
-                    tmux_terminal::capabilities_json(),
+                    tmux_endpoint_capabilities_json(
+                        terminals.tmux_write_opt_in.contains(&probe.alias),
+                    ),
                 );
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
@@ -4617,7 +4658,9 @@ fn handle_list_with_builtins_and_options(
                             "endpoint_generation": probe.endpoint_generation,
                             "tmux_version": probe.tmux_version,
                             "pane_count": visible_panes.len(),
-                            "capabilities": tmux_terminal::capabilities_json(),
+                            "capabilities": tmux_endpoint_capabilities_json(
+                                terminals.tmux_write_opt_in.contains(*alias),
+                            ),
                         }));
                         for pane in visible_panes {
                             all_panes.push(pane.to_json(&probe));
@@ -16788,6 +16831,122 @@ mod tests {
         }
 
         drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R16: every projection of one tmux endpoint derives write availability
+    /// from the same write-opt-in fact. `providers[]`/`herdr_inspect` already
+    /// gate on it; `endpoints[]` and `terminal.get` used to re-emit the
+    /// declared matrix verbatim, advertising `run`/`send`/`keys`/`kill`/
+    /// `label`/`put`/`exec` as available on an endpoint that refuses them.
+    #[cfg(unix)]
+    #[test]
+    fn tmux_endpoint_capabilities_follow_write_opt_in() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::write_fake_tmux_script;
+        use std::os::unix::net::UnixListener;
+
+        const WRITE_VERBS: [&str; 7] = ["run", "send", "keys", "kill", "label", "put", "exec"];
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("r16caps");
+        let tmux_sock = root.join("tmux.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tmux_sock);
+        let _listener = UnixListener::bind(&tmux_sock).expect("bind fake tmux socket");
+        let fake_tmux = write_fake_tmux_script(&root, "R16_CAPS_LINE\n");
+        // The read-only entrypoints resolve `tmux` from PATH (no override
+        // parameter), so the fake executable is exposed there for this test.
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::copy(&fake_tmux, bin_dir.join("tmux")).unwrap();
+        let mut paths = vec![bin_dir];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let joined = std::env::join_paths(paths).expect("join PATH entries");
+        let _path_env = RestoreEnvVar::set("PATH", joined);
+
+        let mut terminals = TerminalsConfig::default();
+        terminals
+            .tmux
+            .insert("tm1".to_owned(), tmux_sock.to_string_lossy().into_owned());
+
+        // Opt-in disabled: every projection must report write verbs unavailable.
+        let listed =
+            terminal_readonly_call_with_config(&terminals, TERMINAL_LIST_METHOD, &json!({}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let listed_endpoint = listed["endpoints"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["backend_kind"] == json!("tmux")))
+            .unwrap_or_else(|| panic!("missing tmux endpoint summary: {listed}"));
+        let listed_provider = listed["providers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["kind"] == json!("tmux")))
+            .unwrap_or_else(|| panic!("missing tmux provider row: {listed}"));
+        let got = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_GET_METHOD,
+            &json!({"target": "tmux:%1"}),
+        );
+        assert_eq!(got["ok"], json!(true), "{got}");
+        for verb in WRITE_VERBS {
+            assert_eq!(
+                listed_provider["capabilities"][verb],
+                json!("unavailable"),
+                "list providers[] must not advertise write verb '{verb}' without opt-in: {listed}"
+            );
+            assert_eq!(
+                listed_endpoint["capabilities"][verb],
+                json!("unavailable"),
+                "list endpoints[] must not advertise write verb '{verb}' without opt-in: {listed}"
+            );
+            assert_eq!(
+                got["capabilities"][verb],
+                json!("unavailable"),
+                "terminal.get must not advertise write verb '{verb}' without opt-in: {got}"
+            );
+        }
+        // Read verbs and the closed verbs are unaffected by write opt-in.
+        for projection in [
+            listed_provider["capabilities"].clone(),
+            listed_endpoint["capabilities"].clone(),
+            got["capabilities"].clone(),
+        ] {
+            assert_eq!(projection["read"], json!("supported"), "{projection}");
+            assert_eq!(
+                projection["dispatch_agent"],
+                json!("unsupported"),
+                "{projection}"
+            );
+        }
+
+        // Opt-in enabled: the same projections advertise the write verbs.
+        terminals.tmux_write_opt_in.insert("tm1".to_owned());
+        let opted_list =
+            terminal_readonly_call_with_config(&terminals, TERMINAL_LIST_METHOD, &json!({}));
+        let opted_endpoint = opted_list["endpoints"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["backend_kind"] == json!("tmux")))
+            .unwrap_or_else(|| panic!("missing tmux endpoint summary: {opted_list}"));
+        let opted_get = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_GET_METHOD,
+            &json!({"target": "tmux:%1"}),
+        );
+        assert_eq!(opted_get["ok"], json!(true), "{opted_get}");
+        for verb in WRITE_VERBS {
+            assert_eq!(
+                opted_endpoint["capabilities"][verb],
+                json!("supported"),
+                "opted-in list endpoints[] must advertise '{verb}': {opted_list}"
+            );
+            assert_eq!(
+                opted_get["capabilities"][verb],
+                json!("supported"),
+                "opted-in terminal.get must advertise '{verb}': {opted_get}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
