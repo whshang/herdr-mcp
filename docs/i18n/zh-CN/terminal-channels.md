@@ -49,7 +49,7 @@
 五大终端提供者共用 `herdr_mcp.terminal.*` 命名空间下的同一套路由器：
 
 - **只读动词**：`list`、`get`、`read`、`search`、`wait` 与 `events`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
-- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持），以及 `rm`（`herdr-core` 与 `pty`）；
+- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持）、`rm`（`herdr-core` 与 `pty`）、`put`、`exec`（五大提供者均支持）与 `dispatch_agent`（仅 `herdr-core` 与 `tui`）。当 `put`、`exec` 或 `dispatch_agent` 传入目标选择器（`target`、`terminal_ref`、`backend_instance` 或 `expected_generation`）时，必须在 `herdr_call` 顶层携带稳定的 `client_request_id`（与 `method` 和 `params` 同级，不可嵌套在 `params` 内），缺失时以 `invalid_params` / `not_delivered` 失败关闭；
 - **显式目标前缀**：`core:<address>`、`tui:<w:p>`、`tmux:%<pane>`（或 `tmux:<session>:<window>.<pane>`）、`rex:<session>/<block>` 与 `pty:<id>`；
 - **代际绑定引用**：`core_ref_v1|*`、`tui_ref_v1|*`、`tmux_ref_v1|*`、`rex_ref_v1|*`、`pty_ref_v1|*`，在变更前校验端点身份与代际，避免重启或替换窗格后误写入；
 - **诚实结果等级**：路由结算（`settle_write_outcome`）严格区分 `delivered`（`ok: true`，已确认执行/写回执）、`accepted`（`ok: false`、`code: "delivery_accepted"`、`delivery_state: "accepted"`、`retryable: false`、`fallback_allowed: false`——后端已受理 RPC 但无法证明完成）与 `unknown` / `not_delivered`（`ok: false`，绝不自动重试）。收到 `accepted` 或 `unknown` 时必须先检查实时状态，不可假定完成或盲目重发；

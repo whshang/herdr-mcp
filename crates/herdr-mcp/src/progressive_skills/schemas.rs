@@ -1569,7 +1569,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Deliver bounded file bytes (up to 64 KiB via content_base64 or authorized source_path) into a private per-receipt inbox directory bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Refuses symlink/path substitution (O_NOFOLLOW) and foreign targets without a creation receipt (creation_receipt_missing). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Deliver bounded file bytes (up to 64 KiB via content_base64 or authorized source_path) into a private per-receipt inbox directory bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Requires a stable top-level herdr_call client_request_id (sibling of method/params) when targeting a terminal. Refuses symlink/path substitution (O_NOFOLLOW) and foreign targets without a creation receipt (creation_receipt_missing). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1590,7 +1590,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Execute a bounded non-shell argv array inside the same verified managed_shell=true shell bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Busy or unknown shell state refuses before sending any input; the result always settles accepted — the .started proof is written by the same-UID shell the caller controls and is forgeable, so delivery can never be proven. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Execute a bounded non-shell argv array inside the same verified managed_shell=true shell bound to a runtime-created terminal receipt across Core, TUI, tmux, Rex, or built-in PTY. Requires a stable top-level herdr_call client_request_id (sibling of method/params) when targeting a terminal. Busy or unknown shell state refuses before sending any input; the result always settles accepted — the .started proof is written by the same-UID shell the caller controls and is forgeable, so delivery can never be proven. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1616,7 +1616,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Dispatch a bounded task prompt exclusively to a self-created supported-allowlist agent terminal bound to a durable creation receipt. Open only on Core and TUI, where the backend provides live verifiable agent identity; on PTY, tmux, and Rex the verb is unsupported (agent_identity_unverifiable) because a caller-supplied agent_kind label is not evidence of a real supported agent. Refuses human-approval/blocked states (human_boundary_blocked), missing live agent identity (agent_state_unknown), and foreign/unregistered agents. Delivery grade (delivered with turn/prompt receipt; accepted on ACK-only) is kept strictly separate from task_terminal_state (null). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Dispatch a bounded task prompt exclusively to a self-created supported-allowlist agent terminal bound to a durable creation receipt. Requires a stable top-level herdr_call client_request_id (sibling of method/params) when targeting a terminal. Open only on Core and TUI, where the backend provides live verifiable agent identity; on PTY, tmux, and Rex the verb is unsupported (agent_identity_unverifiable) because a caller-supplied agent_kind label is not evidence of a real supported agent. Refuses human-approval/blocked states (human_boundary_blocked), missing live agent identity (agent_state_unknown), and foreign/unregistered agents. Delivery grade (delivered with turn/prompt receipt; accepted on ACK-only) is kept strictly separate from task_terminal_state (null). Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
@@ -1678,10 +1678,10 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "For built-in PTY, remove only an exited drained receipt-owned runtime entry and bounded in-memory history; never implicitly kills."
                 }
                 TERMINAL_PUT_METHOD => {
-                    "For built-in PTY, deliver bounded file bytes atomically into a private receipt-owned inbox path (creation_receipt_missing on foreign targets)."
+                    "For built-in PTY, deliver bounded file bytes atomically into a private receipt-owned inbox path (creation_receipt_missing on foreign targets). Requires a fresh terminal_ref and top-level client_request_id."
                 }
                 TERMINAL_EXEC_METHOD => {
-                    "For built-in PTY, execute bounded argv inside the same verified managed_shell=true PTY shell."
+                    "For built-in PTY, execute bounded argv inside the same verified managed_shell=true PTY shell. Requires a fresh terminal_ref and top-level client_request_id."
                 }
                 TERMINAL_DISPATCH_AGENT_METHOD => {
                     "For built-in PTY, dispatch_agent is unsupported (agent_identity_unverifiable): the PTY child is arbitrary caller-controlled code and no OS fact proves it is the declared supported agent."

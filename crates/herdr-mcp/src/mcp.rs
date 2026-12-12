@@ -29897,6 +29897,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
+    #[test]
+    fn terminal_put_exec_dispatch_agent_require_top_level_client_request_id_via_public_entry() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "herdr-mcp-par7-client-request-id-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let config_path = temp_root.join("config.json");
+        std::fs::write(&config_path, crate::config::Config::default().render()).unwrap();
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            StateStore::open(temp_root.join("state.sqlite")).unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(state_store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let local_ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-local-loopback"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+
+        let expected_msg = "herdr_mcp.terminal.{put,exec,dispatch_agent} requires a stable top-level 'client_request_id' for request-ledger deduplication";
+        for (idx, (method, params)) in [
+            (
+                crate::progressive_skills::TERMINAL_PUT_METHOD,
+                json!({"target": "tui:w1:p1", "name": "a.txt", "content_base64": "aGk="}),
+            ),
+            (
+                crate::progressive_skills::TERMINAL_EXEC_METHOD,
+                json!({"backend_instance": "tui", "argv": ["/bin/echo", "hi"]}),
+            ),
+            (
+                crate::progressive_skills::TERMINAL_DISPATCH_AGENT_METHOD,
+                json!({"expected_generation": "tuigen_1", "prompt": "hi"}),
+            ),
+            (
+                crate::progressive_skills::TERMINAL_PUT_METHOD,
+                json!({"terminal_ref": "tui_ref_v1|sock|gen|w1:p1", "name": "b.txt", "content_base64": "aGk="}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1160 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {
+                        "method": method,
+                        "params": params,
+                    }
+                }
+            });
+            let response = handle(&request, &local_ctx).unwrap();
+            assert_eq!(response["result"]["isError"], json!(true), "{response}");
+            let body: Value = serde_json::from_str(
+                response["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["ok"], json!(false), "{method}: {body}");
+            assert_eq!(body["code"], json!("invalid_params"), "{method}: {body}");
+            assert_eq!(body["method"], json!(method), "{method}: {body}");
+            assert_eq!(body["retryable"], json!(false), "{method}: {body}");
+            assert_eq!(
+                body["delivery_state"],
+                json!("not_delivered"),
+                "{method}: {body}"
+            );
+            assert_eq!(body["fallback_allowed"], json!(false), "{method}: {body}");
+            assert_eq!(body["message"], json!(expected_msg), "{method}: {body}");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
     /// B6 (#1122) end-to-end acceptance ①–⑤ & ⑦:
     /// On one endpoint containing object B (unlisted, ordered first) and object
     /// A (allowlisted), plus an unlisted tmux endpoint and unlisted TUI:
