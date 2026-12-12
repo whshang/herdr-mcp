@@ -15303,6 +15303,7 @@ for cmd in cmds:
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn hm_wired_writes_none_mode_and_help_alignment() {
         use fake_core::EnvVarGuard;

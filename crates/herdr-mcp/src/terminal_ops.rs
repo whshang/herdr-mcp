@@ -1128,6 +1128,7 @@ fn read_private_proof_file(path: &Path) -> Option<String> {
 /// foreign proof objects are rejected outright. Even a well-formed proof only
 /// carries `accepted` weight: it is written by the same-UID shell the caller
 /// controls and therefore cannot prove delivery.
+#[cfg(unix)]
 fn pid_is_verified_live_shell(raw: &str, job: &StagedExecJob) -> bool {
     let expected_prefix = format!("started:{}:", job.exec_token);
     let trimmed = raw.trim();
