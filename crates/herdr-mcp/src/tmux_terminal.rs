@@ -4482,11 +4482,11 @@ pub(crate) fn handle_put(
     #[cfg(not(unix))]
     {
         let _ = (terminals, tmux_bin, store, deadline);
-        return TmuxError::new(
+        TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]
@@ -4594,11 +4594,11 @@ pub(crate) fn handle_exec(
     #[cfg(not(unix))]
     {
         let _ = (terminals, tmux_bin, store, argv, confirm_timeout, deadline);
-        return TmuxError::new(
+        TmuxError::new(
             "tmux_unsupported_platform",
             "local tmux Unix sockets are only supported on Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]

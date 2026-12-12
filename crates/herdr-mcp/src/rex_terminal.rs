@@ -6007,11 +6007,11 @@ pub(crate) fn handle_put(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_PUT_METHOD);
+        .into_json(TERMINAL_PUT_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(
@@ -6165,11 +6165,11 @@ pub(crate) fn handle_exec(
     #[cfg(not(unix))]
     {
         let _ = (endpoint, object, deadline);
-        return RexWriteError::not_sent(
+        RexWriteError::not_sent(
             "rex_unsupported_platform",
             "local rex Unix sockets are only supported on Unix platforms",
         )
-        .into_json(TERMINAL_EXEC_METHOD);
+        .into_json(TERMINAL_EXEC_METHOD)
     }
     #[cfg(unix)]
     run_rex_write_confined(

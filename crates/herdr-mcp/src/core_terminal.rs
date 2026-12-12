@@ -4550,11 +4550,11 @@ pub(crate) fn handle_routed_put(
     #[cfg(not(unix))]
     {
         let _ = (socket_path, receipt, payload);
-        return CoreError::new(
+        CoreError::new(
             "herdr_core_windows_ipc_unverified",
             "herdr-core terminal.put is fail-closed on non-Unix platforms",
         )
-        .into_json(method);
+        .into_json(method)
     }
 
     #[cfg(unix)]

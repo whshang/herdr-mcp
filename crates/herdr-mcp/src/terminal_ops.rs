@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use crate::fs_security::{denied_home_credential_path, denied_secret_path};
 use crate::runtime_adapter::validate_core_spawn_cwd;
 use crate::state_store::{OperationLedgerInput, StateStore};
@@ -784,7 +786,7 @@ pub(crate) fn default_state_dir() -> Result<PathBuf, PutError> {
     }
     let paths = crate::paths::RuntimePaths::discover()
         .map_err(|err| PutError::not_delivered("state_store_unavailable", err))?;
-    Ok(paths.dev_state_dir.join("candidate"))
+    Ok(paths.default_candidate_state_dir())
 }
 
 fn posix_shell_quote(value: &str) -> String {
