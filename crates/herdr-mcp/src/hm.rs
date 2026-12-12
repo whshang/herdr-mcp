@@ -281,7 +281,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         alias: Some("terminal rm"),
         usage: "rm <target> --confirm",
         summary: "remove a receipt-owned terminal created by hm/herdr-mcp",
-        status: CommandStatus::Planned,
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -289,19 +289,9 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Terminals,
         name: "label",
         alias: Some("terminal label"),
-        usage: "label <target> k=v...",
-        summary: "set labels on a receipt-owned terminal",
-        status: CommandStatus::Planned,
-        mutating: true,
-        allows_on_device: true,
-    },
-    CommandSpec {
-        group: CommandGroupId::Terminals,
-        name: "keep",
-        alias: Some("terminal keep"),
-        usage: "keep <target> [--off]",
-        summary: "toggle recovery on a receipt-owned terminal",
-        status: CommandStatus::Planned,
+        usage: "label <target> <label> --confirm",
+        summary: "set a runtime-managed label on a receipt-owned terminal",
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -330,9 +320,9 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Talk,
         name: "interrupt",
         alias: Some("terminal interrupt"),
-        usage: "interrupt <target>",
-        summary: "send stop key through the keys interrupt gate",
-        status: CommandStatus::Planned,
+        usage: "interrupt <target> --confirm",
+        summary: "send Ctrl+C through the keys interrupt gate",
+        status: CommandStatus::Implemented,
         mutating: true,
         allows_on_device: true,
     },
@@ -1485,7 +1475,7 @@ fn dispatch_verb(
                 "delivery_state": "not_delivered",
                 "retryable": false,
                 "fallback_allowed": false,
-                "message": "'hm terminal' requires a subcommand (run, ls, get, attach, read, search, kill, rm, label, keep, send, keys, interrupt, wait, put, templates)",
+                "message": "'hm terminal' requires a subcommand (run, ls, get, attach, read, search, kill, rm, label, send, keys, interrupt, wait, put, templates)",
                 "next_step": "Run 'hm --help' to see terminal commands.",
             });
             return project_tool_response("terminal", None, raw, format);
@@ -1541,6 +1531,9 @@ fn dispatch_spec(
             "read" => handle_read(rest, on_device, format, ctx),
             "search" => handle_search(rest, on_device, format, ctx),
             "kill" => daily::handle_kill(rest, on_device, format, ctx),
+            "rm" => daily::handle_rm(rest, on_device, format, ctx),
+            "label" => daily::handle_label(rest, on_device, format, ctx),
+            "interrupt" => daily::handle_interrupt(rest, on_device, format, ctx),
             "send" => handle_send(rest, on_device, format, ctx),
             "keys" => handle_keys(rest, on_device, format, ctx),
             "wait" => daily::handle_wait(rest, on_device, format, ctx),
@@ -2242,6 +2235,30 @@ fn is_explicit_terminal_selector(raw: &str) -> bool {
         || is_opaque_ref_prefix(raw)
 }
 
+/// Refuse terminal verbs that cannot work when `runtime.backend=none`, with the
+/// shared explicit code + hint instead of a misleading `endpoint_not_registered`.
+fn none_backend_terminal_refusal(
+    command: &str,
+    method: &str,
+    target: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Option<HmResponse> {
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        return Some(project_tool_response(
+            command,
+            target,
+            runtime_adapter::terminal_runtime_not_configured_error(method),
+            format,
+        ));
+    }
+    None
+}
+
 /// `hm ls [--all] [--limit <n>] [selector]` / `hm terminal ls ...`
 ///
 /// Reuses `terminal_router::terminal_readonly_list_for_cli` (fanning out across
@@ -2772,6 +2789,15 @@ fn handle_get(
         Err(resp) => return resp,
     };
 
+    if let Some(resp) = none_backend_terminal_refusal(
+        "get",
+        CORE_TERMINALS_GET_METHOD,
+        Some(target.raw()),
+        format,
+        ctx,
+    ) {
+        return resp;
+    }
     if let Err(resp) = ensure_local_config_loaded("get", Some(target.raw()), ctx, format) {
         return resp;
     }
@@ -3107,6 +3133,15 @@ fn handle_read(
         Err(resp) => return resp,
     };
 
+    if let Some(resp) = none_backend_terminal_refusal(
+        "read",
+        TERMINAL_READ_METHOD,
+        Some(target.raw()),
+        format,
+        ctx,
+    ) {
+        return resp;
+    }
     if let Err(resp) = ensure_local_config_loaded("read", Some(target.raw()), ctx, format) {
         return resp;
     }
@@ -4849,6 +4884,25 @@ fn help_overview_json() -> Value {
     })
 }
 
+/// Narrow terminals must not wrap the fixed-column command table: clamp to
+/// `COLUMNS` with an ellipsis (no new output framework or crate).
+fn help_width() -> Option<usize> {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|width| *width >= 40)
+}
+
+fn truncate_help_line(line: &str, width: usize) -> String {
+    if line.chars().count() <= width {
+        return line.to_owned();
+    }
+    let mut chars: Vec<char> = line.chars().collect();
+    chars.truncate(width.saturating_sub(1));
+    chars.push('…');
+    chars.into_iter().collect()
+}
+
 fn render_help_text(payload: &Value) -> String {
     // Per-command help when `data.command` is present.
     if let Some(data) = payload.get("data").and_then(Value::as_object)
@@ -4904,7 +4958,18 @@ fn render_help_text(payload: &Value) -> String {
     out.push_str("Planned verbs marked [planned] fail closed with code 'unsupported' (exit 3).\n");
     out.push_str("Service lifecycle, install/uninstall, update apply, Link, credentials, and\n");
     out.push_str("permission setup remain on 'herdr-mcp' (run 'herdr-mcp --help').\n");
-    out
+    match help_width() {
+        Some(width) => {
+            let mut clamped = out
+                .lines()
+                .map(|line| truncate_help_line(line, width))
+                .collect::<Vec<_>>()
+                .join("\n");
+            clamped.push('\n');
+            clamped
+        }
+        None => out,
+    }
 }
 
 fn render_ls_text(payload: &Value) -> String {
@@ -5824,6 +5889,15 @@ fn handle_run(
             format,
             ctx,
         );
+    }
+    if let Some(resp) = none_backend_terminal_refusal(
+        "run",
+        TERMINAL_RUN_METHOD,
+        Some(CORE_BUILTIN_ALIAS),
+        format,
+        ctx,
+    ) {
+        return resp;
     }
     if let Some(ep) = endpoint_flag.as_deref()
         && ep != CORE_BUILTIN_ALIAS
@@ -9567,7 +9641,7 @@ pub(crate) mod tests {
         assert!(unknown.payload["next_step"].as_str().is_some());
 
         // 2. Not-yet-implemented planned verb -> code `unsupported`, exit 3 (piped JSON vs TTY text).
-        let planned_piped = execute(&args(&["rm", "core:t7"]), false);
+        let planned_piped = execute(&args(&["templates"]), false);
         assert_eq!(
             planned_piped.exit_code,
             exit_code::PERMISSION_OR_UNSUPPORTED
@@ -9575,7 +9649,7 @@ pub(crate) mod tests {
         assert_eq!(planned_piped.format, OutputFormat::Json);
         assert_eq!(planned_piped.payload["ok"], json!(false));
         assert_eq!(planned_piped.payload["code"], json!("unsupported"));
-        assert_eq!(planned_piped.payload["target"], json!("core:t7"));
+        assert_eq!(planned_piped.payload["target"], Value::Null);
         assert_eq!(
             planned_piped.payload["delivery_state"],
             json!("not_delivered")
@@ -14918,6 +14992,36 @@ for cmd in cmds:
         );
         assert_eq!(core_server.write.lock().unwrap().recorded_kills.len(), 1);
 
+        // 5. `hm label` sets managed metadata on a fresh receipt-owned terminal.
+        let label_run = execute_with_context(
+            &args(&[
+                "run",
+                "--cwd",
+                repo_canon.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                "true",
+            ]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(label_run.exit_code, exit_code::OK, "{}", label_run.payload);
+        let label_target = label_run.payload["target"].as_str().unwrap().to_owned();
+        let label_resp = execute_with_context(
+            &args(&["label", &label_target, "release", "--confirm"]),
+            false,
+            &core_ctx,
+        );
+        assert_eq!(
+            label_resp.exit_code,
+            exit_code::OK,
+            "{}",
+            label_resp.payload
+        );
+        assert_eq!(label_resp.payload["data"]["label"], json!("release"));
+        assert_eq!(label_resp.payload["runtime"], json!("core"));
+
         drop((fake_http, core_server));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -15070,6 +15174,21 @@ for cmd in cmds:
         assert_eq!(kill_user.payload["code"], json!("creation_receipt_missing"));
         assert_eq!(kill_user.payload["delivery_state"], json!("not_delivered"));
 
+        // Wired writes reach the same creation-receipt gate once confirmed.
+        for argv in [
+            &["rm", "core:t1", "--confirm"][..],
+            &["label", "core:t1", "release", "--confirm"][..],
+            &["interrupt", "core:t1", "--confirm"][..],
+        ] {
+            let resp = execute_with_context(&args(argv), false, &ctx);
+            assert_eq!(
+                resp.payload["code"],
+                json!("creation_receipt_missing"),
+                "{argv:?}"
+            );
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+        }
+
         let kill_remote = execute_with_context(
             &args(&["--on", "peer-box", "kill", "core:t1", "--confirm"]),
             false,
@@ -15079,16 +15198,11 @@ for cmd in cmds:
         assert_eq!(kill_remote.payload["code"], json!("unsupported"));
         assert_eq!(core_server.write.lock().unwrap().recorded_kills.len(), 0);
 
-        // 5. Surface bounds: no rm/label/keep implemented; lifecycle/admin names never in hm.
-        for unimpl in [
-            &["rm", "core:t1"][..],
-            &["label", "core:t1", "k=v"][..],
-            &["keep", "core:t1"][..],
-        ] {
-            let r = execute_with_context(&args(unimpl), false, &ctx);
-            assert_eq!(r.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
-            assert_eq!(r.payload["code"], json!("unsupported"));
-        }
+        // 5. Surface bounds: `keep` has no backend verb and is no longer advertised.
+        let keep = execute_with_context(&args(&["keep", "core:t1"]), false, &ctx);
+        assert_eq!(keep.exit_code, exit_code::USAGE);
+        assert_eq!(keep.payload["code"], json!("unknown_command"));
+        assert!(find_spec("keep").is_none());
         let help = execute(&args(&["--help"]), true);
         let forbidden = [
             (
@@ -15130,6 +15244,68 @@ for cmd in cmds:
 
         drop(core_server);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hm_wired_writes_none_mode_and_narrow_help() {
+        use fake_core::EnvVarGuard;
+
+        let _env_guard = crate::test_env::lock();
+        let _guards = (
+            EnvVarGuard::remove("HERDR_MCP_READONLY"),
+            EnvVarGuard::remove("COLUMNS"),
+        );
+        let state = std::env::temp_dir().join(format!("hm-wired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        let ctx = HmLocalCoreContext::for_none(Vec::new(), state.clone());
+
+        // Failure path: wired writes refuse before any write when --confirm is absent.
+        for argv in [
+            &["rm", "core:t1"][..],
+            &["label", "core:t1", "release"][..],
+            &["interrupt", "core:t1"][..],
+        ] {
+            let resp = execute_with_context(&args(argv), false, &ctx);
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "{argv:?}"
+            );
+            assert_eq!(resp.payload["code"], json!("confirmation_required"));
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+        }
+
+        // none backend: terminal verbs that cannot work state the code + hint.
+        for argv in [
+            &["get", "core:t1"][..],
+            &["read", "core:t1"][..],
+            &["run", "--", "echo", "hi"][..],
+        ] {
+            let resp = execute_with_context(&args(argv), false, &ctx);
+            assert_eq!(
+                resp.payload["code"],
+                json!("terminal_runtime_not_configured"),
+                "{argv:?}"
+            );
+            assert_eq!(resp.payload["runtime"], json!("none"));
+            assert_eq!(resp.payload["fallback_allowed"], json!(false));
+            assert!(
+                resp.payload["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("No terminal runtime is configured")
+            );
+        }
+
+        // Narrow terminal: help table is clamped to COLUMNS with an ellipsis.
+        let _cols = EnvVarGuard::set("COLUMNS", "60");
+        let narrow = execute(&args(&["--help"]), true);
+        assert!(narrow.stdout.lines().all(|line| line.chars().count() <= 60));
+        assert!(narrow.stdout.contains('…'));
+        drop(_cols);
+
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[cfg(unix)]

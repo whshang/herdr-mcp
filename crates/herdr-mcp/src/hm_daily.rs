@@ -11,7 +11,7 @@ use crate::macos_permissions::PermissionState;
 use crate::macos_permissions::{self, PermissionReport};
 use crate::mcp;
 use crate::mcp_http::TAILNET_WAIT_CLAMP_MS;
-use crate::progressive_skills::TERMINAL_KILL_METHOD;
+use crate::progressive_skills::{TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_RM_METHOD};
 use crate::prompt;
 use crate::request_ledger;
 use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
@@ -2469,6 +2469,415 @@ fn run_kill(
         sanitize_context_sockets(raw, ctx),
         fmt,
     ))
+}
+
+/// `hm rm <target> --confirm` — remove a receipt-owned terminal through the
+/// same `terminal.rm` backend path as MCP (core only; tmux/rex have no rm verb).
+pub(super) fn handle_rm(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_rm(rest, on_device, format, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_rm(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str =
+        "Usage: hm rm <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]";
+    let mut s = FlagScanner::new("rm", rest, on_device, USAGE, format);
+    let (mut endpoint_flag, mut expected_gen, mut confirm, mut pos) =
+        (None, None, false, Vec::new());
+    while let Some(arg) = s.cur() {
+        if arg == "--" {
+            pos.extend(rest[s.i + 1..].iter().cloned());
+            break;
+        }
+        if s.bool_flag("--confirm", &mut confirm)? {
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "'--endpoint' requires an endpoint alias",
+        )? {
+            endpoint_flag = Some(parse_endpoint_flag("rm", val, format)?);
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--expected-generation"],
+            expected_gen.is_some(),
+            "'--expected-generation' requires a value",
+        )? {
+            expected_gen = Some(parse_expected_generation_flag("rm", val, format)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!("unknown option '{}' for 'hm rm'", sanitize_for_message(arg)),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+
+    let raw_target = match pos.as_slice() {
+        [t] => t.as_str(),
+        [] => return Err(s.usage_err(on_device, "'hm rm' requires a terminal target")),
+        _ => return Err(s.usage_err(on_device, "too many positional arguments for 'hm rm'")),
+    };
+    let target = match parse_single_target_maybe_remote(
+        "rm",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    )? {
+        SingleTargetDispatch::Local(target) => target,
+        SingleTargetDispatch::Remote(remote) => {
+            return Ok(cross_device_unsupported_response(
+                "rm",
+                &remote.device,
+                Some(&remote.local_target),
+                remote.target_namespace,
+                endpoint_flag.as_deref(),
+                &remote.canonical_target,
+                format,
+            ));
+        }
+    };
+    if !is_core_local_target(&target) {
+        return Ok(local_write_unsupported_response(
+            "rm",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            format,
+        ));
+    }
+    if !confirm {
+        return Ok(err_resp(
+            "rm",
+            Some(target.raw()),
+            "confirmation_required",
+            "core",
+            "'hm rm' is a high-risk write and requires '--confirm'",
+            format,
+        ));
+    }
+
+    check_readonly_for_hm("rm", Some(target.raw()), TERMINAL_RM_METHOD, "core", format)?;
+    core_socket_from_context("rm", Some(target.raw()), ctx, format)?;
+    let mut store = ctx.open_state_store().map_err(|e| {
+        state_store_unavailable_response("rm", Some(target.raw()), "core", &e, format)
+    })?;
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+    if let Some(expected) = expected_gen {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let raw = core_terminal::handle_rm(&ctx.core_config, &mut store, &params, deadline());
+    Ok(project_tool_response(
+        "rm",
+        Some(target.raw()),
+        sanitize_context_sockets(raw, ctx),
+        format,
+    ))
+}
+
+/// `hm label <target> <label> --confirm` — set runtime-managed metadata through
+/// the same `terminal.label` backend path as MCP (core + tmux).
+pub(super) fn handle_label(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_label(rest, on_device, format, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_label(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str = "Usage: hm label <target> <label> --confirm [--endpoint <alias>] [--expected-generation <gen>]";
+    let mut s = FlagScanner::new("label", rest, on_device, USAGE, format);
+    let (mut endpoint_flag, mut expected_gen, mut confirm, mut pos) =
+        (None, None, false, Vec::new());
+    while let Some(arg) = s.cur() {
+        if arg == "--" {
+            pos.extend(rest[s.i + 1..].iter().cloned());
+            break;
+        }
+        if s.bool_flag("--confirm", &mut confirm)? {
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "'--endpoint' requires an endpoint alias",
+        )? {
+            endpoint_flag = Some(parse_endpoint_flag("label", val, format)?);
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--expected-generation"],
+            expected_gen.is_some(),
+            "'--expected-generation' requires a value",
+        )? {
+            expected_gen = Some(parse_expected_generation_flag("label", val, format)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm label'",
+                    sanitize_for_message(arg)
+                ),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+
+    let (raw_target, label) = match pos.as_slice() {
+        [t, label] => (t.as_str(), label.as_str()),
+        [] => {
+            return Err(s.usage_err(
+                on_device,
+                "'hm label' requires a terminal target and a label",
+            ));
+        }
+        [_] => return Err(s.usage_err(on_device, "'hm label' requires a label string")),
+        _ => return Err(s.usage_err(on_device, "too many positional arguments for 'hm label'")),
+    };
+    if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
+        return Err(s.usage_err(
+            on_device,
+            "label must be a 1..=128 byte string without control characters",
+        ));
+    }
+    let target = match parse_single_target_maybe_remote(
+        "label",
+        raw_target,
+        on_device,
+        endpoint_flag.as_deref(),
+        ctx,
+        format,
+    )? {
+        SingleTargetDispatch::Local(target) => target,
+        SingleTargetDispatch::Remote(remote) => {
+            return Ok(cross_device_unsupported_response(
+                "label",
+                &remote.device,
+                Some(&remote.local_target),
+                remote.target_namespace,
+                endpoint_flag.as_deref(),
+                &remote.canonical_target,
+                format,
+            ));
+        }
+    };
+    let runtime_label = if is_core_local_target(&target) {
+        "core"
+    } else if local_target_namespace(&target) == "tmux" {
+        "tmux"
+    } else {
+        return Ok(local_write_unsupported_response(
+            "label",
+            Some(target.raw()),
+            local_target_namespace(&target),
+            format,
+        ));
+    };
+    if !confirm {
+        return Ok(err_resp(
+            "label",
+            Some(target.raw()),
+            "confirmation_required",
+            runtime_label,
+            "'hm label' is a receipt-owned write and requires '--confirm'",
+            format,
+        ));
+    }
+
+    check_readonly_for_hm(
+        "label",
+        Some(target.raw()),
+        TERMINAL_LABEL_METHOD,
+        runtime_label,
+        format,
+    )?;
+    if runtime_label == "core" {
+        core_socket_from_context("label", Some(target.raw()), ctx, format)?;
+        let mut store = ctx.open_state_store().map_err(|e| {
+            state_store_unavailable_response("label", Some(target.raw()), "core", &e, format)
+        })?;
+        let mut params = Map::new();
+        target.insert_into_params(&mut params);
+        params.insert("backend_instance".to_owned(), json!(CORE_BUILTIN_ALIAS));
+        params.insert("label".to_owned(), json!(label));
+        if let Some(expected) = expected_gen {
+            params.insert("expected_generation".to_owned(), json!(expected));
+        }
+        let raw = core_terminal::handle_label(&ctx.core_config, &mut store, &params, deadline());
+        return Ok(project_tool_response(
+            "label",
+            Some(target.raw()),
+            sanitize_context_sockets(raw, ctx),
+            format,
+        ));
+    }
+
+    ensure_local_config_loaded("label", Some(target.raw()), ctx, format)?;
+    let tmux_bin = match ctx.tmux_bin_override.clone() {
+        Some(bin) => bin,
+        None => tmux_terminal::resolve_tmux_binary().map_err(|err| {
+            project_tool_response(
+                "label",
+                Some(target.raw()),
+                err.into_json(TERMINAL_LABEL_METHOD),
+                format,
+            )
+        })?,
+    };
+    let mut store = ctx.open_state_store().map_err(|e| {
+        state_store_unavailable_response("label", Some(target.raw()), "tmux", &e, format)
+    })?;
+    let mut params = Map::new();
+    target.insert_into_params(&mut params);
+    if let Some(ep) = endpoint_flag {
+        params.insert("backend_instance".to_owned(), json!(ep));
+    }
+    params.insert("label".to_owned(), json!(label));
+    if let Some(expected) = expected_gen {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let raw =
+        tmux_terminal::handle_label(&ctx.terminals, &tmux_bin, &mut store, &params, deadline());
+    Ok(project_tool_response(
+        "label",
+        Some(target.raw()),
+        sanitize_context_sockets(raw, ctx),
+        format,
+    ))
+}
+
+/// `hm interrupt <target> --confirm` — explicit interrupt through the existing
+/// `hm keys ctrl+c --allow-interrupt` gate; no new backend verb is introduced.
+pub(super) fn handle_interrupt(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    run_interrupt(rest, on_device, format, ctx).unwrap_or_else(|e| e)
+}
+
+fn run_interrupt(
+    rest: &[String],
+    on_device: Option<&str>,
+    format: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    const USAGE: &str =
+        "Usage: hm interrupt <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]";
+    let mut s = FlagScanner::new("interrupt", rest, on_device, USAGE, format);
+    let (mut endpoint_flag, mut expected_gen, mut confirm, mut pos) =
+        (None, None, false, Vec::new());
+    while let Some(arg) = s.cur() {
+        if arg == "--" {
+            pos.extend(rest[s.i + 1..].iter().cloned());
+            break;
+        }
+        if s.bool_flag("--confirm", &mut confirm)? {
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--endpoint"],
+            endpoint_flag.is_some(),
+            "'--endpoint' requires an endpoint alias",
+        )? {
+            endpoint_flag = Some(parse_endpoint_flag("interrupt", val, format)?);
+            continue;
+        }
+        if let Some(val) = s.value(
+            &["--expected-generation"],
+            expected_gen.is_some(),
+            "'--expected-generation' requires a value",
+        )? {
+            expected_gen = Some(parse_expected_generation_flag("interrupt", val, format)?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm interrupt'",
+                    sanitize_for_message(arg)
+                ),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+
+    let raw_target = match pos.as_slice() {
+        [t] => t.as_str(),
+        [] => return Err(s.usage_err(on_device, "'hm interrupt' requires a terminal target")),
+        _ => {
+            return Err(s.usage_err(
+                on_device,
+                "too many positional arguments for 'hm interrupt'",
+            ));
+        }
+    };
+    if !confirm {
+        return Ok(err_resp(
+            "interrupt",
+            Some(raw_target),
+            "confirmation_required",
+            "core",
+            "'hm interrupt' is a high-risk write and requires '--confirm'",
+            format,
+        ));
+    }
+
+    let mut key_args = vec![
+        raw_target.to_owned(),
+        "ctrl+c".to_owned(),
+        "--allow-interrupt".to_owned(),
+    ];
+    if let Some(ep) = endpoint_flag {
+        key_args.push("--endpoint".to_owned());
+        key_args.push(ep);
+    }
+    if let Some(generation) = expected_gen {
+        key_args.push("--expected-generation".to_owned());
+        key_args.push(generation);
+    }
+    let mut resp = super::handle_keys(&key_args, on_device, format, ctx);
+    if resp.payload.get("command").and_then(Value::as_str) == Some("keys") {
+        resp.payload["command"] = json!("interrupt");
+        let (stdout, stderr) = super::render_payload(&resp.payload, format);
+        resp.stdout = stdout;
+        resp.stderr = stderr;
+    }
+    Ok(resp)
+}
+
+fn deadline() -> Instant {
+    Instant::now() + TERMINAL_OVERALL_DEADLINE
 }
 
 fn render_file_mutation_text(kind: &str, metric: &str, payload: &Value) -> String {
