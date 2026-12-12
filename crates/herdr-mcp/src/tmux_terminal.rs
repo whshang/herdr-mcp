@@ -248,9 +248,13 @@ impl ReadSource {
     }
 }
 
-/// Unified per-endpoint capability matrix for tmux (B7: `run`/`send`/`keys`/`kill`
+/// Declared per-endpoint capability matrix for tmux (B7: `run`/`send`/`keys`/`kill`
 /// on runtime-created panes verified by durable creation receipts; raw `send_keys`,
-/// `send_text`, and `exec` remain unsupported).
+/// `send_text`, and `exec` remain unsupported). This is the endpoint surface with
+/// write opt-in assumed; every projection that knows the endpoint's write opt-in
+/// state must gate the write verbs through it (`terminal.list` `endpoints[]`,
+/// `terminal.get`, `providers[]`, `herdr_inspect`) instead of re-emitting this
+/// matrix verbatim.
 pub(crate) fn capabilities_json() -> Value {
     json!({
         "list": "supported",
