@@ -16,7 +16,6 @@ use crate::prompt;
 use crate::request_ledger;
 use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
 use crate::snapshot;
-use crate::state_store::MutationLeaseEnforcementVerdict;
 use crate::status;
 use crate::worker;
 use std::io::Read;
@@ -272,33 +271,7 @@ fn read_write_stdin(ctx: &HmLocalCoreContext) -> Result<String, (&'static str, S
 
 /// Enforce single-writer root mutation leases (`lane_key == "*"`), failing closed.
 fn check_root_lease(store: &StateStore, path: &str) -> Option<Value> {
-    let now = hm_unix_now_ms();
-    let active = match store.list_active_mutation_leases(None, Some("*"), now) {
-        Ok(roots) => roots,
-        Err(_) => {
-            return Some(mcp::format_mutation_lease_conflict(
-                "lease_store_unavailable",
-                None,
-            ));
-        }
-    };
-    if active.is_empty() {
-        return None;
-    }
-    match store.check_root_mutation_lease_for_path(path, None, None, None, false, now) {
-        Ok(MutationLeaseEnforcementVerdict::Allowed { .. }) => None,
-        Ok(MutationLeaseEnforcementVerdict::Conflict {
-            reason,
-            active_lease,
-        }) => Some(mcp::format_mutation_lease_conflict(
-            reason,
-            Some(&active_lease),
-        )),
-        Err(_) => Some(mcp::format_mutation_lease_conflict(
-            "lease_target_path_invalid",
-            active.first(),
-        )),
-    }
+    mcp::check_root_mutation_leases_for_candidates(store, &[path], hm_unix_now_ms())
 }
 
 fn is_none_backend(ctx: &HmLocalCoreContext) -> bool {
@@ -338,100 +311,12 @@ pub(super) fn check_root_lease_for_none_exec(
     cwd: Option<&str>,
     topology: &projects::ProjectTopology,
 ) -> Option<Value> {
-    let now = hm_unix_now_ms();
-    let active = match store.list_active_mutation_leases(None, Some("*"), now) {
-        Ok(roots) => roots,
-        Err(_) => {
-            return Some(mcp::format_mutation_lease_conflict(
-                "lease_store_unavailable",
-                None,
-            ));
-        }
-    };
-    if active.is_empty() {
-        return None;
-    }
     let single_root = (topology.projects.len() == 1)
         .then(|| topology.projects.keys().next())
         .flatten()
         .map(|p| p.to_string_lossy().into_owned());
-    let Some(candidate) = cwd.or(single_root.as_deref()) else {
-        return Some(mcp::format_mutation_lease_conflict(
-            "lease_target_path_invalid",
-            active.first(),
-        ));
-    };
-    check_root_lease(store, candidate)
-}
-
-fn canonicalize_none_path_arg<'a>(
-    arguments: &'a Value,
-    topology: &projects::ProjectTopology,
-    allow_missing_leaf: bool,
-) -> std::borrow::Cow<'a, Value> {
-    let Some(raw) = arguments.get("path").and_then(Value::as_str) else {
-        return std::borrow::Cow::Borrowed(arguments);
-    };
-    let path = std::path::Path::new(raw);
-    if !path.is_absolute()
-        || fs_security::denied_secret_path(path)
-        || crate::macos_permissions::runtime_must_not_probe(path)
-    {
-        return std::borrow::Cow::Borrowed(arguments);
-    }
-    if topology
-        .projects
-        .keys()
-        .any(|root| fs_security::path_within(root, path))
-    {
-        return std::borrow::Cow::Borrowed(arguments);
-    }
-    let canonical = match std::fs::canonicalize(path) {
-        Ok(real) => real,
-        Err(_) if allow_missing_leaf => {
-            let Some(parent) = path.parent() else {
-                return std::borrow::Cow::Borrowed(arguments);
-            };
-            if crate::macos_permissions::runtime_must_not_probe(parent) {
-                return std::borrow::Cow::Borrowed(arguments);
-            }
-            let Ok(parent_real) = std::fs::canonicalize(parent) else {
-                return std::borrow::Cow::Borrowed(arguments);
-            };
-            let Some(name) = path.file_name() else {
-                return std::borrow::Cow::Borrowed(arguments);
-            };
-            parent_real.join(name)
-        }
-        Err(_) => return std::borrow::Cow::Borrowed(arguments),
-    };
-    if crate::macos_permissions::runtime_must_not_probe(&canonical) {
-        return std::borrow::Cow::Borrowed(arguments);
-    }
-    let mut updated = arguments.clone();
-    if let Some(object) = updated.as_object_mut() {
-        object.insert(
-            "path".to_owned(),
-            Value::String(canonical.to_string_lossy().into_owned()),
-        );
-    }
-    std::borrow::Cow::Owned(updated)
-}
-
-fn route_none_fs(op: &str, topology: &projects::ProjectTopology, arguments: &Value) -> Value {
-    if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
-        return refusal;
-    }
-    let normalized = canonicalize_none_path_arg(arguments, topology, op == "fs_write");
-    let args = normalized.as_ref();
-    let empty_snapshot = json!({});
-    let value = match op {
-        "fs_read" => crate::fs_tools::read_with_topology(topology, args),
-        "fs_write" => crate::fs_mutation::write_with_topology(&empty_snapshot, topology, args),
-        "fs_edit" => crate::fs_mutation::edit_with_topology(&empty_snapshot, topology, args),
-        _ => json!({"ok": false, "code": "unknown_operation", "op": op}),
-    };
-    crate::macos_permissions::map_fs_git_result(value)
+    let candidates: Vec<&str> = cwd.or(single_root.as_deref()).into_iter().collect();
+    mcp::check_root_mutation_leases_for_candidates(store, &candidates, hm_unix_now_ms())
 }
 
 /// Acquire a fresh topology snapshot for the selected backend (no Core<->TUI fallback).
@@ -567,7 +452,7 @@ fn run_durable_fs_mutation(
         conflict
     } else if is_none_backend(ctx) {
         match derive_none_topology(cmd, Some(path), tool_name, ctx, fmt) {
-            Ok(topology) => route_none_fs(op, &topology, &tool_args),
+            Ok(topology) => mcp::route_fs_git_with_topology(op, &topology, &tool_args),
             Err(resp) => {
                 if let Some((ids, _)) = &reservation {
                     let code = resp
@@ -732,7 +617,7 @@ fn run_file_read(
     let (mut raw, backend) = if is_none_backend(ctx) {
         let topology = derive_none_topology("file read", Some(&path), "herdr_fs_read", ctx, fmt)?;
         (
-            route_none_fs("fs_read", &topology, &Value::Object(args)),
+            mcp::route_fs_git_with_topology("fs_read", &topology, &Value::Object(args)),
             "none",
         )
     } else {

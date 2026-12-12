@@ -4874,12 +4874,34 @@ fn check_mutating_tool_root_lease_with_snapshot(
             active_roots.first(),
         ));
     };
-    for path in &candidate_paths {
-        match store.check_root_mutation_lease_for_path(
-            path,
+    check_root_mutation_lease_paths_with_credentials(
+        &store,
+        &active_roots,
+        candidate_paths.iter().map(String::as_str),
+        (
             holder_opt.as_deref(),
             epoch_opt,
             token_opt.as_deref(),
+            session_bound,
+        ),
+        now_ms,
+    )
+}
+
+fn check_root_mutation_lease_paths_with_credentials<'a>(
+    store: &StateStore,
+    active_roots: &[crate::state_store::MutationLeaseRecord],
+    candidate_paths: impl IntoIterator<Item = &'a str>,
+    credentials: (Option<&str>, Option<i64>, Option<&str>, bool),
+    now_ms: i64,
+) -> Option<Value> {
+    let (holder_opt, epoch_opt, token_opt, session_bound) = credentials;
+    for path in candidate_paths {
+        match store.check_root_mutation_lease_for_path(
+            path,
+            holder_opt,
+            epoch_opt,
+            token_opt,
             session_bound,
             now_ms,
         ) {
@@ -4899,6 +4921,38 @@ fn check_mutating_tool_root_lease_with_snapshot(
         }
     }
     None
+}
+
+pub(crate) fn check_root_mutation_leases_for_candidates(
+    store: &StateStore,
+    candidate_paths: &[&str],
+    now_ms: i64,
+) -> Option<Value> {
+    let active_roots = match store.list_active_mutation_leases(None, Some("*"), now_ms) {
+        Ok(roots) => roots,
+        Err(_) => {
+            return Some(format_mutation_lease_conflict(
+                "lease_store_unavailable",
+                None,
+            ));
+        }
+    };
+    if active_roots.is_empty() {
+        return None;
+    }
+    if candidate_paths.is_empty() {
+        return Some(format_mutation_lease_conflict(
+            "lease_target_path_invalid",
+            active_roots.first(),
+        ));
+    }
+    check_root_mutation_lease_paths_with_credentials(
+        store,
+        &active_roots,
+        candidate_paths.iter().copied(),
+        (None, None, None, false),
+        now_ms,
+    )
 }
 
 /// Build the commit fence handed to `text_transfer::write_fenced`.
@@ -16310,7 +16364,7 @@ fn none_topology_for_context(
     .map_err(invalid_roots)
 }
 
-fn canonicalize_none_request_arg<'a>(
+pub(crate) fn canonicalize_none_request_arg<'a>(
     arguments: &'a Value,
     field: &str,
     topology: &crate::projects::ProjectTopology,
@@ -16365,7 +16419,7 @@ fn canonicalize_none_request_arg<'a>(
     std::borrow::Cow::Owned(updated)
 }
 
-fn route_fs_git_with_topology(
+pub(crate) fn route_fs_git_with_topology(
     op: &str,
     topology: &crate::projects::ProjectTopology,
     arguments: &Value,
