@@ -86,18 +86,36 @@ static TERMINAL_WAIT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg_attr(not(unix), allow(dead_code))]
 const REX_FANOUT_MAX_THREADS: usize = 8;
 
+/// Namespace-level capability summary for `terminal_write_refusal` and
+/// empty-endpoint `terminal.list` responses. Derived from
+/// `TERMINAL_VERB_DESCRIPTORS` through `capability_state`: a verb is
+/// `"supported"` if any backend supports it, otherwise `"unsupported"`.
+/// Legacy non-verb keys `send_keys` and `send_text` are kept as
+/// `"unsupported"` for backward key-set compatibility.
 fn capabilities_json() -> Value {
-    json!({
-        "list": "supported",
-        "get": "supported",
-        "read": "supported",
-        "search": "supported",
-        "send_keys": "unsupported",
-        "send_text": "unsupported",
-        "run": "unsupported",
-        "exec": "supported",
-        "dispatch_agent": "supported",
-    })
+    const ALL_BACKENDS: [TerminalBackendKind; 5] = [
+        TerminalBackendKind::Core,
+        TerminalBackendKind::Tui,
+        TerminalBackendKind::Tmux,
+        TerminalBackendKind::Rex,
+        TerminalBackendKind::Pty,
+    ];
+    let mut map = Map::new();
+    for desc in TERMINAL_VERB_DESCRIPTORS {
+        let supported = ALL_BACKENDS.iter().any(|&kind| {
+            let available = kind != TerminalBackendKind::Pty || pty_terminal::SUPPORTED;
+            capability_state(desc, kind, available, true) == "supported"
+        });
+        let state = if supported {
+            "supported"
+        } else {
+            "unsupported"
+        };
+        map.insert(desc.verb.to_owned(), json!(state));
+    }
+    map.insert("send_keys".to_owned(), json!("unsupported"));
+    map.insert("send_text".to_owned(), json!("unsupported"));
+    Value::Object(map)
 }
 
 fn provider_kind_str(kind: TerminalBackendKind) -> &'static str {
@@ -3057,6 +3075,15 @@ fn now_epoch_ms_i64() -> i64 {
         .as_millis() as i64
 }
 
+fn write_verbs_summary(kind: TerminalBackendKind) -> String {
+    let verbs: Vec<&'static str> = TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .filter(|desc| matches!(desc.support(kind), VerbSupport::Write(_)))
+        .map(|desc| desc.verb)
+        .collect();
+    format!("terminal.{}", verbs.join("/"))
+}
+
 /// Explicit refusal for write-shaped and unknown verbs in the terminal
 /// namespace. Never routed, never partial: the operation is refused in full
 /// before any backend interaction.
@@ -3068,6 +3095,11 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         .filter(|c| !c.is_control())
         .take(96)
         .collect();
+    let core_verbs = write_verbs_summary(TerminalBackendKind::Core);
+    let tui_verbs = write_verbs_summary(TerminalBackendKind::Tui);
+    let rex_verbs = write_verbs_summary(TerminalBackendKind::Rex);
+    let tmux_verbs = write_verbs_summary(TerminalBackendKind::Tmux);
+    let pty_verbs = write_verbs_summary(TerminalBackendKind::Pty);
     json!({
         "ok": false,
         "code": "write_refused",
@@ -3076,7 +3108,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill/rm/label/put/exec/dispatch_agent), Herdr TUI panes (terminal.run/send/keys/kill/put/exec/dispatch_agent), Rex blocks (terminal.run/send/keys/kill/label/put/exec/dispatch_agent), tmux panes (terminal.run/send/keys/kill/label/put/exec/dispatch_agent), and built-in PTY terminals (terminal.run/send/keys/kill/label/rm/put/exec/dispatch_agent) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals ({core_verbs}), Herdr TUI panes ({tui_verbs}), Rex blocks ({rex_verbs}), tmux panes ({tmux_verbs}), and built-in PTY terminals ({pty_verbs}) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -3481,6 +3513,10 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
+                obj.insert(
+                    "capabilities".to_owned(),
+                    provider_capabilities_json(TerminalBackendKind::Core, true, true),
+                );
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -3534,6 +3570,10 @@ fn handle_get_with_options(
                 obj.insert(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
+                );
+                obj.insert(
+                    "capabilities".to_owned(),
+                    provider_capabilities_json(TerminalBackendKind::Tui, true, true),
                 );
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
@@ -3605,10 +3645,16 @@ fn handle_get_with_options(
                 budget,
                 access.explicit_objects_for(&resolved_alias).cloned(),
             );
-            if projected.get("ok") == Some(&json!(true))
-                && let Err(err) = project_managed_label(method, &mut projected)
-            {
-                return err;
+            if projected.get("ok") == Some(&json!(true)) {
+                if let Some(obj) = projected.as_object_mut() {
+                    obj.insert(
+                        "capabilities".to_owned(),
+                        provider_capabilities_json(TerminalBackendKind::Rex, true, true),
+                    );
+                }
+                if let Err(err) = project_managed_label(method, &mut projected) {
+                    return err;
+                }
             }
             projected
         }
@@ -3641,7 +3687,18 @@ fn pty_get(method: &str, params: &Value) -> Value {
         return err.into_json(method);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return pty_terminal::get(method, object);
+    {
+        let mut projected = pty_terminal::get(method, object);
+        if projected.get("ok") == Some(&json!(true))
+            && let Some(obj) = projected.as_object_mut()
+        {
+            obj.insert(
+                "capabilities".to_owned(),
+                provider_capabilities_json(TerminalBackendKind::Pty, true, true),
+            );
+        }
+        projected
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     router_error_json(
         method,
@@ -14773,6 +14830,24 @@ mod tests {
                 None,
             );
             assert_eq!(got["ok"], json!(true), "{target}: {got}");
+            match idx {
+                0 => assert_eq!(
+                    got["capabilities"],
+                    provider_capabilities_json(TerminalBackendKind::Core, true, true),
+                    "{target}: {got}"
+                ),
+                1 => assert_eq!(
+                    got["capabilities"],
+                    provider_capabilities_json(TerminalBackendKind::Tui, true, true),
+                    "{target}: {got}"
+                ),
+                3 => assert_eq!(
+                    got["capabilities"],
+                    provider_capabilities_json(TerminalBackendKind::Rex, true, true),
+                    "{target}: {got}"
+                ),
+                _ => {}
+            }
             assert_eq!(got["fallback_allowed"], json!(false), "{target}: {got}");
             assert_eq!(got["terminal_ref"], entry["terminal_ref"], "{target}");
             let expected_obj_gen = entry
@@ -20453,6 +20528,23 @@ mod tests {
             "{core_row}"
         );
 
+        {
+            let _ro = crate::test_env::readonly(true);
+            let ro_resp = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_DISPATCH_AGENT_METHOD,
+                &json!({"terminal_ref": core_ref, "prompt": "NEVER_READONLY"}),
+            );
+            assert_eq!(ro_resp["ok"], json!(false), "{ro_resp}");
+            assert_eq!(ro_resp["code"], json!("readonly_mode"), "{ro_resp}");
+            assert_eq!(
+                ro_resp["delivery_state"],
+                json!("not_delivered"),
+                "{ro_resp}"
+            );
+            assert_eq!(fake.send_rpc_count(), 0);
+        }
+
         drop(fake);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -21039,5 +21131,137 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r16_caps2_namespace_capabilities_refusal_and_pty_get() {
+        // Item 1 (main path): empty-endpoint `terminal.list` projects top-level
+        // capabilities derived from TERMINAL_VERB_DESCRIPTORS.
+        let listed = terminal_readonly_list_for_cli(
+            &TerminalsConfig::default(),
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            &json!({}),
+            None,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            None,
+        );
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let expected_caps = json!({
+            "list": "supported",
+            "read": "supported",
+            "search": "supported",
+            "run": "supported",
+            "send": "supported",
+            "keys": "supported",
+            "kill": "supported",
+            "wait": "supported",
+            "events": "supported",
+            "label": "supported",
+            "rm": "supported",
+            "get": "supported",
+            "put": "supported",
+            "exec": "supported",
+            "dispatch_agent": "supported",
+            "send_keys": "unsupported",
+            "send_text": "unsupported",
+        });
+        assert_eq!(listed["capabilities"], expected_caps, "{listed}");
+
+        // Item 1 (failure path) & Item 2: `terminal_write_refusal` projects the
+        // exact same capabilities and matches descriptor write verbs per backend.
+        let refusal = terminal_write_refusal("herdr_mcp.terminal.write");
+        assert_eq!(refusal["ok"], json!(false), "{refusal}");
+        assert_eq!(refusal["code"], json!("write_refused"), "{refusal}");
+        assert_eq!(refusal["capabilities"], expected_caps, "{refusal}");
+        let msg = refusal["message"].as_str().expect("refusal message");
+        for expected_clause in [
+            "Core terminals (terminal.run/send/keys/kill/label/rm/put/exec)",
+            "Herdr TUI panes (terminal.run/send/keys/kill/put/exec/dispatch_agent)",
+            "Rex blocks (terminal.run/send/keys/kill/label/put/exec)",
+            "tmux panes (terminal.run/send/keys/kill/label/put/exec)",
+            "built-in PTY terminals (terminal.run/send/keys/kill/label/rm/put/exec)",
+        ] {
+            assert!(
+                msg.contains(expected_clause),
+                "missing '{expected_clause}' in refusal message: {msg}"
+            );
+        }
+
+        // Item 4 (PTY `terminal.get` main + failure path).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let _env_guard = crate::test_env::lock();
+            let root = crate::hm::tests::fake_core::temp_socket_dir("r16c2pty");
+            let state_dir = root.join("state");
+            let work_dir = root.join("work");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::create_dir_all(&work_dir).unwrap();
+            let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+            let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+            let config_path = root.join("config.json");
+            std::fs::write(&config_path, Config::default().render()).unwrap();
+            let admitted = AdmittedBackendConfig::from_parts(
+                config_path,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides::default(),
+            );
+
+            let created = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RUN_METHOD,
+                &json!({
+                    "backend_instance": "pty",
+                    "argv": ["/bin/sh", "-c", "sleep 30"],
+                    "cwd": work_dir.to_string_lossy(),
+                }),
+            );
+            assert_eq!(created["ok"], json!(true), "{created}");
+            let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+            let expected_pty_caps =
+                provider_capabilities_json(TerminalBackendKind::Pty, true, true);
+            let got_ns = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_GET_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(got_ns["ok"], json!(true), "{got_ns}");
+            assert_eq!(got_ns["capabilities"], expected_pty_caps, "{got_ns}");
+
+            let got_ro = terminal_readonly_call_with_config(
+                &TerminalsConfig::default(),
+                TERMINAL_GET_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(got_ro["ok"], json!(true), "{got_ro}");
+            assert_eq!(got_ro["capabilities"], expected_pty_caps, "{got_ro}");
+
+            let got_missing = terminal_readonly_call_with_config(
+                &TerminalsConfig::default(),
+                TERMINAL_GET_METHOD,
+                &json!({"target": "pty:nonexistent"}),
+            );
+            assert_eq!(got_missing["ok"], json!(false), "{got_missing}");
+            assert!(
+                got_missing.get("capabilities").is_none(),
+                "failed pty get must not project capabilities: {got_missing}"
+            );
+
+            let killed = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_KILL_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(killed["ok"], json!(true), "{killed}");
+            let removed = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RM_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(removed["ok"], json!(true), "{removed}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

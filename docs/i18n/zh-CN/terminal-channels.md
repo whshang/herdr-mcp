@@ -77,6 +77,8 @@
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
+在 `terminal.list`、`herdr_methods` 与 `herdr_inspect` 中，`delivery_state_max` 表示写动词的协议上限，而非当前端点可用性；实时可用性请查看 `capabilities`（例如未 opt-in 的 `tmux` 写动词会报 `unavailable`）。
+
 ### 各提供者边界与行为细节
 
 - **内置 PTY（`pty`，仅限 macOS / Linux）**：

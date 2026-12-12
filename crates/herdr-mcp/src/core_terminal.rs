@@ -2962,7 +2962,8 @@ pub(crate) fn handle_run(
 /// `herdr_mcp.terminal.dispatch_agent` is closed on `herdr-core`: `herdr-core`
 /// provides no authoritative live agent identity, and neither a caller-supplied
 /// `agent_kind` label nor process/template/OSC 7501 `status.app` metadata proves
-/// that a live terminal runs a supported agent. Refuses with
+/// that a live terminal runs a supported agent. After cross-machine validation
+/// and `HERDR_MCP_READONLY` (`readonly_mode`), refuses with
 /// `agent_identity_unverifiable` (`delivery_state: "not_delivered"`) before any
 /// socket or write RPC.
 pub(crate) fn handle_dispatch_agent(
@@ -2974,6 +2975,9 @@ pub(crate) fn handle_dispatch_agent(
     let method = TERMINAL_DISPATCH_AGENT_METHOD;
     if let Err(err) = crate::tmux_terminal::reject_cross_machine(object) {
         return CoreError::new(err.code, err.message).into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
     }
     CoreError::new(
         "agent_identity_unverifiable",
@@ -4982,6 +4986,41 @@ mod tests {
                 handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
                 &format!("human boundary {status_val}"),
             );
+        }
+
+        // 5. HERDR_MCP_READONLY=1 refuses with readonly_mode (still zero sends),
+        // while cross-machine still refuses first with cross_machine_unsupported.
+        {
+            let _ro = crate::test_env::readonly(true);
+            let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_READONLY"});
+            let ro_resp =
+                handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline);
+            assert_eq!(ro_resp["ok"], json!(false), "{ro_resp}");
+            assert_eq!(ro_resp["code"], json!("readonly_mode"), "{ro_resp}");
+            assert_eq!(
+                ro_resp["delivery_state"],
+                json!("not_delivered"),
+                "{ro_resp}"
+            );
+            assert_eq!(ro_resp["fallback_allowed"], json!(false), "{ro_resp}");
+            assert_eq!(fake.send_rpc_count(), 0);
+            assert!(fake.write.lock().unwrap().recorded_sends.is_empty());
+
+            let xm_req =
+                json!({"machine": "other-host", "terminal_ref": core_ref, "prompt": "NEVER_XM"});
+            let xm_resp = handle_dispatch_agent(
+                &core_config,
+                &mut store,
+                xm_req.as_object().unwrap(),
+                deadline,
+            );
+            assert_eq!(xm_resp["ok"], json!(false), "{xm_resp}");
+            assert_eq!(
+                xm_resp["code"],
+                json!("cross_machine_unsupported"),
+                "{xm_resp}"
+            );
+            assert_eq!(fake.send_rpc_count(), 0);
         }
 
         drop(fake);
