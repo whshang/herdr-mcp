@@ -914,6 +914,7 @@ pub(crate) struct HmLocalCoreContext {
     pub(crate) tui_config: TuiEndpointConfig,
     pub(crate) backend_selection: Option<RuntimeBackendSelection>,
     pub(crate) config_error: Option<String>,
+    pub(crate) workspace_roots: Vec<String>,
     pub(crate) tmux_bin_override: Option<PathBuf>,
     pub(crate) state_dir_override: Option<PathBuf>,
     pub(crate) cross_device_config: Option<CrossDeviceClientConfig>,
@@ -932,6 +933,7 @@ impl HmLocalCoreContext {
                     tui_config: TuiEndpointConfig::Unconfigured(error.clone()),
                     backend_selection: None,
                     config_error: Some(error),
+                    workspace_roots: Vec::new(),
                     tmux_bin_override: None,
                     state_dir_override: None,
                     cross_device_config: None,
@@ -949,6 +951,7 @@ impl HmLocalCoreContext {
                     tui_config: TuiEndpointConfig::Unconfigured(error.clone()),
                     backend_selection: None,
                     config_error: Some(error),
+                    workspace_roots: Vec::new(),
                     tmux_bin_override: None,
                     state_dir_override: None,
                     cross_device_config: None,
@@ -966,6 +969,7 @@ impl HmLocalCoreContext {
                     tui_config: TuiEndpointConfig::Unconfigured(error.clone()),
                     backend_selection: None,
                     config_error: Some(error),
+                    workspace_roots: Vec::new(),
                     tmux_bin_override: None,
                     state_dir_override: None,
                     cross_device_config: None,
@@ -999,6 +1003,7 @@ impl HmLocalCoreContext {
             tui_config,
             backend_selection,
             config_error: None,
+            workspace_roots: config.workspace_roots,
             tmux_bin_override: None,
             state_dir_override: None,
             cross_device_config,
@@ -1038,6 +1043,7 @@ impl HmLocalCoreContext {
                 herdr_core_socket: Some(socket_path),
             }),
             config_error: None,
+            workspace_roots: Vec::new(),
             tmux_bin_override: None,
             state_dir_override: None,
             cross_device_config: None,
@@ -1052,6 +1058,28 @@ impl HmLocalCoreContext {
         let mut ctx = Self::for_core_socket(socket_path);
         ctx.state_dir_override = Some(state_dir);
         ctx
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn for_none(workspace_roots: Vec<String>, state_dir: PathBuf) -> Self {
+        Self {
+            terminals: TerminalsConfig::default(),
+            core_config: CoreEndpointConfig::Disabled,
+            tui_config: TuiEndpointConfig::Disabled,
+            backend_selection: Some(RuntimeBackendSelection {
+                backend: RuntimeBackend::None,
+                source: "hm_test_none",
+                herdr_core_socket: None,
+            }),
+            config_error: None,
+            workspace_roots,
+            tmux_bin_override: None,
+            state_dir_override: Some(state_dir),
+            cross_device_config: None,
+            cross_device_tailnet: None,
+            daily: daily::HmDailyOverrides::isolated(),
+        }
     }
 
     #[cfg(test)]
@@ -1081,6 +1109,7 @@ impl HmLocalCoreContext {
             tui_config,
             backend_selection,
             config_error: None,
+            workspace_roots: Vec::new(),
             tmux_bin_override,
             state_dir_override: None,
             cross_device_config: None,
@@ -4394,6 +4423,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "submit_key_authorization_required"
         | "interrupt_key_authorization_required"
         | "core_protected_root_exec_unsupported"
+        | "none_protected_root_exec_unsupported"
         | "protected_root_authorization_required"
         | "macos_tcc_authorization_required"
         | "macos_tcc_access_blocked"
@@ -4441,6 +4471,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
 
         // 5: local CLI/runtime config or active-runtime ownership unavailable
         "invalid_runtime_backend"
+        | "invalid_workspace_roots"
         | "runtime_unavailable"
         | "config_unavailable"
         | "config_invalid"
@@ -6674,9 +6705,19 @@ fn handle_exec(
         );
     }
 
+    let is_none_backend = ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None);
+    let exec_runtime = if is_none_backend {
+        "none"
+    } else {
+        "herdr-core"
+    };
+
     // Readonly and protected-root refusals run before any Core RPC or subprocess launch.
     if let Err(resp) =
-        check_readonly_for_hm("exec", target_hint, "herdr_exec", "herdr-core", format)
+        check_readonly_for_hm("exec", target_hint, "herdr_exec", exec_runtime, format)
     {
         return resp;
     }
@@ -6688,6 +6729,139 @@ fn handle_exec(
         precheck_args.insert("project_root".to_owned(), json!(cwd));
     }
     precheck_args.insert("command".to_owned(), json!(argv.join(" ")));
+
+    if is_none_backend {
+        if let Some(refusal) = if crate::tcc_auth::is_managed_host_tcc_active() {
+            crate::tcc_auth::check_protected_root_exec_request_args(
+                "herdr_exec",
+                &["project_root", "root", "cwd"],
+                true,
+                &Value::Object(precheck_args),
+            )
+        } else {
+            crate::exec_tools::none_protected_root_refusal_for(
+                "herdr_exec",
+                &["project_root", "root", "cwd"],
+                true,
+                &Value::Object(precheck_args),
+            )
+        } {
+            let sanitized = sanitize_context_sockets(refusal, ctx);
+            return project_tool_response("exec", target_hint, sanitized, format);
+        }
+
+        let topology =
+            match daily::derive_none_topology("exec", target_hint, "herdr_exec", ctx, format) {
+                Ok(topology) => topology,
+                Err(resp) => return resp,
+            };
+        let state_dir = match ctx.resolve_state_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                return state_store_unavailable_response(
+                    "exec",
+                    target_hint,
+                    "none",
+                    &error,
+                    format,
+                );
+            }
+        };
+        let store = match ctx.open_state_store() {
+            Ok(store) => store,
+            Err(error) => {
+                return state_store_unavailable_response(
+                    "exec",
+                    target_hint,
+                    "none",
+                    &error,
+                    format,
+                );
+            }
+        };
+        if let Some(mut conflict) =
+            daily::check_root_lease_for_none_exec(&store, cwd_flag.as_deref(), &topology)
+        {
+            if let Some(obj) = conflict.as_object_mut() {
+                obj.entry("runtime".to_owned())
+                    .or_insert_with(|| json!("none"));
+                obj.entry("fallback_allowed".to_owned())
+                    .or_insert_with(|| json!(false));
+            }
+            let sanitized = sanitize_context_sockets(conflict, ctx);
+            return project_tool_response("exec", target_hint, sanitized, format);
+        }
+        let workspace_label = workspace_flag
+            .as_deref()
+            .map(str::trim)
+            .filter(|ws| !ws.is_empty())
+            .unwrap_or("none");
+        let registry = match ExecRegistry::new_with_client(state_dir, None) {
+            Ok(registry) => registry,
+            Err(error) => {
+                return state_store_unavailable_response(
+                    "exec",
+                    Some(workspace_label),
+                    "none",
+                    &error,
+                    format,
+                );
+            }
+        };
+        let store_arc = Arc::new(Mutex::new(store));
+
+        let mut exec_args = Map::new();
+        exec_args.insert("workspace".to_owned(), json!(workspace_label));
+        exec_args.insert(
+            "steps".to_owned(),
+            json!([{ "program": argv[0], "args": &argv[1..] }]),
+        );
+        if let Some(cwd) = cwd_flag {
+            exec_args.insert("project_root".to_owned(), json!(cwd));
+        }
+        if let Some(ms) = timeout_ms {
+            exec_args.insert("timeout_ms".to_owned(), json!(ms));
+        }
+        if confirm_busy {
+            exec_args.insert("confirm_busy".to_owned(), json!(true));
+        }
+        if let Some(intent) = intent_flag {
+            exec_args.insert("intent".to_owned(), json!(intent));
+        }
+        if let Some(key) = idempotency_key {
+            exec_args.insert("idempotency_key".to_owned(), json!(key));
+        }
+
+        let mut raw = utility_exec::run_durable_for_none(
+            &topology,
+            &registry,
+            &store_arc,
+            &Value::Object(exec_args),
+        );
+        if let Some(obj) = raw.as_object_mut() {
+            obj.entry("runtime".to_owned())
+                .or_insert_with(|| json!("none"));
+            obj.entry("fallback_allowed".to_owned())
+                .or_insert_with(|| json!(false));
+            if !obj.contains_key("delivery_state") {
+                match (
+                    obj.get("phase").and_then(Value::as_str),
+                    obj.get("code").and_then(Value::as_str),
+                ) {
+                    (Some("completed"), _) => {
+                        obj.insert("delivery_state".to_owned(), json!("delivered"));
+                    }
+                    (_, Some("exec_timeout")) => {
+                        obj.insert("delivery_state".to_owned(), json!("unknown"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let sanitized = sanitize_context_sockets(raw, ctx);
+        return project_tool_response("exec", Some(workspace_label), sanitized, format);
+    }
+
     if let Some(refusal) = utility_exec::core_protected_root_refusal(&Value::Object(precheck_args))
     {
         let sanitized = sanitize_context_sockets(refusal, ctx);
@@ -14955,6 +15129,554 @@ for cmd in cmds:
         }
 
         drop(core_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_none_backend_authorized_file_and_exec_main_path() {
+        use fake_core::EnvVarGuard;
+
+        let _env_guard = crate::test_env::lock();
+        let _guards = (
+            EnvVarGuard::remove("HERDR_MCP_READONLY"),
+            EnvVarGuard::remove("HERDR_MCP_WRITE_ROOTS"),
+            EnvVarGuard::remove("HERDR_MCP_TCC_BROKER"),
+        );
+
+        let root = std::env::temp_dir().join(format!("hm-none-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git_dir = root.join("repo");
+        let plain_dir = root.join("plain");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&git_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git_canon = std::fs::canonicalize(&git_dir).unwrap();
+        let plain_canon = std::fs::canonicalize(&plain_dir).unwrap();
+        let plain_note = plain_canon.join("note.txt");
+        std::fs::write(&plain_note, "plain-read-ok\n").unwrap();
+
+        let git_str = git_canon.to_string_lossy().into_owned();
+        let plain_str = plain_canon.to_string_lossy().into_owned();
+        let ctx = HmLocalCoreContext::for_none(
+            vec![git_str.clone(), plain_str.clone()],
+            state_dir.clone(),
+        );
+
+        // 1. Authorized `hm file write` (stdin + durable idempotent replay) inside git root.
+        let target_file = git_canon.join("created.txt");
+        let target_str = target_file.to_string_lossy().into_owned();
+        let wctx = ctx.clone().with_stdin("line1 alpha\nline2\n");
+        let w_resp = execute_with_context(
+            &args(&[
+                "file",
+                "write",
+                &target_str,
+                "--idempotency-key",
+                "hm-none-write-1",
+            ]),
+            false,
+            &wctx,
+        );
+        assert_eq!(w_resp.exit_code, exit_code::OK, "{}", w_resp.payload);
+        assert_eq!(w_resp.payload["runtime"], json!("none"));
+        assert_eq!(w_resp.payload["delivery_state"], json!("delivered"));
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "line1 alpha\nline2\n"
+        );
+        let w_replay = execute_with_context(
+            &args(&[
+                "file",
+                "write",
+                &target_str,
+                "--idempotency-key",
+                "hm-none-write-1",
+            ]),
+            true,
+            &wctx,
+        );
+        assert_eq!(w_replay.exit_code, exit_code::OK, "{}", w_replay.stderr);
+        assert_eq!(w_replay.payload["data"]["replayed"], json!(true));
+        assert!(w_replay.stdout.contains("replayed=true"));
+
+        // 2. Authorized `hm file read` inside git root (JSON + text) and plain operational root.
+        let r_git = execute_with_context(&args(&["file", "read", &target_str]), false, &ctx);
+        assert_eq!(r_git.exit_code, exit_code::OK, "{}", r_git.payload);
+        assert_eq!(r_git.payload["runtime"], json!("none"));
+        assert_eq!(
+            r_git.payload["data"]["content"],
+            json!("line1 alpha\nline2\n")
+        );
+        let r_git_txt = execute_with_context(&args(&["file", "read", &target_str]), true, &ctx);
+        assert!(r_git_txt.stdout.contains("line1 alpha"));
+
+        let r_plain = execute_with_context(
+            &args(&["file", "read", plain_note.to_str().unwrap()]),
+            false,
+            &ctx,
+        );
+        assert_eq!(r_plain.exit_code, exit_code::OK, "{}", r_plain.payload);
+        assert_eq!(r_plain.payload["runtime"], json!("none"));
+        assert_eq!(r_plain.payload["data"]["content"], json!("plain-read-ok\n"));
+
+        // 3. Authorized `hm file edit` inside git root (+ durable replay).
+        let e_resp = execute_with_context(
+            &args(&[
+                "file",
+                "edit",
+                &target_str,
+                "--old",
+                "alpha",
+                "--new",
+                "beta",
+                "--confirm-dirty",
+                "--idempotency-key",
+                "hm-none-edit-1",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(e_resp.exit_code, exit_code::OK, "{}", e_resp.payload);
+        assert_eq!(e_resp.payload["runtime"], json!("none"));
+        assert_eq!(e_resp.payload["data"]["replaced"], json!(1));
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "line1 beta\nline2\n"
+        );
+        let e_replay = execute_with_context(
+            &args(&[
+                "file",
+                "edit",
+                &target_str,
+                "--old",
+                "alpha",
+                "--new",
+                "beta",
+                "--confirm-dirty",
+                "--idempotency-key",
+                "hm-none-edit-1",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(e_replay.exit_code, exit_code::OK, "{}", e_replay.payload);
+        assert_eq!(e_replay.payload["data"]["replayed"], json!(true));
+
+        // 4. Authorized `hm exec` inside git root (with durable idempotent replay) and plain root.
+        let exec_git = execute_with_context(
+            &args(&[
+                "exec",
+                "--cwd",
+                &git_str,
+                "--intent",
+                "read_only",
+                "--idempotency-key",
+                "hm-none-exec-1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'hm-none-exec-ok'",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(exec_git.exit_code, exit_code::OK, "{}", exec_git.payload);
+        assert_eq!(exec_git.payload["ok"], json!(true));
+        assert_eq!(exec_git.payload["runtime"], json!("none"));
+        assert_eq!(exec_git.payload["delivery_state"], json!("delivered"));
+        assert_eq!(exec_git.payload["data"]["phase"], json!("completed"));
+        assert_eq!(exec_git.payload["data"]["exit_code"], json!(0));
+        assert_eq!(exec_git.payload["data"]["output"], json!("hm-none-exec-ok"));
+        assert_eq!(exec_git.payload["data"]["idempotent_replay"], json!(false));
+
+        let exec_replay = execute_with_context(
+            &args(&[
+                "exec",
+                "--cwd",
+                &git_str,
+                "--intent",
+                "read_only",
+                "--idempotency-key",
+                "hm-none-exec-1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'hm-none-exec-ok'",
+            ]),
+            true,
+            &ctx,
+        );
+        assert_eq!(
+            exec_replay.exit_code,
+            exit_code::OK,
+            "{}",
+            exec_replay.stderr
+        );
+        assert_eq!(
+            exec_replay.payload["data"]["idempotent_replay"],
+            json!(true)
+        );
+        assert!(exec_replay.stdout.contains("hm-none-exec-ok"));
+
+        let exec_plain = execute_with_context(
+            &args(&[
+                "exec",
+                "--cwd",
+                &plain_str,
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'hm-none-plain-ok'",
+            ]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            exec_plain.exit_code,
+            exit_code::OK,
+            "{}",
+            exec_plain.payload
+        );
+        assert_eq!(exec_plain.payload["runtime"], json!("none"));
+        assert_eq!(
+            exec_plain.payload["data"]["output"],
+            json!("hm-none-plain-ok")
+        );
+
+        // 5. Single configured root auto-selects without `--cwd`.
+        let single_ctx = HmLocalCoreContext::for_none(vec![git_str], state_dir);
+        let exec_single = execute_with_context(
+            &args(&["exec", "--", "/bin/sh", "-c", "printf 'single-ok'"]),
+            false,
+            &single_ctx,
+        );
+        assert_eq!(
+            exec_single.exit_code,
+            exit_code::OK,
+            "{}",
+            exec_single.payload
+        );
+        assert_eq!(exec_single.payload["runtime"], json!("none"));
+        assert_eq!(exec_single.payload["data"]["output"], json!("single-ok"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_none_backend_denied_roots_and_safety_refusals() {
+        use fake_core::EnvVarGuard;
+
+        let _env_guard = crate::test_env::lock();
+        let _guards = (
+            EnvVarGuard::remove("HERDR_MCP_READONLY"),
+            EnvVarGuard::remove("HERDR_MCP_WRITE_ROOTS"),
+            EnvVarGuard::remove("HERDR_MCP_TCC_BROKER"),
+        );
+
+        let root = std::env::temp_dir().join(format!("hm-none-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git_dir = root.join("repo");
+        let plain_dir = root.join("plain");
+        let outside_dir = root.join("outside");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&git_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git_canon = std::fs::canonicalize(&git_dir).unwrap();
+        let plain_canon = std::fs::canonicalize(&plain_dir).unwrap();
+        let outside_canon = std::fs::canonicalize(&outside_dir).unwrap();
+
+        let git_file = git_canon.join("data.txt");
+        let env_file = git_canon.join(".env");
+        let outside_file = outside_canon.join("secret.txt");
+        std::fs::write(&git_file, "original\n").unwrap();
+        std::fs::write(&env_file, "API_SECRET=never-leak\n").unwrap();
+        std::fs::write(&outside_file, "outside-secret\n").unwrap();
+
+        let git_str = git_canon.to_string_lossy().into_owned();
+        let plain_str = plain_canon.to_string_lossy().into_owned();
+        let outside_str = outside_canon.to_string_lossy().into_owned();
+
+        // 1. Empty workspace_roots refuses file and exec (never falls back to cwd or HOME).
+        let empty_ctx = HmLocalCoreContext::for_none(Vec::new(), state_dir.clone());
+        let empty_read = execute_with_context(
+            &args(&["file", "read", outside_file.to_str().unwrap()]),
+            false,
+            &empty_ctx,
+        );
+        assert_eq!(
+            empty_read.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED,
+            "{}",
+            empty_read.payload
+        );
+        assert_eq!(empty_read.payload["code"], json!("outside_managed_roots"));
+        assert_eq!(empty_read.payload["delivery_state"], json!("not_delivered"));
+
+        let empty_exec_no_cwd = execute_with_context(
+            &args(&["exec", "--", "/bin/echo", "never"]),
+            false,
+            &empty_ctx,
+        );
+        assert_eq!(empty_exec_no_cwd.exit_code, exit_code::FAILED);
+        assert_eq!(
+            empty_exec_no_cwd.payload["code"],
+            json!("project_root_required")
+        );
+        assert_eq!(
+            empty_exec_no_cwd.payload["delivery_state"],
+            json!("not_delivered")
+        );
+
+        let empty_exec_outside = execute_with_context(
+            &args(&["exec", "--cwd", &outside_str, "--", "/bin/echo", "never"]),
+            false,
+            &empty_ctx,
+        );
+        assert_eq!(
+            empty_exec_outside.exit_code,
+            exit_code::PERMISSION_OR_UNSUPPORTED
+        );
+        assert_eq!(
+            empty_exec_outside.payload["code"],
+            json!("outside_managed_roots")
+        );
+
+        // 2. Configured workspace_roots: outside root is refused for file read/write/edit and exec.
+        let ctx = HmLocalCoreContext::for_none(vec![git_str.clone(), plain_str], state_dir.clone());
+        let deny = |resp: &HmResponse, code: &str| {
+            assert_eq!(
+                resp.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "{}",
+                resp.payload
+            );
+            assert_eq!(resp.payload["code"], json!(code), "{}", resp.payload);
+            assert_eq!(resp.payload["delivery_state"], json!("not_delivered"));
+        };
+
+        deny(
+            &execute_with_context(
+                &args(&["file", "read", outside_file.to_str().unwrap()]),
+                false,
+                &ctx,
+            ),
+            "outside_managed_roots",
+        );
+        deny(
+            &execute_with_context(
+                &args(&[
+                    "file",
+                    "write",
+                    outside_file.to_str().unwrap(),
+                    "--overwrite",
+                ]),
+                false,
+                &ctx.clone().with_stdin("pwned\n"),
+            ),
+            "outside_managed_roots",
+        );
+        deny(
+            &execute_with_context(
+                &args(&[
+                    "file",
+                    "edit",
+                    outside_file.to_str().unwrap(),
+                    "--old",
+                    "outside",
+                    "--new",
+                    "pwned",
+                ]),
+                false,
+                &ctx,
+            ),
+            "outside_managed_roots",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "outside-secret\n"
+        );
+        deny(
+            &execute_with_context(
+                &args(&["exec", "--cwd", &outside_str, "--", "/bin/echo", "nope"]),
+                false,
+                &ctx,
+            ),
+            "outside_managed_roots",
+        );
+
+        // 3. Operational (non-git) root refuses file write; secret path refuses file read.
+        let plain_target = plain_canon.join("blocked.txt");
+        deny(
+            &execute_with_context(
+                &args(&["file", "write", plain_target.to_str().unwrap()]),
+                false,
+                &ctx.clone().with_stdin("blocked\n"),
+            ),
+            "operational_root_mutation_unsupported",
+        );
+        assert!(!plain_target.exists());
+
+        let secret_read = execute_with_context(
+            &args(&["file", "read", env_file.to_str().unwrap()]),
+            false,
+            &ctx,
+        );
+        assert!(!secret_read.stdout.contains("never-leak"));
+        deny(&secret_read, "secret_path_denied");
+
+        // 4. Root mutation lease (`lane_key = "*"`) blocks both `file write` and `exec`.
+        let mut store = StateStore::open_in_dir(&state_dir, "state").unwrap();
+        let acquired = store
+            .acquire_mutation_lease(crate::state_store::MutationLeaseAcquireInput {
+                project_root: &git_str,
+                lane_key: Some("*"),
+                intent: Some("write"),
+                holder_id: "other-holder",
+                lease_token: None,
+                ttl_seconds: Some(300),
+                workspace_id: None,
+                pane_id: None,
+                branch: None,
+                now_ms: daily::hm_unix_now_ms(),
+            })
+            .unwrap();
+        assert!(matches!(
+            acquired,
+            crate::state_store::MutationLeaseAcquireOutcome::Acquired { .. }
+        ));
+        drop(store);
+
+        deny(
+            &execute_with_context(
+                &args(&["file", "write", git_file.to_str().unwrap(), "--overwrite"]),
+                false,
+                &ctx.clone().with_stdin("leased\n"),
+            ),
+            "single_writer_lease_conflict",
+        );
+        deny(
+            &execute_with_context(
+                &args(&["exec", "--cwd", &git_str, "--", "/bin/echo", "leased"]),
+                false,
+                &ctx,
+            ),
+            "single_writer_lease_conflict",
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // 5. HERDR_MCP_READONLY=1 and HERDR_MCP_WRITE_ROOTS enforcement.
+        {
+            let _ro = crate::test_env::readonly(true);
+            deny(
+                &execute_with_context(
+                    &args(&["file", "write", git_file.to_str().unwrap(), "--overwrite"]),
+                    false,
+                    &ctx.clone().with_stdin("ro\n"),
+                ),
+                "readonly_mode",
+            );
+            deny(
+                &execute_with_context(
+                    &args(&["exec", "--cwd", &git_str, "--", "/bin/echo", "ro"]),
+                    false,
+                    &ctx,
+                ),
+                "readonly_mode",
+            );
+        }
+        {
+            let _wl = crate::test_env::write_roots(vec![plain_canon.clone()]);
+            deny(
+                &execute_with_context(
+                    &args(&["file", "write", git_file.to_str().unwrap(), "--overwrite"]),
+                    false,
+                    &ctx.clone().with_stdin("wl\n"),
+                ),
+                "root_not_whitelisted",
+            );
+            deny(
+                &execute_with_context(
+                    &args(&["exec", "--cwd", &git_str, "--", "/bin/echo", "wl"]),
+                    false,
+                    &ctx,
+                ),
+                "root_not_whitelisted",
+            );
+        }
+
+        // 6. macOS TCC-protected root refusal pre-launch on `hm exec` and `hm file read`.
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var("HOME").expect("HOME set on macOS");
+            let protected_cwd = format!("{home}/Documents/hm-none-protected-never-created");
+            let protected_exec = execute_with_context(
+                &args(&["exec", "--cwd", &protected_cwd, "--", "/bin/echo", "nope"]),
+                false,
+                &ctx,
+            );
+            assert_eq!(
+                protected_exec.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "{}",
+                protected_exec.payload
+            );
+            assert_eq!(
+                protected_exec.payload["delivery_state"],
+                json!("not_delivered")
+            );
+            let protected_read = execute_with_context(
+                &args(&["file", "read", &format!("{protected_cwd}/note.txt")]),
+                false,
+                &ctx,
+            );
+            assert_eq!(
+                protected_read.exit_code,
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+                "{}",
+                protected_read.payload
+            );
+        }
+
+        // 7. Invalid workspace_roots fails closed with RUNTIME_UNAVAILABLE (exit 5).
+        let bad_ctx = HmLocalCoreContext::for_none(vec!["relative/bad".to_owned()], state_dir);
+        let bad_read = execute_with_context(
+            &args(&["file", "read", git_file.to_str().unwrap()]),
+            false,
+            &bad_ctx,
+        );
+        assert_eq!(bad_read.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert_eq!(bad_read.payload["code"], json!("invalid_workspace_roots"));
+        let bad_exec = execute_with_context(
+            &args(&["exec", "--cwd", &git_str, "--", "/bin/echo", "bad"]),
+            false,
+            &bad_ctx,
+        );
+        assert_eq!(bad_exec.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert_eq!(bad_exec.payload["code"], json!("invalid_workspace_roots"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

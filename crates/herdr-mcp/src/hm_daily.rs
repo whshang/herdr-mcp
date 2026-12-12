@@ -16,7 +16,6 @@ use crate::prompt;
 use crate::request_ledger;
 use crate::runtime_adapter::RuntimeProcessAdmissionObservation;
 use crate::snapshot;
-use crate::state_store::MutationLeaseEnforcementVerdict;
 use crate::status;
 use crate::worker;
 use std::io::Read;
@@ -272,33 +271,52 @@ fn read_write_stdin(ctx: &HmLocalCoreContext) -> Result<String, (&'static str, S
 
 /// Enforce single-writer root mutation leases (`lane_key == "*"`), failing closed.
 fn check_root_lease(store: &StateStore, path: &str) -> Option<Value> {
-    let now = hm_unix_now_ms();
-    let active = match store.list_active_mutation_leases(None, Some("*"), now) {
-        Ok(roots) => roots,
-        Err(_) => {
-            return Some(mcp::format_mutation_lease_conflict(
-                "lease_store_unavailable",
-                None,
-            ));
-        }
-    };
-    if active.is_empty() {
-        return None;
-    }
-    match store.check_root_mutation_lease_for_path(path, None, None, None, false, now) {
-        Ok(MutationLeaseEnforcementVerdict::Allowed { .. }) => None,
-        Ok(MutationLeaseEnforcementVerdict::Conflict {
-            reason,
-            active_lease,
-        }) => Some(mcp::format_mutation_lease_conflict(
-            reason,
-            Some(&active_lease),
-        )),
-        Err(_) => Some(mcp::format_mutation_lease_conflict(
-            "lease_target_path_invalid",
-            active.first(),
-        )),
-    }
+    mcp::check_root_mutation_leases_for_candidates(store, &[path], hm_unix_now_ms())
+}
+
+fn is_none_backend(ctx: &HmLocalCoreContext) -> bool {
+    ctx.backend_selection
+        .as_ref()
+        .is_some_and(|s| s.backend == RuntimeBackend::None)
+}
+
+pub(super) fn derive_none_topology(
+    cmd: &str,
+    target: Option<&str>,
+    operation: &str,
+    ctx: &HmLocalCoreContext,
+    fmt: OutputFormat,
+) -> Result<projects::ProjectTopology, HmResponse> {
+    ensure_local_config_loaded(cmd, target, ctx, fmt)?;
+    projects::derive_routing_for_backend(RuntimeBackend::None, None, &ctx.workspace_roots).map_err(
+        |message| {
+            let raw = json!({
+                "ok": false,
+                "code": "invalid_workspace_roots",
+                "operation": operation,
+                "runtime": "none",
+                "runtime_backend": RuntimeBackend::None.as_str(),
+                "delivery_state": "not_delivered",
+                "fallback_allowed": false,
+                "retryable": false,
+                "message": message,
+            });
+            project_tool_response(cmd, target, sanitize_context_sockets(raw, ctx), fmt)
+        },
+    )
+}
+
+pub(super) fn check_root_lease_for_none_exec(
+    store: &StateStore,
+    cwd: Option<&str>,
+    topology: &projects::ProjectTopology,
+) -> Option<Value> {
+    let single_root = (topology.projects.len() == 1)
+        .then(|| topology.projects.keys().next())
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned());
+    let candidates: Vec<&str> = cwd.or(single_root.as_deref()).into_iter().collect();
+    mcp::check_root_mutation_leases_for_candidates(store, &candidates, hm_unix_now_ms())
 }
 
 /// Acquire a fresh topology snapshot for the selected backend (no Core<->TUI fallback).
@@ -432,6 +450,29 @@ fn run_durable_fs_mutation(
 
     let mut raw = if let Some(conflict) = check_root_lease(&store, path) {
         conflict
+    } else if is_none_backend(ctx) {
+        match derive_none_topology(cmd, Some(path), tool_name, ctx, fmt) {
+            Ok(topology) => mcp::route_fs_git_with_topology(op, &topology, &tool_args),
+            Err(resp) => {
+                if let Some((ids, _)) = &reservation {
+                    let code = resp
+                        .payload
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("runtime_unavailable");
+                    let rel =
+                        json!({ "ok": false, "code": code, "delivery_state": "not_delivered" });
+                    durable_request_ledger::durable_settle_result(
+                        &mut store,
+                        ids,
+                        &rel,
+                        false,
+                        hm_unix_now_ms(),
+                    );
+                }
+                return resp;
+            }
+        }
     } else {
         match acquire_fs_snapshot(cmd, path, ctx, &store, fmt) {
             Ok((snap, backend)) => {
@@ -563,11 +604,6 @@ fn run_file_read(
     let path = path
         .filter(|p| !p.trim().is_empty())
         .ok_or_else(|| s.usage_err(None, "'hm file read' requires a <path> argument"))?;
-    let store = ctx.open_state_store().map_err(|e| {
-        state_store_unavailable_response("file read", Some(&path), backend_label(ctx), &e, fmt)
-    })?;
-    let (snap, backend) = acquire_fs_snapshot("file read", &path, ctx, &store, fmt)?;
-
     let mut args = Map::from_iter([("path".to_owned(), json!(path))]);
     if let Some(v) = start_line {
         args.insert("start_line".to_owned(), json!(v));
@@ -578,7 +614,22 @@ fn run_file_read(
     if let Some(v) = max_bytes {
         args.insert("max_bytes".to_owned(), json!(v));
     }
-    let mut raw = mcp::route_fs_git("fs_read", &snap, &Value::Object(args));
+    let (mut raw, backend) = if is_none_backend(ctx) {
+        let topology = derive_none_topology("file read", Some(&path), "herdr_fs_read", ctx, fmt)?;
+        (
+            mcp::route_fs_git_with_topology("fs_read", &topology, &Value::Object(args)),
+            "none",
+        )
+    } else {
+        let store = ctx.open_state_store().map_err(|e| {
+            state_store_unavailable_response("file read", Some(&path), backend_label(ctx), &e, fmt)
+        })?;
+        let (snap, backend) = acquire_fs_snapshot("file read", &path, ctx, &store, fmt)?;
+        (
+            mcp::route_fs_git("fs_read", &snap, &Value::Object(args)),
+            backend,
+        )
+    };
     stamp_defaults(&mut raw, backend);
     Ok(project_tool_response(
         "file read",
