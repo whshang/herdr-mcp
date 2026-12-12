@@ -1527,17 +1527,47 @@ fn dispatch_spec(
             "run" => handle_run(rest, on_device, format, ctx),
             "ls" => handle_ls(rest, on_device, format, ctx),
             "get" => handle_get(rest, on_device, format, ctx),
-            "attach" => crate::hm_attach::handle_attach(rest, on_device, format, ctx),
+            "attach" => none_disabled_core_admission(
+                "attach",
+                "herdr_mcp.terminal.attach",
+                rest,
+                crate::hm_attach::handle_attach(rest, on_device, format, ctx),
+                ctx,
+            ),
             "read" => handle_read(rest, on_device, format, ctx),
             "search" => handle_search(rest, on_device, format, ctx),
             "kill" => daily::handle_kill(rest, on_device, format, ctx),
             "rm" => daily::handle_rm(rest, on_device, format, ctx),
             "label" => daily::handle_label(rest, on_device, format, ctx),
-            "interrupt" => daily::handle_interrupt(rest, on_device, format, ctx),
-            "send" => handle_send(rest, on_device, format, ctx),
-            "keys" => handle_keys(rest, on_device, format, ctx),
+            "interrupt" => none_disabled_core_admission(
+                "interrupt",
+                TERMINAL_KEYS_METHOD,
+                rest,
+                daily::handle_interrupt(rest, on_device, format, ctx),
+                ctx,
+            ),
+            "send" => none_disabled_core_admission(
+                "send",
+                TERMINAL_SEND_METHOD,
+                rest,
+                handle_send(rest, on_device, format, ctx),
+                ctx,
+            ),
+            "keys" => none_disabled_core_admission(
+                "keys",
+                TERMINAL_KEYS_METHOD,
+                rest,
+                handle_keys(rest, on_device, format, ctx),
+                ctx,
+            ),
             "wait" => daily::handle_wait(rest, on_device, format, ctx),
-            "put" => daily::handle_put(rest, on_device, format, ctx),
+            "put" => none_disabled_core_admission(
+                "put",
+                crate::progressive_skills::TERMINAL_PUT_METHOD,
+                rest,
+                daily::handle_put(rest, on_device, format, ctx),
+                ctx,
+            ),
             "exec" => handle_exec(rest, on_device, format, ctx),
             "file" => daily::handle_file(spec, rest, on_device, format, ctx),
             "agent" => daily::handle_agent(spec, rest, on_device, format, ctx),
@@ -4907,12 +4937,10 @@ fn render_help_text(payload: &Value) -> String {
     out.push_str("Usage: hm [--json] [--on <device>] <command> [options]\n");
     out.push_str("       hm <command> <target> [options]\n\n");
 
-    let usage_width = COMMAND_CATALOG
-        .iter()
-        .map(|spec| spec.usage.chars().count())
-        .max()
-        .unwrap_or(28);
-
+    // Fixed usage column: most usages fit; longer ones put the summary on the
+    // next line indented to the same column. Never truncate or probe COLUMNS.
+    const USAGE_COL: usize = 32;
+    let summary_indent = " ".repeat(2 + USAGE_COL + 1);
     for group in CommandGroupId::ALL {
         out.push_str(group.title());
         out.push('\n');
@@ -4921,12 +4949,17 @@ fn render_help_text(payload: &Value) -> String {
                 CommandStatus::Implemented => "",
                 CommandStatus::Planned => " [planned]",
             };
-            out.push_str(&format!(
-                "  {:<width$} {}{tag}\n",
-                spec.usage,
-                spec.summary,
-                width = usage_width
-            ));
+            if spec.usage.chars().count() <= USAGE_COL {
+                out.push_str(&format!(
+                    "  {:<width$} {}{tag}\n",
+                    spec.usage,
+                    spec.summary,
+                    width = USAGE_COL
+                ));
+            } else {
+                out.push_str(&format!("  {}\n", spec.usage));
+                out.push_str(&format!("{summary_indent}{}{tag}\n", spec.summary));
+            }
         }
         out.push('\n');
     }
@@ -5544,6 +5577,54 @@ fn check_readonly_for_hm(
         return Err(project_tool_response(command, target, raw, format));
     }
     Ok(())
+}
+
+/// Re-project the one `endpoint_not_registered` shape that a disabled Core
+/// endpoint produces under `RuntimeBackend::None`. The verb has already parsed
+/// arguments and applied its readonly guard, so argument/readonly errors are
+/// returned unchanged. This is the shared none-admission rule for the local
+/// Core verbs whose handlers live outside `parse_write_prelude`; registered
+/// tmux/rex endpoints never surface as a disabled Core endpoint here.
+fn none_disabled_core_admission(
+    verb: &str,
+    method: &str,
+    rest: &[String],
+    resp: HmResponse,
+    ctx: &HmLocalCoreContext,
+) -> HmResponse {
+    if resp.payload["code"] != json!("endpoint_not_registered")
+        || !ctx
+            .backend_selection
+            .as_ref()
+            .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        return resp;
+    }
+    let target = resp.payload["target"].as_str();
+    if verb == "attach"
+        && rest.iter().any(|arg| arg == "--write")
+        && let Err(read_only) = check_readonly_for_hm(
+            verb,
+            target,
+            "herdr_mcp.terminal.attach",
+            "core",
+            resp.format,
+        )
+    {
+        return read_only;
+    }
+    let admission_params = match target {
+        Some(target) => json!({ "target": target }),
+        None => json!({ "backend_instance": CORE_BUILTIN_ALIAS }),
+    };
+    match runtime_adapter::none_terminal_endpoint_admission(
+        &ctx.terminals,
+        method,
+        &admission_params,
+    ) {
+        Err(err) => project_tool_response(verb, target, err, resp.format),
+        Ok(()) => resp,
+    }
 }
 
 fn local_write_unsupported_response(
@@ -15272,6 +15353,23 @@ for cmd in cmds:
                 .contains("'tmux'")
         );
 
+        // N1: label argument validation wins over none admission.
+        let label_empty = execute_with_context(&args(&["label", "core:t1", ""]), false, &ctx);
+        assert_eq!(label_empty.payload["code"], json!("invalid_argument"));
+
+        // N2: readonly guard wins over none admission.
+        let _ro = EnvVarGuard::set("HERDR_MCP_READONLY", "1");
+        let ro_rm = execute_with_context(&args(&["rm", "core:t1", "--confirm"]), false, &ctx);
+        assert_eq!(ro_rm.payload["code"], json!("readonly_mode"));
+        drop(_ro);
+
+        // N3: the local Core write verbs share the none admission rule.
+        let send_none = execute_with_context(&args(&["send", "core:t1", "hello"]), false, &ctx);
+        assert_eq!(
+            send_none.payload["code"],
+            json!("terminal_runtime_not_configured")
+        );
+
         // F1 + F5 failure path: core/tui/unselected under none -> exit 5 + concrete next_step.
         for argv in [
             &["get", "core:t1"][..],
@@ -15332,20 +15430,28 @@ for cmd in cmds:
         let help = execute(&args(&["--help"]), true);
         assert!(!help.stdout.contains('…'));
         assert!(help.stdout.contains("--allow-interrupt"));
-        let usage_width = COMMAND_CATALOG
-            .iter()
-            .map(|spec| spec.usage.chars().count())
-            .max()
-            .unwrap_or(28);
-        let summary_col = 2 + usage_width + 1;
+        // N5: fixed 32-col usage; long usages put the summary on the next line.
+        const USAGE_COL: usize = 32;
+        let summary_col = 2 + USAGE_COL + 1;
+        let help_lines: Vec<&str> = help.stdout.lines().collect();
         for spec in COMMAND_CATALOG {
-            let line = help
-                .stdout
-                .lines()
-                .find(|l| l.starts_with(&format!("  {} ", spec.usage)))
+            let index = help_lines
+                .iter()
+                .position(|l| l.starts_with(&format!("  {}", spec.usage)))
                 .unwrap_or_else(|| panic!("missing help row for {}", spec.name));
+            let actual = if spec.usage.chars().count() <= USAGE_COL {
+                help_lines[index]
+                    .chars()
+                    .skip(summary_col)
+                    .collect::<String>()
+            } else {
+                help_lines[index + 1]
+                    .chars()
+                    .skip(summary_col)
+                    .collect::<String>()
+            };
             assert_eq!(
-                line.chars().skip(summary_col).collect::<String>(),
+                actual,
                 format!(
                     "{}{}",
                     spec.summary,
@@ -15358,6 +15464,9 @@ for cmd in cmds:
                 spec.name
             );
         }
+        assert!(help.stdout.contains(
+            "\n  attach <target> [--observe | --write] [--history <n>] [--allow-submit] [--allow-interrupt]\n"
+        ));
         drop(_cols);
 
         // F7: dead verb_takes_target entry removed.

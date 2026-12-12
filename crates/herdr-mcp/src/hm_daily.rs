@@ -2305,7 +2305,6 @@ pub(super) fn handle_kill(
 
 struct WritePreludeSpec {
     verb: &'static str,
-    method: &'static str,
     usage: &'static str,
     require_confirm: bool,
     allow_tmux: bool,
@@ -2320,6 +2319,15 @@ struct WritePrelude {
     endpoint_flag: Option<String>,
     expected_gen: Option<String>,
     extra_positionals: Vec<String>,
+    cmd: &'static str,
+    usage: &'static str,
+    fmt: OutputFormat,
+}
+
+impl WritePrelude {
+    fn usage_err(&self, target: Option<&str>, msg: impl Into<String>) -> HmResponse {
+        usage_error_response(self.cmd, target, msg, self.usage, self.fmt)
+    }
 }
 
 type CoreWriteFn = fn(&CoreEndpointConfig, &mut StateStore, &Map<String, Value>, Instant) -> Value;
@@ -2441,36 +2449,15 @@ fn parse_write_prelude(
         ));
     }
 
-    if ctx
-        .backend_selection
-        .as_ref()
-        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
-    {
-        let mut admission_params = Map::new();
-        target.insert_into_params(&mut admission_params);
-        if let Some(ep) = endpoint_flag.as_deref() {
-            admission_params.insert("backend_instance".to_owned(), json!(ep));
-        }
-        if let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
-            &ctx.terminals,
-            spec.method,
-            &Value::Object(admission_params),
-        ) {
-            return Err(project_tool_response(
-                spec.verb,
-                Some(target.raw()),
-                err,
-                fmt,
-            ));
-        }
-    }
-
     Ok(WritePrelude {
         target,
         runtime_label,
         endpoint_flag,
         expected_gen,
         extra_positionals: pos.into_iter().skip(1).collect(),
+        cmd: spec.verb,
+        usage: spec.usage,
+        fmt,
     })
 }
 
@@ -2487,6 +2474,27 @@ fn exec_receipt_write(
 ) -> Result<HmResponse, HmResponse> {
     let target_raw = prelude.target.raw().to_owned();
     check_readonly_for_hm(verb, Some(&target_raw), method, prelude.runtime_label, fmt)?;
+
+    // Single none-admission site in the shared write path, after argument
+    // parsing and the readonly guard (same order as `hm agent dispatch`).
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        let mut admission_params = Map::new();
+        prelude.target.insert_into_params(&mut admission_params);
+        if let Some(ep) = prelude.endpoint_flag.as_deref() {
+            admission_params.insert("backend_instance".to_owned(), json!(ep));
+        }
+        if let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+            &ctx.terminals,
+            method,
+            &Value::Object(admission_params),
+        ) {
+            return Err(project_tool_response(verb, Some(&target_raw), err, fmt));
+        }
+    }
 
     let mut params = Map::new();
     prelude.target.insert_into_params(&mut params);
@@ -2540,7 +2548,6 @@ fn run_kill(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "kill",
-        method: TERMINAL_KILL_METHOD,
         usage: "Usage: hm kill <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: true,
         allow_tmux: true,
@@ -2580,7 +2587,6 @@ fn run_rm(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "rm",
-        method: TERMINAL_RM_METHOD,
         usage: "Usage: hm rm <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: true,
         allow_tmux: false,
@@ -2620,7 +2626,6 @@ fn run_label(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "label",
-        method: TERMINAL_LABEL_METHOD,
         usage: "Usage: hm label <target> <label> [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: false,
         allow_tmux: true,
@@ -2631,12 +2636,10 @@ fn run_label(
     let prelude = parse_write_prelude(&SPEC, rest, on_device, format, ctx)?;
     let label = prelude.extra_positionals[0].clone();
     if label.is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
-        return Err(
-            FlagScanner::new("label", rest, on_device, SPEC.usage, format).usage_err(
-                on_device,
-                "label must be a 1..=128 byte string without control characters",
-            ),
-        );
+        return Err(prelude.usage_err(
+            on_device,
+            "label must be a 1..=128 byte string without control characters",
+        ));
     }
     exec_receipt_write(
         "label",
@@ -2669,7 +2672,6 @@ fn run_interrupt(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "interrupt",
-        method: TERMINAL_KEYS_METHOD,
         usage: "Usage: hm interrupt <target> [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: false,
         allow_tmux: false,
