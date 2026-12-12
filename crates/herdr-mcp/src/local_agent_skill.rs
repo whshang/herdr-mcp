@@ -1296,6 +1296,24 @@ fn prune_unselected_skill(
                     target.display()
                 )
             })?;
+            // The tree may have been swapped or edited between the recheck and
+            // the rename; prove the staged tree is still the same owned,
+            // unmodified install before deleting anything, or put it back.
+            let staged = inspect_managed_tree(&staging, spec);
+            if !matches!(&staged, TreeInspection::OwnedIntact(now) if now == &marker) {
+                let restored =
+                    fs::symlink_metadata(&target).is_err() && fs::rename(&staging, &target).is_ok();
+                let kept = if restored { &target } else { &staging };
+                return Ok(PruneOutcome {
+                    action: "preserved_modified",
+                    removed_links: Vec::new(),
+                    warnings: vec![format!(
+                        "kept {} because it changed while being staged for removal",
+                        kept.display()
+                    )],
+                    backup_path: marker.previous_unmanaged_backup,
+                });
+            }
             if let Err(error) = fs::remove_dir_all(&staging) {
                 if fs::symlink_metadata(&staging).is_ok() && fs::symlink_metadata(&target).is_err()
                 {
@@ -1309,8 +1327,18 @@ fn prune_unselected_skill(
 
             let mut removed_links = Vec::new();
             let mut warnings = Vec::new();
-            for link in owned_links {
+            for (link, recorded) in owned_links {
                 match fs::symlink_metadata(&link) {
+                    Ok(meta)
+                        if meta.file_type().is_symlink()
+                            && fs::read_link(&link).ok().as_ref() != Some(&recorded) =>
+                    {
+                        warnings.push(format!(
+                            "removed {} but its link {} now points elsewhere; left untouched",
+                            target.display(),
+                            link.display()
+                        ));
+                    }
                     Ok(meta) if meta.file_type().is_symlink() => match remove_symlink(&link) {
                         Ok(()) => removed_links.push(link.display().to_string()),
                         Err(error) => warnings.push(format!(
@@ -1341,7 +1369,9 @@ fn prune_unselected_skill(
     }
 }
 
-fn owned_skill_links(home: &Path, managed_root: &Path, skill: &str) -> Vec<PathBuf> {
+/// Returns each visibility link that resolves to the managed Skill together
+/// with its raw recorded target, so removal can re-check it was not repointed.
+fn owned_skill_links(home: &Path, managed_root: &Path, skill: &str) -> Vec<(PathBuf, PathBuf)> {
     let Some(canonical_target) = fs::canonicalize(managed_root.join(skill)).ok() else {
         return Vec::new();
     };
@@ -1359,7 +1389,9 @@ fn owned_skill_links(home: &Path, managed_root: &Path, skill: &str) -> Vec<PathB
                     && fs::canonicalize(&link).ok().as_deref()
                         == Some(canonical_target.as_path()) =>
             {
-                links.push(link);
+                if let Ok(recorded) = fs::read_link(&link) {
+                    links.push((link, recorded));
+                }
             }
             _ => {}
         }
