@@ -2305,6 +2305,7 @@ pub(super) fn handle_kill(
 
 struct WritePreludeSpec {
     verb: &'static str,
+    method: &'static str,
     usage: &'static str,
     require_confirm: bool,
     allow_tmux: bool,
@@ -2440,6 +2441,30 @@ fn parse_write_prelude(
         ));
     }
 
+    if ctx
+        .backend_selection
+        .as_ref()
+        .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+    {
+        let mut admission_params = Map::new();
+        target.insert_into_params(&mut admission_params);
+        if let Some(ep) = endpoint_flag.as_deref() {
+            admission_params.insert("backend_instance".to_owned(), json!(ep));
+        }
+        if let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+            &ctx.terminals,
+            spec.method,
+            &Value::Object(admission_params),
+        ) {
+            return Err(project_tool_response(
+                spec.verb,
+                Some(target.raw()),
+                err,
+                fmt,
+            ));
+        }
+    }
+
     Ok(WritePrelude {
         target,
         runtime_label,
@@ -2515,6 +2540,7 @@ fn run_kill(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "kill",
+        method: TERMINAL_KILL_METHOD,
         usage: "Usage: hm kill <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: true,
         allow_tmux: true,
@@ -2554,6 +2580,7 @@ fn run_rm(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "rm",
+        method: TERMINAL_RM_METHOD,
         usage: "Usage: hm rm <target> --confirm [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: true,
         allow_tmux: false,
@@ -2593,6 +2620,7 @@ fn run_label(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "label",
+        method: TERMINAL_LABEL_METHOD,
         usage: "Usage: hm label <target> <label> [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: false,
         allow_tmux: true,
@@ -2641,6 +2669,7 @@ fn run_interrupt(
 ) -> Result<HmResponse, HmResponse> {
     const SPEC: WritePreludeSpec = WritePreludeSpec {
         verb: "interrupt",
+        method: TERMINAL_KEYS_METHOD,
         usage: "Usage: hm interrupt <target> [--endpoint <alias>] [--expected-generation <gen>]",
         require_confirm: false,
         allow_tmux: false,

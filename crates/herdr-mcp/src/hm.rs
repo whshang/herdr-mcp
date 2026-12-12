@@ -15277,6 +15277,10 @@ for cmd in cmds:
             &["get", "core:t1"][..],
             &["read", "core:t1"][..],
             &["run", "--", "echo", "hi"][..],
+            &["kill", "core:t1", "--confirm"][..],
+            &["rm", "core:t1", "--confirm"][..],
+            &["label", "core:t1", "release"][..],
+            &["interrupt", "core:t1"][..],
         ] {
             let resp = execute_with_context(&args(argv), false, &ctx);
             assert_eq!(resp.exit_code, exit_code::RUNTIME_UNAVAILABLE, "{argv:?}");
@@ -15305,7 +15309,11 @@ for cmd in cmds:
                 .into_owned(),
         );
         ctx_tmux.tmux_bin_override = Some(std::env::current_exe().unwrap());
-        for argv in [&["get", "tmux:%1"][..], &["read", "tmux:%1"][..]] {
+        for argv in [
+            &["get", "tmux:%1"][..],
+            &["read", "tmux:%1"][..],
+            &["label", "tmux:%1", "release"][..],
+        ] {
             let resp = execute_with_context(&args(argv), false, &ctx_tmux);
             assert_eq!(resp.payload["runtime"], json!("tmux"), "{argv:?}");
             assert_ne!(
@@ -15313,8 +15321,10 @@ for cmd in cmds:
                 json!("terminal_runtime_not_configured"),
                 "{argv:?}"
             );
-            #[cfg(unix)]
-            assert_eq!(resp.payload["code"], json!("socket_not_found"), "{argv:?}");
+            if matches!(argv[0], "get" | "read") {
+                #[cfg(unix)]
+                assert_eq!(resp.payload["code"], json!("socket_not_found"), "{argv:?}");
+            }
         }
 
         // F2 help alignment & no COLUMNS truncation.
