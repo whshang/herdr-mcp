@@ -293,7 +293,7 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
     TerminalVerbDescriptor {
         verb: "dispatch_agent",
         method: TERMINAL_DISPATCH_AGENT_METHOD,
-        core: VerbSupport::Write("delivered"),
+        core: VerbSupport::Unsupported,
         tui: VerbSupport::Write("delivered"),
         tmux: VerbSupport::Unsupported,
         rex: VerbSupport::Unsupported,
@@ -14579,7 +14579,7 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
@@ -20184,8 +20184,11 @@ mod tests {
         let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
         let addr = created["address"].as_str().unwrap().to_owned();
 
-        // Main path: Core idle + turn receipt -> delivered, task_terminal_state remains null
-        let delivered = terminal_namespace_call(
+        // Main path: refused before any write. Core provides no authoritative
+        // live agent identity, so `/bin/cat` declared `claude` must never receive
+        // a dispatch prompt even when status reports idle.
+        let sends_before = fake.write.lock().unwrap().recorded_sends.len();
+        let refused = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
             &json!({
@@ -20194,24 +20197,25 @@ mod tests {
                 "parent_session_ref": "parent_core_1",
             }),
         );
-        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(refused["ok"], json!(false), "{refused}");
         assert_eq!(
-            delivered["delivery_state"],
-            json!("delivered"),
-            "{delivered}"
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
         );
-        assert_eq!(delivered["task_state"], json!("submitted"), "{delivered}");
-        assert!(delivered["task_terminal_state"].is_null(), "{delivered}");
-        assert_eq!(delivered["task_completed"], json!(false), "{delivered}");
-        assert_eq!(delivered["agent_kind"], json!("claude"), "{delivered}");
         assert_eq!(
-            delivered["parent_session_ref"],
-            json!("parent_core_1"),
-            "{delivered}"
+            refused["delivery_state"],
+            json!("not_delivered"),
+            "{refused}"
+        );
+        assert_eq!(refused["fallback_allowed"], json!(false), "{refused}");
+        assert_eq!(fake.send_rpc_count(), 0);
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
         );
 
-        // Failure 1: Core human-approval/blocked state -> human_boundary_blocked with zero sends
-        let sends_before = fake.write.lock().unwrap().recorded_sends.len();
+        // Failure 1: Core human-approval/blocked state also refuses before any write
         {
             let mut st = fake.state.lock().unwrap();
             let term = st
@@ -20232,15 +20236,21 @@ mod tests {
         assert_eq!(blocked["ok"], json!(false), "{blocked}");
         assert_eq!(
             blocked["code"],
-            json!("human_boundary_blocked"),
+            json!("agent_identity_unverifiable"),
             "{blocked}"
         );
+        assert_eq!(
+            blocked["delivery_state"],
+            json!("not_delivered"),
+            "{blocked}"
+        );
+        assert_eq!(fake.send_rpc_count(), 0);
         assert_eq!(
             fake.write.lock().unwrap().recorded_sends.len(),
             sends_before
         );
 
-        // Failure 2: Core foreign terminal t7 without creation receipt -> creation_receipt_missing
+        // Failure 2: Core foreign terminal t7 also refuses with zero writes
         let foreign = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_DISPATCH_AGENT_METHOD,
@@ -20253,12 +20263,35 @@ mod tests {
         assert_eq!(foreign["ok"], json!(false), "{foreign}");
         assert_eq!(
             foreign["code"],
-            json!("creation_receipt_missing"),
+            json!("agent_identity_unverifiable"),
             "{foreign}"
         );
         assert_eq!(
+            foreign["delivery_state"],
+            json!("not_delivered"),
+            "{foreign}"
+        );
+        assert_eq!(fake.send_rpc_count(), 0);
+        assert_eq!(
             fake.write.lock().unwrap().recorded_sends.len(),
             sends_before
+        );
+
+        // Core dispatch_agent is unsupported in provider capability projection.
+        let listed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "core"}),
+        );
+        let providers = listed["providers"].as_array().expect("providers array");
+        let core_row = providers
+            .iter()
+            .find(|p| p["kind"] == json!("herdr-core"))
+            .expect("core row");
+        assert_eq!(
+            core_row["capabilities"]["dispatch_agent"],
+            json!("unsupported"),
+            "{core_row}"
         );
 
         drop(fake);
@@ -20719,7 +20752,7 @@ mod tests {
                     "{kind} capability mismatch for {verb}: {row}"
                 );
             }
-            let identity_backed = matches!(kind, "herdr-core" | "tui");
+            let identity_backed = kind == "tui";
             assert_eq!(
                 row["capabilities"]["dispatch_agent"],
                 json!(if identity_backed {
@@ -20771,14 +20804,7 @@ mod tests {
                 "accepted",
                 "accepted",
             ),
-            (
-                TERMINAL_DISPATCH_AGENT_METHOD,
-                "delivered",
-                "delivered",
-                "",
-                "",
-                "",
-            ),
+            (TERMINAL_DISPATCH_AGENT_METHOD, "", "delivered", "", "", ""),
         ] {
             let schemas = crate::progressive_skills::local_method_schemas(method);
             let schema = schemas
@@ -20787,16 +20813,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing schema for {method}"));
             assert_eq!(schema["access"], json!("write"), "{schema}");
             assert_eq!(
-                schema["delivery_state_max"]["herdr-core"],
-                json!(expected_core),
-                "{schema}"
-            );
-            assert_eq!(
                 schema["delivery_state_max"]["tui"],
                 json!(expected_tui),
                 "{schema}"
             );
             for (provider, expected) in [
+                ("herdr-core", expected_core),
                 ("tmux", expected_tmux),
                 ("rex", expected_rex),
                 ("pty", expected_pty),

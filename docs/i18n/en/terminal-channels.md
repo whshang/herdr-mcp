@@ -49,7 +49,7 @@ What works in `none` mode:
 All five terminal providers share one router under `herdr_mcp.terminal.*`:
 
 - **Read verbs**: `list`, `get`, `read`, `search`, `wait`, and `events` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed; `terminal.get` returns one target's metadata and generations without reading bodies);
-- **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (supported by `herdr-core`, `tmux`, `rex`, and `pty`), `rm` (`herdr-core` and `pty`), `put`, `exec` (all five providers), and `dispatch_agent` (`herdr-core` and `tui`). Whenever `put`, `exec`, or `dispatch_agent` supplies a target selector (`target`, `terminal_ref`, `backend_instance`, or `expected_generation`), the call requires a stable top-level `herdr_call` `client_request_id` (sibling of `method` and `params`, not nested inside `params`), failing closed with `invalid_params` / `not_delivered` when omitted;
+- **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (supported by `herdr-core`, `tmux`, `rex`, and `pty`), `rm` (`herdr-core` and `pty`), `put`, `exec` (all five providers), and `dispatch_agent` (`tui` only). Whenever `put`, `exec`, or `dispatch_agent` supplies a target selector (`target`, `terminal_ref`, `backend_instance`, or `expected_generation`), the call requires a stable top-level `herdr_call` `client_request_id` (sibling of `method` and `params`, not nested inside `params`), failing closed with `invalid_params` / `not_delivered` when omitted;
 - **Explicit target prefixes**: `core:<address>`, `tui:<w:p>`, `tmux:%<pane>` (or `tmux:<session>:<window>.<pane>`), `rex:<session>/<block>`, and `pty:<id>`;
 - **Generation-bound references**: `core_ref_v1|*`, `tui_ref_v1|*`, `tmux_ref_v1|*`, `rex_ref_v1|*`, and `pty_ref_v1|*` pin endpoint identity and generation before mutations so restarted or replaced panes are never targeted by mistake;
 - **Honest result grades**: router settlement (`settle_write_outcome`) distinguishes `delivered` (`ok: true`, confirmed execution/receipt) from `accepted` (`ok: false`, `code: "delivery_accepted"`, `delivery_state: "accepted"`, `retryable: false`, `fallback_allowed: false`—the backend accepted the RPC but cannot prove completion) and `unknown` / `not_delivered` (`ok: false`, never auto-retried). Callers receiving `accepted` or `unknown` must inspect live state instead of assuming success or blindly repeating writes;
@@ -75,7 +75,7 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
 | `get` | `read` | `read` | `read` | `read` | `read` |
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
-| `dispatch_agent` | `write: delivered` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+| `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
 ### Provider details & safety boundaries
 
@@ -97,7 +97,7 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
   - **Replaced-pane fencing**: `send`, `keys`, and `kill` match the active creation receipt across all five identity fields (`pane_id`, hashed `socket`, `endpoint_generation`, `object_generation`, and `terminal_id`). If TUI restarts or replaces the pane (even reusing the same `pane_id`), writes fail closed with `creation_receipt_missing` (`delivery_state: "not_delivered"`) and send zero RPCs to the replacement pane.
   - When `runtime.backend` is `tui`, legacy `herdr_prompt`, `herdr_since`, and `herdr_skill` continue operating on the TUI workspace/pane model.
 - **Herdr App / `herdr-core` (`hc`)**:
-  - Supports `list`/`get`/`read`/`search` plus `delivered`-graded `run`, `send` (requires `if` condition), `keys` (`allow_submit: true` / `allow_interrupt: true`), `kill` (local loopback only, requires `client_request_id`), and `rm` on receipt-owned terminals.
+  - Supports `list`/`get`/`read`/`search` plus `delivered`-graded `run`, `send` (requires `if` condition), `keys` (`allow_submit: true` / `allow_interrupt: true`), `kill` (local loopback only, requires `client_request_id`), and `rm` on receipt-owned terminals; `dispatch_agent` is unsupported (`agent_identity_unverifiable`) because `herdr-core` provides no authoritative live agent identity.
 - **Superlogical Rex (`rex`)**:
   - Connects via `rex.control.v1` WebSocket at `/api/control` over the registered Unix socket (API revisions `12`–`24`). `run` and `send` settle as `delivered`; `keys` and `kill` settle as `accepted` (`delivery_accepted`). `send`, `keys`, and `kill` require both a durable creation receipt (`creation_receipt_missing` on pre-existing or merely labeled blocks) and an explicit `backend_instance`.
 

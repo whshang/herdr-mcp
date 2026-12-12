@@ -173,7 +173,7 @@ pub(crate) fn capabilities_json() -> Value {
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "exec": "supported",
-        "dispatch_agent": "supported",
+        "dispatch_agent": "unsupported",
     })
 }
 
@@ -2959,187 +2959,27 @@ pub(crate) fn handle_run(
     }
 }
 
-/// Receipt-gated `herdr_mcp.terminal.dispatch_agent` for Core: dispatches a
-/// prompt only to a receipt-owned, supported, visible agent when OSC 7501
-/// reports idle/done (forbidding writes in human-approval/blocked or busy states).
-/// Keeps delivery grade strictly separate from `task_terminal_state`.
+/// `herdr_mcp.terminal.dispatch_agent` is closed on `herdr-core`: `herdr-core`
+/// provides no authoritative live agent identity, and neither a caller-supplied
+/// `agent_kind` label nor process/template/OSC 7501 `status.app` metadata proves
+/// that a live terminal runs a supported agent. Refuses with
+/// `agent_identity_unverifiable` (`delivery_state: "not_delivered"`) before any
+/// socket or write RPC.
 pub(crate) fn handle_dispatch_agent(
-    core_config: &CoreEndpointConfig,
-    store: &mut StateStore,
+    _core_config: &CoreEndpointConfig,
+    _store: &mut StateStore,
     object: &Map<String, Value>,
-    deadline: Instant,
+    _deadline: Instant,
 ) -> Value {
     let method = TERMINAL_DISPATCH_AGENT_METHOD;
-    if let Err(err) = validate_allowed_keys(
-        object,
-        &[
-            "machine",
-            "backend_instance",
-            "target",
-            "terminal_ref",
-            "expected_generation",
-            "prompt",
-            "agent_kind",
-            "parent_session_ref",
-        ],
-        method,
-    ) {
-        return err.into_json(method);
+    if let Err(err) = crate::tmux_terminal::reject_cross_machine(object) {
+        return CoreError::new(err.code, err.message).into_json(method);
     }
-    if let Err(err) = check_readonly_guard(method) {
-        return err.into_json(method);
-    }
-    let prompt = match crate::terminal_ops::validate_dispatch_prompt(object) {
-        Ok(p) => p,
-        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
-    };
-    let requested_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
-        Ok(k) => k,
-        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
-    };
-    let parent_session_ref = match crate::terminal_ops::optional_parent_session_ref(object) {
-        Ok(p) => p,
-        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
-    };
-
-    let socket_path = match core_config {
-        CoreEndpointConfig::Configured(path) => path.as_path(),
-        CoreEndpointConfig::Unconfigured(reason) => {
-            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
-        }
-        CoreEndpointConfig::Disabled => {
-            return CoreError::new(
-                "endpoint_not_registered",
-                "built-in core endpoint is not enabled in this router context",
-            )
-            .into_json(method);
-        }
-    };
-
-    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
-        Ok(resolved) => resolved,
-        Err(err) => return err.into_json(method),
-    };
-    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
-        Ok(receipt) => receipt,
-        Err(err) => return err.into_json(method),
-    };
-    let binding = match crate::terminal_ops::load_and_verify_agent_binding(
-        store,
-        &receipt.op_id,
-        requested_kind.as_deref(),
-    ) {
-        Ok(b) => b,
-        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
-    };
-
-    if !resolved.record.reported {
-        return CoreError::new(
-            "agent_state_unknown",
-            format!(
-                "core terminal '{}' does not report OSC 7501 status; refusing dispatch_agent",
-                resolved.record.address
-            ),
-        )
-        .into_json(method);
-    }
-    let live_status = resolved.record.status.as_deref().unwrap_or("unknown");
-    if let Err((code, msg)) = crate::terminal_ops::classify_agent_readiness(live_status) {
-        return CoreError::new(code, msg).into_json(method);
-    }
-    if Instant::now() >= deadline {
-        return CoreError::deadline_exceeded(
-            "overall deadline exceeded before dispatching to core agent terminal",
-        )
-        .into_json(method);
-    }
-
-    let selection = core_selection(socket_path);
-    let expected_target = json!(resolved.info.endpoint_generation);
-    let send_resp = send_core_terminal_rpc(
-        &selection,
-        &resolved.record.address,
-        &prompt,
-        Some(&expected_target),
-        Some("idle"),
-    );
-    if send_resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return map_core_write_rpc_error(&send_resp, socket_path, deadline).into_json(method);
-    }
-
-    let has_turn = send_resp.get("turn").is_some_and(|v| !v.is_null());
-    let (delivery_state, task_state, ok) = if has_turn {
-        ("delivered", "submitted", true)
-    } else {
-        ("accepted", "accepted", false)
-    };
-    let target = format!("core:{}", resolved.record.address);
-    let dispatch_id = match crate::terminal_ops::record_agent_dispatch(
-        store,
-        crate::terminal_ops::AgentDispatchRecordInput {
-            receipt_op_id: &receipt.op_id,
-            backend_kind: "core",
-            backend_instance: CORE_BUILTIN_ALIAS,
-            target: &target,
-            agent_kind: &binding.agent_kind,
-            parent_session_ref: parent_session_ref.as_deref(),
-            delivery_state,
-            task_state,
-        },
-    ) {
-        Ok(id) => id,
-        Err(err) => {
-            return CoreError {
-                code: "state_store_unavailable".to_owned(),
-                message: format!("dispatched to core agent, but task ledger persist failed: {err}"),
-                retryable: false,
-                delivery_state: "unknown",
-            }
-            .into_json(method);
-        }
-    };
-
-    let terminal_ref = resolved.record.terminal_ref(&resolved.info);
-    let object_generation = resolved
-        .record
-        .object_generation(&resolved.info.endpoint_identity);
-    let mut response = json!({
-        "ok": ok,
-        "method": method,
-        "runtime": "core",
-        "backend_kind": "core",
-        "backend_instance": CORE_BUILTIN_ALIAS,
-        "delivery_state": delivery_state,
-        "fallback_allowed": false,
-        "creation_receipt_op_id": receipt.op_id,
-        "dispatch_id": dispatch_id,
-        "agent_kind": binding.agent_kind,
-        "parent_session_ref": parent_session_ref,
-        "task_state": task_state,
-        "task_terminal_state": Value::Null,
-        "task_completed": false,
-        "endpoint_identity": resolved.info.endpoint_identity,
-        "endpoint_generation": resolved.info.endpoint_generation,
-        "pane_id": resolved.record.address,
-        "address": resolved.record.address,
-        "target": target,
-        "terminal_ref": terminal_ref,
-        "turn": send_resp.get("turn").cloned().unwrap_or(Value::Null),
-        "identity": {
-            "backend_kind": "core",
-            "backend_instance": CORE_BUILTIN_ALIAS,
-            "endpoint_identity": resolved.info.endpoint_identity,
-            "endpoint_generation": resolved.info.endpoint_generation,
-            "object_id": resolved.record.address,
-            "object_generation": object_generation,
-        },
-        "capabilities": capabilities_json(),
-    });
-    if delivery_state == "accepted" {
-        response["code"] = json!("delivery_accepted");
-        response["retryable"] = json!(false);
-    }
-    response
+    CoreError::new(
+        "agent_identity_unverifiable",
+        "terminal.dispatch_agent is unsupported on herdr-core terminals: herdr-core provides no authoritative live agent identity, and neither caller-supplied agent_kind nor process/OSC 7501 metadata is proof of a supported agent",
+    )
+    .into_json(method)
 }
 
 /// Receipt-gated `herdr_mcp.terminal.exec` for Core: launches bounded `argv`
@@ -4961,5 +4801,189 @@ mod tests {
         );
         assert_eq!(session.info.core_name.as_deref(), Some("mock-core"));
         assert!(session.methods.contains("terminal.send"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dispatch_agent_fails_closed_with_agent_identity_unverifiable_and_zero_writes() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, temp_socket_dir};
+
+        struct EnvFixtureGuard {
+            root: PathBuf,
+            prev_state: Option<std::ffi::OsString>,
+            prev_roots: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvFixtureGuard {
+            fn drop(&mut self) {
+                match &self.prev_state {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_STATE_DIR", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_STATE_DIR") },
+                }
+                match &self.prev_roots {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_WRITE_ROOTS", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_WRITE_ROOTS") },
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        assert_eq!(capabilities_json()["dispatch_agent"], json!("unsupported"));
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("coredagfail");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let prev_state = std::env::var_os("HERDR_MCP_STATE_DIR");
+        let prev_roots = std::env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            std::env::set_var("HERDR_MCP_STATE_DIR", &state_dir);
+            std::env::set_var("HERDR_MCP_WRITE_ROOTS", &root);
+        }
+        let _fixture_guard = EnvFixtureGuard {
+            root: root.clone(),
+            prev_state,
+            prev_roots,
+        };
+
+        let fake = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.send".to_owned(),
+                ],
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+
+        let core_config = CoreEndpointConfig::Configured(core_sock.clone());
+        let mut store = StateStore::open(":memory:").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        let run_req = json!({
+            "backend_instance": "core",
+            "agent_kind": "claude",
+            "argv": ["/bin/cat"],
+            "cwd": work_dir.to_string_lossy(),
+        });
+        let created = handle_run(
+            &core_config,
+            &mut store,
+            run_req.as_object().unwrap(),
+            deadline,
+        );
+        assert_eq!(created["ok"], json!(true), "handle_run failed: {created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let addr = created["address"].as_str().unwrap().to_owned();
+
+        let assert_refused = |resp: Value, label: &str| {
+            assert_eq!(resp["ok"], json!(false), "{label}: {resp}");
+            assert_eq!(
+                resp["code"],
+                json!("agent_identity_unverifiable"),
+                "{label}: {resp}"
+            );
+            assert_eq!(
+                resp["delivery_state"],
+                json!("not_delivered"),
+                "{label}: {resp}"
+            );
+            assert_eq!(resp["fallback_allowed"], json!(false), "{label}: {resp}");
+            assert_eq!(fake.send_rpc_count(), 0, "{label}: zero writes required");
+            assert!(
+                fake.write.lock().unwrap().recorded_sends.is_empty(),
+                "{label}: recorded_sends must remain empty"
+            );
+        };
+
+        // 1. Unknown live agent identity (`/bin/cat`, status.state=idle, foreground.name="cat").
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["foreground"] = json!({
+                "pid": std::process::id(),
+                "name": "cat",
+                "cwd": work_dir.to_string_lossy(),
+            });
+            term["status"] = json!({"state": "idle"});
+        }
+        let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_UNKNOWN"});
+        assert_refused(
+            handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+            "unknown live identity",
+        );
+
+        // 2. Mismatched OSC 7501 status.app="codex" and template="codex".
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["template"] = json!("codex");
+            term["status"] = json!({"state": "idle", "app": "codex"});
+        }
+        let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_MISMATCH"});
+        assert_refused(
+            handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+            "mismatched status.app and template",
+        );
+
+        // 3. Child-claimed matching status.app="claude", template="claude", foreground.name="claude".
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["template"] = json!("claude");
+            term["foreground"]["name"] = json!("claude");
+            term["status"] = json!({"state": "idle", "app": "claude"});
+        }
+        let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_SELF_CLAIMED"});
+        assert_refused(
+            handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+            "self-claimed status.app/template/foreground",
+        );
+
+        // 4. Waiting approval and blocked/permission states also refuse with zero writes.
+        for status_val in [
+            json!({"state": "waiting_approval"}),
+            json!({"state": "blocked", "kind": "permission"}),
+        ] {
+            {
+                let mut st = fake.state.lock().unwrap();
+                let term = st
+                    .terminals
+                    .iter_mut()
+                    .find(|t| t["address"] == json!(addr))
+                    .unwrap();
+                term["status"] = status_val.clone();
+            }
+            let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_BLOCKED"});
+            assert_refused(
+                handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+                &format!("human boundary {status_val}"),
+            );
+        }
+
+        drop(fake);
     }
 }

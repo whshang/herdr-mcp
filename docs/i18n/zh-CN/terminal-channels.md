@@ -49,7 +49,7 @@
 五大终端提供者共用 `herdr_mcp.terminal.*` 命名空间下的同一套路由器：
 
 - **只读动词**：`list`、`get`、`read`、`search`、`wait` 与 `events`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
-- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持）、`rm`（`herdr-core` 与 `pty`）、`put`、`exec`（五大提供者均支持）与 `dispatch_agent`（仅 `herdr-core` 与 `tui`）。当 `put`、`exec` 或 `dispatch_agent` 传入目标选择器（`target`、`terminal_ref`、`backend_instance` 或 `expected_generation`）时，必须在 `herdr_call` 顶层携带稳定的 `client_request_id`（与 `method` 和 `params` 同级，不可嵌套在 `params` 内），缺失时以 `invalid_params` / `not_delivered` 失败关闭；
+- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持）、`rm`（`herdr-core` 与 `pty`）、`put`、`exec`（五大提供者均支持）与 `dispatch_agent`（仅 `tui`）。当 `put`、`exec` 或 `dispatch_agent` 传入目标选择器（`target`、`terminal_ref`、`backend_instance` 或 `expected_generation`）时，必须在 `herdr_call` 顶层携带稳定的 `client_request_id`（与 `method` 和 `params` 同级，不可嵌套在 `params` 内），缺失时以 `invalid_params` / `not_delivered` 失败关闭；
 - **显式目标前缀**：`core:<address>`、`tui:<w:p>`、`tmux:%<pane>`（或 `tmux:<session>:<window>.<pane>`）、`rex:<session>/<block>` 与 `pty:<id>`；
 - **代际绑定引用**：`core_ref_v1|*`、`tui_ref_v1|*`、`tmux_ref_v1|*`、`rex_ref_v1|*`、`pty_ref_v1|*`，在变更前校验端点身份与代际，避免重启或替换窗格后误写入；
 - **诚实结果等级**：路由结算（`settle_write_outcome`）严格区分 `delivered`（`ok: true`，已确认执行/写回执）、`accepted`（`ok: false`、`code: "delivery_accepted"`、`delivery_state: "accepted"`、`retryable: false`、`fallback_allowed: false`——后端已受理 RPC 但无法证明完成）与 `unknown` / `not_delivered`（`ok: false`，绝不自动重试）。收到 `accepted` 或 `unknown` 时必须先检查实时状态，不可假定完成或盲目重发；
@@ -75,7 +75,7 @@
 | `get` | `read` | `read` | `read` | `read` | `read` |
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
-| `dispatch_agent` | `write: delivered` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+| `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
 ### 各提供者边界与行为细节
 
@@ -97,7 +97,7 @@
   - **替换窗格围栏**：`send`、`keys` 与 `kill` 必须用活动创建回执核对全部五项实时身份（`pane_id`、哈希后的 `socket`、`endpoint_generation`、`object_generation` 与 `terminal_id`）。一旦 TUI 重启或替换了窗格（即使复用了同一 `pane_id`），调用一律以 `creation_receipt_missing`（`delivery_state: "not_delivered"`）失败关闭，对替换后的窗格零写入 RPC。
   - 当 `runtime.backend` 设为 `tui` 时，传统 `herdr_prompt`、`herdr_since` 与 `herdr_skill` 继续工作在 TUI workspace/pane 模型上。
 - **Herdr App / `herdr-core`（`hc`）**：
-  - 支持 `list`/`get`/`read`/`search`，以及全部结算为 `delivered` 的 `run`、`send`（需 `if` 条件）、`keys`（`allow_submit: true` / `allow_interrupt: true`）、`kill`（仅本机回环，需 `client_request_id`）与受管 `rm`。
+  - 支持 `list`/`get`/`read`/`search`，以及全部结算为 `delivered` 的 `run`、`send`（需 `if` 条件）、`keys`（`allow_submit: true` / `allow_interrupt: true`）、`kill`（仅本机回环，需 `client_request_id`）与受管 `rm`；`dispatch_agent` 不受支持（`agent_identity_unverifiable`），因 `herdr-core` 不提供权威实时代理身份。
 - **Superlogical Rex（`rex`）**：
   - 通过 Unix socket `/api/control` 上的 `rex.control.v1` WebSocket 连接（兼容 API revision `12`–`24`）。`run` 与 `send` 结算为 `delivered`；`keys` 与 `kill` 结算为 `accepted`（`delivery_accepted`）。`send`、`keys`、`kill` 均要求持久化创建回执（已有或仅带标签的块报 `creation_receipt_missing`）以及显式 `backend_instance`。
 

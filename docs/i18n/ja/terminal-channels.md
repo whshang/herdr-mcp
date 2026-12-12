@@ -49,7 +49,7 @@
 5 つの端末プロバイダは `herdr_mcp.terminal.*` 名前空間の単一ルータを共有します：
 
 - **読み取り動詞**：`list`、`get`、`read`、`search`、`wait`、`events`（集約ファンアウトは `15` 秒の共通デッドラインを持ち、単一エンドポイント障害時は部分結果を返し、単一ターゲット呼び出しは fail-closed で失敗します。`terminal.get` は本文を読まずメタデータと世代のみを返します）；
-- **書き込み動詞**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex`、`pty` が対応）、`rm`（`herdr-core` と `pty`）、`put`、`exec`（5 プロバイダ共通）、および `dispatch_agent`（`herdr-core` と `tui` のみ）。`put`、`exec`、`dispatch_agent` でターゲットセレクタ（`target`、`terminal_ref`、`backend_instance`、`expected_generation`）を指定する場合は、`herdr_call` のトップレベル引数として安定した `client_request_id`（`method` や `params` と同階層、`params` 内にネストしない）が必須であり、未指定時は `invalid_params` / `not_delivered` で fail-closed 拒否されます；
+- **書き込み動詞**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex`、`pty` が対応）、`rm`（`herdr-core` と `pty`）、`put`、`exec`（5 プロバイダ共通）、および `dispatch_agent`（`tui` のみ）。`put`、`exec`、`dispatch_agent` でターゲットセレクタ（`target`、`terminal_ref`、`backend_instance`、`expected_generation`）を指定する場合は、`herdr_call` のトップレベル引数として安定した `client_request_id`（`method` や `params` と同階層、`params` 内にネストしない）が必須であり、未指定時は `invalid_params` / `not_delivered` で fail-closed 拒否されます；
 - **明示的ターゲットプレフィックス**：`core:<address>`、`tui:<w:p>`、`tmux:%<pane>`（または `tmux:<session>:<window>.<pane>`）、`rex:<session>/<block>`、`pty:<id>`；
 - **世代バインド参照**：`core_ref_v1|*`、`tui_ref_v1|*`、`tmux_ref_v1|*`、`rex_ref_v1|*`、`pty_ref_v1|*` により、書き込み前にエンドポイントと世代を検証して再起動や置換後の誤爆を防止します；
 - **誠実な結果グレード**：ルータ決済（`settle_write_outcome`）は `delivered`（`ok: true`、実行/受領証を確認済み）、`accepted`（`ok: false`、`code: "delivery_accepted"`、`delivery_state: "accepted"`、`retryable: false`、`fallback_allowed: false`—RPC 受理のみで完了保証なし）、`unknown` / `not_delivered`（`ok: false`、自動再試行なし）を区別します。`accepted` または `unknown` を受け取った場合は再送信せず live 状態を再確認してください；
@@ -75,7 +75,7 @@
 | `get` | `read` | `read` | `read` | `read` | `read` |
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
-| `dispatch_agent` | `write: delivered` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+| `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
 
 ### プロバイダ別の詳細と安全境界
 
@@ -97,7 +97,7 @@
   - **置換ペインフェンス**：`send`・`keys`・`kill` は有効な作成受領証を 5 つの live ID（`pane_id`・ハッシュ化 `socket`・`endpoint_generation`・`object_generation`・`terminal_id`）と照合します。TUI 再起動やペイン置換（同一 `pane_id` 再利用を含む）時は `creation_receipt_missing`（`delivery_state: "not_delivered"`）で fail-closed 拒否し、置換後ペインへ書き込み RPC を一切送りません。
   - `runtime.backend` が `tui` の場合、従来の `herdr_prompt`・`herdr_since`・`herdr_skill` は引き続き従来の TUI モデルで動作します。
 - **Herdr App / `herdr-core`（`hc`）**：
-  - `list`/`get`/`read`/`search` に加え、受領証付き端末上で `delivered` グレードの `run`・`send`（`if` 条件必須）・`keys`（`allow_submit: true` / `allow_interrupt: true`）・`kill`（ローカルループバック限定、`client_request_id` 必須）・`rm` を提供します。
+  - `list`/`get`/`read`/`search` に加え、受領証付き端末上で `delivered` グレードの `run`・`send`（`if` 条件必須）・`keys`（`allow_submit: true` / `allow_interrupt: true`）・`kill`（ローカルループバック限定、`client_request_id` 必須）・`rm` を提供します；`dispatch_agent` は非対応です（`agent_identity_unverifiable`：`herdr-core` に権威あるリアルタイムエージェント身元がないため）。
 - **Superlogical Rex（`rex`）**：
   - 登録済み Unix ソケット上の `/api/control` へ `rex.control.v1` WebSocket で接続します（API リビジョン `12`〜`24`）。`run`・`send` は `delivered`、`keys`・`kill` は `accepted`（`delivery_accepted`）で決済されます。`send`・`keys`・`kill` は作成受領証（既存・ラベルのみは `creation_receipt_missing`）と明示的 `backend_instance` が必須です。
 
