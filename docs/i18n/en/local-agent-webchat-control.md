@@ -138,7 +138,7 @@ The private method `herdr_mcp.browser_endpoint.inspect` additionally exposes the
 | `browser_session.archive` | `herdr-mcp webchat archive` | supported |
 | `browser_session.archive_status` | `herdr-mcp webchat archive-status` | supported (read-only provider reconciliation) |
 | `browser_session.open` | `herdr-mcp webchat open` | supported |
-| `browser_dispatch.stop` | — | supported private method, no CLI wrapper |
+| `browser_dispatch.stop` | `herdr-mcp webchat stop` | supported |
 | `browser_message.append` | — | not supported |
 | `browser_composer.set_reasoning` / `set_apps` | — | not supported |
 | `browser_space.create` / `browser_space.open` | — | not supported |
@@ -199,6 +199,7 @@ herdr-mcp webchat send \
   [--work-chain-id WORK_CHAIN_ID]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 
 `send` returns a dispatch object:
@@ -209,11 +210,12 @@ herdr-mcp webchat dispatch-status DISPATCH_ID
 | `dispatch.delivery_state` | `applied`, `not_applied`, `uncertain`, `rejected`, `browser_offline`, `resource_unavailable`, `stopped` |
 | `dispatch.execution_state` | Whether the target turn is still running |
 | `dispatch.result.settled` / `assistant_message_ref` / `evidence_id` | Durable settlement evidence for the turn |
+| `dispatch.result.answer` | Settled assistant text (`text`, `truncated`, `bytes`, `assistant_message_ref`, `evidence_id`, capped at 64 KiB) when within caller grant scope; `answer_unavailable` when no Work Memory turn was stored; absent when unsettled or `uncertain` |
 | `replayed` | `true` when the runtime returned an already-recorded dispatch for the same idempotency key |
 
-Resuming after a timeout is **not** resending. Read `dispatch-status` for the same `dispatch_id`; if the state is `uncertain`, re-observe the session (`herdr-mcp webchat inspect SESSION_REF`) and the live page before deciding anything. `browser_offline` / `resource_unavailable` mean the target is not currently reachable — wait and re-observe, and never change the idempotency key just to probe liveness. For `browser_session.create`, a temporary `resource_unavailable` may re-actuate with that same key only when the returned evidence explicitly proves `message_submitted=false` and `retry_safe=true`; Runtime persists that reservation as `not_applied`. `uncertain` stays reconciliation-only, and `source_session_unavailable` never retargets automatically.
+Resuming after a timeout is **not** resending. Read `dispatch-status` for the same `dispatch_id`; if the state is `uncertain`, re-observe the session (`herdr-mcp webchat inspect SESSION_REF`) and the live page before deciding anything. `browser_offline` / `resource_unavailable` mean the target is not currently reachable — wait and re-observe, and never change the idempotency key just to probe liveness. For `browser_session.create`, a temporary `resource_unavailable` may re-actuate with that same key only when the returned evidence explicitly proves `message_submitted=false` and `retry_safe=true`; Runtime persists that reservation as `not_applied`. `uncertain` stays reconciliation-only, and `source_session_unavailable` never retargets automatically. Only a settled dispatch within caller scope includes `dispatch.result.answer` (never partial text before settlement).
 
-Stopping a running turn is a separate private operation (`herdr_mcp.browser_dispatch.stop`) with no CLI wrapper today. If you need it and only have the CLI, report that boundary instead of faking a stop.
+Stopping a running turn uses `herdr-mcp webchat stop DISPATCH_ID` (wrapping `herdr_mcp.browser_dispatch.stop`). It reports `stop_outcome` (`stopped`, `stop_requested`, `already_settled`, or `not_stopped`): an already-settled dispatch keeps its terminal settled state untouched, and a user-cancelled turn counts as `stopped` rather than `failed`.
 
 ### Workflow D — canonical handoff
 
@@ -357,7 +359,7 @@ The practical failure mode is collapsing these into one "session id". `continuit
 This section is deliberately explicit so nobody documents or builds against a capability that does not exist yet:
 
 - **Unsupported browser operations** (runtime returns `code: "unsupported"`): `browser_space.create`, `browser_space.open`, `browser_message.append`, `browser_composer.set_reasoning`, `browser_composer.set_apps`, and `browser_dispatch.submit` with `reasoning_effort` or `required_apps`.
-- **Supported but without a CLI wrapper today:** `browser_dispatch.stop`, `browser_endpoint.inspect`, `browser_space.inspect`. They are reachable as private methods through the runtime MCP boundary. `browser_session.open` is exposed as `herdr-mcp webchat open`.
+- **Supported but without a CLI wrapper today:** `browser_endpoint.inspect`, `browser_space.inspect`. They are reachable as private methods through the runtime MCP boundary. `browser_session.open` is exposed as `herdr-mcp webchat open`, and `browser_dispatch.stop` is exposed as `herdr-mcp webchat stop`.
 - **Handoff:** the canonical preparation path is `herdr_mcp.browser_handoff.prepare`, exposed to local agents as `herdr-mcp webchat handoff` (which reuses it and then performs the source-anchored delivery). The Web planner and the extension HUD keep calling the private method directly. Ordinary `webchat create` also accepts `--source-url` for exact source-window affinity; it does not generate or rewrite a handoff packet.
 - **`ego-browser`** is development/UAT infrastructure, never a user dependency and never a substitute for this control plane.
 - **Not exposed at all:** reading a user's private ChatGPT history body, attachments through the dispatch contract, arbitrary DOM access, and any provider other than the ones the registry actually reports.

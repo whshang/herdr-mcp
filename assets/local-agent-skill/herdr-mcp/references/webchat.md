@@ -59,6 +59,7 @@ herdr-mcp webchat send \
   [--work-chain-id WORK_CHAIN_ID]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 
 ## Archive

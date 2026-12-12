@@ -138,7 +138,7 @@ herdr-mcp webchat inspect SESSION_REF
 | `browser_session.archive` | `herdr-mcp webchat archive` | 支持 |
 | `browser_session.archive_status` | `herdr-mcp webchat archive-status` | 支持（只读 provider 归档状态核对） |
 | `browser_session.open` | `herdr-mcp webchat open` | 支持 |
-| `browser_dispatch.stop` | — | 支持的私有方法，无 CLI 包装 |
+| `browser_dispatch.stop` | `herdr-mcp webchat stop` | 支持 |
 | `browser_message.append` | — | 不支持 |
 | `browser_composer.set_reasoning` / `set_apps` | — | 不支持 |
 | `browser_space.create` / `browser_space.open` | — | 不支持 |
@@ -199,6 +199,7 @@ herdr-mcp webchat send \
   [--work-chain-id WORK_CHAIN_ID]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 
 `send` 返回 dispatch 对象：
@@ -209,11 +210,12 @@ herdr-mcp webchat dispatch-status DISPATCH_ID
 | `dispatch.delivery_state` | `applied`、`not_applied`、`uncertain`、`rejected`、`browser_offline`、`resource_unavailable`、`stopped` |
 | `dispatch.execution_state` | 目标轮次是否仍在运行 |
 | `dispatch.result.settled` / `assistant_message_ref` / `evidence_id` | 该轮次的持久 settlement 证据 |
+| `dispatch.result.answer` | 仅当处于调用方 grant 范围内且已 settle 时返回 assistant 文本（`text`、`truncated`、`bytes`、`assistant_message_ref`、`evidence_id`，上限 64 KiB）；无 Work Memory turn 时返回 `answer_unavailable`；未 settle 或 `uncertain` 时不返回 |
 | `replayed` | 同一 idempotency key 命中已记录 dispatch 时为 `true` |
 
-超时后的“继续”**不是**重发。用同一个 `dispatch_id` 读 `dispatch-status`；若状态为 `uncertain`，先重新观测会话（`herdr-mcp webchat inspect SESSION_REF`）与真实页面，再决定任何事。`browser_offline` / `resource_unavailable` 表示目标当前不可达——等待并重新观测，绝不要为了探测存活而更换 idempotency key。对 `browser_session.create`，只有返回证据明确证明 `message_submitted=false` 且 `retry_safe=true` 的临时 `resource_unavailable`，才允许在重新观测后用同一个 key 再次 actuation；Runtime 会把这条 reservation 持久化为 `not_applied`。`uncertain` 仍只允许 reconciliation，`source_session_unavailable` 也不会自动改目标。
+超时后的“继续”**不是**重发。用同一个 `dispatch_id` 读 `dispatch-status`；若状态为 `uncertain`，先重新观测会话（`herdr-mcp webchat inspect SESSION_REF`）与真实页面，再决定任何事。`browser_offline` / `resource_unavailable` 表示目标当前不可达——等待并重新观测，绝不要为了探测存活而更换 idempotency key。对 `browser_session.create`，只有返回证据明确证明 `message_submitted=false` 且 `retry_safe=true` 的临时 `resource_unavailable`，才允许在重新观测后用同一个 key 再次 actuation；Runtime 会把这条 reservation 持久化为 `not_applied`。`uncertain` 仍只允许 reconciliation，`source_session_unavailable` 也不会自动改目标。只有已 settle 且在调用方授权范围内的 dispatch 才会包含 `dispatch.result.answer`（未 settle 前绝不返回部分文本）。
 
-停止正在运行的轮次是另一个私有操作（`herdr_mcp.browser_dispatch.stop`），当前没有 CLI 包装。需要它而手上只有 CLI 时，请如实说明这个边界，不要伪造一个“已停止”。
+停止正在运行的轮次使用 `herdr-mcp webchat stop DISPATCH_ID`（封装 `herdr_mcp.browser_dispatch.stop`）。它会如实报告 `stop_outcome`（`stopped`、`stop_requested`、`already_settled` 或 `not_stopped`）：已经 settle 的 dispatch 会保持终态 settled 不被覆盖，用户取消的轮次记为 `stopped` 而非 `failed`。
 
 ### 工作流 D —— Canonical handoff
 
@@ -357,7 +359,7 @@ Agent 应按这个顺序做：
 这一节刻意写清楚，避免有人针对尚不存在的能力写文档或做开发：
 
 - **不支持的浏览器操作**（runtime 返回 `code: "unsupported"`）：`browser_space.create`、`browser_space.open`、`browser_message.append`、`browser_composer.set_reasoning`、`browser_composer.set_apps`，以及带 `reasoning_effort` 或 `required_apps` 的 `browser_dispatch.submit`。
-- **支持但当前没有 CLI 包装**：`browser_dispatch.stop`、`browser_endpoint.inspect`、`browser_space.inspect`。它们可通过 runtime MCP 私有方法边界调用。`browser_session.open` 已通过 `herdr-mcp webchat open` 暴露。
+- **支持但当前没有 CLI 包装**：`browser_endpoint.inspect`、`browser_space.inspect`。它们可通过 runtime MCP 私有方法边界调用。`browser_session.open` 已通过 `herdr-mcp webchat open` 暴露，`browser_dispatch.stop` 已通过 `herdr-mcp webchat stop` 暴露。
 - **Handoff**：canonical 准备路径是 `herdr_mcp.browser_handoff.prepare`，本地 Agent 通过 `herdr-mcp webchat handoff` 使用它（复用它并接着做基于 source 的投递）。Web planner 与扩展 HUD 仍直接调用该私有方法。普通 `webchat create` 也接受 `--source-url` 来获得精确 source-window affinity；它不会生成或改写 handoff packet。
 - **`ego-browser`** 是开发/UAT 基础设施，既不是用户依赖，也不是这条 control plane 的替代品。
 - **完全没有暴露**：读取用户 ChatGPT 私有历史正文、经 dispatch 契约发送附件、任意 DOM 访问，以及 registry 未报告的任何 provider。

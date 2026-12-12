@@ -8,12 +8,12 @@ use crate::link::local_mcp::{
 use crate::link::request_core::RuntimeRequest;
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    BROWSER_DISPATCH_STATUS_METHOD, BROWSER_DISPATCH_SUBMIT_METHOD, BROWSER_ENDPOINT_LIST_METHOD,
-    BROWSER_HANDOFF_PREPARE_METHOD, BROWSER_PAGE_ACTION_METHOD, BROWSER_PAGE_LIFECYCLE_METHOD,
-    BROWSER_RESOURCE_INSPECT_METHOD, BROWSER_RESOURCE_LIST_METHOD, BROWSER_SESSION_ARCHIVE_METHOD,
-    BROWSER_SESSION_ARCHIVE_STATUS_METHOD, BROWSER_SESSION_CREATE_METHOD,
-    BROWSER_SESSION_OPEN_METHOD, BROWSER_SOURCE_RESOLVE_METHOD, WORK_MEMORY_RESUME_METHOD,
-    WORK_MEMORY_SEARCH_METHOD,
+    BROWSER_DISPATCH_STATUS_METHOD, BROWSER_DISPATCH_STOP_METHOD, BROWSER_DISPATCH_SUBMIT_METHOD,
+    BROWSER_ENDPOINT_LIST_METHOD, BROWSER_HANDOFF_PREPARE_METHOD, BROWSER_PAGE_ACTION_METHOD,
+    BROWSER_PAGE_LIFECYCLE_METHOD, BROWSER_RESOURCE_INSPECT_METHOD, BROWSER_RESOURCE_LIST_METHOD,
+    BROWSER_SESSION_ARCHIVE_METHOD, BROWSER_SESSION_ARCHIVE_STATUS_METHOD,
+    BROWSER_SESSION_CREATE_METHOD, BROWSER_SESSION_OPEN_METHOD, BROWSER_SOURCE_RESOLVE_METHOD,
+    WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD,
 };
 use crate::prompt::{
     AGENT_TASK_ACK_METHOD, AGENT_TASK_DISPATCH_METHOD, AGENT_TASK_INBOX_METHOD,
@@ -474,10 +474,18 @@ pub(crate) fn run_webchat(command: WebChatCommand) -> Result<ExitCode, String> {
                 Some(&grant),
             )?)
         }
-        WebChatCommand::DispatchStatus { dispatch_id } => print_private_result(call_private(
-            BROWSER_DISPATCH_STATUS_METHOD,
-            json!({"dispatch_id": dispatch_id}),
-            None,
+        WebChatCommand::DispatchStatus { dispatch_id } => {
+            print_private_result(webchat_dispatch_status(&dispatch_id, call_private)?)
+        }
+        WebChatCommand::Stop {
+            dispatch_id,
+            expected_generation,
+            idempotency_key,
+        } => print_private_result(webchat_stop(
+            &dispatch_id,
+            expected_generation,
+            idempotency_key,
+            call_private,
         )?),
         WebChatCommand::FanoutStatus { work_chain_id } => print_private_result(call_private(
             BROWSER_DISPATCH_STATUS_METHOD,
@@ -778,12 +786,89 @@ fn browser_grant_from_source_result(result: &Value) -> Result<BrowserGrant, Stri
     })
 }
 
+fn webchat_dispatch_status<F>(dispatch_id: &str, mut call: F) -> Result<Value, String>
+where
+    F: FnMut(&str, Value, Option<&BrowserGrant>) -> Result<Value, String>,
+{
+    let status = call(
+        BROWSER_DISPATCH_STATUS_METHOD,
+        json!({"dispatch_id": dispatch_id}),
+        None,
+    )?;
+    if status.get("ok").and_then(Value::as_bool) == Some(true)
+        && status
+            .pointer("/dispatch/result/settled")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && status.pointer("/dispatch/result/answer").is_none()
+        && let Some(session_ref) = status
+            .pointer("/dispatch/target_session_ref")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        && let Ok(grant) = grant_for_resource_with_call(session_ref, &mut call)
+    {
+        return call(
+            BROWSER_DISPATCH_STATUS_METHOD,
+            json!({"dispatch_id": dispatch_id}),
+            Some(&grant),
+        );
+    }
+    Ok(status)
+}
+
+fn webchat_stop<F>(
+    dispatch_id: &str,
+    expected_generation: Option<i64>,
+    idempotency_key: Option<String>,
+    mut call: F,
+) -> Result<Value, String>
+where
+    F: FnMut(&str, Value, Option<&BrowserGrant>) -> Result<Value, String>,
+{
+    let status = call(
+        BROWSER_DISPATCH_STATUS_METHOD,
+        json!({"dispatch_id": dispatch_id}),
+        None,
+    )?;
+    if status.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Ok(status);
+    }
+    let dispatch = status
+        .get("dispatch")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "browser dispatch status returned no dispatch".to_owned())?;
+    let target_session_ref = required_json_string(dispatch, "target_session_ref")?;
+    let dispatch_generation = dispatch
+        .get("expected_generation")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "browser dispatch is missing expected_generation".to_owned())?;
+    let grant = grant_for_resource_with_call(target_session_ref, &mut call)?;
+    let key = idempotency_key.unwrap_or_else(|| format!("stop:{dispatch_id}"));
+    call(
+        BROWSER_DISPATCH_STOP_METHOD,
+        json!({
+            "dispatch_id": dispatch_id,
+            "expected_generation": expected_generation.unwrap_or(dispatch_generation),
+            "idempotency_key": key,
+        }),
+        Some(&grant),
+    )
+}
+
 fn grant_for_resource(resource_ref: &str) -> Result<BrowserGrant, String> {
+    grant_for_resource_with_call(resource_ref, &mut call_private)
+}
+
+fn grant_for_resource_with_call<F>(resource_ref: &str, call: &mut F) -> Result<BrowserGrant, String>
+where
+    F: FnMut(&str, Value, Option<&BrowserGrant>) -> Result<Value, String>,
+{
     let mut current_ref = resource_ref.to_owned();
     let mut expected_endpoint: Option<String> = None;
     let mut expected_provider: Option<String> = None;
     for _ in 0..4 {
-        let result = call_private(
+        let result = call(
             BROWSER_RESOURCE_INSPECT_METHOD,
             json!({"resource_ref": current_ref}),
             None,
@@ -1842,5 +1927,142 @@ mod tests {
             Some("git.example.com/Team/Repo")
         );
         assert!(canonical_repo_id_from_remote("/tmp/repo").is_none());
+    }
+
+    #[test]
+    fn webchat_dispatch_status_upgrades_with_session_grant_when_settled() {
+        let mut calls: Vec<(String, Value, Option<BrowserGrant>)> = Vec::new();
+        let output = webchat_dispatch_status("bd_settled_1", |method, params, grant| {
+            calls.push((method.to_owned(), params.clone(), grant.cloned()));
+            match method {
+                BROWSER_DISPATCH_STATUS_METHOD if grant.is_none() => Ok(json!({
+                    "ok": true,
+                    "dispatch": {
+                        "dispatch_id": "bd_settled_1",
+                        "target_session_ref": "br_session_1",
+                        "expected_generation": 7,
+                        "result": {
+                            "settled": true,
+                            "answer_unavailable": {"reason": "caller_grant_missing"},
+                        }
+                    }
+                })),
+                BROWSER_RESOURCE_INSPECT_METHOD => Ok(json!({
+                    "ok": true,
+                    "resource": {
+                        "resource_ref": "br_session_1",
+                        "endpoint_ref": "bep_1",
+                        "provider": "chatgpt",
+                        "kind": "account"
+                    }
+                })),
+                BROWSER_DISPATCH_STATUS_METHOD if grant.is_some() => Ok(json!({
+                    "ok": true,
+                    "dispatch": {
+                        "dispatch_id": "bd_settled_1",
+                        "target_session_ref": "br_session_1",
+                        "expected_generation": 7,
+                        "result": {
+                            "settled": true,
+                            "answer": {
+                                "text": "hello world",
+                                "truncated": false,
+                                "bytes": 11,
+                                "assistant_message_ref": "assistant-1",
+                                "evidence_id": "ev_1",
+                            }
+                        }
+                    }
+                })),
+                other => panic!("unexpected method {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            output["dispatch"]["result"]["answer"]["text"],
+            "hello world"
+        );
+
+        let mut unsettled_calls = 0usize;
+        let unsettled = webchat_dispatch_status("bd_running_1", |method, _, _| {
+            unsettled_calls += 1;
+            assert_eq!(method, BROWSER_DISPATCH_STATUS_METHOD);
+            Ok(json!({
+                "ok": true,
+                "dispatch": {
+                    "dispatch_id": "bd_running_1",
+                    "target_session_ref": "br_session_1",
+                    "result": {"settled": false}
+                }
+            }))
+        })
+        .unwrap();
+        assert_eq!(unsettled_calls, 1);
+        assert_eq!(unsettled["dispatch"]["result"]["settled"], false);
+    }
+
+    #[test]
+    fn webchat_stop_resolves_grant_and_propagates_honest_outcomes() {
+        let mut seen_stop_grant: Option<BrowserGrant> = None;
+        let mut seen_stop_params: Option<Value> = None;
+        let stopped = webchat_stop(
+            "bd_running_1",
+            None,
+            None,
+            |method, params, grant| match method {
+                BROWSER_DISPATCH_STATUS_METHOD => Ok(json!({
+                    "ok": true,
+                    "dispatch": {
+                        "dispatch_id": "bd_running_1",
+                        "target_session_ref": "br_session_1",
+                        "expected_generation": 7,
+                    }
+                })),
+                BROWSER_RESOURCE_INSPECT_METHOD => Ok(json!({
+                    "ok": true,
+                    "resource": {
+                        "resource_ref": "br_session_1",
+                        "endpoint_ref": "bep_1",
+                        "provider": "chatgpt",
+                        "kind": "account"
+                    }
+                })),
+                BROWSER_DISPATCH_STOP_METHOD => {
+                    seen_stop_grant = grant.cloned();
+                    seen_stop_params = Some(params);
+                    Ok(json!({
+                        "ok": false,
+                        "code": "uncertain",
+                        "stop_outcome": "stop_requested",
+                        "delivery_state": "uncertain",
+                    }))
+                }
+                other => panic!("unexpected method {other}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(stopped["stop_outcome"], "stop_requested");
+        assert_eq!(
+            seen_stop_grant,
+            Some(BrowserGrant {
+                endpoint_ref: "bep_1".to_owned(),
+                provider: "chatgpt".to_owned(),
+                account_ref: "br_session_1".to_owned(),
+            })
+        );
+        assert_eq!(seen_stop_params.as_ref().unwrap()["expected_generation"], 7);
+        assert_eq!(
+            seen_stop_params.as_ref().unwrap()["idempotency_key"],
+            "stop:bd_running_1"
+        );
+
+        let missing = webchat_stop("bd_missing", None, None, |method, _, _| {
+            assert_eq!(method, BROWSER_DISPATCH_STATUS_METHOD);
+            Ok(json!({"ok": false, "code": "browser_dispatch_not_found"}))
+        })
+        .unwrap();
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["code"], "browser_dispatch_not_found");
     }
 }

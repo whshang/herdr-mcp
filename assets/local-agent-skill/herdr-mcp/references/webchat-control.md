@@ -69,7 +69,11 @@ Dispatch and observe:
 herdr-mcp webchat send --session-ref SESSION_REF --message MESSAGE \
   --expected-generation N --idempotency-key KEY [--work-chain-id WORK_CHAIN_ID]
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
+
+- When `dispatch-status` observes a settled dispatch within the caller's grant scope, `dispatch.result.answer` returns `{text, truncated, bytes, assistant_message_ref, evidence_id}` (capped at 64 KiB) from the linked Work Memory turn, or `dispatch.result.answer_unavailable` when no Work Memory turn was stored. Unsettled or `uncertain` dispatches never return partial text or `answer`.
+- `webchat stop` wraps `herdr_mcp.browser_dispatch.stop` and reports `stop_outcome` (`stopped`, `stop_requested`, `already_settled`, `not_stopped`). Already-settled dispatches stay settled, and user-cancelled turns count as `stopped`.
 
 Open an existing session without submitting a message:
 
@@ -135,7 +139,7 @@ continuity_id
 ## Current boundaries (do not document or emulate past these)
 
 - Not supported today (runtime returns `code: "unsupported"`): `browser_space.create`, `browser_space.open`, `browser_message.append`, `browser_composer.set_reasoning`, `browser_composer.set_apps`, and `dispatch.submit` with `reasoning_effort` or `required_apps`.
-- Supported private methods with **no CLI wrapper**: `browser_dispatch.stop`, `browser_endpoint.inspect`, `browser_space.inspect`, and the trusted-local read-only source resolver used internally by the CLI. `browser_session.open` is available through `herdr-mcp webchat open`; `browser_handoff.prepare` is reached through `herdr-mcp webchat handoff`. `webchat create --source-url URL` is available for exact source-window affinity and requires only the canonical source URL plus the normal message/idempotency inputs; the trusted local CLI resolves the exact endpoint/account route and attaches that grant internally, while Runtime resolves and validates the same canonical route again before mutation. An exact canonical URL observed by more than one browser session is ambiguous and fails closed as `browser_canonical_url_ambiguous`, so source-anchored create and handoff never retarget another profile/account's session.
+- Supported private methods with **no CLI wrapper**: `browser_endpoint.inspect`, `browser_space.inspect`, and the trusted-local read-only source resolver used internally by the CLI. `browser_dispatch.stop` is available through `herdr-mcp webchat stop`; `browser_session.open` is available through `herdr-mcp webchat open`; `browser_handoff.prepare` is reached through `herdr-mcp webchat handoff`. `webchat create --source-url URL` is available for exact source-window affinity and requires only the canonical source URL plus the normal message/idempotency inputs; the trusted local CLI resolves the exact endpoint/account route and attaches that grant internally, while Runtime resolves and validates the same canonical route again before mutation. An exact canonical URL observed by more than one browser session is ambiguous and fails closed as `browser_canonical_url_ambiguous`, so source-anchored create and handoff never retarget another profile/account's session.
 - `code: "caller_grant_missing"` has one of two causes. You may be off the trusted local path (for example a raw TCP MCP client; grants cannot be asserted over TCP — use the CLI), or the caller is a remote connector whose Page Assist grant is missing or stale (see the grant-binding note below).
 - `ego-browser` is development/UAT infrastructure, never a user dependency.
 

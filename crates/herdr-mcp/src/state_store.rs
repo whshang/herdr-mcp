@@ -838,6 +838,12 @@ pub struct BrowserDispatchResultRecord {
     pub replayed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserDispatchAnswerLookup {
+    Found(String),
+    Unavailable(&'static str),
+}
+
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -4284,7 +4290,7 @@ impl StateStore {
                  SET result_assistant_message_ref = ?2, result_turn_message_id = ?3,
                      result_evidence_id = ?4, result_settled_at = ?5,
                      updated_at = MAX(updated_at, ?5)
-                 WHERE dispatch_id = ?1 AND result_assistant_message_ref IS NULL",
+                 WHERE dispatch_id = ?1 AND result_assistant_message_ref IS NULL AND delivery_state = 'applied'",
                 params![
                     dispatch.dispatch_id,
                     input.assistant_message_ref,
@@ -4298,6 +4304,9 @@ impl StateStore {
             Some(record) => record,
             None => return Err("browser_dispatch_not_found".to_owned()),
         };
+        if changed != 1 && settled.delivery_state != BrowserDeliveryState::Applied {
+            return Err("browser_dispatch_result_unmatched".to_owned());
+        }
         if changed != 1
             && settled.result_assistant_message_ref.as_deref() != Some(input.assistant_message_ref)
         {
@@ -4308,6 +4317,137 @@ impl StateStore {
             turn_message_id: turn_message_id.unwrap_or_default(),
             evidence_id: evidence_id.unwrap_or_default(),
             replayed: changed != 1,
+        })
+    }
+
+    pub fn browser_dispatch_result_answer(
+        &self,
+        dispatch: &BrowserDispatchRecord,
+    ) -> Result<BrowserDispatchAnswerLookup, String> {
+        if dispatch.operation != "browser_dispatch.submit"
+            || dispatch.delivery_state != BrowserDeliveryState::Applied
+            || dispatch.result_assistant_message_ref.is_none()
+            || dispatch.result_settled_at.is_none()
+        {
+            return Ok(BrowserDispatchAnswerLookup::Unavailable("not_settled"));
+        }
+        let assistant_message_ref = dispatch
+            .result_assistant_message_ref
+            .as_deref()
+            .expect("checked is_some above");
+        let Some(work_chain_id) = dispatch.work_chain_id.as_deref() else {
+            return Ok(BrowserDispatchAnswerLookup::Unavailable(
+                "no_continuity_scope",
+            ));
+        };
+        let (Some(evidence_id), Some(turn_message_id)) = (
+            dispatch.result_evidence_id.as_deref(),
+            dispatch.result_turn_message_id.as_deref(),
+        ) else {
+            return Ok(BrowserDispatchAnswerLookup::Unavailable(
+                "work_memory_binding_missing",
+            ));
+        };
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT continuity_id, content
+                 FROM continuity_evidence
+                 WHERE evidence_id = ?1 AND kind = 'browser_result' AND provider = ?2 AND session_ref = ?3
+                 LIMIT 2",
+            )
+            .map_err(|error| format!("cannot prepare browser result evidence query: {error}"))?;
+        let mut rows = stmt
+            .query_map(
+                params![evidence_id, dispatch.provider, dispatch.target_session_ref],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|error| format!("cannot query browser result evidence: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("cannot read browser result evidence: {error}"))?;
+
+        let (continuity_id, content) = match rows.len() {
+            0 => {
+                return Ok(BrowserDispatchAnswerLookup::Unavailable(
+                    "evidence_not_found",
+                ));
+            }
+            1 => rows.remove(0),
+            _ => {
+                return Ok(BrowserDispatchAnswerLookup::Unavailable(
+                    "evidence_ambiguous",
+                ));
+            }
+        };
+
+        let parsed: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(value) => value,
+            Err(_) => {
+                return Ok(BrowserDispatchAnswerLookup::Unavailable(
+                    "evidence_mismatch",
+                ));
+            }
+        };
+        let matches_dispatch = parsed.get("schema").and_then(serde_json::Value::as_str)
+            == Some("herdr.browser_result_evidence/v1")
+            && parsed
+                .get("dispatch_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(dispatch.dispatch_id.as_str())
+            && parsed.get("provider").and_then(serde_json::Value::as_str)
+                == Some(dispatch.provider.as_str())
+            && parsed
+                .get("session_ref")
+                .and_then(serde_json::Value::as_str)
+                == Some(dispatch.target_session_ref.as_str())
+            && parsed
+                .get("expected_generation")
+                .and_then(serde_json::Value::as_i64)
+                == Some(dispatch.expected_generation)
+            && parsed
+                .get("assistant_message_ref")
+                .and_then(serde_json::Value::as_str)
+                == Some(assistant_message_ref)
+            && parsed
+                .get("turn_message_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(turn_message_id)
+            && parsed
+                .get("work_chain_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(work_chain_id);
+        if !matches_dispatch {
+            return Ok(BrowserDispatchAnswerLookup::Unavailable(
+                "evidence_mismatch",
+            ));
+        }
+
+        let text = self
+            .conn
+            .query_row(
+                "SELECT text
+                 FROM continuity_turns
+                 WHERE continuity_id = ?1
+                   AND message_id = ?2
+                   AND role = 'assistant'
+                   AND provider = ?3
+                   AND provider_session_ref = ?4
+                   AND provider_message_ref = ?5",
+                params![
+                    continuity_id,
+                    turn_message_id,
+                    dispatch.provider,
+                    dispatch.target_session_ref,
+                    assistant_message_ref
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("cannot read browser result turn: {error}"))?;
+        Ok(match text {
+            Some(text) => BrowserDispatchAnswerLookup::Found(text),
+            None => BrowserDispatchAnswerLookup::Unavailable("turn_not_found"),
         })
     }
 
@@ -8068,11 +8208,21 @@ impl StateStore {
         if parent_state != BrowserDeliveryState::Applied {
             return Err("browser_dispatch_not_stoppable".to_owned());
         }
+        if parent.result_assistant_message_ref.is_some() && parent.result_settled_at.is_some() {
+            let record = decode_browser_dispatch(parent)?;
+            tx.commit().map_err(|error| {
+                format!("cannot commit settled browser stop parent check: {error}")
+            })?;
+            return Ok(record);
+        }
         let changed = tx
             .execute(
                 "UPDATE browser_dispatches
                  SET delivery_state = 'stopped', updated_at = MAX(updated_at, ?2)
-                 WHERE dispatch_id = ?1 AND delivery_state = 'applied'",
+                 WHERE dispatch_id = ?1
+                   AND delivery_state = 'applied'
+                   AND result_assistant_message_ref IS NULL
+                   AND result_settled_at IS NULL",
                 params![parent_dispatch_id, updated_at],
             )
             .map_err(|error| format!("cannot mark browser dispatch stopped: {error}"))?;
@@ -15917,6 +16067,186 @@ mod tests {
             .unwrap();
         assert_eq!(b.dispatch.dispatch_id, dispatch_ids[1]);
         assert_eq!(work_memory_result_counts(&store), (2, 2));
+    }
+
+    #[test]
+    fn browser_dispatch_result_answer_follows_evidence_to_turn_and_rejects_mismatches() {
+        const WORK_CHAIN: &str = "wc_abababababababababababababababab";
+        let mut store = StateStore::open(":memory:").unwrap();
+        let (_endpoint_ref, dispatch_id) = applied_submit_fixture(
+            &mut store,
+            Some(WORK_CHAIN),
+            "answer readback prompt",
+            "answer-readback-key",
+        );
+        let session_ref = store
+            .browser_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-1"),
+                updated_at: 12,
+            })
+            .unwrap();
+        let settled = store
+            .settle_browser_dispatch_result_for_dispatch(
+                &dispatch_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &session_ref,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-1",
+                    assistant_message_ref: "assistant-msg-1",
+                    assistant_text: "exact settled assistant body",
+                    observed_at: 13,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            BrowserDispatchAnswerLookup::Found("exact settled assistant body".to_owned())
+        );
+
+        let mut mismatched = settled.dispatch.clone();
+        mismatched.expected_generation = 99;
+        assert_eq!(
+            store.browser_dispatch_result_answer(&mismatched).unwrap(),
+            BrowserDispatchAnswerLookup::Unavailable("evidence_mismatch")
+        );
+
+        let (_endpoint_no_scope, no_scope_id) =
+            applied_submit_fixture(&mut store, None, "no scope prompt", "answer-no-scope-key");
+        let no_scope_session = store
+            .browser_dispatch(&no_scope_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &no_scope_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-no-scope"),
+                updated_at: 14,
+            })
+            .unwrap();
+        let no_scope_settled = store
+            .settle_browser_dispatch_result_for_dispatch(
+                &no_scope_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &no_scope_session,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-no-scope",
+                    assistant_message_ref: "assistant-msg-no-scope",
+                    assistant_text: "no continuity scope answer",
+                    observed_at: 15,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&no_scope_settled.dispatch)
+                .unwrap(),
+            BrowserDispatchAnswerLookup::Unavailable("no_continuity_scope")
+        );
+    }
+
+    #[test]
+    fn mark_browser_dispatch_stopped_from_child_never_overwrites_settled_dispatch() {
+        const WORK_CHAIN: &str = "wc_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let mut store = StateStore::open(":memory:").unwrap();
+        let (endpoint_ref, dispatch_id) = applied_submit_fixture(
+            &mut store,
+            Some(WORK_CHAIN),
+            "already settled stop check",
+            "settled-stop-guard-key",
+        );
+        let session_ref = store
+            .browser_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-stop-guard"),
+                updated_at: 12,
+            })
+            .unwrap();
+        store
+            .settle_browser_dispatch_result_for_dispatch(
+                &dispatch_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &session_ref,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-stop-guard",
+                    assistant_message_ref: "assistant-msg-stop-guard",
+                    assistant_text: "settled before stop",
+                    observed_at: 13,
+                },
+            )
+            .unwrap();
+
+        let stop_req_digest = sha256_text("req-stop-guard");
+        let empty_digest = sha256_text("");
+        let stop_key_digest = sha256_text("key-stop-guard");
+        let BrowserDispatchReservation::Reserved(stop_child) = store
+            .reserve_browser_dispatch(BrowserDispatchReserveInput {
+                endpoint_ref: &endpoint_ref,
+                provider: "chatgpt",
+                operation: "browser_dispatch.stop",
+                target_session_ref: &session_ref,
+                request_digest: &stop_req_digest,
+                message_digest: &empty_digest,
+                message_canonical_digest: Some(&empty_digest),
+                reasoning_effort: None,
+                required_apps: &[],
+                expected_generation: 7,
+                idempotency_key_digest: &stop_key_digest,
+                parent_dispatch_id: Some(&dispatch_id),
+                authorization: None,
+                work_chain_id: Some(WORK_CHAIN),
+                lane_id: Some("lane-settle"),
+                created_at: 14,
+            })
+            .unwrap()
+        else {
+            panic!("expected reserved stop child");
+        };
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &stop_child.dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Stopped,
+                generation_owner: Some(7),
+                accepted_user_message_ref: None,
+                updated_at: 15,
+            })
+            .unwrap();
+
+        let parent_after = store
+            .mark_browser_dispatch_stopped_from_child(&stop_child.dispatch_id, 16)
+            .unwrap();
+        assert_eq!(parent_after.delivery_state, BrowserDeliveryState::Applied);
+        assert_eq!(parent_after.result_settled_at, Some(13));
+        assert_eq!(
+            parent_after.result_assistant_message_ref.as_deref(),
+            Some("assistant-msg-stop-guard")
+        );
     }
 
     #[test]

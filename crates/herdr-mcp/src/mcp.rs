@@ -30,8 +30,9 @@ use crate::prompt::{self, PromptRegistry};
 use crate::skill::SkillService;
 use crate::state_cache::EventCache;
 use crate::state_store::{
-    BrowserDeliveryState, BrowserDispatchAuthorizationInput, BrowserDispatchReservation,
-    BrowserDispatchReserveInput, BrowserDispatchUpdateInput, BrowserResourceResolveInput,
+    BrowserDeliveryState, BrowserDispatchAnswerLookup, BrowserDispatchAuthorizationInput,
+    BrowserDispatchRecord, BrowserDispatchReservation, BrowserDispatchReserveInput,
+    BrowserDispatchUpdateInput, BrowserResourceResolveInput,
     BrowserSessionArchiveIntentReservation, BrowserSessionReservation,
     BrowserSessionReservationInput, BrowserSessionReservationRecord, ContinuitySearchInput,
     MutationLeaseAcquireInput, MutationLeaseAcquireOutcome, MutationLeaseEnforcementVerdict,
@@ -7171,6 +7172,9 @@ fn browser_delivery_state_from_postcondition(
     if !evidence.resource_available {
         return Ok(BrowserDeliveryState::ResourceUnavailable);
     }
+    if operation == BrowserOperation::DispatchStop && browser_evidence_is_user_cancelled(evidence) {
+        return Ok(BrowserDeliveryState::Stopped);
+    }
     if evidence.rejected {
         return Ok(BrowserDeliveryState::Rejected);
     }
@@ -7755,6 +7759,38 @@ fn browser_dispatch_submit(
     response
 }
 
+fn browser_evidence_is_user_cancelled(evidence: &BrowserPostconditionEvidence) -> bool {
+    let Some(result) = evidence.result.as_ref() else {
+        return false;
+    };
+    if result.get("user_cancelled").and_then(Value::as_bool) == Some(true)
+        || result.get("cancelled_by_user").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    ["reason", "error"].into_iter().any(|field| {
+        matches!(
+            result.get(field).and_then(Value::as_str),
+            Some("user_cancelled" | "cancelled_by_user")
+        )
+    })
+}
+
+fn browser_stop_outcome(
+    delivery_state: BrowserDeliveryState,
+    target_settled: bool,
+) -> &'static str {
+    if target_settled {
+        "already_settled"
+    } else if delivery_state == BrowserDeliveryState::Stopped {
+        "stopped"
+    } else if delivery_state == BrowserDeliveryState::Uncertain {
+        "stop_requested"
+    } else {
+        "not_stopped"
+    }
+}
+
 /// Actuation params for `browser_dispatch.stop`: the caller's params plus the
 /// parent dispatch's target session, provider and canonical URL so the
 /// extension resolves the same tab that received the submit.
@@ -7816,11 +7852,23 @@ fn browser_dispatch_stop(
     if parent.expected_generation != expected_generation {
         return json!({"ok": false, "code": "stale_capability_generation"});
     }
+    if browser_dispatch_result_is_durable(&parent) {
+        return json!({
+            "ok": false,
+            "code": "browser_dispatch_already_settled",
+            "operation": BrowserOperation::DispatchStop.method(),
+            "stop_outcome": "already_settled",
+            "delivery_state": parent.delivery_state.as_str(),
+            "target_dispatch": browser_dispatch_json(parent),
+            "replayed": false,
+        });
+    }
     if parent.delivery_state == BrowserDeliveryState::Stopped {
         return json!({
             "ok": true,
             "code": Value::Null,
             "operation": BrowserOperation::DispatchStop.method(),
+            "stop_outcome": "stopped",
             "delivery_state": BrowserDeliveryState::Stopped.as_str(),
             "target_dispatch": browser_dispatch_json(parent),
             "replayed": true,
@@ -7859,8 +7907,8 @@ fn browser_dispatch_stop(
     });
     let reserved = match reservation {
         Ok(BrowserDispatchReservation::Existing(stop_dispatch)) => {
-            let success = stop_dispatch.delivery_state == BrowserDeliveryState::Stopped;
-            let target_dispatch = if success {
+            let delivery_state = stop_dispatch.delivery_state;
+            let target_dispatch = if delivery_state == BrowserDeliveryState::Stopped {
                 match store_guard
                     .mark_browser_dispatch_stopped_from_child(&stop_dispatch.dispatch_id, now)
                 {
@@ -7870,11 +7918,27 @@ fn browser_dispatch_stop(
             } else {
                 parent
             };
+            let target_settled = browser_dispatch_result_is_durable(&target_dispatch);
+            let stop_outcome = browser_stop_outcome(delivery_state, target_settled);
+            let success = !target_settled && delivery_state == BrowserDeliveryState::Stopped;
+            let code = if target_settled {
+                json!("browser_dispatch_already_settled")
+            } else if success {
+                Value::Null
+            } else {
+                json!(delivery_state.as_str())
+            };
+            let reported_delivery_state = if target_settled {
+                target_dispatch.delivery_state.as_str()
+            } else {
+                delivery_state.as_str()
+            };
             return json!({
                 "ok": success,
-                "code": if success { Value::Null } else { json!(stop_dispatch.delivery_state.as_str()) },
+                "code": code,
                 "operation": BrowserOperation::DispatchStop.method(),
-                "delivery_state": stop_dispatch.delivery_state.as_str(),
+                "stop_outcome": stop_outcome,
+                "delivery_state": reported_delivery_state,
                 "dispatch": browser_dispatch_json(stop_dispatch),
                 "target_dispatch": browser_dispatch_json(target_dispatch),
                 "replayed": true,
@@ -7969,23 +8033,56 @@ fn browser_dispatch_stop(
         parent
     };
     let work_memory_writeback = browser_dispatch_work_memory_writeback(&mut store, &stop_dispatch);
-    let success = delivery_state == BrowserDeliveryState::Stopped;
-    json!({
+    let target_settled = browser_dispatch_result_is_durable(&target_dispatch);
+    let stop_outcome = browser_stop_outcome(delivery_state, target_settled);
+    let success = !target_settled && delivery_state == BrowserDeliveryState::Stopped;
+    let code = if target_settled {
+        json!("browser_dispatch_already_settled")
+    } else if success {
+        Value::Null
+    } else {
+        json!(delivery_state.as_str())
+    };
+    let reported_delivery_state = if target_settled {
+        target_dispatch.delivery_state.as_str()
+    } else {
+        delivery_state.as_str()
+    };
+    let reason = if !target_settled
+        && matches!(
+            delivery_state,
+            BrowserDeliveryState::ResourceUnavailable | BrowserDeliveryState::Rejected
+        ) {
+        match browser_resource_unavailable_reason(&evidence) {
+            Ok(reason) => Some(reason),
+            Err(error) => return browser_store_error(error),
+        }
+    } else {
+        None
+    };
+    let mut response = json!({
         "ok": success,
-        "code": if success { Value::Null } else { json!(delivery_state.as_str()) },
+        "code": code,
         "operation": BrowserOperation::DispatchStop.method(),
-        "delivery_state": delivery_state.as_str(),
+        "stop_outcome": stop_outcome,
+        "delivery_state": reported_delivery_state,
         "dispatch": browser_dispatch_json(stop_dispatch),
         "target_dispatch": browser_dispatch_json(target_dispatch),
         "replayed": false,
         "work_memory_writeback": work_memory_writeback,
-    })
+    });
+    if let Some(reason) = reason {
+        response["reason"] = json!(reason);
+    }
+    response
 }
 
 fn browser_dispatch_status(
     store: &std::sync::Arc<std::sync::Mutex<StateStore>>,
     dispatch_id: &str,
     actuator: Option<&dyn BrowserActuator>,
+    caller_webchat_control_grants: &[BrowserCallerGrant],
+    caller_authorization: Option<&BrowserCallerAuthorization>,
 ) -> Value {
     let store_ref = store;
     let dispatch = {
@@ -8190,20 +8287,26 @@ fn browser_dispatch_status(
                     browser_dispatch_work_memory_writeback(&mut store, &settled);
                 drop(store);
                 let settled = maybe_reconcile_browser_dispatch_result(store_ref, actuator, settled);
-                let work_memory_writeback = if settled.result_settled_at.is_some() {
-                    store_ref
-                        .lock()
-                        .ok()
-                        .map(|mut guard| {
+                let (work_memory_writeback, dispatch_json) = match store_ref.lock() {
+                    Ok(mut guard) => {
+                        let writeback = if settled.result_settled_at.is_some() {
                             browser_dispatch_work_memory_writeback(&mut guard, &settled)
-                        })
-                        .unwrap_or(work_memory_writeback)
-                } else {
-                    work_memory_writeback
+                        } else {
+                            work_memory_writeback
+                        };
+                        let projected = browser_dispatch_status_json(
+                            &guard,
+                            settled,
+                            caller_webchat_control_grants,
+                            caller_authorization,
+                        );
+                        (writeback, projected)
+                    }
+                    Err(_) => (work_memory_writeback, browser_dispatch_json(settled)),
                 };
                 return json!({
                     "ok": true,
-                    "dispatch": browser_dispatch_json(settled),
+                    "dispatch": dispatch_json,
                     "target_dispatch": target_dispatch,
                     "reconciled": true,
                     "reconciliation_code": Value::Null,
@@ -8224,10 +8327,19 @@ fn browser_dispatch_status(
     } else {
         dispatch
     };
+    let dispatch_json = match store.lock() {
+        Ok(guard) => browser_dispatch_status_json(
+            &guard,
+            dispatch,
+            caller_webchat_control_grants,
+            caller_authorization,
+        ),
+        Err(_) => return json!({"ok": false, "code": "browser_operation_store_unavailable"}),
+    };
 
     json!({
         "ok": true,
-        "dispatch": browser_dispatch_json(dispatch),
+        "dispatch": dispatch_json,
         "reconciled": false,
         "reconciliation_code": Value::Null,
     })
@@ -11731,7 +11843,13 @@ fn browser_operation_call_with_controls(
                 return browser_work_chain_fanout_status(store, work_chain_id);
             }
             let dispatch_id = params.get("dispatch_id").and_then(Value::as_str).unwrap();
-            browser_dispatch_status(store, dispatch_id, browser_actuator)
+            browser_dispatch_status(
+                store,
+                dispatch_id,
+                browser_actuator,
+                caller_webchat_control_grants,
+                controls.caller_authorization,
+            )
         }
         BrowserOperation::DispatchStop => browser_dispatch_stop(
             store,
@@ -12908,6 +13026,111 @@ fn browser_work_chain_fanout_status(
         "counts": counts,
         "dispatches": dispatches,
     })
+}
+
+const BROWSER_DISPATCH_ANSWER_MAX_BYTES: usize = 64 * 1024;
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn browser_dispatch_answer_authorized(
+    store: &StateStore,
+    dispatch: &BrowserDispatchRecord,
+    caller_webchat_control_grants: &[BrowserCallerGrant],
+    caller_authorization: Option<&BrowserCallerAuthorization>,
+) -> bool {
+    let Ok(Some(session)) = store.browser_resource(&dispatch.target_session_ref) else {
+        return false;
+    };
+    if session.kind != "session"
+        || session.endpoint_ref != dispatch.endpoint_ref
+        || session.provider != dispatch.provider
+    {
+        return false;
+    }
+    let Ok(account_ref) = browser_resource_account_ref(store, &session) else {
+        return false;
+    };
+    let grant_ok = caller_webchat_control_grants.iter().any(|grant| {
+        webchat_control_grant_covers(grant, &dispatch.endpoint_ref, &dispatch.provider)
+            && (grant.account_ref == WEBCHAT_CONTROL_PROVIDER_SCOPE_ACCOUNT
+                || grant.account_ref == account_ref)
+    });
+    if !grant_ok {
+        return false;
+    }
+    if let (Some(owner), Some(caller)) = (
+        dispatch.authorization_principal_ref.as_deref(),
+        caller_authorization,
+    ) && caller.principal_ref != owner
+    {
+        return false;
+    }
+    true
+}
+
+fn browser_dispatch_status_json(
+    store: &StateStore,
+    dispatch: BrowserDispatchRecord,
+    caller_webchat_control_grants: &[BrowserCallerGrant],
+    caller_authorization: Option<&BrowserCallerAuthorization>,
+) -> Value {
+    let settled = dispatch.operation == "browser_dispatch.submit"
+        && dispatch.delivery_state == BrowserDeliveryState::Applied
+        && browser_dispatch_result_is_durable(&dispatch);
+    let answer_patch = if settled {
+        if !browser_dispatch_answer_authorized(
+            store,
+            &dispatch,
+            caller_webchat_control_grants,
+            caller_authorization,
+        ) {
+            Some((
+                "answer_unavailable",
+                json!({"reason": "caller_grant_missing"}),
+            ))
+        } else {
+            match store.browser_dispatch_result_answer(&dispatch) {
+                Ok(BrowserDispatchAnswerLookup::Found(full_text)) => {
+                    let total_bytes = full_text.len();
+                    let (bounded, truncated) =
+                        truncate_utf8_prefix(&full_text, BROWSER_DISPATCH_ANSWER_MAX_BYTES);
+                    Some((
+                        "answer",
+                        json!({
+                            "text": bounded,
+                            "truncated": truncated,
+                            "bytes": total_bytes,
+                            "assistant_message_ref": dispatch.result_assistant_message_ref.clone(),
+                            "evidence_id": dispatch.result_evidence_id.clone(),
+                        }),
+                    ))
+                }
+                Ok(BrowserDispatchAnswerLookup::Unavailable(reason)) => {
+                    Some(("answer_unavailable", json!({"reason": reason})))
+                }
+                Err(_) => Some(("answer_unavailable", json!({"reason": "store_unavailable"}))),
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut out = browser_dispatch_json(dispatch);
+    if let Some((key, value)) = answer_patch
+        && let Some(result) = out.get_mut("result").and_then(Value::as_object_mut)
+    {
+        result.insert(key.to_owned(), value);
+    }
+    out
 }
 
 fn browser_dispatch_json(dispatch: crate::state_store::BrowserDispatchRecord) -> Value {
@@ -22968,7 +23191,13 @@ mod tests {
             rendered: submitted,
             accepted_ref: "claude-dom-v1:123e4567-e89b-12d3-a456-426614174000:user:4",
         };
-        let status = browser_dispatch_status(&store, &first_dispatch.dispatch_id, Some(&actuator));
+        let status = browser_dispatch_status(
+            &store,
+            &first_dispatch.dispatch_id,
+            Some(&actuator),
+            &[],
+            None,
+        );
         assert_eq!(status["reconciled"], true);
         assert_eq!(status["dispatch"]["delivery_state"], "applied");
         assert_eq!(
@@ -23015,8 +23244,13 @@ mod tests {
                 })
                 .unwrap()
         };
-        let second_status =
-            browser_dispatch_status(&store, &second_dispatch.dispatch_id, Some(&actuator));
+        let second_status = browser_dispatch_status(
+            &store,
+            &second_dispatch.dispatch_id,
+            Some(&actuator),
+            &[],
+            None,
+        );
         assert_eq!(second_status["reconciled"], false);
         assert_eq!(second_status["dispatch"]["delivery_state"], "uncertain");
     }
@@ -23080,7 +23314,8 @@ mod tests {
             };
             assert_eq!(dispatch.delivery_state, BrowserDeliveryState::Uncertain);
             let actuator = CanonicalOnlyReconcileActuator { rendered };
-            let status = browser_dispatch_status(&store, &dispatch.dispatch_id, Some(&actuator));
+            let status =
+                browser_dispatch_status(&store, &dispatch.dispatch_id, Some(&actuator), &[], None);
             let state = status["dispatch"]["delivery_state"].as_str().unwrap();
             if canonical_digest.is_some() {
                 assert_eq!(status["reconciled"], true, "{name}");
@@ -24090,6 +24325,591 @@ mod tests {
         assert!(!browser_dispatch_result_is_durable(
             &settled_without_work_memory
         ));
+    }
+
+    #[test]
+    fn browser_dispatch_status_returns_bounded_settled_answer_only_when_authorized_and_settled() {
+        use crate::state_store::{
+            BrowserDispatchReserveInput, BrowserDispatchResultInput, BrowserDispatchUpdateInput,
+            BrowserEndpointConsentInput, BrowserEndpointRegistrationInput,
+            BrowserProviderObservationInput, BrowserResourceObservationInput,
+            WorkMemoryBindingInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let (endpoint_ref, account_ref, session_ref, foreign_endpoint, foreign_account) = {
+            let mut guard = store.lock().unwrap();
+            let endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "answer-readback-profile",
+                    browser_family: "chrome",
+                    extension_version: "0.1.91",
+                    observed_at: 10,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 7,
+                    capabilities_json: r#"{"operations":["composer.submit","generation.status"]}"#,
+                    observed_at: 11,
+                })
+                .unwrap();
+            guard
+                .set_browser_endpoint_consent(BrowserEndpointConsentInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    expected_revision: 0,
+                    webchat_control_allowed: true,
+                    tool_bridge_allowed: false,
+                    tool_bridge_mutation_allowed: false,
+                    observed_at: 12,
+                })
+                .unwrap();
+            let account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "answer-account-1",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 13,
+                })
+                .unwrap();
+            let foreign_account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "answer-account-2",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 13,
+                })
+                .unwrap();
+            let session = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&account.resource_ref),
+                    native_identity: "answer-session-1",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 14,
+                })
+                .unwrap();
+            guard
+                .bind_work_memory(WorkMemoryBindingInput {
+                    continuity_id: "wm:answer-readback",
+                    project_ref: "project:answer-readback",
+                    repo_id: "github.com/whshang/herdr-mcp",
+                    work_chain_id: "wc_11111111111111111111111111111111",
+                    provider: "chatgpt",
+                    account_ref: Some(&account.resource_ref),
+                    space_ref: None,
+                    session_ref: &session.resource_ref,
+                    bound_at: 15,
+                })
+                .unwrap();
+            let foreign_endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "answer-readback-foreign-profile",
+                    browser_family: "chrome",
+                    extension_version: "0.1.91",
+                    observed_at: 16,
+                })
+                .unwrap();
+            (
+                endpoint.endpoint_ref,
+                account.resource_ref,
+                session.resource_ref,
+                foreign_endpoint.endpoint_ref,
+                foreign_account.resource_ref,
+            )
+        };
+
+        let owner_grant = [BrowserCallerGrant {
+            endpoint_ref: endpoint_ref.clone(),
+            provider: "chatgpt".to_owned(),
+            account_ref: account_ref.clone(),
+            device_id: None,
+        }];
+        let owner_auth = BrowserCallerAuthorization {
+            principal_ref: "connector:conn_owner_12345678".to_owned(),
+            connector_id: "conn_owner_12345678".to_owned(),
+            grant_generation: 1,
+        };
+
+        // 1. Unsettled / uncertain dispatch never exposes answer or partial text.
+        let dispatch_id = {
+            let mut guard = store.lock().unwrap();
+            let BrowserDispatchReservation::Reserved(dispatch) = guard
+                .reserve_browser_dispatch(BrowserDispatchReserveInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    operation: "browser_dispatch.submit",
+                    target_session_ref: &session_ref,
+                    request_digest: &browser_sha256("req-answer-1"),
+                    message_digest: &browser_sha256("msg-answer-1"),
+                    message_canonical_digest: None,
+                    reasoning_effort: None,
+                    required_apps: &[],
+                    expected_generation: 7,
+                    idempotency_key_digest: &browser_sha256("key-answer-1"),
+                    parent_dispatch_id: None,
+                    authorization: Some(BrowserDispatchAuthorizationInput {
+                        principal_ref: &owner_auth.principal_ref,
+                        connector_id: &owner_auth.connector_id,
+                        grant_generation: owner_auth.grant_generation,
+                    }),
+                    work_chain_id: Some("wc_11111111111111111111111111111111"),
+                    lane_id: Some("lane-answer"),
+                    created_at: 20,
+                })
+                .unwrap()
+            else {
+                panic!("expected reserved dispatch");
+            };
+            guard
+                .update_browser_dispatch(BrowserDispatchUpdateInput {
+                    dispatch_id: &dispatch.dispatch_id,
+                    expected_generation: 7,
+                    delivery_state: BrowserDeliveryState::Uncertain,
+                    generation_owner: None,
+                    accepted_user_message_ref: None,
+                    updated_at: 21,
+                })
+                .unwrap();
+            dispatch.dispatch_id
+        };
+
+        let uncertain_status =
+            browser_dispatch_status(&store, &dispatch_id, None, &owner_grant, Some(&owner_auth));
+        assert!(
+            uncertain_status["dispatch"]["result"]
+                .get("answer")
+                .is_none()
+        );
+        assert!(
+            uncertain_status["dispatch"]["result"]
+                .get("answer_unavailable")
+                .is_none()
+        );
+
+        {
+            let mut guard = store.lock().unwrap();
+            guard
+                .settle_uncertain_browser_dispatch(BrowserDispatchUpdateInput {
+                    dispatch_id: &dispatch_id,
+                    expected_generation: 7,
+                    delivery_state: BrowserDeliveryState::Applied,
+                    generation_owner: Some(7),
+                    accepted_user_message_ref: Some("user-answer-1"),
+                    updated_at: 22,
+                })
+                .unwrap();
+        }
+        let unsettled_applied =
+            browser_dispatch_status(&store, &dispatch_id, None, &owner_grant, Some(&owner_auth));
+        assert_eq!(unsettled_applied["dispatch"]["result"]["settled"], false);
+        assert!(
+            unsettled_applied["dispatch"]["result"]
+                .get("answer")
+                .is_none()
+        );
+
+        // 2. Oversized settled UTF-8 text (>64 KiB) is bounded cleanly at char boundary.
+        let large_text = "界".repeat(25_000); // 75,000 bytes > 64 KiB
+        assert!(large_text.len() > BROWSER_DISPATCH_ANSWER_MAX_BYTES);
+        {
+            let mut guard = store.lock().unwrap();
+            guard
+                .settle_browser_dispatch_result_for_dispatch(
+                    &dispatch_id,
+                    BrowserDispatchResultInput {
+                        provider: "chatgpt",
+                        session_ref: &session_ref,
+                        expected_generation: 7,
+                        accepted_user_message_ref: "user-answer-1",
+                        assistant_message_ref: "assistant-answer-1",
+                        assistant_text: &large_text,
+                        observed_at: 23,
+                    },
+                )
+                .unwrap();
+        }
+
+        let settled_status =
+            browser_dispatch_status(&store, &dispatch_id, None, &owner_grant, Some(&owner_auth));
+        let answer = &settled_status["dispatch"]["result"]["answer"];
+        assert_eq!(answer["truncated"], true);
+        assert_eq!(answer["bytes"], large_text.len() as u64);
+        assert_eq!(answer["assistant_message_ref"], "assistant-answer-1");
+        assert!(answer["evidence_id"].as_str().unwrap().starts_with("ev_"));
+        let returned_text = answer["text"].as_str().unwrap();
+        assert!(returned_text.len() <= BROWSER_DISPATCH_ANSWER_MAX_BYTES);
+        assert!(large_text.starts_with(returned_text));
+
+        // 3. Foreign endpoint / account / principal / grantless callers must never see text.
+        let wrong_account_grant = [BrowserCallerGrant {
+            endpoint_ref: endpoint_ref.clone(),
+            provider: "chatgpt".to_owned(),
+            account_ref: foreign_account,
+            device_id: None,
+        }];
+        let wrong_endpoint_grant = [BrowserCallerGrant {
+            endpoint_ref: foreign_endpoint,
+            provider: "chatgpt".to_owned(),
+            account_ref: account_ref.clone(),
+            device_id: None,
+        }];
+        let foreign_auth = BrowserCallerAuthorization {
+            principal_ref: "connector:conn_foreign_123456".to_owned(),
+            connector_id: "conn_foreign_123456".to_owned(),
+            grant_generation: 1,
+        };
+        for (label, grants, auth) in [
+            ("grantless", &[][..], None),
+            ("wrong_account", &wrong_account_grant[..], Some(&owner_auth)),
+            (
+                "wrong_endpoint",
+                &wrong_endpoint_grant[..],
+                Some(&owner_auth),
+            ),
+            ("wrong_principal", &owner_grant[..], Some(&foreign_auth)),
+        ] {
+            let denied = browser_dispatch_status(&store, &dispatch_id, None, grants, auth);
+            assert!(
+                denied["dispatch"]["result"].get("answer").is_none(),
+                "{label} must not receive answer"
+            );
+            assert_eq!(
+                denied["dispatch"]["result"]["answer_unavailable"]["reason"],
+                "caller_grant_missing",
+                "{label}"
+            );
+            assert!(!denied.to_string().contains("界"), "{label}");
+        }
+
+        // 4. Settled dispatch without continuity scope reports answer_unavailable honestly.
+        let no_scope_id = {
+            let mut guard = store.lock().unwrap();
+            let BrowserDispatchReservation::Reserved(dispatch) = guard
+                .reserve_browser_dispatch(BrowserDispatchReserveInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    operation: "browser_dispatch.submit",
+                    target_session_ref: &session_ref,
+                    request_digest: &browser_sha256("req-answer-noscope"),
+                    message_digest: &browser_sha256("msg-answer-noscope"),
+                    message_canonical_digest: None,
+                    reasoning_effort: None,
+                    required_apps: &[],
+                    expected_generation: 7,
+                    idempotency_key_digest: &browser_sha256("key-answer-noscope"),
+                    parent_dispatch_id: None,
+                    authorization: None,
+                    work_chain_id: None,
+                    lane_id: None,
+                    created_at: 30,
+                })
+                .unwrap()
+            else {
+                panic!("expected no-scope dispatch");
+            };
+            guard
+                .update_browser_dispatch(BrowserDispatchUpdateInput {
+                    dispatch_id: &dispatch.dispatch_id,
+                    expected_generation: 7,
+                    delivery_state: BrowserDeliveryState::Applied,
+                    generation_owner: Some(7),
+                    accepted_user_message_ref: Some("user-noscope-1"),
+                    updated_at: 31,
+                })
+                .unwrap();
+            guard
+                .settle_browser_dispatch_result_for_dispatch(
+                    &dispatch.dispatch_id,
+                    BrowserDispatchResultInput {
+                        provider: "chatgpt",
+                        session_ref: &session_ref,
+                        expected_generation: 7,
+                        accepted_user_message_ref: "user-noscope-1",
+                        assistant_message_ref: "assistant-noscope-1",
+                        assistant_text: "not in continuity",
+                        observed_at: 32,
+                    },
+                )
+                .unwrap();
+            dispatch.dispatch_id
+        };
+        let no_scope_status =
+            browser_dispatch_status(&store, &no_scope_id, None, &owner_grant, None);
+        assert!(
+            no_scope_status["dispatch"]["result"]
+                .get("answer")
+                .is_none()
+        );
+        assert_eq!(
+            no_scope_status["dispatch"]["result"]["answer_unavailable"]["reason"],
+            "no_continuity_scope"
+        );
+    }
+
+    #[test]
+    fn browser_dispatch_stop_honesty_preserves_settled_and_treats_user_cancelled_as_stopped() {
+        use crate::state_store::{
+            BrowserDispatchReserveInput, BrowserDispatchResultInput, BrowserDispatchUpdateInput,
+            BrowserEndpointConsentInput, BrowserEndpointRegistrationInput,
+            BrowserProviderObservationInput, BrowserResourceObservationInput,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let (endpoint_ref, session_ref) = {
+            let mut guard = store.lock().unwrap();
+            let endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "stop-honesty-profile",
+                    browser_family: "chrome",
+                    extension_version: "0.1.91",
+                    observed_at: 10,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 7,
+                    capabilities_json:
+                        r#"{"operations":["composer.submit","generation.status","generation.stop"]}"#,
+                    observed_at: 11,
+                })
+                .unwrap();
+            guard
+                .set_browser_endpoint_consent(BrowserEndpointConsentInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    expected_revision: 0,
+                    webchat_control_allowed: true,
+                    tool_bridge_allowed: false,
+                    tool_bridge_mutation_allowed: false,
+                    observed_at: 12,
+                })
+                .unwrap();
+            let account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "stop-honesty-account",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 13,
+                })
+                .unwrap();
+            let session = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&account.resource_ref),
+                    native_identity: "stop-honesty-session",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 14,
+                })
+                .unwrap();
+            (endpoint.endpoint_ref, session.resource_ref)
+        };
+
+        struct CountingUserCancelActuator {
+            calls: AtomicUsize,
+            user_cancelled: bool,
+        }
+        impl BrowserActuator for CountingUserCancelActuator {
+            fn actuate(
+                &self,
+                _operation: &str,
+                _params: &Value,
+                expected_generation: i64,
+                _dispatch_id: Option<&str>,
+            ) -> Result<BrowserPostconditionEvidence, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BrowserPostconditionEvidence {
+                    observed_generation: expected_generation,
+                    command_accepted: self.user_cancelled,
+                    browser_online: true,
+                    resource_available: true,
+                    rejected: self.user_cancelled,
+                    stable_resource_ref_observed: true,
+                    lifecycle_observed: true,
+                    canonical_url_observed: true,
+                    accepted_message_observed: false,
+                    message_baseline_advanced: false,
+                    reasoning_effort_readback: None,
+                    required_apps_readback: Vec::new(),
+                    generation_owner: Some(expected_generation),
+                    generation_status_observed: true,
+                    generation_stopped: false,
+                    endpoint_last_seen_age_ms: None,
+                    result: self
+                        .user_cancelled
+                        .then(|| json!({"user_cancelled": true, "reason": "user_cancelled"})),
+                })
+            }
+        }
+
+        // 1. Stop on an already-settled dispatch refuses without actuating and keeps settled.
+        let settled_id = {
+            let mut guard = store.lock().unwrap();
+            let BrowserDispatchReservation::Reserved(dispatch) = guard
+                .reserve_browser_dispatch(BrowserDispatchReserveInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    operation: "browser_dispatch.submit",
+                    target_session_ref: &session_ref,
+                    request_digest: &browser_sha256("req-stop-settled"),
+                    message_digest: &browser_sha256("msg-stop-settled"),
+                    message_canonical_digest: None,
+                    reasoning_effort: None,
+                    required_apps: &[],
+                    expected_generation: 7,
+                    idempotency_key_digest: &browser_sha256("key-stop-settled"),
+                    parent_dispatch_id: None,
+                    authorization: None,
+                    work_chain_id: None,
+                    lane_id: None,
+                    created_at: 20,
+                })
+                .unwrap()
+            else {
+                panic!("expected settled dispatch");
+            };
+            guard
+                .update_browser_dispatch(BrowserDispatchUpdateInput {
+                    dispatch_id: &dispatch.dispatch_id,
+                    expected_generation: 7,
+                    delivery_state: BrowserDeliveryState::Applied,
+                    generation_owner: Some(7),
+                    accepted_user_message_ref: Some("user-stop-settled"),
+                    updated_at: 21,
+                })
+                .unwrap();
+            guard
+                .settle_browser_dispatch_result_for_dispatch(
+                    &dispatch.dispatch_id,
+                    BrowserDispatchResultInput {
+                        provider: "chatgpt",
+                        session_ref: &session_ref,
+                        expected_generation: 7,
+                        accepted_user_message_ref: "user-stop-settled",
+                        assistant_message_ref: "assistant-stop-settled",
+                        assistant_text: "already finished",
+                        observed_at: 22,
+                    },
+                )
+                .unwrap();
+            dispatch.dispatch_id
+        };
+
+        let no_actuate = CountingUserCancelActuator {
+            calls: AtomicUsize::new(0),
+            user_cancelled: false,
+        };
+        let already_settled = browser_operation_call_with_grant(
+            &store,
+            "herdr_mcp.browser_dispatch.stop",
+            &json!({
+                "dispatch_id": settled_id,
+                "expected_generation": 7,
+                "idempotency_key": "stop-already-settled"
+            }),
+            true,
+            Some(&no_actuate),
+        );
+        assert_eq!(already_settled["ok"], false);
+        assert_eq!(already_settled["code"], "browser_dispatch_already_settled");
+        assert_eq!(already_settled["stop_outcome"], "already_settled");
+        assert_eq!(
+            already_settled["target_dispatch"]["delivery_state"],
+            "applied"
+        );
+        assert_eq!(
+            already_settled["target_dispatch"]["execution_state"],
+            "settled"
+        );
+        assert_eq!(no_actuate.calls.load(Ordering::SeqCst), 0);
+
+        // 2. User-cancelled counts as stopped (not failed).
+        let cancel_id = {
+            let mut guard = store.lock().unwrap();
+            let BrowserDispatchReservation::Reserved(dispatch) = guard
+                .reserve_browser_dispatch(BrowserDispatchReserveInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    operation: "browser_dispatch.submit",
+                    target_session_ref: &session_ref,
+                    request_digest: &browser_sha256("req-stop-user-cancel"),
+                    message_digest: &browser_sha256("msg-stop-user-cancel"),
+                    message_canonical_digest: None,
+                    reasoning_effort: None,
+                    required_apps: &[],
+                    expected_generation: 7,
+                    idempotency_key_digest: &browser_sha256("key-stop-user-cancel"),
+                    parent_dispatch_id: None,
+                    authorization: None,
+                    work_chain_id: None,
+                    lane_id: None,
+                    created_at: 30,
+                })
+                .unwrap()
+            else {
+                panic!("expected cancel dispatch");
+            };
+            guard
+                .update_browser_dispatch(BrowserDispatchUpdateInput {
+                    dispatch_id: &dispatch.dispatch_id,
+                    expected_generation: 7,
+                    delivery_state: BrowserDeliveryState::Applied,
+                    generation_owner: Some(7),
+                    accepted_user_message_ref: Some("user-stop-cancel"),
+                    updated_at: 31,
+                })
+                .unwrap();
+            dispatch.dispatch_id
+        };
+        let cancel_actuator = CountingUserCancelActuator {
+            calls: AtomicUsize::new(0),
+            user_cancelled: true,
+        };
+        let cancelled = browser_operation_call_with_grant(
+            &store,
+            "herdr_mcp.browser_dispatch.stop",
+            &json!({
+                "dispatch_id": cancel_id,
+                "expected_generation": 7,
+                "idempotency_key": "stop-user-cancel"
+            }),
+            true,
+            Some(&cancel_actuator),
+        );
+        assert_eq!(cancelled["ok"], true);
+        assert_eq!(cancelled["delivery_state"], "stopped");
+        assert_eq!(cancelled["stop_outcome"], "stopped");
+        assert_eq!(cancelled["target_dispatch"]["delivery_state"], "stopped");
+        assert_eq!(cancelled["target_dispatch"]["execution_state"], "stopped");
     }
 
     #[test]

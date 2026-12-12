@@ -20,11 +20,11 @@
     },
     {
       "path": "references/webchat-control.md",
-      "sha256": "1a72286076a405766e41ae185600f3e4d011b8f12ce37d372641f8801196cd61"
+      "sha256": "09710eca3758e9323bd2479af174a2de27fd10c09af7a85c3ed69c822057b046"
     },
     {
       "path": "references/webchat.md",
-      "sha256": "4d89882f71ea5968581d4b77c2a22cda4ec1cfd7a5c95947682678b09e3b87b3"
+      "sha256": "c2d60e540718c90e962289413563a9eb8b7fc0a35df285aa5bb680995511fd0a"
     },
     {
       "path": "references/resources.md",
