@@ -786,32 +786,44 @@ fn browser_grant_from_source_result(result: &Value) -> Result<BrowserGrant, Stri
     })
 }
 
+fn resolve_dispatch_session_grant<F>(dispatch: &Value, call: &mut F) -> Result<BrowserGrant, String>
+where
+    F: FnMut(&str, Value, Option<&BrowserGrant>) -> Result<Value, String>,
+{
+    let target_session_ref = dispatch
+        .get("target_session_ref")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "browser dispatch is missing target_session_ref".to_owned())?;
+    grant_for_resource_with_call(target_session_ref, call)
+}
+
 fn webchat_dispatch_status<F>(dispatch_id: &str, mut call: F) -> Result<Value, String>
 where
     F: FnMut(&str, Value, Option<&BrowserGrant>) -> Result<Value, String>,
 {
-    let status = call(
+    let mut status = call(
         BROWSER_DISPATCH_STATUS_METHOD,
         json!({"dispatch_id": dispatch_id}),
         None,
     )?;
     if status.get("ok").and_then(Value::as_bool) == Some(true)
         && status
-            .pointer("/dispatch/result/settled")
-            .and_then(Value::as_bool)
-            == Some(true)
-        && status.pointer("/dispatch/result/answer").is_none()
-        && let Some(session_ref) = status
-            .pointer("/dispatch/target_session_ref")
+            .pointer("/dispatch/result/answer_unavailable/reason")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        && let Ok(grant) = grant_for_resource_with_call(session_ref, &mut call)
-    {
-        return call(
+            == Some("caller_grant_missing")
+        && let Some(dispatch) = status.get("dispatch")
+        && let Ok(grant) = resolve_dispatch_session_grant(dispatch, &mut call)
+        && let Ok(upgraded) = call(
             BROWSER_DISPATCH_STATUS_METHOD,
             json!({"dispatch_id": dispatch_id}),
             Some(&grant),
-        );
+        )
+        && upgraded.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(upgraded_dispatch) = upgraded.get("dispatch").cloned()
+        && let Some(object) = status.as_object_mut()
+    {
+        object.insert("dispatch".to_owned(), upgraded_dispatch);
     }
     Ok(status)
 }
@@ -835,15 +847,13 @@ where
     }
     let dispatch = status
         .get("dispatch")
-        .and_then(Value::as_object)
         .ok_or_else(|| "browser dispatch status returned no dispatch".to_owned())?;
-    let target_session_ref = required_json_string(dispatch, "target_session_ref")?;
     let dispatch_generation = dispatch
         .get("expected_generation")
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
         .ok_or_else(|| "browser dispatch is missing expected_generation".to_owned())?;
-    let grant = grant_for_resource_with_call(target_session_ref, &mut call)?;
+    let grant = resolve_dispatch_session_grant(dispatch, &mut call)?;
     let key = idempotency_key.unwrap_or_else(|| format!("stop:{dispatch_id}"));
     call(
         BROWSER_DISPATCH_STOP_METHOD,
@@ -1930,13 +1940,18 @@ mod tests {
     }
 
     #[test]
-    fn webchat_dispatch_status_upgrades_with_session_grant_when_settled() {
+    fn webchat_dispatch_status_upgrades_only_on_caller_grant_missing_and_preserves_reconcile_fields()
+     {
         let mut calls: Vec<(String, Value, Option<BrowserGrant>)> = Vec::new();
         let output = webchat_dispatch_status("bd_settled_1", |method, params, grant| {
             calls.push((method.to_owned(), params.clone(), grant.cloned()));
             match method {
                 BROWSER_DISPATCH_STATUS_METHOD if grant.is_none() => Ok(json!({
                     "ok": true,
+                    "reconciled": true,
+                    "reconciliation_code": null,
+                    "target_dispatch": {"dispatch_id": "bd_parent_1"},
+                    "work_memory_writeback": {"attempted": true},
                     "dispatch": {
                         "dispatch_id": "bd_settled_1",
                         "target_session_ref": "br_session_1",
@@ -1958,6 +1973,8 @@ mod tests {
                 })),
                 BROWSER_DISPATCH_STATUS_METHOD if grant.is_some() => Ok(json!({
                     "ok": true,
+                    "reconciled": false,
+                    "reconciliation_code": null,
                     "dispatch": {
                         "dispatch_id": "bd_settled_1",
                         "target_session_ref": "br_session_1",
@@ -1979,27 +1996,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.len(), 3);
+        assert_eq!(output["reconciled"], true);
+        assert_eq!(output["reconciliation_code"], Value::Null);
+        assert_eq!(output["target_dispatch"]["dispatch_id"], "bd_parent_1");
+        assert_eq!(output["work_memory_writeback"]["attempted"], true);
         assert_eq!(
             output["dispatch"]["result"]["answer"]["text"],
             "hello world"
         );
 
-        let mut unsettled_calls = 0usize;
-        let unsettled = webchat_dispatch_status("bd_running_1", |method, _, _| {
-            unsettled_calls += 1;
+        let mut non_grant_calls = 0usize;
+        let scope_unavailable = webchat_dispatch_status("bd_noscope_1", |method, _, _| {
+            non_grant_calls += 1;
             assert_eq!(method, BROWSER_DISPATCH_STATUS_METHOD);
             Ok(json!({
                 "ok": true,
                 "dispatch": {
-                    "dispatch_id": "bd_running_1",
+                    "dispatch_id": "bd_noscope_1",
                     "target_session_ref": "br_session_1",
-                    "result": {"settled": false}
+                    "result": {
+                        "settled": true,
+                        "answer_unavailable": {"reason": "scope_unavailable"},
+                    }
                 }
             }))
         })
         .unwrap();
-        assert_eq!(unsettled_calls, 1);
-        assert_eq!(unsettled["dispatch"]["result"]["settled"], false);
+        assert_eq!(non_grant_calls, 1);
+        assert_eq!(
+            scope_unavailable["dispatch"]["result"]["answer_unavailable"]["reason"],
+            "scope_unavailable"
+        );
     }
 
     #[test]

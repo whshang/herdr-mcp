@@ -247,7 +247,7 @@ fn general_help(l: Locale) -> String {
     ));
     out.push_str(l.text("", "用户常用命令：\n", "ユーザー向けコマンド：\n"));
     out.push_str(
-        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|create|send|dispatch-status|stop|archive|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
+        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
     );
     out.push_str(l.text(
         "  herdr-mcp update cleanup-major-backup [--confirm]  Archive a major-upgrade backup; --confirm relinquishes an active rollback point\n  herdr-mcp update repair  Archive a newer incompatible update store\n",
@@ -511,8 +511,12 @@ mod tests {
         assert!(ja_webchat.contains("herdr-mcp webchat stop <dispatch_id>"));
         let zh_webchat = help(HelpSection::WebChat, Locale::ZhCn);
         assert!(zh_webchat.contains("herdr-mcp webchat stop <dispatch_id>"));
-        assert!(zh.contains("dispatch-status|stop|"));
-        assert!(ja.contains("dispatch-status|stop|"));
+        assert!(zh.contains(
+            "herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff>"
+        ));
+        assert!(ja.contains(
+            "herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff>"
+        ));
     }
 
     #[test]
