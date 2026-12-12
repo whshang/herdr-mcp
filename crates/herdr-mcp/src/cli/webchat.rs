@@ -43,15 +43,16 @@ pub(super) fn parse_webchat(args: &[String]) -> Result<Command, String> {
                 dispatch_id: args[1].clone(),
             }))
         }
+        Some("stop") => parse_webchat_stop(&args[1..]),
         Some("open") => parse_webchat_open(&args[1..]),
         Some("archive") => parse_webchat_archive(&args[1..]),
         Some("archive-status") => parse_webchat_archive_status(&args[1..]),
         Some("handoff") => parse_webchat_handoff(&args[1..]),
         Some(value) => Err(format!(
-            "unknown webchat command '{value}' (expected endpoints, resources, inspect, create, send, dispatch-status, open, archive, archive-status, or handoff)"
+            "unknown webchat command '{value}' (expected endpoints, resources, inspect, create, send, dispatch-status, stop, open, archive, archive-status, or handoff)"
         )),
         None => Err(
-            "webchat requires endpoints, resources, inspect, create, send, dispatch-status, open, archive, archive-status, or handoff"
+            "webchat requires endpoints, resources, inspect, create, send, dispatch-status, stop, open, archive, archive-status, or handoff"
                 .to_owned(),
         ),
     }
@@ -197,6 +198,58 @@ fn parse_webchat_send(args: &[String]) -> Result<Command, String> {
             .ok_or_else(|| "webchat send requires --expected-generation".to_owned())?,
         idempotency_key: required_flag(idempotency_key, "--idempotency-key")?,
         work_chain_id,
+    }))
+}
+
+fn parse_webchat_stop(args: &[String]) -> Result<Command, String> {
+    let mut dispatch_id = None;
+    let mut expected_generation = None;
+    let mut idempotency_key = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            "--expected-generation" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                expected_generation = Some(parse_positive_i64(value, "--expected-generation")?);
+                index += 2;
+            }
+            "--idempotency-key" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{flag} requires a value"))?;
+                if value.is_empty() {
+                    return Err("missing required --idempotency-key".to_owned());
+                }
+                idempotency_key = Some(value.clone());
+                index += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown webchat stop flag '{other}'"));
+            }
+            positional => {
+                if positional.is_empty() {
+                    return Err("webchat stop requires <dispatch_id>".to_owned());
+                }
+                if dispatch_id.is_some() {
+                    return Err(format!("unexpected webchat stop argument '{positional}'"));
+                }
+                dispatch_id = Some(positional.to_owned());
+                index += 1;
+            }
+        }
+    }
+    Ok(Command::WebChat(WebChatCommand::Stop {
+        dispatch_id: dispatch_id.ok_or_else(|| "webchat stop requires <dispatch_id>".to_owned())?,
+        expected_generation,
+        idempotency_key,
     }))
 }
 
@@ -381,7 +434,8 @@ Usage:\n\
   herdr-mcp webchat create --endpoint-ref REF --provider PROVIDER --account-ref REF --display-label LABEL --message MESSAGE --expected-generation N --idempotency-key KEY [--space-ref REF] [--work-chain-id ID] [--required-app APP_KEYWORD]\n\
   herdr-mcp webchat create --source-url URL --message MESSAGE --idempotency-key KEY [--work-chain-id ID] [--required-app APP_KEYWORD]\n\
   herdr-mcp webchat send --session-ref REF --message MESSAGE --expected-generation N --idempotency-key KEY [--work-chain-id ID] [--required-app APP_KEYWORD]\n\
-  herdr-mcp webchat dispatch-status <dispatch_id>\n\
+  herdr-mcp webchat dispatch-status <dispatch_id>  (includes settled dispatch.result.answer capped at 64 KiB, or answer_unavailable when no Work Memory turn exists)\n\
+  herdr-mcp webchat stop <dispatch_id> [--expected-generation N] [--idempotency-key KEY]\n\
   herdr-mcp webchat open --session-ref REF --expected-generation N --idempotency-key KEY\n\
   herdr-mcp webchat archive --session-ref REF --expected-generation N --idempotency-key KEY\n\
   herdr-mcp webchat archive-status --session-ref REF --expected-generation N\n\
