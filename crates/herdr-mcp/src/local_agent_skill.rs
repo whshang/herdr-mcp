@@ -1,4 +1,6 @@
 use crate::cli::AgentSkillCommand;
+use crate::config::{AgentSkillConfig, AgentSkillTarget};
+use crate::instance::InstanceId;
 use crate::paths::RuntimePaths;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -28,35 +30,57 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_SKILL_FILE_BYTES: usize = 512 * 1024;
 const MAX_SKILL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SKILL_FILES: usize = 16;
+const MAX_TREE_DEPTH: usize = 8;
 
 const DEFAULT_AGENT_SKILL_LINK_DIRS: [&str; 3] =
     [".claude/skills", ".pi/agent/skills", ".codex/skills"];
 
-static BACKUP_NONCE: AtomicU64 = AtomicU64::new(1);
+static NONCE: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SkillSpec {
     name: &'static str,
+    target: AgentSkillTarget,
     source_root: &'static str,
     source_manifest: &'static str,
-    takeover_unmanaged: bool,
 }
 
 const HERDR_MCP_SPEC: SkillSpec = SkillSpec {
     name: SKILL_NAME,
+    target: AgentSkillTarget::HerdrMcp,
     source_root: SOURCE_ROOT,
     source_manifest: SOURCE_MANIFEST,
-    takeover_unmanaged: false,
 };
 
 const HERDR_SPEC: SkillSpec = SkillSpec {
     name: HERDR_SKILL_NAME,
+    target: AgentSkillTarget::Herdr,
     source_root: HERDR_SOURCE_ROOT,
     source_manifest: HERDR_SOURCE_MANIFEST,
-    takeover_unmanaged: true,
 };
 
 const MANAGED_SPECS: [SkillSpec; 2] = [HERDR_MCP_SPEC, HERDR_SPEC];
+
+/// The selection this runtime is allowed to own. `herdr-mcp` is the default and
+/// the only bundle a fresh configuration installs; `herdr` is an explicit opt-in
+/// companion, and an empty selection disables Skill installation entirely.
+fn selected_specs(config: &AgentSkillConfig) -> Vec<SkillSpec> {
+    MANAGED_SPECS
+        .into_iter()
+        .filter(|spec| config.selects(spec.target))
+        .collect()
+}
+
+fn selection_mode(config: &AgentSkillConfig) -> &'static str {
+    match (
+        config.targets.len(),
+        config.selects(AgentSkillTarget::Herdr),
+    ) {
+        (0, _) => "none",
+        (_, true) => "herdr-mcp+herdr",
+        _ => "herdr-mcp",
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceIdentity {
@@ -87,6 +111,9 @@ struct InstalledMarker {
     source_commit: String,
     manifest_sha256: String,
     installed_at_ms: i64,
+    /// Historical record from a release that still adopted an unmanaged Skill
+    /// directory. Current releases never take a directory over, so the field is
+    /// read back for status/reporting and never written with a new backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_unmanaged_backup: Option<String>,
 }
@@ -105,7 +132,6 @@ struct SymlinkOutcome {
     link_path: PathBuf,
     target_path: PathBuf,
     action: &'static str,
-    backup_path: Option<PathBuf>,
 }
 
 pub(crate) fn run(command: AgentSkillCommand) -> Result<ExitCode, String> {
@@ -146,8 +172,9 @@ pub(crate) fn run(command: AgentSkillCommand) -> Result<ExitCode, String> {
 
 /// Refresh the user-global local-agent Skills after a successful default-instance
 /// service install. Skill delivery is an additive developer surface, not part of
-/// the runtime transaction: a network/source failure must never roll back an
-/// otherwise healthy service upgrade. The prior complete Skill is retained.
+/// the runtime transaction: a network/source/ownership failure must never roll
+/// back an otherwise healthy service upgrade. Every prior Skill that this
+/// runtime may not prove it owns stays exactly as it was.
 pub(crate) fn sync_after_install_best_effort() {
     let Ok(paths) = RuntimePaths::discover() else {
         return;
@@ -155,9 +182,24 @@ pub(crate) fn sync_after_install_best_effort() {
     if paths.instance.is_named() {
         return;
     }
-    if let Err(error) = sync_from_runtime() {
-        eprintln!("herdr-mcp: local agent Skill refresh skipped: {error}");
+    match sync_from_runtime() {
+        Ok(result) => {
+            if let Some(skills) = result.get("skills").and_then(Value::as_object) {
+                for (name, entry) in skills {
+                    if entry.get("action").and_then(Value::as_str) == Some("removed") {
+                        eprintln!("{}", removal_notice(name));
+                    }
+                }
+            }
+        }
+        Err(error) => eprintln!("herdr-mcp: local agent Skill refresh skipped: {error}"),
     }
+}
+
+fn removal_notice(skill: &str) -> String {
+    format!(
+        "herdr-mcp: removed local agent Skill '{skill}' during refresh; to keep it, add it to agent_skill.targets in config.json (herdr-mcp config path)"
+    )
 }
 
 pub(crate) fn status_line() -> String {
@@ -184,48 +226,103 @@ pub(crate) fn status_summary() -> (bool, String) {
 }
 
 pub(crate) fn status_json() -> Result<Value, String> {
+    let paths = RuntimePaths::discover()?;
     let home = user_home_dir()?;
-    let expected = current_source_identity();
-    Ok(status_json_for_home(&home, &expected))
+    // A corrupt or unknown selection must fail closed before reporting a state
+    // that would invite a sync the runtime cannot honour.
+    let full_config = read_config_for_skill(&paths.config_file, &paths.instance)?;
+    let config = full_config.agent_skill.clone();
+    // `none` never needs the runtime identity: nothing is installed or verified.
+    let expected = if config.is_enabled() {
+        current_source_identity(&full_config)
+    } else {
+        Err("agent Skill installation is disabled by agent_skill.targets".to_owned())
+    };
+    Ok(status_json_for_home(&home, &config, &expected))
 }
 
-fn status_json_for_home(home: &Path, expected: &Result<SourceIdentity, String>) -> Value {
+fn status_json_for_home(
+    home: &Path,
+    config: &AgentSkillConfig,
+    expected: &Result<SourceIdentity, String>,
+) -> Value {
     let managed_root = home.join(".agents/skills");
-    let primary = skill_status_json(
-        &managed_root.join(HERDR_MCP_SPEC.name),
-        HERDR_MCP_SPEC,
-        expected,
-    );
-    let herdr = skill_status_json(&managed_root.join(HERDR_SPEC.name), HERDR_SPEC, expected);
-    let symlinks = inspect_skill_symlinks(
-        home,
-        &managed_root,
-        &[HERDR_MCP_SPEC.name, HERDR_SPEC.name],
-        &DEFAULT_AGENT_SKILL_LINK_DIRS,
-    );
-
+    let mut skills = serde_json::Map::new();
     let mut backups = Vec::new();
-    for skill_entry in [&primary, &herdr] {
-        if let Some(backup) = skill_entry.get("backup_path").and_then(Value::as_str) {
+    let mut selected_current = true;
+    let mut remove_pending = false;
+    let mut install_link_names: Vec<&str> = Vec::new();
+    let mut removal_link_names: Vec<&str> = Vec::new();
+
+    for spec in MANAGED_SPECS {
+        let (entry, owned_intact) =
+            skill_status_json(&managed_root.join(spec.name), spec, config, expected);
+        let entry_current = entry.get("current").and_then(Value::as_bool) == Some(true);
+        if config.selects(spec.target) {
+            if !entry_current {
+                selected_current = false;
+            }
+            // Match the set sync installs: only an owned, intact directory can
+            // receive a visibility link.
+            if owned_intact {
+                install_link_names.push(spec.name);
+            }
+        } else if entry.get("state").and_then(Value::as_str) == Some("remove_pending") {
+            remove_pending = true;
+            removal_link_names.push(spec.name);
+        }
+        if let Some(backup) = entry.get("backup_path").and_then(Value::as_str) {
             backups.push(backup.to_owned());
         }
+        skills.insert(spec.name.to_owned(), entry);
     }
 
-    let primary_current = primary.get("current").and_then(Value::as_bool) == Some(true);
-    let herdr_current = herdr.get("current").and_then(Value::as_bool) == Some(true);
-    let all_current = primary_current && herdr_current;
-
-    let mut combined = primary.clone();
-    if let Some(object) = combined.as_object_mut() {
-        object.insert("current".to_owned(), json!(all_current));
-        object.insert(
-            "skills".to_owned(),
-            json!({
-                HERDR_MCP_SPEC.name: primary,
-                HERDR_SPEC.name: herdr,
-            }),
+    let (mut symlinks, preserved_symlinks) = inspect_skill_symlinks(
+        home,
+        &managed_root,
+        &install_link_names,
+        &DEFAULT_AGENT_SKILL_LINK_DIRS,
+    );
+    if !removal_link_names.is_empty() {
+        let (mut pending, _) = inspect_skill_symlinks(
+            home,
+            &managed_root,
+            &removal_link_names,
+            &DEFAULT_AGENT_SKILL_LINK_DIRS,
         );
+        for entry in &mut pending {
+            entry["remove_pending"] = json!(true);
+        }
+        symlinks.append(&mut pending);
+    }
+
+    let primary = skills
+        .get(HERDR_MCP_SPEC.name)
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut combined = primary;
+    if let Some(object) = combined.as_object_mut() {
+        object.insert(
+            "current".to_owned(),
+            json!(selected_current && !remove_pending),
+        );
+        object.insert("enabled".to_owned(), json!(config.is_enabled()));
+        object.insert("mode".to_owned(), json!(selection_mode(config)));
+        object.insert("targets".to_owned(), json!(config.targets));
+        if remove_pending {
+            // A deselected Skill still owned and intact is a real pending
+            // mutation, even when `targets` is empty; doctor must advise sync.
+            object.insert("state".to_owned(), json!("remove_pending"));
+        } else if !config.is_enabled() {
+            // Report the disabled selection under one explicit state so status
+            // summaries and doctor output never imply a missing installation.
+            object.insert("state".to_owned(), json!("disabled"));
+        }
+        object.insert("skills".to_owned(), Value::Object(skills));
         object.insert("symlinks".to_owned(), json!(symlinks));
+        if !preserved_symlinks.is_empty() {
+            object.insert("preserved_symlinks".to_owned(), json!(preserved_symlinks));
+        }
         if !backups.is_empty() {
             object.insert("backups".to_owned(), json!(backups));
         }
@@ -236,128 +333,168 @@ fn status_json_for_home(home: &Path, expected: &Result<SourceIdentity, String>) 
 fn skill_status_json(
     target: &Path,
     spec: SkillSpec,
+    config: &AgentSkillConfig,
     expected: &Result<SourceIdentity, String>,
-) -> Value {
-    if !target.exists() && fs::symlink_metadata(target).is_err() {
-        return json!({
-            "ok": true,
-            "skill": spec.name,
-            "current": false,
-            "state": "missing",
-            "path": target,
-            "expected_source_commit": expected.as_ref().ok().map(|source| source.source_commit.as_str()),
-            "expected_runtime_version": expected.as_ref().ok().map(|source| source.runtime_version.as_str()),
-            "runtime_identity_error": expected.as_ref().err().map(|error| one_line(error)),
-        });
-    }
-    let marker = match read_marker(target) {
-        Ok(marker) => marker,
-        Err(error) => {
-            return json!({
-                "ok": true,
-                "skill": spec.name,
-                "current": false,
-                "state": "unmanaged_or_corrupt",
-                "path": target,
-                "reason": error,
-                "expected_source_commit": expected.as_ref().ok().map(|source| source.source_commit.as_str()),
-                "runtime_identity_error": expected.as_ref().err().map(|error| one_line(error)),
-            });
-        }
-    };
-    let manifest_bytes = match fs::read(target.join(INSTALLED_MANIFEST)) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return json!({
-                "ok": true,
-                "skill": spec.name,
-                "current": false,
-                "state": "corrupt",
-                "path": target,
-                "installed_source_commit": marker.source_commit,
-                "backup_path": marker.previous_unmanaged_backup,
-                "reason": format!("installed manifest is unavailable: {error}"),
-            });
-        }
-    };
-    let manifest_sha256 = sha256_bytes(&manifest_bytes);
-    let manifest: SkillManifest = match serde_json::from_slice(&manifest_bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return json!({
-                "ok": true,
-                "skill": spec.name,
-                "current": false,
-                "state": "corrupt",
-                "path": target,
-                "installed_source_commit": marker.source_commit,
-                "backup_path": marker.previous_unmanaged_backup,
-                "reason": format!("installed manifest is invalid JSON: {error}"),
-            });
-        }
-    };
-    let integrity = validate_manifest_for(&manifest, spec.name)
-        .and_then(|_| verify_installed_files(target, &manifest))
-        .is_ok()
-        && manifest_sha256 == marker.manifest_sha256;
-    let runtime_identity_available = expected.is_ok();
-    let source_matches = expected.as_ref().ok().is_some_and(|source| {
-        source.source_commit == marker.source_commit
-            && source.runtime_version == marker.runtime_version
-            && source.runtime_channel == marker.runtime_channel
-    });
-    let (state, current) =
-        classify_installed_skill(integrity, runtime_identity_available, source_matches);
+) -> (Value, bool) {
+    let selected = config.selects(spec.target);
     let mut entry = json!({
         "ok": true,
         "skill": spec.name,
-        "current": current,
-        "state": state,
+        "selected": selected,
         "path": target,
-        "installed_runtime_version": marker.runtime_version,
-        "installed_runtime_channel": marker.runtime_channel,
-        "installed_source_commit": marker.source_commit,
-        "manifest_sha256": marker.manifest_sha256,
-        "integrity_ok": integrity,
-        "runtime_identity_available": runtime_identity_available,
-        "runtime_identity_error": expected.as_ref().err().map(|error| one_line(error)),
-        "expected_runtime_version": expected.as_ref().ok().map(|source| source.runtime_version.as_str()),
-        "expected_runtime_channel": expected.as_ref().ok().map(|source| source.runtime_channel.as_str()),
-        "expected_source_commit": expected.as_ref().ok().map(|source| source.source_commit.as_str()),
     });
-    if let Some(backup) = marker.previous_unmanaged_backup.as_deref() {
-        entry["backup_path"] = json!(backup);
+    let inspection = inspect_managed_tree(target, spec);
+    let owned_intact = matches!(&inspection, TreeInspection::OwnedIntact(_));
+    if !selected {
+        let (state, current, reason) = match inspection {
+            TreeInspection::Absent => ("not_selected", true, None),
+            TreeInspection::OwnedIntact(marker) => {
+                entry["installed_source_commit"] = json!(marker.source_commit);
+                entry["installed_runtime_version"] = json!(marker.runtime_version);
+                if let Some(backup) = marker.previous_unmanaged_backup.as_deref() {
+                    entry["backup_path"] = json!(backup);
+                }
+                // Owned and unmodified, but deselected: the next sync removes it.
+                ("remove_pending", false, None)
+            }
+            TreeInspection::OwnedModified { marker, reason } => {
+                entry["installed_source_commit"] = json!(marker.source_commit);
+                ("preserved_modified", true, Some(reason))
+            }
+            TreeInspection::Unmanaged => ("preserved_unmanaged", true, None),
+        };
+        entry["state"] = json!(state);
+        entry["current"] = json!(current);
+        if let Some(reason) = reason {
+            entry["reason"] = json!(one_line(&reason));
+        }
+        return (entry, owned_intact);
     }
-    entry
+
+    let (state, current, reason, marker) = match inspection {
+        TreeInspection::Absent => {
+            entry["state"] = json!("missing");
+            entry["current"] = json!(false);
+            entry["expected_source_commit"] = json!(
+                expected
+                    .as_ref()
+                    .ok()
+                    .map(|source| source.source_commit.as_str())
+            );
+            entry["expected_runtime_version"] = json!(
+                expected
+                    .as_ref()
+                    .ok()
+                    .map(|source| source.runtime_version.as_str())
+            );
+            entry["runtime_identity_error"] =
+                json!(expected.as_ref().err().map(|error| one_line(error)));
+            return (entry, owned_intact);
+        }
+        TreeInspection::Unmanaged => (
+            "unmanaged_or_corrupt",
+            false,
+            Some(format!(
+                "refusing to replace existing {} because it is not marked as Herdr-MCP managed",
+                target.display()
+            )),
+            None,
+        ),
+        TreeInspection::OwnedModified { marker, reason } => {
+            ("modified", false, Some(reason), Some(marker))
+        }
+        TreeInspection::OwnedIntact(marker) => {
+            let source_matches = expected.as_ref().ok().is_some_and(|source| {
+                source.source_commit == marker.source_commit
+                    && source.runtime_version == marker.runtime_version
+                    && source.runtime_channel == marker.runtime_channel
+            });
+            let (state, current) = classify_intact_skill(expected.is_ok(), source_matches);
+            let reason = expected.as_ref().err().cloned();
+            (state, current, reason, Some(marker))
+        }
+    };
+
+    entry["state"] = json!(state);
+    entry["current"] = json!(current);
+    if let Some(reason) = reason {
+        entry["reason"] = json!(one_line(&reason));
+    }
+    entry["runtime_identity_available"] = json!(expected.is_ok());
+    entry["expected_source_commit"] = json!(
+        expected
+            .as_ref()
+            .ok()
+            .map(|source| source.source_commit.as_str())
+    );
+    entry["expected_runtime_version"] = json!(
+        expected
+            .as_ref()
+            .ok()
+            .map(|source| source.runtime_version.as_str())
+    );
+    entry["expected_runtime_channel"] = json!(
+        expected
+            .as_ref()
+            .ok()
+            .map(|source| source.runtime_channel.as_str())
+    );
+    if let Some(marker) = marker {
+        entry["installed_runtime_version"] = json!(marker.runtime_version);
+        entry["installed_runtime_channel"] = json!(marker.runtime_channel);
+        entry["installed_source_commit"] = json!(marker.source_commit);
+        entry["manifest_sha256"] = json!(marker.manifest_sha256);
+        if let Some(backup) = marker.previous_unmanaged_backup.as_deref() {
+            entry["backup_path"] = json!(backup);
+        }
+    }
+    (entry, owned_intact)
 }
 
-/// Classify an installed Skill without conflating content integrity with the
-/// runtime source comparison. An unreadable runtime identity leaves the source
-/// verdict unknowable, so it is reported as `runtime_unavailable` rather than
-/// as content drift.
-fn classify_installed_skill(
-    integrity: bool,
+/// Classify a provably owned, unmodified Skill without conflating content
+/// integrity with the runtime source comparison. Ownership is a precondition, so
+/// only the source verdict can move the state here.
+fn classify_intact_skill(
     runtime_identity_available: bool,
     source_matches: bool,
 ) -> (&'static str, bool) {
-    let current = integrity && runtime_identity_available && source_matches;
-    let state = if !integrity {
-        "corrupt"
-    } else if !runtime_identity_available {
-        "runtime_unavailable"
+    if !runtime_identity_available {
+        ("runtime_unavailable", false)
     } else if source_matches {
-        "current"
+        ("current", true)
     } else {
-        "drift"
-    };
-    (state, current)
+        ("drift", false)
+    }
+}
+
+fn read_config_for_skill(
+    config_file: &Path,
+    instance: &InstanceId,
+) -> Result<crate::config::Config, String> {
+    // Read-only: a status or sync must never migrate `config.toml` or rewrite
+    // the user's configuration file. Validation inside the parser rejects a
+    // corrupt or unsupported selection before anything is fetched or mutated.
+    Ok(crate::config::Config::read_only_for_instance(config_file, instance)?.0)
+}
+
+#[cfg(test)]
+fn configured_agent_skill(
+    config_file: &Path,
+    instance: &InstanceId,
+) -> Result<AgentSkillConfig, String> {
+    Ok(read_config_for_skill(config_file, instance)?.agent_skill)
 }
 
 fn sync_from_runtime() -> Result<Value, String> {
     let paths = RuntimePaths::discover()?;
-    let source = current_source_identity()?;
+    let full_config = read_config_for_skill(&paths.config_file, &paths.instance)?;
+    let config = full_config.agent_skill.clone();
     let home = user_home_dir()?;
-    let backups_dir = paths.config_dir.join("backups");
+    if !config.is_enabled() {
+        // `none` reconciles locally: no runtime identity probe, no bundle fetch.
+        return sync_disabled_with(&home);
+    }
+    let source = current_source_identity(&full_config)?;
     let source_commit = source.source_commit.clone();
     let local_dev_repo = if source.runtime_channel == "dev" {
         crate::dev::local_agent_skill_source_repo(&source_commit)?
@@ -368,7 +505,7 @@ fn sync_from_runtime() -> Result<Value, String> {
     if let Some(repo) = local_dev_repo.as_ref() {
         sync_all_with(
             &home,
-            &backups_dir,
+            &config,
             &source,
             "local_dev_git_object",
             |repo_path, max_bytes| fetch_local_git_file(repo, &source_commit, repo_path, max_bytes),
@@ -382,7 +519,7 @@ fn sync_from_runtime() -> Result<Value, String> {
             .map_err(|error| format!("cannot create agent Skill fetch client: {error}"))?;
         sync_all_with(
             &home,
-            &backups_dir,
+            &config,
             &source,
             "release_repository",
             |repo_path, max_bytes| fetch_repo_file(&client, &source_commit, repo_path, max_bytes),
@@ -390,9 +527,13 @@ fn sync_from_runtime() -> Result<Value, String> {
     }
 }
 
+/// Merge the installed Skill set with the configured selection. Install and
+/// remove run from one verified ownership model: a directory is only replaced or
+/// deleted when this runtime's marker plus its installed manifest prove every
+/// file is ours and unmodified. Anything else is preserved and reported.
 fn sync_all_with<F>(
     home: &Path,
-    backups_dir: &Path,
+    config: &AgentSkillConfig,
     source: &SourceIdentity,
     source_origin: &str,
     mut fetch: F,
@@ -400,10 +541,15 @@ fn sync_all_with<F>(
 where
     F: FnMut(&str, usize) -> Result<Vec<u8>, String>,
 {
-    // Fetch and verify every managed bundle before mutating any installed skill,
-    // backup directory, or symlink so a fetch/digest failure leaves prior state untouched.
-    let mut fetched = Vec::with_capacity(MANAGED_SPECS.len());
-    for spec in MANAGED_SPECS {
+    let selected = selected_specs(config);
+    if selected.is_empty() {
+        return Err("agent Skill installation is disabled by agent_skill.targets".to_owned());
+    }
+
+    // Fetch and verify every selected bundle before mutating any installed
+    // Skill or symlink, so a fetch/digest failure leaves prior state untouched.
+    let mut fetched = Vec::with_capacity(selected.len());
+    for spec in selected {
         let bundle = fetch_bundle_for(spec, source, &mut fetch)?;
         fetched.push((spec, bundle));
     }
@@ -411,28 +557,34 @@ where
     let managed_root = home.join(".agents/skills");
     let mut warnings = Vec::new();
     let mut backups = Vec::new();
-    let mut skill_results = serde_json::Map::new();
-    let mut primary_summary: Option<(PathBuf, InstallOutcome, String, usize)> = None;
+    let mut skills = serde_json::Map::new();
+    let mut installed = Vec::new();
+    let mut primary: Option<(PathBuf, InstallOutcome, String, usize)> = None;
 
     for (spec, bundle) in &fetched {
         let target = managed_root.join(spec.name);
-        let outcome = install_bundle_for(&target, spec, source, bundle, Some(backups_dir))?;
+        let outcome = install_bundle_for(&target, *spec, source, bundle)?;
         warnings.extend(outcome.warnings.iter().cloned());
         if let Some(backup) = outcome.backup_path.as_ref() {
             backups.push(backup.display().to_string());
         }
+        if matches!(outcome.action, "updated" | "unchanged") {
+            installed.push(spec.name);
+        }
         let mut entry = json!({
             "action": outcome.action,
             "path": target,
-            "manifest_sha256": bundle.manifest_sha256,
-            "file_count": bundle.manifest.files.len(),
         });
+        if matches!(outcome.action, "updated" | "unchanged") {
+            entry["manifest_sha256"] = json!(bundle.manifest_sha256);
+            entry["file_count"] = json!(bundle.manifest.files.len());
+        }
         if let Some(backup) = outcome.backup_path.as_ref() {
             entry["backup_path"] = json!(backup);
         }
-        skill_results.insert(spec.name.to_owned(), entry);
+        skills.insert(spec.name.to_owned(), entry);
         if spec.name == HERDR_MCP_SPEC.name {
-            primary_summary = Some((
+            primary = Some((
                 target,
                 outcome,
                 bundle.manifest_sha256.clone(),
@@ -441,60 +593,104 @@ where
         }
     }
 
-    let symlink_outcomes = sync_skill_symlinks(
+    for spec in MANAGED_SPECS {
+        if config.selects(spec.target) {
+            continue;
+        }
+        let pruned = prune_unselected_skill(home, &managed_root, spec)?;
+        warnings.extend(pruned.warnings.iter().cloned());
+        let mut entry = json!({
+            "action": pruned.action,
+            "path": managed_root.join(spec.name),
+            "removed_links": pruned.removed_links,
+        });
+        if let Some(backup) = pruned.backup_path.as_deref() {
+            entry["backup_path"] = json!(backup);
+        }
+        skills.insert(spec.name.to_owned(), entry);
+    }
+
+    let symlink_outcomes = reconcile_skill_symlinks(
         home,
-        backups_dir,
         &managed_root,
-        &[HERDR_MCP_SPEC.name, HERDR_SPEC.name],
+        &installed,
         &DEFAULT_AGENT_SKILL_LINK_DIRS,
     )?;
     let mut symlinks_json = Vec::with_capacity(symlink_outcomes.len());
     for item in symlink_outcomes {
-        if let Some(backup) = item.backup_path.as_ref() {
-            backups.push(backup.display().to_string());
-        }
-        let mut entry = json!({
+        symlinks_json.push(json!({
             "skill": item.skill,
             "link_path": item.link_path,
             "target_path": item.target_path,
             "action": item.action,
-        });
-        if let Some(backup) = item.backup_path.as_ref() {
-            entry["backup_path"] = json!(backup);
-        }
-        symlinks_json.push(entry);
+        }));
     }
 
-    let (primary_target, primary_outcome, primary_sha, primary_files) = primary_summary
-        .ok_or_else(|| "primary herdr-mcp skill missing from sync plan".to_owned())?;
+    let (primary_target, primary_outcome, primary_sha, primary_files) =
+        primary.ok_or_else(|| "primary herdr-mcp skill missing from sync plan".to_owned())?;
 
     let mut result = json!({
         "ok": true,
         "action": primary_outcome.action,
         "path": primary_target,
+        "mode": selection_mode(config),
         "runtime_version": source.runtime_version,
         "runtime_channel": source.runtime_channel,
         "source_commit": source.source_commit,
         "source_origin": source_origin,
         "manifest_sha256": primary_sha,
         "file_count": primary_files,
-        "skills": Value::Object(skill_results),
+        "skills": Value::Object(skills),
         "symlinks": symlinks_json,
     });
     if !backups.is_empty() {
         result["backups"] = json!(backups);
     }
     if !warnings.is_empty() {
-        // Activation already succeeded; a leftover backup is reported as a
-        // non-fatal warning and never turns an explicit sync into a failure.
+        // Every merged action already succeeded or was deliberately preserved;
+        // a preserved foreign path is a non-fatal warning, never a failed sync.
         result["warnings"] = json!(warnings);
     }
     Ok(result)
 }
 
-fn current_source_identity() -> Result<SourceIdentity, String> {
-    let paths = RuntimePaths::discover()?;
-    let config = crate::config::Config::load_for_instance(&paths.config_file, &paths.instance)?;
+/// `agent_skill.targets: []`: no bundle is installed or fetched. Previously
+/// installed bundles are removed only when ownership and integrity still verify.
+fn sync_disabled_with(home: &Path) -> Result<Value, String> {
+    let managed_root = home.join(".agents/skills");
+    let mut warnings = Vec::new();
+    let mut skills = serde_json::Map::new();
+    let mut removed_links = Vec::new();
+    for spec in MANAGED_SPECS {
+        let pruned = prune_unselected_skill(home, &managed_root, spec)?;
+        warnings.extend(pruned.warnings.iter().cloned());
+        removed_links.extend(pruned.removed_links.iter().cloned());
+        let mut entry = json!({
+            "action": pruned.action,
+            "path": managed_root.join(spec.name),
+            "removed_links": pruned.removed_links,
+        });
+        if let Some(backup) = pruned.backup_path.as_deref() {
+            entry["backup_path"] = json!(backup);
+        }
+        skills.insert(spec.name.to_owned(), entry);
+    }
+    let mut result = json!({
+        "ok": true,
+        "action": "disabled",
+        "mode": "none",
+        "path": managed_root.join(HERDR_MCP_SPEC.name),
+        "skills": Value::Object(skills),
+        "removed_links": removed_links,
+        "symlinks": [],
+    });
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    Ok(result)
+}
+
+fn current_source_identity(config: &crate::config::Config) -> Result<SourceIdentity, String> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
@@ -815,15 +1011,23 @@ fn validate_manifest_for(manifest: &SkillManifest, expected_skill: &str) -> Resu
     Ok(())
 }
 
-/// Outcome of refreshing the installed Skill. Activation is reported as
-/// success even when a post-activation cleanup step fails: the new content is
-/// already live, so a leftover backup is a non-fatal warning rather than a
-/// failed sync.
+/// Outcome of refreshing one installed Skill. Activation is reported as success
+/// even when a post-activation cleanup step fails: the new content is already
+/// live, so a leftover backup is a non-fatal warning rather than a failed sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InstallOutcome {
     action: &'static str,
     backup_path: Option<PathBuf>,
     warnings: Vec<String>,
+}
+
+/// Outcome of removing a Skill this runtime no longer selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PruneOutcome {
+    action: &'static str,
+    removed_links: Vec<String>,
+    warnings: Vec<String>,
+    backup_path: Option<String>,
 }
 
 #[cfg(test)]
@@ -832,30 +1036,22 @@ fn install_bundle(
     source: &SourceIdentity,
     bundle: &SkillBundle,
 ) -> Result<InstallOutcome, String> {
-    install_bundle_for(target, &HERDR_MCP_SPEC, source, bundle, None)
+    install_bundle_for(target, HERDR_MCP_SPEC, source, bundle)
 }
 
 fn install_bundle_for(
     target: &Path,
-    spec: &SkillSpec,
+    spec: SkillSpec,
     source: &SourceIdentity,
     bundle: &SkillBundle,
-    backups_dir: Option<&Path>,
 ) -> Result<InstallOutcome, String> {
-    install_bundle_with_spec(
-        target,
-        spec,
-        source,
-        bundle,
-        backups_dir,
-        |backup: &Path| {
-            if backup.is_dir() && !backup.is_symlink() {
-                fs::remove_dir_all(backup)
-            } else {
-                fs::remove_file(backup)
-            }
-        },
-    )
+    install_bundle_with_spec(target, spec, source, bundle, |backup: &Path| {
+        if backup.is_dir() && !backup.is_symlink() {
+            fs::remove_dir_all(backup)
+        } else {
+            fs::remove_file(backup)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -868,27 +1064,57 @@ fn install_bundle_with<F>(
 where
     F: FnOnce(&Path) -> std::io::Result<()>,
 {
-    install_bundle_with_spec(target, &HERDR_MCP_SPEC, source, bundle, None, remove_backup)
+    install_bundle_with_spec(target, HERDR_MCP_SPEC, source, bundle, remove_backup)
 }
 
 /// `install_bundle_for` with the post-activation temporary backup cleanup
 /// injectable so a failing cleanup can be exercised deterministically in tests.
 fn install_bundle_with_spec<F>(
     target: &Path,
-    spec: &SkillSpec,
+    spec: SkillSpec,
     source: &SourceIdentity,
     bundle: &SkillBundle,
-    backups_dir: Option<&Path>,
     remove_backup: F,
 ) -> Result<InstallOutcome, String>
 where
     F: FnOnce(&Path) -> std::io::Result<()>,
 {
-    let target_state = inspect_target_state(target, spec.takeover_unmanaged)?;
-    let (prior_marker, adopting_unmanaged) = match target_state {
-        TargetState::Absent => (None, false),
-        TargetState::Managed(marker) => (Some(marker), false),
-        TargetState::Unmanaged => (None, true),
+    let prior = inspect_managed_tree(target, spec);
+    let prior_marker = match prior {
+        TreeInspection::Absent => None,
+        TreeInspection::OwnedIntact(marker) => Some(marker),
+        TreeInspection::OwnedModified { marker, reason } => {
+            let message = format!(
+                "refusing to replace the {}-managed Skill at {} because its files were modified or added to: {reason}",
+                MANAGED_BY,
+                target.display()
+            );
+            if spec.target == AgentSkillTarget::HerdrMcp {
+                return Err(message);
+            }
+            return Ok(InstallOutcome {
+                action: "skipped_modified",
+                backup_path: marker
+                    .previous_unmanaged_backup
+                    .as_deref()
+                    .map(PathBuf::from),
+                warnings: vec![format!("{message}; the existing Skill was preserved")],
+            });
+        }
+        TreeInspection::Unmanaged => {
+            let message = format!(
+                "refusing to replace existing {} because it is not marked as Herdr-MCP managed",
+                target.display()
+            );
+            if spec.target == AgentSkillTarget::HerdrMcp {
+                return Err(message);
+            }
+            return Ok(InstallOutcome {
+                action: "skipped_unmanaged",
+                backup_path: None,
+                warnings: vec![format!("{message}; the existing path was preserved")],
+            });
+        }
     };
 
     if let Some(marker) = prior_marker.as_ref()
@@ -896,7 +1122,6 @@ where
         && marker.runtime_version == source.runtime_version
         && marker.runtime_channel == source.runtime_channel
         && marker.manifest_sha256 == bundle.manifest_sha256
-        && verify_installed_files(target, &bundle.manifest).is_ok()
     {
         return Ok(InstallOutcome {
             action: "unchanged",
@@ -918,28 +1143,12 @@ where
         )
     })?;
 
-    // For unmanaged takeover (e.g. ~/.agents/skills/herdr), back up the entire
-    // existing target to ~/.config/herdr-mcp/backups/ BEFORE staging or swapping.
-    let durable_backup_path = if adopting_unmanaged {
-        let dir = backups_dir.ok_or_else(|| {
-            format!(
-                "cannot adopt unmanaged {} without a backups directory",
-                target.display()
-            )
-        })?;
-        Some(backup_existing_path(
-            target,
-            dir,
-            &format!("agent-skill-{}", spec.name),
-        )?)
-    } else {
-        prior_marker.as_ref().and_then(|marker| {
-            marker
-                .previous_unmanaged_backup
-                .as_deref()
-                .map(PathBuf::from)
-        })
-    };
+    let inherited_backup = prior_marker.as_ref().and_then(|marker| {
+        marker
+            .previous_unmanaged_backup
+            .as_deref()
+            .map(PathBuf::from)
+    });
 
     let nonce = next_nonce();
     let staging = parent.join(format!(".{}.staging-{nonce}", spec.name));
@@ -951,21 +1160,18 @@ where
         &staging,
         source,
         bundle,
-        durable_backup_path
-            .as_deref()
-            .map(|p| p.display().to_string()),
+        inherited_backup.as_deref().map(|p| p.display().to_string()),
     );
     if let Err(error) = staged {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
 
-    // Re-check target state before swapping to avoid racing concurrent changes.
-    let current_state = inspect_target_state(target, spec.takeover_unmanaged)?;
-    let state_changed = match (&prior_marker, adopting_unmanaged, &current_state) {
-        (None, false, TargetState::Absent) => false,
-        (Some(prev), false, TargetState::Managed(now)) => prev != now,
-        (None, true, TargetState::Unmanaged) => false,
+    // Re-check ownership before swapping to avoid racing concurrent changes:
+    // the tree must still be absent or the exact marker we verified.
+    let state_changed = match (&prior_marker, inspect_managed_tree(target, spec)) {
+        (None, TreeInspection::Absent) => false,
+        (Some(prev), TreeInspection::OwnedIntact(now)) => prev != &now,
         _ => true,
     };
     if state_changed {
@@ -976,8 +1182,7 @@ where
         );
     }
 
-    let target_present = prior_marker.is_some() || adopting_unmanaged;
-    if target_present {
+    if prior_marker.is_some() {
         fs::rename(target, &swap_backup).map_err(|error| {
             let _ = fs::remove_dir_all(&staging);
             format!("cannot preserve prior agent Skill before refresh: {error}")
@@ -1006,52 +1211,290 @@ where
     }
 
     Ok(InstallOutcome {
-        action: if adopting_unmanaged {
-            "adopted_with_backup"
-        } else {
-            "updated"
-        },
-        backup_path: durable_backup_path,
+        action: "updated",
+        backup_path: inherited_backup,
         warnings,
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum TargetState {
-    Absent,
-    Managed(InstalledMarker),
-    Unmanaged,
-}
-
-fn inspect_target_state(target: &Path, allow_unmanaged: bool) -> Result<TargetState, String> {
-    match fs::symlink_metadata(target) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
-                if allow_unmanaged {
-                    return Ok(TargetState::Unmanaged);
+/// Remove a Skill directory this runtime no longer selects. Removal requires the
+/// full ownership proof: a valid marker, the installed manifest matching that
+/// marker, every listed file unmodified, and no extra file or symlink anywhere
+/// in the tree. A directory that fails any of those checks is preserved verbatim.
+fn prune_unselected_skill(
+    home: &Path,
+    managed_root: &Path,
+    spec: SkillSpec,
+) -> Result<PruneOutcome, String> {
+    let target = managed_root.join(spec.name);
+    match inspect_managed_tree(&target, spec) {
+        TreeInspection::Absent => Ok(PruneOutcome {
+            action: "not_installed",
+            removed_links: Vec::new(),
+            warnings: Vec::new(),
+            backup_path: None,
+        }),
+        TreeInspection::Unmanaged => Ok(PruneOutcome {
+            action: "preserved_unmanaged",
+            removed_links: Vec::new(),
+            warnings: vec![format!(
+                "kept {} because it is not marked as Herdr-MCP managed",
+                target.display()
+            )],
+            backup_path: None,
+        }),
+        TreeInspection::OwnedModified { marker, reason } => Ok(PruneOutcome {
+            action: "preserved_modified",
+            removed_links: Vec::new(),
+            warnings: vec![format!(
+                "kept {} because it was modified or extended after install: {reason}",
+                target.display()
+            )],
+            backup_path: marker.previous_unmanaged_backup,
+        }),
+        TreeInspection::OwnedIntact(marker) => {
+            // Collect the visibility links first, while the managed directory
+            // still exists so a link can be proven to resolve to it.
+            let owned_links = owned_skill_links(home, managed_root, spec.name);
+            // Re-prove ownership immediately before deletion, then stage the
+            // directory so no partially removed tree is ever left in place.
+            let rechecked = inspect_managed_tree(&target, spec);
+            if !matches!(&rechecked, TreeInspection::OwnedIntact(now) if now == &marker) {
+                let (action, warning) = match rechecked {
+                    TreeInspection::OwnedModified { reason, .. } => (
+                        "preserved_modified",
+                        format!(
+                            "kept {} because ownership could not be re-verified before removal: {reason}",
+                            target.display()
+                        ),
+                    ),
+                    _ => (
+                        "preserved_unmanaged",
+                        format!(
+                            "kept {} because ownership could not be re-verified before removal",
+                            target.display()
+                        ),
+                    ),
+                };
+                return Ok(PruneOutcome {
+                    action,
+                    removed_links: Vec::new(),
+                    warnings: vec![warning],
+                    backup_path: marker.previous_unmanaged_backup,
+                });
+            }
+            let parent = target
+                .parent()
+                .ok_or_else(|| "agent Skill target has no parent directory".to_owned())?;
+            let staging = parent.join(format!(".{}.prune-{}", spec.name, next_nonce()));
+            if fs::symlink_metadata(&staging).is_ok() {
+                return Err("agent Skill prune staging path collision".to_owned());
+            }
+            fs::rename(&target, &staging).map_err(|error| {
+                format!(
+                    "cannot stage deselected agent Skill {} for removal: {error}",
+                    target.display()
+                )
+            })?;
+            if let Err(error) = fs::remove_dir_all(&staging) {
+                if fs::symlink_metadata(&staging).is_ok() && fs::symlink_metadata(&target).is_err()
+                {
+                    let _ = fs::rename(&staging, &target);
                 }
                 return Err(format!(
-                    "refusing to replace existing {} because the Skill target is not a managed directory",
+                    "cannot remove deselected agent Skill {}: {error}",
                     target.display()
                 ));
             }
-            match read_marker(target) {
-                Ok(marker) => Ok(TargetState::Managed(marker)),
-                Err(error) => {
-                    if allow_unmanaged {
-                        Ok(TargetState::Unmanaged)
-                    } else {
-                        Err(error)
-                    }
+
+            let mut removed_links = Vec::new();
+            let mut warnings = Vec::new();
+            for link in owned_links {
+                match fs::symlink_metadata(&link) {
+                    Ok(meta) if meta.file_type().is_symlink() => match remove_symlink(&link) {
+                        Ok(()) => removed_links.push(link.display().to_string()),
+                        Err(error) => warnings.push(format!(
+                            "removed {} but could not remove its link {}: {error}",
+                            target.display(),
+                            link.display()
+                        )),
+                    },
+                    Ok(_) => warnings.push(format!(
+                        "removed {} but its link path {} is no longer a symlink; left untouched",
+                        target.display(),
+                        link.display()
+                    )),
+                    Err(error) => warnings.push(format!(
+                        "removed {} but could not inspect its link {}: {error}",
+                        target.display(),
+                        link.display()
+                    )),
                 }
             }
+            Ok(PruneOutcome {
+                action: "removed",
+                removed_links,
+                warnings,
+                backup_path: marker.previous_unmanaged_backup,
+            })
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TargetState::Absent),
-        Err(error) => Err(format!(
-            "cannot inspect agent Skill target {}: {error}",
-            target.display()
-        )),
     }
+}
+
+fn owned_skill_links(home: &Path, managed_root: &Path, skill: &str) -> Vec<PathBuf> {
+    let Some(canonical_target) = fs::canonicalize(managed_root.join(skill)).ok() else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    for link_dir in agent_link_dirs(home, managed_root, &DEFAULT_AGENT_SKILL_LINK_DIRS) {
+        // A directory that resolves to the managed root already exposes the
+        // Skill; it holds no per-skill link this runtime created.
+        if link_dir.covers_managed_root {
+            continue;
+        }
+        let link = link_dir.dir.join(skill);
+        match fs::symlink_metadata(&link) {
+            Ok(meta)
+                if meta.file_type().is_symlink()
+                    && fs::canonicalize(&link).ok().as_deref()
+                        == Some(canonical_target.as_path()) =>
+            {
+                links.push(link);
+            }
+            _ => {}
+        }
+    }
+    links
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TreeInspection {
+    Absent,
+    /// The path exists but carries no valid Herdr-MCP marker, or is not a real
+    /// directory. This runtime never claims or rewrites such a path.
+    Unmanaged,
+    /// Marker and installed manifest prove ownership, and the tree still holds
+    /// exactly the listed files with the listed digests.
+    OwnedIntact(InstalledMarker),
+    /// The marker exists but the tree no longer matches it.
+    OwnedModified {
+        marker: InstalledMarker,
+        reason: String,
+    },
+}
+
+fn inspect_managed_tree(target: &Path, spec: SkillSpec) -> TreeInspection {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return TreeInspection::Absent;
+        }
+        Err(_) => return TreeInspection::Unmanaged,
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return TreeInspection::Unmanaged;
+    }
+    let marker = match read_marker(target) {
+        Ok(marker) => marker,
+        Err(_) => return TreeInspection::Unmanaged,
+    };
+    match verify_owned_tree(target, spec, &marker) {
+        Ok(()) => TreeInspection::OwnedIntact(marker),
+        Err(reason) => TreeInspection::OwnedModified { marker, reason },
+    }
+}
+
+fn verify_owned_tree(
+    target: &Path,
+    spec: SkillSpec,
+    marker: &InstalledMarker,
+) -> Result<(), String> {
+    let manifest_bytes =
+        read_bounded_regular_file(&target.join(INSTALLED_MANIFEST), MAX_MANIFEST_BYTES)
+            .map_err(|error| format!("installed source manifest is unreadable: {error}"))?;
+    if sha256_bytes(&manifest_bytes) != marker.manifest_sha256 {
+        return Err("installed source manifest does not match the ownership marker".to_owned());
+    }
+    let manifest: SkillManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| format!("installed source manifest is invalid JSON: {error}"))?;
+    validate_manifest_for(&manifest, spec.name)?;
+    verify_installed_files(target, &manifest)?;
+    verify_no_unlisted_entries(target, &manifest)
+}
+
+/// Walk the installed tree and reject anything the manifest does not list. Extra
+/// files, extra directories, and symlinks mean the tree can no longer be proven
+/// ours, so it is treated as modified rather than removable.
+fn verify_no_unlisted_entries(target: &Path, manifest: &SkillManifest) -> Result<(), String> {
+    let mut allowed_files: BTreeSet<String> = manifest
+        .files
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    allowed_files.insert(INSTALLED_MARKER.to_owned());
+    allowed_files.insert(INSTALLED_MANIFEST.to_owned());
+    let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
+    for path in &allowed_files {
+        let mut remainder = path.as_str();
+        while let Some((parent, _)) = remainder.rsplit_once('/') {
+            allowed_dirs.insert(parent.to_owned());
+            remainder = parent;
+        }
+    }
+    walk_installed_tree(target, "", 0, &allowed_files, &allowed_dirs)
+}
+
+fn walk_installed_tree(
+    root: &Path,
+    prefix: &str,
+    depth: usize,
+    allowed_files: &BTreeSet<String>,
+    allowed_dirs: &BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err("installed Skill tree is deeper than the supported layout".to_owned());
+    }
+    let dir = if prefix.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(prefix)
+    };
+    let entries = fs::read_dir(&dir)
+        .map_err(|error| format!("cannot inspect installed Skill {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("cannot inspect installed Skill {}: {error}", dir.display())
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relative = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let metadata = fs::symlink_metadata(entry.path())
+            .map_err(|error| format!("cannot inspect installed Skill entry {relative}: {error}"))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(format!(
+                "installed Skill contains an unexpected symlink at {relative}"
+            ));
+        }
+        if file_type.is_dir() {
+            if !allowed_dirs.contains(&relative) {
+                return Err(format!(
+                    "installed Skill contains an unexpected directory at {relative}"
+                ));
+            }
+            walk_installed_tree(root, &relative, depth + 1, allowed_files, allowed_dirs)?;
+            continue;
+        }
+        if !file_type.is_file() || !allowed_files.contains(&relative) {
+            return Err(format!(
+                "installed Skill contains an unexpected file at {relative}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn stage_bundle(
@@ -1103,115 +1546,58 @@ fn stage_bundle(
     Ok(())
 }
 
-fn backup_existing_path(src: &Path, backups_dir: &Path, label: &str) -> Result<PathBuf, String> {
-    fs::create_dir_all(backups_dir).map_err(|error| {
-        format!(
-            "cannot create backups directory {}: {error}",
-            backups_dir.display()
-        )
-    })?;
-    let nonce = next_nonce();
-    let staging = backups_dir.join(format!(".{label}.staging-{nonce}"));
-    let destination = backups_dir.join(format!("{label}-{nonce}"));
-    if staging.exists() || destination.exists() {
-        return Err("agent Skill backup path collision".to_owned());
-    }
-    let copy_result = copy_path_preserving_symlinks(src, &staging);
-    if let Err(error) = copy_result {
-        let _ = remove_path_any(&staging);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&staging, &destination) {
-        let _ = remove_path_any(&staging);
-        return Err(format!(
-            "cannot finalize backup at {}: {error}",
-            destination.display()
-        ));
-    }
-    Ok(destination)
+struct AgentLinkDir {
+    dir: PathBuf,
+    /// The directory itself resolves to the managed root, so it already holds
+    /// every managed Skill and must never be mutated.
+    covers_managed_root: bool,
 }
 
-fn copy_path_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src)
-        .map_err(|error| format!("cannot inspect {} for backup: {error}", src.display()))?;
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        let target = fs::read_link(src).map_err(|error| {
-            format!("cannot read symlink {} for backup: {error}", src.display())
-        })?;
-        create_symlink(&target, dst)?;
-        return Ok(());
-    }
-    if file_type.is_dir() {
-        fs::create_dir(dst)
-            .map_err(|error| format!("cannot create backup dir {}: {error}", dst.display()))?;
-        for entry in fs::read_dir(src).map_err(|error| {
-            format!(
-                "cannot read directory {} for backup: {error}",
-                src.display()
-            )
-        })? {
-            let entry = entry
-                .map_err(|error| format!("cannot iterate {} for backup: {error}", src.display()))?;
-            copy_path_preserving_symlinks(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-        return Ok(());
-    }
-    fs::copy(src, dst).map_err(|error| {
-        format!(
-            "cannot copy {} to backup {}: {error}",
-            src.display(),
-            dst.display()
-        )
-    })?;
-    Ok(())
+fn agent_link_dirs(home: &Path, managed_root: &Path, link_dirs: &[&str]) -> Vec<AgentLinkDir> {
+    let canonical_managed_root = fs::canonicalize(managed_root).ok();
+    link_dirs
+        .iter()
+        .filter_map(|rel_dir| {
+            let dir = home.join(rel_dir);
+            if !fs::metadata(&dir).ok()?.is_dir() {
+                return None;
+            }
+            let covers_managed_root = canonical_managed_root.is_some()
+                && fs::canonicalize(&dir).ok() == canonical_managed_root;
+            Some(AgentLinkDir {
+                dir,
+                covers_managed_root,
+            })
+        })
+        .collect()
 }
 
-fn remove_path_any(path: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
-fn sync_skill_symlinks(
+/// Create a visibility link only where no path exists yet, and leave every
+/// existing path alone. A link that already resolves to the managed Skill needs
+/// no change; a foreign link or a real directory stays untouched because a
+/// matching destination proves visibility, never who created the path.
+fn reconcile_skill_symlinks(
     home: &Path,
-    backups_dir: &Path,
     managed_root: &Path,
-    skill_names: &[&str],
+    installed: &[&'static str],
     link_dirs: &[&str],
 ) -> Result<Vec<SymlinkOutcome>, String> {
-    let canonical_managed_root = fs::canonicalize(managed_root).ok();
     let mut outcomes = Vec::new();
-    for rel_dir in link_dirs {
-        let dir = home.join(rel_dir);
-        let Ok(dir_meta) = fs::metadata(&dir) else {
-            // Directory does not exist: never create it.
-            continue;
-        };
-        if !dir_meta.is_dir() {
-            continue;
-        }
-        let canonical_dir = fs::canonicalize(&dir).ok();
-        // If the agent skills directory itself resolves to managed_root
-        // (e.g. ~/.claude/skills -> ~/.agents/skills), every managed skill is
-        // already visible there; never mutate or delete anything inside it.
-        if canonical_managed_root.is_some() && canonical_dir == canonical_managed_root {
-            for &skill_name in skill_names {
+    for link_dir in agent_link_dirs(home, managed_root, link_dirs) {
+        let dir = link_dir.dir;
+        // A dir symlink to managed_root already exposes every managed Skill.
+        if link_dir.covers_managed_root {
+            for &skill_name in installed {
                 outcomes.push(SymlinkOutcome {
                     skill: skill_name.to_owned(),
                     link_path: dir.join(skill_name),
                     target_path: managed_root.join(skill_name),
                     action: "covered_by_dir_link",
-                    backup_path: None,
                 });
             }
             continue;
         }
-        let slug = rel_dir.trim_start_matches('.').replace(['/', '\\'], "-");
-        for &skill_name in skill_names {
+        for &skill_name in installed {
             let link_path = dir.join(skill_name);
             let target_path = managed_root.join(skill_name);
             let canonical_target = fs::canonicalize(&target_path).ok();
@@ -1223,7 +1609,6 @@ fn sync_skill_symlinks(
                         link_path,
                         target_path,
                         action: "created",
-                        backup_path: None,
                     });
                 }
                 Err(error) => {
@@ -1232,71 +1617,22 @@ fn sync_skill_symlinks(
                         link_path.display()
                     ));
                 }
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    let resolves_to_same_target = canonical_target.is_some()
-                        && fs::canonicalize(&link_path).ok() == canonical_target;
-                    let exact_raw_match =
-                        fs::read_link(&link_path).ok().as_deref() == Some(target_path.as_path());
-                    if resolves_to_same_target || exact_raw_match {
-                        outcomes.push(SymlinkOutcome {
-                            skill: skill_name.to_owned(),
-                            link_path,
-                            target_path,
-                            action: "unchanged",
-                            backup_path: None,
-                        });
-                    } else {
-                        replace_symlink(&target_path, &link_path)?;
-                        outcomes.push(SymlinkOutcome {
-                            skill: skill_name.to_owned(),
-                            link_path,
-                            target_path,
-                            action: "repointed",
-                            backup_path: None,
-                        });
-                    }
-                }
-                Ok(_) => {
+                Ok(meta) => {
                     let canonical_link = fs::canonicalize(&link_path).ok();
-                    if canonical_target.is_some() && canonical_link == canonical_target {
-                        outcomes.push(SymlinkOutcome {
-                            skill: skill_name.to_owned(),
-                            link_path,
-                            target_path,
-                            action: "unchanged",
-                            backup_path: None,
-                        });
-                        continue;
-                    }
-                    // Hard safety fence: never back up or delete anything under managed_root.
-                    if let (Some(canon_root), Some(canon_link)) =
-                        (canonical_managed_root.as_ref(), canonical_link.as_ref())
-                        && canon_link.starts_with(canon_root)
-                    {
-                        return Err(format!(
-                            "refusing to back up or delete managed Skill path {} via {}",
-                            canon_link.display(),
-                            link_path.display()
-                        ));
-                    }
-                    let backup = backup_existing_path(
-                        &link_path,
-                        backups_dir,
-                        &format!("agent-skill-link-{slug}-{skill_name}"),
-                    )?;
-                    remove_path_any(&link_path).map_err(|error| {
-                        format!(
-                            "cannot remove backed-up path {} before symlinking: {error}",
-                            link_path.display()
-                        )
-                    })?;
-                    create_symlink(&target_path, &link_path)?;
+                    let resolves_to_target =
+                        canonical_target.is_some() && canonical_link == canonical_target;
+                    let exact_raw_match = meta.file_type().is_symlink()
+                        && fs::read_link(&link_path).ok().as_deref() == Some(target_path.as_path());
+                    let action = if resolves_to_target || exact_raw_match {
+                        "unchanged"
+                    } else {
+                        "preserved_existing"
+                    };
                     outcomes.push(SymlinkOutcome {
                         skill: skill_name.to_owned(),
                         link_path,
                         target_path,
-                        action: "replaced_with_backup",
-                        backup_path: Some(backup),
+                        action,
                     });
                 }
             }
@@ -1305,29 +1641,25 @@ fn sync_skill_symlinks(
     Ok(outcomes)
 }
 
+/// Report managed link state separately from paths this runtime deliberately
+/// leaves alone. `symlinks` only carries states a sync can act on, so a
+/// preserved foreign path is never reported as actionable drift.
 fn inspect_skill_symlinks(
     home: &Path,
     managed_root: &Path,
     skill_names: &[&str],
     link_dirs: &[&str],
-) -> Vec<Value> {
-    let canonical_managed_root = fs::canonicalize(managed_root).ok();
-    let mut entries = Vec::new();
-    for rel_dir in link_dirs {
-        let dir = home.join(rel_dir);
-        let Ok(dir_meta) = fs::metadata(&dir) else {
-            continue;
-        };
-        if !dir_meta.is_dir() {
-            continue;
-        }
-        let canonical_dir = fs::canonicalize(&dir).ok();
-        if canonical_managed_root.is_some() && canonical_dir == canonical_managed_root {
+) -> (Vec<Value>, Vec<Value>) {
+    let mut managed = Vec::new();
+    let mut preserved = Vec::new();
+    for link_dir in agent_link_dirs(home, managed_root, link_dirs) {
+        let dir = link_dir.dir;
+        if link_dir.covers_managed_root {
             let dir_target = fs::read_link(&dir)
                 .ok()
                 .map(|path| path.display().to_string());
             for &skill_name in skill_names {
-                entries.push(json!({
+                managed.push(json!({
                     "skill": skill_name,
                     "link_path": dir.join(skill_name),
                     "expected_target": managed_root.join(skill_name),
@@ -1341,32 +1673,63 @@ fn inspect_skill_symlinks(
             let link_path = dir.join(skill_name);
             let target_path = managed_root.join(skill_name);
             let canonical_target = fs::canonicalize(&target_path).ok();
-            let (state, current_target) = match fs::symlink_metadata(&link_path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => ("missing", None),
-                Err(_) => ("unreadable", None),
-                Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&link_path) {
-                    Ok(observed)
-                        if observed == target_path
-                            || (canonical_target.is_some()
-                                && fs::canonicalize(&link_path).ok() == canonical_target) =>
-                    {
-                        ("linked", Some(observed.display().to_string()))
+            match fs::symlink_metadata(&link_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    managed.push(json!({
+                        "skill": skill_name,
+                        "link_path": link_path,
+                        "expected_target": target_path,
+                        "current_target": null,
+                        "state": "missing",
+                    }));
+                }
+                Err(_) => {
+                    preserved.push(json!({
+                        "skill": skill_name,
+                        "link_path": link_path,
+                        "expected_target": target_path,
+                        "current_target": null,
+                        "state": "unreadable",
+                    }));
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let observed = fs::read_link(&link_path)
+                        .ok()
+                        .map(|path| path.display().to_string());
+                    let linked = observed == Some(target_path.display().to_string())
+                        || (canonical_target.is_some()
+                            && fs::canonicalize(&link_path).ok() == canonical_target);
+                    if linked {
+                        managed.push(json!({
+                            "skill": skill_name,
+                            "link_path": link_path,
+                            "expected_target": target_path,
+                            "current_target": observed,
+                            "state": "linked",
+                        }));
+                    } else {
+                        preserved.push(json!({
+                            "skill": skill_name,
+                            "link_path": link_path,
+                            "expected_target": target_path,
+                            "current_target": observed,
+                            "state": "preserved_foreign_link",
+                        }));
                     }
-                    Ok(observed) => ("points_elsewhere", Some(observed.display().to_string())),
-                    Err(_) => ("unreadable", None),
-                },
-                Ok(_) => ("real_path", None),
-            };
-            entries.push(json!({
-                "skill": skill_name,
-                "link_path": link_path,
-                "expected_target": target_path,
-                "current_target": current_target,
-                "state": state,
-            }));
+                }
+                Ok(_) => {
+                    preserved.push(json!({
+                        "skill": skill_name,
+                        "link_path": link_path,
+                        "expected_target": target_path,
+                        "current_target": null,
+                        "state": "preserved_existing_path",
+                    }));
+                }
+            }
         }
     }
-    entries
+    (managed, preserved)
 }
 
 fn create_symlink(target: &Path, link: &Path) -> Result<(), String> {
@@ -1392,34 +1755,38 @@ fn create_symlink(target: &Path, link: &Path) -> Result<(), String> {
     }
 }
 
-fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let parent = link
-            .parent()
-            .ok_or_else(|| format!("symlink {} has no parent directory", link.display()))?;
-        let tmp = parent.join(format!(".herdr-link-tmp-{}", next_nonce()));
-        create_symlink(target, &tmp)?;
-        if let Err(error) = fs::rename(&tmp, link) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "cannot repoint symlink {} -> {}: {error}",
-                link.display(),
-                target.display()
-            ));
-        }
-        Ok(())
+/// Read an ownership/metadata file only when it is a real, bounded regular file.
+/// A symlink or an oversized path must fail closed before any bytes are read.
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| format!("{} is unreadable: {error}", path.display()))?;
+    let file_type = meta.file_type();
+    if !file_type.is_file() || file_type.is_symlink() || meta.len() > max_bytes as u64 {
+        return Err(format!("{} is not a regular bounded file", path.display()));
     }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
-        create_symlink(target, link)
+    let bytes =
+        fs::read(path).map_err(|error| format!("{} is unreadable: {error}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{} exceeds the size limit", path.display()));
     }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    // `create_symlink` uses `symlink_dir`; RemoveFileW cannot unlink a directory
+    // symlink, so Windows must use RemoveDirectoryW instead.
+    fs::remove_dir(path)
+}
+
+#[cfg(unix)]
+fn remove_symlink(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
 }
 
 fn read_marker(target: &Path) -> Result<InstalledMarker, String> {
     let path = target.join(INSTALLED_MARKER);
-    let bytes = fs::read(&path).map_err(|_| {
+    let bytes = read_bounded_regular_file(&path, MAX_MANIFEST_BYTES).map_err(|_| {
         format!(
             "refusing to replace existing {} because it is not marked as Herdr-MCP managed",
             target.display()
@@ -1525,7 +1892,7 @@ fn now_ms() -> i64 {
 }
 
 fn next_nonce() -> String {
-    let seq = BACKUP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let seq = NONCE.fetch_add(1, Ordering::Relaxed);
     format!("{}-{}-{seq}", std::process::id(), now_ms())
 }
 
@@ -1542,6 +1909,22 @@ mod tests {
             runtime_version: "1.0.0-test".to_owned(),
             runtime_channel: "dev".to_owned(),
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        }
+    }
+
+    fn default_config() -> AgentSkillConfig {
+        AgentSkillConfig::default()
+    }
+
+    fn both_config() -> AgentSkillConfig {
+        AgentSkillConfig {
+            targets: vec![AgentSkillTarget::HerdrMcp, AgentSkillTarget::Herdr],
+        }
+    }
+
+    fn none_config() -> AgentSkillConfig {
+        AgentSkillConfig {
+            targets: Vec::new(),
         }
     }
 
@@ -1580,6 +1963,14 @@ mod tests {
         bundle_for(SKILL_NAME, files)
     }
 
+    fn repo_assets_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn repo_fetch(repo_root: &Path) -> impl FnMut(&str, usize) -> Result<Vec<u8>, String> + '_ {
+        move |repo_path, _| fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
+    }
+
     fn run_git(repo: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
@@ -1594,10 +1985,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    }
-
-    fn repo_assets_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
     #[test]
@@ -1618,7 +2005,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         windows,
-        ignore = "requires git CLI in PATH (not installed on Windows runner; follow-up: install Git for Windows on runner or run on windows-2025 CI)"
+        ignore = "tests Unix exec bits and git worktrees skipped on Windows"
     )]
     fn local_dev_fetch_reads_exact_commit_objects_not_the_working_tree() {
         let root = test_dir("local-dev-git");
@@ -1756,27 +2143,49 @@ mod tests {
     }
 
     #[test]
-    fn status_distinguishes_unavailable_runtime_identity_from_drift() {
+    fn modified_or_extended_managed_skill_is_preserved_instead_of_replaced() {
+        let root = test_dir("modified");
+        let target = root.join(SKILL_NAME);
+        let first = bundle(&[("SKILL.md", b"first")]);
+        install_bundle(&target, &source(), &first).unwrap();
+
+        // A user edit inside a listed file.
+        fs::write(target.join("SKILL.md"), b"user edited").unwrap();
+        let mut second_source = source();
+        second_source.runtime_version = "1.0.1-test".to_owned();
+        let second = bundle(&[("SKILL.md", b"second")]);
+        let error = install_bundle(&target, &second_source, &second).unwrap_err();
+        assert!(error.contains("modified or added to"));
+        assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), b"user edited");
+
+        // An extra file the manifest does not list, with the listed files intact.
+        fs::write(target.join("SKILL.md"), b"first").unwrap();
+        fs::write(target.join("notes.md"), b"user note").unwrap();
+        let error = install_bundle(&target, &second_source, &second).unwrap_err();
+        assert!(error.contains("unexpected file at notes.md"));
+        assert_eq!(fs::read(target.join("notes.md")).unwrap(), b"user note");
+        assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), b"first");
+
+        // The optional companion bundle is preserved without failing the sync.
+        let herdr_target = root.join("herdr");
+        let herdr_first = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"herdr-first")]);
         assert_eq!(
-            classify_installed_skill(true, false, false),
-            ("runtime_unavailable", false)
+            install_bundle_for(&herdr_target, HERDR_SPEC, &source(), &herdr_first)
+                .unwrap()
+                .action,
+            "updated"
         );
+        fs::write(herdr_target.join("SKILL.md"), b"user herdr edit").unwrap();
+        let outcome =
+            install_bundle_for(&herdr_target, HERDR_SPEC, &second_source, &herdr_first).unwrap();
+        assert_eq!(outcome.action, "skipped_modified");
+        assert_eq!(outcome.warnings.len(), 1);
         assert_eq!(
-            classify_installed_skill(true, true, false),
-            ("drift", false)
+            fs::read(herdr_target.join("SKILL.md")).unwrap(),
+            b"user herdr edit"
         );
-        assert_eq!(
-            classify_installed_skill(true, true, true),
-            ("current", true)
-        );
-        assert_eq!(
-            classify_installed_skill(false, false, false),
-            ("corrupt", false)
-        );
-        assert_eq!(
-            classify_installed_skill(false, true, true),
-            ("corrupt", false)
-        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1846,79 +2255,265 @@ mod tests {
                 "references/herdr-runtime.md missing required guidance: {required}"
             );
         }
+
+        let main_skill = fs::read_to_string(repo_root.join(SOURCE_ROOT).join("SKILL.md")).unwrap();
+        for required in [
+            "agent_skill.targets",
+            "references/herdr-runtime.md",
+            "herdr-mcp agent-skill status",
+            "herdr-mcp agent-skill sync",
+        ] {
+            assert!(
+                main_skill.contains(required),
+                "assets/local-agent-skill/herdr-mcp/SKILL.md missing required guidance: {required}"
+            );
+        }
     }
 
     #[test]
-    fn sync_adopts_unmanaged_herdr_with_backup_is_idempotent_and_reports_backup_in_status() {
-        let root = test_dir("adopt-herdr");
+    fn sync_default_selection_installs_primary_only_and_preserves_unmanaged_paths() {
+        let root = test_dir("default-selection");
         let home = root.join("home");
-        let backups = root.join("backups");
+        let repo_root = repo_assets_root();
+
+        // Another agent's Skill, a user file next to it, and a foreign `herdr`
+        // directory all exist before the first sync.
+        let rex = home.join(".agents/skills/rex");
+        fs::create_dir_all(&rex).unwrap();
+        fs::write(rex.join("SKILL.md"), b"user rex skill").unwrap();
         let user_herdr = home.join(".agents/skills/herdr");
         fs::create_dir_all(&user_herdr).unwrap();
         fs::write(user_herdr.join("SKILL.md"), b"user-custom-herdr-skill").unwrap();
-        fs::write(user_herdr.join("custom-note.txt"), b"keep-in-backup").unwrap();
+        fs::write(user_herdr.join("custom-note.txt"), b"keep-in-place").unwrap();
 
-        let repo_root = repo_assets_root();
         let src = source();
-
-        let first = sync_all_with(&home, &backups, &src, "test", |repo_path, _| {
-            fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-        })
+        let first = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
         .unwrap();
 
-        assert_eq!(first["ok"], json!(true));
+        assert_eq!(first["mode"], json!("herdr-mcp"));
         assert_eq!(first["skills"]["herdr-mcp"]["action"], json!("updated"));
-        assert_eq!(
-            first["skills"]["herdr"]["action"],
-            json!("adopted_with_backup")
+        assert!(
+            first["skills"]
+                .get("herdr")
+                .is_some_and(|entry| entry["action"] == json!("preserved_unmanaged")),
+            "a deselected Skill must be reported as preserved, never installed: {first}"
         );
-        let backup_path = PathBuf::from(
-            first["skills"]["herdr"]["backup_path"]
-                .as_str()
-                .expect("herdr takeover must report backup_path"),
+        assert_eq!(first["symlinks"], json!([]));
+        assert!(
+            fs::read_to_string(home.join(".agents/skills/herdr-mcp/SKILL.md"))
+                .unwrap()
+                .contains("# Herdr-MCP local agent")
         );
-        assert!(backup_path.starts_with(&backups));
+
+        // Never take over an unmanaged Skill, and never touch unrelated skills.
         assert_eq!(
-            fs::read(backup_path.join("SKILL.md")).unwrap(),
+            fs::read(user_herdr.join("SKILL.md")).unwrap(),
             b"user-custom-herdr-skill"
         );
         assert_eq!(
-            fs::read(backup_path.join("custom-note.txt")).unwrap(),
-            b"keep-in-backup"
+            fs::read(user_herdr.join("custom-note.txt")).unwrap(),
+            b"keep-in-place"
         );
+        assert_eq!(fs::read(rex.join("SKILL.md")).unwrap(), b"user rex skill");
         assert!(
-            fs::read_to_string(user_herdr.join("SKILL.md"))
-                .unwrap()
-                .contains("loopback_open")
+            !root.join("backups").exists(),
+            "an untouched unmanaged path must not create a backup"
         );
 
-        // Status reports current=true and preserves backup_path for herdr.
-        let status = status_json_for_home(&home, &Ok(src.clone()));
+        // Status reports the preserved unmanaged companion as non-blocking.
+        let status = status_json_for_home(&home, &default_config(), &Ok(src.clone()));
         assert_eq!(status["current"], json!(true));
-        assert_eq!(status["skills"]["herdr"]["state"], json!("current"));
+        assert_eq!(status["mode"], json!("herdr-mcp"));
+        assert_eq!(status["skills"]["herdr-mcp"]["state"], json!("current"));
         assert_eq!(
-            status["skills"]["herdr"]["backup_path"],
-            json!(backup_path.display().to_string())
+            status["skills"]["herdr"]["state"],
+            json!("preserved_unmanaged")
         );
+        assert_eq!(status["skills"]["herdr"]["selected"], json!(false));
 
-        // Repeated sync is idempotent and does not create another backup.
-        let backup_count_before = fs::read_dir(&backups).unwrap().count();
-        let second = sync_all_with(&home, &backups, &src, "test", |repo_path, _| {
-            fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-        })
+        // Repeated sync is idempotent and stays inside the managed tree.
+        let second = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
         .unwrap();
         assert_eq!(second["skills"]["herdr-mcp"]["action"], json!("unchanged"));
-        assert_eq!(second["skills"]["herdr"]["action"], json!("unchanged"));
-        assert_eq!(fs::read_dir(&backups).unwrap().count(), backup_count_before);
+        assert_eq!(
+            fs::read(user_herdr.join("SKILL.md")).unwrap(),
+            b"user-custom-herdr-skill"
+        );
 
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn sync_manages_symlinks_only_in_existing_agent_dirs_repoints_and_backs_up_real_dirs() {
+    fn sync_installs_optional_companion_only_when_selected_and_is_idempotent() {
+        let root = test_dir("opt-in-herdr");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+
+        let first =
+            sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        assert_eq!(first["mode"], json!("herdr-mcp+herdr"));
+        assert_eq!(first["skills"]["herdr-mcp"]["action"], json!("updated"));
+        assert_eq!(first["skills"]["herdr"]["action"], json!("updated"));
+        assert!(
+            fs::read_to_string(home.join(".agents/skills/herdr/SKILL.md"))
+                .unwrap()
+                .contains("HERDR_ENV=1")
+        );
+
+        let status = status_json_for_home(&home, &both_config(), &Ok(src.clone()));
+        assert_eq!(status["current"], json!(true));
+        assert_eq!(status["skills"]["herdr"]["state"], json!("current"));
+
+        let second =
+            sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        assert_eq!(second["skills"]["herdr-mcp"]["action"], json!("unchanged"));
+        assert_eq!(second["skills"]["herdr"]["action"], json!("unchanged"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_removes_deselected_owned_skill_and_preserves_modified_one() {
+        let root = test_dir("deselect");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+        let claude_skills = home.join(".claude/skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        assert!(claude_skills.join("herdr").is_symlink());
+
+        // Deselecting `herdr` removes the owned, unmodified copy and its link.
+        let merged = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(merged["skills"]["herdr"]["action"], json!("removed"));
+        assert_eq!(
+            merged["skills"]["herdr"]["removed_links"],
+            json!([claude_skills.join("herdr").display().to_string()])
+        );
+        assert!(!home.join(".agents/skills/herdr").exists());
+        assert!(!claude_skills.join("herdr").exists());
+        assert!(home.join(".agents/skills/herdr-mcp").exists());
+        assert!(
+            fs::symlink_metadata(claude_skills.join("herdr-mcp"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A modified copy no longer proves ownership, so deselection keeps it.
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        fs::write(
+            home.join(".agents/skills/herdr/SKILL.md"),
+            b"user edited herdr",
+        )
+        .unwrap();
+        let preserved = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(
+            preserved["skills"]["herdr"]["action"],
+            json!("preserved_modified")
+        );
+        assert_eq!(
+            fs::read(home.join(".agents/skills/herdr/SKILL.md")).unwrap(),
+            b"user edited herdr"
+        );
+        assert!(claude_skills.join("herdr").is_symlink());
+
+        let status = status_json_for_home(&home, &default_config(), &Ok(src.clone()));
+        assert_eq!(
+            status["skills"]["herdr"]["state"],
+            json!("preserved_modified")
+        );
+        assert_eq!(status["skills"]["herdr"]["current"], json!(true));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_none_selection_removes_owned_skills_without_fetching_or_runtime_identity() {
+        let root = test_dir("none-selection");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        let rex = home.join(".agents/skills/rex");
+        fs::create_dir_all(&rex).unwrap();
+        fs::write(rex.join("SKILL.md"), b"user rex skill").unwrap();
+
+        // `none` never fetches a bundle and never probes /health: the sync path
+        // for a disabled selection only touches files this runtime owns.
+        let result = sync_disabled_with(&home).unwrap();
+        assert_eq!(result["mode"], json!("none"));
+        assert_eq!(result["action"], json!("disabled"));
+        assert_eq!(result["skills"]["herdr-mcp"]["action"], json!("removed"));
+        assert_eq!(result["skills"]["herdr"]["action"], json!("removed"));
+        assert!(!home.join(".agents/skills/herdr-mcp").exists());
+        assert!(!home.join(".agents/skills/herdr").exists());
+        assert_eq!(fs::read(rex.join("SKILL.md")).unwrap(), b"user rex skill");
+
+        // Idempotent: nothing left to remove.
+        let again = sync_disabled_with(&home).unwrap();
+        assert_eq!(
+            again["skills"]["herdr-mcp"]["action"],
+            json!("not_installed")
+        );
+        assert_eq!(again["skills"]["herdr"]["action"], json!("not_installed"));
+
+        // Disabled status never requires the runtime identity.
+        let status = status_json_for_home(
+            &home,
+            &none_config(),
+            &Err("runtime is unreachable in this test".to_owned()),
+        );
+        assert_eq!(status["current"], json!(true));
+        assert_eq!(status["state"], json!("disabled"));
+        assert_eq!(status["enabled"], json!(false));
+        assert_eq!(status["targets"], json!([]));
+        assert_eq!(
+            status["skills"]["herdr-mcp"]["state"],
+            json!("not_selected")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "tests Unix directory/relative symlinks skipped on Windows (follow-up: Windows junction/symlink coverage)"
+    )]
+    fn sync_creates_links_only_where_absent_and_preserves_foreign_paths() {
         let root = test_dir("symlinks");
         let home = root.join("home");
-        let backups = root.join("backups");
+        let repo_root = repo_assets_root();
 
         // Create ~/.claude/skills and ~/.pi/agent/skills, but deliberately do NOT
         // create ~/.codex/skills so we prove missing dirs are never created.
@@ -1928,21 +2523,24 @@ mod tests {
         fs::create_dir_all(&claude_skills).unwrap();
         fs::create_dir_all(&pi_skills).unwrap();
 
-        // Pre-seed ~/.claude/skills/herdr as a symlink pointing elsewhere.
-        let wrong_target = root.join("somewhere-else");
-        fs::create_dir_all(&wrong_target).unwrap();
-        create_symlink(&wrong_target, &claude_skills.join("herdr")).unwrap();
+        // Pre-seed ~/.claude/skills/herdr-mcp as a symlink pointing elsewhere.
+        let foreign_target = root.join("somewhere-else");
+        fs::create_dir_all(&foreign_target).unwrap();
+        create_symlink(&foreign_target, &claude_skills.join("herdr-mcp")).unwrap();
 
         // Pre-seed ~/.pi/agent/skills/herdr-mcp as a real directory.
         let pi_real_dir = pi_skills.join("herdr-mcp");
         fs::create_dir_all(&pi_real_dir).unwrap();
         fs::write(pi_real_dir.join("SKILL.md"), b"old-pi-real-dir").unwrap();
 
-        let repo_root = repo_assets_root();
         let src = source();
-        let result = sync_all_with(&home, &backups, &src, "test", |repo_path, _| {
-            fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-        })
+        let result = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
         .unwrap();
 
         assert!(
@@ -1950,57 +2548,73 @@ mod tests {
             "missing ~/.codex/skills must not be created"
         );
 
-        let expected_herdr = home.join(".agents/skills/herdr");
-        let expected_herdr_mcp = home.join(".agents/skills/herdr-mcp");
+        let symlinks = result["symlinks"].as_array().unwrap();
+        assert_eq!(symlinks.len(), 2);
+        for (dir, path) in [
+            (&claude_skills, claude_skills.join("herdr-mcp")),
+            (&pi_skills, pi_skills.join("herdr-mcp")),
+        ] {
+            let entry = symlinks
+                .iter()
+                .find(|item| item["link_path"] == json!(path))
+                .unwrap_or_else(|| panic!("missing link entry for {} in {dir:?}", path.display()));
+            assert_eq!(entry["action"], json!("preserved_existing"));
+        }
 
-        assert_eq!(
-            fs::read_link(claude_skills.join("herdr")).unwrap(),
-            expected_herdr
-        );
+        // Nothing foreign was repointed, replaced, moved, or backed up.
         assert_eq!(
             fs::read_link(claude_skills.join("herdr-mcp")).unwrap(),
-            expected_herdr_mcp
+            foreign_target
         );
         assert_eq!(
-            fs::read_link(pi_skills.join("herdr")).unwrap(),
-            expected_herdr
-        );
-        assert_eq!(
-            fs::read_link(pi_skills.join("herdr-mcp")).unwrap(),
-            expected_herdr_mcp
-        );
-
-        let symlinks = result["symlinks"].as_array().unwrap();
-        assert_eq!(symlinks.len(), 4);
-        assert!(symlinks.iter().any(|item| {
-            item["link_path"] == json!(claude_skills.join("herdr"))
-                && item["action"] == json!("repointed")
-        }));
-        let replaced = symlinks
-            .iter()
-            .find(|item| {
-                item["link_path"] == json!(pi_skills.join("herdr-mcp"))
-                    && item["action"] == json!("replaced_with_backup")
-            })
-            .expect("real directory must be backed up and replaced with symlink");
-        let real_backup = PathBuf::from(replaced["backup_path"].as_str().unwrap());
-        assert!(real_backup.starts_with(&backups));
-        assert_eq!(
-            fs::read(real_backup.join("SKILL.md")).unwrap(),
+            fs::read(pi_real_dir.join("SKILL.md")).unwrap(),
             b"old-pi-real-dir"
         );
+        assert!(!root.join("backups").exists());
 
-        // Second sync leaves all symlinks unchanged.
-        let second = sync_all_with(&home, &backups, &src, "test", |repo_path, _| {
-            fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-        })
+        // The fresh agent dir gets a real link on the next run.
+        fs::create_dir_all(&codex_skills).unwrap();
+        let second = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
         .unwrap();
+        let codex = second["symlinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["link_path"] == json!(codex_skills.join("herdr-mcp")))
+            .unwrap();
+        assert_eq!(codex["action"], json!("created"));
+        assert_eq!(
+            fs::read_link(codex_skills.join("herdr-mcp")).unwrap(),
+            home.join(".agents/skills/herdr-mcp")
+        );
+
+        // Preserved paths are reported apart from actionable link drift.
+        let status = status_json_for_home(&home, &default_config(), &Ok(src.clone()));
+        let preserved = status["preserved_symlinks"].as_array().unwrap();
         assert!(
-            second["symlinks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|item| item["action"] == json!("unchanged"))
+            preserved.iter().any(|entry| {
+                entry["link_path"] == json!(claude_skills.join("herdr-mcp"))
+                    && entry["state"] == json!("preserved_foreign_link")
+            }),
+            "foreign link must be reported as preserved: {preserved:?}"
+        );
+        assert!(preserved.iter().any(|entry| {
+            entry["link_path"] == json!(pi_skills.join("herdr-mcp"))
+                && entry["state"] == json!("preserved_existing_path")
+        }));
+        let actionable = status["symlinks"].as_array().unwrap();
+        assert!(
+            !actionable.iter().any(|entry| {
+                entry["link_path"] == json!(claude_skills.join("herdr-mcp"))
+                    || entry["link_path"] == json!(pi_skills.join("herdr-mcp"))
+            }),
+            "a preserved path must not be reported as actionable drift: {actionable:?}"
         );
 
         let _ = fs::remove_dir_all(root);
@@ -2010,14 +2624,17 @@ mod tests {
     fn sync_fetch_failure_on_second_skill_leaves_existing_install_untouched() {
         let root = test_dir("partial-fetch-fail");
         let home = root.join("home");
-        let backups = root.join("backups");
         let repo_root = repo_assets_root();
         let first_src = source();
 
         // Install initial valid state.
-        sync_all_with(&home, &backups, &first_src, "test", |repo_path, _| {
-            fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-        })
+        sync_all_with(
+            &home,
+            &both_config(),
+            &first_src,
+            "test",
+            repo_fetch(&repo_root),
+        )
         .unwrap();
 
         let prior_mcp_marker =
@@ -2025,11 +2642,13 @@ mod tests {
         let prior_herdr_marker =
             fs::read(home.join(".agents/skills/herdr").join(INSTALLED_MARKER)).unwrap();
 
-        // Next sync fails when fetching the second skill (herdr).
+        // Next sync fails when fetching the second skill. Match the companion
+        // bundle root with a path separator so `herdr-mcp` never matches it.
+        let herdr_prefix = format!("{HERDR_SOURCE_ROOT}/");
         let mut next_src = first_src.clone();
         next_src.runtime_version = "1.0.2-test".to_owned();
-        let err = sync_all_with(&home, &backups, &next_src, "test", |repo_path, _| {
-            if repo_path.starts_with(HERDR_SOURCE_ROOT) {
+        let err = sync_all_with(&home, &both_config(), &next_src, "test", |repo_path, _| {
+            if repo_path.starts_with(&herdr_prefix) {
                 return Err("simulated network failure for herdr skill".to_owned());
             }
             fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
@@ -2058,7 +2677,7 @@ mod tests {
     fn sync_skips_dir_symlinks_to_managed_root_and_preserves_relative_skill_symlinks() {
         let root = test_dir("dir-symlink-to-managed-root");
         let home = root.join("home");
-        let backups = root.join("backups");
+        let repo_root = repo_assets_root();
         let managed_root = home.join(".agents/skills");
         fs::create_dir_all(&managed_root).unwrap();
 
@@ -2080,14 +2699,10 @@ mod tests {
         let relative_herdr = PathBuf::from("../../.agents/skills/herdr");
         create_symlink(&relative_herdr, &codex_skills.join("herdr")).unwrap();
 
-        let repo_root = repo_assets_root();
         let src = source();
-
         for pass in 1..=2 {
-            let result = sync_all_with(&home, &backups, &src, "test", |repo_path, _| {
-                fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-            })
-            .unwrap();
+            let result =
+                sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
 
             // Managed skills must stay real directories with intact SKILL.md (never self-looped).
             for skill in ["herdr-mcp", "herdr"] {
@@ -2102,16 +2717,6 @@ mod tests {
                     "pass {pass}: {skill}/SKILL.md must remain intact"
                 );
             }
-
-            // No backups must ever be created for managed_root or covered dir symlinks.
-            assert!(
-                !backups.exists() || fs::read_dir(&backups).unwrap().count() == 0,
-                "pass {pass}: no backups should be created"
-            );
-            assert!(
-                result.get("backups").is_none(),
-                "pass {pass}: sync result must not report backups"
-            );
 
             let symlinks = result["symlinks"].as_array().unwrap();
             for covered_dir in [home.join(".claude/skills"), home.join(".pi/agent/skills")] {
@@ -2137,7 +2742,7 @@ mod tests {
 
             // status must report covered_by_dir_link for both dir-symlinked agent dirs
             // and linked for the relative symlink in ~/.codex/skills/herdr.
-            let status = status_json_for_home(&home, &Ok(src.clone()));
+            let status = status_json_for_home(&home, &both_config(), &Ok(src.clone()));
             assert_eq!(status["current"], json!(true));
             let status_links = status["symlinks"].as_array().unwrap();
             for covered_dir in [home.join(".claude/skills"), home.join(".pi/agent/skills")] {
@@ -2156,6 +2761,216 @@ mod tests {
             assert_eq!(status_codex_herdr["state"], json!("linked"));
         }
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_distinguishes_unavailable_runtime_identity_from_drift() {
+        assert_eq!(
+            classify_intact_skill(false, false),
+            ("runtime_unavailable", false)
+        );
+        assert_eq!(classify_intact_skill(true, false), ("drift", false));
+        assert_eq!(classify_intact_skill(true, true), ("current", true));
+    }
+
+    #[test]
+    fn corrupt_agent_skill_config_is_rejected_before_any_mutation() {
+        let root = test_dir("corrupt-config");
+        let config_file = root.join("config.json");
+        fs::write(&config_file, r#"{"agent_skill":{"targets":["herdr"]}}"#).unwrap();
+        let error =
+            configured_agent_skill(&config_file, &InstanceId::default_instance()).unwrap_err();
+        assert!(error.contains("invalid_agent_skill_config"), "got: {error}");
+
+        // An explicit empty selection is valid and reaches `none`, not the default.
+        fs::write(&config_file, r#"{"agent_skill":{"targets":[]}}"#).unwrap();
+        let disabled =
+            configured_agent_skill(&config_file, &InstanceId::default_instance()).unwrap();
+        assert!(!disabled.is_enabled());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removal_notice_names_the_skill_and_its_config_escape_hatch() {
+        let notice = removal_notice("herdr");
+        assert!(notice.contains("'herdr'"));
+        assert!(notice.contains("agent_skill.targets in config.json"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_continues_after_a_failed_link_removal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_dir("prune-link-failure");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let claude = home.join(".claude/skills");
+        let pi = home.join(".pi/agent/skills");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&pi).unwrap();
+        sync_all_with(
+            &home,
+            &both_config(),
+            &source(),
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert!(claude.join("herdr").is_symlink());
+
+        let mut perms = fs::metadata(&claude).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&claude, perms).unwrap();
+        let outcome = prune_unselected_skill(&home, &home.join(".agents/skills"), HERDR_SPEC);
+        let mut perms = fs::metadata(&claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&claude, perms).unwrap();
+        let outcome = outcome.unwrap();
+
+        assert_eq!(outcome.action, "removed");
+        assert!(
+            outcome
+                .removed_links
+                .iter()
+                .any(|link| link == &pi.join("herdr").display().to_string()),
+            "a failed first link must not abandon the remaining owned links: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.warnings.len(),
+            1,
+            "the failed link must be reported"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_rolls_up_deselected_remove_pending_skills() {
+        let root = test_dir("status-remove-pending");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+
+        for config in [default_config(), none_config()] {
+            let status = status_json_for_home(&home, &config, &Ok(src.clone()));
+            assert_eq!(
+                status["current"],
+                json!(false),
+                "remove_pending must not report current: {status}"
+            );
+            assert_eq!(
+                status["state"],
+                json!("remove_pending"),
+                "a pending removal must not be masked as disabled/current: {status}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_ignores_links_for_selected_skills_that_sync_would_skip() {
+        let root = test_dir("status-skipped-links");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let claude = home.join(".claude/skills");
+        fs::create_dir_all(&claude).unwrap();
+        let unmanaged = home.join(".agents/skills/herdr");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("SKILL.md"), b"unmanaged").unwrap();
+
+        let result = sync_all_with(
+            &home,
+            &both_config(),
+            &source(),
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(
+            result["skills"]["herdr"]["action"],
+            json!("skipped_unmanaged")
+        );
+        let status = status_json_for_home(&home, &both_config(), &Ok(source()));
+        let links = status["symlinks"].as_array().unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|entry| entry["skill"] == json!("herdr-mcp"))
+        );
+        assert!(
+            !links.iter().any(|entry| entry["skill"] == json!("herdr")),
+            "sync never links a skipped unmanaged Skill, so status must not report it as missing: {links:?}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_lists_remove_pending_links_and_prune_echoes_inherited_backup() {
+        let root = test_dir("remove-pending-reporting");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+        let claude = home.join(".claude/skills");
+        fs::create_dir_all(&claude).unwrap();
+        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+
+        let backup = root.join("prior-unmanaged-backup");
+        let marker_path = home.join(".agents/skills/herdr").join(INSTALLED_MARKER);
+        let mut marker: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+        marker["previous_unmanaged_backup"] = json!(backup.display().to_string());
+        fs::write(&marker_path, serde_json::to_vec_pretty(&marker).unwrap()).unwrap();
+
+        let status = status_json_for_home(&home, &default_config(), &Ok(src.clone()));
+        let links = status["symlinks"].as_array().unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|entry| entry["skill"] == json!("herdr") && entry["state"] == json!("linked")),
+            "pre-sync status must list links that removal will delete: {links:?}"
+        );
+        assert_eq!(
+            status["skills"]["herdr"]["backup_path"],
+            json!(backup.display().to_string())
+        );
+
+        let pruned = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(
+            pruned["skills"]["herdr"]["backup_path"],
+            json!(backup.display().to_string())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_ownership_marker_fails_closed_before_reading_it() {
+        let root = test_dir("marker-symlink");
+        let target = root.join(SKILL_NAME);
+        let bundle = bundle(&[("SKILL.md", b"skill")]);
+        install_bundle(&target, &source(), &bundle).unwrap();
+        let marker = target.join(INSTALLED_MARKER);
+        let marker_bytes = fs::read(&marker).unwrap();
+        let outside = root.join("outside-marker.json");
+        fs::write(&outside, &marker_bytes).unwrap();
+        fs::remove_file(&marker).unwrap();
+        create_symlink(&outside, &marker).unwrap();
+
+        assert_eq!(
+            inspect_managed_tree(&target, HERDR_MCP_SPEC),
+            TreeInspection::Unmanaged,
+            "a symlink must never be accepted as the ownership marker"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), marker_bytes);
         let _ = fs::remove_dir_all(root);
     }
 }

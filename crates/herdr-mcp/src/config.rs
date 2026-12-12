@@ -92,9 +92,82 @@ pub struct Config {
     pub edge_link_upstream_origin: Option<String>,
     pub edge_device_id: Option<String>,
     pub semantic: SemanticConfig,
+    pub agent_skill: AgentSkillConfig,
     pub terminals: TerminalsConfig,
     pub tailnet: TailnetConfig,
     pub workspace_roots: Vec<String>,
+}
+
+/// One local-agent Skill bundle this runtime is allowed to own.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentSkillTarget {
+    HerdrMcp,
+    Herdr,
+}
+
+impl AgentSkillTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HerdrMcp => "herdr-mcp",
+            Self::Herdr => "herdr",
+        }
+    }
+}
+
+/// Which local-agent Skill bundles this runtime installs. Absent configuration
+/// means the primary `herdr-mcp` bundle only; an explicit empty `targets` list
+/// disables Skill installation entirely (`none`). `herdr` is a companion bundle
+/// and requires `herdr-mcp` in the same selection.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSkillConfig {
+    pub targets: Vec<AgentSkillTarget>,
+}
+
+impl Default for AgentSkillConfig {
+    fn default() -> Self {
+        Self {
+            targets: vec![AgentSkillTarget::HerdrMcp],
+        }
+    }
+}
+
+impl AgentSkillConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    pub fn selects(&self, target: AgentSkillTarget) -> bool {
+        self.targets.contains(&target)
+    }
+
+    /// Reject a selection this runtime cannot realize instead of silently
+    /// narrowing it: an unknown target fails at deserialization, a duplicate or
+    /// a companion without its primary fails here before any file is touched.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = Vec::new();
+        for target in &self.targets {
+            if seen.contains(target) {
+                return Err(format!(
+                    "invalid_agent_skill_config: duplicate agent_skill.targets entry '{}'",
+                    target.as_str()
+                ));
+            }
+            seen.push(*target);
+        }
+        if self.selects(AgentSkillTarget::Herdr) && !self.selects(AgentSkillTarget::HerdrMcp) {
+            return Err(
+                "invalid_agent_skill_config: agent_skill.targets must include 'herdr-mcp' when 'herdr' is selected; use an explicit empty list to disable Skill installation"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -274,6 +347,7 @@ struct JsonConfigInput {
     update: JsonUpdateInput,
     edge: JsonEdgeInput,
     semantic: SemanticConfig,
+    agent_skill: AgentSkillConfig,
     terminals: TerminalsConfig,
     tailnet: JsonTailnetInput,
     workspace_roots: Vec<String>,
@@ -323,6 +397,8 @@ struct JsonConfigOutput<'a> {
     update: JsonUpdateOutput,
     edge: JsonEdgeOutput<'a>,
     semantic: &'a SemanticConfig,
+    #[serde(skip_serializing_if = "AgentSkillConfig::is_default")]
+    agent_skill: &'a AgentSkillConfig,
     #[serde(skip_serializing_if = "TerminalsConfig::is_empty")]
     terminals: &'a TerminalsConfig,
     #[serde(skip_serializing_if = "TailnetConfig::is_default")]
@@ -391,6 +467,7 @@ impl Default for Config {
             edge_link_upstream_origin: None,
             edge_device_id: None,
             semantic: SemanticConfig::default(),
+            agent_skill: AgentSkillConfig::default(),
             terminals: TerminalsConfig::default(),
             tailnet: TailnetConfig::default(),
             workspace_roots: Vec::new(),
@@ -595,6 +672,7 @@ impl Config {
                 device_id: self.edge_device_id.as_deref(),
             },
             semantic: &self.semantic,
+            agent_skill: &self.agent_skill,
             terminals: &self.terminals,
             tailnet: &self.tailnet,
             workspace_roots: &self.workspace_roots,
@@ -717,6 +795,7 @@ fn parse_json(content: &str, instance: &InstanceId) -> Result<Config, String> {
         config.edge_device_id = Some(normalize_device_id(&device_id)?);
     }
     config.semantic = input.semantic;
+    config.agent_skill = input.agent_skill;
     config.terminals = input.terminals;
     config.workspace_roots = input.workspace_roots;
     if let Some(enabled) = input.tailnet.enabled {
@@ -905,6 +984,7 @@ fn validate_config(config: &Config) -> Result<(), String> {
             ));
         }
     }
+    config.agent_skill.validate()?;
     for (alias, socket_path) in &config.terminals.tmux {
         validate_terminal_endpoint_alias(alias, "terminals.tmux")?;
         validate_terminal_socket_path(alias, socket_path, "terminals.tmux")?;
@@ -1465,6 +1545,7 @@ mod tests {
                     max_tokens_per_second: None,
                 }],
             },
+            agent_skill: AgentSkillConfig::default(),
             terminals: TerminalsConfig::default(),
             tailnet: TailnetConfig::default(),
             workspace_roots: Vec::new(),
@@ -1473,6 +1554,63 @@ mod tests {
             parse_json(&config.render(), &InstanceId::default_instance()).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn agent_skill_config_defaults_to_primary_only_and_rejects_unsupported_selections() {
+        let default_rendered = Config::default().render();
+        assert!(
+            !default_rendered.contains("\"agent_skill\""),
+            "default agent Skill selection must stay absent so older deny_unknown_fields binaries still load the config: {default_rendered}"
+        );
+        assert!(
+            AgentSkillConfig::default().is_enabled()
+                && AgentSkillConfig::default().selects(AgentSkillTarget::HerdrMcp)
+                && !AgentSkillConfig::default().selects(AgentSkillTarget::Herdr),
+            "the default selection must install herdr-mcp only"
+        );
+
+        let opt_in = parse_json(
+            r#"{"agent_skill":{"targets":["herdr-mcp","herdr"]}}"#,
+            &InstanceId::default_instance(),
+        )
+        .unwrap();
+        assert!(opt_in.agent_skill.selects(AgentSkillTarget::Herdr));
+        assert!(opt_in.render().contains("\"agent_skill\""));
+        assert_eq!(
+            parse_json(&opt_in.render(), &InstanceId::default_instance()).unwrap(),
+            opt_in,
+            "an explicit selection must round trip"
+        );
+
+        let disabled = parse_json(
+            r#"{"agent_skill":{"targets":[]}}"#,
+            &InstanceId::default_instance(),
+        )
+        .unwrap();
+        assert!(
+            !disabled.agent_skill.is_enabled()
+                && !disabled.agent_skill.selects(AgentSkillTarget::HerdrMcp),
+            "an explicit empty target list must disable Skill installation"
+        );
+        assert_eq!(
+            parse_json(&disabled.render(), &InstanceId::default_instance()).unwrap(),
+            disabled,
+            "the disabled selection must round trip instead of falling back to the default"
+        );
+
+        for corrupt in [
+            r#"{"agent_skill":{"targets":["herdr"]}}"#,
+            r#"{"agent_skill":{"targets":["herdr-mcp","herdr-mcp"]}}"#,
+            r#"{"agent_skill":{"targets":["herdr-mcp","rex"]}}"#,
+            r#"{"agent_skill":{"targets":"herdr-mcp"}}"#,
+            r#"{"agent_skill":{"target":["herdr-mcp"]}}"#,
+        ] {
+            assert!(
+                parse_json(corrupt, &InstanceId::default_instance()).is_err(),
+                "corrupt agent_skill config must fail closed instead of defaulting: {corrupt}"
+            );
+        }
     }
 
     #[test]
