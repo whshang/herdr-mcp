@@ -1298,30 +1298,27 @@ fn prune_unselected_skill(
             })?;
             // The tree may have been swapped or edited between the recheck and
             // the rename; prove the staged tree is still the same owned,
-            // unmodified install before deleting anything, or put it back.
+            // unmodified install before deleting anything. A changed tree is
+            // kept at the staging path: renaming it back could replace an
+            // entry created at the original path in the meantime.
             let staged = inspect_managed_tree(&staging, spec);
             if !matches!(&staged, TreeInspection::OwnedIntact(now) if now == &marker) {
-                let restored =
-                    fs::symlink_metadata(&target).is_err() && fs::rename(&staging, &target).is_ok();
-                let kept = if restored { &target } else { &staging };
                 return Ok(PruneOutcome {
                     action: "preserved_modified",
                     removed_links: Vec::new(),
                     warnings: vec![format!(
-                        "kept {} because it changed while being staged for removal",
-                        kept.display()
+                        "kept {} at {} because it changed while being staged for removal",
+                        target.display(),
+                        staging.display()
                     )],
                     backup_path: marker.previous_unmanaged_backup,
                 });
             }
             if let Err(error) = fs::remove_dir_all(&staging) {
-                if fs::symlink_metadata(&staging).is_ok() && fs::symlink_metadata(&target).is_err()
-                {
-                    let _ = fs::rename(&staging, &target);
-                }
                 return Err(format!(
-                    "cannot remove deselected agent Skill {}: {error}",
-                    target.display()
+                    "cannot remove deselected agent Skill {} (partially removed copy left at {}): {error}",
+                    target.display(),
+                    staging.display()
                 ));
             }
 
@@ -1331,7 +1328,7 @@ fn prune_unselected_skill(
                 match prune_recorded_link(&link, &recorded) {
                     Ok(true) => removed_links.push(link.display().to_string()),
                     Ok(false) => warnings.push(format!(
-                        "removed {} but its link {} changed; left untouched",
+                        "removed {} but its link {} changed and was not removed",
                         target.display(),
                         link.display()
                     )),
@@ -1353,8 +1350,10 @@ fn prune_unselected_skill(
 }
 
 /// Atomically moves `link` to a private staging name, then deletes it only if
-/// the staged entry is still a symlink with the recorded raw target; otherwise
-/// it is moved back. Returns `Ok(false)` when the link was left in place.
+/// the staged entry is still a symlink with the recorded raw target. A changed
+/// symlink is recreated at `link` with create-exclusive semantics, so nothing
+/// created there meanwhile is replaced; anything else stays at the staging
+/// path. Returns `Ok(false)` when the entry was kept.
 fn prune_recorded_link(link: &Path, recorded: &Path) -> std::io::Result<bool> {
     let Some(parent) = link.parent() else {
         return Ok(false);
@@ -1378,8 +1377,10 @@ fn prune_recorded_link(link: &Path, recorded: &Path) -> std::io::Result<bool> {
         remove_symlink(&staging)?;
         return Ok(true);
     }
-    if fs::symlink_metadata(link).is_err() {
-        fs::rename(&staging, link)?;
+    if let Ok(current) = fs::read_link(&staging)
+        && create_symlink(&current, link).is_ok()
+    {
+        remove_symlink(&staging)?;
     }
     Ok(false)
 }
