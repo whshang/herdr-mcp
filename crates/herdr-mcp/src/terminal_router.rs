@@ -320,8 +320,9 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
 ];
 
 /// The one capability state used by every projection: declared support first,
-/// then the endpoint's write opt-in (a tmux write verb without opt-in is
-/// `unavailable`, never `supported`), then endpoint availability.
+/// then whether writes are enabled on this endpoint (tmux write opt-in,
+/// `HERDR_MCP_READONLY=1`, or remote read-only projection), then endpoint
+/// availability.
 fn capability_state(
     desc: &TerminalVerbDescriptor,
     kind: TerminalBackendKind,
@@ -330,10 +331,7 @@ fn capability_state(
 ) -> &'static str {
     if !desc.is_supported(kind) {
         "unsupported"
-    } else if kind == TerminalBackendKind::Tmux
-        && matches!(desc.support(kind), VerbSupport::Write(_))
-        && !write_enabled
-    {
+    } else if matches!(desc.support(kind), VerbSupport::Write(_)) && !write_enabled {
         "unavailable"
     } else if available {
         "supported"
@@ -719,6 +717,8 @@ impl ProviderInventory {
                 .cmp(provider_kind_str(b.kind))
                 .then_with(|| a.instance.cmp(&b.instance))
         });
+        let writes_allowed = !crate::mutation::readonly_mode()
+            && matches!(access, TerminalReadAccess::LoopbackUnrestricted);
         self.0
             .into_iter()
             .map(|e| {
@@ -731,7 +731,7 @@ impl ProviderInventory {
                     "available": available,
                     "reason": e.reason,
                     "generation": e.generation,
-                    "capabilities": provider_capabilities_json(e.kind, available, e.write_enabled),
+                    "capabilities": provider_capabilities_json(e.kind, available, e.write_enabled && writes_allowed),
                 });
                 // A PTY row reports its delivery limits only while the provider is
                 // actually available; every other provider always reports them.
@@ -3465,6 +3465,8 @@ fn handle_get_with_options(
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
+    let write_enabled = !crate::mutation::readonly_mode()
+        && matches!(access, TerminalReadAccess::LoopbackUnrestricted);
     match route {
         SingleRoute::Core => {
             let socket_path = match core_config {
@@ -3513,10 +3515,9 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
-                obj.insert(
-                    "capabilities".to_owned(),
-                    provider_capabilities_json(TerminalBackendKind::Core, true, true),
-                );
+                obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                    provider_capabilities_json(TerminalBackendKind::Core, true, write_enabled)
+                });
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -3571,10 +3572,9 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
-                obj.insert(
-                    "capabilities".to_owned(),
-                    provider_capabilities_json(TerminalBackendKind::Tui, true, true),
-                );
+                obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                    provider_capabilities_json(TerminalBackendKind::Tui, true, write_enabled)
+                });
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -3609,7 +3609,7 @@ fn handle_get_with_options(
                 obj.insert(
                     "capabilities".to_owned(),
                     tmux_endpoint_capabilities_json(
-                        terminals.tmux_write_opt_in.contains(&probe.alias),
+                        terminals.tmux_write_opt_in.contains(&probe.alias) && write_enabled,
                     ),
                 );
             }
@@ -3647,10 +3647,9 @@ fn handle_get_with_options(
             );
             if projected.get("ok") == Some(&json!(true)) {
                 if let Some(obj) = projected.as_object_mut() {
-                    obj.insert(
-                        "capabilities".to_owned(),
-                        provider_capabilities_json(TerminalBackendKind::Rex, true, true),
-                    );
+                    obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                        provider_capabilities_json(TerminalBackendKind::Rex, true, write_enabled)
+                    });
                 }
                 if let Err(err) = project_managed_label(method, &mut projected) {
                     return err;
@@ -3692,10 +3691,13 @@ fn pty_get(method: &str, params: &Value) -> Value {
         if projected.get("ok") == Some(&json!(true))
             && let Some(obj) = projected.as_object_mut()
         {
-            obj.insert(
-                "capabilities".to_owned(),
-                provider_capabilities_json(TerminalBackendKind::Pty, true, true),
-            );
+            obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                provider_capabilities_json(
+                    TerminalBackendKind::Pty,
+                    true,
+                    !crate::mutation::readonly_mode(),
+                )
+            });
         }
         projected
     }
@@ -4716,7 +4718,9 @@ fn handle_list_with_builtins_and_options(
                             "tmux_version": probe.tmux_version,
                             "pane_count": visible_panes.len(),
                             "capabilities": tmux_endpoint_capabilities_json(
-                                terminals.tmux_write_opt_in.contains(*alias),
+                                terminals.tmux_write_opt_in.contains(*alias)
+                                    && !crate::mutation::readonly_mode()
+                                    && matches!(access, TerminalReadAccess::LoopbackUnrestricted),
                             ),
                         }));
                         for pane in visible_panes {
@@ -4958,7 +4962,7 @@ fn handle_list_with_builtins_and_options(
                         );
                         endpoint_summaries.push(json!({"ok": true, "backend_kind":"pty", "backend_instance":"pty",
                             "endpoint_identity":identity, "endpoint_generation":generation, "terminal_count":entries.len(),
-                            "capabilities":provider_capabilities_json(K::Pty, true, true)}));
+                            "capabilities":provider_capabilities_json(K::Pty, true, !crate::mutation::readonly_mode() && matches!(access, TerminalReadAccess::LoopbackUnrestricted))}));
                         all_panes.extend(entries);
                     }
                     Err(err) => {
@@ -14831,19 +14835,31 @@ mod tests {
             );
             assert_eq!(got["ok"], json!(true), "{target}: {got}");
             match idx {
-                0 => assert_eq!(
-                    got["capabilities"],
-                    provider_capabilities_json(TerminalBackendKind::Core, true, true),
-                    "{target}: {got}"
-                ),
+                0 => {
+                    assert_eq!(
+                        got["capabilities"],
+                        core_terminal::capabilities_json(),
+                        "{target}: {got}"
+                    );
+                    assert_eq!(
+                        got["capabilities"]["send_keys"],
+                        json!("unsupported"),
+                        "{target}: {got}"
+                    );
+                    assert_eq!(
+                        got["capabilities"]["send_text"],
+                        json!("unsupported"),
+                        "{target}: {got}"
+                    );
+                }
                 1 => assert_eq!(
                     got["capabilities"],
-                    provider_capabilities_json(TerminalBackendKind::Tui, true, true),
+                    tui_terminal::capabilities_json(),
                     "{target}: {got}"
                 ),
                 3 => assert_eq!(
                     got["capabilities"],
-                    provider_capabilities_json(TerminalBackendKind::Rex, true, true),
+                    rex_terminal::capabilities_json(),
                     "{target}: {got}"
                 ),
                 _ => {}
@@ -21248,6 +21264,44 @@ mod tests {
                 got_missing.get("capabilities").is_none(),
                 "failed pty get must not project capabilities: {got_missing}"
             );
+
+            {
+                let _ro = crate::test_env::readonly(true);
+                let got_readonly = terminal_namespace_call(
+                    Some(&admitted),
+                    TERMINAL_GET_METHOD,
+                    &json!({"terminal_ref": pty_ref}),
+                );
+                assert_eq!(got_readonly["ok"], json!(true), "{got_readonly}");
+                for desc in TERMINAL_VERB_DESCRIPTORS {
+                    if matches!(
+                        desc.support(TerminalBackendKind::Pty),
+                        VerbSupport::Write(_)
+                    ) {
+                        assert_ne!(
+                            got_readonly["capabilities"][desc.verb],
+                            json!("supported"),
+                            "readonly get must not report write verb '{}' supported: {got_readonly}",
+                            desc.verb
+                        );
+                        assert_eq!(
+                            got_readonly["capabilities"][desc.verb],
+                            json!("unavailable"),
+                            "{got_readonly}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    got_readonly["capabilities"]["read"],
+                    json!("supported"),
+                    "{got_readonly}"
+                );
+                assert_eq!(
+                    got_readonly["capabilities"]["dispatch_agent"],
+                    json!("unsupported"),
+                    "{got_readonly}"
+                );
+            }
 
             let killed = terminal_namespace_call(
                 Some(&admitted),
