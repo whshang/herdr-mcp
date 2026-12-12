@@ -1328,32 +1328,15 @@ fn prune_unselected_skill(
             let mut removed_links = Vec::new();
             let mut warnings = Vec::new();
             for (link, recorded) in owned_links {
-                match fs::symlink_metadata(&link) {
-                    Ok(meta)
-                        if meta.file_type().is_symlink()
-                            && fs::read_link(&link).ok().as_ref() != Some(&recorded) =>
-                    {
-                        warnings.push(format!(
-                            "removed {} but its link {} now points elsewhere; left untouched",
-                            target.display(),
-                            link.display()
-                        ));
-                    }
-                    Ok(meta) if meta.file_type().is_symlink() => match remove_symlink(&link) {
-                        Ok(()) => removed_links.push(link.display().to_string()),
-                        Err(error) => warnings.push(format!(
-                            "removed {} but could not remove its link {}: {error}",
-                            target.display(),
-                            link.display()
-                        )),
-                    },
-                    Ok(_) => warnings.push(format!(
-                        "removed {} but its link path {} is no longer a symlink; left untouched",
+                match prune_recorded_link(&link, &recorded) {
+                    Ok(true) => removed_links.push(link.display().to_string()),
+                    Ok(false) => warnings.push(format!(
+                        "removed {} but its link {} changed; left untouched",
                         target.display(),
                         link.display()
                     )),
                     Err(error) => warnings.push(format!(
-                        "removed {} but could not inspect its link {}: {error}",
+                        "removed {} but could not remove its link {}: {error}",
                         target.display(),
                         link.display()
                     )),
@@ -1367,6 +1350,38 @@ fn prune_unselected_skill(
             })
         }
     }
+}
+
+/// Atomically moves `link` to a private staging name, then deletes it only if
+/// the staged entry is still a symlink with the recorded raw target; otherwise
+/// it is moved back. Returns `Ok(false)` when the link was left in place.
+fn prune_recorded_link(link: &Path, recorded: &Path) -> std::io::Result<bool> {
+    let Some(parent) = link.parent() else {
+        return Ok(false);
+    };
+    let name = link
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staging = parent.join(format!(".{name}.prune-{}", next_nonce()));
+    if fs::symlink_metadata(&staging).is_ok() {
+        return Ok(false);
+    }
+    match fs::rename(link, &staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let unchanged = fs::symlink_metadata(&staging).is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::read_link(&staging).ok().as_deref() == Some(recorded);
+    if unchanged {
+        remove_symlink(&staging)?;
+        return Ok(true);
+    }
+    if fs::symlink_metadata(link).is_err() {
+        fs::rename(&staging, link)?;
+    }
+    Ok(false)
 }
 
 /// Returns each visibility link that resolves to the managed Skill together
@@ -1383,16 +1398,18 @@ fn owned_skill_links(home: &Path, managed_root: &Path, skill: &str) -> Vec<(Path
             continue;
         }
         let link = link_dir.dir.join(skill);
-        match fs::symlink_metadata(&link) {
-            Ok(meta)
-                if meta.file_type().is_symlink()
-                    && fs::canonicalize(&link).ok().as_deref()
-                        == Some(canonical_target.as_path()) =>
-            {
-                if let Ok(recorded) = fs::read_link(&link) {
-                    links.push((link, recorded));
-                }
-            }
+        // Read the raw target once and prove that exact value resolves to the
+        // managed Skill, so the recorded target is the one that was verified.
+        let Ok(recorded) = fs::read_link(&link) else {
+            continue;
+        };
+        let resolved = if recorded.is_absolute() {
+            recorded.clone()
+        } else {
+            link_dir.dir.join(&recorded)
+        };
+        match fs::canonicalize(&resolved) {
+            Ok(path) if path == canonical_target => links.push((link, recorded)),
             _ => {}
         }
     }
@@ -2829,6 +2846,35 @@ mod tests {
         let notice = removal_notice("herdr");
         assert!(notice.contains("'herdr'"));
         assert!(notice.contains("agent_skill.targets in config.json"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prune_recorded_link_removes_only_the_recorded_target() {
+        let root = test_dir("prune-recorded-link");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let link = root.join("skill");
+        std::os::unix::fs::symlink(root.join("a"), &link).unwrap();
+
+        // Repointed after collection: left in place with the new target.
+        assert!(!prune_recorded_link(&link, &root.join("b")).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), root.join("a"));
+
+        assert!(prune_recorded_link(&link, &root.join("a")).unwrap());
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(root.join("a").is_dir());
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            2,
+            "no staging entry may remain: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
