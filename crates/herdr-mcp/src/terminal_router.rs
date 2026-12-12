@@ -19168,11 +19168,10 @@ mod tests {
             harness
         }
 
-        /// Wait until the shell has provably completed job `token`: `.started`
-        /// proves the shell consumed the launch line, `.exit` proves the loop
-        /// iteration ended and the shell is back at its input `read`. Waiting
-        /// on the state file alone is racy because the shell re-writes `ready`
-        /// before blocking on `read` and the file content can be stale.
+        /// Wait until the shell has provably completed job `token` and returned
+        /// to `ready`: `.started` and `.exit` prove the job ran to completion,
+        /// and checking `ready:<token>:...:<pid>` afterward guarantees the next
+        /// loop iteration has rewritten `state` before a follow-up `exec`.
         fn wait_job_exit(&self, token: &str, timeout_ms: u64) {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let started = self.jobs_dir.join(format!("{token}.started"));
@@ -19188,6 +19187,23 @@ mod tests {
                 assert!(
                     Instant::now() < deadline,
                     "real managed shell never finished job {token}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let state_file = self.jobs_dir.parent().unwrap().join("state");
+            let expected_prefix = format!("ready:{}:", self.shell_token);
+            let expected_suffix = format!(":{}", self.child.id());
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&state_file) {
+                    let trimmed = raw.trim();
+                    if trimmed.starts_with(&expected_prefix) && trimmed.ends_with(&expected_suffix)
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never returned to ready after job {token}"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
