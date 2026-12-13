@@ -4235,7 +4235,7 @@ fn connect_hc_socket(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HcSocketStream, HerdrCoreError> {
-    let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|error| {
+    let stream = connect_hc_unix_stream(socket_path, timeout).map_err(|error| {
         let detail = if error.kind() == std::io::ErrorKind::NotFound {
             "socket_missing"
         } else {
@@ -4255,6 +4255,201 @@ fn connect_hc_socket(
         map_hc_io_error(error, socket_path).with_session_detail("connect_failed", socket_path)
     })?;
     Ok(stream)
+}
+
+/// Non-blocking Unix domain socket connect with a monotonic `poll` timeout.
+///
+/// Replaces `UnixStream::connect` (which has no connect timeout and would
+/// either block unboundedly on a saturated listener backlog or require a
+/// detached helper thread per call). Every error path closes the socket via
+/// `OwnedFd` and spawns zero threads.
+#[cfg(unix)]
+fn connect_hc_unix_stream(
+    socket_path: &Path,
+    timeout: Duration,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = socket_path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty()
+        || bytes.contains(&0)
+        || bytes.len() >= std::mem::size_of_val(&addr.sun_path)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid herdr-core socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // SAFETY: `bytes.len() < size_of_val(&addr.sun_path)` and `addr` is zeroed,
+    // so the copy stays within `sun_path` and leaves at least one NUL byte.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        addr.sun_len = addr_len as u8;
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned by `socket(2)` and has no other owner.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd = owned_fd.as_raw_fd();
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let on: libc::c_int = 1;
+        // Match `std::os::unix::net::UnixStream::connect`: turn closed-peer
+        // writes into `EPIPE` rather than raising `SIGPIPE`.
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
+                }
+            }
+            Some(code) if code == libc::EINPROGRESS => {
+                hc_wait_connect(fd, deadline)?;
+                break;
+            }
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                // On Linux `AF_UNIX`, a full listener backlog can fail
+                // non-blocking `connect` with `EAGAIN` instead of `EINPROGRESS`.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(Duration::from_millis(5));
+            }
+            _ => return Err(err),
+        }
+    }
+
+    let stream = std::os::unix::net::UnixStream::from(owned_fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn hc_wait_connect(fd: std::os::fd::RawFd, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            ));
+        }
+        let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready > 0 {
+            let mut so_err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut so_err as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(std::io::Error::from_raw_os_error(so_err));
+            }
+            return Ok(());
+        }
+        if ready == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            ));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// Arm `SO_SNDTIMEO`, tolerating the terminal-connection rejection.
@@ -7322,5 +7517,162 @@ mod tests {
         assert_eq!(unreachable["code"], json!("herdr_core_unreachable"));
         assert_eq!(unreachable["delivery_state"], json!("not_delivered"));
         assert_eq!(unreachable["fallback_allowed"], json!(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_hc_socket_nonblocking_connects_and_fails_fast_on_missing() {
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let missing = tmp_root.join(format!("hc-nb-miss-{}-{nonce}.sock", std::process::id()));
+        let err = connect_hc_socket(&missing, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.code, "herdr_core_unreachable");
+        assert_eq!(
+            err.session_detail.as_deref().map(|d| d.detail),
+            Some("socket_missing")
+        );
+
+        let live = tmp_root.join(format!("hc-nb-live-{}-{nonce}.sock", std::process::id()));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&live);
+        let listener = UnixListener::bind(&live).unwrap();
+        let accept_thread = std::thread::spawn(move || listener.accept().unwrap());
+        let stream = connect_hc_socket(&live, Duration::from_secs(1)).unwrap();
+        let (_accepted, _) = accept_thread.join().unwrap();
+        drop(stream);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hc_wait_connect_times_out_via_poll_without_spawning_threads() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let flags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe {
+                libc::fcntl(
+                    write_fd.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                )
+            },
+            0
+        );
+
+        // Fill the pipe buffer until `POLLOUT` clears so `hc_wait_connect`
+        // must hit the poll timeout deterministically.
+        let chunk = [0x55u8; 4096];
+        loop {
+            let rc =
+                unsafe { libc::write(write_fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+
+        let start = Instant::now();
+        let err = hc_wait_connect(write_fd.as_raw_fd(), start + Duration::from_millis(30))
+            .expect_err("full pipe must time out on POLLOUT");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "poll timeout took too long: {:?}",
+            start.elapsed()
+        );
+        drop(read_fd);
+        drop(write_fd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_hc_socket_saturated_backlog_stays_bounded_without_leaking() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let socket_path = tmp_root.join(format!("hc-backlog-{}-{nonce}.sock", std::process::id()));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(raw >= 0);
+        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = socket_path.as_os_str().as_bytes();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            addr.sun_len = addr_len as u8;
+        }
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener_fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+
+        // Fill the un-accepted listen queue so subsequent connects hit backlog pressure.
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            match connect_hc_unix_stream(&socket_path, Duration::from_millis(15)) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !held.is_empty(),
+            "at least one socket should fit in the listen backlog"
+        );
+
+        for _ in 0..5 {
+            let start = Instant::now();
+            let err = connect_hc_socket(&socket_path, Duration::from_millis(35))
+                .expect_err("saturated backlog must not connect without accept");
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "saturated connect exceeded timeout bound: {:?}",
+                start.elapsed()
+            );
+            assert!(
+                matches!(err.code.as_str(), "timeout" | "herdr_core_unreachable"),
+                "unexpected error code: {:?}",
+                err
+            );
+            assert_eq!(
+                err.session_detail.as_deref().map(|d| d.detail),
+                Some("connect_failed")
+            );
+        }
+        drop(held);
+        drop(listener_fd);
     }
 }
