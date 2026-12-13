@@ -1,7 +1,7 @@
 pub(crate) mod decision_gates;
 mod role_targets;
 
-use crate::herdr::{HerdrClient, HerdrError};
+use crate::herdr::{HerdrClient, HerdrError, HerdrSendPhase};
 use crate::mutation;
 use crate::state_cache::EventCache;
 use crate::state_store::decision_gates::DecisionGate;
@@ -734,6 +734,8 @@ fn dispatch_definitely_not_delivered(result: &Value) -> bool {
 std::thread_local! {
     // Scoped to the test thread, records attempts before any IO can occur.
     static H3_PROMPT_CALLS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
+    static NOTIFICATION_CLAIM_TTL_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static REPAIR_LOCK_HOOK: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1021,6 +1023,26 @@ impl PromptRegistry {
             text,
             expected_core_target,
             if_state,
+        )
+    }
+
+    fn send_to_core_terminal_with_if_and_deadline(
+        &self,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+        if_state: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> Value {
+        let selection = self.core_selection();
+        crate::core_terminal::send_core_terminal_rpc_with_client_and_deadline(
+            &selection,
+            None,
+            terminal,
+            text,
+            expected_core_target,
+            if_state,
+            deadline,
         )
     }
 
@@ -2064,6 +2086,12 @@ impl PromptRegistry {
         };
         let now_ms = self.now_ms();
         let decision = {
+            #[cfg(test)]
+            let repair_hook = REPAIR_LOCK_HOOK.with(|hook| hook.borrow().clone());
+            #[cfg(test)]
+            if let Some((entered_tx, _)) = &repair_hook {
+                let _ = entered_tx.send(());
+            }
             let Ok(_mutation_guard) = self.inner.task_mutations.lock() else {
                 return json!({
                     "ok": false,
@@ -2071,6 +2099,10 @@ impl PromptRegistry {
                     "message": "agent task mutation lock unavailable",
                 });
             };
+            #[cfg(test)]
+            if let Some((_, acquired_tx)) = &repair_hook {
+                let _ = acquired_tx.send(());
+            }
             let mut store = match store.lock() {
                 Ok(store) => store,
                 Err(_) => {
@@ -3379,10 +3411,10 @@ impl PromptRegistry {
                     }
                 }
             } else if let Some(client) = tui_client {
-                match client.call_with_timeout(
+                match client.call_with_deadline(
                     "agent.prompt",
                     json!({"target": parent_target, "text": text}),
-                    Duration::from_secs(10),
+                    std::time::Instant::now() + Duration::from_secs(10),
                 ) {
                     Ok(_) => notification_state = "delivered".to_owned(),
                     Err(error) => {
@@ -3448,7 +3480,11 @@ impl PromptRegistry {
         let Some(pane_id) = task.pane_id.as_deref() else {
             return "no_pane".to_owned();
         };
-        let Some(state) = agent_state_of(client, pane_id) else {
+        let Some(state) = agent_state_of_with_deadline(
+            client,
+            pane_id,
+            std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+        ) else {
             return "agent_gone".to_owned();
         };
         if state.agent_status.as_deref() != Some("working") {
@@ -3475,10 +3511,10 @@ impl PromptRegistry {
             // prove the pane still belongs to this task.
             _ => return "turn_unverifiable".to_owned(),
         }
-        match client.call_with_timeout(
+        match client.call_with_deadline(
             "pane.send_keys",
             json!({"pane_id": pane_id, "keys": ["C-c"]}),
-            Duration::from_secs(5),
+            std::time::Instant::now() + Duration::from_secs(5),
         ) {
             Ok(_) => "sent".to_owned(),
             Err(error) => {
@@ -3584,9 +3620,13 @@ impl PromptRegistry {
                 CoreParentReadiness::Busy | CoreParentReadiness::Unavailable(_) => return,
             },
             (None, Some(client)) => {
-                if !agent_state_of(client, parent_target).is_some_and(|state| {
-                    matches!(state.agent_status.as_deref(), Some("idle" | "done"))
-                }) {
+                if !agent_state_of_with_deadline(
+                    client,
+                    parent_target,
+                    std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+                )
+                .is_some_and(|state| matches!(state.agent_status.as_deref(), Some("idle" | "done")))
+                {
                     return;
                 }
                 None
@@ -3667,8 +3707,12 @@ impl PromptRegistry {
                 return;
             };
             // The parent may have become busy while the batch was assembled.
-            if !agent_state_of(client, parent_target)
-                .is_some_and(|state| matches!(state.agent_status.as_deref(), Some("idle" | "done")))
+            if !agent_state_of_with_deadline(
+                client,
+                parent_target,
+                std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+            )
+            .is_some_and(|state| matches!(state.agent_status.as_deref(), Some("idle" | "done")))
             {
                 self.finalize_notification_claim(
                     &claimed,
@@ -3710,8 +3754,13 @@ impl PromptRegistry {
             // probe; that `status_mismatch` comes back `not_delivered` and the
             // rows return to `pending`. `done` / never-reported parents are sent
             // without `if` (Core's `if` accepts only `idle`/`working`).
-            let send_result =
-                self.send_to_core_terminal_with_if(core_terminal, &text, None, core_send_if);
+            let send_result = self.send_to_core_terminal_with_if_and_deadline(
+                core_terminal,
+                &text,
+                None,
+                core_send_if,
+                Some(claim_deadline),
+            );
             let finished_at = now_ms();
             if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
                 self.finalize_notification_claim(
@@ -3920,8 +3969,13 @@ impl PromptRegistry {
 
     fn register_notification_claims(&self, task_ids: &[String], token: u64, claimed_at_ms: u64) {
         if let Ok(mut claims) = self.inner.notification_claims.lock() {
-            let deadline = std::time::Instant::now()
-                + Duration::from_millis(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS);
+            #[cfg(test)]
+            let ttl = NOTIFICATION_CLAIM_TTL_OVERRIDE
+                .with(|cell| cell.get())
+                .unwrap_or_else(|| Duration::from_millis(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS));
+            #[cfg(not(test))]
+            let ttl = Duration::from_millis(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS);
+            let deadline = std::time::Instant::now() + ttl;
             for task_id in task_ids {
                 claims.insert(
                     task_id.clone(),
@@ -11292,6 +11346,17 @@ fn agent_state_of(client: &HerdrClient, target: &str) -> Option<AgentState> {
         .ok()?;
     agent_state_from_value(&result)
 }
+
+fn agent_state_of_with_deadline(
+    client: &HerdrClient,
+    target: &str,
+    deadline: std::time::Instant,
+) -> Option<AgentState> {
+    let result = client
+        .call_with_deadline("agent.get", json!({"target": target}), deadline)
+        .ok()?;
+    agent_state_from_value(&result)
+}
 /// #332 B-2: one bounded `pane.process_info` observation that lets
 /// `agent.task.status` answer "what is holding the pane" instead of folding a
 /// blocked prompt into a vague boolean. Returns `None` when the probe cannot
@@ -11868,7 +11933,7 @@ fn stable_digest(parts: &[&[u8]]) -> String {
 }
 
 fn definitely_not_delivered(error: &HerdrError) -> bool {
-    matches!(error.code.as_str(), "socket_missing" | "connection_refused")
+    matches!(error.send_phase, HerdrSendPhase::BeforeWrite)
 }
 
 fn is_agent_status_wait_timeout(message: &str) -> bool {
@@ -15324,10 +15389,7 @@ mod tests {
             "pi",
             Some(&before),
             true,
-            HerdrError {
-                code: "timeout".to_owned(),
-                message: "timed out waiting for agent status".to_owned(),
-            },
+            HerdrError::after_write("timeout", "timed out waiting for agent status"),
             "dispatch:prompt:test-timeout",
         );
         assert_eq!(result["failure_phase"], "post_submission_status_wait");
@@ -15360,10 +15422,7 @@ mod tests {
             "pi",
             Some(&before),
             true,
-            HerdrError {
-                code: "unexpected_eof".to_owned(),
-                message: "connection closed mid-request".to_owned(),
-            },
+            HerdrError::after_write("unexpected_eof", "connection closed mid-request"),
             "dispatch:prompt:test-uncertain",
         );
         assert_eq!(result["ok"], false);
@@ -15402,10 +15461,7 @@ mod tests {
             "w1:p9",
             None,
             false,
-            HerdrError {
-                code: "agent_not_found".to_owned(),
-                message: "no agent is bound to pane w1:p9".to_owned(),
-            },
+            HerdrError::after_write("agent_not_found", "no agent is bound to pane w1:p9"),
             "dispatch:prompt:missing-agent",
         );
         assert_eq!(result["failure_phase"], "resolve");
@@ -24199,8 +24255,12 @@ exit 2
                         "agent.prompt" => {
                             let _ = seen.send(());
                             let (lock, cond) = &*gate;
-                            let _guard = cond
-                                .wait_while(lock.lock().unwrap(), |released| !*released)
+                            let (_guard, _) = cond
+                                .wait_timeout_while(
+                                    lock.lock().unwrap(),
+                                    FAKE_SOCKET_REPEATING_TIMEOUT,
+                                    |released| !*released,
+                                )
                                 .unwrap();
                             json!({"ok": true})
                         }
@@ -25474,6 +25534,7 @@ exit 2
 
         let (second_probe_seen_tx, second_probe_seen_rx) = std::sync::mpsc::channel::<()>();
         let (second_probe_release_tx, second_probe_release_rx) = std::sync::mpsc::channel::<()>();
+        let (prompt_seen_tx, prompt_seen_rx) = std::sync::mpsc::channel::<()>();
         let (prompt_release_tx, prompt_release_rx) = std::sync::mpsc::channel::<()>();
 
         let server = FakeSocketServer::spawn(listener, move |listener, stop| {
@@ -25499,6 +25560,7 @@ exit 2
                             "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
                     }
                     Some("agent.prompt") => {
+                        let _ = prompt_seen_tx.send(());
                         let _ = prompt_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
                         json!({"id": request["id"], "result": {"ok": true}})
                     }
@@ -25519,12 +25581,15 @@ exit 2
         let started = std::time::Instant::now();
         registry.set_notification_claim_deadline_for_test(
             &task.task_id,
-            started + Duration::from_millis(80),
+            started + Duration::from_millis(350),
         );
         second_probe_release_tx.send(()).unwrap();
+        prompt_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent.prompt must reach server before claim deadline");
         notifier.join().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(3),
             "TUI send must abort at claim deadline, not wait 10s: {:?}",
             started.elapsed()
         );
@@ -25551,32 +25616,45 @@ exit 2
         task.final_excerpt = None;
         registry.save_task(&task, None).unwrap();
 
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Value>();
         let mutation_guard = registry.inner.task_mutations.lock().unwrap();
 
         let repair_registry = registry.clone();
         let repair_id = task.task_id.clone();
         let worker = thread::spawn(move || {
-            let _ = started_tx.send(());
+            REPAIR_LOCK_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some((entered_tx, acquired_tx));
+            });
             let result = repair_registry.record_repair_attempt(&repair_id);
+            REPAIR_LOCK_HOOK.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
             let _ = done_tx.send(result);
         });
 
-        started_rx
+        entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("repair thread started");
+            .expect("repair thread reached task_mutations.lock()");
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "record_repair_attempt must block while task_mutations is held"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "record_repair_attempt must not finish while task_mutations is held"
+        );
         // Under `task_mutations`, perform a whole-row read-modify-write and verify
         // `record_repair_attempt` waits until the guard is released.
         let mut updated = registry.load_task(&task.task_id).unwrap().unwrap();
-        assert!(
-            done_rx.try_recv().is_err(),
-            "record_repair_attempt must block on task_mutations"
-        );
         updated.final_excerpt = Some("captured".to_owned());
         registry.save_task(&updated, None).unwrap();
         drop(mutation_guard);
 
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repair thread acquired task_mutations after release");
         let repair_result = done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("repair thread finished after lock release");
@@ -25695,5 +25773,329 @@ exit 2
         let fresh = lock_split_test_registry(store, None, None);
         fresh.reconcile_active_tasks();
         assert!(fresh.task_activity_index_idle());
+    }
+
+    /// Round-3 Blocker 1 regression: bounded-deadline refusal on Windows
+    /// carries `HerdrSendPhase::BeforeWrite` so `definitely_not_delivered`
+    /// keeps parent notifications retryable (`pending`) instead of poisoning
+    /// them as `uncertain`.
+    #[test]
+    fn windows_deadline_unsupported_error_is_definitely_not_delivered() {
+        let err = HerdrClient::deadline_unsupported_error(Path::new("herdr-pipe"));
+        assert!(definitely_not_delivered(&err));
+    }
+
+    /// Round-3 Blocker 3 regression: send-phase classification uses the typed
+    /// `HerdrSendPhase` enum rather than matching error codes or messages.
+    #[test]
+    fn definitely_not_delivered_uses_send_phase_not_code_or_message() {
+        let before = HerdrError::before_write("timeout", "timed out");
+        let after = HerdrError::after_write("timeout", "timed out");
+        assert!(definitely_not_delivered(&before));
+        assert!(!definitely_not_delivered(&after));
+
+        let socket = temp_socket();
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let client = HerdrClient::new(&socket);
+
+        let retryable_failure = prompt_failure(&client, "w1:p0", None, false, before, "d-before");
+        assert_eq!(retryable_failure["retryable"], json!(true));
+        assert!(retryable_failure.get("delivery_uncertain").is_none());
+
+        let uncertain_failure = prompt_failure(&client, "w1:p0", None, false, after, "d-after");
+        assert_eq!(uncertain_failure["retryable"], json!(false));
+        assert_eq!(uncertain_failure["delivery_uncertain"], json!(true));
+    }
+
+    /// Round-3 Blocker 2 regression: Core parent notifications pass the claim
+    /// deadline into `terminal.send` (shared across connect + hello + send),
+    /// keeping stalled `hello` `pending` and aborting stalled `terminal.send`
+    /// at the claim deadline rather than waiting 10s.
+    #[cfg(unix)]
+    #[test]
+    fn core_parent_send_passes_claim_deadline_through_handshake_and_send() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        fn run_case(stall_hello: bool, ttl: Duration) -> (String, usize, Duration) {
+            let sock_path = portable_tmp_socket(if stall_hello {
+                "r3-core-hello"
+            } else {
+                "r3-core-send"
+            });
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let (stalled_seen_tx, stalled_seen_rx) = std::sync::mpsc::channel::<()>();
+            let (stalled_release_tx, stalled_release_rx) = std::sync::mpsc::channel::<()>();
+            let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let send_count_bg = Arc::clone(&send_count);
+
+            let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+                let mut conn_idx = 0usize;
+                while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                    conn_idx += 1;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let hello_req: Value = serde_json::from_str(&line).unwrap();
+                    if conn_idx == 2 && stall_hello {
+                        let _ = stalled_seen_tx.send(());
+                        let _ = stalled_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        continue;
+                    }
+                    let hello_reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": hello_req["id"],
+                        "result": {
+                            "generation": 1,
+                            "version": "0.1.23-test",
+                            "core": {"id": "core-r3-test", "name": "core-r3"},
+                            "framed": false,
+                            "methods": ["hello", "terminal.get", "terminal.send"],
+                            "features": ["framed"],
+                        }
+                    });
+                    let _ = writeln!(stream, "{hello_reply}");
+                    let _ = stream.flush();
+
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match req["method"].as_str() {
+                        Some("terminal.get") => json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "address": "t7",
+                                "state": "live",
+                                "reported": true,
+                                "status": {"state": "idle", "app": "pi"},
+                                "turn": 1,
+                            }
+                        }),
+                        Some("terminal.send") => {
+                            send_count_bg.fetch_add(1, Ordering::SeqCst);
+                            if conn_idx == 2 && !stall_hello {
+                                let _ = stalled_seen_tx.send(());
+                                let _ = stalled_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                                continue;
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {"turn": 2, "started": true, "status": "idle"}
+                            })
+                        }
+                        other => panic!("unexpected Core RPC {other:?}"),
+                    };
+                    let _ = writeln!(stream, "{reply}");
+                    let _ = stream.flush();
+                }
+            });
+
+            let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+            let registry = lock_split_test_registry(store, None, None);
+            registry.set_core_socket_for_test(sock_path);
+
+            let mut task = excerpt_test_task("dispatch:prompt:r3-core-claim");
+            task.lifecycle = PromptTaskLifecycle::Completed;
+            task.terminal_status = Some("done".to_owned());
+            task.terminal_at_ms = Some(1);
+            task.parent_target = Some("core:t7".to_owned());
+            task.notification_state = "pending".to_owned();
+            registry.save_task(&task, None).unwrap();
+
+            let started = std::time::Instant::now();
+            NOTIFICATION_CLAIM_TTL_OVERRIDE.with(|cell| cell.set(Some(ttl)));
+            registry.maybe_notify_parent(&task);
+            NOTIFICATION_CLAIM_TTL_OVERRIDE.with(|cell| cell.set(None));
+            let elapsed = started.elapsed();
+
+            stalled_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Core connection reached expected stall point");
+            let _ = stalled_release_tx.send(());
+            server.join().unwrap();
+
+            let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+            (
+                stored.notification_state,
+                send_count.load(Ordering::SeqCst),
+                elapsed,
+            )
+        }
+
+        // Case A: hello stalls past claim deadline -> not_delivered (stays pending), zero sends.
+        let (state_a, sends_a, elapsed_a) = run_case(true, Duration::from_millis(120));
+        assert_eq!(state_a, "pending");
+        assert_eq!(sends_a, 0);
+        assert!(
+            elapsed_a < Duration::from_secs(2),
+            "elapsed_a={elapsed_a:?}"
+        );
+
+        // Case B: hello succeeds, terminal.send stalls past claim deadline -> uncertain (<2s, not 10s).
+        let (state_b, sends_b, elapsed_b) = run_case(false, Duration::from_millis(250));
+        assert_eq!(state_b, "uncertain");
+        assert_eq!(sends_b, 1);
+        assert!(
+            elapsed_b < Duration::from_secs(2),
+            "elapsed_b={elapsed_b:?}"
+        );
+    }
+
+    /// Round-3 Blocker 3 regression: a TUI connect timeout / saturated backlog
+    /// failure before writing any `agent.prompt` bytes keeps the notification
+    /// `pending` (retryable) instead of permanently marking it `uncertain`.
+    #[cfg(unix)]
+    #[test]
+    fn pre_write_connect_timeout_keeps_tui_notification_pending() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:r3-prewrite-pending");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let (second_probe_seen_tx, second_probe_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (second_probe_release_tx, second_probe_release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server_socket = socket.clone();
+        let server = thread::spawn(move || {
+            let mut probe2_stream = None;
+            let mut probe2_id = Value::Null;
+            for probe_idx in 1..=2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "agent.get");
+                if probe_idx == 1 {
+                    let _ = write_fake_reply(
+                        &mut stream,
+                        &json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                        .to_string(),
+                    );
+                } else {
+                    probe2_id = request["id"].clone();
+                    probe2_stream = Some(stream);
+                    let _ = second_probe_seen_tx.send(());
+                    let _ = second_probe_release_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+
+            // Replace the listening socket with a saturated `listen(fd, 1)`
+            // backlog BEFORE replying to probe 2 on the already-accepted stream.
+            drop(listener);
+            let _ = std::fs::remove_file(&server_socket);
+
+            let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(raw >= 0);
+            let listener_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let bytes = server_socket.as_os_str().as_bytes();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    addr.sun_path.as_mut_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+            let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                addr.sun_len = addr_len as u8;
+            }
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        listener_fd.as_raw_fd(),
+                        (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+
+            let mut held = Vec::new();
+            for _ in 0..32 {
+                match crate::runtime_adapter::connect_unix_stream_with_timeout(
+                    &server_socket,
+                    Duration::from_millis(15),
+                ) {
+                    Ok(stream) => held.push(stream),
+                    Err(_) => break,
+                }
+            }
+            assert!(!held.is_empty());
+
+            let mut stream2 = probe2_stream.unwrap();
+            let _ = write_fake_reply(
+                &mut stream2,
+                &json!({"id": probe2_id, "result": {"agent": {
+                    "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                .to_string(),
+            );
+            drop(stream2);
+
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let raw_listener = StdUnixListener::from(listener_fd);
+            raw_listener.set_nonblocking(true).unwrap();
+            while let Ok((mut stream, _)) = raw_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                assert!(
+                    !buf.contains("r3-prewrite-pending"),
+                    "pre-write connect failure must not transmit prompt payload: {buf:?}"
+                );
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+
+        second_probe_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notifier reached second probe");
+
+        registry.set_notification_claim_deadline_for_test(
+            &task.task_id,
+            std::time::Instant::now() + Duration::from_millis(200),
+        );
+        second_probe_release_tx.send(()).unwrap();
+        notifier.join().unwrap();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(stored.notification_state, "pending");
+        assert!(stored.notification_error.is_some());
     }
 }

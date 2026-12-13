@@ -17,10 +17,41 @@ pub struct HerdrClient {
     detached: bool,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum HerdrSendPhase {
+    /// Failed before any request byte could be written (detached client,
+    /// unsupported bounded deadline, connect failure/timeout, peer check
+    /// failure, request encoding failure, or deadline elapsed before write).
+    BeforeWrite,
+    /// Failed once a write syscall started or after bytes may have reached
+    /// the peer (write/read error or timeout, EOF, parse error, or daemon
+    /// error envelope).
+    AfterWriteStarted,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct HerdrError {
     pub code: String,
     pub message: String,
+    pub send_phase: HerdrSendPhase,
+}
+
+impl HerdrError {
+    pub(crate) fn before_write(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            send_phase: HerdrSendPhase::BeforeWrite,
+        }
+    }
+
+    pub(crate) fn after_write(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            send_phase: HerdrSendPhase::AfterWriteStarted,
+        }
+    }
 }
 
 impl std::fmt::Display for HerdrError {
@@ -69,7 +100,7 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        call_socket_with_deadline(
+        call_socket(
             &self.socket_path,
             Instant::now() + self.timeout,
             method,
@@ -86,7 +117,7 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        call_socket_with_deadline(
+        call_socket(
             &self.socket_path,
             Instant::now() + timeout.min(MAX_RPC_TIMEOUT),
             method,
@@ -103,13 +134,21 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        let max_deadline = Instant::now() + MAX_RPC_TIMEOUT;
-        call_socket_with_deadline(
-            &self.socket_path,
-            deadline.min(max_deadline),
-            method,
-            params,
-        )
+        #[cfg(unix)]
+        {
+            let max_deadline = Instant::now() + MAX_RPC_TIMEOUT;
+            call_socket(
+                &self.socket_path,
+                deadline.min(max_deadline),
+                method,
+                params,
+            )
+        }
+        #[cfg(windows)]
+        {
+            let _ = (method, params, deadline);
+            Err(Self::deadline_unsupported_error(&self.socket_path))
+        }
     }
 
     /// Invokes a Herdr TUI JSON-RPC method while also reporting the connected
@@ -133,14 +172,58 @@ impl HerdrClient {
     }
 
     fn detached_error() -> HerdrError {
-        HerdrError {
-            code: "tui_client_detached".to_owned(),
-            message: "Herdr TUI client is detached on a non-TUI runtime backend; refusing any TUI socket call".to_owned(),
-        }
+        HerdrError::before_write(
+            "tui_client_detached",
+            "Herdr TUI client is detached on a non-TUI runtime backend; refusing any TUI socket call",
+        )
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn deadline_unsupported_error(socket_path: &Path) -> HerdrError {
+        HerdrError::before_write(
+            "tui_deadline_unsupported",
+            format!(
+                "{}: bounded-deadline TUI local-socket calls are unsupported on Windows (interprocess named-pipe connect and I/O timeouts are unbounded); refusing unbounded call",
+                socket_path.display()
+            ),
+        )
     }
 
     pub(crate) fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+}
+
+trait DeadlineIo: Read + Write {
+    fn arm_write_timeout(&self, timeout: Duration) -> std::io::Result<()>;
+    fn arm_read_timeout(&self, timeout: Duration) -> std::io::Result<()>;
+}
+
+#[cfg(unix)]
+impl DeadlineIo for std::os::unix::net::UnixStream {
+    fn arm_write_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        match self.set_write_timeout(Some(timeout.max(Duration::from_micros(1)))) {
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+            other => other,
+        }
+    }
+
+    fn arm_read_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        match self.set_read_timeout(Some(timeout.max(Duration::from_micros(1)))) {
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+            other => other,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl DeadlineIo for interprocess::local_socket::Stream {
+    fn arm_write_timeout(&self, _timeout: Duration) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn arm_read_timeout(&self, _timeout: Duration) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -151,26 +234,27 @@ fn connect_tui_unix_stream(
 ) -> Result<std::os::unix::net::UnixStream, HerdrError> {
     let connect_budget = deadline.saturating_duration_since(Instant::now());
     if connect_budget.is_zero() {
-        return Err(timeout_error(socket_path, "connect timed out"));
+        return Err(timeout_error(
+            socket_path,
+            "connect timed out",
+            HerdrSendPhase::BeforeWrite,
+        ));
     }
     let stream =
         crate::runtime_adapter::connect_unix_stream_with_timeout(socket_path, connect_budget)
-            .map_err(|error| io_error(error, socket_path))?;
-    let io_budget = deadline.saturating_duration_since(Instant::now());
-    if io_budget.is_zero() {
-        return Err(timeout_error(socket_path, "connect timed out"));
+            .map_err(|error| io_error(error, socket_path, HerdrSendPhase::BeforeWrite))?;
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(timeout_error(
+            socket_path,
+            "connect timed out",
+            HerdrSendPhase::BeforeWrite,
+        ));
     }
-    stream
-        .set_read_timeout(Some(io_budget))
-        .map_err(|error| io_error(error, socket_path))?;
-    stream
-        .set_write_timeout(Some(io_budget))
-        .map_err(|error| io_error(error, socket_path))?;
     Ok(stream)
 }
 
 #[cfg(unix)]
-fn call_socket_with_deadline(
+fn call_socket(
     socket_path: &Path,
     deadline: Instant,
     method: &str,
@@ -208,13 +292,13 @@ fn verify_peer_same_uid(
         let mut gid: libc::gid_t = 0;
         let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
         if rc == 0 && uid != expected_uid {
-            return Err(HerdrError {
-                code: "tui_peer_uid_mismatch".to_owned(),
-                message: format!(
+            return Err(HerdrError::before_write(
+                "tui_peer_uid_mismatch",
+                format!(
                     "Herdr TUI socket peer UID ({uid}) does not match current user UID ({expected_uid}) at {}",
                     socket_path.display()
                 ),
-            });
+            ));
         }
     }
     #[cfg(target_os = "linux")]
@@ -234,13 +318,13 @@ fn verify_peer_same_uid(
         if rc == 0 && len as usize >= std::mem::size_of::<libc::ucred>() {
             let uid = unsafe { credential.assume_init() }.uid;
             if uid != expected_uid {
-                return Err(HerdrError {
-                    code: "tui_peer_uid_mismatch".to_owned(),
-                    message: format!(
+                return Err(HerdrError::before_write(
+                    "tui_peer_uid_mismatch",
+                    format!(
                         "Herdr TUI socket peer UID ({uid}) does not match current user UID ({expected_uid}) at {}",
                         socket_path.display()
                     ),
-                });
+                ));
             }
         }
     }
@@ -306,7 +390,7 @@ fn call_socket_with_peer_pid(
     method: &str,
     params: Value,
 ) -> Result<(Value, Option<i32>), HerdrError> {
-    let result = call_socket_with_deadline(socket_path, deadline, method, params)?;
+    let result = call_socket(socket_path, deadline, method, params)?;
     Ok((result, None))
 }
 
@@ -322,39 +406,34 @@ pub(crate) fn connect_windows_local_stream(
 }
 
 #[cfg(windows)]
-fn call_socket_with_deadline(
+fn call_socket(
     socket_path: &Path,
     deadline: Instant,
     method: &str,
     params: Value,
 ) -> Result<Value, HerdrError> {
-    use interprocess::local_socket::traits::Stream as _;
-
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
-        return Err(timeout_error(socket_path, "connect timed out"));
+        return Err(timeout_error(
+            socket_path,
+            "connect timed out",
+            HerdrSendPhase::BeforeWrite,
+        ));
     }
-    let mut stream =
-        connect_windows_local_stream(socket_path).map_err(|error| io_error(error, socket_path))?;
-    let io_budget = deadline.saturating_duration_since(Instant::now());
-    if io_budget.is_zero() {
-        return Err(timeout_error(socket_path, "connect timed out"));
-    }
-    for result in [
-        stream.set_send_timeout(Some(io_budget)),
-        stream.set_recv_timeout(Some(io_budget)),
-    ] {
-        match result {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
-            Err(error) => return Err(io_error(error, socket_path)),
-        }
+    let mut stream = connect_windows_local_stream(socket_path)
+        .map_err(|error| io_error(error, socket_path, HerdrSendPhase::BeforeWrite))?;
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(timeout_error(
+            socket_path,
+            "connect timed out",
+            HerdrSendPhase::BeforeWrite,
+        ));
     }
 
     call_stream(&mut stream, socket_path, method, params, deadline)
 }
 
 fn call_stream(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl DeadlineIo,
     socket_path: &Path,
     method: &str,
     params: Value,
@@ -366,26 +445,14 @@ fn call_stream(
         "method": method,
         "params": params,
     });
-    let mut encoded = serde_json::to_vec(&request).map_err(|error| HerdrError {
-        code: "encode_error".to_owned(),
-        message: error.to_string(),
-    })?;
+    let mut encoded = serde_json::to_vec(&request)
+        .map_err(|error| HerdrError::before_write("encode_error", error.to_string()))?;
     encoded.push(b'\n');
-    if Instant::now() >= deadline {
-        return Err(timeout_error(
-            socket_path,
-            "send deadline exceeded before write",
-        ));
-    }
-    stream
-        .write_all(&encoded)
-        .map_err(|error| io_error(error, socket_path))?;
+    write_all_with_deadline(stream, socket_path, &encoded, deadline)?;
 
-    let line = read_bounded_line(stream, deadline)?;
-    let envelope: Value = serde_json::from_slice(&line).map_err(|error| HerdrError {
-        code: "parse_error".to_owned(),
-        message: error.to_string(),
-    })?;
+    let line = read_bounded_line(stream, socket_path, deadline)?;
+    let envelope: Value = serde_json::from_slice(&line)
+        .map_err(|error| HerdrError::after_write("parse_error", error.to_string()))?;
 
     if let Some(error) = envelope.get("error") {
         let code = error
@@ -398,41 +465,119 @@ fn call_stream(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        return Err(HerdrError { code, message });
+        return Err(HerdrError::after_write(code, message));
     }
 
     Ok(envelope.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
-fn read_bounded_line(reader: &mut impl Read, deadline: Instant) -> Result<Vec<u8>, HerdrError> {
+fn write_all_with_deadline(
+    stream: &mut impl DeadlineIo,
+    socket_path: &Path,
+    encoded: &[u8],
+    deadline: Instant,
+) -> Result<(), HerdrError> {
+    let mut written = 0usize;
+    while written < encoded.len() {
+        let phase = if written == 0 {
+            HerdrSendPhase::BeforeWrite
+        } else {
+            HerdrSendPhase::AfterWriteStarted
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let detail = if written == 0 {
+                "send deadline exceeded before write"
+            } else {
+                "send deadline exceeded during write"
+            };
+            return Err(timeout_error(socket_path, detail, phase));
+        }
+        stream
+            .arm_write_timeout(remaining)
+            .map_err(|error| io_error(error, socket_path, phase))?;
+        match stream.write(&encoded[written..]) {
+            Ok(0) => {
+                return Err(HerdrError::after_write(
+                    "socket_error",
+                    format!("{}: write returned zero bytes", socket_path.display()),
+                ));
+            }
+            Ok(count) => {
+                written += count;
+                if Instant::now() > deadline {
+                    return Err(timeout_error(
+                        socket_path,
+                        "send deadline exceeded after write",
+                        HerdrSendPhase::AfterWriteStarted,
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(io_error(
+                    error,
+                    socket_path,
+                    HerdrSendPhase::AfterWriteStarted,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_line(
+    reader: &mut impl DeadlineIo,
+    socket_path: &Path,
+    deadline: Instant,
+) -> Result<Vec<u8>, HerdrError> {
     let mut output = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     loop {
-        if Instant::now() >= deadline {
-            return Err(HerdrError {
-                code: "timeout".to_owned(),
-                message: "Herdr socket read exceeded deadline".to_owned(),
-            });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error(
+                socket_path,
+                "Herdr socket read exceeded deadline",
+                HerdrSendPhase::AfterWriteStarted,
+            ));
         }
-        let count = reader.read(&mut chunk).map_err(|error| HerdrError {
-            code: if error.kind() == std::io::ErrorKind::TimedOut
-                || error.kind() == std::io::ErrorKind::WouldBlock
-            {
-                "timeout".to_owned()
-            } else {
-                "socket_error".to_owned()
-            },
-            message: error.to_string(),
-        })?;
+        reader
+            .arm_read_timeout(remaining)
+            .map_err(|error| io_error(error, socket_path, HerdrSendPhase::AfterWriteStarted))?;
+        let count = match reader.read(&mut chunk) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(io_error(
+                    error,
+                    socket_path,
+                    HerdrSendPhase::AfterWriteStarted,
+                ));
+            }
+        };
         if count == 0 {
-            return Err(HerdrError {
-                code: "unexpected_eof".to_owned(),
-                message: "Herdr socket closed before a newline-delimited response arrived"
-                    .to_owned(),
-            });
+            if Instant::now() > deadline {
+                return Err(timeout_error(
+                    socket_path,
+                    "Herdr socket read exceeded deadline",
+                    HerdrSendPhase::AfterWriteStarted,
+                ));
+            }
+            return Err(HerdrError::after_write(
+                "unexpected_eof",
+                "Herdr socket closed before a newline-delimited response arrived",
+            ));
         }
 
         if let Some(index) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+            if Instant::now() > deadline {
+                return Err(timeout_error(
+                    socket_path,
+                    "Herdr socket response completed after deadline",
+                    HerdrSendPhase::AfterWriteStarted,
+                ));
+            }
             output.extend_from_slice(&chunk[..index]);
             if output.len() > MAX_RESPONSE_BYTES {
                 return Err(response_too_large());
@@ -444,24 +589,32 @@ fn read_bounded_line(reader: &mut impl Read, deadline: Instant) -> Result<Vec<u8
         if output.len() > MAX_RESPONSE_BYTES {
             return Err(response_too_large());
         }
+        if Instant::now() >= deadline {
+            return Err(timeout_error(
+                socket_path,
+                "Herdr socket read exceeded deadline",
+                HerdrSendPhase::AfterWriteStarted,
+            ));
+        }
     }
 }
 
 fn response_too_large() -> HerdrError {
-    HerdrError {
-        code: "response_too_large".to_owned(),
-        message: format!("Herdr response exceeded {MAX_RESPONSE_BYTES} bytes"),
-    }
+    HerdrError::after_write(
+        "response_too_large",
+        format!("Herdr response exceeded {MAX_RESPONSE_BYTES} bytes"),
+    )
 }
 
-fn timeout_error(socket_path: &Path, detail: &str) -> HerdrError {
+fn timeout_error(socket_path: &Path, detail: &str, send_phase: HerdrSendPhase) -> HerdrError {
     HerdrError {
         code: "timeout".to_owned(),
         message: format!("{}: {detail}", socket_path.display()),
+        send_phase,
     }
 }
 
-fn io_error(error: std::io::Error, socket_path: &Path) -> HerdrError {
+fn io_error(error: std::io::Error, socket_path: &Path, send_phase: HerdrSendPhase) -> HerdrError {
     let code = match error.kind() {
         std::io::ErrorKind::NotFound => "socket_missing",
         std::io::ErrorKind::ConnectionRefused => "connection_refused",
@@ -471,6 +624,7 @@ fn io_error(error: std::io::Error, socket_path: &Path) -> HerdrError {
     HerdrError {
         code: code.to_owned(),
         message: format!("{}: {error}", socket_path.display()),
+        send_phase,
     }
 }
 
@@ -609,6 +763,7 @@ mod tests {
         server.join().unwrap();
 
         assert_eq!(err.code, "timeout");
+        assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 
@@ -684,6 +839,7 @@ mod tests {
             matches!(err.code.as_str(), "timeout" | "connection_refused"),
             "unexpected error: {err:?}"
         );
+        assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
 
         drop(held);
         let listener = StdUnixListener::from(listener_fd);
@@ -697,5 +853,204 @@ mod tests {
                 "timed-out call must not deliver payload: {buf:?}"
             );
         }
+    }
+
+    #[test]
+    fn call_with_deadline_aborts_chunked_slow_reply_at_absolute_deadline() {
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let _ = stream.write_all(b"{\"id\":\"1\",\"result\":");
+            let _ = stream.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            let _ = stream.write_all(b"{\"ok\":true}}\n");
+        });
+
+        let start = Instant::now();
+        let budget = Duration::from_millis(80);
+        let err = HerdrClient::new(&socket)
+            .call_with_deadline("ping", json!({}), start + budget)
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+
+        assert_eq!(err.code, "timeout", "{err:?}");
+        assert_eq!(err.send_phase, HerdrSendPhase::AfterWriteStarted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "chunked slow reply must abort near absolute deadline, took {elapsed:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    struct ScriptedDeadlineIo {
+        write_steps: RefCell<VecDeque<(usize, Duration)>>,
+        read_steps: RefCell<VecDeque<(Vec<u8>, Duration)>>,
+        armed_write_timeouts: RefCell<Vec<Duration>>,
+        armed_read_timeouts: RefCell<Vec<Duration>>,
+    }
+
+    impl ScriptedDeadlineIo {
+        fn new(write_steps: Vec<(usize, Duration)>, read_steps: Vec<(Vec<u8>, Duration)>) -> Self {
+            Self {
+                write_steps: RefCell::new(write_steps.into()),
+                read_steps: RefCell::new(read_steps.into()),
+                armed_write_timeouts: RefCell::new(Vec::new()),
+                armed_read_timeouts: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl DeadlineIo for ScriptedDeadlineIo {
+        fn arm_write_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+            self.armed_write_timeouts.borrow_mut().push(timeout);
+            Ok(())
+        }
+
+        fn arm_read_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+            self.armed_read_timeouts.borrow_mut().push(timeout);
+            Ok(())
+        }
+    }
+
+    impl Write for ScriptedDeadlineIo {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let (max_bytes, delay) = self
+                .write_steps
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or((buf.len(), Duration::ZERO));
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            Ok(buf.len().min(max_bytes))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for ScriptedDeadlineIo {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((bytes, delay)) = self.read_steps.borrow_mut().pop_front() else {
+                return Ok(0);
+            };
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let count = buf.len().min(bytes.len());
+            buf[..count].copy_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn windows_deadline_unsupported_error_reports_before_write() {
+        let err = HerdrClient::deadline_unsupported_error(Path::new("herdr-pipe"));
+        assert_eq!(err.code, "tui_deadline_unsupported");
+        assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn call_with_deadline_refuses_unbounded_windows_pipe_before_write() {
+        let err = HerdrClient::new("herdr-nonexistent-pipe")
+            .call_with_deadline(
+                "agent.prompt",
+                json!({}),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "tui_deadline_unsupported");
+        assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
+    }
+
+    #[test]
+    fn call_stream_rearms_remaining_deadline_and_rejects_post_deadline_reply() {
+        // 1. Pre-write expired deadline -> timeout with BeforeWrite and zero write calls.
+        let mut pre_expired = ScriptedDeadlineIo::new(vec![], vec![]);
+        let err = call_stream(
+            &mut pre_expired,
+            Path::new("/tmp/fake.sock"),
+            "ping",
+            json!({}),
+            Instant::now() - Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "timeout");
+        assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
+        assert!(pre_expired.armed_write_timeouts.borrow().is_empty());
+
+        // 2. Partial write then deadline expires -> timeout with AfterWriteStarted.
+        let mut partial_write = ScriptedDeadlineIo::new(
+            vec![(4, Duration::from_millis(60))],
+            vec![(
+                b"{\"id\":\"1\",\"result\":{\"ok\":true}}\n".to_vec(),
+                Duration::ZERO,
+            )],
+        );
+        let err = call_stream(
+            &mut partial_write,
+            Path::new("/tmp/fake.sock"),
+            "ping",
+            json!({}),
+            Instant::now() + Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "timeout");
+        assert_eq!(err.send_phase, HerdrSendPhase::AfterWriteStarted);
+        assert_eq!(partial_write.armed_write_timeouts.borrow().len(), 1);
+        assert!(partial_write.armed_read_timeouts.borrow().is_empty());
+
+        // 3. Multiple writes and reads re-arm strictly smaller timeouts, and a complete
+        //    newline-terminated reply whose final read finishes after deadline is rejected.
+        let mut late_reply = ScriptedDeadlineIo::new(
+            vec![
+                (8, Duration::from_millis(20)),
+                (8, Duration::from_millis(20)),
+                (1024, Duration::ZERO),
+            ],
+            vec![
+                (b"{\"id\":\"1\",".to_vec(), Duration::from_millis(20)),
+                (
+                    b"\"result\":{\"ok\":true}}\n".to_vec(),
+                    Duration::from_millis(80),
+                ),
+            ],
+        );
+        let err = call_stream(
+            &mut late_reply,
+            Path::new("/tmp/fake.sock"),
+            "ping",
+            json!({}),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "timeout", "{err:?}");
+        assert_eq!(err.send_phase, HerdrSendPhase::AfterWriteStarted);
+
+        let write_timeouts = late_reply.armed_write_timeouts.borrow();
+        assert_eq!(write_timeouts.len(), 3);
+        assert!(write_timeouts[1] < write_timeouts[0], "{write_timeouts:?}");
+        assert!(write_timeouts[2] < write_timeouts[1], "{write_timeouts:?}");
+
+        let read_timeouts = late_reply.armed_read_timeouts.borrow();
+        assert_eq!(read_timeouts.len(), 2);
+        assert!(read_timeouts[1] < read_timeouts[0], "{read_timeouts:?}");
     }
 }

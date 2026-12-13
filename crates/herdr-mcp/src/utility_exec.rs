@@ -2187,9 +2187,8 @@ fn split_utility_pane(
         params.insert("workspace_id".to_owned(), json!(workspace_id));
     }
     let result = client.call_with_timeout("pane.split", Value::Object(params), SPLIT_TIMEOUT)?;
-    let pane_id = extract_pane_id(&result).ok_or_else(|| HerdrError {
-        code: "pane_split_failed".to_owned(),
-        message: "pane.split returned no pane id".to_owned(),
+    let pane_id = extract_pane_id(&result).ok_or_else(|| {
+        HerdrError::after_write("pane_split_failed", "pane.split returned no pane id")
     })?;
     let _ = client.call_with_timeout(
         "pane.rename",
