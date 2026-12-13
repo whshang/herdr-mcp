@@ -1814,7 +1814,14 @@ impl PromptRegistry {
         before_ms: Option<u64>,
         parent_session_ref: Option<&str>,
     ) -> Value {
-        let tasks = match self.list_terminal_tasks() {
+        // A terminal receipt holding an open decision gate is persisted in the
+        // *active* ledger: `task_report` records `worker_done_at_ms` but keeps
+        // the lifecycle running while the gate is open, and `save_task` phases
+        // gated rows as active. Scanning only the terminal ledger silently
+        // drops those receipts, so `skipped_gated` stays zero. Both ledgers
+        // must be considered, under the same scope filters, with each task
+        // counted at most once.
+        let mut tasks = match self.list_terminal_tasks() {
             Ok(tasks) => tasks,
             Err(error) => {
                 return json!({
@@ -1822,13 +1829,23 @@ impl PromptRegistry {
                 });
             }
         };
+        match self.list_active_tasks() {
+            Ok(active) => tasks.extend(active),
+            Err(error) => {
+                return json!({
+                    "ok": false, "code": "agent_task_store_unavailable", "message": error,
+                });
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
         let mut skipped_gated = 0usize;
         let ids = tasks
             .iter()
             .filter(|task| {
-                // A gated receipt is still a terminal receipt; `is_terminal()`
-                // folds in the gate and would hide it from this count.
-                if !task.lifecycle.is_terminal() || task.acknowledged_at_ms.is_some() {
+                if !seen.insert(task.task_id.as_str()) {
+                    return false;
+                }
+                if task.acknowledged_at_ms.is_some() {
                     return false;
                 }
                 let in_scope = workspace_id
@@ -1841,14 +1858,19 @@ impl PromptRegistry {
                 if !in_scope {
                     return false;
                 }
-                // A receipt with an open decision gate cannot be acked. Count
-                // it so callers can tell "still pending a decision" apart
-                // from "nothing left to ack" (#1023, PR #1018 item 3).
-                if task.gate.is_some() {
+                // A receipt held by a decision gate cannot be acked. Count it
+                // so callers can tell "still pending a decision" apart from
+                // "nothing left to ack" (#1023, PR #1018 item 3). A gated task
+                // is a receipt once its worker reported done or its lifecycle
+                // reached a terminal state; the live gate is what keeps it in
+                // the active ledger.
+                if task.gate.is_some()
+                    && (task.worker_done_at_ms.is_some() || task.lifecycle.is_terminal())
+                {
                     skipped_gated += 1;
                     return false;
                 }
-                true
+                task.is_terminal()
             })
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
@@ -16648,9 +16670,9 @@ mod tests {
         remove_task_db(&db_path);
     }
 
-    /// user orchestrator | Given one terminal receipt with an open decision
-    /// gate and two without | When agent.task.ack is called with a workspace
-    /// scope | Then the gated receipt is reported in skipped_gated and never
+    /// user orchestrator | Given one running task whose worker reported done
+    /// while a decision gate is open plus two ungated receipts | When a scoped
+    /// ack runs | Then the gated receipt is counted in skipped_gated and never
     /// acked, while the two ungated receipts are acked.
     #[test]
     fn task_ack_scoped_reports_gated_receipts_as_skipped_gated() {
@@ -16668,8 +16690,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        // A gate can only be opened while the task is non-terminal; open it
-        // first, then settle the task into the terminal ledger.
+        // Open the gate through the real entrypoint while the task is still
+        // running, then let the worker report completion through the real
+        // report entrypoint. The open gate keeps the task active with
+        // `worker_done_at_ms` set — this is where a real gated receipt lives.
         registry
             .save_task(
                 &escalation_task(
@@ -16681,7 +16705,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let gate = registry.gate_call(
+        let gate = task_call_with_parent_session(
+            &registry,
             decision_gates::CREATE,
             &json!({
                 "task_id": "dispatch:prompt:gated",
@@ -16691,16 +16716,28 @@ mod tests {
             None,
         );
         assert_eq!(gate["ok"], true, "{gate}");
-        // Settle the receipt into the terminal ledger with a fresh record:
-        // `save_task` phases a task carrying a gate as active, while the open
-        // gate row stays keyed by task id and is reattached on every read.
-        let gated = escalation_task(
-            "dispatch:prompt:gated",
-            "child",
-            PromptTaskLifecycle::Completed,
-            100,
+        let report = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": "dispatch:prompt:gated",
+                "dispatch_id": "dispatch:prompt:gated",
+                "kind": "worker_done",
+            }),
+            None,
         );
-        registry.save_task(&gated, None).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        let held = registry
+            .load_task("dispatch:prompt:gated")
+            .unwrap()
+            .unwrap();
+        assert!(held.gate.is_some(), "gate must stay open: {held:?}");
+        assert!(
+            held.worker_done_at_ms.is_some(),
+            "worker_done must be recorded: {held:?}"
+        );
+        assert_eq!(held.lifecycle, PromptTaskLifecycle::Running);
+        assert!(!held.is_terminal(), "gate keeps the receipt non-terminal");
 
         let ack = task_call_with_parent_session(
             &registry,
@@ -16718,6 +16755,15 @@ mod tests {
                 .iter()
                 .any(|id| id == "dispatch:prompt:gated"),
             "gated receipt must not be acked: {ack}"
+        );
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:gated")
+                .unwrap()
+                .unwrap()
+                .acknowledged_at_ms,
+            None,
+            "a gated receipt must never be acked"
         );
 
         // The gated receipt stays pending: a second scoped ack still reports
