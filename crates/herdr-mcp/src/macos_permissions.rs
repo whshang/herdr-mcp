@@ -127,6 +127,13 @@ pub(crate) fn enter_neutral_helper_cwd(neutral: &Path) -> Result<PathBuf, String
     Ok(neutral.to_path_buf())
 }
 
+/// Whether the current process identity is already permitted to probe macOS
+/// privacy-protected folders directly without risking an unconfirmed TCC prompt.
+pub(crate) fn current_process_may_probe_protected_paths() -> bool {
+    crate::tcc_broker::is_broker_child_process()
+        || crate::tcc_auth::managed_host_protected_roots_ready_cached()
+}
+
 /// Whether the rotating runtime must treat `path` as off-limits for direct
 /// filesystem probing.
 ///
@@ -136,9 +143,7 @@ pub(crate) fn enter_neutral_helper_cwd(neutral: &Path) -> Result<PathBuf, String
 /// delegate), because avoidance is what keeps a pending consent prompt from
 /// parking the control path.
 pub(crate) fn runtime_must_not_probe(path: &Path) -> bool {
-    is_protected_user_path_lexical(path)
-        && !crate::tcc_broker::is_broker_child_process()
-        && !crate::tcc_auth::managed_host_protected_roots_ready_cached()
+    is_protected_user_path_lexical(path) && !current_process_may_probe_protected_paths()
 }
 
 /// Outcome of a bounded real-path resolution.
@@ -174,6 +179,10 @@ pub(crate) enum BoundedRealPath {
 pub(crate) fn bounded_real_path(path: &Path) -> BoundedRealPath {
     #[cfg(test)]
     REAL_PATH_PROBES.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    if TEST_FORCE_PARKED_PROBE_SLOT.with(|parked| parked.get()) {
+        return BoundedRealPath::TimedOut;
+    }
     let probe_path = path.to_path_buf();
     match run_exclusive_probe_bounded(
         &PROTECTED_PROBE_SLOT,
@@ -425,6 +434,35 @@ fn run_exclusive_probe_bounded<T: Send + 'static>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_PARKED_PROBE_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestParkedProbeSlotGuard {
+    previous: bool,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl TestParkedProbeSlotGuard {
+    pub(crate) fn enter() -> Self {
+        let previous = TEST_FORCE_PARKED_PROBE_SLOT.with(|parked| parked.replace(true));
+        Self {
+            previous,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestParkedProbeSlotGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_PARKED_PROBE_SLOT.with(|parked| parked.set(self.previous));
+    }
+}
+
 /// Whether commands started from a project root need a TCC-authorized
 /// transport because either the checkout itself or a linked worktree's Git
 /// metadata lives under Documents/Desktop/Downloads.
@@ -516,7 +554,59 @@ fn protected_root_spellings(home: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn is_protected_user_path_for_home(path: &Path, home: &Path) -> bool {
+pub(crate) fn is_resolved_path_protected_for_home(resolved: &Path, home: &Path) -> bool {
+    if is_protected_user_path_lexical_for_home(resolved, home) {
+        return true;
+    }
+    // The resolved candidate may be spelled through `/private` (temp dirs) or
+    // the Data-volume firmlink while HOME is not, so compare against the
+    // spellings of the canonical HOME too.
+    match std::fs::canonicalize(home) {
+        Ok(canonical_home) => is_protected_user_path_lexical_for_home(resolved, &canonical_home),
+        // A HOME that does not exist cannot contain `Documents`, `Desktop` or
+        // `Downloads`, and `resolved` already exists, so no spelling of it can
+        // name one of them. Failing closed here instead turned any caller that
+        // observed a transient HOME (a setup step or another test pointing HOME
+        // at a not-yet-created directory) into a false "this is
+        // privacy-protected" verdict, which routed ordinary temp paths through
+        // the protected transport.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // A HOME that exists but cannot be resolved may be a permission problem
+        // on the way to a protected folder, so keep the fail-closed answer.
+        Err(_) => true,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_existing_or_parent_protected_for_home(path: &Path, home: &Path) -> bool {
+    if is_protected_user_path_lexical_for_home(path, home) {
+        return true;
+    }
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        if is_protected_user_path_lexical_for_home(candidate, home) {
+            return true;
+        }
+        match bounded_real_path(candidate) {
+            BoundedRealPath::Resolved(resolved) => {
+                return is_resolved_path_protected_for_home(&resolved, home);
+            }
+            BoundedRealPath::TimedOut | BoundedRealPath::Failed => {
+                return true;
+            }
+            BoundedRealPath::NotFound => {
+                current = candidate.parent();
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_protected_user_path_for_home(path: &Path, home: &Path) -> bool {
     // Decision by pure path comparison first. This is the branch that nearly
     // every runtime path takes, and it cannot block on a consent prompt.
     if is_protected_user_path_lexical_for_home(path, home) {
@@ -537,26 +627,7 @@ fn is_protected_user_path_for_home(path: &Path, home: &Path) -> bool {
             return true;
         }
     };
-    if is_protected_user_path_lexical_for_home(&resolved, home) {
-        return true;
-    }
-    // The resolved candidate may be spelled through `/private` (temp dirs) or
-    // the Data-volume firmlink while HOME is not, so compare against the
-    // spellings of the canonical HOME too.
-    match std::fs::canonicalize(home) {
-        Ok(canonical_home) => is_protected_user_path_lexical_for_home(&resolved, &canonical_home),
-        // A HOME that does not exist cannot contain `Documents`, `Desktop` or
-        // `Downloads`, and `resolved` already exists, so no spelling of it can
-        // name one of them. Failing closed here instead turned any caller that
-        // observed a transient HOME (a setup step or another test pointing HOME
-        // at a not-yet-created directory) into a false "this is
-        // privacy-protected" verdict, which routed ordinary temp paths through
-        // the protected transport.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        // A HOME that exists but cannot be resolved may be a permission problem
-        // on the way to a protected folder, so keep the fail-closed answer.
-        Err(_) => true,
-    }
+    is_resolved_path_protected_for_home(&resolved, home)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2421,5 +2492,47 @@ mod tests {
         );
         assert_eq!(fs::read(&target).unwrap(), b"existing-stable-broker");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_or_parent_protected_handles_missing_leaf_symlinks_and_parked_slot() {
+        use std::os::unix::fs::symlink;
+
+        let _env_guard = crate::test_env::lock();
+        let base = temp_dir("existing-or-parent-protected");
+        let home = base.join("home");
+        let docs_project = home.join("Documents/project");
+        let ordinary = base.join("ordinary");
+        let link = base.join("link-to-docs");
+        fs::create_dir_all(&docs_project).unwrap();
+        fs::create_dir_all(&ordinary).unwrap();
+        symlink(&docs_project, &link).unwrap();
+
+        assert!(!is_existing_or_parent_protected_for_home(
+            &ordinary.join("missing/leaf.txt"),
+            &home
+        ));
+        assert!(is_existing_or_parent_protected_for_home(&link, &home));
+        assert!(is_existing_or_parent_protected_for_home(
+            &link.join("missing/leaf.txt"),
+            &home
+        ));
+        assert!(is_existing_or_parent_protected_for_home(
+            &home.join("Documents/nonexistent/file.txt"),
+            &home
+        ));
+
+        {
+            let _parked = TestParkedProbeSlotGuard::enter();
+            assert!(is_existing_or_parent_protected_for_home(&ordinary, &home));
+            assert!(is_existing_or_parent_protected_for_home(
+                &ordinary.join("missing/leaf.txt"),
+                &home
+            ));
+        }
+
+        assert!(!is_existing_or_parent_protected_for_home(&ordinary, &home));
+        let _ = fs::remove_dir_all(&base);
     }
 }

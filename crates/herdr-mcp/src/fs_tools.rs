@@ -62,6 +62,24 @@ pub fn read_with_topology(topology: &crate::projects::ProjectTopology, args: &Va
     read_validated(managed, args)
 }
 
+pub(crate) fn read_with_snapshot_and_topology(
+    snapshot: &Value,
+    topology: &crate::projects::ProjectTopology,
+    args: &Value,
+) -> Value {
+    let path = match required_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_validated_with_snapshot_and_topology(
+        snapshot, topology, path,
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    read_validated(managed, args)
+}
+
 fn read_validated(managed: fs_security::ManagedPath, args: &Value) -> Value {
     let metadata = match fs::metadata(&managed.real) {
         Ok(value) if value.is_file() => value,
@@ -177,6 +195,18 @@ pub fn image_with_topology(
 ) -> Result<ImageData, Value> {
     let path = required_str(args, "path")?;
     let managed = fs_security::validate_existing_validated_with_topology(topology, path)?;
+    image_validated(managed, args)
+}
+
+pub(crate) fn image_with_snapshot_and_topology(
+    snapshot: &Value,
+    topology: &crate::projects::ProjectTopology,
+    args: &Value,
+) -> Result<ImageData, Value> {
+    let path = required_str(args, "path")?;
+    let managed = fs_security::validate_existing_validated_with_snapshot_and_topology(
+        snapshot, topology, path,
+    )?;
     image_validated(managed, args)
 }
 
@@ -401,6 +431,24 @@ pub fn list_with_topology(topology: &crate::projects::ProjectTopology, args: &Va
     list_validated(managed, args)
 }
 
+pub(crate) fn list_with_snapshot_and_topology(
+    snapshot: &Value,
+    topology: &crate::projects::ProjectTopology,
+    args: &Value,
+) -> Value {
+    let path = match required_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_validated_with_snapshot_and_topology(
+        snapshot, topology, path,
+    ) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    list_validated(managed, args)
+}
+
 fn list_validated(managed: fs_security::ManagedPath, args: &Value) -> Value {
     if !managed.real.is_dir() {
         return fail("not_a_directory", &managed.resolved, None);
@@ -453,6 +501,24 @@ pub fn grep_with_topology(topology: &crate::projects::ProjectTopology, args: &Va
         Err(error) => return error,
     };
     let managed = match fs_security::validate_existing_validated_with_topology(topology, root) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    grep_validated(managed, args, discover_rg())
+}
+
+pub(crate) fn grep_with_snapshot_and_topology(
+    snapshot: &Value,
+    topology: &crate::projects::ProjectTopology,
+    args: &Value,
+) -> Value {
+    let root = match required_str(args, "root") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let managed = match fs_security::validate_existing_validated_with_snapshot_and_topology(
+        snapshot, topology, root,
+    ) {
         Ok(value) => value,
         Err(error) => return error,
     };

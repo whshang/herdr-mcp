@@ -170,6 +170,7 @@ pub(crate) fn is_in_process_broker_dispatch() -> bool {
 /// `dispatch_in_process_readonly`.
 pub(crate) struct InProcessBrokerDispatchGuard {
     previous: usize,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl InProcessBrokerDispatchGuard {
@@ -179,13 +180,62 @@ impl InProcessBrokerDispatchGuard {
             depth.set(prev.saturating_add(1));
             prev
         });
-        Self { previous }
+        Self {
+            previous,
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for InProcessBrokerDispatchGuard {
     fn drop(&mut self) {
         IN_PROCESS_BROKER_DISPATCH_DEPTH.with(|depth| depth.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static IN_PROCESS_DISPATCH_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+struct InProcessDispatchTestHookGuard {
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl InProcessDispatchTestHookGuard {
+    fn install(hook: impl FnMut() + 'static) -> Self {
+        IN_PROCESS_DISPATCH_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for InProcessDispatchTestHookGuard {
+    fn drop(&mut self) {
+        IN_PROCESS_DISPATCH_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn run_in_process_dispatch_test_hook() {
+    let hook = IN_PROCESS_DISPATCH_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        IN_PROCESS_DISPATCH_TEST_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(hook);
+            }
+        });
     }
 }
 
@@ -1297,6 +1347,45 @@ fn dispatch(request: &Request) -> Value {
     }
 }
 
+fn dispatch_readonly_with_topology(
+    request: &Request,
+    topology: &crate::projects::ProjectTopology,
+) -> Value {
+    match request.op.as_str() {
+        "fs_read" => {
+            fs_tools::read_with_snapshot_and_topology(&request.snapshot, topology, &request.args)
+        }
+        "fs_list" => {
+            fs_tools::list_with_snapshot_and_topology(&request.snapshot, topology, &request.args)
+        }
+        "fs_grep" => {
+            fs_tools::grep_with_snapshot_and_topology(&request.snapshot, topology, &request.args)
+        }
+        "fs_image" => {
+            match fs_tools::image_with_snapshot_and_topology(
+                &request.snapshot,
+                topology,
+                &request.args,
+            ) {
+                Ok(image) => json!({
+                    "ok": true,
+                    "kind": "image",
+                    "meta": image.meta,
+                    "data": image.data,
+                    "mime_type": image.mime_type,
+                }),
+                Err(error) => error,
+            }
+        }
+        "git" => with_repo_identity(git_tools::run_with_snapshot_and_topology(
+            &request.snapshot,
+            topology,
+            &request.args,
+        )),
+        _ => broker_error("unknown_operation", &request.op),
+    }
+}
+
 /// Add `repo_identity` (canonical path of the touched repository) to a
 /// successful fs-write result. The broker child holds the filesystem consent
 /// the runtime may lack, so it is the side that can resolve an alias `root`
@@ -1457,9 +1546,18 @@ pub fn dispatch_in_process_readonly(
             return Err(BrokerError::NotStarted(error));
         }
     };
+    if let Some(refusal) =
+        crate::tcc_auth::check_protected_root_fs_request(&parsed.op, &parsed.args)
+    {
+        IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+        return Ok(refusal);
+    }
     let response = {
         let _dispatch_guard = InProcessBrokerDispatchGuard::enter();
-        dispatch(&parsed)
+        #[cfg(test)]
+        run_in_process_dispatch_test_hook();
+        let topology = crate::projects::derive_routing(&parsed.snapshot);
+        dispatch_readonly_with_topology(&parsed, &topology)
     };
     let response_len = match serde_json::to_vec(&response) {
         Ok(bytes) => bytes.len(),
@@ -4186,12 +4284,43 @@ mod tests {
 
     #[test]
     fn dispatch_in_process_readonly_refuses_recursive_reentry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let _env_guard = crate::test_env::lock();
         let _tcc_guard = InProcessTccGuard::activate();
-        let dispatch_guard = InProcessBrokerDispatchGuard::enter();
+        assert!(!is_in_process_broker_dispatch());
 
-        let err = dispatch_in_process_readonly("fs_read", &json!({}), &json!({}))
-            .expect_err("nested in-process TCC dispatch must be refused");
+        let hook_entered = Arc::new(AtomicBool::new(false));
+        let nested_error = Arc::new(std::sync::Mutex::new(None));
+        let _hook = InProcessDispatchTestHookGuard::install({
+            let hook_entered = hook_entered.clone();
+            let nested_error = nested_error.clone();
+            move || {
+                if hook_entered.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                assert!(
+                    is_in_process_broker_dispatch(),
+                    "dispatch_in_process_readonly must set the in-process guard before dispatching"
+                );
+                let res = dispatch_in_process_readonly("fs_read", &json!({}), &json!({}));
+                *nested_error.lock().unwrap() = Some(res);
+            }
+        });
+
+        let outer = dispatch_in_process_readonly("fs_read", &json!({}), &json!({}))
+            .expect("outer dispatch should complete cleanly after refusing nested reentry");
+        assert_eq!(outer["ok"], false);
+        assert!(hook_entered.load(Ordering::SeqCst));
+        assert!(!is_in_process_broker_dispatch());
+
+        let nested = nested_error
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook must have attempted nested dispatch");
+        let err = nested.expect_err("nested in-process TCC dispatch must be refused");
         assert!(
             matches!(
                 &err,
@@ -4199,10 +4328,5 @@ mod tests {
             ),
             "unexpected error for recursive dispatch: {err:?}"
         );
-
-        drop(dispatch_guard);
-        let after = dispatch_in_process_readonly("fs_read", &json!({}), &json!({}))
-            .expect("outer dispatch after guard drop should reach normal validation");
-        assert_eq!(after["ok"], false);
     }
 }

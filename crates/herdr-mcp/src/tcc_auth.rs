@@ -1314,7 +1314,7 @@ pub(crate) fn fs_operation_target_path(
 ) -> Option<PathBuf> {
     let key = match op {
         "fs_read" | "fs_list" | "fs_image" | "fs_edit" | "fs_write" => "path",
-        "fs_grep" | "fs_patch" => "root",
+        "fs_grep" | "fs_patch" | "git" => "root",
         _ => return None,
     };
     let raw = arguments
@@ -1370,7 +1370,7 @@ pub(crate) fn protected_root_authorization_required_payload(
 /// - Protected paths return `Some(refusal)` whenever `auth.authorization_state != Granted`,
 ///   guaranteeing `code = "macos_tcc_authorization_required"`,
 ///   `delivery_state = "not_delivered"`, and `next_action = TCC_REAUTH_NEXT_STEP`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn gate_protected_root_fs_request(
     is_macos: bool,
     op: &str,
@@ -1414,18 +1414,25 @@ pub(crate) fn check_protected_root_fs_request(op: &str, arguments: &Value) -> Op
         }
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         let target = fs_operation_target_path(op, arguments, &home)?;
-        if !macos_permissions::is_protected_user_path_lexical_for_home(&target, &home) {
+        if !macos_permissions::is_existing_or_parent_protected_for_home(&target, &home) {
             return None;
         }
         let auth = if let Some(controller) = active_host_tcc() {
             controller.verify_for_protected_exec()
+        } else if crate::tcc_broker::in_process_readonly_enabled() {
+            uninitialized_host_tcc_snapshot()
         } else {
             let config_dir = crate::paths::RuntimePaths::discover()
                 .map(|paths| paths.config_dir)
                 .unwrap_or_else(|_| home.join(".config").join("herdr-mcp"));
             collect_runtime_tcc_auth(&config_dir, true)
         };
-        gate_protected_root_fs_request(true, op, arguments, &home, &auth)
+        if auth.authorization_state == TccAuthorizationState::Granted && auth.ready {
+            return None;
+        }
+        Some(protected_root_authorization_required_payload(
+            op, &target, &auth,
+        ))
     }
 }
 
@@ -2292,6 +2299,27 @@ pub(crate) fn protected_root_exec_authorization_required_payload(
     payload
 }
 
+fn uninitialized_host_tcc_snapshot() -> RuntimeTccAuthSnapshot {
+    build_snapshot(
+        cfg!(target_os = "macos"),
+        if cfg!(target_os = "macos") {
+            TccAuthorizationState::Unknown
+        } else {
+            TccAuthorizationState::NotApplicable
+        },
+        None,
+        None,
+        cfg!(target_os = "macos").then(|| crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
+        None,
+        None,
+        None,
+        "host_tcc_uninitialized".to_owned(),
+        None,
+        Some("managed_host_tcc_unavailable".to_owned()),
+        cfg!(target_os = "macos").then(|| TCC_GRANT_NEXT_STEP.to_owned()),
+    )
+}
+
 /// Verify managed-host TCC authorization right before executing in a protected root.
 pub(crate) fn verify_managed_host_protected_root_exec(
     operation: &str,
@@ -2301,25 +2329,7 @@ pub(crate) fn verify_managed_host_protected_root_exec(
 ) -> Result<(), Value> {
     let auth = match active_host_tcc() {
         Some(controller) => controller.verify_for_protected_exec(),
-        None => build_snapshot(
-            cfg!(target_os = "macos"),
-            if cfg!(target_os = "macos") {
-                TccAuthorizationState::Unknown
-            } else {
-                TccAuthorizationState::NotApplicable
-            },
-            None,
-            None,
-            cfg!(target_os = "macos")
-                .then(|| crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
-            None,
-            None,
-            None,
-            "host_tcc_uninitialized".to_owned(),
-            None,
-            Some("managed_host_tcc_unavailable".to_owned()),
-            cfg!(target_os = "macos").then(|| TCC_GRANT_NEXT_STEP.to_owned()),
-        ),
+        None => uninitialized_host_tcc_snapshot(),
     };
     if auth.authorization_state == TccAuthorizationState::Granted && auth.ready {
         Ok(())
@@ -3815,5 +3825,175 @@ mod tests {
             ),
             TccUpdateGateDecision::Pause(_)
         ));
+    }
+
+    #[test]
+    fn fs_operation_target_path_and_gate_cover_git_root() {
+        let home = PathBuf::from("/Users/example");
+        let git_args = json!({"root": "~/Documents/repo", "action": "status"});
+        assert_eq!(
+            fs_operation_target_path("git", &git_args, &home),
+            Some(home.join("Documents/repo"))
+        );
+
+        let required = build_snapshot(
+            true,
+            TccAuthorizationState::Required,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "denied".to_owned(),
+            None,
+            Some("tcc_permission_denied".to_owned()),
+            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+        );
+        let refusal = gate_protected_root_fs_request(true, "git", &git_args, &home, &required)
+            .expect("git against protected root must be gated when unauthorized");
+        assert_eq!(refusal["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
+        assert_eq!(refusal["operation"], "git");
+
+        let granted = build_snapshot(
+            true,
+            TccAuthorizationState::Granted,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "host_verified".to_owned(),
+            Some(1_700_000_000_000),
+            None,
+            None,
+        );
+        assert!(gate_protected_root_fs_request(true, "git", &git_args, &home, &granted).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn check_protected_root_fs_request_covers_git_ttl_expiry_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(val) => std::env::set_var("HOME", val),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            }
+        }
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let base = unique_temp_dir("herdr-tcc-auth-git-ttl");
+        let _cleanup = DirCleanup(base.clone());
+        let base = fs::canonicalize(&base).unwrap();
+
+        let home = base.join("home");
+        let config_dir = home.join(".config/herdr-mcp");
+        let docs_repo = home.join("Documents/repo");
+        let ordinary_repo = base.join("ordinary-repo");
+        let link_repo = base.join("link-repo");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&docs_repo).unwrap();
+        fs::create_dir_all(&ordinary_repo).unwrap();
+        symlink(&docs_repo, &link_repo).unwrap();
+
+        let _home_restore = HomeRestore(std::env::var_os("HOME"));
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+
+        // Without an active HostTccController in single-host mode, protected and
+        // symlink-to-protected targets fail closed without external probes, while
+        // ordinary paths pass.
+        let docs_git_args = json!({"root": docs_repo.to_string_lossy(), "action": "status"});
+        let link_git_args = json!({"root": link_repo.to_string_lossy(), "action": "status"});
+        let ordinary_git_args =
+            json!({"root": ordinary_repo.to_string_lossy(), "action": "status"});
+
+        let docs_refusal = check_protected_root_fs_request("git", &docs_git_args)
+            .expect("uninitialized in-process host must refuse protected git root");
+        assert_eq!(docs_refusal["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
+        let link_refusal = check_protected_root_fs_request("git", &link_git_args)
+            .expect("uninitialized in-process host must refuse symlink to protected git root");
+        assert_eq!(link_refusal["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
+        assert!(check_protected_root_fs_request("git", &ordinary_git_args).is_none());
+
+        // With an active HostTccController at production TTL (5s), virtual-clock
+        // expiry triggers bounded revalidation on `git` requests.
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let probe_outcome = Arc::new(Mutex::new(BoundedProbeOutcome::Granted));
+        let identity = RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("2222222222222222222222222222222222222222".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = Arc::new(HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            Some(managed_host_bundle_path(&home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            HOST_TCC_PROBE_TTL_MS,
+            {
+                let probe_calls = probe_calls.clone();
+                let probe_outcome = probe_outcome.clone();
+                Arc::new(move || {
+                    probe_calls.fetch_add(1, Ordering::Relaxed);
+                    probe_outcome.lock().unwrap().clone()
+                })
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::Relaxed))
+            },
+        ));
+        let _active_guard = HostTccActiveGuard::activate(controller.clone());
+        assert!(controller.verify_now().ready);
+        let calls_after_initial = probe_calls.load(Ordering::Relaxed);
+
+        // Within TTL: cached hit, no re-probe.
+        now_ms.fetch_add(1_000, Ordering::Relaxed);
+        assert!(check_protected_root_fs_request("git", &docs_git_args).is_none());
+        assert!(check_protected_root_fs_request("git", &link_git_args).is_none());
+        assert_eq!(probe_calls.load(Ordering::Relaxed), calls_after_initial);
+
+        // Advance past 5s TTL while still Granted: git revalidates once and refreshes cache.
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 1, Ordering::Relaxed);
+        assert!(!managed_host_protected_roots_ready_cached());
+        assert!(check_protected_root_fs_request("git", &docs_git_args).is_none());
+        assert_eq!(probe_calls.load(Ordering::Relaxed), calls_after_initial + 1);
+        assert!(managed_host_protected_roots_ready_cached());
+
+        // Revoke authorization and expire TTL: both protected and symlink git requests fail closed.
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Denied;
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 1, Ordering::Relaxed);
+        let revoked_docs = check_protected_root_fs_request("git", &docs_git_args)
+            .expect("revoked protected git root must refuse after TTL expiry");
+        assert_eq!(revoked_docs["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
+        let revoked_link = check_protected_root_fs_request("git", &link_git_args)
+            .expect("revoked symlink-to-protected git root must refuse");
+        assert_eq!(revoked_link["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
     }
 }

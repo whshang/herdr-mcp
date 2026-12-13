@@ -124,7 +124,52 @@ fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path
     };
     let guard = HomeGuard::new(home);
     let root = &project.root;
-    if !root.is_absolute() || guard.rejects(root) || denied_secret_path(root) {
+    if !root.is_absolute() || guard.rejects_lexical(root) || denied_secret_path(root) {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    if !crate::macos_permissions::current_process_may_probe_protected_paths() {
+        if crate::macos_permissions::is_protected_user_path_lexical_for_home(root, home) {
+            if crate::tcc_broker::in_process_readonly_enabled()
+                || crate::tcc_broker::is_in_process_broker_dispatch()
+            {
+                return false;
+            }
+            // Legacy rotating runtime delegates Documents/Desktop/Downloads
+            // existence and symlink resolution to the external broker or utility
+            // pane without synchronous filesystem syscalls here.
+            return project.cwds.iter().all(|cwd| cwd == root);
+        }
+        let root_real = match crate::macos_permissions::bounded_real_path(root) {
+            crate::macos_permissions::BoundedRealPath::Resolved(real) => real,
+            crate::macos_permissions::BoundedRealPath::TimedOut
+            | crate::macos_permissions::BoundedRealPath::Failed
+            | crate::macos_permissions::BoundedRealPath::NotFound => return false,
+        };
+        if crate::macos_permissions::is_resolved_path_protected_for_home(&root_real, home)
+            || !root_real.is_dir()
+            || guard.rejects(&root_real)
+            || denied_secret_path(&root_real)
+        {
+            return false;
+        }
+        return project.cwds.iter().all(|cwd| {
+            if cwd == root {
+                return true;
+            }
+            if crate::macos_permissions::is_protected_user_path_lexical_for_home(cwd, home) {
+                return false;
+            }
+            matches!(
+                crate::macos_permissions::bounded_real_path(cwd),
+                crate::macos_permissions::BoundedRealPath::Resolved(cwd_real)
+                    if cwd_real == root_real
+            )
+        });
+    }
+
+    if guard.rejects(root) {
         return false;
     }
     // "canonical existing directory": the live cwd must resolve to a real
@@ -241,7 +286,7 @@ impl HomeGuard {
         }
     }
 
-    fn rejects(&self, candidate: &Path) -> bool {
+    fn rejects_lexical(&self, candidate: &Path) -> bool {
         let mut candidates = vec![candidate.to_path_buf()];
         if let Some(primary) = firmlink_primary_spelling(candidate) {
             candidates.push(primary);
@@ -255,7 +300,12 @@ impl HomeGuard {
                 return true;
             }
         }
-        path_identity(candidate).is_some_and(|identity| self.identities.contains(&identity))
+        false
+    }
+
+    fn rejects(&self, candidate: &Path) -> bool {
+        self.rejects_lexical(candidate)
+            || path_identity(candidate).is_some_and(|identity| self.identities.contains(&identity))
     }
 }
 
@@ -297,6 +347,21 @@ pub fn validate_existing_with_topology(
     input: &str,
 ) -> Result<ManagedPath, Value> {
     validate_existing_with_roots(&managed_roots_from(topology), input)
+}
+
+/// Validate an existing path against managed Git roots from an already-derived
+/// routing topology while keeping target-scoped worktree parity from `snapshot`.
+pub fn validate_existing_with_snapshot_and_topology(
+    snapshot: &Value,
+    topology: &ProjectTopology,
+    input: &str,
+) -> Result<ManagedPath, Value> {
+    validate_existing_scoped(
+        snapshot,
+        input,
+        &managed_roots_from(topology),
+        default_worktrees_root().as_deref(),
+    )
 }
 
 /// Shared entry point behind both the Git-only and the validated fs surface.
@@ -405,6 +470,21 @@ pub fn validate_existing_validated_with_topology(
     input: &str,
 ) -> Result<ManagedPath, Value> {
     validate_existing_with_roots(&validated_roots_from(topology), input)
+}
+
+/// See [`validate_existing_validated`]. Reuses an already-derived routing
+/// topology while keeping target-scoped worktree parity from `snapshot`.
+pub fn validate_existing_validated_with_snapshot_and_topology(
+    snapshot: &Value,
+    topology: &ProjectTopology,
+    input: &str,
+) -> Result<ManagedPath, Value> {
+    validate_existing_scoped(
+        snapshot,
+        input,
+        &validated_roots_from(topology),
+        default_worktrees_root().as_deref(),
+    )
 }
 
 /// Validate that `input` is exactly one root on the unified validated-root
@@ -876,6 +956,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn tcc_delegated_documents_root_is_proven_by_metadata_and_still_fails_closed() {
+        let _env_guard = crate::test_env::lock();
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set on this host"));
         // Never touch user data: the directory deliberately does not exist, so
         // this exercises exactly the runtime's TCC-delegated case (the
@@ -1115,6 +1196,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn real_firmlink_home_ancestors_are_rejected() {
+        let _env_guard = crate::test_env::lock();
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set on this host"));
         let Some(name) = home.file_name() else {
             return;
@@ -1149,6 +1231,7 @@ mod tests {
 
     #[test]
     fn home_and_its_ancestors_are_never_operational_roots() {
+        let _env_guard = crate::test_env::lock();
         let home = PathBuf::from(
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1175,6 +1258,7 @@ mod tests {
     #[test]
     fn symlink_to_home_is_not_an_operational_root() {
         use std::os::unix::fs::symlink;
+        let _env_guard = crate::test_env::lock();
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set on this host"));
         let parent = plain_parent("symlink-home", &[]);
         let link = parent.join("innocent");
@@ -1592,5 +1676,63 @@ mod tests {
 
         fs::remove_dir_all(outside).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unauthorized_single_host_validated_roots_exclude_protected_and_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(val) => std::env::set_var("HOME", val),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let parent = plain_parent("single-host-symlink", &["ordinary"]);
+        let home = parent.join("home");
+        let docs_dir = home.join("Documents/protected-op");
+        let ordinary_dir = parent.join("ordinary");
+        let link_dir = parent.join("link-to-protected");
+        fs::create_dir_all(&docs_dir).unwrap();
+        symlink(&docs_dir, &link_dir).unwrap();
+
+        let _home_restore = HomeRestore(std::env::var_os("HOME"));
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+
+        let snap = json!({
+            "workspaces": [{"workspace_id": "w1", "name": "main"}],
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": docs_dir.to_string_lossy()},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "cwd": link_dir.to_string_lossy()},
+                {"pane_id": "w1:p3", "workspace_id": "w1", "cwd": ordinary_dir.to_string_lossy()},
+            ],
+            "agents": []
+        });
+        let topology = projects::derive_routing(&snap);
+        let roots = validated_roots_from(&topology);
+        assert!(!roots.contains(&docs_dir));
+        assert!(!roots.contains(&link_dir));
+        assert!(roots.contains(&ordinary_dir));
+
+        {
+            let _parked = crate::macos_permissions::TestParkedProbeSlotGuard::enter();
+            let parked_roots = validated_roots_from(&topology);
+            assert!(!parked_roots.contains(&docs_dir));
+            assert!(!parked_roots.contains(&link_dir));
+            assert!(!parked_roots.contains(&ordinary_dir));
+        }
+
+        fs::remove_dir_all(parent).unwrap();
     }
 }
