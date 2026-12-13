@@ -20,7 +20,7 @@ use crate::single_host::TccAuthorizationState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Stable error code returned for protected-root filesystem requests when
@@ -106,6 +106,20 @@ impl RuntimeCodeIdentity {
     pub(crate) fn unverifiable() -> Self {
         Self {
             mode: "unverifiable".to_owned(),
+            identifier: None,
+            team: None,
+            cdhash: None,
+            designated_requirement: None,
+        }
+    }
+
+    /// Identity a `codesign` probe produced no usable signature for. Reported when the
+    /// probe fails and, without any probe at all, when the signing target cannot be
+    /// resolved. Consumers treat it as unverifiable ([`is_unverifiable_mode`]).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn unsigned_or_unverifiable() -> Self {
+        Self {
+            mode: "unsigned-or-unverifiable".to_owned(),
             identifier: None,
             team: None,
             cdhash: None,
@@ -491,13 +505,7 @@ fn inspect_runtime_code_identity_macos(path: &Path) -> RuntimeCodeIdentity {
     let out_bytes = out_reader.join().unwrap_or_default();
     let err_bytes = err_reader.join().unwrap_or_default();
     if !matches!(status, Ok(Some(exit)) if exit.success()) {
-        return RuntimeCodeIdentity {
-            mode: "unsigned-or-unverifiable".to_owned(),
-            identifier: None,
-            team: None,
-            cdhash: None,
-            designated_requirement: None,
-        };
+        return RuntimeCodeIdentity::unsigned_or_unverifiable();
     }
     let mut identity = parse_codesign_output(
         &String::from_utf8_lossy(&out_bytes),
@@ -523,6 +531,52 @@ fn inspect_runtime_code_identity_macos(path: &Path) -> RuntimeCodeIdentity {
 /// Prefers `<config_dir>/runtime/current/herdr-mcp` when present.
 pub(crate) fn active_runtime_binary_path(config_dir: &Path) -> PathBuf {
     config_dir.join("runtime/current/herdr-mcp")
+}
+
+/// Resolve the TCC signing target at construction time, plus any identity that is
+/// already known at construction.
+///
+/// `runtime/current` is a mutable pointer that update/recovery can switch while this
+/// host process runs, so identity is resolved later, on first use, only when `resolve`
+/// proved the target is a concrete generation (canonicalization removes every symlink
+/// component). A concrete generation path is immutable for this host process.
+///
+/// When resolution fails the target may still be that mutable pointer, and the
+/// constructor runs before the bridge precheck that can refuse this process. Identity
+/// is then neither inspected here (that would fork `codesign` and populate the child
+/// process registry before the precheck) nor deferred (a later inspection would follow
+/// the pointer and bind this host to another generation): it is reported as
+/// [`RuntimeCodeIdentity::unsigned_or_unverifiable`] (identity comparison treats it as
+/// unknown, so update gates fail closed; the FDA probe itself still runs), and the
+/// unresolved path is kept for reporting only.
+fn resolve_host_identity_target(
+    is_macos: bool,
+    candidate: Option<PathBuf>,
+    resolve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+) -> (Option<PathBuf>, Option<RuntimeCodeIdentity>) {
+    let Some(path) = candidate else {
+        return (None, None);
+    };
+    match resolve(&path) {
+        Ok(resolved) => {
+            // Non-macOS TCC never forks a probe and reports a constant `not-applicable`
+            // identity, so resolving it here keeps `code_identity` non-null.
+            let eager = if is_macos {
+                None
+            } else {
+                Some(inspect_runtime_code_identity(&resolved))
+            };
+            (Some(resolved), eager)
+        }
+        Err(_) => {
+            let identity = if is_macos {
+                RuntimeCodeIdentity::unsigned_or_unverifiable()
+            } else {
+                inspect_runtime_code_identity(&path)
+            };
+            (Some(path), Some(identity))
+        }
+    }
 }
 
 /// Path to the persisted runtime TCC authorization receipt.
@@ -1665,7 +1719,7 @@ pub(crate) struct HostTccController {
     bundle_id: String,
     host_pid: u32,
     host_boot_id: String,
-    current_identity: Option<RuntimeCodeIdentity>,
+    current_identity: OnceLock<Option<RuntimeCodeIdentity>>,
     ttl_ms: u64,
     probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
     now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -1687,16 +1741,36 @@ impl std::fmt::Debug for HostTccController {
 
 impl HostTccController {
     pub(crate) fn new_for_host(paths: &crate::paths::RuntimePaths, host_generation: &str) -> Self {
+        Self::new_for_host_with_resolver(paths, host_generation, |path| std::fs::canonicalize(path))
+    }
+
+    /// [`Self::new_for_host`] with an injectable path resolver, so tests can drive the
+    /// resolution-failure branch that reports an unverifiable identity.
+    fn new_for_host_with_resolver(
+        paths: &crate::paths::RuntimePaths,
+        host_generation: &str,
+        resolve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    ) -> Self {
         let is_macos = cfg!(target_os = "macos");
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let bundle_path = home.as_deref().map(managed_host_bundle_path);
         let active_bin = active_runtime_binary_path(&paths.config_dir);
-        let target_path = if active_bin.is_file() {
+        let candidate = if active_bin.is_file() {
             Some(active_bin)
         } else {
             std::env::current_exe().ok()
         };
-        let current_identity = target_path.as_deref().map(inspect_runtime_code_identity);
+        // Pin the signing target to the concrete generation now, without spawning
+        // anything: `runtime/current` is a mutable pointer that update/recovery can
+        // switch while this host is running, and the lazily inspected identity must
+        // stay bound to the generation this host process actually runs. If pinning
+        // fails the identity is unverifiable instead, so nothing at construction (or
+        // later) can inspect that mutable pointer, bind to another generation, or fork
+        // `codesign` before the bridge precheck has run. Non-macOS reports the eager
+        // constant `not-applicable` identity rather than `null`.
+        let (target_path, eager_identity) =
+            resolve_host_identity_target(is_macos, candidate, resolve);
+        let lazy_identity = is_macos && target_path.is_some() && eager_identity.is_none();
         let host_pid = std::process::id();
         let host_boot_id = format!("{host_generation}-pid-{host_pid}-{}", unix_now_ms());
         let probe_home = home.clone();
@@ -1714,7 +1788,7 @@ impl HostTccController {
                 BoundedProbeOutcome::NotApplicable
             }
         });
-        Self::with_injected(
+        let mut controller = Self::with_injected(
             is_macos,
             paths.config_dir.clone(),
             target_path,
@@ -1722,11 +1796,17 @@ impl HostTccController {
             crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
             host_pid,
             host_boot_id,
-            current_identity,
+            eager_identity,
             HOST_TCC_PROBE_TTL_MS,
             probe_fn,
             Arc::new(unix_now_ms),
-        )
+        );
+        // Only a proven pinned target resolves identity lazily, so only then may the
+        // cell be cleared for a first-use inspection of that pinned path.
+        if lazy_identity {
+            controller.current_identity = OnceLock::new();
+        }
+        controller
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1780,6 +1860,8 @@ impl HostTccController {
                 Some(TCC_GRANT_NEXT_STEP.to_owned()),
             )
         };
+        let identity_cell = OnceLock::new();
+        let _ = identity_cell.set(current_identity.clone());
         Self {
             is_macos,
             config_dir,
@@ -1788,7 +1870,7 @@ impl HostTccController {
             bundle_id,
             host_pid,
             host_boot_id,
-            current_identity,
+            current_identity: identity_cell,
             ttl_ms,
             probe_fn,
             now_fn,
@@ -1800,6 +1882,16 @@ impl HostTccController {
                 pending_grant: false,
             }),
         }
+    }
+
+    fn current_identity(&self) -> Option<&RuntimeCodeIdentity> {
+        self.current_identity
+            .get_or_init(|| {
+                self.target_path
+                    .as_deref()
+                    .map(inspect_runtime_code_identity)
+            })
+            .as_ref()
     }
 
     fn make_snapshot(
@@ -1826,7 +1918,7 @@ impl HostTccController {
             self.is_macos.then(|| self.bundle_id.clone()),
             Some(self.host_pid),
             Some(self.host_boot_id.clone()),
-            self.current_identity.clone(),
+            self.current_identity().cloned(),
             probe,
             probed_at_ms,
             reason,
@@ -1900,8 +1992,7 @@ impl HostTccController {
         };
 
         let mut persisted_lost = false;
-        if let (Some(record), Some(current)) = (persisted.as_ref(), self.current_identity.as_ref())
-        {
+        if let (Some(record), Some(current)) = (persisted.as_ref(), self.current_identity()) {
             match compare_identities(&record.code_identity, current) {
                 IdentityTransition::AuthorizationLost
                     if current.identifier.as_deref()
@@ -2130,7 +2221,7 @@ impl HostTccController {
     }
 
     fn persist_best_effort(&self, snapshot: &RuntimeTccAuthSnapshot, now_ms: u64) {
-        let Some(identity) = self.current_identity.as_ref() else {
+        let Some(identity) = self.current_identity() else {
             return;
         };
         let record = PersistedRuntimeTccAuth {
@@ -3815,5 +3906,219 @@ mod tests {
             ),
             TccUpdateGateDecision::Pause(_)
         ));
+    }
+
+    #[test]
+    fn host_tcc_controller_new_for_host_does_not_spawn_child_or_write_registry() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc-lazy-init");
+        let config_dir = root.join("config");
+        let active_bin = active_runtime_binary_path(&config_dir);
+        fs::create_dir_all(active_bin.parent().unwrap()).unwrap();
+        fs::write(&active_bin, b"dummy-binary").unwrap();
+
+        let _cfg_guard = EnvVarRestore::set("HERDR_MCP_CONFIG_DIR", config_dir.as_os_str());
+        let _reg_guard = EnvVarRestore::set("HERDR_MCP_CHILD_REGISTRY", std::ffi::OsStr::new("1"));
+
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let controller = HostTccController::new_for_host(&paths, "rust-test-lazy");
+
+        assert!(!config_dir.join("child-process-registry.json").exists());
+        assert!(!config_dir.join("tcc-runtime-auth.json").exists());
+        if cfg!(target_os = "macos") {
+            assert!(controller.snapshot().code_identity.is_none());
+        } else {
+            assert_eq!(
+                controller
+                    .snapshot()
+                    .code_identity
+                    .as_ref()
+                    .map(|identity| identity.mode.as_str()),
+                Some("not-applicable")
+            );
+        }
+        assert!(!controller.snapshot().ready);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The host identity must bind to the concrete generation binary that was active
+    /// at construction, never to the mutable `runtime/current` pointer: recovery can
+    /// switch that pointer to a new generation before the lazy inspection runs.
+    #[cfg(unix)]
+    #[test]
+    fn user_tcc_host_identity_binds_pinned_generation_path_not_mutable_pointer() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc-pinned-generation");
+        let config_dir = root.join("config");
+        // Redirect the config dir before any identity inspection: a codesign probe
+        // registers an owned child, which must never reach the real config dir.
+        let _cfg_guard = EnvVarRestore::set("HERDR_MCP_CONFIG_DIR", config_dir.as_os_str());
+        let runtime_dir = config_dir.join("runtime");
+        let gen_a = runtime_dir.join("generations/rust-a/herdr-mcp");
+        let gen_b = runtime_dir.join("generations/rust-b/herdr-mcp");
+        fs::create_dir_all(gen_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(gen_b.parent().unwrap()).unwrap();
+        // macOS needs two fixtures whose inspected signing identities really differ.
+        #[cfg(target_os = "macos")]
+        {
+            fs::copy("/bin/ls", &gen_a).unwrap();
+            fs::copy("/bin/cat", &gen_b).unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::write(&gen_a, b"generation-a-binary").unwrap();
+            fs::write(&gen_b, b"generation-b-binary").unwrap();
+        }
+        let current = runtime_dir.join("current");
+        std::os::unix::fs::symlink(runtime_dir.join("generations/rust-a"), &current).unwrap();
+
+        #[cfg(target_os = "macos")]
+        let (expected_a, expected_b) = (
+            inspect_runtime_code_identity(&gen_a),
+            inspect_runtime_code_identity(&gen_b),
+        );
+        #[cfg(target_os = "macos")]
+        assert_ne!(
+            expected_a, expected_b,
+            "fixtures must carry distinguishable signing identities"
+        );
+
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let controller = HostTccController::new_for_host(&paths, "rust-test-pinned");
+
+        let pinned_a = fs::canonicalize(&gen_a).unwrap();
+        assert_eq!(controller.target_path.as_deref(), Some(pinned_a.as_path()));
+        assert_ne!(
+            controller.target_path,
+            Some(active_runtime_binary_path(&config_dir)),
+            "the signing target must not stay behind the mutable runtime/current pointer"
+        );
+
+        // Recovery/update switches the pointer to generation B before first use.
+        fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(runtime_dir.join("generations/rust-b"), &current).unwrap();
+        assert!(active_runtime_binary_path(&config_dir).is_file());
+
+        // Normal entrypoint: marking an interactive grant pending resolves identity once.
+        let snapshot = controller.mark_pending_verification();
+        assert_eq!(
+            snapshot.target_path.as_deref(),
+            Some(pinned_a.to_string_lossy().as_ref())
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                controller.current_identity().cloned(),
+                Some(expected_a.clone())
+            );
+            assert_eq!(snapshot.code_identity.as_ref(), Some(&expected_a));
+            let persisted = read_persisted_runtime_tcc_auth(&config_dir)
+                .unwrap()
+                .expect("first use must persist the authorization receipt");
+            assert_eq!(persisted.code_identity, expected_a);
+            assert_ne!(persisted.code_identity, expected_b);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Non-macOS resolves the constant not-applicable identity eagerly.
+            assert_eq!(
+                controller.snapshot().code_identity.as_ref(),
+                Some(&inspect_runtime_code_identity(&gen_a))
+            );
+            assert_eq!(
+                controller
+                    .snapshot()
+                    .code_identity
+                    .map(|identity| identity.mode),
+                Some("not-applicable".to_owned())
+            );
+            assert!(!config_dir.join("tcc-runtime-auth.json").exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// When the runtime binary cannot be resolved to a concrete generation (for
+    /// example a path that exceeds `PATH_MAX` once the generation segment is added),
+    /// `runtime/current/herdr-mcp` may still be the mutable pointer. The constructor
+    /// must then report the identity as unverifiable: inspecting it here would fork
+    /// `codesign` and populate the child-process registry before the bridge precheck can
+    /// refuse this process, and deferring it would follow the pointer after recovery
+    /// switched it to generation B and bind this host to B.
+    #[cfg(unix)]
+    #[test]
+    fn host_identity_is_unverifiable_when_generation_pinning_fails() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc-unpinned-generation");
+        let config_dir = root.join("config");
+        // Redirect the config dir and arm the child-process registry before anything
+        // runs, so a codesign probe would write into this directory instead of the real
+        // config dir and stay observable.
+        let _cfg_guard = EnvVarRestore::set("HERDR_MCP_CONFIG_DIR", config_dir.as_os_str());
+        let _reg_guard = EnvVarRestore::set("HERDR_MCP_CHILD_REGISTRY", std::ffi::OsStr::new("1"));
+        let runtime_dir = config_dir.join("runtime");
+        let gen_a = runtime_dir.join("generations/rust-a/herdr-mcp");
+        let gen_b = runtime_dir.join("generations/rust-b/herdr-mcp");
+        fs::create_dir_all(gen_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(gen_b.parent().unwrap()).unwrap();
+        // macOS needs two fixtures whose signing identities really differ, so a stray
+        // inspection shows up as a verifiable identity instead of the expected constant.
+        #[cfg(target_os = "macos")]
+        {
+            fs::copy("/bin/ls", &gen_a).unwrap();
+            fs::copy("/bin/cat", &gen_b).unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::write(&gen_a, b"generation-a-binary").unwrap();
+            fs::write(&gen_b, b"generation-b-binary").unwrap();
+        }
+        let current = runtime_dir.join("current");
+        std::os::unix::fs::symlink(runtime_dir.join("generations/rust-a"), &current).unwrap();
+
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let controller = HostTccController::new_for_host_with_resolver(
+            &paths,
+            "rust-test-unpinned",
+            |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::InvalidFilename)),
+        );
+
+        // Construction started no child process, so it registered none and acquired no
+        // registry lock.
+        assert!(!config_dir.join("child-process-registry.json").exists());
+        assert!(!config_dir.join("child-process-registry.lock").exists());
+        // The unresolvable target is kept as-is instead of being redirected or probed.
+        assert_eq!(
+            controller.target_path.as_deref(),
+            Some(active_runtime_binary_path(&config_dir).as_path())
+        );
+        let created = controller
+            .snapshot()
+            .code_identity
+            .clone()
+            .expect("an unresolvable target still reports an (unverifiable) identity");
+        #[cfg(target_os = "macos")]
+        assert_eq!(created, RuntimeCodeIdentity::unsigned_or_unverifiable());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(created.mode, "not-applicable");
+
+        // Recovery switches the mutable pointer to generation B before first use.
+        fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(runtime_dir.join("generations/rust-b"), &current).unwrap();
+
+        // First use must still report the same unverifiable identity and never inspect
+        // the switched pointer.
+        let snapshot = controller.mark_pending_verification();
+        assert_eq!(snapshot.code_identity.as_ref(), Some(&created));
+        assert_eq!(
+            controller.current_identity().cloned(),
+            Some(created.clone())
+        );
+        assert!(!config_dir.join("child-process-registry.json").exists());
+        assert!(!config_dir.join("child-process-registry.lock").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

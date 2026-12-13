@@ -756,10 +756,6 @@ where
     update_status(&host_status, |status| {
         status.tcc = Some(host_tcc.clone());
     });
-    let initial_tcc_probe = tokio::task::spawn_blocking({
-        let controller = host_tcc.clone();
-        move || controller.verify_now()
-    });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx_for_task = shutdown_tx.clone();
@@ -842,6 +838,11 @@ where
             }
         }
     }
+
+    let initial_tcc_probe = tokio::task::spawn_blocking({
+        let controller = host_tcc.clone();
+        move || controller.verify_now()
+    });
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut prepared =

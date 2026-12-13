@@ -1313,6 +1313,7 @@ fn legacy_owner_host_precheck_refuses_before_reaper_across_state_dir_and_precomm
     assert!(!config_empty.join("child-process-registry.json").exists());
     assert!(!config_empty.join("child-process-reap-last.json").exists());
     assert!(!separate_state.join("child-process-registry.json").exists());
+    assert!(!config_empty.join("tcc-runtime-auth.json").exists());
 }
 
 #[test]
