@@ -4198,6 +4198,65 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   const registrationInFlight = new Map();
+  const REGISTRATION_BACKGROUND_TIMEOUT_MS = 15000;
+  const REGISTRATION_REFRESH_WAIT_MS = 15000;
+  const browserRegistrationInstanceId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `reg_${Math.random().toString(36).slice(2)}_${Date.now()}`;
+
+  function waitBoundedRegistration(promise, timeoutMs, fallback = null) {
+    let timer = null;
+    let settled = false;
+    return {
+      promise: new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+          timer = null;
+          if (!settled) resolve(fallback);
+        }, timeoutMs);
+        promise.then(
+          (value) => {
+            settled = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            resolve(value);
+          },
+          (error) => {
+            settled = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            reject(error);
+          },
+        );
+      }),
+      didSettle: () => settled,
+    };
+  }
+
+  function clearLocalBrowserRegistrationState() {
+    registeredConvKey = null;
+    registeredBrowserSessionRef = null;
+    registeredBrowserGeneration = null;
+    registeredHerdrAppKeyword = null;
+    registeredConversationBound = false;
+  }
+
+  function isRegistrationStale(convKey, registrationAttempt) {
+    if (registrationAttempt !== browserRegistrationAttempt) return true;
+    if (ADAPTER.getConversationKey() !== convKey) {
+      if (registeredConvKey === convKey) {
+        registeredBrowserSessionRef = null;
+        registeredBrowserGeneration = null;
+        registeredHerdrAppKeyword = null;
+        registeredConversationBound = false;
+      }
+      return true;
+    }
+    return false;
+  }
   // Privacy-preserving registration diagnostics: finite states only, never IDs.
   let lastBrowserRegistrationStatus = "not_observed";
   let lastBrowserIdentityRelation = "not_observed";
@@ -4285,31 +4344,40 @@ function normalizeHerdrMentionAlias(value) {
   // tab, so the content script asks the background to drop it explicitly (the
   // same clear h2w_register performs when no authenticated identity is present).
   // Fire-and-forget: a refused registration never blocks on this.
-  function clearBrowserRegistrationScope() {
-    void sendBg({ type: "h2w_clear_scope" });
+  function clearBrowserRegistrationScope(registrationAttempt = null) {
+    const payload = {
+      type: "h2w_clear_scope",
+      registrationInstanceId: browserRegistrationInstanceId,
+    };
+    if (Number.isSafeInteger(registrationAttempt) && registrationAttempt > 0) {
+      payload.registrationAttempt = registrationAttempt;
+    }
+    void sendBg(payload);
   }
 
-  async function runConversationRegistration(reason, convKey, registrationAttempt) {
+  const REGISTRATION_CONFLICT_STATUSES = Object.freeze({
+    native_id_conflict_matching_email: "id_conflict_matching_email",
+    native_id_conflict_different_email: "id_conflict_different_email",
+    native_id_conflict_unverified_email: "id_conflict_unverified_email",
+    native_id_unconfirmed_namespace: "id_namespace_unconfirmed",
+    email_conflict: "email_conflict",
+  });
+
+  async function runConversationRegistration(reason, convKey, registrationAttempt, options = null) {
     // A provider with the richer account-observation hook records a display-only
     // platform-account label beside the native identity. Providers without it
     // keep the original single-hop identity read.
     const accountObservation = typeof ADAPTER.getAccountObservation === "function"
       ? await browserAccountObservation()
       : { nativeIdentity: await browserAccountNativeIdentity(), email: null };
+    if (isRegistrationStale(convKey, registrationAttempt)) return null;
     const accountNativeIdentity = accountObservation.nativeIdentity;
-    const conflictStatuses = {
-      native_id_conflict_matching_email: "id_conflict_matching_email",
-      native_id_conflict_different_email: "id_conflict_different_email",
-      native_id_conflict_unverified_email: "id_conflict_unverified_email",
-      native_id_unconfirmed_namespace: "id_namespace_unconfirmed",
-      email_conflict: "email_conflict",
-    };
     // A throttled bearer verification means the identity is unknown, not
     // conflicting: report the bounded rate-limit state instead.
     const throttledStatus = accountObservation?.bearerRelation === "bearer_rate_limited"
       ? "identity_rate_limited" : null;
     lastBrowserRegistrationStatus = accountNativeIdentity ? "identity_observed"
-      : conflictStatuses[accountObservation?.reason] || throttledStatus || "identity_unavailable";
+      : REGISTRATION_CONFLICT_STATUSES[accountObservation?.reason] || throttledStatus || "identity_unavailable";
     lastBrowserIdentityRelation = accountObservation?.idRelation || "not_observed";
     lastBrowserContactProof = accountObservation?.emailProof || "not_observed";
     lastBrowserBearerRelation = accountObservation?.bearerRelation || "not_observed";
@@ -4318,7 +4386,8 @@ function normalizeHerdrMentionAlias(value) {
     // identity is available. A fresh tab can have conflicting login endpoints
     // during an account switch; report only a bounded diagnostic state.
     if (ADAPTER.name === "chatgpt" && !accountNativeIdentity) {
-      clearBrowserRegistrationScope();
+      if (registeredConvKey === convKey) clearLocalBrowserRegistrationState();
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     let chatGptProjectRoute = false;
@@ -4378,6 +4447,7 @@ function normalizeHerdrMentionAlias(value) {
       }
       if ((!proof?.ok || typeof proof.userMessageId !== "string" || !proof.userMessageId.trim())
           && !proofArchived) {
+        if (typeof isRegistrationStale === "function" && isRegistrationStale(convKey, registrationAttempt)) return null;
         lastBrowserRegistrationStatus = "provider_readback_unavailable";
         if (registeredConvKey === convKey) {
           registeredConvKey = null;
@@ -4386,7 +4456,7 @@ function normalizeHerdrMentionAlias(value) {
           registeredHerdrAppKeyword = null;
           registeredConversationBound = false;
         }
-        clearBrowserRegistrationScope();
+        clearBrowserRegistrationScope(typeof registrationAttempt === "number" ? registrationAttempt : null);
         return null;
       }
     }
@@ -4394,6 +4464,7 @@ function normalizeHerdrMentionAlias(value) {
       && typeof ADAPTER.getLatestUserAppKeywords === "function"
       ? ADAPTER.getLatestUserAppKeywords(latestTurnForRole("user"))
       : [];
+    if (isRegistrationStale(convKey, registrationAttempt)) return null;
     // Async project discovery can outlive an account or project switch, so the
     // registration is fenced against the current page immediately before it is
     // published. A superseded attempt or route stays a silent no-op; a changed
@@ -4421,43 +4492,80 @@ function normalizeHerdrMentionAlias(value) {
     }
     if (currentAccount.nativeIdentity !== accountNativeIdentity) {
       lastBrowserRegistrationStatus = "account_changed";
-      clearBrowserRegistrationScope();
+      if (registeredConvKey === convKey) clearLocalBrowserRegistrationState();
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     if ((currentProject?.id || null) !== (browserCurrentProject?.id || null)) {
       lastBrowserRegistrationStatus = "project_changed";
-      clearBrowserRegistrationScope();
+      if (registeredConvKey === convKey) clearLocalBrowserRegistrationState();
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
-    const response = await sendBg({
-      type: "h2w_register",
-      convKey,
-      url: location.href,
-      site: ADAPTER.name,
-      accountNativeIdentity,
-      accountDisplayEmail: accountObservation.email,
-      browserProjects,
-      browserAppKeywords,
-      browserCurrentProjectId: browserCurrentProject?.id || null,
-      browserCurrentProjectName: browserCurrentProject?.name || null,
-      browserSessionReservationRef,
-    });
+    const bgTimeoutMs = Number(options?.backgroundTimeoutMs) > 0
+      ? Number(options.backgroundTimeoutMs)
+      : REGISTRATION_BACKGROUND_TIMEOUT_MS;
+    const { promise: bgResponsePromise } = waitBoundedRegistration(
+      (async () => {
+        const response = await sendBg({
+          type: "h2w_register",
+          convKey,
+          url: location.href,
+          site: ADAPTER.name,
+          accountNativeIdentity,
+          accountDisplayEmail: accountObservation.email,
+          browserProjects,
+          browserAppKeywords,
+          browserCurrentProjectId: browserCurrentProject?.id || null,
+          browserCurrentProjectName: browserCurrentProject?.name || null,
+          browserSessionReservationRef,
+          registrationInstanceId: browserRegistrationInstanceId,
+          registrationAttempt,
+        });
+        return response;
+      })(),
+      bgTimeoutMs,
+      null,
+    );
+    const response = await bgResponsePromise;
+    if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
+      if (registeredConvKey === convKey) {
+        if (ADAPTER.getConversationKey() !== convKey) {
+          registeredBrowserSessionRef = null;
+          registeredBrowserGeneration = null;
+          registeredHerdrAppKeyword = null;
+          registeredConversationBound = false;
+        }
+      }
+      return null;
+    }
+    if (response?.stale === true) return null;
+    if (response !== null) {
+      const postAccount = await browserAccountObservation();
+      const postProject = typeof ADAPTER.getProjectIdentity === "function"
+        ? ADAPTER.getProjectIdentity()
+        : (ADAPTER.name === "chatgpt" && !chatGptProjectRoute
+          ? currentChatGptProjectFromCatalog(browserProjects)
+          : browserCurrentProject);
+      if (isRegistrationStale(convKey, registrationAttempt)) return null;
+      if (postAccount.nativeIdentity !== accountNativeIdentity) {
+        lastBrowserRegistrationStatus = "account_changed";
+        if (registeredConvKey === convKey) clearLocalBrowserRegistrationState();
+        clearBrowserRegistrationScope(registrationAttempt);
+        return null;
+      }
+      if ((postProject?.id || null) !== (browserCurrentProject?.id || null)) {
+        lastBrowserRegistrationStatus = "project_changed";
+        if (registeredConvKey === convKey) clearLocalBrowserRegistrationState();
+        clearBrowserRegistrationScope(registrationAttempt);
+        return null;
+      }
+    }
     lastBrowserRegistrationStatus = response === null ? "background_unavailable"
       : Number.isSafeInteger(response?.browser_generation) && response.browser_generation > 0
         && typeof response?.browser_account_ref === "string" && response.browser_account_ref
         ? "registry_observed" : "registry_unobserved";
     if (response !== null) {
-      if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
-        if (registeredConvKey === convKey) {
-          if (ADAPTER.getConversationKey() !== convKey) {
-            registeredBrowserSessionRef = null;
-            registeredBrowserGeneration = null;
-            registeredHerdrAppKeyword = null;
-            registeredConversationBound = false;
-          }
-        }
-        return null;
-      }
       const changed = registeredConvKey !== null && registeredConvKey !== convKey;
       registeredConvKey = convKey;
       registeredBrowserSessionRef = typeof response?.browser_session_ref === "string"
@@ -4543,11 +4651,23 @@ function normalizeHerdrMentionAlias(value) {
           // chained run belongs to the conversation that requested it: if
           // the route moved on while the current run was in flight, skip
           // the refresh instead of registering a redundant new key.
+          // Bound the wait so a hung registration cannot stall recovery forever.
           inFlight.refreshQueued = true;
-          const chainedRefresh = () => (ADAPTER.getConversationKey() === convKey
-            ? registerCurrentConversation(reason)
-            : null);
-          inFlight.refreshChain = inFlight.promise.then(chainedRefresh, chainedRefresh);
+          const refreshWaitMs = Number(options?.refreshWaitMs) > 0
+            ? Number(options.refreshWaitMs)
+            : REGISTRATION_REFRESH_WAIT_MS;
+          const wait = waitBoundedRegistration(inFlight.promise, refreshWaitMs, null);
+          const chainedRefresh = () => {
+            if (ADAPTER.getConversationKey() !== convKey) return null;
+            if (!wait.didSettle() && registrationInFlight.get(convKey) === inFlight) {
+              registrationInFlight.delete(convKey);
+            }
+            const nextOptions = options?.backgroundTimeoutMs
+              ? { backgroundTimeoutMs: options.backgroundTimeoutMs }
+              : null;
+            return registerCurrentConversation(reason, nextOptions);
+          };
+          inFlight.refreshChain = wait.promise.then(chainedRefresh, chainedRefresh);
         }
         return inFlight.refreshChain;
       }
@@ -4558,7 +4678,7 @@ function normalizeHerdrMentionAlias(value) {
     // route-drift fences in runConversationRegistration stay authoritative.
     const registrationAttempt = ++browserRegistrationAttempt;
     const entry = { attempt: registrationAttempt, promise: null, refreshQueued: false, refreshChain: null };
-    entry.promise = runConversationRegistration(reason, convKey, registrationAttempt);
+    entry.promise = runConversationRegistration(reason, convKey, registrationAttempt, options);
     registrationInFlight.set(convKey, entry);
     entry.promise.then(
       () => { if (registrationInFlight.get(convKey) === entry) registrationInFlight.delete(convKey); },

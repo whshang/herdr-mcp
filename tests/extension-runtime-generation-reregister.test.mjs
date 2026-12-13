@@ -6,14 +6,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { chatGptConversationInfo } from "../extension/continuity-core.js";
+import { conversationInfoFromSupportedUrl } from "../extension/binding-core.js";
 
 const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
 
-function sliceSource(startMarker, endMarker, what) {
-  const start = backgroundSource.indexOf(startMarker);
-  const end = backgroundSource.indexOf(endMarker, start);
+function sliceSource(startMarker, endMarker, what, source = backgroundSource) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
   assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
-  return backgroundSource.slice(start, end);
+  return source.slice(start, end);
 }
 
 function harness() {
@@ -355,4 +358,666 @@ test("user keeps exactly one push transport when a replacement aborts the loop s
     for (const transport of streams.live()) transport.close();
     await flush();
   }
+});
+
+function createVirtualClock() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => now,
+    setTimeout(fn, delay = 0, ...args) {
+      const id = nextId;
+      nextId += 1;
+      timers.set(id, { at: now + Math.max(0, Number(delay) || 0), fn, args });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    pendingCount() {
+      return timers.size;
+    },
+    async advance(ms) {
+      const target = now + Math.max(0, Number(ms) || 0);
+      while (true) {
+        let next = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.at <= target && (!next || entry.at < next.entry.at)) {
+            next = { id, entry };
+          }
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        now = next.entry.at;
+        next.entry.fn(...next.entry.args);
+        await flush(20);
+      }
+      now = target;
+    },
+  };
+}
+
+function crossRegistrationHarness({
+  site = "claude",
+  convKey = "https://claude.ai/chat/11111111-1111-1111-1111-111111111111",
+  tabId = 101,
+  tabs = null,
+  initialAccount = "acct-a",
+  initialRegisteredEndpoint = false,
+  tabMessageOverride = null,
+  registryHandler = null,
+} = {}) {
+  const clock = createVirtualClock();
+  const registrySource = sliceSource(
+    "const UUID_RE =",
+    "\nconst RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS =",
+    "PROVIDER_REGISTRY",
+  );
+  const urlAndTabInfoSource = sliceSource(
+    "function browserConversationInfoFromSupportedUrl(",
+    "\n// ---- ChatGPT MAIN-world",
+    "URL parsers and conversationInfoForTab",
+  );
+  const browserConvSource = sliceSource(
+    "function browserConversationInfo(",
+    "\nasync function getBrowserObservationGeneration(",
+    "browserConversationInfo",
+  );
+  const observeSource = sliceSource(
+    "function browserProviderCapabilities(",
+    "\nfunction validBrowserProfileSeed(",
+    "observeBrowserConversation",
+  );
+  const recoverySource = sliceSource(
+    "async function recoverOpenChatGptBrowserRegistry()",
+    "\n// ---- #632 browser endpoint runtime reconciliation",
+    "recoverOpenChatGptBrowserRegistry",
+  );
+  const reconciliationSource = sliceSource(
+    "// ---- #632 browser endpoint runtime reconciliation (begin) ----",
+    "// ---- #632 browser endpoint runtime reconciliation (end) ----",
+    "browser endpoint runtime reconciliation",
+  );
+  const registerOnceSource = sliceSource(
+    "async function registerLocalBrowserEndpointOnce()",
+    "\n/** Post one finalized turn",
+    "single registration attempt",
+  );
+  const clearScopeSource = sliceSource(
+    '  if (msg?.type === "h2w_clear_scope") {',
+    '\n  if (msg?.type === "h2w_extension_owner_status") {',
+    "h2w_clear_scope",
+  );
+  const registerMsgSource = sliceSource(
+    '  if (msg?.type === "h2w_register") {',
+    '\n  if (msg?.type === "h2w_type_trusted_mention") {',
+    "h2w_register",
+  );
+  const wakeRegistrationSource = sliceSource(
+    "  async function currentAdapterProjectIdentity(convKey)",
+    "\n  function startConversationRouteWatch()",
+    "wake registration helpers",
+    wakeSource,
+  );
+  const wakeGetConvKeySource = sliceSource(
+    '      if (msg?.type === "h2w_get_convkey") {',
+    '\n      if (msg?.type === "h2w_snapshot_turn") {',
+    "wake h2w_get_convkey handler",
+    wakeSource,
+  );
+
+  const openTabs = tabs || [{ id: tabId, url: convKey }];
+  const calls = {
+    endpointRegisters: [],
+    registryOps: [],
+    tabProbes: [],
+    bgMessages: [],
+    recoveries: [],
+  };
+  let endpointGate = null;
+  let seq = 0;
+
+  const defaultRegistryHandler = async (body) => {
+    seq += 1;
+    if (body.operation === "provider.observe") return { ok: true };
+    if (body.operation === "resource.observe") {
+      return {
+        ok: true,
+        resource: {
+          resource_ref: `br_${body.kind}_${body.native_identity}_${seq}`,
+        },
+        pending_dispatch: null,
+      };
+    }
+    return { ok: true };
+  };
+
+  const tabListeners = new Map();
+  let bgDispatch = null;
+
+  const chrome = {
+    tabs: {
+      async query() {
+        return openTabs;
+      },
+      async get(id) {
+        return openTabs.find((entry) => entry.id === id) || null;
+      },
+      async sendMessage(id, msg) {
+        calls.tabProbes.push({ tabId: id, msg });
+        if (tabMessageOverride) {
+          const override = await tabMessageOverride(id, msg);
+          if (override !== undefined) return override;
+        }
+        const listener = tabListeners.get(id);
+        if (!listener) throw new Error("Receiving end does not exist");
+        return await listener(msg);
+      },
+    },
+  };
+
+  const bg = new Function(
+    "calls",
+    "chrome",
+    "chatGptConversationInfo",
+    "conversationInfoFromSupportedUrl",
+    "setTimeout",
+    "clearTimeout",
+    "getEndpointGate",
+    "handleRegistryPost",
+    "initialEndpoint",
+    `
+    let browserEndpoint = initialEndpoint;
+    let pushStream = null;
+    let nextEndpointRef = 0;
+    const configReady = Promise.resolve();
+    const STATE_FETCH_MS = 1000;
+    const H2W_SCRIPT_VERSION = "test";
+    const TAB_RECOVERY_COOLDOWN_MS = 30000;
+    const tabRecoveryAttemptAt = new Map();
+    const browserSessionTargets = new Map();
+    const browserTabScopes = new Map();
+    const experimentalSiteEnabled = () => false;
+    const hasHostPermission = async () => true;
+    const loadBindings = async () => ({});
+    const saveBindings = async () => {};
+    const bindingsForPageInfo = () => [];
+    const migrateChatGptRootBindingState = async () => ({ migrated: false });
+    const migrateZaiRootConversationState = async () => ({ migrated: false });
+    const formatPlatformAccountDisplay = (_site, email) => email || null;
+    const observedAppKeywords = () => [];
+    const noteAutoBindWatch = async () => null;
+    const autoBindWatchedSession = async () => null;
+    const forgetAutoBindWatch = async () => {};
+    const adoptProjectConversationTarget = async () => {};
+    const isProjectScopedBinding = () => false;
+    const protectBoundTab = async () => null;
+    const ensurePushStream = () => {};
+    const bindingView = (b) => b;
+    const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+    const normalizeAppKeyword = (k) => k || null;
+    const bindingKeyForConversationInfo = (p, c) => p?.convKey || c || null;
+    const replayHeldSourceTurn = async () => {};
+    const stopPushStream = () => { pushStream = null; };
+    const callLog = () => {};
+    const sleep = async () => {};
+    const waitForTabComplete = async () => {};
+    const missingReceiverError = () => false;
+    const browserRegistryUrl = () => "http://local/extension/browser/registry";
+    const getOrCreateBrowserProfileSeed = async () => "0".repeat(64);
+    const getBrowserObservationGeneration = async () => 1;
+    const postBrowserRegistry = async (body) => {
+      calls.registryOps.push(body);
+      return await handleRegistryPost(body);
+    };
+    const localHerdrFetch = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.endpointRegisters.push(body.operation);
+      const gate = getEndpointGate();
+      if (gate) await gate;
+      nextEndpointRef += 1;
+      const endpoint = {
+        endpoint_ref: "bep_" + String(nextEndpointRef).padStart(64, "0"),
+        consent_revision: 0,
+      };
+      return { ok: true, status: 200, json: async () => ({ ok: true, endpoint }) };
+    };
+    ${registrySource}
+    ${urlAndTabInfoSource}
+    ${browserConvSource}
+    ${observeSource}
+    ${recoverySource}
+    const _origRecover = recoverOpenChatGptBrowserRegistry;
+    recoverOpenChatGptBrowserRegistry = (...args) => {
+      const p = _origRecover(...args);
+      calls.recoveries.push(p);
+      return p;
+    };
+    ${reconciliationSource}
+    ${registerOnceSource}
+    async function dispatchBg(msg, sender) {
+      return await new Promise((sendResponse) => {
+        ${clearScopeSource}
+        ${registerMsgSource}
+        sendResponse({ ok: false, error: "unhandled" });
+      });
+    }
+    return {
+      dispatchBg,
+      registerEndpoint: registerLocalBrowserEndpoint,
+      recoverTabs: recoverOpenChatGptBrowserRegistry,
+      browserTabScopes,
+      browserSessionTargets,
+      get endpoint() { return browserEndpoint; },
+    };
+    `,
+  )(
+    calls,
+    chrome,
+    chatGptConversationInfo,
+    conversationInfoFromSupportedUrl,
+    clock.setTimeout,
+    clock.clearTimeout,
+    () => endpointGate,
+    (body) => (registryHandler ? registryHandler(body, defaultRegistryHandler) : defaultRegistryHandler(body)),
+    initialRegisteredEndpoint
+      ? { endpoint_ref: "bep_" + "0".repeat(64), consent_revision: 0 }
+      : null,
+  );
+  bgDispatch = bg.dispatchBg;
+
+  function mountTab(id = tabId, initialKey = convKey, tabSite = site, account = initialAccount) {
+    let currentKey = initialKey;
+    let currentAccount = account;
+    const contentApi = new Function(
+      "setTimeout",
+      "clearTimeout",
+      "sendBg",
+      "getKey",
+      "getAccount",
+      `
+      let registeredConvKey = null;
+      let registeredBrowserSessionRef = null;
+      let registeredBrowserGeneration = null;
+      let registeredHerdrAppKeyword = null;
+      let registeredConversationBound = false;
+      let browserRegistrationAttempt = 0;
+      const ADAPTER = {
+        name: ${JSON.stringify(tabSite)},
+        getConversationKey: () => getKey(),
+        resolveProjectIdentity: async () => null,
+        getAccountNativeIdentity: async () => getAccount(),
+      };
+      const location = { get href() { return getKey(); } };
+      const runtimeAlive = () => true;
+      const browserAccountNativeIdentity = async () => {
+        try {
+          const value = await ADAPTER.getAccountNativeIdentity();
+          return typeof value === "string" && value.trim() ? value.trim() : null;
+        } catch (_) {
+          return null;
+        }
+      };
+      const chatGptProjectCatalogCache = { accountNativeIdentity: null, fetchedAt: 0, projects: [] };
+      const chatGptProjectCatalog = async () => [];
+      const currentChatGptProjectFromCatalog = () => null;
+      const chatGptConversationId = () => null;
+      const fetchChatGptConversationSnapshot = async () => ({ ok: false });
+      const fetchChatGptConversation = async () => ({ ok: false });
+      const ensureConversationHealth = async () => {};
+      const refreshQueuedInsertStatus = () => {};
+      const backfillCurrentChatGptContinuity = () => {};
+      const restoreBrowserResultAssignment = () => {};
+      const acceptedDispatchAssignments = new Map();
+      const clearBrowserPendingDispatchRefresh = () => {};
+      const armBrowserPendingDispatchRefresh = () => {};
+      const observeBrowserResultSettlement = async () => {};
+      const CONTEXT_PRESSURE = false;
+      const loadContextPressure = async () => null;
+      const updateContextPressure = async () => null;
+      const paintPageHud = () => {};
+      let queuedInsertCount = 0;
+      let browserResultProbeState = null;
+      let conversationHealth = null;
+      let contextPressureRecord = null;
+      const removeQueuedInsertButton = () => {};
+      const latestTurnForRole = () => null;
+      const usesOperationalHud = () => false;
+      const refreshPageHud = () => {};
+      const BROWSER_SESSION_RESERVATION_STORAGE_KEY = "herdrBrowserSessionReservationV1";
+      ${wakeRegistrationSource}
+      async function onMessage(msg) {
+        return await new Promise((sendResponse) => {
+          ${wakeGetConvKeySource}
+          sendResponse(null);
+        });
+      }
+      return {
+        register: registerCurrentConversation,
+        onMessage,
+        state() {
+          return {
+            convKey: registeredConvKey,
+            sessionRef: registeredBrowserSessionRef,
+            generation: registeredBrowserGeneration,
+            bound: registeredConversationBound,
+          };
+        },
+        status: () => lastBrowserRegistrationStatus,
+      };
+      `,
+    )(
+      clock.setTimeout,
+      clock.clearTimeout,
+      async (msg) => {
+        calls.bgMessages.push({ tabId: id, msg });
+        return await bgDispatch(msg, { tab: { id, url: currentKey } });
+      },
+      () => currentKey,
+      () => currentAccount,
+    );
+    tabListeners.set(id, contentApi.onMessage);
+    return {
+      register: (reason, options) => contentApi.register(reason, options),
+      state: () => contentApi.state(),
+      status: () => contentApi.status(),
+      setRoute(value) { currentKey = value; },
+      setAccount(value) { currentAccount = value; },
+    };
+  }
+
+  return {
+    bg,
+    calls,
+    clock,
+    mountTab,
+    holdEndpointRegister() {
+      let release;
+      endpointGate = new Promise((resolve) => { release = resolve; });
+      return () => {
+        endpointGate = null;
+        release();
+      };
+    },
+  };
+}
+
+test("user completes cold-start registration without a circular wait | Given an unregistered browser endpoint and an open tab whose startup h2w_register overlaps endpoint.register | When endpoint.register succeeds and triggers open-tab h2w_get_convkey refreshObservation on the same tab | Then endpoint registration, startup registration, and tab recovery all settle without deadlocking", async () => {
+  for (const startupFirst of [true, false]) {
+    const convKey = "https://claude.ai/chat/11111111-1111-1111-1111-111111111111";
+    const harness = crossRegistrationHarness({ site: "claude", convKey, tabId: 101 });
+    const tab = harness.mountTab(101, convKey, "claude", "acct-cold-start");
+    const releaseEndpoint = harness.holdEndpointRegister();
+
+    const settled = { endpoint: false, startup: false, recovery: false };
+    let endpointPromise;
+    let startupPromise;
+
+    if (startupFirst) {
+      startupPromise = tab.register("startup").then((value) => { settled.startup = true; return value; });
+      await flush(30);
+      endpointPromise = harness.bg.registerEndpoint().then((value) => { settled.endpoint = true; return value; });
+    } else {
+      endpointPromise = harness.bg.registerEndpoint().then((value) => { settled.endpoint = true; return value; });
+      await flush(10);
+      startupPromise = tab.register("startup").then((value) => { settled.startup = true; return value; });
+    }
+
+    await flush(30);
+    assert.equal(settled.endpoint, false, "endpoint.register stays pending until native reply");
+    assert.equal(settled.startup, false, "startup registration awaits endpoint registration");
+
+    releaseEndpoint();
+    await flush(200);
+    const recoveryPromise = harness.calls.recoveries[0]
+      ? harness.calls.recoveries[0].then((value) => { settled.recovery = true; return value; })
+      : Promise.resolve().then(() => { settled.recovery = true; return { observed: 0 }; });
+    await flush(200);
+
+    assert.equal(settled.endpoint, true, `endpoint.register must not deadlock (startupFirst=${startupFirst})`);
+    assert.equal(settled.startup, true, `startup h2w_register must not deadlock (startupFirst=${startupFirst})`);
+    assert.equal(settled.recovery, true, `open-tab recovery must not deadlock (startupFirst=${startupFirst})`);
+
+    const [endpoint, startupResult, recoveryResult] = await Promise.all([
+      endpointPromise,
+      startupPromise,
+      recoveryPromise,
+    ]);
+    assert.ok(endpoint?.endpoint_ref);
+    assert.ok(startupResult?.browser_session_ref);
+    assert.deepEqual(recoveryResult, { observed: 1 });
+    assert.deepEqual(harness.calls.endpointRegisters, ["endpoint.register"]);
+    const scope = harness.bg.browserTabScopes.get(101);
+    assert.ok(scope?.accountRef, "background tab scope must retain the registered account");
+    const finalSessionRef = tab.state().sessionRef;
+    assert.ok(finalSessionRef, "content script must hold the settled sessionRef");
+    assert.equal(harness.bg.browserSessionTargets.get(finalSessionRef)?.tabId, 101);
+  }
+});
+
+test("user finishes open-tab recovery past a stalled tab | Given two open tabs where the first tab never answers h2w_get_convkey | When recoverOpenChatGptBrowserRegistry runs under a virtual clock | Then the first tab times out cleanly and the second tab is still observed", async () => {
+  const convKey2 = "https://claude.ai/chat/22222222-2222-2222-2222-222222222222";
+  const neverResolves = new Promise(() => {});
+  const harness = crossRegistrationHarness({
+    site: "claude",
+    tabs: [
+      { id: 201, url: "https://claude.ai/chat/11111111-1111-1111-1111-111111111111" },
+      { id: 202, url: convKey2 },
+    ],
+    initialRegisteredEndpoint: true,
+    tabMessageOverride: (id) => (id === 201 ? neverResolves : undefined),
+  });
+  harness.mountTab(202, convKey2, "claude", "acct-tab2");
+
+  let settled = false;
+  const recoveryPromise = harness.bg.recoverTabs().then((value) => {
+    settled = true;
+    return value;
+  });
+  await flush(30);
+  assert.equal(settled, false, "recovery is bounded-waiting on stalled tab 201");
+  assert.deepEqual(harness.calls.tabProbes.map((entry) => entry.tabId), [201]);
+
+  await harness.clock.advance(10000);
+  await flush(60);
+
+  assert.equal(settled, true, "virtual clock timeout must unblock open-tab recovery");
+  assert.deepEqual(await recoveryPromise, { observed: 1 });
+  assert.deepEqual(harness.calls.tabProbes.map((entry) => entry.tabId), [201, 202]);
+});
+
+test("user keeps background tab caches clean across late A-B-A registration replies | Given one tab whose earlier h2w_register observations stall while the same URL switches accounts A to B, A to B to A, or clears scope | When earlier observations resolve out of order | Then stale replies are rejected and neither browserTabScopes nor browserSessionTargets is polluted", async () => {
+  const convKey = "https://claude.ai/chat/33333333-3333-3333-3333-333333333333";
+  const pendingGates = [];
+  let gen = 0;
+
+  const harness = crossRegistrationHarness({
+    site: "claude",
+    convKey,
+    tabId: 101,
+    initialRegisteredEndpoint: true,
+    registryHandler: async (body, defaultHandler) => {
+      if (body.operation === "resource.observe" && body.kind === "session") {
+        const currentGate = pendingGates.shift();
+        if (currentGate) {
+          const payload = await currentGate.promise;
+          return payload;
+        }
+        gen += 1;
+        return {
+          ok: true,
+          resource: { resource_ref: `br_sess_${body.native_identity}_${gen}` },
+          pending_dispatch: null,
+        };
+      }
+      if (body.operation === "resource.observe" && body.kind === "account") {
+        return {
+          ok: true,
+          resource: { resource_ref: `br_acct_${body.native_identity}` },
+        };
+      }
+      return defaultHandler(body);
+    },
+  });
+
+  const enqueueSessionGate = () => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    pendingGates.push({ promise, resolve });
+    return resolve;
+  };
+
+  // Sub-case 1: A -> B on the same URL (A stalls on session observe, B completes, A resolves late).
+  const releaseSessionA = enqueueSessionGate();
+  const reqA = harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-a",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 1,
+  }, { tab: { id: 101, url: convKey } });
+  await flush(30);
+
+  const respB = await harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-b",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 2,
+  }, { tab: { id: 101, url: convKey } });
+  assert.equal(respB.browser_account_ref, "br_acct_acct-b");
+  const sessionBRef = respB.browser_session_ref;
+  assert.ok(sessionBRef);
+
+  releaseSessionA({
+    ok: true,
+    resource: { resource_ref: "br_sess_stale_A" },
+    pending_dispatch: null,
+  });
+  const respA = await reqA;
+  assert.equal(respA.stale, true, "superseded A registration must be marked stale");
+  assert.equal(harness.bg.browserTabScopes.get(101)?.accountRef, "br_acct_acct-b");
+  assert.equal(harness.bg.browserSessionTargets.has("br_sess_stale_A"), false);
+  assert.equal(harness.bg.browserSessionTargets.get(sessionBRef)?.tabId, 101);
+
+  // Sub-case 2: A -> B -> A on the same URL; B and older A settle after newest A2.
+  const releaseA1 = enqueueSessionGate();
+  const reqA1 = harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-a",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 3,
+  }, { tab: { id: 101, url: convKey } });
+  await flush(30);
+
+  const releaseB2 = enqueueSessionGate();
+  const reqB2 = harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-b",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 4,
+  }, { tab: { id: 101, url: convKey } });
+  await flush(30);
+
+  const respA2 = await harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-a",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 5,
+  }, { tab: { id: 101, url: convKey } });
+  const sessionA2Ref = respA2.browser_session_ref;
+  assert.equal(respA2.browser_account_ref, "br_acct_acct-a");
+  assert.ok(sessionA2Ref);
+
+  // Also ensure an out-of-order older IPC attempt from the same instance is refused immediately.
+  const outOfOrderResp = await harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-b",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 2,
+  }, { tab: { id: 101, url: convKey } });
+  assert.equal(outOfOrderResp.stale, true);
+
+  releaseB2({
+    ok: true,
+    resource: { resource_ref: "br_sess_stale_B2" },
+    pending_dispatch: null,
+  });
+  releaseA1({
+    ok: true,
+    resource: { resource_ref: "br_sess_stale_A1" },
+    pending_dispatch: null,
+  });
+  const [resB2, resA1] = await Promise.all([reqB2, reqA1]);
+  assert.equal(resB2.stale, true);
+  assert.equal(resA1.stale, true);
+  assert.equal(harness.bg.browserTabScopes.get(101)?.accountRef, "br_acct_acct-a");
+  assert.deepEqual([...harness.bg.browserSessionTargets.keys()], [sessionA2Ref]);
+
+  // Sub-case 3: stalled registration followed by h2w_clear_scope leaves caches empty.
+  const releaseCleared = enqueueSessionGate();
+  const reqCleared = harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-a",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 6,
+  }, { tab: { id: 101, url: convKey } });
+  await flush(30);
+
+  const clearResp = await harness.bg.dispatchBg({
+    type: "h2w_clear_scope",
+    registrationInstanceId: "inst-1",
+    registrationAttempt: 7,
+  }, { tab: { id: 101, url: convKey } });
+  assert.equal(clearResp.cleared, true);
+  assert.equal(harness.bg.browserTabScopes.has(101), false);
+  assert.equal(harness.bg.browserSessionTargets.size, 0);
+
+  releaseCleared({
+    ok: true,
+    resource: { resource_ref: "br_sess_after_clear" },
+    pending_dispatch: null,
+  });
+  const resAfterClear = await reqCleared;
+  assert.equal(resAfterClear.stale, true);
+  assert.equal(harness.bg.browserTabScopes.has(101), false);
+  assert.equal(harness.bg.browserSessionTargets.size, 0);
+
+  // Sub-case 4: normal-path compatibility keeps exact response contract.
+  const normalResp = await harness.bg.dispatchBg({
+    type: "h2w_register",
+    site: "claude",
+    url: convKey,
+    convKey,
+    accountNativeIdentity: "acct-normal",
+  }, { tab: { id: 101, url: convKey } });
+  assert.equal(normalResp.bound, false);
+  assert.equal(normalResp.browser_account_ref, "br_acct_acct-normal");
+  assert.equal(normalResp.browser_generation, 1);
+  assert.equal(normalResp.browser_space_ref, null);
+  assert.equal(normalResp.herdr_app_keyword, null);
+  assert.equal(normalResp.browser_pending_dispatch, null);
+  assert.ok(normalResp.browser_session_ref);
+  assert.equal(harness.bg.browserTabScopes.get(101)?.accountRef, "br_acct_acct-normal");
+  assert.equal(harness.bg.browserSessionTargets.get(normalResp.browser_session_ref)?.tabId, 101);
 });

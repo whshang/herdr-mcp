@@ -81,7 +81,41 @@ async function flush(turns = 12) {
   for (let i = 0; i < turns; i += 1) await Promise.resolve();
 }
 
-function registrationHarness(initialConvKey = KEY_A, { site = "claude", projectSequence = null, accountObservation = null } = {}) {
+function createVirtualClock() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(fn, delay = 0, ...args) {
+      const id = nextId;
+      nextId += 1;
+      timers.set(id, { at: now + Math.max(0, Number(delay) || 0), fn, args });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    async advance(ms) {
+      const target = now + Math.max(0, Number(ms) || 0);
+      while (true) {
+        let next = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.at <= target && (!next || entry.at < next.entry.at)) {
+            next = { id, entry };
+          }
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        now = next.entry.at;
+        next.entry.fn(...next.entry.args);
+        await flush(20);
+      }
+      now = target;
+    },
+  };
+}
+
+function registrationHarness(initialConvKey = KEY_A, { site = "claude", projectSequence = null, accountObservation = null, clock = null } = {}) {
   const sends = [];
   let resolveAccount;
   let resolveCatalog;
@@ -93,11 +127,14 @@ function registrationHarness(initialConvKey = KEY_A, { site = "claude", projectS
     value: accountObservation,
     get() { return typeof this.value === "function" ? this.value() : this.value; },
   };
+  const activeClock = clock || { setTimeout, clearTimeout };
   const api = new Function(
     "accountBox",
     "catalogBox",
     "sends",
     "observationBox",
+    "setTimeout",
+    "clearTimeout",
     `
     let currentConvKey = ${JSON.stringify(initialConvKey)};
     let currentUrl = currentConvKey;
@@ -165,7 +202,7 @@ function registrationHarness(initialConvKey = KEY_A, { site = "claude", projectS
       },
     };
     `,
-  )(accountBox, catalogBox, sends, observationBox);
+  )(accountBox, catalogBox, sends, observationBox, activeClock.setTimeout, activeClock.clearTimeout);
   return {
     register: (reason, options) => api.register(reason, options),
     setRoute: (value) => api.setRoute(value),
@@ -598,4 +635,221 @@ test("user ships a version-consistent extension bundle | Given the manifest and 
   const contentVersion = wakeSource.match(/const H2W_CONTENT_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"/)[1];
   assert.equal(backgroundVersion, manifest.version);
   assert.equal(contentVersion, manifest.version);
+});
+
+test("user refuses a late same-URL registration reply after switching accounts | Given an in-flight h2w_register for account A on a conversation URL | When the page switches to account B before the reply returns | Then account A is not cached locally, status becomes account_changed, and h2w_clear_scope is sent", async () => {
+  const cases = [
+    { site: "claude", convKey: KEY_A },
+    { site: "chatgpt", convKey: "https://chatgpt.com/c/11111111-1111-1111-1111-111111111111" },
+    { site: "grok", convKey: "https://grok.com/c/11111111-1111-1111-1111-111111111111" },
+  ];
+  for (const { site, convKey } of cases) {
+    let activeAccount = "account-A";
+    const harness = registrationHarness(convKey, {
+      site,
+      accountObservation: () => ({ nativeIdentity: activeAccount, email: `${activeAccount}@example.com` }),
+    });
+    harness.releaseCatalog();
+
+    const registration = harness.register("startup");
+    await flush(30);
+    assert.equal(harness.sends.length, 1, `${site}: must send h2w_register`);
+    assert.equal(harness.sends[0].payload.type, "h2w_register");
+
+    activeAccount = "account-B";
+    harness.sends[0].resolve({
+      browser_session_ref: `br_${site}_a`,
+      browser_account_ref: `br_acct_${site}_a`,
+      browser_generation: 4,
+      bound: true,
+    });
+    const result = await registration;
+    assert.equal(result, null, `${site}: late A reply after switching to B must be refused`);
+    assert.equal(harness.state().sessionRef, null);
+    assert.equal(harness.state().generation, null);
+    assert.equal(harness.state().bound, false);
+    assert.equal(harness.status(), "account_changed");
+    assert.equal(harness.sends[1]?.payload?.type, "h2w_clear_scope");
+  }
+});
+
+test("user discards late A-B-A registration replies without polluting content state | Given registration A in flight while the tab moves A to B to A or a refresh supersedes a hung attempt | When the older A reply arrives last | Then content caches keep only the newest session and status", async () => {
+  // Sub-case 1: Route A -> B -> A where A1's h2w_register settles after A2.
+  {
+    const harness = registrationHarness(KEY_A);
+    harness.releaseAccount("account-A");
+    harness.releaseCatalog();
+
+    const a1Run = harness.register("startup");
+    await flush(30);
+    assert.equal(harness.sends.length, 1);
+    assert.equal(harness.sends[0].payload.convKey, KEY_A);
+
+    harness.setRoute(KEY_B);
+    const bRun = harness.register("poll");
+    await flush(30);
+    assert.equal(harness.sends.length, 2);
+    harness.sends[1].resolve({
+      browser_session_ref: "br_b",
+      browser_account_ref: "br_acct_b",
+      browser_generation: 2,
+      bound: true,
+    });
+    await bRun;
+    assert.equal(harness.state().sessionRef, "br_b");
+
+    harness.setRoute(KEY_A);
+    const a2Run = harness.register("poll");
+    await flush(30);
+    assert.equal(harness.sends.length, 3);
+    harness.sends[2].resolve({
+      browser_session_ref: "br_a_new",
+      browser_account_ref: "br_acct_a",
+      browser_generation: 3,
+      bound: true,
+    });
+    await a2Run;
+    assert.equal(harness.state().sessionRef, "br_a_new");
+    assert.equal(harness.state().generation, 3);
+    assert.equal(harness.status(), "registry_observed");
+
+    // Late A1 reply (both non-null and null) must not overwrite A2's caches or status.
+    harness.sends[0].resolve({
+      browser_session_ref: "br_a_old",
+      browser_account_ref: "br_acct_a_old",
+      browser_generation: 1,
+      bound: false,
+    });
+    assert.equal(await a1Run, null);
+    assert.deepEqual(harness.state(), {
+      convKey: KEY_A,
+      sessionRef: "br_a_new",
+      generation: 3,
+      bound: true,
+      attempt: 3,
+    });
+    assert.equal(harness.status(), "registry_observed");
+  }
+
+  // Sub-case 2: Same-URL A -> B -> A where hung A1 times out via virtual clock on refreshObservation.
+  {
+    const clock = createVirtualClock();
+    const harness = registrationHarness(KEY_A, { clock });
+    harness.releaseAccount("account-A");
+    harness.releaseCatalog();
+
+    const a1Run = harness.register("startup");
+    await flush(30);
+    assert.equal(harness.sends.length, 1);
+
+    // Refresh arrives while A1's background IPC is hung, then bounded wait expires.
+    const refreshRun = harness.register("identity-recovery", { refreshObservation: true });
+    await flush(20);
+    assert.equal(harness.sends.length, 1, "refresh waits boundedly for in-flight run first");
+
+    harness.changeAccount("account-B");
+    await clock.advance(15000);
+    await flush(40);
+    assert.equal(harness.sends.length, 2, "bounded wait expiry must allow B refresh to send h2w_register");
+    harness.sends[1].resolve({
+      browser_session_ref: "br_b_same_url",
+      browser_account_ref: "br_acct_b",
+      browser_generation: 2,
+      bound: true,
+    });
+    const bRes = await refreshRun;
+    assert.equal(bRes?.browser_session_ref, "br_b_same_url");
+    assert.equal(harness.state().sessionRef, "br_b_same_url");
+
+    // Switch back to account A and register A2.
+    harness.changeAccount("account-A");
+    const a2Run = harness.register("identity-recovery", { refreshObservation: true });
+    await flush(40);
+    assert.equal(harness.sends.length, 3);
+    harness.sends[2].resolve({
+      browser_session_ref: "br_a2_same_url",
+      browser_account_ref: "br_acct_a",
+      browser_generation: 3,
+      bound: true,
+    });
+    await a2Run;
+    assert.equal(harness.state().sessionRef, "br_a2_same_url");
+    assert.equal(harness.status(), "registry_observed");
+
+    // Finally resolve the hung A1 IPC late.
+    harness.sends[0].resolve({
+      browser_session_ref: "br_a1_hung",
+      browser_account_ref: "br_acct_a",
+      browser_generation: 1,
+      bound: false,
+    });
+    assert.equal(await a1Run, null);
+    assert.equal(harness.state().sessionRef, "br_a2_same_url");
+    assert.equal(harness.state().generation, 3);
+    assert.equal(harness.status(), "registry_observed");
+  }
+});
+
+test("user keeps normal ChatGPT, Claude, and Grok registration behavior unchanged | Given a stable logged-in account across ChatGPT, Claude, and Grok | When ordinary registration and refreshObservation run | Then each provider sends one h2w_register per run and commits its session ref and generation", async () => {
+  const providers = [
+    {
+      site: "chatgpt",
+      convKey: "https://chatgpt.com/c/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      accountObservation: identityObservation({
+        "/backend-api/me": { id: "user-normal", account: { id: "ws-normal" } },
+        "/api/auth/session": { id: "ws-normal", user: { id: "user-normal" }, account: { id: "ws-normal" } },
+      }),
+      expectedIdentity: "user-normal",
+    },
+    {
+      site: "claude",
+      convKey: KEY_A,
+      expectedIdentity: "opaque-account",
+    },
+    {
+      site: "grok",
+      convKey: "https://grok.com/c/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+      expectedIdentity: "opaque-account",
+    },
+  ];
+
+  for (const spec of providers) {
+    const harness = registrationHarness(spec.convKey, {
+      site: spec.site,
+      accountObservation: spec.accountObservation || null,
+    });
+    harness.releasePreWork();
+
+    const first = harness.register("startup");
+    await flush(60);
+    assert.equal(harness.sends.length, 1, `${spec.site}: initial run sends one h2w_register`);
+    assert.equal(harness.sends[0].payload.type, "h2w_register");
+    assert.equal(harness.sends[0].payload.accountNativeIdentity, spec.expectedIdentity);
+    harness.sends[0].resolve({
+      browser_session_ref: `br_${spec.site}_1`,
+      browser_account_ref: `br_acct_${spec.site}`,
+      browser_generation: 10,
+      bound: true,
+    });
+    const r1 = await first;
+    assert.equal(r1?.browser_session_ref, `br_${spec.site}_1`);
+    assert.equal(harness.state().sessionRef, `br_${spec.site}_1`);
+    assert.equal(harness.state().generation, 10);
+    assert.equal(harness.status(), "registry_observed");
+
+    const second = harness.register("identity-recovery", { refreshObservation: true });
+    await flush(60);
+    assert.equal(harness.sends.length, 2, `${spec.site}: refreshObservation sends one fresh h2w_register`);
+    harness.sends[1].resolve({
+      browser_session_ref: `br_${spec.site}_2`,
+      browser_account_ref: `br_acct_${spec.site}`,
+      browser_generation: 11,
+      bound: true,
+    });
+    const r2 = await second;
+    assert.equal(r2?.browser_session_ref, `br_${spec.site}_2`);
+    assert.equal(harness.state().sessionRef, `br_${spec.site}_2`);
+    assert.equal(harness.state().generation, 11);
+    assert.equal(harness.status(), "registry_observed");
+  }
 });
