@@ -3191,13 +3191,21 @@ impl PromptRegistry {
         if self.task_activity_index_idle() {
             return;
         }
+        let writes_before = self.inner.task_activity_writes.load(Ordering::SeqCst);
         let Ok(tasks) = self.list_active_tasks() else {
             return;
         };
+        let mut pending_parent_notifications = false;
         for task in tasks {
             if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
-                let _ = self.reconcile_task(&task.task_id);
+                pending_parent_notifications |= self.reconcile_tracker_task(&task, writes_before);
             }
+        }
+        if pending_parent_notifications {
+            self.sweep_pending_parent_notifications_bounded(
+                PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND,
+                PARENT_NOTIFICATION_SWEEP_TIME_BUDGET,
+            );
         }
     }
 
@@ -27548,5 +27556,118 @@ exit 2
 
         split_registry.reconcile_active_tasks();
         assert_eq!(delivered_count(&split_registry, &split_ids), total_split);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_sweep_same_call_timeout_and_recovery_respects_bounded_parent_queue() {
+        let total = PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND + 3;
+        let core_mock = recovery_core_mock("1009a-timeout-cap", total);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), Some(&core_mock));
+
+        let mut task_ids = Vec::with_capacity(total);
+        for idx in 0..total {
+            let task_id = format!("dispatch:prompt:1009a-to-cap-{idx:02}");
+            let task = recovery_test_task(&task_id, &cache, Some(&format!("core:p{idx}")));
+            let turn_id = task.turn_id.clone().unwrap();
+            registry.save_task(&task, None).unwrap();
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "working",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            task_ids.push(task_id);
+        }
+
+        clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        registry.reconcile_activity_timeouts();
+
+        let mut delivered_round1 = 0usize;
+        let mut pending_round1 = 0usize;
+        let mut sent_round1 = 0usize;
+        for (idx, task_id) in task_ids.iter().enumerate() {
+            let row = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(row.lifecycle, PromptTaskLifecycle::Completed);
+            assert!(!row.require_turn_identity_to_settle);
+            if row.notification_state == "delivered" {
+                delivered_round1 += 1;
+            } else if row.notification_state == "pending" {
+                pending_round1 += 1;
+            }
+            sent_round1 += core_mock.call_count("terminal.send", Some(&format!("p{idx}")));
+        }
+        assert_eq!(
+            delivered_round1,
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+        assert_eq!(
+            pending_round1,
+            total - PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+        assert_eq!(sent_round1, PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND);
+
+        registry.reconcile_active_tasks();
+        for (idx, task_id) in task_ids.iter().enumerate() {
+            let row = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(row.notification_state, "delivered");
+            assert_eq!(
+                core_mock.call_count("terminal.send", Some(&format!("p{idx}"))),
+                1
+            );
+        }
+
+        // Ordinary non-recovery timeout still notifies its parent immediately via the bounded sweep.
+        let plain_mock = recovery_core_mock("1009a-timeout-plain", 1);
+        let plain_cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let plain_clock = Arc::new(AtomicU64::new(1_000));
+        let plain_registry = recovery_test_registry(
+            Some(plain_cache.clone()),
+            plain_clock.clone(),
+            Some(&plain_mock),
+        );
+        let plain_task = recovery_test_task(
+            "dispatch:prompt:1009a-to-plain",
+            &plain_cache,
+            Some("core:p0"),
+        );
+        plain_registry.save_task(&plain_task, None).unwrap();
+
+        plain_clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        plain_registry.reconcile_activity_timeouts();
+
+        let timed_out = plain_registry
+            .load_task(&plain_task.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(timed_out.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        assert_eq!(
+            timed_out.delivery_uncertain_reason.as_deref(),
+            Some("activity_start_timeout")
+        );
+        assert_eq!(timed_out.notification_state, "delivered");
+        assert_eq!(plain_mock.call_count("terminal.send", Some("p0")), 1);
     }
 }
