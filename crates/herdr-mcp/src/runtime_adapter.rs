@@ -483,6 +483,7 @@ pub struct HerdrCoreError {
     pub kind: Option<String>,
     pub message: String,
     session_detail: Option<Box<HerdrCoreSessionDetail>>,
+    before_write: bool,
 }
 
 impl HerdrCoreError {
@@ -492,7 +493,13 @@ impl HerdrCoreError {
             kind,
             message: message.into(),
             session_detail: None,
+            before_write: false,
         }
+    }
+
+    fn mark_before_write(mut self) -> Self {
+        self.before_write = true;
+        self
     }
 
     fn with_session_detail(mut self, detail: &'static str, socket_path: &Path) -> Self {
@@ -572,7 +579,8 @@ impl HcSessionFailure {
     }
 
     fn business_transport(error: HerdrCoreError) -> Self {
-        let phase = if error.code == "encode_error"
+        let phase = if error.before_write
+            || error.code == "encode_error"
             || HC_PREFLIGHT_ERROR_CODES.contains(&error.code.as_str())
         {
             HcFailurePhase::PreBusinessRpc
@@ -931,6 +939,35 @@ impl HerdrCoreClient {
         hello_is_operation: bool,
         op: impl FnOnce(HerdrCoreHello, Option<i32>, &mut HcSocketStream) -> Result<T, HcSessionFailure>,
     ) -> Result<T, HcSessionFailure> {
+        let deadline = Instant::now() + call_timeout;
+        self.with_negotiated_session_deadline_with_phase(
+            deadline,
+            call_timeout,
+            hello_is_operation,
+            |hello, peer_pid, stream, _deadline| op(hello, peer_pid, stream),
+        )
+    }
+
+    fn with_negotiated_session_deadline_with_phase<T>(
+        &self,
+        deadline: Instant,
+        call_timeout: Duration,
+        hello_is_operation: bool,
+        op: impl FnOnce(
+            HerdrCoreHello,
+            Option<i32>,
+            &mut HcSocketStream,
+            Instant,
+        ) -> Result<T, HcSessionFailure>,
+    ) -> Result<T, HcSessionFailure> {
+        let connect_budget = deadline.saturating_duration_since(Instant::now());
+        if connect_budget.is_zero() {
+            return Err(HcSessionFailure::pre_business(
+                hc_deadline_exceeded(&self.socket_path, call_timeout)
+                    .mark_before_write()
+                    .with_session_detail("connect_failed", &self.socket_path),
+            ));
+        }
         // The pathname fingerprint is advisory and can be replaced between
         // this stat and connect. Compare it before attempting connect; the
         // kernel peer PID can only be checked on the connected socket.
@@ -947,7 +984,7 @@ impl HerdrCoreClient {
         } else {
             None
         };
-        let mut stream = connect_hc_socket(&self.socket_path, call_timeout)
+        let mut stream = connect_hc_socket(&self.socket_path, connect_budget)
             .map_err(HcSessionFailure::pre_business)?;
         // Query and verify OS peer PID before writing the first `hello` byte on
         // every Unix connection — including unconditional first admission — so
@@ -981,7 +1018,7 @@ impl HerdrCoreClient {
                 "the OS-verified Core peer process changed after public tool admission",
             )));
         }
-        let hello_raw = rpc_call_line(
+        let hello_raw = rpc_call_line_with_deadline(
             &mut stream,
             &self.socket_path,
             "hello",
@@ -994,6 +1031,7 @@ impl HerdrCoreClient {
                     "name": "herdr-mcp"
                 }
             }),
+            deadline,
             call_timeout,
         )
         .map_err(|error| {
@@ -1023,7 +1061,7 @@ impl HerdrCoreClient {
                 "herdr-core hello identity changed after public tool admission; refusing to use a different Core connection",
             )));
         }
-        op(hello, peer_pid, &mut stream)
+        op(hello, peer_pid, &mut stream, deadline)
     }
 
     fn call_allowed_method_with_phase(
@@ -2653,6 +2691,17 @@ pub fn herdr_core_explicit_readonly_call(
     method: &str,
     params: &Value,
 ) -> Value {
+    herdr_core_explicit_call_with_deadline(selection, admitted_core_client, method, params, None)
+}
+
+pub(crate) fn herdr_core_explicit_call_with_deadline(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&HerdrCoreClient>,
+    method: &str,
+    params: &Value,
+    deadline: Option<Instant>,
+) -> Value {
+    let _ = deadline;
     match method {
         crate::progressive_skills::CORE_STATUS_METHOD => {
             if let Err(err) = validate_explicit_core_params_object(params, method, &[]) {
@@ -3246,10 +3295,15 @@ pub fn herdr_core_explicit_readonly_call(
                 client.pre_hello_expected_target = Some(parsed_target);
             }
             let call_timeout = client.timeout;
-            match client.with_negotiated_session_budget_with_phase(
+            let call_deadline = match deadline {
+                Some(explicit) => explicit.min(Instant::now() + call_timeout),
+                None => Instant::now() + call_timeout,
+            };
+            match client.with_negotiated_session_deadline_with_phase(
+                call_deadline,
                 call_timeout,
                 false,
-                |hello, peer_pid, stream| {
+                |hello, peer_pid, stream, deadline| {
                     hc_require_method(&hello, "terminal.send")
                         .map_err(HcSessionFailure::pre_business)?;
                     let mut c = client.clone();
@@ -3273,11 +3327,12 @@ pub fn herdr_core_explicit_readonly_call(
                     if let Some(if_state) = if_state {
                         rpc_params.insert("if".to_owned(), json!(if_state));
                     }
-                    let raw = rpc_call_line(
+                    let raw = rpc_call_line_with_deadline(
                         stream,
                         &client.socket_path,
                         "terminal.send",
                         Value::Object(rpc_params),
+                        deadline,
                         call_timeout,
                     )
                     .map_err(|mut err| {
@@ -4235,7 +4290,7 @@ fn connect_hc_socket(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HcSocketStream, HerdrCoreError> {
-    let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|error| {
+    let stream = connect_unix_stream_with_timeout(socket_path, timeout).map_err(|error| {
         let detail = if error.kind() == std::io::ErrorKind::NotFound {
             "socket_missing"
         } else {
@@ -4257,6 +4312,201 @@ fn connect_hc_socket(
     Ok(stream)
 }
 
+/// Non-blocking Unix domain socket connect with a monotonic `poll` timeout.
+///
+/// Replaces `UnixStream::connect` (which has no connect timeout and would
+/// either block unboundedly on a saturated listener backlog or require a
+/// detached helper thread per call). Every error path closes the socket via
+/// `OwnedFd` and spawns zero threads.
+#[cfg(unix)]
+pub(crate) fn connect_unix_stream_with_timeout(
+    socket_path: &Path,
+    timeout: Duration,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = socket_path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty()
+        || bytes.contains(&0)
+        || bytes.len() >= std::mem::size_of_val(&addr.sun_path)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // SAFETY: `bytes.len() < size_of_val(&addr.sun_path)` and `addr` is zeroed,
+    // so the copy stays within `sun_path` and leaves at least one NUL byte.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        addr.sun_len = addr_len as u8;
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned by `socket(2)` and has no other owner.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd = owned_fd.as_raw_fd();
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let on: libc::c_int = 1;
+        // Match `std::os::unix::net::UnixStream::connect`: turn closed-peer
+        // writes into `EPIPE` rather than raising `SIGPIPE`.
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
+                }
+            }
+            Some(code) if code == libc::EINPROGRESS => {
+                hc_wait_connect(fd, deadline)?;
+                break;
+            }
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                // On Linux `AF_UNIX`, a full listener backlog can fail
+                // non-blocking `connect` with `EAGAIN` instead of `EINPROGRESS`.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(Duration::from_millis(5));
+            }
+            _ => return Err(err),
+        }
+    }
+
+    let stream = std::os::unix::net::UnixStream::from(owned_fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn hc_wait_connect(fd: std::os::fd::RawFd, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            ));
+        }
+        let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready > 0 {
+            let mut so_err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut so_err as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(std::io::Error::from_raw_os_error(so_err));
+            }
+            return Ok(());
+        }
+        if ready == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timed out",
+            ));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Arm `SO_SNDTIMEO`, tolerating the terminal-connection rejection.
 ///
 /// macOS returns `EINVAL` from `setsockopt` once the peer has closed its end
@@ -4266,7 +4516,7 @@ fn connect_hc_socket(
 /// liveness guard. Every other arming failure stays fatal.
 #[cfg(unix)]
 fn hc_arm_write_timeout(stream: &HcSocketStream, timeout: Duration) -> std::io::Result<()> {
-    match stream.set_write_timeout(Some(timeout.max(Duration::from_millis(1)))) {
+    match stream.set_write_timeout(Some(timeout.max(Duration::from_micros(1)))) {
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
         other => other,
     }
@@ -4484,11 +4734,25 @@ fn rpc_call_line(
     params: Value,
     call_timeout: Duration,
 ) -> Result<Value, HerdrCoreError> {
+    rpc_call_line_with_deadline(
+        stream,
+        socket_path,
+        method,
+        params,
+        Instant::now() + call_timeout,
+        call_timeout,
+    )
+}
+
+fn rpc_call_line_with_deadline(
+    stream: &mut HcSocketStream,
+    socket_path: &Path,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    call_timeout: Duration,
+) -> Result<Value, HerdrCoreError> {
     let id = NEXT_HC_RPC_ID.fetch_add(1, Ordering::Relaxed);
-    // One monotonic deadline for the whole request/reply exchange. Per-`read`
-    // timeouts are derived from the remaining time, so a peer that drips bytes
-    // cannot restart the budget on every read.
-    let deadline = Instant::now() + call_timeout;
     let request = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -4498,10 +4762,7 @@ fn rpc_call_line(
     let mut encoded = serde_json::to_vec(&request)
         .map_err(|error| HerdrCoreError::new("encode_error", None, error.to_string()))?;
     encoded.push(b'\n');
-    hc_apply_write_budget(stream, socket_path, deadline)?;
-    stream
-        .write_all(&encoded)
-        .map_err(|error| map_hc_io_error(error, socket_path))?;
+    hc_write_all_with_deadline(stream, socket_path, &encoded, deadline, call_timeout)?;
 
     let line = read_hc_line(stream, socket_path, deadline, call_timeout)?;
     let envelope: Value = serde_json::from_slice(&line)
@@ -4574,17 +4835,26 @@ fn read_hc_line(
         {
             return Err(hc_deadline_exceeded(socket_path, call_timeout));
         }
-        let count = stream.read(&mut chunk).map_err(|error| {
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) {
-                hc_deadline_exceeded(socket_path, call_timeout)
-            } else {
-                HerdrCoreError::new("herdr_core_socket_error", None, error.to_string())
+        let count = match stream.read(&mut chunk) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) {
+                        hc_deadline_exceeded(socket_path, call_timeout)
+                    } else {
+                        HerdrCoreError::new("herdr_core_socket_error", None, error.to_string())
+                    },
+                );
             }
-        })?;
+        };
         if count == 0 {
+            if Instant::now() > deadline {
+                return Err(hc_deadline_exceeded(socket_path, call_timeout));
+            }
             return Err(HerdrCoreError::new(
                 "unexpected_eof",
                 None,
@@ -4593,6 +4863,9 @@ fn read_hc_line(
         }
         match chunk[..count].iter().position(|byte| *byte == b'\n') {
             Some(newline) => {
+                if Instant::now() > deadline {
+                    return Err(hc_deadline_exceeded(socket_path, call_timeout));
+                }
                 output.extend_from_slice(&chunk[..newline]);
                 if output.len() > HC_MAX_LINE_BYTES {
                     return Err(hc_response_too_large());
@@ -4603,6 +4876,9 @@ fn read_hc_line(
         }
         if output.len() > HC_MAX_LINE_BYTES {
             return Err(hc_response_too_large());
+        }
+        if Instant::now() >= deadline {
+            return Err(hc_deadline_exceeded(socket_path, call_timeout));
         }
     }
 }
@@ -4670,19 +4946,53 @@ fn hc_wait_readable(_stream: &HcSocketStream, _deadline: Instant) -> std::io::Re
     Ok(true)
 }
 
-fn hc_apply_write_budget(
+fn hc_write_all_with_deadline(
     stream: &mut HcSocketStream,
     socket_path: &Path,
+    encoded: &[u8],
     deadline: Instant,
+    call_timeout: Duration,
 ) -> Result<(), HerdrCoreError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(hc_deadline_exceeded(socket_path, Duration::ZERO));
+    let mut written = 0usize;
+    while written < encoded.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let err = hc_deadline_exceeded(socket_path, call_timeout);
+            return Err(if written == 0 {
+                err.mark_before_write()
+            } else {
+                err
+            });
+        }
+        #[cfg(unix)]
+        hc_arm_write_timeout(stream, remaining).map_err(|error| {
+            let err = map_hc_io_error(error, socket_path);
+            if written == 0 {
+                err.mark_before_write()
+            } else {
+                err
+            }
+        })?;
+        #[cfg(not(unix))]
+        let _ = remaining;
+        match stream.write(&encoded[written..]) {
+            Ok(0) => {
+                return Err(HerdrCoreError::new(
+                    "herdr_core_socket_error",
+                    None,
+                    format!("{}: write returned zero bytes", socket_path.display()),
+                ));
+            }
+            Ok(count) => {
+                written += count;
+                if Instant::now() > deadline {
+                    return Err(hc_deadline_exceeded(socket_path, call_timeout));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(map_hc_io_error(error, socket_path)),
+        }
     }
-    #[cfg(unix)]
-    hc_arm_write_timeout(stream, remaining).map_err(|error| map_hc_io_error(error, socket_path))?;
-    #[cfg(not(unix))]
-    let _ = (stream, socket_path);
     Ok(())
 }
 
@@ -7322,5 +7632,308 @@ mod tests {
         assert_eq!(unreachable["code"], json!("herdr_core_unreachable"));
         assert_eq!(unreachable["delivery_state"], json!("not_delivered"));
         assert_eq!(unreachable["fallback_allowed"], json!(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_hc_socket_nonblocking_connects_and_fails_fast_on_missing() {
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let missing = tmp_root.join(format!("hc-nb-miss-{}-{nonce}.sock", std::process::id()));
+        let err = connect_hc_socket(&missing, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.code, "herdr_core_unreachable");
+        assert_eq!(
+            err.session_detail.as_deref().map(|d| d.detail),
+            Some("socket_missing")
+        );
+
+        let live = tmp_root.join(format!("hc-nb-live-{}-{nonce}.sock", std::process::id()));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&live);
+        let listener = UnixListener::bind(&live).unwrap();
+        let accept_thread = std::thread::spawn(move || listener.accept().unwrap());
+        let stream = connect_hc_socket(&live, Duration::from_secs(1)).unwrap();
+        let (_accepted, _) = accept_thread.join().unwrap();
+        drop(stream);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hc_wait_connect_times_out_via_poll_without_spawning_threads() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let flags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe {
+                libc::fcntl(
+                    write_fd.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                )
+            },
+            0
+        );
+
+        // Fill the pipe buffer until `POLLOUT` clears so `hc_wait_connect`
+        // must hit the poll timeout deterministically.
+        let chunk = [0x55u8; 4096];
+        loop {
+            let rc =
+                unsafe { libc::write(write_fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+
+        let start = Instant::now();
+        let err = hc_wait_connect(write_fd.as_raw_fd(), start + Duration::from_millis(30))
+            .expect_err("full pipe must time out on POLLOUT");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "poll timeout took too long: {:?}",
+            start.elapsed()
+        );
+        drop(read_fd);
+        drop(write_fd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_hc_socket_saturated_backlog_stays_bounded_without_leaking() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let socket_path = tmp_root.join(format!("hc-backlog-{}-{nonce}.sock", std::process::id()));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(raw >= 0);
+        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = socket_path.as_os_str().as_bytes();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            addr.sun_len = addr_len as u8;
+        }
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener_fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+
+        // Fill the un-accepted listen queue so subsequent connects hit backlog pressure.
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            match connect_unix_stream_with_timeout(&socket_path, Duration::from_millis(15)) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !held.is_empty(),
+            "at least one socket should fit in the listen backlog"
+        );
+
+        for _ in 0..5 {
+            let start = Instant::now();
+            let err = connect_hc_socket(&socket_path, Duration::from_millis(35))
+                .expect_err("saturated backlog must not connect without accept");
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "saturated connect exceeded timeout bound: {:?}",
+                start.elapsed()
+            );
+            assert!(
+                matches!(err.code.as_str(), "timeout" | "herdr_core_unreachable"),
+                "unexpected error code: {:?}",
+                err
+            );
+            assert_eq!(
+                err.session_detail.as_deref().map(|d| d.detail),
+                Some("connect_failed")
+            );
+        }
+        drop(held);
+        drop(listener_fd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_send_with_deadline_shares_single_budget_across_hello_and_send() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
+        let socket_path = tmp_root.join(format!(
+            "hc-shared-deadline-{}-{nonce}.sock",
+            std::process::id()
+        ));
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let (hello_seen_tx, hello_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (hello_release_tx, hello_release_rx) = std::sync::mpsc::channel::<()>();
+        let (send_seen_tx, send_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (send_release_tx, send_release_rx) = std::sync::mpsc::channel::<()>();
+        let (late_send_seen_tx, late_send_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (late_send_release_tx, late_send_release_rx) = std::sync::mpsc::channel::<()>();
+        let send_count = Arc::new(AtomicU64::new(0));
+        let send_count_bg = Arc::clone(&send_count);
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let hello_req: Value = serde_json::from_str(&line).unwrap();
+                if idx == 0 {
+                    // Subcase 1: hold hello past client's deadline.
+                    let _ = hello_seen_tx.send(());
+                    let _ = hello_release_rx.recv_timeout(Duration::from_secs(2));
+                    continue;
+                }
+                let hello_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": hello_req["id"],
+                    "result": {
+                        "generation": 1,
+                        "version": "0.1.22-test",
+                        "core": {"id": "core-deadline-id", "name": "deadline-test"},
+                        "framed": false,
+                        "methods": ["hello", "terminal.send"],
+                        "features": ["framed"]
+                    }
+                });
+                let _ = writeln!(stream, "{hello_reply}");
+                let _ = stream.flush();
+
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                if req["method"] == "terminal.send" {
+                    send_count_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if idx == 1 {
+                    // Subcase 2: hello succeeded quickly, now stall terminal.send past shared deadline.
+                    let _ = send_seen_tx.send(());
+                    let _ = send_release_rx.recv_timeout(Duration::from_secs(2));
+                    continue;
+                }
+                // Subcase 3: reply to terminal.send arrives only after deadline.
+                let _ = late_send_seen_tx.send(());
+                let _ = late_send_release_rx.recv_timeout(Duration::from_secs(2));
+                let late_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"turn": 1, "started": true, "status": "idle"}
+                });
+                let _ = writeln!(stream, "{late_reply}");
+                let _ = stream.flush();
+            }
+        });
+
+        let selection = RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "default",
+            herdr_core_socket: Some(socket_path),
+        };
+        let params = json!({"terminal": "t16", "text": "ping"});
+
+        // Subcase 1: deadline expires during hello -> not_delivered, zero terminal.send calls.
+        let started1 = Instant::now();
+        let res1 = herdr_core_explicit_call_with_deadline(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &params,
+            Some(started1 + Duration::from_millis(80)),
+        );
+        let elapsed1 = started1.elapsed();
+        hello_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = hello_release_tx.send(());
+        assert_eq!(res1["ok"], json!(false), "{res1}");
+        assert_eq!(res1["code"], json!("timeout"), "{res1}");
+        assert_eq!(res1["delivery_state"], json!("not_delivered"), "{res1}");
+        assert_eq!(send_count.load(Ordering::SeqCst), 0);
+        assert!(elapsed1 < Duration::from_secs(2), "elapsed1={elapsed1:?}");
+
+        // Subcase 2: hello passes, terminal.send stalls past shared deadline -> unknown (<2s, not 10s).
+        let started2 = Instant::now();
+        let res2 = herdr_core_explicit_call_with_deadline(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &params,
+            Some(started2 + Duration::from_millis(120)),
+        );
+        let elapsed2 = started2.elapsed();
+        send_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = send_release_tx.send(());
+        assert_eq!(res2["ok"], json!(false), "{res2}");
+        assert_eq!(res2["code"], json!("timeout"), "{res2}");
+        assert_eq!(res2["delivery_state"], json!("unknown"), "{res2}");
+        assert!(elapsed2 < Duration::from_secs(2), "elapsed2={elapsed2:?}");
+
+        // Subcase 3: late terminal.send reply arriving after deadline is never accepted as ok.
+        let started3 = Instant::now();
+        let res3 = herdr_core_explicit_call_with_deadline(
+            &selection,
+            None,
+            crate::progressive_skills::CORE_TERMINALS_SEND_METHOD,
+            &params,
+            Some(started3 + Duration::from_millis(100)),
+        );
+        late_send_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        let _ = late_send_release_tx.send(());
+        assert_eq!(res3["ok"], json!(false), "{res3}");
+        assert_eq!(res3["code"], json!("timeout"), "{res3}");
+        assert_eq!(res3["delivery_state"], json!("unknown"), "{res3}");
+
+        handle.join().unwrap();
     }
 }

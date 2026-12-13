@@ -63,8 +63,8 @@ use crate::progressive_skills::{
 };
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
-    RuntimeBackend, RuntimeBackendSelection, herdr_core_explicit_readonly_call, parse_hello_result,
-    validate_core_spawn_cwd,
+    RuntimeBackend, RuntimeBackendSelection, herdr_core_explicit_call_with_deadline,
+    herdr_core_explicit_readonly_call, parse_hello_result, validate_core_spawn_cwd,
 };
 use crate::state_store::{OperationLedgerInput, StateStore};
 use crate::tmux_terminal::{
@@ -1391,6 +1391,26 @@ pub(crate) fn send_core_terminal_rpc_with_client(
     expected_core_target: Option<&Value>,
     if_state: Option<&str>,
 ) -> Value {
+    send_core_terminal_rpc_with_client_and_deadline(
+        selection,
+        admitted_core_client,
+        terminal,
+        text,
+        expected_core_target,
+        if_state,
+        None,
+    )
+}
+
+pub(crate) fn send_core_terminal_rpc_with_client_and_deadline(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&crate::runtime_adapter::HerdrCoreClient>,
+    terminal: &str,
+    text: &str,
+    expected_core_target: Option<&Value>,
+    if_state: Option<&str>,
+    deadline: Option<Instant>,
+) -> Value {
     let mut params = Map::new();
     params.insert("terminal".to_owned(), json!(terminal));
     params.insert("text".to_owned(), json!(text));
@@ -1402,11 +1422,12 @@ pub(crate) fn send_core_terminal_rpc_with_client(
     if let Some(expected) = expected_core_target {
         params.insert("expected_core_target".to_owned(), expected.clone());
     }
-    herdr_core_explicit_readonly_call(
+    herdr_core_explicit_call_with_deadline(
         selection,
         admitted_core_client,
         CORE_TERMINALS_SEND_METHOD,
         &Value::Object(params),
+        deadline,
     )
 }
 
