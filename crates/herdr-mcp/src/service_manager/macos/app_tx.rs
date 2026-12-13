@@ -593,7 +593,7 @@ fn read_app_layout_marker(paths: &ServicePaths) -> Result<Option<AppLayoutMarker
     Ok(Some(marker))
 }
 
-fn read_app_bundle_metadata(
+pub(super) fn read_app_bundle_metadata(
     paths: &ServicePaths,
     generation_id: &str,
 ) -> Result<AppBundleMetadata, String> {
@@ -6063,6 +6063,437 @@ mod tests {
         );
         assert_eq!(fs::read(&env.paths.plist).unwrap(), before);
         assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert_eq!(
+            migrate::tcc_next_step_for_target(true),
+            tcc_auth::TCC_GRANT_NEXT_STEP
+        );
+        assert_eq!(
+            migrate::tcc_next_step_for_target(false),
+            tcc_auth::TCC_REAUTH_NEXT_STEP
+        );
+    }
+
+    fn setup_bare_single_host_env(tag: &str, with_committed_journal: bool) -> TestEnv {
+        let root = isolated_root(tag);
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(home.join("Library/LaunchAgents")).unwrap();
+        let bin_a = root.join("source-a");
+        let bin_b = root.join("source-b");
+        fs::copy("/usr/bin/true", &bin_a).unwrap();
+        fs::copy("/usr/bin/false", &bin_b).unwrap();
+        fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seq = NEXT_TX_TEST.fetch_add(1, Ordering::Relaxed);
+        let instance = InstanceId::parse(&format!("tcc3s3-{seq}")).unwrap();
+        let paths = ServicePaths::for_values(
+            instance,
+            home,
+            config_dir.clone(),
+            bin_a.clone(),
+            bin_a.clone(),
+            root.join("herdr.sock"),
+        );
+        let prepared = prepare_generation(&paths).unwrap();
+        let gen_a = prepared.generation_id.clone();
+        switch_current_generation_id(&paths, &gen_a).unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "HERDR_MCP_TOKEN".to_owned(),
+            "test-token-do-not-leak".to_owned(),
+        );
+        env_map.insert("HERDR_MCP_HOST".to_owned(), "127.0.0.1".to_owned());
+        env_map.insert("HERDR_MCP_PORT".to_owned(), paths.port.to_string());
+        env_map.insert("HERDR_MCP_RUNTIME_GENERATION".to_owned(), gen_a.clone());
+        env_map.insert("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned());
+        let plist_a =
+            encode_service_plist_for_layout(&paths, &env_map, ServiceLayout::SingleHostV1).unwrap();
+        atomic_write_fsynced(&paths.plist, &plist_a, 0o600).unwrap();
+
+        let mut store = StateStore::open_in_dir(&paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &gen_a,
+                &prepared.binary.to_string_lossy(),
+                &prepared.sha256,
+                "test-seed",
+                1000,
+            )
+            .unwrap();
+        store.activate_runtime_generation(&gen_a, 1001).unwrap();
+
+        let lease = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        if with_committed_journal {
+            let inv =
+                crate::migration_journal::tests::synthetic_valid_inventory("rust-prev000000000001");
+            let opened = crate::migration_journal::executor::open_planned(
+                &paths.config_dir,
+                &lease,
+                &gen_a,
+                &inv,
+                1_700_000_000_001,
+            )
+            .unwrap();
+            let migration_id = opened.journal.migration_id;
+            for step in [
+                crate::single_host::MigrationStepKind::Inventory,
+                crate::single_host::MigrationStepKind::StageGeneration,
+                crate::single_host::MigrationStepKind::StageHostService,
+                crate::single_host::MigrationStepKind::VerifyTccAuthorization,
+                crate::single_host::MigrationStepKind::CutoverServices,
+                crate::single_host::MigrationStepKind::VerifyPostCutover,
+            ] {
+                crate::migration_journal::executor::begin_step(
+                    &paths.config_dir,
+                    &lease,
+                    &migration_id,
+                    step,
+                    None,
+                    1_700_000_000_002,
+                )
+                .unwrap();
+                crate::migration_journal::executor::complete_step(
+                    &paths.config_dir,
+                    &lease,
+                    &migration_id,
+                    step,
+                    None,
+                    1_700_000_000_003,
+                )
+                .unwrap();
+            }
+        }
+
+        let identity = fake_identity("AA");
+        let ops = FakeAppTransactionOps::new(identity);
+        ops.bootstrap(&paths.plist, &paths.service_label).unwrap();
+        ops.state.lock().unwrap().sign_calls = 0;
+        TestEnv {
+            root: root.clone(),
+            paths,
+            lease,
+            _cleanup: RootCleanup(root),
+            ops,
+            bin_b,
+            gen_a,
+            manifest_a: prepared.sha256,
+            plist_a,
+            marker_a: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nonbridge_opt_in_and_explicit_app_branch_guards() {
+        // 1. Without --app, read-only TCC / pending status never creates local-signing-identity.json.
+        let bare = setup_bare_single_host_env("optin-bare", false);
+        let id_path = bare.paths.config_dir.join("local-signing-identity.json");
+        assert!(!id_path.exists());
+        assert!(
+            first_grant::pending_first_app_bundle(&bare.paths.config_dir, &bare.paths.home)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let _env_guard = crate::test_env::lock();
+            let prev_home = std::env::var_os("HOME");
+            unsafe { std::env::set_var("HOME", &bare.paths.home) };
+            let status =
+                tcc_auth::collect_managed_host_tcc_status(&bare.paths.config_dir, bare.paths.port);
+            unsafe {
+                match prev_home {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+            assert_ne!(status.probe, "first_app_awaiting_grant");
+        }
+        assert!(!id_path.exists());
+
+        // 2. SingleHostAppV1 + --app verifies existing identity and returns already-done without re-sign/switch.
+        let app_env = setup_active_app_env("optin-already-app");
+        let mut init_called = false;
+        let outcome = migrate::execute_app_single_host_branch_with(
+            &app_env.paths,
+            &app_env.lease,
+            &app_env.ops,
+            |_| {
+                init_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, Some(ExitCode::SUCCESS));
+        assert!(!init_called);
+        assert_eq!(app_env.ops.state.lock().unwrap().sign_calls, 0);
+        assert!(app_env.ops.state.lock().unwrap().stop_calls.is_empty());
+
+        // 3. Unknown layout, unmanaged source, and bare AwaitingTccAuthorization journal refuse before init_identity.
+        let unknown_plist = encode_service_plist(
+            &bare.paths,
+            &describe_service(Some(&bare.plist_a), &bare.paths)
+                .unwrap()
+                .env,
+        )
+        .unwrap();
+        let unknown_env = setup_bare_single_host_env("optin-unknown", false);
+        atomic_write_fsynced(&unknown_env.paths.plist, &unknown_plist, 0o600).unwrap();
+        let mut init_unknown = false;
+        assert!(
+            migrate::execute_app_single_host_branch_with(
+                &unknown_env.paths,
+                &unknown_env.lease,
+                &unknown_env.ops,
+                |_| {
+                    init_unknown = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!init_unknown);
+
+        // Unmanaged runtime/current target escaping generations/
+        let unmanaged_env = setup_bare_single_host_env("optin-unmanaged", false);
+        let outside_dir = unmanaged_env.root.join("outside-bin");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::copy("/usr/bin/true", outside_dir.join("herdr-mcp")).unwrap();
+        fs::remove_file(&unmanaged_env.paths.current_link).unwrap();
+        symlink(&outside_dir, &unmanaged_env.paths.current_link).unwrap();
+        let mut init_unmanaged = false;
+        assert!(
+            migrate::execute_app_single_host_branch_with(
+                &unmanaged_env.paths,
+                &unmanaged_env.lease,
+                &unmanaged_env.ops,
+                |_| {
+                    init_unmanaged = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!init_unmanaged);
+
+        // Conflicting bare AwaitingTccAuthorization journal must not be retargeted to App.
+        let conflict_env = setup_bare_single_host_env("optin-conflict-journal", false);
+        let inv =
+            crate::migration_journal::tests::synthetic_valid_inventory("rust-prev000000000001");
+        let opened = crate::migration_journal::executor::open_planned(
+            &conflict_env.paths.config_dir,
+            &conflict_env.lease,
+            &conflict_env.gen_a,
+            &inv,
+            1_700_000_000_001,
+        )
+        .unwrap();
+        let mid = opened.journal.migration_id;
+        for step in [
+            crate::single_host::MigrationStepKind::Inventory,
+            crate::single_host::MigrationStepKind::StageGeneration,
+            crate::single_host::MigrationStepKind::StageHostService,
+        ] {
+            crate::migration_journal::executor::begin_step(
+                &conflict_env.paths.config_dir,
+                &conflict_env.lease,
+                &mid,
+                step,
+                None,
+                1_700_000_000_002,
+            )
+            .unwrap();
+            crate::migration_journal::executor::complete_step(
+                &conflict_env.paths.config_dir,
+                &conflict_env.lease,
+                &mid,
+                step,
+                None,
+                1_700_000_000_003,
+            )
+            .unwrap();
+        }
+        crate::migration_journal::executor::pause_for_tcc(
+            &conflict_env.paths.config_dir,
+            &conflict_env.lease,
+            &mid,
+            "bare_tcc_pause".to_owned(),
+            1_700_000_000_004,
+        )
+        .unwrap();
+        let mut init_conflict = false;
+        let err = migrate::execute_app_single_host_branch_with(
+            &conflict_env.paths,
+            &conflict_env.lease,
+            &conflict_env.ops,
+            |_| {
+                init_conflict = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot retarget"));
+        assert!(!init_conflict);
+    }
+
+    #[test]
+    fn bare_single_host_app_switch_pauses_recovers_and_commits_keeping_committed_journal() {
+        let env = setup_bare_single_host_env("bare-to-app", true);
+        let migration_dir = env.paths.config_dir.join("migration");
+        let active_ptr_path = migration_dir.join("active-journal.json");
+        let active_ptr_before = fs::read(&active_ptr_path).unwrap();
+        let committed_journal_id =
+            crate::migration_journal::inspect_resume_state(&env.paths.config_dir)
+                .journal
+                .unwrap()
+                .journal
+                .migration_id;
+        let committed_journal_path =
+            migration_dir.join(format!("migration-journal-{committed_journal_id}.json"));
+        let committed_journal_before = fs::read(&committed_journal_path).unwrap();
+
+        let initial_pid = env.ops.service_pid(&env.paths.service_label).unwrap();
+        let initial_current = current_target(&env.paths).unwrap();
+
+        // 1. First run pauses at first-grant gate (exit 2), keeping old host/plist/current/ledger/journal intact.
+        let pause =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pause, Some(ExitCode::from(2)));
+        assert_eq!(
+            env.ops.service_pid(&env.paths.service_label),
+            Some(initial_pid)
+        );
+        assert_eq!(current_target(&env.paths).unwrap(), initial_current);
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert!(
+            first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read(&active_ptr_path).unwrap(), active_ptr_before);
+        assert_eq!(
+            fs::read(&committed_journal_path).unwrap(),
+            committed_journal_before
+        );
+
+        // 2. Grant denied / revoked -> still pauses and preserves running bare host.
+        assert!(first_grant::confirm(&env.paths, &env.ops).is_err());
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fda = false;
+        let revoked =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(revoked, Some(ExitCode::from(2)));
+        assert_eq!(
+            env.ops.service_pid(&env.paths.service_label),
+            Some(initial_pid)
+        );
+        assert_eq!(current_target(&env.paths).unwrap(), initial_current);
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+        assert!(!env.paths.stable_app_bundle.exists());
+
+        // 3. Grant succeeds, pre-commit failure at Health -> restores old bare generation/plist/current/ledger & committed journal.
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Health);
+        let failed =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failed.contains("previous generation was restored"));
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+        assert_eq!(current_target(&env.paths).unwrap(), initial_current);
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert_eq!(
+            env.ops.state.lock().unwrap().running_generation.as_deref(),
+            Some(env.gen_a.as_str())
+        );
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            env.gen_a
+        );
+        assert_eq!(fs::read(&active_ptr_path).unwrap(), active_ptr_before);
+        assert_eq!(
+            fs::read(&committed_journal_path).unwrap(),
+            committed_journal_before
+        );
+
+        // 4. Clear fault, re-stage & confirm first grant, retry -> commits SingleHostAppV1 and preserves committed journal.
+        env.ops.state.lock().unwrap().fail_at = None;
+        let pause_again =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pause_again, Some(ExitCode::from(2)));
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let committed =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(committed, Some(ExitCode::SUCCESS));
+        assert_eq!(
+            describe_service(Some(&fs::read(&env.paths.plist).unwrap()), &env.paths)
+                .unwrap()
+                .layout,
+            Some(ServiceLayout::SingleHostAppV1)
+        );
+        assert_ne!(current_target(&env.paths).unwrap(), initial_current);
+        assert!(env.paths.stable_app_bundle.is_dir());
+        assert_eq!(fs::read(&active_ptr_path).unwrap(), active_ptr_before);
+        assert_eq!(
+            fs::read(&committed_journal_path).unwrap(),
+            committed_journal_before
+        );
+    }
+
+    #[test]
+    fn cross_version_app_continuity_requires_same_cert_and_key() {
+        let env = setup_active_app_env("continuity");
+        let before_plist = fs::read(&env.paths.plist).unwrap();
+        let before_current = current_target(&env.paths).unwrap();
+        let before_manifest = bundle_manifest_sha256(&env.paths.stable_app_bundle).unwrap();
+
+        // Missing signing key / signer failure fails closed before mutating stable bundle or plist.
+        env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Sign);
+        let sign_err = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops)
+            .unwrap_err();
+        assert!(sign_err.contains("Sign"));
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), before_plist);
+        assert_eq!(current_target(&env.paths).unwrap(), before_current);
+        assert_eq!(
+            bundle_manifest_sha256(&env.paths.stable_app_bundle).unwrap(),
+            before_manifest
+        );
+
+        // Same cert & DR with distinct payload (different cdhash) updates without re-entering first grant.
+        env.ops.state.lock().unwrap().fail_at = None;
+        let updated =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        assert_eq!(updated["ok"], json!(true));
+        assert_ne!(updated["generation"], env.gen_a);
+        assert!(
+            first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

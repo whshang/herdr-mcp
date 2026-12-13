@@ -444,7 +444,9 @@ fn resolve_executable_path(executable: &Path) -> Result<PathBuf, String> {
     })
 }
 
-pub(crate) use app_tx::first_grant::{grant_first_app, pending_first_app_bundle};
+pub(crate) use app_tx::first_grant::{
+    grant_first_app, pending_first_app_bundle, should_pause_auto_update_for_pending_first_app,
+};
 
 impl ServicePaths {
     fn discover() -> Result<Self, String> {

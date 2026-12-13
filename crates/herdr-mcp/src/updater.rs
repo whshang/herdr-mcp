@@ -3368,6 +3368,23 @@ fn activate_single_host_update(
             .exists();
     if use_app_bundle {
         verify_staged_file(binary, &job.sha256)?;
+        if is_auto
+            && installed_layout == Some(crate::service_manager::ServiceLayout::SingleHostV1)
+            && crate::service_manager::should_pause_auto_update_for_pending_first_app(
+                &paths.config_dir,
+                &job.sha256,
+                &job.version,
+            )?
+        {
+            store.update_update_job(
+                &job.job_id,
+                "paused",
+                Some(tcc_auth::FIRST_APP_GRANT_REQUIRED),
+                None,
+                now_ms_i64(),
+            )?;
+            return Ok(ExitCode::from(2));
+        }
         let staged_res = crate::service_manager::stage_host_app_update(binary, &job.version);
         let identity = match &staged_res {
             Ok(staged) => tcc_auth::inspect_runtime_code_identity(staged.executable_path()),

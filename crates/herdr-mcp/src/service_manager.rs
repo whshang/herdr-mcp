@@ -416,7 +416,8 @@ pub(crate) use macos::{
     activate_staged_host_app_update, ensure_no_conflicting_app_transaction, grant_first_app,
     pending_first_app_bundle, poll_precommit_candidate_status,
     precheck_app_journal_before_host_reap_disposition, precheck_standalone_candidate,
-    recover_app_transaction_on_host_start, run_host_migrate, stage_host_app_update,
+    recover_app_transaction_on_host_start, run_host_migrate,
+    should_pause_auto_update_for_pending_first_app, stage_host_app_update,
 };
 
 #[cfg(target_os = "macos")]
