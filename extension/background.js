@@ -241,20 +241,26 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
       try {
         const url = new URL(String(rawUrl || ""));
         if (url.origin !== "https://gemini.google.com") return null;
-        const appMatch = url.pathname.match(/^\/app\/([^/?#]+)\/?$/);
+        const appMatch = url.pathname.match(/^(?:\/u\/(?:0|[1-9][0-9]?))?\/app\/([0-9a-f]{16})\/?$/);
+        if (appMatch) {
+          const conversationId = appMatch[1];
+          return {
+            site: "gemini",
+            conversation_id: conversationId,
+            project_id: null,
+            convKey: `${url.origin}/app/${conversationId}`,
+          };
+        }
         const sparkMatch = url.pathname.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)\/?$/);
-        const encodedId = appMatch?.[1] || sparkMatch?.[2] || null;
+        const encodedId = sparkMatch?.[2] || null;
         if (!encodedId) return null;
         const conversationId = decodeURIComponent(encodedId);
         if (!conversationId || conversationId.length > 512 || /[\u0000-\u001f\u007f]/.test(conversationId)) return null;
-        const convKey = appMatch
-          ? `${url.origin}/app/${encodeURIComponent(conversationId)}`
-          : `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`;
         return {
           site: "gemini",
           conversation_id: conversationId,
           project_id: null,
-          convKey,
+          convKey: `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`,
         };
       } catch (_) {
         return null;
@@ -11686,6 +11692,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const r = res && res[0] && res[0].result;
       sendResponse(r || { ok: false, error: "no-result" });
     }).catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
+  if (msg?.type === "h2w_read_gemini_wiz_data") {
+    void (async () => {
+      await configReady;
+      const tabId = sender.tab?.id;
+      let senderOrigin = "";
+      try { senderOrigin = new URL(String(sender.tab?.url || "")).origin; } catch (_) {}
+      if (!tabId || senderOrigin !== "https://gemini.google.com" || !experimentalSiteEnabled("gemini")) {
+        sendResponse({ ok: false, error: "gemini-wiz-unavailable" });
+        return;
+      }
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: () => {
+            try {
+              const wiz = window?.WIZ_global_data;
+              if (!wiz || typeof wiz !== "object") return null;
+              return {
+                oPEP7c: typeof wiz.oPEP7c === "string" ? wiz.oPEP7c : null,
+                QrtxK: wiz.QrtxK != null ? String(wiz.QrtxK) : null,
+              };
+            } catch (_) {
+              return null;
+            }
+          },
+        });
+        sendResponse({ ok: true, data: res?.[0]?.result || null });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
     return true;
   }
   if (msg?.type === "h2w_get_config") {
