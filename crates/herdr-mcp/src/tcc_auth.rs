@@ -3711,4 +3711,109 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn evaluate_tcc_update_gate_enforces_app_cert_key_and_grant_continuity() {
+        let fp_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let fp_b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let id_a_v1 =
+            fake_local_self_signed_identity(fp_a, "1111111111111111111111111111111111111111");
+        let id_a_v2 =
+            fake_local_self_signed_identity(fp_a, "2222222222222222222222222222222222222222");
+        let id_b =
+            fake_local_self_signed_identity(fp_b, "3333333333333333333333333333333333333333");
+
+        let granted_auth = build_snapshot(
+            true,
+            TccAuthorizationState::Granted,
+            None,
+            Some("~/Applications/Herdr MCP.app".to_owned()),
+            Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
+            Some(9100),
+            None,
+            Some(id_a_v1.clone()),
+            "real_fda_probe".to_owned(),
+            None,
+            None,
+            None,
+        );
+
+        // Same cert & DR, different payload cdhash -> auto-update proceeds.
+        assert!(matches!(
+            evaluate_tcc_update_gate(
+                true,
+                false,
+                true,
+                &granted_auth,
+                &id_a_v2,
+                "1.5.2",
+                "v1.5.2",
+                None,
+                1_700_000_000_000,
+            ),
+            TccUpdateGateDecision::Proceed
+        ));
+
+        // Changed certificate / DR -> auto-update pauses.
+        assert!(matches!(
+            evaluate_tcc_update_gate(
+                true,
+                false,
+                true,
+                &granted_auth,
+                &id_b,
+                "1.5.2",
+                "v1.5.2",
+                None,
+                1_700_000_000_000,
+            ),
+            TccUpdateGateDecision::Pause(_)
+        ));
+
+        // Missing signing key / unverifiable candidate -> auto-update pauses.
+        assert!(matches!(
+            evaluate_tcc_update_gate(
+                true,
+                false,
+                true,
+                &granted_auth,
+                &RuntimeCodeIdentity::unverifiable(),
+                "1.5.2",
+                "v1.5.2",
+                None,
+                1_700_000_000_000,
+            ),
+            TccUpdateGateDecision::Pause(_)
+        ));
+
+        // Revoked grant (Required, ready=false) even with same cert -> auto-update pauses.
+        let revoked_auth = build_snapshot(
+            true,
+            TccAuthorizationState::Required,
+            None,
+            Some("~/Applications/Herdr MCP.app".to_owned()),
+            Some(crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned()),
+            Some(9100),
+            None,
+            Some(id_a_v1),
+            "real_fda_probe".to_owned(),
+            None,
+            Some("tcc_authorization_required".to_owned()),
+            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+        );
+        assert!(matches!(
+            evaluate_tcc_update_gate(
+                true,
+                false,
+                true,
+                &revoked_auth,
+                &id_a_v2,
+                "1.5.2",
+                "v1.5.2",
+                None,
+                1_700_000_000_000,
+            ),
+            TccUpdateGateDecision::Pause(_)
+        ));
+    }
 }
