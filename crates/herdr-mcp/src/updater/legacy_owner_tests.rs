@@ -1975,10 +1975,14 @@ fn legacy_owner_running_process_retries_finalize_without_restart_and_idempotent_
 fn legacy_owner_takeover_accepts_1_5_1_and_enforces_version_and_missing_journal_rule() {
     let _env_guard = crate::test_env::lock();
 
-    // 1. 1.5.1 takeover + finalize succeeds end-to-end when owner binary is 1.5.1.
-    {
+    // 1. 1.5.1 and 1.6.0 takeover + finalize succeed end-to-end when owner binary matches.
+    for bridge_ver in ["1.5.1", "1.6.0"] {
         let dead_old_owner = exited_true_pid();
-        let rig = OwnerRig::new_for_version("takeover-151", dead_old_owner, "1.5.1");
+        let rig = OwnerRig::new_for_version(
+            &format!("takeover-{}", bridge_ver.replace('.', "")),
+            dead_old_owner,
+            bridge_ver,
+        );
         let (_hook, _hook_guard, rx) = rig.hook(
             true,
             Some(std::process::id() as libc::pid_t),
@@ -1986,17 +1990,19 @@ fn legacy_owner_takeover_accepts_1_5_1_and_enforces_version_and_missing_journal_
             Some(Ok(())),
             None,
         );
-        run_candidate_entry(Some(rx)).expect("1.5.1 candidate takeover must succeed");
+        run_candidate_entry(Some(rx))
+            .unwrap_or_else(|e| panic!("{bridge_ver} candidate takeover must succeed: {e}"));
         assert!(rig.read_journal().is_none());
         assert_eq!(rig.read_job().state, "succeeded");
     }
 
-    // 2. Non-1.5.x (1.4.1, 1.6.0) and mismatched 1.5.0 fail closed against a 1.5.1 journal.
+    // 2. Non-bridge (1.4.1, 1.7.0) and mismatched 1.5.0 / 1.6.0 fail closed against a 1.5.1 journal.
     // Versions are explicit so the test holds for any compiled crate version.
     for (label, hook_ver) in [
-        ("non-1.5-1.4.1", Some("1.4.1".to_owned())),
-        ("non-1.5-1.6.0", Some("1.6.0".to_owned())),
+        ("non-bridge-1.4.1", Some("1.4.1".to_owned())),
+        ("non-bridge-1.7.0", Some("1.7.0".to_owned())),
         ("mismatch-1.5.0", Some("1.5.0".to_owned())),
+        ("mismatch-1.6.0", Some("1.6.0".to_owned())),
     ] {
         let dead_old_owner = exited_true_pid();
         let rig = OwnerRig::new_for_version(label, dead_old_owner, "1.5.1");

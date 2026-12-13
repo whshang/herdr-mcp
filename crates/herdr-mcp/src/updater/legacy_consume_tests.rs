@@ -1959,6 +1959,624 @@ pub(super) mod joined {
     }
 
     #[test]
+    fn legacy_worker_stock_1_4_1_no_declaration_split_job_fails_closed_with_stepping_stone_next_action()
+     {
+        struct StopInstallGuard;
+        impl Drop for StopInstallGuard {
+            fn drop(&mut self) {
+                let _ = crate::updater::clear_stop_before_worker_install_for_test();
+            }
+        }
+
+        const STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+        let _guard = crate::test_env::lock();
+
+        // Subcase A: pre-lease check blocks stock v1.4.1 SplitCandidateV1 when verified manifest omits legacy_compatible_pairs.
+        {
+            let rig = JoinedRig::new();
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let before_plist = fs::read(&rig.plist).unwrap();
+            let before_link = fs::read_link(rig.config.join("runtime/current")).unwrap();
+
+            crate::updater::stop_before_worker_install_for_test();
+            let _stop_guard = StopInstallGuard;
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(SOURCE_BYTES),
+                || {
+                    legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation"),
+                "expected fail-closed unqualified error, got: {err}"
+            );
+            assert!(
+                err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected stepping-stone next_action in error, got: {err}"
+            );
+            assert!(
+                !err.contains("stopped before selected worker install"),
+                "stock 1.4.1 bypassed UnqualifiedSplitLegacy into GenericInstall: {err}"
+            );
+            assert!(
+                crate::updater::clear_stop_before_worker_install_for_test(),
+                "stop hook should still be armed because GenericInstall must never be reached"
+            );
+
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+            assert_eq!(final_job.worker_pid, Some(std::process::id()));
+            let detail = final_job.detail.as_deref().unwrap_or("");
+            assert!(
+                detail.contains("legacy_worker_unqualified_before_activation")
+                    && detail.contains(STEPPING_STONE_NEXT_ACTION),
+                "unexpected job detail: {detail}"
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), before_plist);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                before_link
+            );
+            let status_view =
+                super::super::update_status_view(Some(&final_job), "1.4.1", json!({}));
+            assert_eq!(status_view["next_action"], STEPPING_STONE_NEXT_ACTION);
+        }
+
+        // Subcase B: TOCTOU swap to stock v1.4.1 under ServiceMutationLease is caught before GenericInstall.
+        {
+            let rig = JoinedRig::new();
+            let swapped_bytes = b"swapped-stock-1.4.1-binary";
+            let installed_bin = rig
+                .config
+                .join("runtime/generations")
+                .join(&rig.gen_a)
+                .join("herdr-mcp");
+            let swap_script = format!(
+                "printf '%s' 'swapped-stock-1.4.1-binary' > '{}'\n",
+                installed_bin.display()
+            );
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, &swap_script);
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let before_plist = fs::read(&rig.plist).unwrap();
+            let before_link = fs::read_link(rig.config.join("runtime/current")).unwrap();
+
+            crate::updater::stop_before_worker_install_for_test();
+            let _stop_guard = StopInstallGuard;
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(swapped_bytes),
+                || {
+                    legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation"),
+                "expected fail-closed unqualified error, got: {err}"
+            );
+            assert!(
+                err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected stepping-stone next_action in error, got: {err}"
+            );
+            assert!(
+                crate::updater::clear_stop_before_worker_install_for_test(),
+                "stop hook should still be armed because GenericInstall must never be reached"
+            );
+
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+            assert_eq!(final_job.worker_pid, Some(std::process::id()));
+            let detail = final_job.detail.as_deref().unwrap_or("");
+            assert!(detail.contains(STEPPING_STONE_NEXT_ACTION), "{detail}");
+            assert_eq!(fs::read(&rig.plist).unwrap(), before_plist);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                before_link
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_worker_stock_1_4_1_status_surfaces_stepping_stone_over_worker_update_and_matches_v1_4_1_renderer()
+     {
+        // Reproduction of stock v1.4.1 (`git show v1.4.1:crates/herdr-mcp/src/updater.rs`):
+        // - `public_job_view` (lines 4114-4127) exposes `detail` verbatim in `job.detail`.
+        // - `UpdateProgress::job` (lines 172-173) and `watch_update_job` (lines 3426-3430,
+        //   3452-3455) surface `job.detail` directly to stderr/error output.
+        // - `update_status_view` (lines 2853-2860) hardcodes top-level `next_action` to
+        //   `WORKER_UPDATE_NEXT_ACTION` when `worker_update_required` is true, or
+        //   `"herdr-mcp update apply"` when `outcome == "failed"` — it never reads job/notice
+        //   fields, so `job.detail` is the most prominent field stock v1.4.1 renders that
+        //   our new worker can influence.
+        fn render_stock_v1_4_1_update_status(
+            job: Option<&crate::updater_store::UpdateJobRecord>,
+            current_version: &str,
+            worker_update_required: bool,
+        ) -> (Value, Option<String>) {
+            let outcome = match job.map(|j| j.state.as_str()) {
+                Some("succeeded") => "succeeded",
+                Some("failed") => "failed",
+                Some("queued" | "installing") => "in_progress",
+                Some(_) => "unknown",
+                None => "none",
+            };
+            let next_action = if worker_update_required {
+                Some("herdr-mcp worker update")
+            } else {
+                match outcome {
+                    "failed" => Some("herdr-mcp update apply"),
+                    "in_progress" => Some("herdr-mcp update status"),
+                    _ => None,
+                }
+            };
+            let public_job = job.map(|j| {
+                json!({
+                    "job_id": j.job_id,
+                    "version": j.version,
+                    "target": j.target,
+                    "asset": j.asset_name,
+                    "sha256": j.sha256,
+                    "state": j.state,
+                    "detail": j.detail,
+                    "worker_pid": j.worker_pid,
+                    "created_at": j.created_at,
+                    "updated_at": j.updated_at,
+                })
+            });
+            let watch_failure = job.filter(|j| j.state == "failed").map(|j| {
+                format!(
+                    "update job {} failed: {}",
+                    j.job_id,
+                    j.detail.as_deref().unwrap_or("no detail")
+                )
+            });
+            (
+                json!({
+                    "ok": outcome != "failed",
+                    "code": "update_status",
+                    "runtime_outcome": outcome,
+                    "recorded_runtime_state": job.map(|j| j.state.clone()),
+                    "job": public_job,
+                    "current_version": current_version,
+                    "worker_update_required": worker_update_required,
+                    "next_action": next_action,
+                }),
+                watch_failure,
+            )
+        }
+
+        const STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+        let _guard = crate::test_env::lock();
+        let rig = JoinedRig::new();
+        let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+        let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+        let verified = verified_target_manifest_after_sigstore_for_test(
+            &manifest_bytes,
+            "v1.5.0",
+            &target_sha,
+        )
+        .unwrap();
+
+        let _err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+            &sha256_bytes(SOURCE_BYTES),
+            || {
+                legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                    crate::run_public_argv(
+                        ["update", "worker", "--job", &job_id].map(str::to_owned),
+                        |_| Ok(()),
+                    )
+                })
+            },
+        )
+        .unwrap_err();
+
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_job.state, "failed");
+
+        // New status renderer: stepping-stone next_action takes precedence over worker_update_required.
+        let new_status = super::super::update_status_view(
+            Some(&final_job),
+            "1.4.1",
+            json!({
+                "configured": true,
+                "update_required": true,
+                "edge_version": "1.4.0",
+                "target_version": "1.4.1",
+            }),
+        );
+        assert_eq!(
+            new_status["next_action"], STEPPING_STONE_NEXT_ACTION,
+            "new update_status_view must prioritize stepping-stone over worker update: {new_status}"
+        );
+
+        // Stock v1.4.1 renderer: top-level next_action at v1.4.1:2853-2860 cannot be influenced,
+        // so job.detail (v1.4.1:4121) and watch_update_job (v1.4.1:3426-3429) must prominently
+        // tell the user not to re-run plain `herdr-mcp update apply` and give the stepping-stone command.
+        let (v141_status, v141_watch_err) =
+            render_stock_v1_4_1_update_status(Some(&final_job), "1.4.1", false);
+        assert_eq!(v141_status["next_action"], "herdr-mcp update apply");
+        let surfaced_detail = v141_status["job"]["detail"].as_str().unwrap_or("");
+        assert!(
+            surfaced_detail.contains(STEPPING_STONE_NEXT_ACTION)
+                && surfaced_detail.contains("do not re-run plain `herdr-mcp update apply`"),
+            "v1.4.1 job.detail must warn against plain apply and surface stepping stone: {surfaced_detail}"
+        );
+        let watch_err = v141_watch_err.unwrap();
+        assert!(
+            watch_err.contains(STEPPING_STONE_NEXT_ACTION)
+                && watch_err.contains("do not re-run plain `herdr-mcp update apply`"),
+            "v1.4.1 watch_update_job error must surface stepping stone: {watch_err}"
+        );
+    }
+
+    #[test]
+    fn legacy_worker_first_under_lock_stock_recheck_enters_fail_path_without_probing_or_generic_install()
+     {
+        struct StopInstallGuard;
+        impl Drop for StopInstallGuard {
+            fn drop(&mut self) {
+                let _ = crate::updater::clear_stop_before_worker_install_for_test();
+            }
+        }
+
+        const STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+        let _guard = crate::test_env::lock();
+
+        // Subcase A: swap to stock happens before the first under-lock recheck and the candidate
+        // probe fails. The worker must enter the fail path right away (state=failed, staging removed),
+        // never leaving the job queued/claimed.
+        {
+            let rig = JoinedRig::new();
+            let swapped_stock_bytes = b"swapped-stock-1.4.1-first-recheck-a";
+            let installed_bin = rig
+                .config
+                .join("runtime/generations")
+                .join(&rig.gen_a)
+                .join("herdr-mcp");
+            let c = crate::contract::identity().unwrap();
+            let schema = crate::state_store::SCHEMA_VERSION;
+            let failing_probe_payload = b"#!/bin/sh\nexit 42\n";
+            let target_sha = sha256_bytes(failing_probe_payload);
+            let job_id = format!("upd-1000-200-{}", &target_sha[..8]);
+            let staged_bin = rig
+                .config
+                .join("update/jobs")
+                .join(&job_id)
+                .join("herdr-mcp-candidate");
+            fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+            fs::write(&staged_bin, failing_probe_payload).unwrap();
+            fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o700)).unwrap();
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let store = UpdateStore::open(&paths).unwrap();
+            store
+                .update_update_job(&rig.job_id, "failed", Some("replaced by test"), None, 1001)
+                .unwrap();
+            store
+                .create_update_job(&crate::updater_store::UpdateJobRecord {
+                    job_id: job_id.clone(),
+                    version: "1.5.0".into(),
+                    target: PLATFORM.into(),
+                    asset_name: format!("herdr-mcp-1.5.0-{PLATFORM}"),
+                    sha256: target_sha.clone(),
+                    binary_path: staged_bin.to_string_lossy().into_owned(),
+                    state_schema_source: schema,
+                    state_schema_target: schema,
+                    state: "queued".into(),
+                    detail: Some("verified candidate staged".into()),
+                    worker_pid: None,
+                    created_at: 1002,
+                    updated_at: 1002,
+                })
+                .unwrap();
+            drop(store);
+            let _ = c;
+
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(swapped_stock_bytes),
+                || {
+                    crate::updater::with_before_first_under_lock_recheck_hook_for_test(
+                        move || {
+                            fs::write(&installed_bin, swapped_stock_bytes).unwrap();
+                        },
+                        || {
+                            legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                                crate::run_public_argv(
+                                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                                    |_| Ok(()),
+                                )
+                            })
+                        },
+                    )
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation")
+                    && err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected unqualified stock fail-closed error, got: {err}"
+            );
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                final_job.state, "failed",
+                "job must not stay queued/claimed"
+            );
+            assert!(
+                final_job
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains(STEPPING_STONE_NEXT_ACTION)),
+                "unexpected detail: {:?}",
+                final_job.detail
+            );
+            assert!(
+                !staged_bin.exists(),
+                "staged candidate must be cleaned up on immediate fail path"
+            );
+        }
+
+        // Subcase B: swap to stock happens before the first under-lock recheck, and the probe
+        // script would swap the binary back to non-stock. Because the first under-lock recheck
+        // detected stock, it must immediately fail without running the probe or reaching GenericInstall.
+        {
+            let rig = JoinedRig::new();
+            let swapped_stock_bytes = b"swapped-stock-1.4.1-first-recheck-b";
+            let installed_bin = rig
+                .config
+                .join("runtime/generations")
+                .join(&rig.gen_a)
+                .join("herdr-mcp");
+            let swap_back_script = format!(
+                "printf '%s' '{}' > '{}'\n",
+                std::str::from_utf8(SOURCE_BYTES).unwrap(),
+                installed_bin.display()
+            );
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, &swap_back_script);
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let staged_bin = PathBuf::from(
+                UpdateStore::read_existing_job(&paths, &job_id)
+                    .unwrap()
+                    .unwrap()
+                    .binary_path,
+            );
+
+            crate::updater::stop_before_worker_install_for_test();
+            let _stop_guard = StopInstallGuard;
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(swapped_stock_bytes),
+                || {
+                    crate::updater::with_before_first_under_lock_recheck_hook_for_test(
+                        move || {
+                            fs::write(&installed_bin, swapped_stock_bytes).unwrap();
+                        },
+                        || {
+                            legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                                crate::run_public_argv(
+                                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                                    |_| Ok(()),
+                                )
+                            })
+                        },
+                    )
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation")
+                    && err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected fail-closed stock error, got: {err}"
+            );
+            assert!(
+                !err.contains("stopped before selected worker install"),
+                "must not reach GenericInstall after swap-back: {err}"
+            );
+            assert!(
+                crate::updater::clear_stop_before_worker_install_for_test(),
+                "stop hook must still be armed because GenericInstall was never reached"
+            );
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+            assert!(!staged_bin.exists());
+        }
+    }
+
+    #[test]
+    fn legacy_worker_stock_1_4_1_late_parent_pid_write_retries_claim_and_fails_job() {
+        const STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+        let _guard = crate::test_env::lock();
+
+        // Subcase A: v1.4.1 parent late-writes the SAME worker PID (`v1.4.1:updater.rs:1522-1523`)
+        // after the worker's under-lease snapshot read. Worker must re-read, verify same job/owner,
+        // retry the conditional claim, and complete the failed transition (never leaving it queued).
+        {
+            let rig = JoinedRig::new();
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let staged_bin = PathBuf::from(
+                UpdateStore::read_existing_job(&paths, &job_id)
+                    .unwrap()
+                    .unwrap()
+                    .binary_path,
+            );
+            let hook_paths = paths.clone();
+            let hook_job_id = job_id.clone();
+
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(SOURCE_BYTES),
+                || {
+                    crate::updater::with_before_ordinary_claim_hook_for_test(
+                        move |attempt| {
+                            if attempt == 0 {
+                                // Simulate v1.4.1 parent's `UPDATE update_jobs SET worker_pid = ?2,
+                                // updated_at = ?3 WHERE job_id = ?1` without holding the lease.
+                                let conn = Connection::open(hook_paths.config_dir.join("update/state.db")).unwrap();
+                                conn.execute(
+                                    "UPDATE update_jobs SET worker_pid = ?2, updated_at = updated_at + 10 WHERE job_id = ?1",
+                                    params![&hook_job_id, i64::from(std::process::id())],
+                                )
+                                .unwrap();
+                            }
+                        },
+                        || {
+                            legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                                crate::run_public_argv(
+                                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                                    |_| Ok(()),
+                                )
+                            })
+                        },
+                    )
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation")
+                    && err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected fail-closed unqualified error after same-PID retry, got: {err}"
+            );
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+            assert_eq!(final_job.worker_pid, Some(std::process::id()));
+            assert!(
+                final_job
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains(STEPPING_STONE_NEXT_ACTION)),
+                "unexpected detail: {:?}",
+                final_job.detail
+            );
+            assert!(!staged_bin.exists());
+        }
+
+        // Subcase B: a DIFFERENT worker PID owns the job -> must still abort with concurrent claim
+        // conflict, leaving the job queued and the staged candidate untouched.
+        {
+            let rig = JoinedRig::new();
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let staged_bin = PathBuf::from(
+                UpdateStore::read_existing_job(&paths, &job_id)
+                    .unwrap()
+                    .unwrap()
+                    .binary_path,
+            );
+            let hook_paths = paths.clone();
+            let hook_job_id = job_id.clone();
+            let other_pid = if std::process::id() == u32::MAX {
+                1
+            } else {
+                std::process::id() + 1
+            };
+
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(SOURCE_BYTES),
+                || {
+                    crate::updater::with_before_ordinary_claim_hook_for_test(
+                        move |attempt| {
+                            if attempt == 0 {
+                                let conn = Connection::open(hook_paths.config_dir.join("update/state.db")).unwrap();
+                                conn.execute(
+                                    "UPDATE update_jobs SET worker_pid = ?2, updated_at = updated_at + 10 WHERE job_id = ?1",
+                                    params![&hook_job_id, i64::from(other_pid)],
+                                )
+                                .unwrap();
+                            }
+                        },
+                        || {
+                            legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                                crate::run_public_argv(
+                                    ["update", "worker", "--job", &job_id].map(str::to_owned),
+                                    |_| Ok(()),
+                                )
+                            })
+                        },
+                    )
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(err, "update job changed concurrently before worker claim");
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "queued");
+            assert_eq!(final_job.worker_pid, Some(other_pid));
+            assert!(staged_bin.exists());
+        }
+    }
+
+    #[test]
     fn legacy_worker_declared_bridge_missing_proof_refused_independently_of_layout() {
         let _guard = crate::test_env::lock();
         for remove_plist in [false, true] {
@@ -7561,9 +8179,9 @@ pub(super) mod joined {
     fn legacy_worker_production_bridge_accepts_1_5_1_and_refuses_non_1_5_or_mismatch() {
         let _guard = crate::test_env::lock();
 
-        // 1. Valid 1.5.1 manifest + qualification + job is bridged end-to-end (exit 75).
-        {
-            let rig = ProductionBridgeRig::new_for_version("1.5.1");
+        // 1. Valid 1.5.1 and 1.6.0 manifests + qualification + job are bridged end-to-end (exit 75).
+        for bridge_ver in ["1.5.1", "1.6.0"] {
+            let rig = ProductionBridgeRig::new_for_version(bridge_ver);
             let owner_pid = rig.owner_child.0.id() as libc::pid_t;
             let state = Arc::new(Mutex::new(FakeEdgeServerState {
                 records: HashMap::new(),
@@ -7588,7 +8206,7 @@ pub(super) mod joined {
             let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
-                        target_version: "1.5.1".to_owned(),
+                        target_version: bridge_ver.to_owned(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -7620,17 +8238,17 @@ pub(super) mod joined {
                 &fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(journal["target_version"], "1.5.1");
+            assert_eq!(journal["target_version"], bridge_ver);
             assert_eq!(
                 journal["target_asset_name"],
-                format!("herdr-mcp-1.5.1-{PLATFORM}")
+                format!("herdr-mcp-{bridge_ver}-{PLATFORM}")
             );
             assert_eq!(journal["phase"], "chosen");
             let row = UpdateStore::read_existing_job(&paths, &rig.job_id)
                 .unwrap()
                 .unwrap();
             assert_eq!(row.state, "program_chosen_pending_new_owner");
-            assert_eq!(row.version, "1.5.1");
+            assert_eq!(row.version, bridge_ver);
             assert_eq!(
                 fs::read_link(rig.config.join("runtime/current")).unwrap(),
                 Path::new("generations").join(&rig.gen_b)
@@ -7641,7 +8259,7 @@ pub(super) mod joined {
             rig.assert_untouched_sidecars();
         }
 
-        // 2. Compiled non-1.5.x (1.4.1), 1.6.0, and mismatched job-vs-manifest versions all refuse.
+        // 2. Compiled non-bridge (1.4.1), 1.7.0, and mismatched job-vs-manifest versions all refuse.
         for (case, job_ver, manifest_ver, binary_ver) in [
             (
                 "compiled_1_4_1_binary",
@@ -7649,7 +8267,7 @@ pub(super) mod joined {
                 "1.4.1",
                 crate::updater::legacy_pair::compiled_bridge_target_version(),
             ),
-            ("non_1_5_x_1_6_0", "1.6.0", "1.6.0", "1.6.0"),
+            ("non_bridge_1_7_0", "1.7.0", "1.7.0", "1.7.0"),
             ("job_manifest_mismatch", "1.5.0", "1.5.1", "1.5.1"),
             ("manifest_binary_mismatch", "1.5.1", "1.5.1", "1.5.0"),
         ] {

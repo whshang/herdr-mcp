@@ -9,6 +9,7 @@ import {
   LEGACY_BRIDGE_QUALIFIED_PLATFORMS,
   LEGACY_QUALIFICATION_MAX_BYTES,
   PREVIOUS_FROZEN_RUNTIME_SCHEMA,
+  isLegacyBridgeTargetVersion,
   legacyQualificationAssetName,
   parseCargoPackageVersion,
   parseRuntimeContractDescriptor,
@@ -22,9 +23,7 @@ export const LEGACY_BRIDGE_SOURCE_SHA256 = Object.freeze({
   [DEFAULT_LEGACY_BRIDGE_PROFILE]: LEGACY_BRIDGE_PROFILES[DEFAULT_LEGACY_BRIDGE_PROFILE].sourceSha256ByPlatform,
 });
 
-export function isLegacyBridgeTargetVersion(version) {
-  return typeof version === "string" && /^1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version);
-}
+export { isLegacyBridgeTargetVersion };
 
 async function resolvePreviousStateSchema(root, contract) {
   let previousStateSchema = PREVIOUS_FROZEN_RUNTIME_SCHEMA;
@@ -76,6 +75,9 @@ export async function buildLegacyPairQualification({
   const version = parseCargoPackageVersion(cargo);
   if (expectedVersion && expectedVersion !== version) {
     throw new Error(`expected version ${expectedVersion} does not match Cargo version ${version}`);
+  }
+  if (!isLegacyBridgeTargetVersion(version)) {
+    throw new Error(`unqualified legacy bridge target version: ${version}`);
   }
   const stateSchema = parseRustStateSchema(stateStore);
   if (!/^sha256:[a-f0-9]{64}$/.test(String(contract.contract_hash || ""))) {
@@ -167,6 +169,9 @@ export async function verifyCompiledLegacyIdentity({
   if (version !== sourceVersion) {
     throw new Error(`compiled version ${version} does not match Cargo version ${sourceVersion}`);
   }
+  if (!isLegacyBridgeTargetVersion(version)) {
+    throw new Error(`unqualified legacy bridge target version: ${version}`);
+  }
   const stateSchema = Number(schema);
   const sourceSchema = parseRustStateSchema(stateStore);
   if (stateSchema !== sourceSchema || stateSchema !== profileSpec.stateSchema) {
@@ -202,6 +207,9 @@ export async function verifyLegacyPairBundle({
   }
   if (!Array.isArray(pairs) || pairs.length === 0) {
     throw new Error("legacy_compatible_pairs must be a non-empty list when present");
+  }
+  if (!isLegacyBridgeTargetVersion(manifest.version)) {
+    throw new Error(`legacy_compatible_pairs is forbidden for non-bridge version: ${manifest.version}`);
   }
   if (manifest.state_schema_migration != null) {
     throw new Error("legacy_compatible_pairs is forbidden when state_schema_migration is present");
