@@ -42,6 +42,13 @@ export function parseCargoPackageVersion(text) {
   return version;
 }
 
+const LEGACY_BRIDGE_TARGET_VERSION_RE =
+  /^1\.[56]\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+export function isLegacyBridgeTargetVersion(version) {
+  return typeof version === "string" && LEGACY_BRIDGE_TARGET_VERSION_RE.test(version);
+}
+
 // Rust compiles exactly one `SCHEMA_VERSION`. A second `i64` spelling (for example a commented-out
 // declaration) could mask the compiled value, so the source must contain exactly one, at the start
 // of a line, and that one is read. Text cannot see every cfg-gated or aliased declaration, so the
@@ -389,6 +396,9 @@ export async function buildRustReleaseManifest({
     .filter((name) => /^legacy-pair-qualification-.*\.json$/.test(name))
     .sort();
   const legacyCompatiblePairs = [];
+  if (qualificationFiles.length > 0 && !isLegacyBridgeTargetVersion(version)) {
+    throw new Error(`legacy bridge qualification refuses non-bridge version: ${version}`);
+  }
   if (qualificationFiles.length > 0 && stateSchemaMigration) {
     throw new Error("legacy bridge qualification refuses state schema migrations");
   }

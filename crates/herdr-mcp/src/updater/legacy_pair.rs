@@ -15,39 +15,62 @@ use std::{
 
 const QUALIFIED_BRIDGE_PLATFORMS: &[&str] = &["aarch64-apple-darwin"];
 const STOCK: &str = "6c194d8fcc7acc1e76a4cfccc45f560386ebbc03";
+pub(super) const STOCK_1_4_1_ARM64_SHA256: &str =
+    "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c";
 const MANIFEST: &str = "runtime-manifest.json";
 const LEGACY_MANIFEST: &str = "release-manifest.json";
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
 pub(super) const QUALIFICATION_MAX_BYTES: usize = 128 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STOCK_1_4_1_ARM64_SHA256: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_test_stock_1_4_1_sha256<T>(sha256: &str, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_STOCK_1_4_1_ARM64_SHA256.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        TEST_STOCK_1_4_1_ARM64_SHA256.with(|slot| slot.borrow_mut().replace(sha256.to_owned()));
+    let _reset = Reset(previous);
+    run()
+}
+
+pub(super) fn is_stock_legacy_source_sha256(platform: &str, sha256: Option<&str>) -> bool {
+    if platform != "aarch64-apple-darwin" {
+        return false;
+    }
+    let Some(sha256) = sha256 else {
+        return false;
+    };
+    #[cfg(test)]
+    if let Some(matched) = TEST_STOCK_1_4_1_ARM64_SHA256.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|expected| sha256 == expected.as_str())
+    }) {
+        return matched;
+    }
+    sha256 == STOCK_1_4_1_ARM64_SHA256
+}
+
 pub(super) fn compiled_bridge_target_version() -> &'static str {
     crate::runtime_meta::runtime_version()
 }
 
-/// Exact match for `scripts/build-legacy-pair-qualification.mjs`'s `isLegacyBridgeTargetVersion`:
-/// `/^1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/`.
+/// Strict SemVer 2.0.0 admission for `1.5.x | 1.6.x`, matching
+/// `scripts/build-rust-release-manifest.mjs`'s `isLegacyBridgeTargetVersion`.
 pub(super) fn is_legacy_bridge_target_version(version: &str) -> bool {
-    let Some(rest) = version.strip_prefix("1.5.") else {
-        return false;
-    };
-    let (main_and_pre, build) = match rest.split_once('+') {
-        Some((left, right)) => (left, Some(right)),
-        None => (rest, None),
-    };
-    let (patch, pre) = match main_and_pre.split_once('-') {
-        Some((left, right)) => (left, Some(right)),
-        None => (main_and_pre, None),
-    };
-    let valid_ext = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    };
-    !patch.is_empty()
-        && patch.bytes().all(|b| b.is_ascii_digit())
-        && pre.is_none_or(valid_ext)
-        && build.is_none_or(valid_ext)
+    semver::Version::parse(version)
+        .is_ok_and(|parsed| parsed.major == 1 && matches!(parsed.minor, 5 | 6))
 }
 
 pub(super) fn admitted_bridge_target_version(version: &str) -> Option<&str> {
@@ -1974,6 +1997,17 @@ mod tests {
             "1.5.0+build.1",
             "1.5.1-rc.1+build.2",
             "1.5.0+build-1",
+            "1.6.0",
+            "1.6.1",
+            "1.6.12",
+            "1.6.0-rc.1",
+            "1.6.0+build.1",
+            "1.6.1-rc.1+build.2",
+            "1.6.0+build-1",
+            "1.6.0-0",
+            "1.6.0-rc.0",
+            "1.6.0-01a",
+            "1.6.0+001",
         ] {
             assert!(
                 is_legacy_bridge_target_version(accepted),
@@ -1983,13 +2017,31 @@ mod tests {
         }
         for rejected in [
             "1.4.1",
-            "1.6.0",
+            "1.7.0",
             "1.5",
             "1.5.",
+            "1.6",
+            "1.6.",
+            "1.56.0",
             "1.5.0-",
             "1.5.0+",
             "1.5.0.0",
+            "1.5.00",
+            "1.6.00",
+            "1.6.01",
+            "1.6.0-01",
+            "1.6.0-rc.01",
+            "1.6.0-00",
+            "1.6.0-rc..1",
+            "1.6.0-.",
+            "1.6.0-.rc",
+            "1.6.0-rc.",
+            "1.6.0+.",
+            "1.6.0+a..b",
+            "1.6.0+a.",
+            "1.6.0+.a",
             "v1.5.0",
+            "v1.6.0",
             "1.5.0+a+b",
             "",
         ] {
@@ -2012,7 +2064,7 @@ mod tests {
             compiled_bridge_target_version()
         );
 
-        // 1.5.1 qualifies cleanly when expected_target_version is "1.5.1".
+        // 1.5.1 and 1.6.0 qualify cleanly when expected_target_version matches.
         let c151 = Claims::for_version("1.5.1");
         let qualified_151 = c151.pair().unwrap();
         assert_eq!(qualified_151.target_version, "1.5.1");
@@ -2020,14 +2072,21 @@ mod tests {
             qualified_151.asset_name,
             "herdr-mcp-1.5.1-aarch64-apple-darwin"
         );
+        let c160 = Claims::for_version("1.6.0");
+        let qualified_160 = c160.pair().unwrap();
+        assert_eq!(qualified_160.target_version, "1.6.0");
+        assert_eq!(
+            qualified_160.asset_name,
+            "herdr-mcp-1.6.0-aarch64-apple-darwin"
+        );
 
-        // 1.4.x / 1.6.0 / mismatched expected_target_version fail with Incompatible.
+        // 1.4.x / 1.7.0 / mismatched expected_target_version fail with Incompatible.
         assert!(matches!(
             Claims::for_version("1.4.2").pair(),
             Err(Refusal::Incompatible)
         ));
         assert!(matches!(
-            Claims::for_version("1.6.0").pair(),
+            Claims::for_version("1.7.0").pair(),
             Err(Refusal::Incompatible)
         ));
         assert!(matches!(
@@ -2192,5 +2251,22 @@ mod tests {
             ),
             Err(Refusal::Qualification)
         ));
+    }
+
+    #[test]
+    fn stock_legacy_source_sha256_matches_pinned_arm64_only() {
+        assert!(is_stock_legacy_source_sha256(
+            "aarch64-apple-darwin",
+            Some(STOCK_1_4_1_ARM64_SHA256)
+        ));
+        assert!(!is_stock_legacy_source_sha256(
+            "x86_64-apple-darwin",
+            Some(STOCK_1_4_1_ARM64_SHA256)
+        ));
+        assert!(!is_stock_legacy_source_sha256(
+            "aarch64-apple-darwin",
+            Some(&"0".repeat(64))
+        ));
+        assert!(!is_stock_legacy_source_sha256("aarch64-apple-darwin", None));
     }
 }

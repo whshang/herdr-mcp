@@ -103,6 +103,7 @@ pub(super) enum PreMutationDecision {
     NoDeclarationVerified {
         target_manifest: Box<VerifiedTargetManifest>,
         target_platform: String,
+        stock_legacy_source: bool,
     },
     UnverifiedManifest,
 }
@@ -486,16 +487,17 @@ fn handoff_existing_bridge_journal_for_version(
 pub(super) fn recheck_under_lock(
     paths: &RuntimePaths,
     decision: &PreMutationDecision,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if read_existing_bridge_journal(&paths.config_dir)?.is_some() {
         return Err("legacy_bridge_refused:conflicting_journal".to_owned());
     }
     let PreMutationDecision::NoDeclarationVerified {
         target_manifest,
         target_platform,
+        ..
     } = decision
     else {
-        return Ok(());
+        return Ok(false);
     };
     let local_source_sha256 = read_local_current_binary_sha256(paths)
         .map_err(|error| format!("legacy_bridge_refused:local_identity:{error}"))?;
@@ -504,7 +506,10 @@ pub(super) fn recheck_under_lock(
         target_platform,
         local_source_sha256.as_deref(),
     ) {
-        TargetBridgeDeclaration::NotDeclared => Ok(()),
+        TargetBridgeDeclaration::NotDeclared => Ok(legacy_pair::is_stock_legacy_source_sha256(
+            target_platform,
+            local_source_sha256.as_deref(),
+        )),
         TargetBridgeDeclaration::Declared { .. } => {
             Err("legacy_bridge_refused:declaration_changed_under_lock".to_owned())
         }
@@ -567,6 +572,10 @@ fn evaluate_verified_manifest(
         TargetBridgeDeclaration::NotDeclared => PreMutationDecision::NoDeclarationVerified {
             target_manifest: Box::new(target_manifest),
             target_platform: target_platform.to_owned(),
+            stock_legacy_source: legacy_pair::is_stock_legacy_source_sha256(
+                target_platform,
+                local_source_sha256.as_deref(),
+            ),
         },
         TargetBridgeDeclaration::DeclaredInvalid(refusal) => {
             PreMutationDecision::Handled(Err(format!("legacy_bridge_refused:{}", refusal.code())))

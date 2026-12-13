@@ -3257,6 +3257,20 @@ fn legacy_worker_swap_committed(job: &UpdateJobRecord, current_version: &str) ->
 /// a legacy Worker failure is only a notice. Verification commands for an
 /// operator are `herdr-mcp --version`, `herdr-mcp update status` and
 /// `herdr-mcp doctor`.
+pub(crate) const STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+
+// Stock v1.4.1 `update_status_view` (`v1.4.1:updater.rs:2853-2860`) hardcodes top-level
+// `next_action` to `"herdr-mcp update apply"` or `"herdr-mcp worker update"` without reading
+// job or notice fields, so we cannot override its top-level `next_action` from DB/disk state.
+// Instead, put the warning and stepping-stone command in `job.detail`, which v1.4.1 surfaces
+// directly in `update status` (`job.detail` at `v1.4.1:4121`) and `watch_update_job` (`v1.4.1:3426-3429`).
+#[cfg(target_os = "macos")]
+fn unqualified_stock_1_4_1_error() -> String {
+    format!(
+        "legacy_worker_unqualified_before_activation: stock v1.4.1 split runtime requires a qualified legacy_compatible_pairs bridge; do not re-run plain `herdr-mcp update apply`; run: {STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION}"
+    )
+}
+
 fn update_status_view(
     job: Option<&UpdateJobRecord>,
     current_version: &str,
@@ -3284,7 +3298,15 @@ fn update_status_view(
     {
         notices.push(legacy_worker_update_notice());
     }
-    let next_action = if worker_update_required {
+    let stepping_stone_required = outcome == "failed"
+        && job.is_some_and(|job| {
+            job.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains(STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION))
+        });
+    let next_action = if stepping_stone_required {
+        Some(STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION)
+    } else if worker_update_required {
         Some(WORKER_UPDATE_NEXT_ACTION)
     } else {
         match outcome {
@@ -3585,6 +3607,7 @@ enum WorkerInstallRoute {
 fn worker_install_route(
     paths: &RuntimePaths,
     declaration_verified_absent: bool,
+    stock_legacy_source: bool,
 ) -> WorkerInstallRoute {
     #[cfg(target_os = "macos")]
     {
@@ -3600,7 +3623,7 @@ fn worker_install_route(
             {
                 return WorkerInstallRoute::SingleHost;
             }
-            if declaration_verified_absent {
+            if declaration_verified_absent && !stock_legacy_source {
                 return WorkerInstallRoute::GenericInstall {
                     layout: snap.service_layout,
                 };
@@ -3619,7 +3642,7 @@ fn worker_install_route(
                 WorkerInstallRoute::GenericInstall { layout: None }
             }
             Ok(_) | Err(_) => {
-                if declaration_verified_absent {
+                if declaration_verified_absent && !stock_legacy_source {
                     WorkerInstallRoute::GenericInstall { layout: None }
                 } else {
                     WorkerInstallRoute::UnqualifiedSplitLegacy
@@ -3629,7 +3652,7 @@ fn worker_install_route(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = declaration_verified_absent;
+        let _ = (declaration_verified_absent, stock_legacy_source);
         let layout = crate::paths::home_dir().and_then(|home| {
             crate::service_manager::installed_service_layout(
                 &home,
@@ -3688,6 +3711,85 @@ fn fail_worker_before_activation(
     Err(returned_error)
 }
 
+#[cfg(target_os = "macos")]
+const MAX_STOCK_REFUSAL_ATTEMPTS: usize = 3;
+
+#[cfg(target_os = "macos")]
+fn same_queued_job_late_pid_write(
+    expected: &UpdateJobRecord,
+    fresh: &UpdateJobRecord,
+    worker_pid: u32,
+) -> bool {
+    fresh.job_id == expected.job_id
+        && fresh.version == expected.version
+        && fresh.target == expected.target
+        && fresh.asset_name == expected.asset_name
+        && fresh.sha256 == expected.sha256
+        && fresh.binary_path == expected.binary_path
+        && fresh.state_schema_source == expected.state_schema_source
+        && fresh.state_schema_target == expected.state_schema_target
+        && fresh.state == "queued"
+        && fresh.detail == expected.detail
+        && fresh.created_at == expected.created_at
+        && fresh.worker_pid == Some(worker_pid)
+        && fresh.updated_at >= expected.updated_at
+        && !legacy_worker::is_bridge_claim_detail(fresh.detail.as_deref())
+}
+
+#[cfg(target_os = "macos")]
+fn fail_unqualified_stock_legacy_job_under_lease(
+    paths: &RuntimePaths,
+    job_id: &str,
+    initial_job: UpdateJobRecord,
+    lease: crate::service_manager::ServiceMutationLease,
+) -> Result<ExitCode, String> {
+    let my_pid = std::process::id();
+    let error = unqualified_stock_1_4_1_error();
+    let mut expected = initial_job;
+    let mut store = UpdateStore::open(paths)?;
+    for attempt in 0..MAX_STOCK_REFUSAL_ATTEMPTS {
+        #[cfg(test)]
+        run_before_ordinary_claim_hook_for_test(attempt);
+        let _ = attempt;
+        if expected.worker_pid.is_some_and(|pid| pid != my_pid) {
+            return Err("update job changed concurrently before worker claim".to_owned());
+        }
+        let now_ms = now_ms_i64().max(expected.updated_at.saturating_add(1));
+        if store.fail_stale_non_bridge_active_job(&expected, &error, now_ms, || {
+            Ok(!legacy_worker::has_bridge_journal_or_corrupt(paths))
+        })? {
+            cleanup_staging(
+                paths,
+                &PathBuf::from(&expected.binary_path),
+                &expected.job_id,
+            );
+            drop(lease);
+            return Err(error);
+        }
+        if legacy_worker::has_bridge_journal_or_corrupt(paths) {
+            drop(store);
+            drop(lease);
+            let fresh_snapshot = UpdateStore::read_existing_job_snapshot(paths, job_id)?;
+            return legacy_worker::handoff_existing_bridge_journal(
+                paths,
+                job_id,
+                fresh_snapshot.as_ref(),
+            );
+        }
+        let Some(fresh) = store.update_job(job_id)? else {
+            return Err("update job changed concurrently before worker claim".to_owned());
+        };
+        if legacy_worker::is_bridge_claim_detail(fresh.detail.as_deref()) {
+            return Err("legacy_bridge_refused:conflicting_journal".to_owned());
+        }
+        if !same_queued_job_late_pid_write(&expected, &fresh, my_pid) {
+            return Err("update job changed concurrently before worker claim".to_owned());
+        }
+        expected = fresh;
+    }
+    Err("update job changed concurrently before worker claim".to_owned())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 type WorkerTimeoutArgs = (
     Duration,
@@ -3708,18 +3810,95 @@ struct WorkerTimeoutTestHooks {
     cleanup_done_tx: Option<std::sync::mpsc::Sender<()>>,
 }
 
+#[cfg(all(test, target_os = "macos"))]
+type BeforeFirstUnderLockRecheckHook = Box<dyn FnOnce()>;
+#[cfg(all(test, target_os = "macos"))]
+type BeforeOrdinaryClaimHook = Box<dyn FnMut(usize)>;
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 thread_local! {
-    // Test probe is stop-only. It cannot change the production route or run an alternate.
-    static STOP_AT_WORKER_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WORKER_TIMEOUT_TEST_OVERRIDE: std::cell::RefCell<Option<WorkerTimeoutArgs>> =
         const { std::cell::RefCell::new(None) };
     static FORCE_WATCHDOG_SPAWN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    // Test probe is stop-only. It cannot change the production route or run an alternate.
+    static STOP_AT_WORKER_INSTALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_FIRST_UNDER_LOCK_RECHECK_HOOK: std::cell::RefCell<Option<BeforeFirstUnderLockRecheckHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_ORDINARY_CLAIM_HOOK: std::cell::RefCell<Option<BeforeOrdinaryClaimHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn stop_before_worker_install_for_test() {
     STOP_AT_WORKER_INSTALL.with(|slot| slot.set(true));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn clear_stop_before_worker_install_for_test() -> bool {
+    STOP_AT_WORKER_INSTALL.with(|slot| slot.replace(false))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn with_before_first_under_lock_recheck_hook_for_test<T>(
+    hook: impl FnOnce() + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<BeforeFirstUnderLockRecheckHook>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_FIRST_UNDER_LOCK_RECHECK_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        BEFORE_FIRST_UNDER_LOCK_RECHECK_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn run_before_first_under_lock_recheck_hook_for_test() {
+    let hook = BEFORE_FIRST_UNDER_LOCK_RECHECK_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn with_before_ordinary_claim_hook_for_test<T>(
+    hook: impl FnMut(usize) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<BeforeOrdinaryClaimHook>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_ORDINARY_CLAIM_HOOK.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        BEFORE_ORDINARY_CLAIM_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn run_before_ordinary_claim_hook_for_test(attempt: usize) {
+    let mut hook = BEFORE_ORDINARY_CLAIM_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(ref mut cb) = hook {
+        cb(attempt);
+    }
+    BEFORE_ORDINARY_CLAIM_HOOK.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = hook;
+        }
+    });
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -3806,10 +3985,13 @@ pub(crate) fn worker_before_mutation(
         let bridge_decision =
             legacy_worker::evaluate_pre_mutation(&paths, job_id, preflight_snapshot.as_ref());
         #[cfg(target_os = "macos")]
-        let declaration_verified_absent = match bridge_decision {
+        let (declaration_verified_absent, stock_legacy_source) = match bridge_decision {
             legacy_worker::PreMutationDecision::Handled(result) => return result,
-            legacy_worker::PreMutationDecision::NoDeclarationVerified { .. } => true,
-            legacy_worker::PreMutationDecision::UnverifiedManifest => false,
+            legacy_worker::PreMutationDecision::NoDeclarationVerified {
+                stock_legacy_source,
+                ..
+            } => (true, stock_legacy_source),
+            legacy_worker::PreMutationDecision::UnverifiedManifest => (false, false),
         };
         if let Some(snapshot) = preflight_snapshot.as_ref()
             && snapshot.job.state_schema_source != snapshot.job.state_schema_target
@@ -3820,13 +4002,19 @@ pub(crate) fn worker_before_mutation(
             ));
         }
         #[cfg(target_os = "macos")]
-        if matches!(
-            worker_install_route(&paths, declaration_verified_absent),
+        let precheck_unqualified_stock = matches!(
+            worker_install_route(&paths, declaration_verified_absent, stock_legacy_source),
             WorkerInstallRoute::UnqualifiedSplitLegacy
-        ) {
+        ) && if stock_legacy_source {
+            true
+        } else {
             return Err("legacy_worker_unqualified_before_activation".to_owned());
-        }
+        };
         let Some(preflight_snapshot) = preflight_snapshot else {
+            #[cfg(target_os = "macos")]
+            if precheck_unqualified_stock {
+                return Err(unqualified_stock_1_4_1_error());
+            }
             return Err("update job not found".to_owned());
         };
         if preflight_snapshot.job.state != "queued" {
@@ -3866,7 +4054,23 @@ pub(crate) fn worker_before_mutation(
                     under_lease_ro.job.state_schema_target,
                 ));
             }
-            legacy_worker::recheck_under_lock(&paths, &bridge_decision)?;
+            #[cfg(test)]
+            run_before_first_under_lock_recheck_hook_for_test();
+            let stock_under_lock = legacy_worker::recheck_under_lock(&paths, &bridge_decision)?;
+            if precheck_unqualified_stock
+                || (stock_under_lock
+                    && matches!(
+                        worker_install_route(&paths, declaration_verified_absent, true),
+                        WorkerInstallRoute::UnqualifiedSplitLegacy
+                    ))
+            {
+                return fail_unqualified_stock_legacy_job_under_lease(
+                    &paths,
+                    job_id,
+                    under_lease_ro.job,
+                    lease,
+                );
+            }
 
             let binary = PathBuf::from(&under_lease_ro.job.binary_path);
             if !binary_is_confined(&paths, &binary, job_id) {
@@ -3880,6 +4084,8 @@ pub(crate) fn worker_before_mutation(
                 return Err("staged update binary is outside its job directory".to_owned());
             }
             let mut store = UpdateStore::open(&paths)?;
+            #[cfg(test)]
+            run_before_ordinary_claim_hook_for_test(0);
             let Some(claimed_ordinary) = store.claim_ordinary_queued_job_pid(
                 &under_lease_ro.job,
                 std::process::id(),
@@ -3948,17 +4154,21 @@ pub(crate) fn worker_before_mutation(
                     job.state_schema_target,
                 ));
             }
-            if let Err(error) = legacy_worker::recheck_under_lock(&paths, &bridge_decision) {
-                return fail_worker_before_activation(
-                    &paths,
-                    &store,
-                    &job,
-                    &binary,
-                    &error,
-                    error.clone(),
-                    lease,
-                );
-            }
+            let stock_legacy_source_under_lock =
+                match legacy_worker::recheck_under_lock(&paths, &bridge_decision) {
+                    Ok(stock) => stock,
+                    Err(error) => {
+                        return fail_worker_before_activation(
+                            &paths,
+                            &store,
+                            &job,
+                            &binary,
+                            &error,
+                            error.clone(),
+                            lease,
+                        );
+                    }
+                };
             if let Err(error) = crate::update_scheduler::ensure_updates_allowed() {
                 return fail_worker_before_activation(
                     &paths,
@@ -3970,9 +4180,17 @@ pub(crate) fn worker_before_mutation(
                     lease,
                 );
             }
-            let route = worker_install_route(&paths, declaration_verified_absent);
+            let route = worker_install_route(
+                &paths,
+                declaration_verified_absent,
+                stock_legacy_source_under_lock,
+            );
             if matches!(route, WorkerInstallRoute::UnqualifiedSplitLegacy) {
-                let code = "legacy_worker_unqualified_before_activation".to_owned();
+                let code = if stock_legacy_source_under_lock {
+                    unqualified_stock_1_4_1_error()
+                } else {
+                    "legacy_worker_unqualified_before_activation".to_owned()
+                };
                 return fail_worker_before_activation(
                     &paths,
                     &store,
@@ -4059,7 +4277,7 @@ pub(crate) fn worker_before_mutation(
                     error,
                 );
             }
-            let route = worker_install_route(&paths, false);
+            let route = worker_install_route(&paths, false, false);
             let host_update = matches!(route, WorkerInstallRoute::SingleHost);
             let install = if host_update {
                 unreachable!()
