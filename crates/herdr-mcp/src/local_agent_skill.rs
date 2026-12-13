@@ -1518,6 +1518,11 @@ fn owned_entries(manifest: &SkillManifest) -> (BTreeSet<String>, BTreeSet<String
 /// following symlinks, so a directory swapped for a symlink after verification
 /// can never redirect a deletion outside the tree. Returns `Ok(false)` when
 /// unlisted or replaced entries kept `root` in place.
+///
+/// Accepted residual: POSIX has no compare-and-unlink, so a process that holds
+/// a descriptor on the private staging directory and swaps a listed file for
+/// its own between re-verification and `unlinkat` loses that file. Path-based
+/// writers cannot reach the staging name.
 #[cfg(unix)]
 fn remove_owned_entries(root: &Path, manifest: &SkillManifest) -> std::io::Result<bool> {
     use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
