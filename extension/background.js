@@ -273,6 +273,12 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
 }));
 const PROVIDER_ENTRIES = Object.freeze(Object.values(PROVIDER_REGISTRY));
 const PROVIDER_BY_ORIGIN = new Map(PROVIDER_ENTRIES.map((entry) => [entry.origin, entry]));
+const CORE_TAB_PROVIDER_ORDER = Object.freeze(["claude", "chatgpt"]);
+function getProviderEntry(site) {
+  return typeof site === "string" && Object.hasOwn(PROVIDER_REGISTRY, site)
+    ? PROVIDER_REGISTRY[site]
+    : null;
+}
 function supportedBrowserRegistryProviders() {
   return PROVIDER_ENTRIES.filter(
     (entry) => (entry.tier === "core" || entry.tier === "supported_dynamic")
@@ -466,19 +472,31 @@ function isJsonBridgeConversation(convKey) {
 }
 
 function experimentalSiteEnabled(site) {
-  const flag = PROVIDER_REGISTRY[site]?.experimentalFlag;
+  const flag = getProviderEntry(site)?.experimentalFlag;
   return flag ? CFG[flag] === true : true;
 }
 
 async function activeH2WTabUrls() {
   const urls = [];
+  for (const site of CORE_TAB_PROVIDER_ORDER) {
+    const entry = getProviderEntry(site);
+    if (entry?.tier === "core") urls.push(entry.tabPattern);
+  }
   for (const entry of PROVIDER_ENTRIES) {
-    if (entry.tier === "core") {
+    if (entry.tier === "core" && !CORE_TAB_PROVIDER_ORDER.includes(entry.site)) {
       urls.push(entry.tabPattern);
-    } else if (entry.tier === "experimental") {
-      if (experimentalSiteEnabled(entry.site)) urls.push(entry.tabPattern);
-    } else if (entry.tier === "supported_dynamic") {
-      if (entry.permPattern && await hasHostPermission(entry.permPattern)) urls.push(entry.tabPattern);
+    }
+  }
+  for (const entry of PROVIDER_ENTRIES) {
+    if (entry.tier === "experimental" && experimentalSiteEnabled(entry.site)) {
+      urls.push(entry.tabPattern);
+    }
+  }
+  for (const entry of PROVIDER_ENTRIES) {
+    if (entry.tier === "supported_dynamic"
+        && entry.permPattern
+        && await hasHostPermission(entry.permPattern)) {
+      urls.push(entry.tabPattern);
     }
   }
   return urls;
@@ -486,7 +504,12 @@ async function activeH2WTabUrls() {
 
 async function activeH2WTabUrlsForProvider(provider) {
   const urls = await activeH2WTabUrls();
-  const pattern = PROVIDER_REGISTRY[provider]?.tabPattern || null;
+  if (typeof provider === "string"
+      && !Object.hasOwn(PROVIDER_REGISTRY, provider)
+      && provider in Object.prototype) {
+    return [];
+  }
+  const pattern = getProviderEntry(provider)?.tabPattern || null;
   if (!pattern) return urls;
   return urls.includes(pattern) ? [pattern] : [];
 }
@@ -548,11 +571,7 @@ async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds =
     try { await chrome.scripting.unregisterContentScripts({ ids: [retiredId] }); } catch (_) {}
   }
   for (const entry of entries) {
-    const registration = {
-      ...entry.scriptSpec,
-      matches: [...entry.scriptSpec.matches],
-      js: [...entry.scriptSpec.js],
-    };
+    const registration = { ...entry.scriptSpec };
     const permitted = tier === "experimental"
       ? (experimentalSiteEnabled(entry.site) && await hasHostPermission(entry.permPattern))
       : await hasHostPermission(entry.permPattern);
@@ -578,12 +597,12 @@ async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds =
   }
 }
 
-async function syncExperimentalContentScripts() {
-  await syncProviderContentScriptsForTier("experimental", { logPrefix: "experimental" });
+function syncExperimentalContentScripts() {
+  return syncProviderContentScriptsForTier("experimental", { logPrefix: "experimental" });
 }
 
-async function syncSupportedContentScripts() {
-  await syncProviderContentScriptsForTier("supported_dynamic", {
+function syncSupportedContentScripts() {
+  return syncProviderContentScriptsForTier("supported_dynamic", {
     logPrefix: "supported",
     retiredIds: RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS,
   });
@@ -976,7 +995,7 @@ function providerProjectPageKey(site, projectId) {
     return null;
   }
   const id = rawId.toLowerCase();
-  const origin = PROVIDER_REGISTRY[site]?.origin;
+  const origin = getProviderEntry(site)?.origin;
   return origin ? `${origin}/project/${id}` : null;
 }
 
@@ -2060,7 +2079,7 @@ function browserActuationUrl() {
 }
 
 function browserConversationInfo(provider, rawUrl) {
-  const parser = PROVIDER_REGISTRY[provider]?.parseConversation;
+  const parser = getProviderEntry(provider)?.parseConversation;
   return typeof parser === "function" ? parser(rawUrl) : null;
 }
 
@@ -2445,7 +2464,7 @@ async function observeBrowserConversation({
   reservationRef = null,
 }) {
   if (!tabId || !pageInfo || !accountNativeIdentity) return null;
-  if (typeof PROVIDER_REGISTRY[provider]?.parseConversation !== "function") return null;
+  if (typeof getProviderEntry(provider)?.parseConversation !== "function") return null;
   const endpoint = browserEndpoint || await registerLocalBrowserEndpoint();
   if (!endpoint?.endpoint_ref) return null;
   const profileSeed = await getOrCreateBrowserProfileSeed();
@@ -11309,7 +11328,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await configReady;
       const rawRegisteringSite = String(msg.site || "").trim();
       const registeringSite = rawRegisteringSite === "claude.ai" ? "claude" : rawRegisteringSite;
-      const registeringProvider = PROVIDER_REGISTRY[registeringSite] || null;
+      const registeringProvider = getProviderEntry(registeringSite);
       if (registeringProvider?.tier === "experimental" && !experimentalSiteEnabled(registeringSite)) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
@@ -11434,7 +11453,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (migration.migrated) {
             matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
           }
-        } else if (typeof registeringProvider?.parseConversation !== "function") {
+        } else if (registeringSite === "chatgpt" || typeof registeringProvider?.parseConversation !== "function") {
           const migration = await migrateZaiRootConversationState(
             bindings,
             String(msg.convKey || ""),
