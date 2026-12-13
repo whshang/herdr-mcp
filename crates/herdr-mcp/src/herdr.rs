@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,7 +69,12 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        call_socket(&self.socket_path, self.timeout, method, params)
+        call_socket_with_deadline(
+            &self.socket_path,
+            Instant::now() + self.timeout,
+            method,
+            params,
+        )
     }
 
     pub fn call_with_timeout(
@@ -81,9 +86,27 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        call_socket(
+        call_socket_with_deadline(
             &self.socket_path,
-            timeout.min(MAX_RPC_TIMEOUT),
+            Instant::now() + timeout.min(MAX_RPC_TIMEOUT),
+            method,
+            params,
+        )
+    }
+
+    pub fn call_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, HerdrError> {
+        if self.detached {
+            return Err(Self::detached_error());
+        }
+        let max_deadline = Instant::now() + MAX_RPC_TIMEOUT;
+        call_socket_with_deadline(
+            &self.socket_path,
+            deadline.min(max_deadline),
             method,
             params,
         )
@@ -103,7 +126,7 @@ impl HerdrClient {
         }
         call_socket_with_peer_pid(
             &self.socket_path,
-            timeout.min(MAX_RPC_TIMEOUT),
+            Instant::now() + timeout.min(MAX_RPC_TIMEOUT),
             method,
             params,
         )
@@ -122,47 +145,53 @@ impl HerdrClient {
 }
 
 #[cfg(unix)]
-fn call_socket(
+fn connect_tui_unix_stream(
     socket_path: &Path,
-    timeout: Duration,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream, HerdrError> {
+    let connect_budget = deadline.saturating_duration_since(Instant::now());
+    if connect_budget.is_zero() {
+        return Err(timeout_error(socket_path, "connect timed out"));
+    }
+    let stream =
+        crate::runtime_adapter::connect_unix_stream_with_timeout(socket_path, connect_budget)
+            .map_err(|error| io_error(error, socket_path))?;
+    let io_budget = deadline.saturating_duration_since(Instant::now());
+    if io_budget.is_zero() {
+        return Err(timeout_error(socket_path, "connect timed out"));
+    }
+    stream
+        .set_read_timeout(Some(io_budget))
+        .map_err(|error| io_error(error, socket_path))?;
+    stream
+        .set_write_timeout(Some(io_budget))
+        .map_err(|error| io_error(error, socket_path))?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn call_socket_with_deadline(
+    socket_path: &Path,
+    deadline: Instant,
     method: &str,
     params: Value,
 ) -> Result<Value, HerdrError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream =
-        UnixStream::connect(socket_path).map_err(|error| io_error(error, socket_path))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| io_error(error, socket_path))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| io_error(error, socket_path))?;
-
-    call_stream(&mut stream, socket_path, method, params)
+    let mut stream = connect_tui_unix_stream(socket_path, deadline)?;
+    call_stream(&mut stream, socket_path, method, params, deadline)
 }
 
 #[cfg(unix)]
 fn call_socket_with_peer_pid(
     socket_path: &Path,
-    timeout: Duration,
+    deadline: Instant,
     method: &str,
     params: Value,
 ) -> Result<(Value, Option<i32>), HerdrError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream =
-        UnixStream::connect(socket_path).map_err(|error| io_error(error, socket_path))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| io_error(error, socket_path))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|error| io_error(error, socket_path))?;
+    let mut stream = connect_tui_unix_stream(socket_path, deadline)?;
 
     verify_peer_same_uid(&stream, socket_path)?;
     let peer_pid = peer_pid_for_unix_stream(&stream);
-    let result = call_stream(&mut stream, socket_path, method, params)?;
+    let result = call_stream(&mut stream, socket_path, method, params, deadline)?;
     Ok((result, peer_pid))
 }
 
@@ -273,11 +302,11 @@ fn peer_pid_for_unix_stream(stream: &std::os::unix::net::UnixStream) -> Option<i
 #[cfg(windows)]
 fn call_socket_with_peer_pid(
     socket_path: &Path,
-    timeout: Duration,
+    deadline: Instant,
     method: &str,
     params: Value,
 ) -> Result<(Value, Option<i32>), HerdrError> {
-    let result = call_socket(socket_path, timeout, method, params)?;
+    let result = call_socket_with_deadline(socket_path, deadline, method, params)?;
     Ok((result, None))
 }
 
@@ -293,19 +322,26 @@ pub(crate) fn connect_windows_local_stream(
 }
 
 #[cfg(windows)]
-fn call_socket(
+fn call_socket_with_deadline(
     socket_path: &Path,
-    timeout: Duration,
+    deadline: Instant,
     method: &str,
     params: Value,
 ) -> Result<Value, HerdrError> {
     use interprocess::local_socket::traits::Stream as _;
 
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(timeout_error(socket_path, "connect timed out"));
+    }
     let mut stream =
         connect_windows_local_stream(socket_path).map_err(|error| io_error(error, socket_path))?;
+    let io_budget = deadline.saturating_duration_since(Instant::now());
+    if io_budget.is_zero() {
+        return Err(timeout_error(socket_path, "connect timed out"));
+    }
     for result in [
-        stream.set_send_timeout(Some(timeout)),
-        stream.set_recv_timeout(Some(timeout)),
+        stream.set_send_timeout(Some(io_budget)),
+        stream.set_recv_timeout(Some(io_budget)),
     ] {
         match result {
             Ok(()) => {}
@@ -314,7 +350,7 @@ fn call_socket(
         }
     }
 
-    call_stream(&mut stream, socket_path, method, params)
+    call_stream(&mut stream, socket_path, method, params, deadline)
 }
 
 fn call_stream(
@@ -322,6 +358,7 @@ fn call_stream(
     socket_path: &Path,
     method: &str,
     params: Value,
+    deadline: Instant,
 ) -> Result<Value, HerdrError> {
     let id = format!("rust-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let request = json!({
@@ -334,11 +371,17 @@ fn call_stream(
         message: error.to_string(),
     })?;
     encoded.push(b'\n');
+    if Instant::now() >= deadline {
+        return Err(timeout_error(
+            socket_path,
+            "send deadline exceeded before write",
+        ));
+    }
     stream
         .write_all(&encoded)
         .map_err(|error| io_error(error, socket_path))?;
 
-    let line = read_bounded_line(stream)?;
+    let line = read_bounded_line(stream, deadline)?;
     let envelope: Value = serde_json::from_slice(&line).map_err(|error| HerdrError {
         code: "parse_error".to_owned(),
         message: error.to_string(),
@@ -361,10 +404,16 @@ fn call_stream(
     Ok(envelope.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
-fn read_bounded_line(reader: &mut impl Read) -> Result<Vec<u8>, HerdrError> {
+fn read_bounded_line(reader: &mut impl Read, deadline: Instant) -> Result<Vec<u8>, HerdrError> {
     let mut output = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     loop {
+        if Instant::now() >= deadline {
+            return Err(HerdrError {
+                code: "timeout".to_owned(),
+                message: "Herdr socket read exceeded deadline".to_owned(),
+            });
+        }
         let count = reader.read(&mut chunk).map_err(|error| HerdrError {
             code: if error.kind() == std::io::ErrorKind::TimedOut
                 || error.kind() == std::io::ErrorKind::WouldBlock
@@ -402,6 +451,13 @@ fn response_too_large() -> HerdrError {
     HerdrError {
         code: "response_too_large".to_owned(),
         message: format!("Herdr response exceeded {MAX_RESPONSE_BYTES} bytes"),
+    }
+}
+
+fn timeout_error(socket_path: &Path, detail: &str) -> HerdrError {
+    HerdrError {
+        code: "timeout".to_owned(),
+        message: format!("{}: {detail}", socket_path.display()),
     }
 }
 
@@ -505,5 +561,141 @@ mod tests {
         assert_eq!(ping_err.code, "tui_client_detached");
         let call_err = client.call("ping", json!({})).unwrap_err();
         assert_eq!(call_err.code, "tui_client_detached");
+    }
+
+    #[test]
+    fn call_with_deadline_aborts_before_writing_when_deadline_elapsed() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests_bg = std::sync::Arc::clone(&requests);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut line = String::new();
+                        if BufReader::new(stream.try_clone().unwrap())
+                            .read_line(&mut line)
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            requests_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ =
+                                writeln!(stream, "{}", json!({"id": "1", "result": {"ok": true}}));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let err = HerdrClient::new(&socket)
+            .call_with_deadline(
+                "agent.prompt",
+                json!({"target": "w1:p0", "text": "late"}),
+                Instant::now(),
+            )
+            .unwrap_err();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        assert_eq!(err.code, "timeout");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn call_with_timeout_stays_bounded_on_saturated_backlog_without_delivering() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(raw >= 0);
+        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = socket.as_os_str().as_bytes();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            addr.sun_len = addr_len as u8;
+        }
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener_fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            match crate::runtime_adapter::connect_unix_stream_with_timeout(
+                &socket,
+                Duration::from_millis(15),
+            ) {
+                Ok(stream) => held.push(stream),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !held.is_empty(),
+            "at least one socket should fit in the listen backlog"
+        );
+
+        let start = Instant::now();
+        let err = HerdrClient::new(&socket)
+            .call_with_timeout(
+                "agent.prompt",
+                json!({"target": "w1:p0", "text": "must-not-deliver"}),
+                Duration::from_millis(35),
+            )
+            .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "saturated connect exceeded timeout bound: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(err.code.as_str(), "timeout" | "connection_refused"),
+            "unexpected error: {err:?}"
+        );
+
+        drop(held);
+        let listener = StdUnixListener::from(listener_fd);
+        listener.set_nonblocking(true).unwrap();
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            assert!(
+                !buf.contains("must-not-deliver"),
+                "timed-out call must not deliver payload: {buf:?}"
+            );
+        }
     }
 }

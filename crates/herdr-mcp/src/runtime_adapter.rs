@@ -4235,7 +4235,7 @@ fn connect_hc_socket(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HcSocketStream, HerdrCoreError> {
-    let stream = connect_hc_unix_stream(socket_path, timeout).map_err(|error| {
+    let stream = connect_unix_stream_with_timeout(socket_path, timeout).map_err(|error| {
         let detail = if error.kind() == std::io::ErrorKind::NotFound {
             "socket_missing"
         } else {
@@ -4264,7 +4264,7 @@ fn connect_hc_socket(
 /// detached helper thread per call). Every error path closes the socket via
 /// `OwnedFd` and spawns zero threads.
 #[cfg(unix)]
-fn connect_hc_unix_stream(
+pub(crate) fn connect_unix_stream_with_timeout(
     socket_path: &Path,
     timeout: Duration,
 ) -> std::io::Result<std::os::unix::net::UnixStream> {
@@ -4279,7 +4279,7 @@ fn connect_hc_unix_stream(
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "invalid herdr-core socket path",
+            "invalid unix socket path",
         ));
     }
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -7643,7 +7643,7 @@ mod tests {
         // Fill the un-accepted listen queue so subsequent connects hit backlog pressure.
         let mut held = Vec::new();
         for _ in 0..32 {
-            match connect_hc_unix_stream(&socket_path, Duration::from_millis(15)) {
+            match connect_unix_stream_with_timeout(&socket_path, Duration::from_millis(15)) {
                 Ok(stream) => held.push(stream),
                 Err(_) => break,
             }
