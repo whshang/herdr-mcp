@@ -6,11 +6,14 @@ use crate::migration_journal::{self, executor};
 use crate::paths::RuntimePaths;
 use crate::service_manager::{SERVICE_LAYOUT_ENV_KEY, ServiceLayout, ServiceMutationLease};
 use crate::single_host::{HostOwnerMode, MigrationStepKind};
+use crate::state_store::StateStore;
 use crate::tcc_auth::unix_now_ms;
 use crate::windows_rollback::{
-    WINDOWS_ROLLBACK_FILE, WINDOWS_ROLLBACK_SCHEMA, WindowsRollbackRecord, plan_windows_rollback,
-    read_rollback_record, restore_artifact_bytes, rollback_generation_after_install,
-    valid_windows_generation_id as valid_generation_id, write_rollback_record,
+    StagedRollbackRecord, WINDOWS_ROLLBACK_FILE, WINDOWS_ROLLBACK_SCHEMA, WindowsRollbackOps,
+    WindowsRollbackRecord, execute_rollback_transaction, file_sha256,
+    generation_rollback_available, restore_artifact_bytes, rollback_generation_after_install,
+    valid_sha256_hex, valid_windows_generation_id as valid_generation_id,
+    verify_generation_binary_against_ledger,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -181,27 +184,6 @@ impl WindowsPaths {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct SingleHostRollbackArtifacts {
-    current_generation_bytes: Option<Vec<u8>>,
-    startup_shortcut_bytes: Option<Vec<u8>>,
-    link_enabled_bytes: Option<Vec<u8>>,
-    runtime_control_bytes: Option<Vec<u8>>,
-    runtime_status_bytes: Option<Vec<u8>>,
-}
-
-fn capture_single_host_artifacts(
-    paths: &WindowsPaths,
-) -> Result<SingleHostRollbackArtifacts, String> {
-    Ok(SingleHostRollbackArtifacts {
-        current_generation_bytes: read_snapshot_file(&paths.current_generation)?,
-        startup_shortcut_bytes: read_snapshot_file(&paths.startup_shortcut)?,
-        link_enabled_bytes: read_snapshot_file(&paths.link_enabled)?,
-        runtime_control_bytes: read_snapshot_file(&paths.runtime_control_path())?,
-        runtime_status_bytes: read_snapshot_file(&paths.runtime_status_path())?,
-    })
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct LinkHealthObservation {
     ready: bool,
     state: Option<String>,
@@ -216,10 +198,10 @@ struct InstallContext<'a> {
     generation_id: &'a str,
     sha: &'a str,
     previous_generation: Option<&'a str>,
+    previous_generation_sha: Option<&'a str>,
     previous_startup_shortcut: bool,
-    previous_run_value: Option<&'a str>,
+    previous_legacy_run: bool,
     previous_link_enabled: bool,
-    previous_artifacts: SingleHostRollbackArtifacts,
     migration: Option<(
         WindowsMigrationSnapshot,
         migration_journal::PersistedMigrationJournal,
@@ -261,6 +243,12 @@ trait WindowsLifecycleBoundary {
         paths: &WindowsPaths,
         log_path: &Path,
     ) -> Result<(), String>;
+    fn stage_rollback_record(
+        &mut self,
+        path: &Path,
+        record: &WindowsRollbackRecord,
+    ) -> Result<StagedRollbackRecord, String>;
+    fn commit_rollback_record(&mut self, staged: StagedRollbackRecord) -> Result<(), String>;
 }
 
 struct RealWindowsBoundary;
@@ -356,6 +344,18 @@ impl WindowsLifecycleBoundary for RealWindowsBoundary {
         }
         Ok(())
     }
+
+    fn stage_rollback_record(
+        &mut self,
+        path: &Path,
+        record: &WindowsRollbackRecord,
+    ) -> Result<StagedRollbackRecord, String> {
+        StagedRollbackRecord::stage(path, record)
+    }
+
+    fn commit_rollback_record(&mut self, staged: StagedRollbackRecord) -> Result<(), String> {
+        staged.commit()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -402,17 +402,20 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
         ServiceCommand::Status => print_json(&status_value()?)?,
         ServiceCommand::Start => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             require_autostart(&paths)?;
             start_runtime(&paths)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Stop => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             stop_managed_process(&paths.host_process, HOST_KIND)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Restart => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             require_autostart(&paths)?;
             stop_managed_process(&paths.host_process, HOST_KIND)?;
             start_runtime(&paths)?;
@@ -459,7 +462,7 @@ pub fn doctor_status() -> Result<Value, String> {
         "link_enabled": link_enabled,
         "link_loaded": link_loaded,
         "link_label": paths.link_label,
-        "generation_rollback_available": paths.rollback_record().is_file(),
+        "generation_rollback_available": is_generation_rollback_available(&paths),
         "service_layout": "single_host_v1",
         "owner": "windows-host",
     }))
@@ -606,6 +609,27 @@ fn reconcile_runtime_control(paths: &WindowsPaths, runtime: &RuntimePaths) -> Re
     .map(|_| ())
 }
 
+fn unix_now_ms_i64() -> i64 {
+    i64::try_from(unix_now_ms()).unwrap_or(i64::MAX)
+}
+
+fn activate_ledger_generation(config_dir: &Path, generation_id: &str) -> Result<(), String> {
+    let mut store = StateStore::open_in_dir(config_dir, "state")?;
+    store.activate_runtime_generation(generation_id, unix_now_ms_i64())
+}
+
+fn is_generation_rollback_available(paths: &WindowsPaths) -> bool {
+    let has_legacy_split =
+        paths.legacy_runtime_process().exists() || paths.legacy_link_process().exists();
+    generation_rollback_available(
+        &paths.config_dir,
+        &paths.rollback_record(),
+        current_generation(paths).as_deref(),
+        &paths.generations_dir,
+        has_legacy_split,
+    )
+}
+
 fn install() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
     let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
@@ -646,13 +670,88 @@ fn install() -> Result<(), String> {
         ));
     }
     let previous_link_enabled = link_enabled(&paths)?;
-    let previous_artifacts = capture_single_host_artifacts(&paths)?;
     let migration = legacy_migration_with_lease(
         &paths,
         &lease,
         &generation_id,
         previous_generation.as_deref(),
     )?;
+    let previous_generation_sha = if migration.is_none() {
+        let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+        if let Some(existing) = store.runtime_generation(&generation_id)?
+            && existing.sha256 != sha
+        {
+            return Err(format!(
+                "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
+            ));
+        }
+        let now_ms = unix_now_ms_i64();
+        store.stage_runtime_generation(
+            &generation_id,
+            &generation_binary.to_string_lossy(),
+            &sha,
+            "service-install",
+            now_ms,
+        )?;
+        if let Some(prev) = previous_generation.as_deref() {
+            if let Some(existing_prev) = store.runtime_generation(prev)? {
+                if !valid_sha256_hex(&existing_prev.sha256) {
+                    return Err(format!(
+                        "Windows previous generation {prev} has invalid SHA-256 in generation ledger"
+                    ));
+                }
+                Some(existing_prev.sha256)
+            } else {
+                // Adopt a pre-ledger Windows generation only when its binary matches `rust-<sha[..16]>`.
+                let prev_bin = paths.generations_dir.join(prev).join("herdr-mcp.exe");
+                let prev_sha = file_sha256(&prev_bin)?;
+                if prev != format!("rust-{}", &prev_sha[..16]) {
+                    return Err(format!(
+                        "Windows previous generation {prev} is missing from generation ledger"
+                    ));
+                }
+                if paths.current_binary.exists() && file_sha256(&paths.current_binary)? != prev_sha
+                {
+                    return Err(format!(
+                        "Windows active binary does not match previous generation {prev}"
+                    ));
+                }
+                store.stage_runtime_generation(
+                    prev,
+                    &prev_bin.to_string_lossy(),
+                    &prev_sha,
+                    "windows-adopt",
+                    now_ms,
+                )?;
+                Some(prev_sha)
+            }
+        } else {
+            None
+        }
+    } else if let Some(prev) = previous_generation.as_deref() {
+        if let Some(ledger_sha) =
+            crate::state_store::read_runtime_generation_sha256_readonly(&paths.config_dir, prev)?
+        {
+            if !valid_sha256_hex(&ledger_sha) {
+                return Err(format!(
+                    "Windows previous generation {prev} has invalid SHA-256 in generation ledger"
+                ));
+            }
+            Some(ledger_sha)
+        } else {
+            let prev_bin = paths.generations_dir.join(prev).join("herdr-mcp.exe");
+            let prev_sha = file_sha256(&prev_bin)?;
+            if prev != format!("rust-{}", &prev_sha[..16]) {
+                return Err(format!(
+                    "Windows previous generation {prev} is missing from generation ledger"
+                ));
+            }
+            Some(prev_sha)
+        }
+    } else {
+        None
+    };
+
     let ctx = InstallContext {
         lease,
         paths: &paths,
@@ -660,10 +759,10 @@ fn install() -> Result<(), String> {
         generation_id: &generation_id,
         sha: &sha,
         previous_generation: previous_generation.as_deref(),
+        previous_generation_sha: previous_generation_sha.as_deref(),
         previous_startup_shortcut,
-        previous_run_value: previous_run_value.as_deref(),
+        previous_legacy_run: previous_run_value.is_some(),
         previous_link_enabled,
-        previous_artifacts,
         migration,
     };
     let mut boundary = RealWindowsBoundary;
@@ -689,6 +788,45 @@ fn install_cutover_with(
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
     let paths = ctx.paths;
+    if file_sha256(ctx.generation_binary)? != ctx.sha {
+        return Err(format!(
+            "Windows target generation {} failed SHA-256 verification",
+            ctx.generation_id
+        ));
+    }
+
+    let mut staged_rollback = None;
+    if ctx.migration.is_none() {
+        if let Some(prev) = ctx.previous_generation {
+            let (_, ledger_sha) = verify_generation_binary_against_ledger(
+                &paths.config_dir,
+                &paths.generations_dir,
+                prev,
+                "current",
+            )?;
+            if let Some(expected_sha) = ctx.previous_generation_sha
+                && expected_sha != ledger_sha
+            {
+                return Err(format!(
+                    "Windows current generation {prev} ledger SHA-256 mismatch"
+                ));
+            }
+        }
+        if let Some(previous_generation) =
+            rollback_generation_after_install(ctx.previous_generation, ctx.generation_id)
+        {
+            let record = WindowsRollbackRecord {
+                schema_version: WINDOWS_ROLLBACK_SCHEMA,
+                previous_generation,
+                previous_startup_shortcut: ctx.previous_startup_shortcut,
+                previous_legacy_run: ctx.previous_legacy_run,
+                previous_link_enabled: ctx.previous_link_enabled,
+            };
+            staged_rollback =
+                Some(boundary.stage_rollback_record(&paths.rollback_record(), &record)?);
+        }
+    }
+
     if let Some((_, journal)) = &ctx.migration {
         executor::begin_step(
             &paths.config_dir,
@@ -726,7 +864,7 @@ fn install_cutover_with(
         }
         boundary.activate_generation(paths, ctx.generation_binary, ctx.generation_id, ctx.sha)?;
         boundary.ensure_startup_shortcut(paths)?;
-        if ctx.previous_run_value.is_some() {
+        if ctx.previous_legacy_run {
             boundary.delete_run_value(&paths.run_value_name)?;
         }
         start_runtime_with(paths, boundary)?;
@@ -757,8 +895,16 @@ fn install_cutover_with(
                 Some("single host owner and Link verified".to_owned()),
                 unix_now_ms(),
             )?;
-        } else if boundary.link_required(paths)? {
-            verify_post_cutover_with(paths, boundary)?;
+        } else {
+            if boundary.link_required(paths)? {
+                verify_post_cutover_with(paths, boundary)?;
+            }
+            activate_ledger_generation(&paths.config_dir, ctx.generation_id)?;
+            if let Some(staged) = staged_rollback {
+                boundary.commit_rollback_record(staged)?;
+            } else if ctx.previous_generation.is_none() {
+                remove_process_record(&paths.rollback_record())?;
+            }
         }
         Ok(())
     })();
@@ -802,27 +948,18 @@ fn install_cutover_with(
     }
 
     if ctx.migration.is_some() {
+        let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+        store.stage_runtime_generation(
+            ctx.generation_id,
+            &ctx.generation_binary.to_string_lossy(),
+            ctx.sha,
+            "service-install",
+            unix_now_ms_i64(),
+        )?;
+        store.activate_runtime_generation(ctx.generation_id, unix_now_ms_i64())?;
         remove_process_record(&paths.legacy_runtime_process())?;
         remove_process_record(&paths.legacy_link_process())?;
         remove_process_record(&paths.rollback_record())?;
-    } else if ctx.previous_generation.is_none() {
-        remove_process_record(&paths.rollback_record())?;
-    } else if let Some(previous_generation) =
-        rollback_generation_after_install(ctx.previous_generation, ctx.generation_id)
-    {
-        let record = WindowsRollbackRecord {
-            schema_version: WINDOWS_ROLLBACK_SCHEMA,
-            previous_generation,
-            previous_startup_shortcut: ctx.previous_startup_shortcut,
-            previous_run_value: ctx.previous_run_value.map(str::to_owned),
-            previous_link_enabled: ctx.previous_link_enabled,
-            current_generation_bytes: ctx.previous_artifacts.current_generation_bytes,
-            startup_shortcut_bytes: ctx.previous_artifacts.startup_shortcut_bytes,
-            link_enabled_bytes: ctx.previous_artifacts.link_enabled_bytes,
-            runtime_control_bytes: ctx.previous_artifacts.runtime_control_bytes,
-            runtime_status_bytes: ctx.previous_artifacts.runtime_status_bytes,
-        };
-        write_rollback_record(&paths.rollback_record(), &record)?;
     }
     Ok(())
 }
@@ -885,9 +1022,13 @@ fn restore_legacy_topology(
         .stop_managed_process(&paths.host_process, HOST_KIND)
         .ok();
     remove_process_record(&paths.host_process).ok();
-    restore_generation(paths, ctx.previous_generation)?;
+    restore_generation(paths, ctx.previous_generation, ctx.previous_generation_sha)?;
     restore_windows_migration(paths, snapshot)?;
-    boundary.restore_run_value(&paths.run_value_name, ctx.previous_run_value)?;
+    let expected_run = autostart_command(paths)?;
+    boundary.restore_run_value(
+        &paths.run_value_name,
+        ctx.previous_legacy_run.then_some(expected_run.as_str()),
+    )?;
     start_legacy_runtime_with(paths, boundary)?;
     if snapshot.link_enabled.is_some() {
         start_legacy_link_with(paths, boundary)?;
@@ -899,42 +1040,30 @@ fn restore_legacy_topology(
 
 struct SingleHostRestoreTarget<'a> {
     previous_generation: Option<&'a str>,
+    expected_sha256: Option<&'a str>,
     previous_startup_shortcut: bool,
-    previous_run_value: Option<&'a str>,
+    previous_legacy_run: bool,
     previous_link_enabled: bool,
-    current_generation_bytes: &'a Option<Vec<u8>>,
-    startup_shortcut_bytes: &'a Option<Vec<u8>>,
-    link_enabled_bytes: &'a Option<Vec<u8>>,
-    runtime_control_bytes: &'a Option<Vec<u8>>,
-    runtime_status_bytes: &'a Option<Vec<u8>>,
 }
 
 impl<'a> SingleHostRestoreTarget<'a> {
     fn from_install_context(ctx: &'a InstallContext<'a>) -> Self {
         Self {
             previous_generation: ctx.previous_generation,
+            expected_sha256: ctx.previous_generation_sha,
             previous_startup_shortcut: ctx.previous_startup_shortcut,
-            previous_run_value: ctx.previous_run_value,
+            previous_legacy_run: ctx.previous_legacy_run,
             previous_link_enabled: ctx.previous_link_enabled,
-            current_generation_bytes: &ctx.previous_artifacts.current_generation_bytes,
-            startup_shortcut_bytes: &ctx.previous_artifacts.startup_shortcut_bytes,
-            link_enabled_bytes: &ctx.previous_artifacts.link_enabled_bytes,
-            runtime_control_bytes: &ctx.previous_artifacts.runtime_control_bytes,
-            runtime_status_bytes: &ctx.previous_artifacts.runtime_status_bytes,
         }
     }
 
-    fn from_rollback_record(record: &'a WindowsRollbackRecord) -> Self {
+    fn from_rollback_record(record: &'a WindowsRollbackRecord, expected_sha256: &'a str) -> Self {
         Self {
             previous_generation: Some(record.previous_generation.as_str()),
+            expected_sha256: Some(expected_sha256),
             previous_startup_shortcut: record.previous_startup_shortcut,
-            previous_run_value: record.previous_run_value.as_deref(),
+            previous_legacy_run: record.previous_legacy_run,
             previous_link_enabled: record.previous_link_enabled,
-            current_generation_bytes: &record.current_generation_bytes,
-            startup_shortcut_bytes: &record.startup_shortcut_bytes,
-            link_enabled_bytes: &record.link_enabled_bytes,
-            runtime_control_bytes: &record.runtime_control_bytes,
-            runtime_status_bytes: &record.runtime_status_bytes,
         }
     }
 }
@@ -944,61 +1073,76 @@ fn restore_single_host_topology(
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
     let target = SingleHostRestoreTarget::from_install_context(ctx);
-    restore_single_host_state(ctx.paths, &target, false, false, boundary)
+    restore_single_host_state(ctx.paths, &target, boundary)?;
+    if let Some(prev) = ctx.previous_generation {
+        activate_ledger_generation(&ctx.paths.config_dir, prev)?;
+    }
+    Ok(())
 }
 
 fn restore_single_host_state(
     paths: &WindowsPaths,
     target: &SingleHostRestoreTarget<'_>,
-    strict_stop: bool,
-    reconcile_and_verify_link: bool,
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
-    if let Err(error) = boundary.stop_managed_process(&paths.host_process, HOST_KIND)
-        && strict_stop
-    {
-        return Err(error);
+    if let Err(error) = boundary.stop_managed_process(&paths.host_process, HOST_KIND) {
+        if boundary.managed_process_active(&paths.host_process, HOST_KIND)? {
+            return Err(error);
+        }
+        remove_process_record(&paths.host_process)?;
     }
-    restore_generation_with(paths, target.previous_generation, boundary)?;
-    let mut record_artifacts = vec![
-        (paths.runtime_control_path(), target.runtime_control_bytes),
-        (paths.runtime_status_path(), target.runtime_status_bytes),
-    ];
-    if target.previous_generation.is_some() && target.current_generation_bytes.is_some() {
-        record_artifacts.push((
-            paths.current_generation.clone(),
-            target.current_generation_bytes,
+    if boundary.managed_process_active(&paths.host_process, HOST_KIND)? {
+        return Err(
+            "Windows single-host process is still active before generation switch".to_owned(),
+        );
+    }
+    restore_generation_with(
+        paths,
+        target.previous_generation,
+        target.expected_sha256,
+        boundary,
+    )?;
+    if target.previous_startup_shortcut {
+        boundary.ensure_startup_shortcut(paths)?;
+    } else {
+        remove_startup_shortcut_if_owned(paths)?;
+    }
+    let expected_run_value = autostart_command(paths)?;
+    let existing_run_value = boundary.read_run_value(&paths.run_value_name)?;
+    if let Some(existing) = existing_run_value.as_deref()
+        && existing != expected_run_value
+    {
+        return Err(format!(
+            "legacy HKCU Run value '{}' is not owned by this installation; refusing to modify it",
+            paths.run_value_name
         ));
     }
-    restore_artifact_bytes(
-        record_artifacts
-            .iter()
-            .map(|(path, bytes)| (path.as_path(), *bytes)),
-    )?;
-    if target.previous_startup_shortcut && target.startup_shortcut_bytes.is_some() {
-        restore_artifact_bytes([(
-            paths.startup_shortcut.as_path(),
-            target.startup_shortcut_bytes,
-        )])?;
-    } else {
-        restore_startup_shortcut(paths, target.previous_startup_shortcut)?;
+    if target.previous_legacy_run {
+        boundary.restore_run_value(&paths.run_value_name, Some(&expected_run_value))?;
+    } else if existing_run_value.is_some() {
+        boundary.delete_run_value(&paths.run_value_name)?;
     }
-    boundary.restore_run_value(&paths.run_value_name, target.previous_run_value)?;
-    if target.previous_link_enabled && target.link_enabled_bytes.is_some() {
-        restore_artifact_bytes([(paths.link_enabled.as_path(), target.link_enabled_bytes)])?;
-    } else {
-        set_link_enabled(paths, target.previous_link_enabled)?;
-    }
-    if target.previous_generation.is_some() {
+    set_link_enabled(paths, target.previous_link_enabled)?;
+    if let Some(expected_gen) = target.previous_generation {
         start_runtime_with(paths, boundary)?;
-        if reconcile_and_verify_link && target.previous_link_enabled {
+        let active_record =
+            read_process_record(&paths.host_process, HOST_KIND)?.ok_or_else(|| {
+                "restored Windows single-host process record is missing after startup".to_owned()
+            })?;
+        if active_record.generation != expected_gen {
+            return Err(format!(
+                "restored Windows single-host process generation {} does not match expected {expected_gen}",
+                active_record.generation
+            ));
+        }
+        if target.previous_link_enabled {
             boundary.reconcile_link(paths)?;
             if boundary.link_required(paths)? {
                 verify_post_cutover_with(paths, boundary)?;
             }
         }
     } else {
-        remove_process_record(&paths.host_process).ok();
+        remove_process_record(&paths.host_process)?;
     }
     Ok(())
 }
@@ -1236,6 +1380,62 @@ fn read_backup_snapshot(
         .map_err(|error| format!("cannot parse Windows migration backup: {error}"))
 }
 
+struct WindowsServiceRollbackOps<'a> {
+    paths: &'a WindowsPaths,
+    boundary: &'a mut dyn WindowsLifecycleBoundary,
+}
+
+impl WindowsRollbackOps for WindowsServiceRollbackOps<'_> {
+    fn capture_current_record(
+        &mut self,
+        current_generation: &str,
+    ) -> Result<WindowsRollbackRecord, String> {
+        let expected_run = autostart_command(self.paths)?;
+        let existing_run = self.boundary.read_run_value(&self.paths.run_value_name)?;
+        if let Some(existing) = existing_run.as_deref()
+            && existing != expected_run
+        {
+            return Err(format!(
+                "legacy HKCU Run value '{}' is not owned by this installation; refusing to modify it",
+                self.paths.run_value_name
+            ));
+        }
+        Ok(WindowsRollbackRecord {
+            schema_version: WINDOWS_ROLLBACK_SCHEMA,
+            previous_generation: current_generation.to_owned(),
+            previous_startup_shortcut: startup_shortcut_owned(self.paths)?,
+            previous_legacy_run: existing_run.is_some(),
+            previous_link_enabled: link_enabled(self.paths)?,
+        })
+    }
+
+    fn stage_record(
+        &mut self,
+        path: &Path,
+        record: &WindowsRollbackRecord,
+    ) -> Result<StagedRollbackRecord, String> {
+        self.boundary.stage_rollback_record(path, record)
+    }
+
+    fn commit_record(&mut self, staged: StagedRollbackRecord) -> Result<(), String> {
+        self.boundary.commit_rollback_record(staged)
+    }
+
+    fn apply_generation(
+        &mut self,
+        _generation: &str,
+        expected_sha256: &str,
+        record: &WindowsRollbackRecord,
+    ) -> Result<(), String> {
+        let target = SingleHostRestoreTarget::from_rollback_record(record, expected_sha256);
+        restore_single_host_state(self.paths, &target, self.boundary)
+    }
+
+    fn activate_ledger_generation(&mut self, generation: &str) -> Result<(), String> {
+        activate_ledger_generation(&self.paths.config_dir, generation)
+    }
+}
+
 fn rollback() -> Result<Value, String> {
     let paths = WindowsPaths::discover()?;
     let mut boundary = RealWindowsBoundary;
@@ -1247,52 +1447,22 @@ fn rollback_with(
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<Value, String> {
     let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
-    let record = read_rollback_record(&paths.rollback_record())?;
     let has_legacy_split =
         paths.legacy_runtime_process().exists() || paths.legacy_link_process().exists();
     let has_committed_split = executor::latest_windows_cutover(&paths.config_dir)?
         .is_some_and(|journal| journal.from_mode == HostOwnerMode::SeparateWindowsOwners);
-    let plan = plan_windows_rollback(
-        record,
-        current_generation(paths).as_deref(),
+    let current = current_generation(paths);
+    let mut ops = WindowsServiceRollbackOps { paths, boundary };
+    let plan = execute_rollback_transaction(
+        &paths.config_dir,
+        &paths.rollback_record(),
+        current.as_deref(),
         &paths.generations_dir,
         has_legacy_split,
         has_committed_split,
+        &mut ops,
     )?;
-    file_sha256(&plan.target_binary)?;
 
-    let current_artifacts = capture_single_host_artifacts(paths)?;
-    let current_record = WindowsRollbackRecord {
-        schema_version: WINDOWS_ROLLBACK_SCHEMA,
-        previous_generation: plan.current_generation.clone(),
-        previous_startup_shortcut: startup_shortcut_owned(paths)?,
-        previous_run_value: boundary.read_run_value(&paths.run_value_name)?,
-        previous_link_enabled: link_enabled(paths)?,
-        current_generation_bytes: current_artifacts.current_generation_bytes,
-        startup_shortcut_bytes: current_artifacts.startup_shortcut_bytes,
-        link_enabled_bytes: current_artifacts.link_enabled_bytes,
-        runtime_control_bytes: current_artifacts.runtime_control_bytes,
-        runtime_status_bytes: current_artifacts.runtime_status_bytes,
-    };
-
-    let target = SingleHostRestoreTarget::from_rollback_record(&plan.record);
-    if let Err(error) = restore_single_host_state(paths, &target, true, true, boundary) {
-        let current_target = SingleHostRestoreTarget::from_rollback_record(&current_record);
-        let restore_result =
-            restore_single_host_state(paths, &current_target, false, false, boundary);
-        return match restore_result {
-            Ok(()) => Err(format!(
-                "Windows service rollback to {} failed and the previous active generation {} was restored: {error}",
-                plan.record.previous_generation, plan.current_generation
-            )),
-            Err(restore_error) => Err(format!(
-                "Windows service rollback to {} failed ({error}); failed to restore previous active generation {}: {restore_error}",
-                plan.record.previous_generation, plan.current_generation
-            )),
-        };
-    }
-
-    write_rollback_record(&paths.rollback_record(), &current_record)?;
     Ok(json!({
         "ok": true,
         "action": "service_rollback",
@@ -1340,10 +1510,31 @@ fn restore_split_with(
         .generations_dir
         .join(&target_generation)
         .join("herdr-mcp.exe");
-    file_sha256(&target_binary)?;
+    let target_sha = file_sha256(&target_binary)?;
+    if let Some(ledger_sha) = crate::state_store::read_runtime_generation_sha256_readonly(
+        &paths.config_dir,
+        &target_generation,
+    )? && ledger_sha != target_sha
+    {
+        return Err(format!(
+            "Windows split restore target {target_generation} failed SHA-256 verification against generation ledger"
+        ));
+    }
 
     let current_gen = current_generation(paths)
         .ok_or_else(|| "Windows runtime/current generation marker is missing".to_owned())?;
+    let current_sha = match crate::state_store::read_runtime_generation_sha256_readonly(
+        &paths.config_dir,
+        &current_gen,
+    )? {
+        Some(sha) => sha,
+        None => file_sha256(
+            &paths
+                .generations_dir
+                .join(&current_gen)
+                .join("herdr-mcp.exe"),
+        )?,
+    };
     let current_snapshot = WindowsMigrationSnapshot {
         current_generation: read_snapshot_file(&paths.current_generation)?,
         runtime_record: None,
@@ -1397,7 +1588,7 @@ fn restore_split_with(
     let reverse_result = (|| -> Result<(), String> {
         boundary.stop_managed_process(&paths.host_process, HOST_KIND)?;
         remove_process_record(&paths.host_process)?;
-        restore_generation(paths, Some(&target_generation))?;
+        restore_generation(paths, Some(&target_generation), Some(&target_sha))?;
         restore_windows_migration(paths, &snapshot)?;
         start_legacy_runtime_with(paths, boundary)?;
         if snapshot.link_enabled.is_some() {
@@ -1469,7 +1660,7 @@ fn restore_split_with(
                 .ok();
             remove_process_record(&paths.legacy_link_process()).ok();
             remove_process_record(&paths.legacy_runtime_process()).ok();
-            restore_generation(paths, Some(&current_gen))
+            restore_generation(paths, Some(&current_gen), Some(&current_sha))
                 .and_then(|()| restore_windows_migration(paths, &current_snapshot))
                 .and_then(|()| start_runtime_with(paths, boundary))
                 .and_then(|()| {
@@ -1547,6 +1738,7 @@ fn remove_windows_user_cli(paths: &WindowsPaths) -> Result<bool, String> {
 
 fn uninstall() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
+    let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     stop_managed_process(&paths.host_process, HOST_KIND)?;
     remove_autostart_if_owned(&paths)?;
     set_link_enabled(&paths, false)?;
@@ -1585,7 +1777,7 @@ fn status_value() -> Result<Value, String> {
         "runtime_current": paths.current_binary,
         "link_enabled": link_enabled,
         "link_loaded": link_loaded,
-        "generation_rollback_available": paths.rollback_record().is_file(),
+        "generation_rollback_available": is_generation_rollback_available(&paths),
         "service_layout": "single_host_v1",
         "owner": "windows-host",
         "link_label": paths.link_label,
@@ -1714,16 +1906,22 @@ fn start_managed_process(
     record_path: &Path,
     log_path: &Path,
 ) -> Result<bool, String> {
-    if let Some(record) = read_process_record(record_path, kind)? {
-        if process_record_active(&record)? {
-            return Ok(false);
-        }
-        remove_process_record(record_path)?;
-    }
     let generation = current_generation(paths)
         .ok_or_else(|| "Windows runtime/current generation marker is missing".to_owned())?;
     if !paths.current_binary.is_file() {
         return Err("Windows runtime/current binary is missing".to_owned());
+    }
+    if let Some(record) = read_process_record(record_path, kind)? {
+        if process_record_active(&record)? {
+            if record.generation != generation {
+                return Err(format!(
+                    "Windows {kind} process {} is already running generation {} instead of {generation}",
+                    record.pid, record.generation
+                ));
+            }
+            return Ok(false);
+        }
+        remove_process_record(record_path)?;
     }
 
     let log = open_startup_log(log_path, kind)?;
@@ -2089,14 +2287,6 @@ fn remove_startup_shortcut_if_owned(paths: &WindowsPaths) -> Result<(), String> 
     })
 }
 
-fn restore_startup_shortcut(paths: &WindowsPaths, previously_present: bool) -> Result<(), String> {
-    if previously_present {
-        ensure_startup_shortcut(paths)
-    } else {
-        remove_startup_shortcut_if_owned(paths)
-    }
-}
-
 fn require_autostart(paths: &WindowsPaths) -> Result<(), String> {
     if autostart_registered(paths)? {
         Ok(())
@@ -2447,13 +2637,18 @@ fn retire_old_binaries(current: &Path) {
     }
 }
 
-fn restore_generation(paths: &WindowsPaths, generation: Option<&str>) -> Result<(), String> {
-    restore_generation_with(paths, generation, &mut RealWindowsBoundary)
+fn restore_generation(
+    paths: &WindowsPaths,
+    generation: Option<&str>,
+    expected_sha: Option<&str>,
+) -> Result<(), String> {
+    restore_generation_with(paths, generation, expected_sha, &mut RealWindowsBoundary)
 }
 
 fn restore_generation_with(
     paths: &WindowsPaths,
     generation: Option<&str>,
+    expected_sha: Option<&str>,
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
     let Some(generation) = generation else {
@@ -2464,9 +2659,16 @@ fn restore_generation_with(
     if !valid_generation_id(generation) {
         return Err("cannot restore invalid Windows generation id".to_owned());
     }
+    let expected_sha = expected_sha.ok_or_else(|| {
+        format!("cannot restore Windows generation {generation} without expected SHA-256")
+    })?;
+    if !valid_sha256_hex(expected_sha) {
+        return Err(format!(
+            "cannot restore Windows generation {generation} with invalid expected SHA-256"
+        ));
+    }
     let source = paths.generations_dir.join(generation).join("herdr-mcp.exe");
-    let sha = file_sha256(&source)?;
-    boundary.activate_generation(paths, &source, generation, &sha)
+    boundary.activate_generation(paths, &source, generation, expected_sha)
 }
 
 fn current_generation(paths: &WindowsPaths) -> Option<String> {
@@ -2661,28 +2863,6 @@ fn copy_verified(source: &Path, target: &Path, expected_sha: &str) -> Result<(),
     Ok(())
 }
 
-fn file_sha256(path: &Path) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("{} must be a regular file", path.display()));
-    }
-    let mut file =
-        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .map_err(|error| format!("cannot hash {}: {error}", path.display()))?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
 fn print_json(value: &Value) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer_pretty(&mut stdout, value)
@@ -2832,6 +3012,9 @@ mod tests {
         fail_legacy_candidate_start: Option<String>,
         fail_reconcile_link_after_control_write: Option<String>,
         fail_link_ready: Option<String>,
+        fail_stop_host_for_generation: Option<(String, String)>,
+        fail_stage_rollback_record: Option<String>,
+        fail_commit_rollback_record: Option<String>,
         config_dir: Option<PathBuf>,
         legacy_supports_host: bool,
         run_value: Option<String>,
@@ -2854,6 +3037,9 @@ mod tests {
                 fail_legacy_candidate_start: None,
                 fail_reconcile_link_after_control_write: None,
                 fail_link_ready: None,
+                fail_stop_host_for_generation: None,
+                fail_stage_rollback_record: None,
+                fail_commit_rollback_record: None,
                 config_dir: None,
                 legacy_supports_host: false,
                 run_value: None,
@@ -2870,6 +3056,15 @@ mod tests {
     impl WindowsLifecycleBoundary for FakeWindowsBoundary {
         fn stop_managed_process(&mut self, path: &Path, kind: &str) -> Result<bool, String> {
             self.stops.push((path.to_path_buf(), kind.to_owned()));
+            if kind == HOST_KIND
+                && let Some((target_gen, err)) = &self.fail_stop_host_for_generation
+                && self
+                    .active_records
+                    .get(path)
+                    .is_some_and(|record| record.generation == *target_gen)
+            {
+                return Err(err.clone());
+            }
             let was_active = self.active_records.remove(path).is_some();
             remove_process_record(path)?;
             if self.healthy_port.is_some() && matches!(kind, HOST_KIND | RUNTIME_KIND) {
@@ -3073,6 +3268,19 @@ mod tests {
                 .unwrap();
                 return Err(err);
             }
+            if paths.runtime_control_path().is_file()
+                && let Some(gen_id) = current_generation(paths)
+                && let Ok(bytes) = fs::read(paths.runtime_control_path())
+                && let Ok(mut doc) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(obj) = doc.as_object_mut()
+            {
+                obj.insert("desired_active".to_owned(), json!(gen_id));
+                fs::write(
+                    paths.runtime_control_path(),
+                    serde_json::to_vec(&doc).unwrap(),
+                )
+                .unwrap();
+            }
             Ok(())
         }
 
@@ -3083,7 +3291,28 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
+
+        fn stage_rollback_record(
+            &mut self,
+            path: &Path,
+            record: &WindowsRollbackRecord,
+        ) -> Result<StagedRollbackRecord, String> {
+            if let Some(err) = &self.fail_stage_rollback_record {
+                return Err(err.clone());
+            }
+            StagedRollbackRecord::stage(path, record)
+        }
+
+        fn commit_rollback_record(&mut self, staged: StagedRollbackRecord) -> Result<(), String> {
+            if let Some(err) = &self.fail_commit_rollback_record {
+                drop(staged);
+                return Err(err.clone());
+            }
+            staged.commit()
+        }
     }
+
+    use crate::windows_rollback::read_rollback_record;
 
     struct MigrationFixture {
         root: PathBuf,
@@ -3092,6 +3321,7 @@ mod tests {
         new_gen: String,
         legacy_bytes: Vec<u8>,
         new_bytes: Vec<u8>,
+        legacy_sha: String,
         new_sha: String,
         new_bin: PathBuf,
         shortcut_bytes: Vec<u8>,
@@ -3126,12 +3356,9 @@ mod tests {
             let legacy_gen = format!("rust-{}", &legacy_sha[..16]);
             let new_gen = format!("rust-{}", &new_sha[..16]);
 
-            fs::create_dir_all(generations_dir.join(&legacy_gen)).unwrap();
-            fs::write(
-                generations_dir.join(&legacy_gen).join("herdr-mcp.exe"),
-                &legacy_bytes,
-            )
-            .unwrap();
+            let legacy_bin = generations_dir.join(&legacy_gen).join("herdr-mcp.exe");
+            fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
+            fs::write(&legacy_bin, &legacy_bytes).unwrap();
             fs::create_dir_all(generations_dir.join(&new_gen)).unwrap();
             let new_bin = generations_dir.join(&new_gen).join("herdr-mcp.exe");
             fs::write(&new_bin, &new_bytes).unwrap();
@@ -3142,9 +3369,29 @@ mod tests {
             fs::write(&current_generation, format!("{legacy_gen}\n")).unwrap();
 
             let config_bytes = b"{\"runtime\":{\"port\":18772}}\n".to_vec();
-            let state_db_bytes = b"SQLite format 3\0test-state".to_vec();
             fs::write(config_dir.join("config.json"), &config_bytes).unwrap();
-            fs::write(config_dir.join("state.db"), &state_db_bytes).unwrap();
+            let mut store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+            store
+                .stage_runtime_generation(
+                    &legacy_gen,
+                    &legacy_bin.to_string_lossy(),
+                    &legacy_sha,
+                    "service-install",
+                    10,
+                )
+                .unwrap();
+            store.activate_runtime_generation(&legacy_gen, 11).unwrap();
+            store
+                .stage_runtime_generation(
+                    &new_gen,
+                    &new_bin.to_string_lossy(),
+                    &new_sha,
+                    "service-install",
+                    20,
+                )
+                .unwrap();
+            drop(store);
+            let state_db_bytes = fs::read(config_dir.join("state.db")).unwrap();
 
             let paths = WindowsPaths {
                 home: root.join("home"),
@@ -3176,6 +3423,7 @@ mod tests {
                 new_gen,
                 legacy_bytes,
                 new_bytes,
+                legacy_sha,
                 new_sha,
                 new_bin,
                 shortcut_bytes,
@@ -3229,10 +3477,10 @@ mod tests {
                 generation_id: &self.new_gen,
                 sha: &self.new_sha,
                 previous_generation: Some(&self.legacy_gen),
+                previous_generation_sha: Some(&self.legacy_sha),
                 previous_startup_shortcut: true,
-                previous_run_value: None,
+                previous_legacy_run: false,
                 previous_link_enabled: link_enabled(&self.paths).unwrap_or(false),
-                previous_artifacts: capture_single_host_artifacts(&self.paths).unwrap(),
                 migration,
             }
         }
@@ -3719,7 +3967,7 @@ mod tests {
         boundary
             .stop_managed_process(&fx.paths.host_process, HOST_KIND)
             .unwrap();
-        restore_generation(&fx.paths, Some(&fx.legacy_gen)).unwrap();
+        restore_generation(&fx.paths, Some(&fx.legacy_gen), Some(&fx.legacy_sha)).unwrap();
         fx.seed_legacy_processes(&mut boundary);
         let manual_retry = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
         assert!(manual_retry.is_some());
@@ -3762,10 +4010,10 @@ mod tests {
             generation_id: &fx.new_gen,
             sha: &fx.new_sha,
             previous_generation: None,
+            previous_generation_sha: None,
             previous_startup_shortcut: false,
-            previous_run_value: None,
+            previous_legacy_run: false,
             previous_link_enabled: false,
-            previous_artifacts: capture_single_host_artifacts(&fx.paths).unwrap(),
             migration: None,
         };
         install_cutover_with(fresh_ctx, &mut boundary).unwrap();
@@ -3827,7 +4075,7 @@ mod tests {
         );
 
         let mut ctx = fx.install_ctx(None);
-        ctx.previous_run_value = Some(legacy_run.as_str());
+        ctx.previous_legacy_run = true;
         install_cutover_with(ctx, &mut boundary).unwrap();
 
         assert_eq!(
@@ -3836,9 +4084,11 @@ mod tests {
         );
         assert_eq!(boundary.run_value, None);
         assert!(fx.paths.rollback_record().is_file());
+        assert!(is_generation_rollback_available(&fx.paths));
 
         // Simulate upgrade-time mutations to Link switch, runtime-control/status, and shortcut.
         set_link_enabled(&fx.paths, false).unwrap();
+        fs::remove_file(&fx.paths.startup_shortcut).unwrap();
         fs::write(
             fx.paths.runtime_control_path(),
             format!("{{\"desired_active\":\"{}\"}}\n", fx.new_gen),
@@ -3863,20 +4113,13 @@ mod tests {
             current_generation(&fx.paths).as_deref(),
             Some(fx.legacy_gen.as_str())
         );
-        assert_eq!(
-            fs::read(&fx.paths.startup_shortcut).unwrap(),
-            fx.shortcut_bytes
-        );
+        assert!(startup_shortcut_owned(&fx.paths).unwrap());
         assert_eq!(boundary.run_value.as_deref(), Some(legacy_run.as_str()));
         assert!(link_enabled(&fx.paths).unwrap());
-        assert_eq!(
-            fs::read(fx.paths.runtime_control_path()).unwrap(),
-            orig_control
-        );
-        assert_eq!(
-            fs::read(fx.paths.runtime_status_path()).unwrap(),
-            orig_status
-        );
+        let control: Value =
+            serde_json::from_slice(&fs::read(fx.paths.runtime_control_path()).unwrap()).unwrap();
+        assert_eq!(control["desired_active"], fx.legacy_gen);
+        assert!(fx.paths.runtime_status_path().is_file());
         assert!(
             boundary
                 .managed_process_active(&fx.paths.host_process, HOST_KIND)
@@ -3891,6 +4134,7 @@ mod tests {
             .unwrap()
             .expect("rollback record must swap to previous active generation");
         assert_eq!(swapped.previous_generation, fx.new_gen);
+        assert!(!swapped.previous_legacy_run);
     }
 
     #[test]
@@ -3908,10 +4152,10 @@ mod tests {
             generation_id: &fx.new_gen,
             sha: &fx.new_sha,
             previous_generation: None,
+            previous_generation_sha: None,
             previous_startup_shortcut: false,
-            previous_run_value: None,
+            previous_legacy_run: false,
             previous_link_enabled: false,
-            previous_artifacts: capture_single_host_artifacts(&fx.paths).unwrap(),
             migration: None,
         };
         install_cutover_with(fresh_ctx, &mut boundary).unwrap();
@@ -4000,10 +4244,10 @@ mod tests {
             generation_id: &fx.new_gen,
             sha: &fx.new_sha,
             previous_generation: Some(&fx.new_gen),
+            previous_generation_sha: Some(&fx.new_sha),
             previous_startup_shortcut: true,
-            previous_run_value: None,
+            previous_legacy_run: false,
             previous_link_enabled: false,
-            previous_artifacts: capture_single_host_artifacts(&fx.paths).unwrap(),
             migration: None,
         };
         install_cutover_with(same_ctx, &mut boundary).unwrap();
@@ -4014,5 +4258,167 @@ mod tests {
                 .previous_generation,
             fx.legacy_gen
         );
+    }
+
+    #[test]
+    fn public_rollback_rejects_tampered_record_with_no_side_effects() {
+        let fx = MigrationFixture::new("rollback-tampered");
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap();
+        boundary.stops.clear();
+        boundary.spawns.clear();
+
+        fs::write(
+            fx.paths.rollback_record(),
+            format!(
+                r#"{{"schema_version":2,"previous_generation":"{}","previous_startup_shortcut":true,"previous_legacy_run":false,"previous_link_enabled":false,"previous_run_value":"calc.exe"}}"#,
+                fx.legacy_gen
+            ),
+        )
+        .unwrap();
+        assert!(!is_generation_rollback_available(&fx.paths));
+
+        let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(err.contains("invalid Windows rollback record"), "{err}");
+        assert!(boundary.stops.is_empty());
+        assert!(boundary.spawns.is_empty());
+        assert_eq!(
+            current_generation(&fx.paths).as_deref(),
+            Some(fx.new_gen.as_str())
+        );
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.new_bytes);
+    }
+
+    #[test]
+    fn public_rollback_rejects_target_binary_hash_mismatch_before_stop() {
+        let fx = MigrationFixture::new("rollback-hash-mismatch");
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap();
+        boundary.stops.clear();
+        boundary.spawns.clear();
+
+        fs::write(
+            fx.paths
+                .generations_dir
+                .join(&fx.legacy_gen)
+                .join("herdr-mcp.exe"),
+            b"tampered-target-exe",
+        )
+        .unwrap();
+        assert!(!is_generation_rollback_available(&fx.paths));
+
+        let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(err.contains("failed SHA-256 verification"), "{err}");
+        assert!(boundary.stops.is_empty());
+        assert!(boundary.spawns.is_empty());
+        assert_eq!(
+            current_generation(&fx.paths).as_deref(),
+            Some(fx.new_gen.as_str())
+        );
+    }
+
+    #[test]
+    fn public_rollback_record_commit_failure_switches_back_and_preserves_old_record() {
+        let fx = MigrationFixture::new("rollback-commit-fail");
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap();
+
+        boundary.fail_stage_rollback_record = Some("injected record stage failure".to_owned());
+        let stage_err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(
+            stage_err.contains("injected record stage failure"),
+            "{stage_err}"
+        );
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.new_bytes);
+        boundary.fail_stage_rollback_record = None;
+
+        boundary.fail_commit_rollback_record = Some("injected record commit failure".to_owned());
+        let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(err.contains("injected record commit failure"), "{err}");
+        assert!(err.contains("was restored"), "{err}");
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.new_bytes);
+        assert_eq!(
+            current_generation(&fx.paths).as_deref(),
+            Some(fx.new_gen.as_str())
+        );
+        assert_eq!(
+            read_rollback_record(&fx.paths.rollback_record())
+                .unwrap()
+                .unwrap()
+                .previous_generation,
+            fx.legacy_gen
+        );
+        let store = StateStore::open_in_dir(&fx.paths.config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            fx.new_gen
+        );
+    }
+
+    #[test]
+    fn public_rollback_recovery_failure_surfaces_honest_failure() {
+        let fx = MigrationFixture::new("rollback-recovery-fail");
+        set_link_enabled(&fx.paths, true).unwrap();
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap();
+
+        // Force rollback to fail during commit AND recovery to fail stopping the target host.
+        boundary.fail_commit_rollback_record = Some("injected commit failure".to_owned());
+        boundary.fail_stop_host_for_generation = Some((
+            fx.legacy_gen.clone(),
+            "injected recovery stop failure".to_owned(),
+        ));
+        let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(err.contains("injected commit failure"), "{err}");
+        assert!(err.contains("injected recovery stop failure"), "{err}");
+        assert!(
+            err.contains("failed to restore previous active generation"),
+            "{err}"
+        );
+        assert!(!err.contains("was restored"), "{err}");
+
+        // Also test recovery failure when Link verification fails during recovery.
+        let fx_link = MigrationFixture::new("rollback-recovery-link-fail");
+        set_link_enabled(&fx_link.paths, true).unwrap();
+        fs::write(
+            fx_link.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+        let mut link_boundary = FakeWindowsBoundary::new(
+            &fx_link.legacy_gen,
+            &fx_link.new_gen,
+            &fx_link.legacy_bytes,
+            &fx_link.new_bytes,
+        );
+        link_boundary.legacy_supports_host = true;
+        install_cutover_with(fx_link.install_ctx(None), &mut link_boundary).unwrap();
+
+        link_boundary.fail_link_ready = Some("injected link ready failure".to_owned());
+        let err = rollback_with(&fx_link.paths, &mut link_boundary).unwrap_err();
+        assert!(
+            err.contains("failed to restore previous active generation"),
+            "{err}"
+        );
+        assert!(err.contains("Link did not become ready"), "{err}");
+        assert!(!err.contains("was restored"), "{err}");
     }
 }
