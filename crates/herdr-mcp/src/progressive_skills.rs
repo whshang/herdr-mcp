@@ -55,9 +55,6 @@ pub const BROWSER_DISPATCH_STATUS_METHOD: &str = "herdr_mcp.browser_dispatch.sta
 pub const BROWSER_DISPATCH_STOP_METHOD: &str = "herdr_mcp.browser_dispatch.stop";
 pub const BROWSER_PAGE_LIFECYCLE_METHOD: &str = "herdr_mcp.browser_page.lifecycle";
 pub const BROWSER_PAGE_ACTION_METHOD: &str = "herdr_mcp.browser_page.action";
-pub const BILIBILI_VIDEO_TRANSCRIPT_METHOD: &str = "herdr_mcp.bilibili.video.transcript";
-pub const X_SEARCH_POSTS_METHOD: &str = "herdr_mcp.x.search.posts";
-pub const X_THREAD_READ_METHOD: &str = "herdr_mcp.x.thread.read";
 pub const DOUBAO_IMAGE_GENERATE_METHOD: &str = "herdr_mcp.doubao.image.generate";
 pub const DOUBAO_IMAGE_STATUS_METHOD: &str = "herdr_mcp.doubao.image.status";
 pub const WORKSTATION_PREFLIGHT_METHOD: &str = "herdr_mcp.workstation.preflight";
@@ -3169,30 +3166,6 @@ mod tests {
                 .iter()
                 .any(|value| value == "current_user_message"),
             "current_user_message stays optional evidence"
-        );
-
-        let methods = local_method_schemas("bilibili");
-        assert_eq!(methods.len(), 1);
-        assert_eq!(methods[0]["method"], BILIBILI_VIDEO_TRANSCRIPT_METHOD);
-        assert_eq!(methods[0]["access"], "read_only");
-        assert_eq!(
-            methods[0]["params"]["required"],
-            json!(["endpoint_ref", "page_ref"])
-        );
-
-        let methods = local_method_schemas("herdr_mcp.x.");
-        assert_eq!(methods.len(), 2);
-        assert_eq!(methods[0]["method"], X_SEARCH_POSTS_METHOD);
-        assert_eq!(methods[0]["access"], "read_only");
-        assert_eq!(
-            methods[0]["params"]["required"],
-            json!(["endpoint_ref", "page_ref", "query"])
-        );
-        assert_eq!(methods[1]["method"], X_THREAD_READ_METHOD);
-        assert_eq!(methods[1]["access"], "read_only");
-        assert_eq!(
-            methods[1]["params"]["required"],
-            json!(["endpoint_ref", "page_ref", "post_id"])
         );
 
         let methods = local_method_schemas("herdr_mcp.doubao.image.");

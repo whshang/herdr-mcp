@@ -25,9 +25,8 @@ adapter seam exists but is narrower than it looks: the page installs **one** ada
 singleton (`window.__H2W_ADAPTER__`, `extension/content/wake.js:58`) and the shared engine
 is ChatGPT-shaped — dozens of `ADAPTER.name === "chatgpt"` branches in `wake.js` for
 submit, settlement, queueing, artifacts, archive, HUD and recovery. On the other side,
-Bilibili / X / Doubao are **not** registered adapters either: they are bespoke
-`if (operation === "herdr_mcp.…")` handlers in `extension/background.js:3693`, `:3716`,
-`:3750`, `:3784` that happen to operate on BrowserPage records.
+Doubao is **not** a registered adapter either: it consists of bespoke
+`if (operation === "herdr_mcp.doubao.…")` handlers in `extension/background.js` that happen to operate on BrowserPage records (the non-AI site-specific RPC handlers were retired in `#980 B5`).
 
 The decoupling is therefore mostly **deletion and re-pointing**, not new machinery: the
 runtime's reservation/idempotency/delivery/grant authority is already provider-neutral
@@ -54,14 +53,12 @@ Adapter-shaped, but a single-adapter singleton rather than a registry:
 | Declared capabilities | `chatgpt.js:5-19` (`browserActuation`, `stopGeneration`, `sessionCreate`, `sessionOpen`, `titleProjection`, `chatModeGuard`), `claude.js:4`, `grok.js:4` |
 | Shared engine is ChatGPT-shaped | `extension/content/wake.js:488`, `:1041-1065`, `:1172`, `:1196`, `:1333-1392`, `:2533-2637`, `:2625-2720`, `:2962`, `:3191`, `:3624-3661`, `:5411`, `:6375` (dozens of `ADAPTER.name === "chatgpt"` branches) |
 
-Bilibili / X / Doubao are **not** adapters; they are bespoke handlers over BrowserPage
-records in the background worker:
+Doubao is **not** an adapter; it uses bespoke handlers over BrowserPage
+records in the background worker (non-AI site-specific handlers were retired in `#980 B5`):
 
 | Site | Evidence |
 | --- | --- |
-| Bilibili transcript | `extension/background.js:3693`, `:10437-10613` (`bilibili_*` error vocabulary, `/x/player/wbi/v2`, subtitle host checks) |
-| Doubao image generate/status | `extension/background.js:3716`, `:3750`, `:9515-10055` (`doubao_*` delivery/artifact vocabulary) |
-| X search/thread read | `extension/background.js:3784` |
+| Doubao image generate/status | `extension/background.js` (`doubao_*` delivery/artifact vocabulary) |
 
 So today there are two extension-side patterns and neither is the target: provider
 injectors (single adapter, ChatGPT-biased engine) and bespoke site RPC handlers.
@@ -153,7 +150,7 @@ One BrowserPage authority; provider behaviour becomes adapter-declared commands:
 MCP caller
   -> Runtime method (unchanged names: browser_session.create, browser_dispatch.submit,
      browser_dispatch.stop, browser_session.archive, …)
-  -> adapter registry lookup by adapter_id (chatgpt | claude | grok | bilibili | x | doubao)
+  -> adapter registry lookup by adapter_id (chatgpt | claude | grok | doubao)
   -> typed command with declared capabilities  (session.create/send/stop/archive/status)
   -> BrowserPage kernel executes; extension adapter maps DOM -> evidence
   -> Runtime settles delivery from evidence (one ledger, one state machine)

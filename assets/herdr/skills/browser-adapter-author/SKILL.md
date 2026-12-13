@@ -225,7 +225,4 @@ or cleanup checks.
 
 ## 9. Reference sites are platform UAT
 
-Bilibili, X, and Doubao are reference scenarios used to discover missing BrowserPage primitives and
-prove the platform. Do not hard-code those sites into the Runtime, this builtin Skill, or the
-BrowserPage kernel. The product goal is that any permitted website can be taught through the same
-project-Skill workflow.
+Doubao remains a builtin AI-provider reference scenario, while non-AI site-specific reading methods were retired in favor of the generic BrowserPage primitives. Do not hard-code general websites into the Runtime, this builtin Skill, or the BrowserPage kernel. The product goal is that any permitted website can be taught through the same project-Skill workflow.
