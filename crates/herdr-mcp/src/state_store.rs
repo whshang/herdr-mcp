@@ -9731,6 +9731,68 @@ pub(crate) fn read_active_runtime_generation_in(
     .map_err(|error| format!("cannot read active runtime generation: {error}"))
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn read_runtime_generation_in(
+    conn: &Connection,
+    generation_id: &str,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    conn.query_row(
+        "SELECT generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+         FROM runtime_generations WHERE generation_id = ?1",
+        [generation_id],
+        |row| {
+            Ok(RuntimeGenerationRecord {
+                generation_id: row.get(0)?,
+                runtime_path: row.get(1)?,
+                sha256: row.get(2)?,
+                source: row.get(3)?,
+                state: row.get(4)?,
+                installed_at: row.get(5)?,
+                activated_at: row.get(6)?,
+                deactivated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| format!("cannot read runtime generation {generation_id}: {error}"))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn read_runtime_generation_readonly(
+    config_dir: &Path,
+    generation_id: &str,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    reject_symlink(config_dir, "state dir")?;
+    let state_db_path = config_dir.join("state.db");
+    match std::fs::symlink_metadata(&state_db_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(format!(
+                    "state database {} must be a regular file",
+                    state_db_path.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect state database {}: {error}",
+                state_db_path.display()
+            ));
+        }
+    }
+    let conn =
+        Connection::open_with_flags(&state_db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("cannot open state.db read-only: {error}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|error| format!("cannot configure state.db read-only timeout: {error}"))?;
+    read_runtime_generation_in(&conn, generation_id)
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn read_latest_ready_service_rollback_in(
     conn: &Connection,
@@ -10563,6 +10625,14 @@ impl StateStore {
     #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
     pub fn active_runtime_generation(&self) -> Result<Option<RuntimeGenerationRecord>, String> {
         read_active_runtime_generation_in(&self.conn)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn runtime_generation(
+        &self,
+        generation_id: &str,
+    ) -> Result<Option<RuntimeGenerationRecord>, String> {
+        read_runtime_generation_in(&self.conn, generation_id)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -11895,6 +11965,54 @@ mod tests {
                 .unwrap(),
             Some(512)
         );
+    }
+
+    #[test]
+    fn read_runtime_generation_readonly_returns_state_and_timestamps_without_creating_db() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            read_runtime_generation_readonly(&dir, "rust-a")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !dir.join("state.db").exists(),
+            "read-only query must not create missing state.db"
+        );
+
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("rust-a", "/runtime/a", "sha-a", "install", 10)
+            .unwrap();
+        store
+            .stage_runtime_generation("rust-b", "/runtime/b", "sha-b", "install", 20)
+            .unwrap();
+        let staged_b = read_runtime_generation_readonly(&dir, "rust-b")
+            .unwrap()
+            .expect("staged generation should be readable");
+        assert_eq!(staged_b.state, "staged");
+        assert_eq!(staged_b.activated_at, None);
+        assert_eq!(staged_b.sha256, "sha-b");
+
+        store.activate_runtime_generation("rust-a", 30).unwrap();
+        let active_a = read_runtime_generation_readonly(&dir, "rust-a")
+            .unwrap()
+            .expect("active generation should be readable");
+        assert_eq!(active_a.state, "active");
+        assert_eq!(active_a.activated_at, Some(30));
+        assert_eq!(active_a.deactivated_at, None);
+
+        store.activate_runtime_generation("rust-b", 40).unwrap();
+        let previous_a = read_runtime_generation_readonly(&dir, "rust-a")
+            .unwrap()
+            .expect("demoted generation should be readable");
+        assert_eq!(previous_a.state, "previous");
+        assert_eq!(previous_a.activated_at, Some(30));
+        assert_eq!(previous_a.deactivated_at, Some(40));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
