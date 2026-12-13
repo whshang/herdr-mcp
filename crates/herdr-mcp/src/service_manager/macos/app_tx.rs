@@ -2480,6 +2480,16 @@ pub(super) fn stage_app_bundle_update(
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<StagedHostAppUpdate, String> {
+    stage_app_bundle_update_with_expected_sha256(paths, source_binary, None, version, ops)
+}
+
+pub(super) fn stage_app_bundle_update_with_expected_sha256(
+    paths: &ServicePaths,
+    source_binary: &Path,
+    expected_payload_sha256: Option<&str>,
+    version: &str,
+    ops: &dyn AppTransactionOps,
+) -> Result<StagedHostAppUpdate, String> {
     ensure_no_blocked_app_transaction(paths)?;
     ensure_applications_dir(paths)?;
     let expected_identity = ops.expected_identity(&paths.config_dir)?;
@@ -2496,6 +2506,13 @@ pub(super) fn stage_app_bundle_update(
         ops.checkpoint(AppTxFailurePoint::Staging)?;
         let unsigned = build_app_bundle(source_binary, &staging_bundle_path, version)?;
         let payload_sha256 = file_sha256(&unsigned)?;
+        if let Some(expected) = expected_payload_sha256
+            && !payload_sha256.eq_ignore_ascii_case(expected)
+        {
+            return Err(format!(
+                "staged app payload sha256 mismatch against verified ledger digest (expected {expected}, got {payload_sha256})"
+            ));
+        }
         if let Some(verified) = first_grant::reuse(
             paths,
             &staging_bundle_path,
@@ -2533,8 +2550,13 @@ pub(super) fn stage_app_bundle_update(
         }
     };
     let generation_id = format!("rust-{}", &verified.manifest_sha256[..16]);
-    let is_self_payload =
-        fs::canonicalize(source_binary).ok() == fs::canonicalize(&paths.orchestrator_binary).ok();
+    let is_self_payload = matches!(
+        (
+            fs::canonicalize(source_binary),
+            fs::canonicalize(&paths.orchestrator_binary),
+        ),
+        (Ok(source), Ok(orchestrator)) if source == orchestrator
+    );
     Ok(StagedHostAppUpdate {
         payload_sha256,
         version: version.into(),
@@ -4213,9 +4235,26 @@ pub(super) fn run_app_bundle_update(
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
+    run_app_bundle_update_with_expected_sha256(paths, lease, payload, None, version, ops)
+}
+
+pub(super) fn run_app_bundle_update_with_expected_sha256(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    payload: &Path,
+    expected_payload_sha256: Option<&str>,
+    version: &str,
+    ops: &dyn AppTransactionOps,
+) -> Result<Value, String> {
     verify_lease_matches(lease, paths)?;
     recover_unfinished_app_transaction_if_needed(paths, lease, ops)?;
-    let staged = stage_app_bundle_update(paths, payload, version, ops)?;
+    let staged = stage_app_bundle_update_with_expected_sha256(
+        paths,
+        payload,
+        expected_payload_sha256,
+        version,
+        ops,
+    )?;
     commit_staged_app_bundle_update(paths, lease, staged, ops)
 }
 
@@ -6637,6 +6676,257 @@ mod tests {
                 .unwrap_err()
                 .contains("sha256 mismatch")
         );
+    }
+
+    #[test]
+    fn swapped_payload_after_verification_is_refused_and_cleans_up_staged_candidate() {
+        let env = setup_bare_single_host_env("swapped-payload", false);
+        let gen_bin = env.paths.generations_dir.join(&env.gen_a).join("herdr-mcp");
+
+        // 1. SingleHostV1 --app: payload swapped after verification (inside identity init) is refused and staged candidate removed.
+        let single_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                fs::copy(&env.bin_b, &gen_bin).unwrap();
+                fs::set_permissions(&gen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(single_err.contains("sha256 mismatch"));
+        assert_eq!(env.ops.state.lock().unwrap().sign_calls, 0);
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert!(!env.paths.config_dir.join("first-app-grant.json").exists());
+        let remaining_candidates = fs::read_dir(&env.paths.applications_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".Herdr MCP.app.") || name.starts_with("Herdr MCP Staging ")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_candidates.is_empty(),
+            "unexpected staged candidates after refusal: {remaining_candidates:?}"
+        );
+
+        // 2. Split --app: payload swapped after resolve_split_app_source is refused during staging and candidate is cleaned up.
+        fs::copy(&env.paths.source_binary, &gen_bin).unwrap();
+        fs::set_permissions(&gen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut split_env = describe_service(Some(&env.plist_a), &env.paths)
+            .unwrap()
+            .env;
+        split_env.remove(SERVICE_LAYOUT_ENV_KEY);
+        let split_plist = encode_service_plist_for_layout(
+            &env.paths,
+            &split_env,
+            ServiceLayout::SplitCandidateV1,
+        )
+        .unwrap();
+        atomic_write_fsynced(&env.paths.plist, &split_plist, 0o600).unwrap();
+
+        let verified = migrate::resolve_split_app_source(&env.paths, &env.gen_a).unwrap();
+        fs::copy(&env.bin_b, &verified.path).unwrap();
+        fs::set_permissions(&verified.path, fs::Permissions::from_mode(0o755)).unwrap();
+        let split_err = stage_app_bundle_update_with_expected_sha256(
+            &env.paths,
+            &verified.path,
+            Some(&verified.sha256),
+            env!("CARGO_PKG_VERSION"),
+            &env.ops,
+        )
+        .unwrap_err();
+        assert!(split_err.contains("sha256 mismatch"));
+        assert_eq!(env.ops.state.lock().unwrap().sign_calls, 0);
+        let remaining_after_split = fs::read_dir(&env.paths.applications_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".Herdr MCP.app.") || name.starts_with("Herdr MCP Staging ")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_after_split.is_empty(),
+            "unexpected staged candidates after split refusal: {remaining_after_split:?}"
+        );
+    }
+
+    #[test]
+    fn split_app_migration_with_non_self_payload_records_installed_payload_commit() {
+        let mut env = setup_bare_single_host_env("split-non-self-commit", false);
+        env.paths.orchestrator_binary = env.bin_b.clone();
+        let mut split_env = describe_service(Some(&env.plist_a), &env.paths)
+            .unwrap()
+            .env;
+        split_env.remove(SERVICE_LAYOUT_ENV_KEY);
+        let split_plist = encode_service_plist_for_layout(
+            &env.paths,
+            &split_env,
+            ServiceLayout::SplitCandidateV1,
+        )
+        .unwrap();
+        atomic_write_fsynced(&env.paths.plist, &split_plist, 0o600).unwrap();
+
+        let verified = migrate::resolve_split_app_source(&env.paths, &env.gen_a).unwrap();
+        let preflight_health = json!({
+            "ok": true,
+            "version": "1.5.9",
+            "build": {
+                "package_version": "1.5.9",
+                "source_commit": "1111111111111111111111111111111111111111"
+            }
+        });
+        let staged_version = migrate::resolve_staged_app_version(
+            &env.paths,
+            &verified.path,
+            Some(&preflight_health),
+            "9.9.9-caller",
+        );
+        assert_eq!(staged_version, "1.5.9");
+
+        let staged = stage_app_bundle_update_with_expected_sha256(
+            &env.paths,
+            &verified.path,
+            Some(&verified.sha256),
+            &staged_version,
+            &env.ops,
+        )
+        .unwrap();
+        assert!(!staged.is_self_payload);
+
+        let installed_commit = "1111111111111111111111111111111111111111";
+        let caller_commit = "9999999999999999999999999999999999999999";
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &staged.generation_id,
+                &env.paths
+                    .generation_app_executable(&staged.generation_id)
+                    .to_string_lossy(),
+                &staged.verified.manifest_sha256,
+                "host_migrate",
+                2000,
+            )
+            .unwrap();
+        drop(store);
+
+        let booted_health = json!({
+            "ok": true,
+            "build": {
+                "source_commit": installed_commit
+            }
+        });
+        let committed = migrate::commit_migration_generation_transition(
+            &env.paths.config_dir,
+            &env.gen_a,
+            &staged.generation_id,
+            Some(&staged),
+            true,
+            &booted_health,
+            Some(caller_commit),
+        )
+        .unwrap();
+        assert_eq!(
+            committed.new_source_commit.as_deref(),
+            Some(installed_commit)
+        );
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        let latest = store.latest_generation_transition().unwrap().unwrap();
+        assert_eq!(
+            latest.new_generation.as_deref(),
+            Some(staged.generation_id.as_str())
+        );
+        assert_eq!(latest.new_source_commit.as_deref(), Some(installed_commit));
+        assert_ne!(latest.new_source_commit.as_deref(), Some(caller_commit));
+
+        // Non-self payload with unknown /health commit and no prior ledger commit records None (never caller's commit).
+        let gen_unknown = "rust-unknowncommit01";
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                gen_unknown,
+                &env.paths
+                    .generation_app_executable(gen_unknown)
+                    .to_string_lossy(),
+                &"c".repeat(64),
+                "host_migrate",
+                2001,
+            )
+            .unwrap();
+        drop(store);
+        let unknown_health = json!({
+            "ok": true,
+            "build": {
+                "commit": "unknown",
+                "source_commit": null
+            }
+        });
+        let no_commit = migrate::commit_migration_generation_transition(
+            &env.paths.config_dir,
+            &env.gen_a,
+            gen_unknown,
+            Some(&staged),
+            true,
+            &unknown_health,
+            Some(caller_commit),
+        )
+        .unwrap();
+        assert_eq!(no_commit.new_source_commit, None);
+
+        // Self payload with unknown /health commit falls back to caller's commit and caller's version.
+        env.paths.orchestrator_binary = verified.path.clone();
+        assert_eq!(
+            migrate::resolve_staged_app_version(
+                &env.paths,
+                &verified.path,
+                Some(&preflight_health),
+                "9.9.9-caller",
+            ),
+            "9.9.9-caller"
+        );
+        let self_staged = stage_app_bundle_update_with_expected_sha256(
+            &env.paths,
+            &verified.path,
+            Some(&verified.sha256),
+            "9.9.9-caller",
+            &env.ops,
+        )
+        .unwrap();
+        assert!(self_staged.is_self_payload);
+        let gen_self = "rust-selfcommit00001";
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                gen_self,
+                &env.paths
+                    .generation_app_executable(gen_self)
+                    .to_string_lossy(),
+                &"d".repeat(64),
+                "host_migrate",
+                2002,
+            )
+            .unwrap();
+        drop(store);
+        let self_commit = migrate::commit_migration_generation_transition(
+            &env.paths.config_dir,
+            &env.gen_a,
+            gen_self,
+            Some(&self_staged),
+            true,
+            &unknown_health,
+            Some(caller_commit),
+        )
+        .unwrap();
+        assert_eq!(
+            self_commit.new_source_commit.as_deref(),
+            Some(caller_commit)
+        );
+
+        staged.cleanup();
+        self_staged.cleanup();
     }
 
     #[test]
