@@ -900,6 +900,9 @@ function normalizeHerdrMentionAlias(value) {
       btn.getAttribute("type") || "",
     ].filter(Boolean).join(" ");
     if (/stop|interrupt|停止|中断|中斷|中止|generating|生成中|streaming|cancel|voice/i.test(blob)) return false;
+    if (typeof ADAPTER.isSendButton === "function") {
+      return Boolean(ADAPTER.isSendButton(btn));
+    }
     return /send|发送|傳送|發送|submit|提交|prompt/i.test(blob)
       || /send-button|chat-input-send|composer-send|chat-submit/i.test(blob);
   }
