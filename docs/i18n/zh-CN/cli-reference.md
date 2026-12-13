@@ -345,11 +345,12 @@ herdr-mcp update apply
 herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --execute --app
 herdr-mcp host migrate --restore-split
 herdr-mcp service rollback --restore-split
 ```
 
-在 macOS 上，`herdr-mcp host migrate` 将旧版拆分 LaunchAgent 收敛为受保护单宿主进程（`herdr-mcp host run`）：`--dry-run`（或裸 `host migrate`）只读输出预检盘点而不修改服务，`--execute` 执行带持久化日志的切换（`--force` 覆盖 TCC 门禁暂停），`--restore-split` 显式逆转已提交的单宿主拓扑。在 Linux 上不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 显式回退为拆分拓扑。生产迁移须由主人从独立终端执行（受管 `herdr_exec` 内会拒绝），详见[运行时升级](runtime-self-upgrade.md)。
+在 macOS 上，`herdr-mcp host migrate` 将旧版拆分 LaunchAgent 收敛为受保护单宿主进程（`herdr-mcp host run`）：`--dry-run`（或裸 `host migrate`）只读输出预检盘点而不修改服务，`--execute` 执行带持久化日志的切换（`--force` 覆盖 TCC 门禁暂停；`--app` 将拆分或裸单宿主安装切换为本机签名的 `~/Applications/Herdr MCP.app` / `single_host_app_v1`，首次会以 `authorization_required` 暂停并通过 `herdr-mcp permissions grant` 完成一次性完全磁盘访问授权，使后续更新保持 TCC，不可与 `--dry-run`、`--force` 或 `--restore-split` 混用），`--restore-split` 显式逆转已提交的单宿主拓扑。在 Linux 上不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 显式回退为拆分拓扑。生产迁移须由主人从独立终端执行（受管 `herdr_exec` 内会拒绝），详见[运行时升级](runtime-self-upgrade.md)。
 
 ## `config.json` 核心配置（1.5 独立模式与多终端）
 

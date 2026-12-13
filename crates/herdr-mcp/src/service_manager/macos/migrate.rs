@@ -18,7 +18,7 @@ use crate::migration_journal::{
     executor,
     preflight::{self, PreflightInventory},
 };
-use crate::single_host::{MigrationStepKind, RollbackMarkers, SingleHostLiveProbes};
+use crate::single_host::{HostOwnerMode, MigrationStepKind, RollbackMarkers, SingleHostLiveProbes};
 use crate::tcc_auth::{self, TCC_REAUTH_NEXT_STEP, TccUpdateGateDecision};
 
 const BROKER_RETENTION_STATE: &str = "retained_compatibility";
@@ -178,6 +178,7 @@ pub(crate) fn run_host_migrate(
     execute: bool,
     force_tcc: bool,
     restore_split: bool,
+    app: bool,
 ) -> Result<ExitCode, String> {
     if restore_split {
         if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
@@ -199,7 +200,7 @@ pub(crate) fn run_host_migrate(
         );
     }
     let paths = ServicePaths::discover()?;
-    execute_host_migration(&paths, force_tcc, None)
+    execute_host_migration(&paths, force_tcc, app, None)
 }
 
 fn now_ms_u64() -> u64 {
@@ -271,6 +272,17 @@ fn run_dry_run() -> Result<ExitCode, String> {
     let journal_summary: MigrationJournalSummary =
         migration_journal::probe_doctor_summary(&paths.config_dir);
 
+    let target_is_app = paths
+        .config_dir
+        .join("local-signing-identity.json")
+        .exists()
+        || app_tx::first_grant::has_pending_first_app_record(&paths.config_dir)
+            .ok()
+            .unwrap_or(false)
+        || installed_service_layout(&paths.home, &paths.config_dir, &paths.instance)
+            == Some(ServiceLayout::SingleHostAppV1);
+    let tcc_next_step = tcc_next_step_for_target(target_is_app);
+
     emit_progress(
         "dry_run",
         "This update changes herdr-mcp from 3-4 background processes to one protected host process.",
@@ -284,7 +296,7 @@ fn run_dry_run() -> Result<ExitCode, String> {
         ),
     );
     if !tcc_snapshot.ready {
-        emit_progress("authorization_required", TCC_REAUTH_NEXT_STEP);
+        emit_progress("authorization_required", tcc_next_step);
     }
 
     let output = json!({
@@ -300,7 +312,7 @@ fn run_dry_run() -> Result<ExitCode, String> {
         "next_action": if !inventory.preflight_ok {
             Some("resolve preflight_issues before running herdr-mcp host migrate --execute")
         } else if !tcc_snapshot.ready {
-            Some(TCC_REAUTH_NEXT_STEP)
+            Some(tcc_next_step)
         } else {
             Some("herdr-mcp host migrate --execute")
         },
@@ -1101,10 +1113,30 @@ fn collect_plist_hashes_after(
     map
 }
 
-fn pause_for_first_app_grant() -> Result<ExitCode, String> {
-    print_json(
-        &json!({"ok":false,"paused":true,"switched":false,"reason":"authorization_required","authorization_state":"required","next_action":tcc_auth::TCC_GRANT_NEXT_STEP,"resume_command":"herdr-mcp host migrate --execute"}),
-    )?;
+pub(super) fn tcc_next_step_for_target(target_is_app: bool) -> &'static str {
+    if target_is_app {
+        tcc_auth::TCC_GRANT_NEXT_STEP
+    } else {
+        TCC_REAUTH_NEXT_STEP
+    }
+}
+
+fn pause_for_first_app_grant(explicit_app: bool) -> Result<ExitCode, String> {
+    let resume_command = if explicit_app {
+        emit_progress("authorization_required", tcc_auth::TCC_GRANT_NEXT_STEP);
+        "herdr-mcp host migrate --execute --app"
+    } else {
+        "herdr-mcp host migrate --execute"
+    };
+    print_json(&json!({
+        "ok": false,
+        "paused": true,
+        "switched": false,
+        "reason": "authorization_required",
+        "authorization_state": "required",
+        "next_action": tcc_auth::TCC_GRANT_NEXT_STEP,
+        "resume_command": resume_command,
+    }))?;
     Ok(ExitCode::from(2))
 }
 
@@ -1118,9 +1150,225 @@ pub(super) fn should_pause_for_first_app_grant(
     confirmed_bridge_generation()
 }
 
+fn verify_migration_journal_allows_single_host_app(config_dir: &Path) -> Result<(), String> {
+    let resume = migration_journal::inspect_resume_state(config_dir);
+    match &resume.outcome {
+        ResumeOutcome::None => Ok(()),
+        ResumeOutcome::AlreadyCommitted => {
+            let persisted = resume
+                .journal
+                .as_ref()
+                .ok_or_else(|| "committed migration journal missing payload".to_owned())?;
+            if persisted.journal.to_mode == HostOwnerMode::SingleHost {
+                Ok(())
+            } else {
+                Err("existing migration journal is not a committed single-host transition; refusing app switch".to_owned())
+            }
+        }
+        ResumeOutcome::RolledBack => {
+            let persisted = resume
+                .journal
+                .as_ref()
+                .ok_or_else(|| "rolled-back migration journal missing payload".to_owned())?;
+            if persisted.journal.from_mode == HostOwnerMode::SingleHost {
+                Ok(())
+            } else {
+                Err("existing rolled-back migration journal does not target single-host; inspect before app switch".to_owned())
+            }
+        }
+        ResumeOutcome::AwaitingTccAuthorization => Err(
+            "existing bare-host migration is paused awaiting TCC authorization; cannot retarget to Herdr MCP.app"
+                .to_owned(),
+        ),
+        ResumeOutcome::Blocked { reason, detail, .. } => Err(format!(
+            "existing migration journal is blocked ({reason}): {detail}"
+        )),
+        other => Err(format!(
+            "existing migration journal is in unexpected state {other:?}; resolve before running host migrate --execute --app"
+        )),
+    }
+}
+
+fn verify_migration_journal_allows_split_app(config_dir: &Path) -> Result<(), String> {
+    let resume = migration_journal::inspect_resume_state(config_dir);
+    match &resume.outcome {
+        ResumeOutcome::None | ResumeOutcome::RolledBack => Ok(()),
+        ResumeOutcome::AlreadyCommitted => {
+            let id = resume
+                .journal
+                .as_ref()
+                .map(|j| j.journal.migration_id.as_str())
+                .unwrap_or("unknown");
+            Err(format!(
+                "migration '{id}' is already committed; automatic four-process restore or re-migration is forbidden"
+            ))
+        }
+        ResumeOutcome::AwaitingTccAuthorization => Err(
+            "existing bare-host migration is paused awaiting TCC authorization; cannot retarget to Herdr MCP.app"
+                .to_owned(),
+        ),
+        ResumeOutcome::Blocked { reason, detail, .. } => Err(format!(
+            "existing migration journal is blocked ({reason}): {detail}"
+        )),
+        other => Err(format!(
+            "existing migration journal is in unexpected state {other:?}; resolve before running host migrate"
+        )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct VerifiedInstalledPayload {
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
+}
+
+fn resolve_verified_installed_payload(
+    paths: &ServicePaths,
+    active: &crate::state_store::RuntimeGenerationRecord,
+) -> Result<VerifiedInstalledPayload, String> {
+    let Some((installed_binary, installed_sha)) =
+        inspect_installed_generation_binary(paths, &active.generation_id)?
+    else {
+        return Err(format!(
+            "installed runtime binary for managed generation {} is missing",
+            active.generation_id
+        ));
+    };
+    if !installed_sha.eq_ignore_ascii_case(&active.sha256) {
+        return Err(format!(
+            "installed generation {} sha256 mismatch against ledger",
+            active.generation_id
+        ));
+    }
+    let meta = fs::symlink_metadata(&installed_binary).map_err(|error| {
+        format!(
+            "cannot inspect installed generation binary {}: {error}",
+            installed_binary.display()
+        )
+    })?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!(
+            "installed runtime binary {} is not an executable file",
+            installed_binary.display()
+        ));
+    }
+    if !app_tx::is_self_payload(paths, &installed_binary) {
+        return Err(format!(
+            "host migrate --execute --app must be run from the active installed herdr-mcp binary (caller {}, expected {}); run `{} host migrate --execute --app`",
+            paths.orchestrator_binary.display(),
+            installed_binary.display(),
+            paths.current_binary.display(),
+        ));
+    }
+    Ok(VerifiedInstalledPayload {
+        path: installed_binary,
+        sha256: active.sha256.clone(),
+    })
+}
+
+pub(super) fn resolve_split_app_source(
+    paths: &ServicePaths,
+    previous_generation: &str,
+) -> Result<VerifiedInstalledPayload, String> {
+    verify_migration_journal_allows_split_app(&paths.config_dir)?;
+    let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?.ok_or_else(|| {
+        "host migrate --execute --app requires an existing owned Rust service plist".to_owned()
+    })?;
+    let existing = describe_service(Some(&existing_bytes), paths)?;
+    if existing.kind != ServiceKind::Rust {
+        return Err("host migrate --execute --app requires an owned Rust service plist".to_owned());
+    }
+    let (_, active) = verify_active_managed_generation(paths, &existing)?;
+    if active.generation_id != previous_generation {
+        return Err("preflight generation does not match active managed generation".to_owned());
+    }
+    resolve_verified_installed_payload(paths, &active)
+}
+
+pub(super) fn execute_app_single_host_branch_with(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    ops: &dyn app_tx::AppTransactionOps,
+    init_identity: impl FnOnce(&ServicePaths) -> Result<(), String>,
+) -> Result<Option<ExitCode>, String> {
+    let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?.ok_or_else(|| {
+        "host migrate --execute --app requires an existing owned Rust service plist".to_owned()
+    })?;
+    let existing = describe_service(Some(&existing_bytes), paths)?;
+    if existing.kind != ServiceKind::Rust {
+        return Err("host migrate --execute --app requires an owned Rust service plist".to_owned());
+    }
+    match existing.layout {
+        Some(ServiceLayout::SingleHostV1) => {
+            let (_, active) = verify_active_managed_generation(paths, &existing)?;
+            let installed_payload = resolve_verified_installed_payload(paths, &active)?;
+            verify_migration_journal_allows_single_host_app(&paths.config_dir)?;
+            init_identity(paths)?;
+            match app_tx::run_app_bundle_update_with_expected_sha256(
+                paths,
+                lease,
+                &installed_payload.path,
+                Some(&installed_payload.sha256),
+                env!("CARGO_PKG_VERSION"),
+                ops,
+            ) {
+                Ok(result) => {
+                    print_json(&result)?;
+                    Ok(Some(ExitCode::SUCCESS))
+                }
+                Err(error) if error == tcc_auth::FIRST_APP_GRANT_REQUIRED => {
+                    Ok(Some(pause_for_first_app_grant(true)?))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Some(ServiceLayout::SingleHostAppV1) => {
+            let (_, active) = verify_active_managed_generation(paths, &existing)?;
+            let current_gen = active.generation_id;
+            verify_migration_journal_allows_single_host_app(&paths.config_dir)?;
+            let identity = ops.expected_identity(&paths.config_dir)?;
+            let meta = app_tx::read_app_bundle_metadata(paths, &current_gen)?;
+            if crate::local_signing_identity::compare_requirements(
+                Some(&meta.designated_requirement),
+                Some(&identity.designated_requirement),
+            ) != crate::local_signing_identity::IdentityContinuity::Same
+                || !meta
+                    .certificate_fingerprint
+                    .eq_ignore_ascii_case(&identity.certificate_fingerprint)
+            {
+                return Err(
+                    "existing single_host_app_v1 identity does not match expected pinned identity"
+                        .to_owned(),
+                );
+            }
+            ops.verify_bundle(
+                &paths.stable_app_bundle,
+                &identity,
+                Some(&meta.manifest_sha256),
+                Some(&meta.executable_sha256),
+            )?;
+            print_json(&json!({
+                "ok": true,
+                "already_migrated": true,
+                "switched": false,
+                "layout": ServiceLayout::SingleHostAppV1.as_str(),
+                "generation": current_gen,
+                "app_bundle": paths.stable_app_bundle,
+            }))?;
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        Some(ServiceLayout::SplitCandidateV1) => Ok(None),
+        None => Err(
+            "host migrate --execute --app refused: unknown or unsupported service layout"
+                .to_owned(),
+        ),
+    }
+}
+
 pub(super) fn execute_host_migration(
     paths: &ServicePaths,
     force_tcc: bool,
+    app: bool,
     inject: Option<FailureCheckpoint>,
 ) -> Result<ExitCode, String> {
     let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
@@ -1133,6 +1381,16 @@ pub(super) fn execute_host_migration(
         &paths.config_dir,
         &crate::qualification::generation_trigger("host_migrate"),
     )?;
+    if app
+        && let Some(code) = execute_app_single_host_branch_with(
+            paths,
+            &lease,
+            &app_tx::RealAppTransactionOps,
+            |p| app_tx::first_grant::ensure_local_signing_identity(p).map(|_| ()),
+        )?
+    {
+        return Ok(code);
+    }
     let total_start = Instant::now();
     let mut phase_durations_ms: BTreeMap<String, u64> = BTreeMap::new();
     let elapsed_ms =
@@ -1162,36 +1420,51 @@ pub(super) fn execute_host_migration(
     if backup.supervisor_plist.is_some() && inventory.supervisor_plist.owned != Some(true) {
         return Err("existing supervisor plist is not owned by herdr-mcp".to_owned());
     }
-    let use_app_bundle = paths
-        .config_dir
-        .join("local-signing-identity.json")
-        .exists();
+    let verified_split_payload = if app {
+        let payload = resolve_split_app_source(paths, &previous_generation)?;
+        app_tx::first_grant::ensure_local_signing_identity(paths)?;
+        Some(payload)
+    } else {
+        None
+    };
+    // An explicit `--app` must never silently fall back to the bare
+    // single-host layout; a missing identity is refused by App signing.
+    let use_app_bundle = app
+        || paths
+            .config_dir
+            .join("local-signing-identity.json")
+            .exists();
     if should_pause_for_first_app_grant(use_app_bundle, || {
         crate::updater::is_confirmed_bridge_generation(&paths.config_dir)
     })? {
-        return pause_for_first_app_grant();
+        return pause_for_first_app_grant(false);
     }
     let mut staged_app = if use_app_bundle {
-        Some(app_tx::stage_app_bundle_update(
+        let (payload_path, expected_sha256) = match verified_split_payload.as_ref() {
+            Some(payload) => (payload.path.as_path(), Some(payload.sha256.as_str())),
+            None => (paths.source_binary.as_path(), None),
+        };
+        Some(app_tx::stage_app_bundle_update_with_expected_sha256(
             paths,
-            &paths.source_binary,
+            payload_path,
+            expected_sha256,
             env!("CARGO_PKG_VERSION"),
             &app_tx::RealAppTransactionOps,
         )?)
     } else {
         None
     };
-    if let Some(app) = staged_app.as_ref()
+    if let Some(staged) = staged_app.as_ref()
         && let Err(error) = app_tx::first_grant::require(
             paths,
             &previous_generation,
-            app,
+            staged,
             &app_tx::RealAppTransactionOps,
         )
     {
         staged_app.take().unwrap().cleanup();
         if error == tcc_auth::FIRST_APP_GRANT_REQUIRED {
-            return pause_for_first_app_grant();
+            return pause_for_first_app_grant(app);
         }
         return Err(error);
     }
@@ -3387,7 +3660,7 @@ mod tests {
             FailureCheckpoint::AfterHostBootstrapBeforeHealth,
             FailureCheckpoint::BeforeJournalCommit,
         ] {
-            let err = execute_host_migration(&fx.paths, true, Some(checkpoint)).unwrap_err();
+            let err = execute_host_migration(&fx.paths, true, false, Some(checkpoint)).unwrap_err();
             assert!(
                 err.contains(checkpoint.label()),
                 "expected {} error, got: {err}",
@@ -3431,9 +3704,13 @@ mod tests {
         }
 
         // Post-commit cleanup failure MUST NOT auto-restore the 4-process layout.
-        let post_err =
-            execute_host_migration(&fx.paths, true, Some(FailureCheckpoint::AfterCommitCleanup))
-                .unwrap_err();
+        let post_err = execute_host_migration(
+            &fx.paths,
+            true,
+            false,
+            Some(FailureCheckpoint::AfterCommitCleanup),
+        )
+        .unwrap_err();
         assert!(post_err.contains("already committed"));
         let server_bytes = fs::read(&fx.paths.plist).unwrap();
         let desc = describe_service(Some(&server_bytes), &fx.paths).unwrap();
@@ -3469,7 +3746,7 @@ mod tests {
         );
         assert_eq!(fx.snapshot_bytes(), original);
 
-        execute_host_migration(&fx.paths, true, None).unwrap();
+        execute_host_migration(&fx.paths, true, false, None).unwrap();
         let host_server = fs::read(&fx.paths.plist).unwrap();
         assert_eq!(
             describe_service(Some(&host_server), &fx.paths)
@@ -3574,7 +3851,7 @@ mod tests {
         let Some(fx) = IsolatedFourProcessFixture::new("reverse-failure") else {
             return;
         };
-        execute_host_migration(&fx.paths, true, None).unwrap();
+        execute_host_migration(&fx.paths, true, false, None).unwrap();
         let host_before = fx.snapshot_single_host_bytes();
 
         let err = execute_reverse_migration(

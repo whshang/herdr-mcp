@@ -432,6 +432,7 @@ macOS 移行コマンド（`crates/herdr-mcp/src/service_manager/macos/migrate.r
 herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --execute --app
 herdr-mcp host migrate --restore-split
 ```
 
@@ -445,6 +446,7 @@ herdr-mcp service rollback --restore-split
 
 - `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`：読み取り専用の事前インベントリ確認（`preflight_ok`・`preflight_issues`）、LaunchAgent/TCC 状態、移行ジャーナル要約を表示し、サービス設定は変更しません。
 - `herdr-mcp host migrate --execute`：ジャーナル付きの split→単一ホスト切替を実行します。対象 generation と単一ホスト plist をステージングし、split plist と forward archive をバックアップし、TCC 認可を確認（未認可時は `--force` 指定がない限り `tcc_authorization_required` で一時停止）したうえで、旧 Link/server/supervisor を終了証明付きで停止してから単一ホストを起動し、ヘルスと単一 Link を検証してコミットします。コミット前の失敗は自動で中止・split 復元され、`cutover_committed=true` 以降は自動復元しません。
+- `herdr-mcp host migrate --execute --app`：macOS で `split_candidate_v1` または素の `single_host_v1` からローカル署名済み `~/Applications/Herdr MCP.app`（`single_host_app_v1`）へ明示的に切り替えます（`--execute` 必須、`--dry-run`・`--force`・`--restore-split` とは併用不可）。初回切替時は `authorization_required`（終了コード 2）で一時停止するため、`herdr-mcp permissions grant` で 1 回だけフルディスクアクセスを許可したうえで `herdr-mcp host migrate --execute --app` を再実行すると切替がコミットされ、以降の更新では同一ローカル署名 ID により TCC 認可が維持されます。
 - `herdr-mcp host migrate --restore-split`：コミット後の明示的な逆移行を実行します（`--dry-run`・`--execute`・`--force` とは併用不可）。独立した逆移行ジャーナル、forward archive、単一ホスト復旧バックアップを用いて単一ホストを停止し、split plist の復元とハッシュ・MCP・TCC・単一 Link を検証し、シークレットを含まない本番演習チェックリスト付きエビデンスを出力します。途中の失敗時は正確な単一ホスト状態に復旧します。TCC 境界を跨ぐ場合は保護フォルダの再認可が必要になることがあります。Linux では `host migrate` は非対応で、代わりに `herdr-mcp service rollback --restore-split` で明示的にトポロジを戻します。
 - Windows 実機移行の運用制約：`hc exec` / `hc run` で実行したコマンドはジョブオブジェクト（Job Object）内で動作するため、コマンド終了時に `install` が起動した子孫プロセスが終了させられます。Windows 実機で `install` を実行する際は `Win32_Process::Create`（例：`Invoke-CimMethod Win32_Process Create`）経由でジョブから切り離して起動してください。
 

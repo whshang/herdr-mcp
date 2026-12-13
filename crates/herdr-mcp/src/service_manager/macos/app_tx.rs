@@ -593,7 +593,7 @@ fn read_app_layout_marker(paths: &ServicePaths) -> Result<Option<AppLayoutMarker
     Ok(Some(marker))
 }
 
-fn read_app_bundle_metadata(
+pub(super) fn read_app_bundle_metadata(
     paths: &ServicePaths,
     generation_id: &str,
 ) -> Result<AppBundleMetadata, String> {
@@ -2471,12 +2471,32 @@ pub(super) fn archive_app_bundle_generation(
     Ok(gen_bundle)
 }
 
+pub(super) fn is_self_payload(paths: &ServicePaths, source_binary: &Path) -> bool {
+    matches!(
+        (
+            fs::canonicalize(source_binary),
+            fs::canonicalize(&paths.orchestrator_binary),
+        ),
+        (Ok(source), Ok(orchestrator)) if source == orchestrator
+    )
+}
+
 /// Construct `~/Applications/.Herdr MCP.app.<tx>.new`, sign it with the pinned
 /// local signing identity, and verify bundle integrity, DR, Bundle ID, Mach-O
 /// architecture, and absence of `com.apple.quarantine`.
 pub(super) fn stage_app_bundle_update(
     paths: &ServicePaths,
     source_binary: &Path,
+    version: &str,
+    ops: &dyn AppTransactionOps,
+) -> Result<StagedHostAppUpdate, String> {
+    stage_app_bundle_update_with_expected_sha256(paths, source_binary, None, version, ops)
+}
+
+pub(super) fn stage_app_bundle_update_with_expected_sha256(
+    paths: &ServicePaths,
+    source_binary: &Path,
+    expected_payload_sha256: Option<&str>,
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<StagedHostAppUpdate, String> {
@@ -2496,6 +2516,13 @@ pub(super) fn stage_app_bundle_update(
         ops.checkpoint(AppTxFailurePoint::Staging)?;
         let unsigned = build_app_bundle(source_binary, &staging_bundle_path, version)?;
         let payload_sha256 = file_sha256(&unsigned)?;
+        if let Some(expected) = expected_payload_sha256
+            && !payload_sha256.eq_ignore_ascii_case(expected)
+        {
+            return Err(format!(
+                "staged app payload sha256 mismatch against verified ledger digest (expected {expected}, got {payload_sha256})"
+            ));
+        }
         if let Some(verified) = first_grant::reuse(
             paths,
             &staging_bundle_path,
@@ -2533,8 +2560,7 @@ pub(super) fn stage_app_bundle_update(
         }
     };
     let generation_id = format!("rust-{}", &verified.manifest_sha256[..16]);
-    let is_self_payload =
-        fs::canonicalize(source_binary).ok() == fs::canonicalize(&paths.orchestrator_binary).ok();
+    let is_self_payload = is_self_payload(paths, source_binary);
     Ok(StagedHostAppUpdate {
         payload_sha256,
         version: version.into(),
@@ -3694,32 +3720,8 @@ pub(super) fn commit_staged_app_bundle_update(
             plist_bytes,
             was_loaded: hw_loaded,
         });
-        let previous_current = current_target(paths)?
-            .ok_or_else(|| "single-host runtime/current pointer is missing".to_owned())?;
-        let previous_generation = generation_id_from_target(&previous_current)
-            .filter(|id| crate::single_host::is_valid_managed_generation(id))
-            .ok_or_else(|| "single-host update requires a managed source generation".to_owned())?
-            .to_owned();
-        if existing
-            .env
-            .get("HERDR_MCP_RUNTIME_GENERATION")
-            .map(String::as_str)
-            != Some(previous_generation.as_str())
-        {
-            return Err("service plist generation does not match runtime/current".to_owned());
-        }
-        {
-            let active_gen =
-                crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
-                    crate::state_store::read_active_runtime_generation_in(tx)
-                        .map(|maybe_rec| maybe_rec.map(|record| record.generation_id))
-                })?;
-            if active_gen.as_deref() != Some(previous_generation.as_str()) {
-                return Err(
-                    "single-host generation ledger does not match runtime/current".to_owned(),
-                );
-            }
-        }
+        let (previous_current, active_gen) = verify_active_managed_generation(paths, &existing)?;
+        let previous_generation = active_gen.generation_id;
         let old_pid = ops
             .service_pid(&paths.service_label)
             .ok_or_else(|| "single-host update requires a running managed host".to_owned())?;
@@ -4200,6 +4202,7 @@ pub(super) fn commit_staged_app_bundle_update(
         );
     }
 
+    let rollback_ready = existing.layout == Some(ServiceLayout::SingleHostAppV1);
     let mut result = json!({
         "ok": true,
         "implementation": "rust",
@@ -4216,7 +4219,7 @@ pub(super) fn commit_staged_app_bundle_update(
         "plist": paths.plist,
         "host_pid": new_pid,
         "rollback_id": rollback_id,
-        "rollback_ready": true,
+        "rollback_ready": rollback_ready,
         "retired_health_watchdog": retire_health_watchdog.is_some(),
         "backup_bundle_gc_ok": cleanup_error.is_none(),
     });
@@ -4236,9 +4239,26 @@ pub(super) fn run_app_bundle_update(
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
+    run_app_bundle_update_with_expected_sha256(paths, lease, payload, None, version, ops)
+}
+
+pub(super) fn run_app_bundle_update_with_expected_sha256(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    payload: &Path,
+    expected_payload_sha256: Option<&str>,
+    version: &str,
+    ops: &dyn AppTransactionOps,
+) -> Result<Value, String> {
     verify_lease_matches(lease, paths)?;
     recover_unfinished_app_transaction_if_needed(paths, lease, ops)?;
-    let staged = stage_app_bundle_update(paths, payload, version, ops)?;
+    let staged = stage_app_bundle_update_with_expected_sha256(
+        paths,
+        payload,
+        expected_payload_sha256,
+        version,
+        ops,
+    )?;
     commit_staged_app_bundle_update(paths, lease, staged, ops)
 }
 
@@ -5937,6 +5957,7 @@ mod tests {
         first_grant::confirm(&env.paths, &env.ops).unwrap();
         let result = update().unwrap();
         assert_eq!(result["ok"], true);
+        assert_eq!(result["rollback_ready"], false);
         assert_ne!(result["generation"], env.gen_a);
     }
 
@@ -6063,6 +6084,439 @@ mod tests {
         );
         assert_eq!(fs::read(&env.paths.plist).unwrap(), before);
         assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert_eq!(
+            migrate::tcc_next_step_for_target(true),
+            tcc_auth::TCC_GRANT_NEXT_STEP
+        );
+        assert_eq!(
+            migrate::tcc_next_step_for_target(false),
+            tcc_auth::TCC_REAUTH_NEXT_STEP
+        );
+    }
+
+    fn setup_bare_single_host_env(tag: &str, with_committed_journal: bool) -> TestEnv {
+        let root = isolated_root(tag);
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(home.join("Library/LaunchAgents")).unwrap();
+        let bin_a = root.join("source-a");
+        let bin_b = root.join("source-b");
+        fs::copy("/usr/bin/true", &bin_a).unwrap();
+        fs::copy("/usr/bin/false", &bin_b).unwrap();
+        fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seq = NEXT_TX_TEST.fetch_add(1, Ordering::Relaxed);
+        let instance = InstanceId::parse(&format!("tcc3s3-{seq}")).unwrap();
+        let mut paths = ServicePaths::for_values(
+            instance,
+            home,
+            config_dir.clone(),
+            bin_a.clone(),
+            bin_a.clone(),
+            root.join("herdr.sock"),
+        );
+        let prepared = prepare_generation(&paths).unwrap();
+        let gen_a = prepared.generation_id.clone();
+        switch_current_generation_id(&paths, &gen_a).unwrap();
+        paths.orchestrator_binary = prepared.binary.clone();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert(
+            "HERDR_MCP_TOKEN".to_owned(),
+            "test-token-do-not-leak".to_owned(),
+        );
+        env_map.insert("HERDR_MCP_HOST".to_owned(), "127.0.0.1".to_owned());
+        env_map.insert("HERDR_MCP_PORT".to_owned(), paths.port.to_string());
+        env_map.insert("HERDR_MCP_RUNTIME_GENERATION".to_owned(), gen_a.clone());
+        env_map.insert("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned());
+        let plist_a =
+            encode_service_plist_for_layout(&paths, &env_map, ServiceLayout::SingleHostV1).unwrap();
+        atomic_write_fsynced(&paths.plist, &plist_a, 0o600).unwrap();
+
+        let mut store = StateStore::open_in_dir(&paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &gen_a,
+                &prepared.binary.to_string_lossy(),
+                &prepared.sha256,
+                "test-seed",
+                1000,
+            )
+            .unwrap();
+        store.activate_runtime_generation(&gen_a, 1001).unwrap();
+
+        let lease = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        if with_committed_journal {
+            let inv =
+                crate::migration_journal::tests::synthetic_valid_inventory("rust-prev000000000001");
+            let opened = crate::migration_journal::executor::open_planned(
+                &paths.config_dir,
+                &lease,
+                &gen_a,
+                &inv,
+                1_700_000_000_001,
+            )
+            .unwrap();
+            let migration_id = opened.journal.migration_id;
+            for step in [
+                crate::single_host::MigrationStepKind::Inventory,
+                crate::single_host::MigrationStepKind::StageGeneration,
+                crate::single_host::MigrationStepKind::StageHostService,
+                crate::single_host::MigrationStepKind::VerifyTccAuthorization,
+                crate::single_host::MigrationStepKind::CutoverServices,
+                crate::single_host::MigrationStepKind::VerifyPostCutover,
+            ] {
+                crate::migration_journal::executor::begin_step(
+                    &paths.config_dir,
+                    &lease,
+                    &migration_id,
+                    step,
+                    None,
+                    1_700_000_000_002,
+                )
+                .unwrap();
+                crate::migration_journal::executor::complete_step(
+                    &paths.config_dir,
+                    &lease,
+                    &migration_id,
+                    step,
+                    None,
+                    1_700_000_000_003,
+                )
+                .unwrap();
+            }
+        }
+
+        let identity = fake_identity("AA");
+        let ops = FakeAppTransactionOps::new(identity);
+        ops.bootstrap(&paths.plist, &paths.service_label).unwrap();
+        ops.state.lock().unwrap().sign_calls = 0;
+        TestEnv {
+            root: root.clone(),
+            paths,
+            lease,
+            _cleanup: RootCleanup(root),
+            ops,
+            bin_b,
+            gen_a,
+            manifest_a: prepared.sha256,
+            plist_a,
+            marker_a: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nonbridge_opt_in_and_explicit_app_branch_guards() {
+        // 1. Without --app, read-only TCC / pending status never creates local-signing-identity.json.
+        let bare = setup_bare_single_host_env("optin-bare", false);
+        let id_path = bare.paths.config_dir.join("local-signing-identity.json");
+        assert!(!id_path.exists());
+        assert!(
+            first_grant::pending_first_app_bundle(&bare.paths.config_dir, &bare.paths.home)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let _env_guard = crate::test_env::lock();
+            let prev_home = std::env::var_os("HOME");
+            unsafe { std::env::set_var("HOME", &bare.paths.home) };
+            let status =
+                tcc_auth::collect_managed_host_tcc_status(&bare.paths.config_dir, bare.paths.port);
+            unsafe {
+                match prev_home {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+            assert_ne!(status.probe, "first_app_awaiting_grant");
+        }
+        assert!(!id_path.exists());
+
+        // 2. SingleHostAppV1 + --app verifies existing identity and returns already-done without re-sign/switch.
+        let app_env = setup_active_app_env("optin-already-app");
+        let mut init_called = false;
+        let outcome = migrate::execute_app_single_host_branch_with(
+            &app_env.paths,
+            &app_env.lease,
+            &app_env.ops,
+            |_| {
+                init_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, Some(ExitCode::SUCCESS));
+        assert!(!init_called);
+        assert_eq!(app_env.ops.state.lock().unwrap().sign_calls, 0);
+        assert!(app_env.ops.state.lock().unwrap().stop_calls.is_empty());
+
+        // 3. Unknown layout, unmanaged source, and bare AwaitingTccAuthorization journal refuse before init_identity.
+        let unknown_plist = encode_service_plist(
+            &bare.paths,
+            &describe_service(Some(&bare.plist_a), &bare.paths)
+                .unwrap()
+                .env,
+        )
+        .unwrap();
+        let unknown_env = setup_bare_single_host_env("optin-unknown", false);
+        atomic_write_fsynced(&unknown_env.paths.plist, &unknown_plist, 0o600).unwrap();
+        let mut init_unknown = false;
+        assert!(
+            migrate::execute_app_single_host_branch_with(
+                &unknown_env.paths,
+                &unknown_env.lease,
+                &unknown_env.ops,
+                |_| {
+                    init_unknown = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!init_unknown);
+
+        // Unmanaged runtime/current target escaping generations/
+        let unmanaged_env = setup_bare_single_host_env("optin-unmanaged", false);
+        let outside_dir = unmanaged_env.root.join("outside-bin");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::copy("/usr/bin/true", outside_dir.join("herdr-mcp")).unwrap();
+        fs::remove_file(&unmanaged_env.paths.current_link).unwrap();
+        symlink(&outside_dir, &unmanaged_env.paths.current_link).unwrap();
+        let mut init_unmanaged = false;
+        assert!(
+            migrate::execute_app_single_host_branch_with(
+                &unmanaged_env.paths,
+                &unmanaged_env.lease,
+                &unmanaged_env.ops,
+                |_| {
+                    init_unmanaged = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!init_unmanaged);
+
+        // Conflicting bare AwaitingTccAuthorization journal must not be retargeted to App.
+        let conflict_env = setup_bare_single_host_env("optin-conflict-journal", false);
+        let inv =
+            crate::migration_journal::tests::synthetic_valid_inventory("rust-prev000000000001");
+        let opened = crate::migration_journal::executor::open_planned(
+            &conflict_env.paths.config_dir,
+            &conflict_env.lease,
+            &conflict_env.gen_a,
+            &inv,
+            1_700_000_000_001,
+        )
+        .unwrap();
+        let mid = opened.journal.migration_id;
+        for step in [
+            crate::single_host::MigrationStepKind::Inventory,
+            crate::single_host::MigrationStepKind::StageGeneration,
+            crate::single_host::MigrationStepKind::StageHostService,
+        ] {
+            crate::migration_journal::executor::begin_step(
+                &conflict_env.paths.config_dir,
+                &conflict_env.lease,
+                &mid,
+                step,
+                None,
+                1_700_000_000_002,
+            )
+            .unwrap();
+            crate::migration_journal::executor::complete_step(
+                &conflict_env.paths.config_dir,
+                &conflict_env.lease,
+                &mid,
+                step,
+                None,
+                1_700_000_000_003,
+            )
+            .unwrap();
+        }
+        crate::migration_journal::executor::pause_for_tcc(
+            &conflict_env.paths.config_dir,
+            &conflict_env.lease,
+            &mid,
+            "bare_tcc_pause".to_owned(),
+            1_700_000_000_004,
+        )
+        .unwrap();
+        let mut init_conflict = false;
+        let err = migrate::execute_app_single_host_branch_with(
+            &conflict_env.paths,
+            &conflict_env.lease,
+            &conflict_env.ops,
+            |_| {
+                init_conflict = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot retarget"));
+        assert!(!init_conflict);
+    }
+
+    #[test]
+    fn bare_single_host_app_switch_pauses_recovers_and_commits_keeping_committed_journal() {
+        let env = setup_bare_single_host_env("bare-to-app", true);
+        let migration_dir = env.paths.config_dir.join("migration");
+        let active_ptr_path = migration_dir.join("active-journal.json");
+        let active_ptr_before = fs::read(&active_ptr_path).unwrap();
+        let committed_journal_id =
+            crate::migration_journal::inspect_resume_state(&env.paths.config_dir)
+                .journal
+                .unwrap()
+                .journal
+                .migration_id;
+        let committed_journal_path =
+            migration_dir.join(format!("migration-journal-{committed_journal_id}.json"));
+        let committed_journal_before = fs::read(&committed_journal_path).unwrap();
+
+        let initial_pid = env.ops.service_pid(&env.paths.service_label).unwrap();
+        let initial_current = current_target(&env.paths).unwrap();
+
+        // 1. First run pauses at first-grant gate (exit 2), keeping old host/plist/current/ledger/journal intact.
+        let pause =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pause, Some(ExitCode::from(2)));
+        assert_eq!(
+            env.ops.service_pid(&env.paths.service_label),
+            Some(initial_pid)
+        );
+        assert_eq!(current_target(&env.paths).unwrap(), initial_current);
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert!(
+            first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read(&active_ptr_path).unwrap(), active_ptr_before);
+        assert_eq!(
+            fs::read(&committed_journal_path).unwrap(),
+            committed_journal_before
+        );
+
+        // 2. Grant denied / revoked -> still pauses and preserves running bare host.
+        assert!(first_grant::confirm(&env.paths, &env.ops).is_err());
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fda = false;
+        let revoked =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(revoked, Some(ExitCode::from(2)));
+        assert_eq!(
+            env.ops.service_pid(&env.paths.service_label),
+            Some(initial_pid)
+        );
+        assert_eq!(current_target(&env.paths).unwrap(), initial_current);
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+        assert!(!env.paths.stable_app_bundle.exists());
+
+        // 3. Grant succeeds, pre-commit failure at Health -> restores old bare generation/plist/current/ledger & committed journal.
+        env.ops.state.lock().unwrap().fda = true;
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Health);
+        let failed =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failed.contains("previous generation was restored"));
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+        assert_eq!(current_target(&env.paths).unwrap(), initial_current);
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert_eq!(
+            env.ops.state.lock().unwrap().running_generation.as_deref(),
+            Some(env.gen_a.as_str())
+        );
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            env.gen_a
+        );
+        assert_eq!(fs::read(&active_ptr_path).unwrap(), active_ptr_before);
+        assert_eq!(
+            fs::read(&committed_journal_path).unwrap(),
+            committed_journal_before
+        );
+
+        // 4. Clear fault, re-stage & confirm first grant, retry -> commits SingleHostAppV1 and preserves committed journal.
+        env.ops.state.lock().unwrap().fail_at = None;
+        let pause_again =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pause_again, Some(ExitCode::from(2)));
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let committed =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(committed, Some(ExitCode::SUCCESS));
+        assert_eq!(
+            describe_service(Some(&fs::read(&env.paths.plist).unwrap()), &env.paths)
+                .unwrap()
+                .layout,
+            Some(ServiceLayout::SingleHostAppV1)
+        );
+        assert_ne!(current_target(&env.paths).unwrap(), initial_current);
+        assert!(env.paths.stable_app_bundle.is_dir());
+        assert_eq!(fs::read(&active_ptr_path).unwrap(), active_ptr_before);
+        assert_eq!(
+            fs::read(&committed_journal_path).unwrap(),
+            committed_journal_before
+        );
+    }
+
+    #[test]
+    fn cross_version_app_continuity_requires_same_cert_and_key() {
+        let env = setup_active_app_env("continuity");
+        let before_plist = fs::read(&env.paths.plist).unwrap();
+        let before_current = current_target(&env.paths).unwrap();
+        let before_manifest = bundle_manifest_sha256(&env.paths.stable_app_bundle).unwrap();
+
+        // Missing signing key / signer failure fails closed before mutating stable bundle or plist.
+        env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Sign);
+        let sign_err = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops)
+            .unwrap_err();
+        assert!(sign_err.contains("Sign"));
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), before_plist);
+        assert_eq!(current_target(&env.paths).unwrap(), before_current);
+        assert_eq!(
+            bundle_manifest_sha256(&env.paths.stable_app_bundle).unwrap(),
+            before_manifest
+        );
+
+        // Same cert & DR with distinct payload (different cdhash) updates without re-entering first grant.
+        env.ops.state.lock().unwrap().fail_at = None;
+        let updated =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        assert_eq!(updated["ok"], json!(true));
+        assert_eq!(updated["rollback_ready"], json!(true));
+        assert_ne!(updated["generation"], env.gen_a);
+        assert!(
+            first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -6078,6 +6532,318 @@ mod tests {
         );
         assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
         assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+    }
+
+    #[test]
+    fn missing_identity_json_with_pending_candidate_refuses_without_creating_cert_or_deleting_candidate()
+     {
+        let env = setup_bare_single_host_env("missing-id-pending", false);
+        let pause =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pause, Some(ExitCode::from(2)));
+
+        let id_path = env.paths.config_dir.join("local-signing-identity.json");
+        assert!(!id_path.exists());
+        let pending = first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+            .unwrap()
+            .unwrap();
+        assert!(pending.bundle.is_dir());
+        let candidate_before = snapshot_dir_bytes(&pending.bundle);
+        let grant_record_path = env.paths.config_dir.join("first-app-grant.json");
+        let grant_record_before = fs::read(&grant_record_path).unwrap();
+
+        let mut create_called = false;
+        let err = migrate::execute_app_single_host_branch_with(
+            &env.paths,
+            &env.lease,
+            &env.ops,
+            |paths| {
+                first_grant::ensure_local_signing_identity_with(
+                    paths,
+                    "local signing identity bootstrap requires the default slot",
+                    crate::local_signing_identity::macos::load_local_signing_config,
+                    |_, _| {
+                        create_called = true;
+                        Ok(fake_identity("CC"))
+                    },
+                    |_, _| Ok(()),
+                )
+                .map(|_| ())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("local signing identity is missing"));
+        assert!(err.contains("first-app-grant.json"));
+        assert!(!create_called);
+        assert!(!id_path.exists());
+        assert_eq!(snapshot_dir_bytes(&pending.bundle), candidate_before);
+        assert_eq!(fs::read(&grant_record_path).unwrap(), grant_record_before);
+
+        // Mismatched loaded identity also refuses without creating a new cert or deleting candidate.
+        let mismatch_err = first_grant::ensure_local_signing_identity_with(
+            &env.paths,
+            "local signing identity bootstrap requires the default slot",
+            |cfg| Ok(Some((cfg.join("login.keychain-db"), fake_identity("DD")))),
+            |_, _| {
+                create_called = true;
+                Ok(fake_identity("EE"))
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(mismatch_err.contains("does not match pending first-App grant record"));
+        assert!(!create_called);
+        assert_eq!(snapshot_dir_bytes(&pending.bundle), candidate_before);
+        assert_eq!(fs::read(&grant_record_path).unwrap(), grant_record_before);
+
+        // Mismatched identity during staging/require also preserves the pending candidate.
+        {
+            let mut state = env.ops.state.lock().unwrap();
+            state.expected_identity = fake_identity("EE");
+            state.signer_identity = state.expected_identity.clone();
+        }
+        assert!(
+            run_app_bundle_update(
+                &env.paths,
+                &env.lease,
+                &env.paths.source_binary,
+                "1.5.1",
+                &env.ops
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot_dir_bytes(&pending.bundle), candidate_before);
+        assert_eq!(fs::read(&grant_record_path).unwrap(), grant_record_before);
+    }
+
+    #[test]
+    fn symlinked_or_unverified_generation_source_is_refused_before_identity_creation() {
+        let env = setup_bare_single_host_env("unverified-gen-source", false);
+        let gen_dir = env.paths.generations_dir.join(&env.gen_a);
+        let gen_bin = gen_dir.join("herdr-mcp");
+        let external_dir = env.paths.config_dir.parent().unwrap().join("external-gen");
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::copy(&env.paths.source_binary, external_dir.join("herdr-mcp")).unwrap();
+        fs::set_permissions(
+            external_dir.join("herdr-mcp"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // 1. Symlinked generation directory must fail closed before identity creation.
+        fs::remove_dir_all(&gen_dir).unwrap();
+        symlink(&external_dir, &gen_dir).unwrap();
+        let mut init_called = false;
+        let dir_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(dir_err.contains("installed generation directory must not be a symlink"));
+        assert!(!init_called);
+        assert!(
+            migrate::resolve_split_app_source(&env.paths, &env.gen_a)
+                .unwrap_err()
+                .contains("installed generation directory must not be a symlink")
+        );
+
+        // 2. Symlinked generation binary must fail closed before identity creation.
+        fs::remove_file(&gen_dir).unwrap();
+        fs::create_dir_all(&gen_dir).unwrap();
+        symlink(external_dir.join("herdr-mcp"), &gen_bin).unwrap();
+        let bin_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(bin_err.contains("installed generation binary must not be a symlink"));
+        assert!(!init_called);
+
+        // 3. Ledger SHA-256 mismatch must fail closed before identity creation.
+        fs::remove_file(&gen_bin).unwrap();
+        fs::copy(&env.bin_b, &gen_bin).unwrap();
+        fs::set_permissions(&gen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let sha_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(sha_err.contains("sha256 mismatch"));
+        assert!(!init_called);
+        assert!(
+            migrate::resolve_split_app_source(&env.paths, &env.gen_a)
+                .unwrap_err()
+                .contains("sha256 mismatch")
+        );
+    }
+
+    #[test]
+    fn swapped_payload_after_verification_is_refused_and_cleans_up_staged_candidate() {
+        let env = setup_bare_single_host_env("swapped-payload", false);
+        let gen_bin = env.paths.generations_dir.join(&env.gen_a).join("herdr-mcp");
+
+        // 1. SingleHostV1 --app: payload swapped after verification (inside identity init) is refused and staged candidate removed.
+        let single_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                fs::copy(&env.bin_b, &gen_bin).unwrap();
+                fs::set_permissions(&gen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(single_err.contains("sha256 mismatch"));
+        assert_eq!(env.ops.state.lock().unwrap().sign_calls, 0);
+        assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
+        assert!(!env.paths.config_dir.join("first-app-grant.json").exists());
+        let remaining_candidates = fs::read_dir(&env.paths.applications_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".Herdr MCP.app.") || name.starts_with("Herdr MCP Staging ")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_candidates.is_empty(),
+            "unexpected staged candidates after refusal: {remaining_candidates:?}"
+        );
+
+        // 2. Split --app: payload swapped after resolve_split_app_source is refused during staging and candidate is cleaned up.
+        fs::copy(&env.paths.source_binary, &gen_bin).unwrap();
+        fs::set_permissions(&gen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut split_env = describe_service(Some(&env.plist_a), &env.paths)
+            .unwrap()
+            .env;
+        split_env.remove(SERVICE_LAYOUT_ENV_KEY);
+        let split_plist = encode_service_plist_for_layout(
+            &env.paths,
+            &split_env,
+            ServiceLayout::SplitCandidateV1,
+        )
+        .unwrap();
+        atomic_write_fsynced(&env.paths.plist, &split_plist, 0o600).unwrap();
+
+        let verified = migrate::resolve_split_app_source(&env.paths, &env.gen_a).unwrap();
+        fs::copy(&env.bin_b, &verified.path).unwrap();
+        fs::set_permissions(&verified.path, fs::Permissions::from_mode(0o755)).unwrap();
+        let split_err = stage_app_bundle_update_with_expected_sha256(
+            &env.paths,
+            &verified.path,
+            Some(&verified.sha256),
+            env!("CARGO_PKG_VERSION"),
+            &env.ops,
+        )
+        .unwrap_err();
+        assert!(split_err.contains("sha256 mismatch"));
+        assert_eq!(env.ops.state.lock().unwrap().sign_calls, 0);
+        let remaining_after_split = fs::read_dir(&env.paths.applications_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(".Herdr MCP.app.") || name.starts_with("Herdr MCP Staging ")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_after_split.is_empty(),
+            "unexpected staged candidates after split refusal: {remaining_after_split:?}"
+        );
+    }
+
+    #[test]
+    fn non_self_caller_for_app_migration_is_refused_before_identity_creation() {
+        let mut env = setup_bare_single_host_env("non-self-caller-app", false);
+        let id_path = env.paths.config_dir.join("local-signing-identity.json");
+        let grant_path = env.paths.config_dir.join("first-app-grant.json");
+        let assert_nothing_staged = |applications_dir: &Path| {
+            let remaining = fs::read_dir(applications_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.starts_with(".Herdr MCP.app.") || name.starts_with("Herdr MCP Staging ")
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                remaining.is_empty(),
+                "unexpected staged candidates after refusal: {remaining:?}"
+            );
+            assert!(!id_path.exists());
+            assert!(!grant_path.exists());
+        };
+        let expected_cmd_hint = format!(
+            "{} host migrate --execute --app",
+            env.paths.current_binary.display()
+        );
+
+        // 1. SingleHostV1 + --app: non-self caller refused before identity creation, nothing staged.
+        env.paths.orchestrator_binary = env.bin_b.clone();
+        let mut init_called = false;
+        let single_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(single_err.contains(&expected_cmd_hint));
+        assert!(!init_called);
+        assert_eq!(env.ops.state.lock().unwrap().sign_calls, 0);
+        assert_nothing_staged(&env.paths.applications_dir);
+
+        // 2. SingleHostV1 + --app: uncanonicalizable/missing caller also refused before identity creation.
+        env.paths.orchestrator_binary = env.root.join("missing-caller");
+        let missing_single_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(missing_single_err.contains(&expected_cmd_hint));
+        assert!(!init_called);
+        assert_nothing_staged(&env.paths.applications_dir);
+
+        // 3. SplitCandidateV1 + --app: non-self and uncanonicalizable callers refused before identity creation.
+        let mut split_env = describe_service(Some(&env.plist_a), &env.paths)
+            .unwrap()
+            .env;
+        split_env.remove(SERVICE_LAYOUT_ENV_KEY);
+        let split_plist = encode_service_plist_for_layout(
+            &env.paths,
+            &split_env,
+            ServiceLayout::SplitCandidateV1,
+        )
+        .unwrap();
+        atomic_write_fsynced(&env.paths.plist, &split_plist, 0o600).unwrap();
+
+        env.paths.orchestrator_binary = env.bin_b.clone();
+        let split_err = migrate::resolve_split_app_source(&env.paths, &env.gen_a).unwrap_err();
+        assert!(split_err.contains(&expected_cmd_hint));
+        assert_nothing_staged(&env.paths.applications_dir);
+
+        env.paths.orchestrator_binary = env.root.join("missing-caller");
+        let missing_split_err =
+            migrate::resolve_split_app_source(&env.paths, &env.gen_a).unwrap_err();
+        assert!(missing_split_err.contains(&expected_cmd_hint));
+        assert_nothing_staged(&env.paths.applications_dir);
+
+        // Positive control: caller invoked via runtime/current symlink canonicalizes to installed payload and succeeds.
+        env.paths.orchestrator_binary = env.paths.current_binary.clone();
+        let verified = migrate::resolve_split_app_source(&env.paths, &env.gen_a).unwrap();
+        assert_eq!(
+            fs::canonicalize(&verified.path).unwrap(),
+            fs::canonicalize(env.paths.generations_dir.join(&env.gen_a).join("herdr-mcp")).unwrap()
+        );
     }
 
     #[test]

@@ -318,11 +318,12 @@ Production Link は Rust runtime が担当し、active installed runtime generat
 herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --execute --app
 herdr-mcp host migrate --restore-split
 herdr-mcp service rollback --restore-split
 ```
 
-macOS では、`herdr-mcp host migrate` が従来の分割 LaunchAgent を単一の保護ホストプロセス（`herdr-mcp host run`）へ統合します。`--dry-run`（または引数なしの `host migrate`）はサービスを変更せず事前確認インベントリのみ表示し、`--execute` はジャーナル付き切替を実行し（`--force` は TCC 一時停止を上書き）、`--restore-split` はコミット済み単一ホスト構成を明示的に分割構成へ戻します。Linux では `host migrate` は非対応で、`herdr-mcp service rollback --restore-split` が分割構成への明示的ロールバックを行います。本番移行はオーナーが独立した端末から実行する必要があります（`herdr_exec` 内は拒否）。詳細は[自己更新ガイド](runtime-self-upgrade.md)を参照してください。
+macOS では、`herdr-mcp host migrate` が従来の分割 LaunchAgent を単一の保護ホストプロセス（`herdr-mcp host run`）へ統合します。`--dry-run`（または引数なしの `host migrate`）はサービスを変更せず事前確認インベントリのみ表示し、`--execute` はジャーナル付き切替を実行し（`--force` は TCC 一時停止を上書き；`--app` は分割または素の単一ホスト環境をローカル署名済み `~/Applications/Herdr MCP.app` / `single_host_app_v1` へ切り替え、`authorization_required` で一時停止して `herdr-mcp permissions grant` による 1 回限りのフルディスクアクセス許可後に以降の更新で TCC を維持し、`--dry-run`・`--force`・`--restore-split` とは併用不可）、`--restore-split` はコミット済み単一ホスト構成を明示的に分割構成へ戻します。Linux では `host migrate` は非対応で、`herdr-mcp service rollback --restore-split` が分割構成への明示的ロールバックを行います。本番移行はオーナーが独立した端末から実行する必要があります（`herdr_exec` 内は拒否）。詳細は[自己更新ガイド](runtime-self-upgrade.md)を参照してください。
 
 ## `config.json` 主要設定（1.5 単体モードと端末チャネル）
 

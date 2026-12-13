@@ -114,6 +114,7 @@ pub enum HostCommand {
         execute: bool,
         force_tcc: bool,
         restore_split: bool,
+        app: bool,
     },
 }
 
@@ -3139,7 +3140,7 @@ fn parse_candidate(args: &[String]) -> Result<Command, String> {
 fn parse_host(args: &[String]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(
-            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force] | --restore-split]>"
+            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force | --app] | --restore-split]>"
                 .to_owned(),
         );
     };
@@ -3168,12 +3169,14 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
             let mut execute = false;
             let mut force_tcc = false;
             let mut restore_split = false;
+            let mut app = false;
             for arg in rest {
                 match arg.as_str() {
                     "--dry-run" => dry_run = true,
                     "--execute" => execute = true,
                     "--force" => force_tcc = true,
                     "--restore-split" => restore_split = true,
+                    "--app" => app = true,
                     value => return Err(format!("unknown host migrate argument '{value}'")),
                 }
             }
@@ -3192,10 +3195,20 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
             if force_tcc && !execute {
                 return Err("host migrate --force requires --execute".to_owned());
             }
+            if app && (restore_split || dry_run || force_tcc) {
+                return Err(
+                    "host migrate --app cannot be combined with --dry-run, --force, or --restore-split"
+                        .to_owned(),
+                );
+            }
+            if app && !execute {
+                return Err("host migrate --app requires --execute".to_owned());
+            }
             Ok(Command::Host(HostCommand::Migrate {
                 execute,
                 force_tcc,
                 restore_split,
+                app,
             }))
         }
         other => Err(format!(
@@ -3662,6 +3675,7 @@ Advanced / internal:\n\
   herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n\
   herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n\
   herdr-mcp service rollback --restore-split  (Linux & Windows; explicit topology rollback)\n\
+  herdr-mcp host migrate [--dry-run | --execute [--force | --app] | --restore-split]  (macOS; --execute --app switches to locally signed ~/Applications/Herdr MCP.app with a one-time Full Disk Access grant so updates keep TCC)\n\
   herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n\
   herdr-mcp link status\n\
   herdr-mcp link run\n\
@@ -6935,6 +6949,7 @@ mod tests {
                 execute: false,
                 force_tcc: false,
                 restore_split: false,
+                app: false,
             })
         );
         assert_eq!(
@@ -6945,6 +6960,7 @@ mod tests {
                 execute: false,
                 force_tcc: false,
                 restore_split: false,
+                app: false,
             })
         );
         assert_eq!(
@@ -6955,6 +6971,7 @@ mod tests {
                 execute: true,
                 force_tcc: false,
                 restore_split: false,
+                app: false,
             })
         );
         assert_eq!(
@@ -6965,6 +6982,18 @@ mod tests {
                 execute: true,
                 force_tcc: true,
                 restore_split: false,
+                app: false,
+            })
+        );
+        assert_eq!(
+            parse(args(&["host", "migrate", "--execute", "--app"]))
+                .unwrap()
+                .command,
+            Command::Host(HostCommand::Migrate {
+                execute: true,
+                force_tcc: false,
+                restore_split: false,
+                app: true,
             })
         );
         assert_eq!(
@@ -6975,11 +7004,27 @@ mod tests {
                 execute: false,
                 force_tcc: false,
                 restore_split: true,
+                app: false,
             })
         );
-        assert!(parse(args(&["host", "migrate", "--dry-run", "--execute"])).is_err());
-        assert!(parse(args(&["host", "migrate", "--restore-split", "--execute"])).is_err());
-        assert!(parse(args(&["host", "migrate", "--force"])).is_err());
+        assert_eq!(
+            parse(args(&["host", "migrate", "--dry-run", "--execute"])).unwrap_err(),
+            "host migrate --dry-run cannot be combined with --execute or --force"
+        );
+        assert!(parse(args(&["host", "migrate", "--dry-run", "--app"])).is_err());
+        assert_eq!(
+            parse(args(&["host", "migrate", "--restore-split", "--execute"])).unwrap_err(),
+            "host migrate --restore-split cannot be combined with --dry-run, --execute, or --force"
+        );
+        assert!(parse(args(&["host", "migrate", "--restore-split", "--app"])).is_err());
+        assert_eq!(
+            parse(args(&["host", "migrate", "--force"])).unwrap_err(),
+            "host migrate --force requires --execute"
+        );
+        assert!(parse(args(&["host", "migrate", "--app"])).is_err());
+        assert!(parse(args(&["host", "migrate", "--execute", "--force", "--app"])).is_err());
         assert!(parse(args(&["host", "migrate", "--unknown"])).is_err());
+        assert!(help().contains("herdr-mcp host migrate"));
+        assert!(help().contains("--execute [--force | --app]"));
     }
 }
