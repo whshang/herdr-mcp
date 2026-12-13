@@ -440,6 +440,8 @@ impl CacheState {
             "title",
             "display_agent",
             "state_change_seq",
+            "dispatch_id",
+            "turn_id",
         ] {
             if let Some(value) = input.data.get(key) {
                 digest.insert(key.to_owned(), value.clone());

@@ -58,6 +58,8 @@ fn parse_retention_ms(raw: Option<&str>) -> u64 {
         .unwrap_or(PROMPT_TASK_TTL_MS)
 }
 const PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS: u64 = 10_000;
+const EVENT_HISTORY_GAP_LIMIT: u64 = 2048;
+const INITIAL_DIGEST_TAIL_GAP_LIMIT: u64 = 64;
 const MAX_REPLAY_JSON_BYTES: usize = 128 * 1024;
 const STATE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WAIT_MS: u64 = 25_000;
@@ -515,6 +517,16 @@ struct PromptTaskRecord {
     remote_tui_status: Option<crate::herdr_native::RemoteTuiAgentSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
+    /// #1009 Phase A: durable `DeliveryUncertain` reason preserved across
+    /// notification delivery (which clears `notification_error`). Only
+    /// `"activity_start_timeout"` is eligible for late same-turn recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_uncertain_reason: Option<String>,
+    /// #1009 Phase A: set when a timed-out task recovers to `Running` via a
+    /// late same-turn `working` event so subsequent settlement still requires
+    /// matching `(dispatch_id, turn_id)` or `worker_done` with `turn_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    require_turn_identity_to_settle: bool,
     #[serde(skip)]
     gate: Option<DecisionGate>,
 }
@@ -689,7 +701,7 @@ impl PromptTaskRecord {
                         "action": "herdr_mcp.agent.read",
                         "target": pane,
                         "cursor": self.terminal_cursor,
-                        "reason": self.notification_error,
+                        "reason": self.delivery_uncertain_reason.as_ref().or(self.notification_error.as_ref()),
                         "meaning": "the prompt may or may not have reached the agent; read the pane before re-dispatching",
                     }),
                 );
@@ -1372,10 +1384,10 @@ impl PromptRegistry {
             PromptTaskLifecycle::AwaitingActivity
         };
         let mut activity_observed = (is_core_target || is_remote_tui) && submitted == Some(true);
-        // This is the Runtime-owned turn envelope for this submission. It is
-        // stable immediately, while exact_native_turn remains false until Herdr
-        // exposes a native prompt-turn identity.
-        let mut turn_id = Some(runtime_turn_id(task_id, "dispatch"));
+        // This is the Runtime-owned turn envelope for this submission. Keeping
+        // it invariant across submit-time activity ensures an injected
+        // `--turn-id` matches `task.turn_id` on late recovery.
+        let turn_id = Some(runtime_turn_id(task_id, "dispatch"));
         let after_status = after.and_then(|state| state.agent_status.as_deref());
         let after_seq = after.and_then(|state| state.state_change_seq);
         let seq_advanced = baseline_seq
@@ -1386,10 +1398,6 @@ impl PromptRegistry {
         {
             lifecycle = PromptTaskLifecycle::Running;
             activity_observed = true;
-            turn_id = Some(runtime_turn_id(
-                task_id,
-                &format!("seq:{}", after_seq.unwrap_or_default()),
-            ));
         }
         // Pin the dispatch to the pane's observed seq when one was reported;
         // an interrupt later refuses once the pane moves past it.
@@ -1480,6 +1488,8 @@ impl PromptRegistry {
             remote_tui_seq_field: None,
             remote_tui_status: core_init.remote_tui_status,
             audit,
+            delivery_uncertain_reason: None,
+            require_turn_identity_to_settle: false,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
             mark_delivery_uncertain(&mut record, now, "delivery_state_unknown_at_submit");
@@ -1625,6 +1635,13 @@ impl PromptRegistry {
                 "summary must be at most 2048 bytes after stripping control characters",
             );
         }
+        let reported_turn = match optional_str(params, "turn_id") {
+            Ok(Some(value)) if value.is_empty() || value.len() > 128 => {
+                return invalid("turn_id must be a non-empty string up to 128 bytes");
+            }
+            Ok(value) => value,
+            Err(error) => return error,
+        };
         let Ok(guard) = self.inner.task_mutations.lock() else {
             return json!({"ok": false, "code": "agent_task_store_unavailable"});
         };
@@ -1641,20 +1658,56 @@ impl PromptRegistry {
         if kind == "heartbeat" && task.is_terminal() {
             return json!({"ok": false, "code": "agent_task_terminal"});
         }
+        if (activity_timeout_open(&task)
+            || (!task.lifecycle.is_terminal() && task.require_turn_identity_to_settle))
+            && self.seal_recovery_fences(&mut task)
+        {
+            if let Err(error) = self.save_task(&task, None) {
+                return json!({"ok": false, "code": "agent_task_store_unavailable", "message": error});
+            }
+            if kind == "heartbeat" && task.is_terminal() {
+                return json!({"ok": false, "code": "agent_task_terminal"});
+            }
+        }
+        if reported_turn.is_some_and(|turn_id| task.turn_id.as_deref() != Some(turn_id)) {
+            return json!({"ok": false, "code": "task_identity_mismatch"});
+        }
         let now = self.now_ms();
-        let newly_completed = kind == "worker_done" && !task.is_terminal() && task.gate.is_none();
+        let recoverable = activity_timeout_open(&task);
+        let non_terminal_lifecycle = !task.lifecycle.is_terminal();
+        let strict_turn_required =
+            recoverable || (non_terminal_lifecycle && task.require_turn_identity_to_settle);
+        let turn_matches =
+            reported_turn.is_some_and(|turn_id| task.turn_id.as_deref() == Some(turn_id));
+        if kind == "worker_done" && strict_turn_required && !turn_matches {
+            drop(guard);
+            return json!({
+                "ok": false,
+                "code": "worker_done_turn_required",
+                "message": "activity_start_timeout recovery and post-recovery settlement require the matching turn_id",
+                "task": task.public_json_at(now),
+            });
+        }
+        let newly_completed =
+            kind == "worker_done" && task.gate.is_none() && (non_terminal_lifecycle || recoverable);
         if kind == "heartbeat" {
             task.last_heartbeat_at_ms = Some(now);
         } else {
             task.worker_done_at_ms = Some(now);
             task.worker_done_summary = summary;
             if newly_completed {
+                if recoverable {
+                    clear_receipt_for_recovery(&mut task);
+                }
                 task.lifecycle = PromptTaskLifecycle::Completed;
                 task.terminal_status = Some("worker_done".to_owned());
                 task.status_source = Some("worker_done".to_owned());
                 task.terminal_at_ms = Some(now);
                 task.terminal_cursor = None;
                 task.awaiting_children = None;
+                task.notification_error = None;
+                task.delivery_uncertain_reason = None;
+                task.require_turn_identity_to_settle = false;
                 task.notification_state = "pending".to_owned();
                 update_steering(&mut task);
             }
@@ -3064,7 +3117,8 @@ impl PromptRegistry {
             tracker_entries.extend(recent_entries);
             tracker_entries.extend(active_entries);
             tracker_entries.extend(pending_terminal_entries.into_iter().filter(|(task, _)| {
-                task.notification_state == "pending" && task.parent_target.is_some()
+                (task.notification_state == "pending" && task.parent_target.is_some())
+                    || delivery_timeout_can_recover(task)
             }));
             self.refresh_task_activity_index(&tracker_entries, writes_before);
             tracker_entries.into_iter().map(|(task, _)| task).collect()
@@ -3073,46 +3127,63 @@ impl PromptRegistry {
         };
         self.repair_supersession_gaps_in(&recent_tasks);
         let mut seen = HashSet::with_capacity(tracker_tasks.len());
+        let mut pending_parent_notifications = false;
         for task in tracker_tasks {
             if !seen.insert(task.task_id.clone()) {
                 continue;
             }
-            if task.is_terminal() {
-                if task.notification_state == "pending" && task.parent_target.is_some() {
-                    self.maybe_notify_parent(&task);
-                } else {
-                    self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
-                }
-            } else {
-                let _ = self.reconcile_task(&task.task_id);
-            }
+            pending_parent_notifications |= self.reconcile_tracker_task(&task, writes_before);
         }
         for task_id in self.task_activity_index_task_ids() {
             if !seen.insert(task_id.clone()) {
                 continue;
             }
-            self.reconcile_indexed_task_id(&task_id);
+            pending_parent_notifications |= self.reconcile_indexed_task_id(&task_id);
+        }
+        if pending_parent_notifications {
+            self.sweep_pending_parent_notifications_bounded(
+                PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND,
+                PARENT_NOTIFICATION_SWEEP_TIME_BUDGET,
+            );
         }
     }
 
-    fn reconcile_indexed_task_id(&self, task_id: &str) {
+    fn reconcile_tracker_task(&self, task: &PromptTaskRecord, writes_before: u64) -> bool {
+        if delivery_timeout_can_recover(task) || !task.is_terminal() {
+            if let Ok(Some(reconciled)) = self.reconcile_task_inner(&task.task_id, false) {
+                if !Self::task_needs_tracker_attention(&reconciled) {
+                    self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
+                } else if reconciled.is_terminal()
+                    && reconciled.notification_state == "pending"
+                    && reconciled.parent_target.is_some()
+                {
+                    return true;
+                }
+            }
+            false
+        } else if task.notification_state == "pending" && task.parent_target.is_some() {
+            true
+        } else {
+            self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
+            false
+        }
+    }
+
+    fn reconcile_indexed_task_id(&self, task_id: &str) -> bool {
         let read_writes = self.inner.task_activity_writes.load(Ordering::SeqCst);
         match self.load_live_task(task_id) {
             Ok(Some(task)) => {
                 if !Self::task_needs_tracker_attention(&task) {
                     self.evict_task_activity_index_if_unchanged(task_id, read_writes);
-                    return;
+                    return false;
                 }
-                if task.is_terminal() {
-                    self.maybe_notify_parent(&task);
-                } else {
-                    let _ = self.reconcile_task(&task.task_id);
-                }
+                self.reconcile_tracker_task(&task, read_writes)
             }
             Ok(None) => {
                 self.evict_task_activity_index_if_unchanged(task_id, read_writes);
+                false
             }
-            Err(_) => {}
+            Err(_) => false,
         }
     }
 
@@ -3120,13 +3191,21 @@ impl PromptRegistry {
         if self.task_activity_index_idle() {
             return;
         }
+        let writes_before = self.inner.task_activity_writes.load(Ordering::SeqCst);
         let Ok(tasks) = self.list_active_tasks() else {
             return;
         };
+        let mut pending_parent_notifications = false;
         for task in tasks {
             if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
-                let _ = self.reconcile_task(&task.task_id);
+                pending_parent_notifications |= self.reconcile_tracker_task(&task, writes_before);
             }
+        }
+        if pending_parent_notifications {
+            self.sweep_pending_parent_notifications_bounded(
+                PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND,
+                PARENT_NOTIFICATION_SWEEP_TIME_BUDGET,
+            );
         }
     }
 
@@ -4222,18 +4301,25 @@ impl PromptRegistry {
         let Some(mut task) = self.load_task(task_id)? else {
             return Ok(None);
         };
-        if task.gate.is_some() || task.is_terminal() {
+        if task.gate.is_some() || (task.is_terminal() && !delivery_timeout_can_recover(&task)) {
             return Ok(Some(task));
         }
         // A report received during a gate is durable, but completes only after
         // the gate is released. This explicit report does not depend on cache cursors.
-        if let Some(done_at) = task.worker_done_at_ms {
+        // Terminal lifecycles (including legacy DeliveryUncertain rows with stale
+        // `worker_done_at_ms`) never bypass boot checks or auto-complete here.
+        if !task.lifecycle.is_terminal()
+            && let Some(done_at) = task.worker_done_at_ms
+        {
             task.lifecycle = PromptTaskLifecycle::Completed;
             task.terminal_status = Some("worker_done".to_owned());
             task.status_source = Some("worker_done".to_owned());
             task.terminal_at_ms = Some(done_at);
             task.terminal_cursor = None;
             task.awaiting_children = None;
+            task.notification_error = None;
+            task.delivery_uncertain_reason = None;
+            task.require_turn_identity_to_settle = false;
             task.notification_state = "pending".to_owned();
             update_steering(&mut task);
             self.save_task(&task, None)?;
@@ -4269,23 +4355,20 @@ impl PromptRegistry {
             }
             return Ok(Some(task));
         }
+        let now = self.now_ms();
         let mut changed = false;
-        if task.lifecycle == PromptTaskLifecycle::AwaitingActivity
-            && self.now_ms().saturating_sub(task.updated_at_ms)
-                >= PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS
-        {
-            changed |= mark_delivery_uncertain(&mut task, self.now_ms(), "activity_start_timeout");
-        }
-        if task.is_terminal() {
+        let activity_timed_out = task.lifecycle == PromptTaskLifecycle::AwaitingActivity
+            && now.saturating_sub(task.updated_at_ms) >= PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS;
+        let Some(cache) = self.inner.cache.as_ref() else {
+            if activity_timed_out {
+                changed |= mark_delivery_uncertain(&mut task, now, "activity_start_timeout");
+            }
             if changed {
                 self.save_task(&task, None)?;
                 if let Some(reloaded) = self.load_task(task_id)? {
                     task = reloaded;
                 }
             }
-            return Ok(Some(task));
-        }
-        let Some(cache) = self.inner.cache.as_ref() else {
             return Ok(Some(task));
         };
         // Boot-epoch fence: the persisted cursor is only meaningful against
@@ -4303,7 +4386,7 @@ impl PromptRegistry {
             } else {
                 "runtime_boot_unknown"
             };
-            changed |= mark_delivery_uncertain(&mut task, self.now_ms(), reason);
+            changed |= self.seal_uncertain(&mut task, reason);
             if changed {
                 self.save_task(&task, None)?;
                 if let Some(reloaded) = self.load_task(task_id)? {
@@ -4311,6 +4394,9 @@ impl PromptRegistry {
                 }
             }
             return Ok(Some(task));
+        }
+        if activity_timed_out {
+            changed |= mark_delivery_uncertain(&mut task, now, "activity_start_timeout");
         }
         let digest = cache.digest_since(task.last_cursor);
         changed |= self.apply_task_window(&mut task, digest.cursor, &digest.events, deferred)?;
@@ -4672,8 +4758,8 @@ impl PromptRegistry {
         if task.gate.is_some() {
             return Ok(false);
         }
-        let mut changed = if cursor.saturating_sub(task.last_cursor) > 2048 {
-            mark_delivery_uncertain(task, now_ms(), "event_history_gap")
+        let mut changed = if has_event_history_gap(task.last_cursor, cursor) {
+            self.seal_uncertain(task, "event_history_gap")
         } else {
             apply_events_with_final_excerpt(
                 self.inner.client.as_ref(),
@@ -4683,11 +4769,56 @@ impl PromptRegistry {
                 Some(deferred),
             )?
         };
-        if cursor > task.last_cursor {
+        if cursor > task.last_cursor && (changed || !delivery_timeout_can_recover(task)) {
             task.last_cursor = cursor;
             changed = true;
         }
         Ok(changed)
+    }
+
+    /// Record an unrecoverable delivery fence. An open `activity_start_timeout`
+    /// keeps its terminal state without re-notifying, while its recovery
+    /// eligibility is sealed closed.
+    fn seal_uncertain(&self, task: &mut PromptTaskRecord, reason: &str) -> bool {
+        if activity_timeout_open(task) {
+            task.delivery_uncertain_reason = Some(reason.to_owned());
+            task.notification_error = Some(reason.to_owned());
+            task.require_turn_identity_to_settle = false;
+            task.updated_at_ms = self.now_ms();
+            return true;
+        }
+        mark_delivery_uncertain(task, self.now_ms(), reason)
+    }
+
+    /// Fail-closed fence check shared by reconcile and `task_report`: missing
+    /// event cache, boot mismatch, or event history gap permanently seals
+    /// recovery eligibility.
+    fn seal_recovery_fences(&self, task: &mut PromptTaskRecord) -> bool {
+        let Some(cache) = self.inner.cache.as_ref() else {
+            return self.seal_uncertain(task, "event_cache_unavailable");
+        };
+        let boot_mismatch = match task.boot_epoch.as_deref() {
+            Some(epoch) => epoch != cache.boot_id(),
+            None => true,
+        };
+        if boot_mismatch {
+            let reason = if task.boot_epoch.is_some() {
+                "runtime_boot_changed"
+            } else {
+                "runtime_boot_unknown"
+            };
+            return self.seal_uncertain(task, reason);
+        }
+        let digest = cache.digest_since(task.last_cursor);
+        if has_event_history_gap(task.last_cursor, digest.cursor) {
+            let mut changed = self.seal_uncertain(task, "event_history_gap");
+            if digest.cursor > task.last_cursor {
+                task.last_cursor = digest.cursor;
+                changed = true;
+            }
+            return changed;
+        }
+        false
     }
 
     /// Number of non-terminal tasks that still name this task as their parent.
@@ -4931,6 +5062,7 @@ impl PromptRegistry {
     fn task_needs_tracker_attention(task: &PromptTaskRecord) -> bool {
         !task.is_terminal()
             || (task.notification_state == "pending" && task.parent_target.is_some())
+            || delivery_timeout_can_recover(task)
     }
 
     /// Fold one committed write into the activity index. `None` stays `None`:
@@ -5301,6 +5433,8 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "remote_tui_seq_field",
     "remote_tui_status",
     "audit",
+    "delivery_uncertain_reason",
+    "require_turn_identity_to_settle",
 ];
 
 /// Overlay `new_json` onto the row's stored `result_json`, keeping only keys
@@ -5341,6 +5475,8 @@ fn mark_delivery_uncertain(task: &mut PromptTaskRecord, now_ms: u64, reason: &st
     task.terminal_at_ms = Some(now_ms);
     task.notification_state = "pending".to_owned();
     task.notification_error = Some(reason.to_owned());
+    task.delivery_uncertain_reason = Some(reason.to_owned());
+    task.require_turn_identity_to_settle = false;
     task.updated_at_ms = now_ms;
     update_steering(task);
     true
@@ -5857,6 +5993,99 @@ fn task_event_type(event: &Value) -> String {
         .replace('.', "_")
 }
 
+fn has_event_history_gap(last_cursor: u64, digest_cursor: u64) -> bool {
+    if last_cursor == 0 {
+        digest_cursor > INITIAL_DIGEST_TAIL_GAP_LIMIT
+    } else {
+        digest_cursor.saturating_sub(last_cursor) > EVENT_HISTORY_GAP_LIMIT
+    }
+}
+
+fn activity_timeout_open(task: &PromptTaskRecord) -> bool {
+    if task.lifecycle != PromptTaskLifecycle::DeliveryUncertain || task.worker_done_at_ms.is_some()
+    {
+        return false;
+    }
+    match task.delivery_uncertain_reason.as_deref() {
+        Some("activity_start_timeout") => true,
+        None => {
+            task.notification_state == "pending"
+                && task.notification_error.as_deref() == Some("activity_start_timeout")
+        }
+        _ => false,
+    }
+}
+
+fn delivery_timeout_can_recover(task: &PromptTaskRecord) -> bool {
+    task.gate.is_none() && activity_timeout_open(task)
+}
+
+fn clear_receipt_for_recovery(task: &mut PromptTaskRecord) {
+    task.acknowledged_at_ms = None;
+    task.notification_attempts = 0;
+    task.notification_at_ms = None;
+    task.terminal_status = None;
+    task.terminal_cursor = None;
+    task.terminal_at_ms = None;
+    task.final_excerpt = None;
+    task.notification_error = None;
+    task.delivery_uncertain_reason = None;
+    task.notification_state = "pending".to_owned();
+}
+
+fn identity_mismatch(task: &PromptTaskRecord, value: &Value) -> bool {
+    value
+        .get("dispatch_id")
+        .and_then(Value::as_str)
+        .is_some_and(|dispatch_id| dispatch_id != task.dispatch_id)
+        || value
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .is_some_and(|turn_id| task.turn_id.as_deref() != Some(turn_id))
+}
+
+fn event_identity<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
+    event
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            event
+                .get("pane")
+                .and_then(|pane| pane.get(key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+fn event_names_other_turn(task: &PromptTaskRecord, event: &Value) -> bool {
+    identity_mismatch(task, event)
+        || event
+            .get("pane")
+            .is_some_and(|pane| identity_mismatch(task, pane))
+}
+
+/// Recoverable timeout and post-recovery tasks require both `dispatch_id`
+/// and `turn_id` matching this task (with no conflicting nested identity)
+/// before an event can recover or settle them.
+fn recoverable_event_names_this_turn(task: &PromptTaskRecord, event: &Value) -> bool {
+    let Some(dispatch_id) = event_identity(event, "dispatch_id") else {
+        return false;
+    };
+    let Some(turn_id) = event_identity(event, "turn_id") else {
+        return false;
+    };
+    dispatch_id == task.dispatch_id
+        && task.turn_id.as_deref() == Some(turn_id)
+        && !event_names_other_turn(task, event)
+}
+
+fn append_task_identity(text: &mut String, task_id: &str, dispatch_id: &str, turn_id: &str) {
+    text.push_str(&format!(
+        "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --turn-id {turn_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+    ));
+}
+
 fn event_matches_task_pane(task: &PromptTaskRecord, event: &Value) -> bool {
     let pane_id = event.get("pane_id").and_then(Value::as_str).or_else(|| {
         event
@@ -5869,16 +6098,32 @@ fn event_matches_task_pane(task: &PromptTaskRecord, event: &Value) -> bool {
 
 fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
     let cursor = event.get("cursor").and_then(Value::as_u64).unwrap_or(0);
-    if task.is_terminal() || cursor <= task.start_cursor || cursor <= task.last_cursor {
+    let recoverable = delivery_timeout_can_recover(task);
+    let require_turn_identity = recoverable || task.require_turn_identity_to_settle;
+    if (!recoverable && task.is_terminal())
+        || cursor <= task.start_cursor
+        || cursor <= task.last_cursor
+    {
         return false;
     }
     if !event_matches_task_pane(task, event) {
         return false;
     }
-
     let kind = task_event_type(event);
     let now = now_ms();
     if matches!(kind.as_str(), "pane_closed" | "pane_exited") {
+        // Pane death is pane-scoped rather than turn-scoped (live Herdr
+        // `pane.closed`/`pane.exited` and `snapshot_topology_diff` synthetic
+        // `pane_closed` carry no turn identity). Before recovery, ignore pane
+        // closure so an earlier event cannot fail an open timeout or block
+        // recovery later in the batch; after recovery, only reject closures
+        // that explicitly name another turn.
+        if recoverable
+            || (task.require_turn_identity_to_settle && event_names_other_turn(task, event))
+        {
+            return false;
+        }
+        task.require_turn_identity_to_settle = false;
         task.lifecycle = PromptTaskLifecycle::Failed;
         task.terminal_status = Some(kind);
         task.terminal_cursor = Some(cursor);
@@ -5887,6 +6132,10 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
         task.updated_at_ms = now;
         update_steering(task);
         return true;
+    }
+
+    if require_turn_identity && !recoverable_event_names_this_turn(task, event) {
+        return false;
     }
 
     let Some(status) = task_event_status(event) else {
@@ -5905,6 +6154,10 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
 
     match status {
         "working" => {
+            if recoverable {
+                clear_receipt_for_recovery(task);
+                task.require_turn_identity_to_settle = true;
+            }
             task.activity_observed = true;
             task.lifecycle = PromptTaskLifecycle::Running;
             if task.turn_id.is_none() {
@@ -5924,6 +6177,7 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
             update_steering(task);
             true
         }
+        "blocked" if recoverable => false,
         "blocked" => {
             if !task.activity_observed {
                 task.activity_observed = true;
@@ -5943,6 +6197,7 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
             update_steering(task);
             true
         }
+        "idle" | "done" if recoverable => false,
         "idle" | "done" if task.activity_observed => {
             task.lifecycle = PromptTaskLifecycle::Completed;
             task.terminal_status = Some(status.to_owned());
@@ -6035,6 +6290,9 @@ fn apply_events_with_final_excerpt(
                     task.awaiting_children = Some(awaiting_children);
                 }
             }
+        }
+        if task.is_terminal() {
+            task.require_turn_identity_to_settle = false;
         }
     }
     // A held settle is no longer terminal, so it never reaches this qualified
@@ -8038,10 +8296,9 @@ pub fn run_with_caller_and_core_context(
             );
         };
         let mut dispatch_text = text.to_owned();
+        let turn_for_report = runtime_turn_id(task_id, "dispatch");
         if inject_task_identity {
-            dispatch_text.push_str(&format!(
-                "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
-            ));
+            append_task_identity(&mut dispatch_text, task_id, &dispatch_id, &turn_for_report);
         }
         let reserved_at_ms = registry.now_ms();
         let core_spawn = registry.spawn_core_template_terminal(
@@ -8340,10 +8597,9 @@ pub fn run_with_caller_and_core_context(
             }
         }
         let mut dispatch_text = text.to_owned();
+        let turn_for_report = runtime_turn_id(task_id, "dispatch");
         if inject_task_identity {
-            dispatch_text.push_str(&format!(
-                "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
-            ));
+            append_task_identity(&mut dispatch_text, task_id, &dispatch_id, &turn_for_report);
         }
         let (resolved_machine, pre_snapshot) =
             match crate::herdr_native::remote_agent_get(requested_machine, target) {
@@ -8833,9 +9089,8 @@ pub fn run_with_caller_and_core_context(
     if inject_task_identity {
         // Runtime-generated ids are bounded and contain no caller/session data.
         // Keep this after fingerprinting and the replay return above.
-        dispatch_text.push_str(&format!(
-            "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
-        ));
+        let turn_for_report = runtime_turn_id(task_id, "dispatch");
+        append_task_identity(&mut dispatch_text, task_id, &dispatch_id, &turn_for_report);
     }
     let mut core_dispatch_init: Option<CoreTaskInit> = None;
     let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
@@ -12618,9 +12873,10 @@ mod tests {
             server.join().unwrap();
             let task_id = first["task_id"].as_str().unwrap();
             let dispatch_id = first["dispatch_id"].as_str().unwrap();
+            let turn_id = runtime_turn_id(task_id, "dispatch");
             let expected = if inject {
                 format!(
-                    "original text\n\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+                    "original text\n\n[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --turn-id {turn_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
                 )
             } else {
                 "original text\n".to_owned()
@@ -15773,6 +16029,8 @@ mod tests {
             remote_tui_seq_field: None,
             remote_tui_status: None,
             audit: None,
+            delivery_uncertain_reason: None,
+            require_turn_identity_to_settle: false,
         }
     }
 
@@ -17815,6 +18073,8 @@ mod tests {
             remote_tui_seq_field: None,
             remote_tui_status: None,
             audit: None,
+            delivery_uncertain_reason: None,
+            require_turn_identity_to_settle: false,
         }
     }
 
@@ -19538,6 +19798,8 @@ mod tests {
         task.managed_core_terminal = Some("t1".to_owned());
         task.core_spawn_gap_cwd = Some("/tmp/spawn-gap".to_owned());
         task.core_spawn_gap_since_ms = Some(1);
+        task.delivery_uncertain_reason = Some("activity_start_timeout".to_owned());
+        task.require_turn_identity_to_settle = true;
         let value: Value = serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
         let keys = value.as_object().unwrap();
         for key in keys.keys() {
@@ -21609,10 +21871,13 @@ mod tests {
             let sends = core_sends.lock().unwrap();
             assert_eq!(sends.len(), 1);
             assert_eq!(sends[0].0, "t16");
+            let turn_id = runtime_turn_id(&task_id, "dispatch");
             assert!(sends[0].1.contains(&format!(
-                "[herdr-task task_id={task_id} dispatch_id={dispatch_id}]"
+                "[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_id}]"
             )));
-            assert!(sends[0].1.contains("herdr-mcp agent report"));
+            assert!(sends[0].1.contains(&format!(
+                "herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --turn-id {turn_id} --kind worker_done"
+            )));
             assert_eq!(sends[0].2["force"], json!(false));
         }
 
@@ -26513,5 +26778,896 @@ exit 2
         let stored = registry.load_task(&task.task_id).unwrap().unwrap();
         assert_eq!(stored.notification_state, "pending");
         assert!(stored.notification_error.is_some());
+    }
+
+    #[cfg(unix)]
+    fn recovery_test_registry(
+        cache: Option<Arc<EventCache>>,
+        clock: Arc<AtomicU64>,
+        core_mock: Option<&StatefulMockCore>,
+    ) -> PromptRegistry {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let mut registry = lock_split_test_registry(store, cache, None);
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(clock);
+        if let Some(mock) = core_mock {
+            registry.set_core_socket_for_test(mock.sock_path.clone());
+        }
+        registry
+    }
+
+    #[cfg(unix)]
+    fn recovery_test_task(
+        task_id: &str,
+        cache: &EventCache,
+        parent_target: Option<&str>,
+    ) -> PromptTaskRecord {
+        let mut task = excerpt_test_task(task_id);
+        task.lifecycle = PromptTaskLifecycle::AwaitingActivity;
+        task.activity_observed = false;
+        task.prior_settle_observed = true;
+        task.start_cursor = 0;
+        task.last_cursor = 0;
+        task.boot_epoch = Some(cache.boot_id().to_owned());
+        task.parent_target = parent_target.map(str::to_owned);
+        task.created_at_ms = 1_000;
+        task.updated_at_ms = 1_000;
+        task
+    }
+
+    #[cfg(unix)]
+    fn recovery_core_mock(tag: &str, parents: usize) -> StatefulMockCore {
+        let mock = StatefulMockCore::start(
+            tag,
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+        for idx in 0..parents {
+            mock.set_terminal(
+                &format!("p{idx}"),
+                json!({
+                    "address": format!("p{idx}"),
+                    "state": "live",
+                    "reported": true,
+                    "status": {"state": "idle", "app": "pi"},
+                    "turn": 0
+                }),
+            );
+        }
+        mock
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_working_event_recovers_activity_timeout_and_keeps_turn_constraint() {
+        let core_mock = recovery_core_mock("1009a-working", 1);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), Some(&core_mock));
+
+        let task = recovery_test_task("dispatch:prompt:1009a-work", &cache, Some("core:p0"));
+        let turn_id = task.turn_id.clone().unwrap();
+        registry.save_task(&task, None).unwrap();
+
+        clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        registry.reconcile_active_tasks();
+
+        let timed_out = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(timed_out.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        assert_eq!(
+            timed_out.delivery_uncertain_reason.as_deref(),
+            Some("activity_start_timeout")
+        );
+        assert_eq!(timed_out.notification_state, "delivered");
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 1);
+        let public_timed_out = timed_out.public_json_at(clock.load(Ordering::SeqCst));
+        assert_eq!(
+            public_timed_out["confirm_hint"]["reason"],
+            json!("activity_start_timeout")
+        );
+
+        // Events lacking matching (dispatch_id, turn_id) never recover and do not advance cursor.
+        for bad_event in [
+            json!({"type": "pane.agent_status_changed", "pane_id": "w1:p1", "agent_status": "working"}),
+            json!({"type": "pane.agent_status_changed", "pane_id": "w1:p1", "agent_status": "working", "dispatch_id": task.dispatch_id}),
+            json!({"type": "pane.agent_status_changed", "pane_id": "w1:p1", "agent_status": "working", "dispatch_id": "other-dispatch", "turn_id": turn_id}),
+            json!({"type": "pane.agent_status_changed", "pane_id": "w1:p1", "agent_status": "working", "dispatch_id": task.dispatch_id, "turn_id": "turn:other"}),
+            json!({"type": "pane.agent_status_changed", "pane_id": "w1:p1", "agent_status": "done", "dispatch_id": task.dispatch_id, "turn_id": turn_id}),
+            json!({"type": "pane.closed", "pane_id": "w1:p1", "dispatch_id": task.dispatch_id, "turn_id": turn_id}),
+        ] {
+            cache.apply_event_for_test(bad_event);
+        }
+        registry.reconcile_active_tasks();
+        let still_uncertain = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(
+            still_uncertain.lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        assert_eq!(still_uncertain.last_cursor, 0);
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 1);
+
+        // Same-batch recovery: matching `working` recovers to Running, while a trailing
+        // un-attributed `done` or mismatched-turn `done` in the same batch must NOT settle it.
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": turn_id,
+            "state_change_seq": 7,
+        }));
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+        }));
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": "turn:wrong",
+        }));
+        registry.reconcile_active_tasks();
+
+        let recovered = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(recovered.lifecycle, PromptTaskLifecycle::Running);
+        assert!(recovered.activity_observed);
+        assert!(recovered.require_turn_identity_to_settle);
+        assert_eq!(recovered.delivery_uncertain_reason, None);
+        assert_eq!(recovered.terminal_status, None);
+        assert_eq!(recovered.terminal_at_ms, None);
+        assert_eq!(recovered.notification_error, None);
+        assert_eq!(recovered.acknowledged_at_ms, None);
+        assert_eq!(recovered.notification_attempts, 0);
+        assert_eq!(recovered.notification_state, "pending");
+        assert_eq!(recovered.turn_seq, Some(7));
+
+        // Post-recovery worker_done without turn_id is also rejected.
+        let no_turn_report = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task.task_id, "dispatch_id": task.dispatch_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(no_turn_report["code"], "worker_done_turn_required");
+        assert!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .worker_done_at_ms
+                .is_none()
+        );
+
+        // Matching same-turn `done` completes the recovered task and notifies parent.
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": turn_id,
+        }));
+        registry.reconcile_active_tasks();
+        let completed = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(completed.lifecycle, PromptTaskLifecycle::Completed);
+        assert_eq!(completed.terminal_status.as_deref(), Some("done"));
+        assert!(!completed.require_turn_identity_to_settle);
+        assert_eq!(completed.notification_state, "delivered");
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_worker_done_recovers_activity_timeout_and_notifies_parent() {
+        let core_mock = recovery_core_mock("1009a-report", 1);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(20_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), Some(&core_mock));
+
+        let mut task = recovery_test_task("dispatch:prompt:1009a-report", &cache, Some("core:p0"));
+        let turn_id = task.turn_id.clone().unwrap();
+        mark_delivery_uncertain(&mut task, 15_000, "activity_start_timeout");
+        task.notification_state = "delivered".to_owned();
+        task.notification_attempts = 1;
+        task.acknowledged_at_ms = Some(16_000);
+        task.terminal_cursor = Some(99);
+        registry.save_task(&task, None).unwrap();
+
+        let missing_turn = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task.task_id, "dispatch_id": task.dispatch_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(missing_turn["code"], "worker_done_turn_required");
+        assert!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .worker_done_at_ms
+                .is_none()
+        );
+
+        let wrong_turn = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task.task_id, "dispatch_id": task.dispatch_id, "turn_id": "turn:wrong", "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(wrong_turn["code"], "task_identity_mismatch");
+
+        let wrong_dispatch = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task.task_id, "dispatch_id": "dispatch:wrong", "turn_id": turn_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(wrong_dispatch["code"], "task_identity_mismatch");
+
+        let recovered = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task.task_id,
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+                "kind": "worker_done",
+                "summary": "late completion",
+            }),
+            None,
+        );
+        assert_eq!(recovered["ok"], true, "{recovered}");
+        assert_eq!(recovered["task"]["lifecycle"], "completed");
+        assert_eq!(recovered["task"]["terminal_status"], "worker_done");
+        assert_eq!(recovered["task"]["status_source"], "worker_done");
+        assert_eq!(recovered["task"]["acknowledged"], false);
+
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(stored.lifecycle, PromptTaskLifecycle::Completed);
+        assert_eq!(stored.status_source.as_deref(), Some("worker_done"));
+        assert_eq!(
+            stored.worker_done_summary.as_deref(),
+            Some("late completion")
+        );
+        assert_eq!(stored.delivery_uncertain_reason, None);
+        assert_eq!(stored.notification_error, None);
+        assert_eq!(stored.terminal_cursor, None);
+        assert_eq!(stored.acknowledged_at_ms, None);
+        assert!(!stored.require_turn_identity_to_settle);
+        assert_eq!(stored.notification_state, "delivered");
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_recoverable_uncertain_states_and_fences_stay_terminal() {
+        let core_mock = recovery_core_mock("1009a-fences", 1);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(30_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), Some(&core_mock));
+
+        // 1. Other DeliveryUncertain reason never recovers.
+        let mut submit_uncertain =
+            recovery_test_task("dispatch:prompt:1009a-submit", &cache, Some("core:p0"));
+        let submit_turn = submit_uncertain.turn_id.clone().unwrap();
+        mark_delivery_uncertain(
+            &mut submit_uncertain,
+            20_000,
+            "delivery_state_unknown_at_submit",
+        );
+        submit_uncertain.notification_state = "delivered".to_owned();
+        registry.save_task(&submit_uncertain, None).unwrap();
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": submit_uncertain.dispatch_id,
+            "turn_id": submit_turn,
+        }));
+        registry.reconcile_active_tasks();
+        assert_eq!(
+            registry
+                .load_task(&submit_uncertain.task_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        let late_other = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": submit_uncertain.task_id, "dispatch_id": submit_uncertain.dispatch_id, "turn_id": submit_turn, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(late_other["ok"], true, "{late_other}");
+        assert_eq!(late_other["task"]["lifecycle"], "delivery_uncertain");
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 0);
+
+        // 2. Boot mismatch seals activity_start_timeout against both events and worker_done.
+        for (id, boot_epoch, expected_reason) in [
+            (
+                "dispatch:prompt:1009a-boot-changed",
+                Some("prior-boot".to_owned()),
+                "runtime_boot_changed",
+            ),
+            (
+                "dispatch:prompt:1009a-boot-unknown",
+                None,
+                "runtime_boot_unknown",
+            ),
+        ] {
+            let mut boot_task = recovery_test_task(id, &cache, Some("core:p0"));
+            let turn = boot_task.turn_id.clone().unwrap();
+            boot_task.boot_epoch = boot_epoch;
+            mark_delivery_uncertain(&mut boot_task, 20_000, "activity_start_timeout");
+            boot_task.notification_state = "delivered".to_owned();
+            registry.save_task(&boot_task, None).unwrap();
+
+            let report = task_call_with_parent_session(
+                &registry,
+                AGENT_TASK_REPORT_METHOD,
+                &json!({"task_id": id, "dispatch_id": id, "turn_id": turn, "kind": "worker_done"}),
+                None,
+            );
+            assert_eq!(report["ok"], true, "{report}");
+            let stored = registry.load_task(id).unwrap().unwrap();
+            assert_eq!(stored.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+            assert_eq!(
+                stored.delivery_uncertain_reason.as_deref(),
+                Some(expected_reason)
+            );
+            assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 0);
+        }
+
+        // 3. Post-recovery Running followed by boot mismatch seals and cannot be overwritten.
+        let mut post_recovery =
+            recovery_test_task("dispatch:prompt:1009a-post-boot", &cache, Some("core:p0"));
+        let post_turn = post_recovery.turn_id.clone().unwrap();
+        post_recovery.lifecycle = PromptTaskLifecycle::Running;
+        post_recovery.activity_observed = true;
+        post_recovery.require_turn_identity_to_settle = true;
+        post_recovery.boot_epoch = Some("prior-boot".to_owned());
+        registry.save_task(&post_recovery, None).unwrap();
+
+        let sealed_post = registry
+            .reconcile_task(&post_recovery.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sealed_post.lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        assert!(!sealed_post.require_turn_identity_to_settle);
+        assert_eq!(
+            sealed_post.delivery_uncertain_reason.as_deref(),
+            Some("runtime_boot_changed")
+        );
+        let overwrite_post = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": post_recovery.task_id, "dispatch_id": post_recovery.dispatch_id, "turn_id": post_turn, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(overwrite_post["task"]["lifecycle"], "delivery_uncertain");
+
+        // 4. Legacy DeliveryUncertain row with stale worker_done_at_ms never auto-completes.
+        let mut stale_legacy =
+            recovery_test_task("dispatch:prompt:1009a-stale-wd", &cache, Some("core:p0"));
+        let stale_turn = stale_legacy.turn_id.clone().unwrap();
+        mark_delivery_uncertain(&mut stale_legacy, 20_000, "activity_start_timeout");
+        stale_legacy.boot_epoch = Some("prior-boot".to_owned());
+        stale_legacy.worker_done_at_ms = Some(21_000);
+        stale_legacy.notification_state = "delivered".to_owned();
+        registry.save_task(&stale_legacy, None).unwrap();
+        assert!(!activity_timeout_open(&stale_legacy));
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": stale_legacy.dispatch_id,
+            "turn_id": stale_turn,
+        }));
+        let stale_after = registry
+            .reconcile_task(&stale_legacy.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stale_after.lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+
+        // 5. Event history gap (>64 at cursor 0, and >2048 at non-zero cursor) seals recovery.
+        let mut gap0 = recovery_test_task("dispatch:prompt:1009a-gap0", &cache, Some("core:p0"));
+        let gap0_turn = gap0.turn_id.clone().unwrap();
+        mark_delivery_uncertain(&mut gap0, 20_000, "activity_start_timeout");
+        gap0.notification_state = "delivered".to_owned();
+        registry.save_task(&gap0, None).unwrap();
+
+        let mut gap2k = recovery_test_task("dispatch:prompt:1009a-gap2k", &cache, Some("core:p0"));
+        let gap2k_turn = gap2k.turn_id.clone().unwrap();
+        gap2k.start_cursor = 1;
+        gap2k.last_cursor = 1;
+        mark_delivery_uncertain(&mut gap2k, 20_000, "activity_start_timeout");
+        gap2k.notification_state = "delivered".to_owned();
+        registry.save_task(&gap2k, None).unwrap();
+
+        for _ in 0..66 {
+            cache.apply_event_for_test(
+                json!({"type": "pane.updated", "pane_id": "w1:p2", "agent_status": "idle"}),
+            );
+        }
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": gap0.dispatch_id,
+            "turn_id": gap0_turn,
+        }));
+        let gap0_sealed = registry.reconcile_task(&gap0.task_id).unwrap().unwrap();
+        assert_eq!(
+            gap0_sealed.lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        assert_eq!(
+            gap0_sealed.delivery_uncertain_reason.as_deref(),
+            Some("event_history_gap")
+        );
+
+        for _ in 0..2050 {
+            cache.apply_event_for_test(
+                json!({"type": "pane.updated", "pane_id": "w1:p2", "agent_status": "idle"}),
+            );
+        }
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": gap2k.dispatch_id,
+            "turn_id": gap2k_turn,
+        }));
+        let gap2k_sealed = registry.reconcile_task(&gap2k.task_id).unwrap().unwrap();
+        assert_eq!(
+            gap2k_sealed.lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        assert_eq!(
+            gap2k_sealed.delivery_uncertain_reason.as_deref(),
+            Some("event_history_gap")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_awaiting_prior_settle_progresses_on_previous_turn_done_and_blocked_marks_activity() {
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock, None);
+
+        let mut task = recovery_test_task("dispatch:prompt:1009a-prior-settle", &cache, None);
+        let task_turn_id = task.turn_id.clone().unwrap();
+        task.lifecycle = PromptTaskLifecycle::AwaitingPriorSettle;
+        task.prior_settle_observed = false;
+        registry.save_task(&task, None).unwrap();
+
+        // Previous turn's `done` carries the prior turn's identity and must
+        // advance a normal `AwaitingPriorSettle` task to `AwaitingActivity`.
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+            "dispatch_id": "dispatch:prompt:prior-turn",
+            "turn_id": "turn:prior-turn",
+        }));
+        registry.reconcile_active_tasks();
+        let awaiting = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(awaiting.lifecycle, PromptTaskLifecycle::AwaitingActivity);
+        assert!(awaiting.prior_settle_observed);
+        assert!(!awaiting.activity_observed);
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": task_turn_id,
+        }));
+        registry.reconcile_active_tasks();
+        let running = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(running.lifecycle, PromptTaskLifecycle::Running);
+        assert!(running.activity_observed);
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": task_turn_id,
+        }));
+        registry.reconcile_active_tasks();
+        let completed = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(completed.lifecycle, PromptTaskLifecycle::Completed);
+        assert_eq!(completed.terminal_status.as_deref(), Some("done"));
+
+        // Normal `blocked` before `working` preserves main's first-activity marker.
+        let mut blocked_task =
+            recovery_test_task("dispatch:prompt:1009a-blocked-first", &cache, None);
+        blocked_task.turn_id = None;
+        blocked_task.start_cursor = cache.current_cursor();
+        blocked_task.last_cursor = blocked_task.start_cursor;
+        registry.save_task(&blocked_task, None).unwrap();
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "blocked",
+        }));
+        registry.reconcile_active_tasks();
+        let blocked = registry.load_task(&blocked_task.task_id).unwrap().unwrap();
+        assert_eq!(blocked.lifecycle, PromptTaskLifecycle::Blocked);
+        assert!(blocked.activity_observed);
+        assert!(blocked.turn_id.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_recovery_pane_lifecycle_rule_enforced_consistently() {
+        let core_mock = recovery_core_mock("1009a-pane-rule", 1);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock, Some(&core_mock));
+
+        // 1. Preceding `pane.closed` before matching `working` in the same batch
+        // does not fail the open timeout; trailing mismatched `pane.closed`/`pane.exited`
+        // (both same-batch and subsequent-batch) are ignored; subsequent un-attributed
+        // `pane.closed` fails the recovered task and notifies parent.
+        let mut task =
+            recovery_test_task("dispatch:prompt:1009a-pane-closed", &cache, Some("core:p0"));
+        let turn_id = task.turn_id.clone().unwrap();
+        mark_delivery_uncertain(&mut task, 9_000, "activity_start_timeout");
+        task.notification_state = "delivered".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.closed",
+            "pane_id": "w1:p1",
+        }));
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": turn_id,
+        }));
+        cache.apply_event_for_test(json!({
+            "type": "pane.closed",
+            "pane_id": "w1:p1",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": "turn:wrong",
+        }));
+        cache.apply_event_for_test(json!({
+            "type": "pane.exited",
+            "pane_id": "w1:p1",
+            "dispatch_id": "dispatch:wrong",
+            "turn_id": turn_id,
+        }));
+        registry.reconcile_active_tasks();
+
+        let running = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(running.lifecycle, PromptTaskLifecycle::Running);
+        assert!(running.require_turn_identity_to_settle);
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 0);
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.closed",
+            "pane_id": "w1:p1",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": "turn:other",
+        }));
+        registry.reconcile_active_tasks();
+        let still_running = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(still_running.lifecycle, PromptTaskLifecycle::Running);
+        assert!(still_running.require_turn_identity_to_settle);
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.closed",
+            "pane_id": "w1:p1",
+        }));
+        registry.reconcile_active_tasks();
+        let failed = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(failed.lifecycle, PromptTaskLifecycle::Failed);
+        assert_eq!(failed.terminal_status.as_deref(), Some("pane_closed"));
+        assert!(!failed.require_turn_identity_to_settle);
+        assert_eq!(failed.notification_state, "delivered");
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 1);
+
+        // 2. Un-attributed `pane.exited` after recovery also fails the recovered task.
+        let mut exited_task =
+            recovery_test_task("dispatch:prompt:1009a-pane-exited", &cache, Some("core:p0"));
+        let exited_turn = exited_task.turn_id.clone().unwrap();
+        exited_task.start_cursor = cache.current_cursor();
+        exited_task.last_cursor = exited_task.start_cursor;
+        mark_delivery_uncertain(&mut exited_task, 9_000, "activity_start_timeout");
+        exited_task.notification_state = "delivered".to_owned();
+        registry.save_task(&exited_task, None).unwrap();
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": exited_task.dispatch_id,
+            "turn_id": exited_turn,
+        }));
+        cache.apply_event_for_test(json!({
+            "type": "pane.exited",
+            "pane_id": "w1:p1",
+        }));
+        registry.reconcile_active_tasks();
+        let exited = registry.load_task(&exited_task.task_id).unwrap().unwrap();
+        assert_eq!(exited.lifecycle, PromptTaskLifecycle::Failed);
+        assert_eq!(exited.terminal_status.as_deref(), Some("pane_exited"));
+        assert!(!exited.require_turn_identity_to_settle);
+        assert_eq!(exited.notification_state, "delivered");
+        assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovered_task_notifications_route_through_bounded_parent_queue() {
+        // Scenario A: same-batch recovery + completion across >2 rounds proves
+        // both initial recovery and leftover pending rows obey the per-round cap
+        // on the real `reconcile_active_tasks()` path (no manual sweep call).
+        let total_same_batch = PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND * 2 + 1;
+        let core_mock = recovery_core_mock("1009a-bounded-same", total_same_batch);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock, Some(&core_mock));
+
+        let mut task_ids = Vec::with_capacity(total_same_batch);
+        for idx in 0..total_same_batch {
+            let task_id = format!("dispatch:prompt:1009a-cap-{idx:02}");
+            let mut task = recovery_test_task(&task_id, &cache, Some(&format!("core:p{idx}")));
+            let turn_id = task.turn_id.clone().unwrap();
+            mark_delivery_uncertain(&mut task, 9_000, "activity_start_timeout");
+            task.notification_state = "delivered".to_owned();
+            registry.save_task(&task, None).unwrap();
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "working",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            task_ids.push(task_id);
+        }
+
+        let delivered_count = |reg: &PromptRegistry, ids: &[String]| -> usize {
+            ids.iter()
+                .filter(|id| reg.load_task(id).unwrap().unwrap().notification_state == "delivered")
+                .count()
+        };
+
+        registry.reconcile_active_tasks();
+        assert_eq!(
+            delivered_count(&registry, &task_ids),
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+
+        registry.reconcile_active_tasks();
+        assert_eq!(
+            delivered_count(&registry, &task_ids),
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND * 2
+        );
+
+        registry.reconcile_active_tasks();
+        assert_eq!(delivered_count(&registry, &task_ids), total_same_batch);
+
+        // Scenario B: separate-batch recovery (`working` in batch 1 -> Running,
+        // `done` in batch 2 -> Completed) also routes through the bounded queue.
+        let total_split = PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND + 2;
+        let split_mock = recovery_core_mock("1009a-bounded-split", total_split);
+        let split_cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let split_clock = Arc::new(AtomicU64::new(20_000));
+        let split_registry =
+            recovery_test_registry(Some(split_cache.clone()), split_clock, Some(&split_mock));
+
+        let mut split_tasks = Vec::with_capacity(total_split);
+        for idx in 0..total_split {
+            let task_id = format!("dispatch:prompt:1009a-split-{idx:02}");
+            let mut task =
+                recovery_test_task(&task_id, &split_cache, Some(&format!("core:p{idx}")));
+            let turn_id = task.turn_id.clone().unwrap();
+            mark_delivery_uncertain(&mut task, 19_000, "activity_start_timeout");
+            task.notification_state = "delivered".to_owned();
+            split_registry.save_task(&task, None).unwrap();
+            split_cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "working",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            split_tasks.push((task_id, task.dispatch_id, turn_id));
+        }
+
+        split_registry.reconcile_active_tasks();
+        for (task_id, _, _) in &split_tasks {
+            let loaded = split_registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(loaded.lifecycle, PromptTaskLifecycle::Running);
+            assert!(loaded.require_turn_identity_to_settle);
+        }
+        assert_eq!(
+            (0..total_split)
+                .map(|idx| split_mock.call_count("terminal.send", Some(&format!("p{idx}"))))
+                .sum::<usize>(),
+            0
+        );
+
+        for (_, dispatch_id, turn_id) in &split_tasks {
+            split_cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+                "dispatch_id": dispatch_id,
+                "turn_id": turn_id,
+            }));
+        }
+        let split_ids: Vec<String> = split_tasks.iter().map(|(id, _, _)| id.clone()).collect();
+        split_registry.reconcile_active_tasks();
+        assert_eq!(
+            delivered_count(&split_registry, &split_ids),
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+
+        split_registry.reconcile_active_tasks();
+        assert_eq!(delivered_count(&split_registry, &split_ids), total_split);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_sweep_same_call_timeout_and_recovery_respects_bounded_parent_queue() {
+        let total = PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND + 3;
+        let core_mock = recovery_core_mock("1009a-timeout-cap", total);
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), Some(&core_mock));
+
+        let mut task_ids = Vec::with_capacity(total);
+        for idx in 0..total {
+            let task_id = format!("dispatch:prompt:1009a-to-cap-{idx:02}");
+            let task = recovery_test_task(&task_id, &cache, Some(&format!("core:p{idx}")));
+            let turn_id = task.turn_id.clone().unwrap();
+            registry.save_task(&task, None).unwrap();
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "working",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            task_ids.push(task_id);
+        }
+
+        clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        registry.reconcile_activity_timeouts();
+
+        let mut delivered_round1 = 0usize;
+        let mut pending_round1 = 0usize;
+        let mut sent_round1 = 0usize;
+        for (idx, task_id) in task_ids.iter().enumerate() {
+            let row = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(row.lifecycle, PromptTaskLifecycle::Completed);
+            assert!(!row.require_turn_identity_to_settle);
+            if row.notification_state == "delivered" {
+                delivered_round1 += 1;
+            } else if row.notification_state == "pending" {
+                pending_round1 += 1;
+            }
+            sent_round1 += core_mock.call_count("terminal.send", Some(&format!("p{idx}")));
+        }
+        assert_eq!(
+            delivered_round1,
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+        assert_eq!(
+            pending_round1,
+            total - PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+        assert_eq!(sent_round1, PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND);
+
+        registry.reconcile_active_tasks();
+        for (idx, task_id) in task_ids.iter().enumerate() {
+            let row = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(row.notification_state, "delivered");
+            assert_eq!(
+                core_mock.call_count("terminal.send", Some(&format!("p{idx}"))),
+                1
+            );
+        }
+
+        // Ordinary non-recovery timeout still notifies its parent immediately via the bounded sweep.
+        let plain_mock = recovery_core_mock("1009a-timeout-plain", 1);
+        let plain_cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let plain_clock = Arc::new(AtomicU64::new(1_000));
+        let plain_registry = recovery_test_registry(
+            Some(plain_cache.clone()),
+            plain_clock.clone(),
+            Some(&plain_mock),
+        );
+        let plain_task = recovery_test_task(
+            "dispatch:prompt:1009a-to-plain",
+            &plain_cache,
+            Some("core:p0"),
+        );
+        plain_registry.save_task(&plain_task, None).unwrap();
+
+        plain_clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        plain_registry.reconcile_activity_timeouts();
+
+        let timed_out = plain_registry
+            .load_task(&plain_task.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(timed_out.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        assert_eq!(
+            timed_out.delivery_uncertain_reason.as_deref(),
+            Some("activity_start_timeout")
+        );
+        assert_eq!(timed_out.notification_state, "delivered");
+        assert_eq!(plain_mock.call_count("terminal.send", Some("p0")), 1);
     }
 }
