@@ -3777,8 +3777,9 @@ struct WebChatAdapterRow {
     adapter_id: &'static str,
     /// Compatibility provider name (grants, session rows, error codes).
     provider: &'static str,
-    /// Hosts the adapter claims, lowercase. `hosts[0]` is the canonical host
-    /// used when constructing `canonical_url`.
+    /// Hosts the adapter claims, lowercase. `canonical_url` keeps whichever
+    /// claimed host the URL actually used, matching the extension locator,
+    /// which keys conversation identity on the page origin.
     hosts: &'static [&'static str],
     /// Path segment prefixes of a plain conversation URL, e.g. `&[&["c"], &["bot"]]`
     /// for grok.com/c/<uuid> and grok.com/bot/<uuid>. Empty for adapters whose
@@ -3943,7 +3944,10 @@ fn browser_conversation_url_ref(
         Some(value) => value.filter(|segment| !segment.is_empty()).collect(),
         None => return Ok(None),
     };
-    let canonical_host = row.hosts[0];
+    // The extension locator keys conversation identity on the page origin, so
+    // `canonical_url` keeps the claimed host the URL actually used instead of
+    // collapsing every host alias onto the first registry entry.
+    let canonical_host = host.as_str();
     let identity = |conversation_id: String, project_id: Option<String>, canonical_url: String| {
         BrowserConversationUrlRef {
             provider: row.provider,
@@ -25961,6 +25965,7 @@ mod tests {
     }
 
     const TEST_CONVERSATION_UUID: &str = "5d2a9c3e-1f4b-4a6d-8e2f-0b7c9d1e3a5b";
+    const TEST_PROJECT_RESOURCE_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     /// user binds dispatch parents for every registered adapter | Given the
     /// WebChat adapter registry | When parent-session provider qualification
@@ -26030,6 +26035,40 @@ mod tests {
         assert_eq!(
             chatgpt.canonical_url,
             format!("https://chatgpt.com/c/{}", TEST_CONVERSATION_UUID)
+        );
+
+        // The extension locator stores `u.origin` in `convKey`, so the `www.`
+        // alias must survive into `canonical_url`.
+        let chatgpt_www = browser_conversation_url_ref(&format!(
+            "https://www.chatgpt.com/c/{}",
+            TEST_CONVERSATION_UUID
+        ))
+        .expect("www chatgpt must resolve")
+        .expect("www chatgpt conversation URL must resolve");
+        assert_eq!(chatgpt_www.adapter_id, "chatgpt");
+        assert_eq!(
+            chatgpt_www.canonical_url,
+            format!("https://www.chatgpt.com/c/{}", TEST_CONVERSATION_UUID)
+        );
+
+        // A vanity Project suffix still collapses to the stable resource id
+        // (extension `stableProjectId`), while the origin stays intact.
+        let chatgpt_project_www = browser_conversation_url_ref(&format!(
+            "https://www.chatgpt.com/g/g-p-{TEST_PROJECT_RESOURCE_HEX}-some-slug/c/{}",
+            TEST_CONVERSATION_UUID
+        ))
+        .expect("www chatgpt project must resolve")
+        .expect("www chatgpt project conversation URL must resolve");
+        assert_eq!(
+            chatgpt_project_www.project_id,
+            Some(format!("g-p-{TEST_PROJECT_RESOURCE_HEX}"))
+        );
+        assert_eq!(
+            chatgpt_project_www.canonical_url,
+            format!(
+                "https://www.chatgpt.com/g/g-p-{TEST_PROJECT_RESOURCE_HEX}/c/{}",
+                TEST_CONVERSATION_UUID
+            )
         );
 
         let claude = browser_conversation_url_ref(&format!(
