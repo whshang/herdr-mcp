@@ -41,8 +41,13 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
 }
 
 /// Service lifecycle and migration journal mutations acquire this lease.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 const MUTATION_LOCK_FILE: &str = "service-mutation.lock";
+
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
+pub(crate) fn mutation_lock_path(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join(MUTATION_LOCK_FILE)
+}
 
 /// Exclusive file-backed lease on `<config_dir>/service-mutation.lock`.
 ///
@@ -50,18 +55,19 @@ const MUTATION_LOCK_FILE: &str = "service-mutation.lock";
 /// so both serialize on the same lock file instead of keeping parallel lock
 /// implementations. The lease records the canonical config directory it locked,
 /// so a caller can refuse to mutate a different directory.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub(crate) struct ServiceMutationLease {
     config_dir: std::path::PathBuf,
-    /// Held for its lifetime: dropping it closes the descriptor, which releases
-    /// the advisory lock. Only the macOS guardian reads the descriptor.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Held for its lifetime: dropping it closes the descriptor/handle (and on
+    /// Windows explicitly calls `UnlockFileEx`), which releases the advisory
+    /// or mandatory byte-range lock. Only the macOS guardian reads the raw fd.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     file: std::fs::File,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 impl ServiceMutationLease {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
     pub(crate) fn acquire(config_dir: &std::path::Path) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         macos::precheck_orphan_before_lease(config_dir)?;
@@ -71,7 +77,7 @@ impl ServiceMutationLease {
             use std::os::unix::io::AsRawFd;
 
             ensure_secure_dir(config_dir)?;
-            let lock_path = config_dir.join(MUTATION_LOCK_FILE);
+            let lock_path = mutation_lock_path(config_dir);
             if let Ok(metadata) = std::fs::symlink_metadata(&lock_path)
                 && metadata.file_type().is_symlink()
             {
@@ -98,10 +104,22 @@ impl ServiceMutationLease {
                 file,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+
             ensure_secure_dir(config_dir)?;
-            let lock_path = config_dir.join(MUTATION_LOCK_FILE);
+            let lock_path = mutation_lock_path(config_dir);
+            if let Ok(metadata) = std::fs::symlink_metadata(&lock_path)
+                && metadata.file_type().is_symlink()
+            {
+                return Err("service mutation lock must not be a symlink".to_owned());
+            }
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -109,6 +127,24 @@ impl ServiceMutationLease {
                 .truncate(false)
                 .open(&lock_path)
                 .map_err(|error| format!("cannot open service mutation lock: {error}"))?;
+            let mut overlapped = OVERLAPPED::default();
+            let locked = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as HANDLE,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if locked == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+                    return Err(format!("another service mutation is in progress: {error}"));
+                }
+                return Err(format!("cannot lock service mutation lock: {error}"));
+            }
             Ok(Self {
                 // `migration_journal::executor::verify_lease` compares the
                 // lease against `fs::canonicalize(config_dir)`; on Windows that
@@ -117,6 +153,11 @@ impl ServiceMutationLease {
                 config_dir: canonical_config_dir(config_dir),
                 file,
             })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = config_dir;
+            Err("service mutation lock is unsupported on this platform".to_owned())
         }
     }
 
@@ -134,7 +175,28 @@ impl ServiceMutationLease {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(windows)]
+impl Drop for ServiceMutationLease {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        let mut overlapped = OVERLAPPED::default();
+        unsafe {
+            let _ = UnlockFileEx(
+                self.file.as_raw_handle() as HANDLE,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            );
+        }
+    }
+}
+
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 fn canonical_config_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf())
 }
@@ -951,6 +1013,110 @@ mod post_commit_tests {
         assert!(fence_called);
         assert!(err.contains("scheduler boom"));
         assert!(restored);
+    }
+}
+
+#[cfg(test)]
+mod mutation_lease_tests {
+    use super::*;
+
+    fn unique_lease_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-mcp-lease-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mutation_lock_path_joins_expected_filename() {
+        let dir = std::path::Path::new("/tmp/example-config");
+        assert_eq!(mutation_lock_path(dir), dir.join("service-mutation.lock"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn service_mutation_lease_records_canonical_config_dir_and_blocks_concurrent_holder() {
+        let root = unique_lease_dir("concurrent");
+        let dir_a = root.join("cfg-a");
+        let dir_b = root.join("cfg-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let lease_a = ServiceMutationLease::acquire(&dir_a).unwrap();
+        assert_eq!(lease_a.config_dir(), canonical_config_dir(&dir_a).as_path());
+
+        let err = ServiceMutationLease::acquire(&dir_a)
+            .err()
+            .expect("second holder on same config dir must fail");
+        assert!(
+            err.contains("another service mutation is in progress"),
+            "unexpected error: {err}"
+        );
+
+        let lease_b = ServiceMutationLease::acquire(&dir_b).unwrap();
+        drop(lease_b);
+        drop(lease_a);
+
+        let reacquired = ServiceMutationLease::acquire(&dir_a).unwrap();
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_mutation_lease_rejects_symlink_lock_file() {
+        let root = unique_lease_dir("symlink");
+        let cfg = root.join("cfg");
+        let target = root.join("target");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, mutation_lock_path(&cfg)).unwrap();
+
+        let err = ServiceMutationLease::acquire(&cfg)
+            .err()
+            .expect("symlink lock file must be rejected");
+        assert!(
+            err.contains("must not be a symlink"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_service_mutation_lease_enforces_exclusive_lock_file_ex() {
+        let root = unique_lease_dir("win-lockfileex");
+        let dir_a = root.join("cfg-a");
+        let dir_b = root.join("cfg-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let lease_a = ServiceMutationLease::acquire(&dir_a).unwrap();
+        assert!(mutation_lock_path(&dir_a).is_file());
+        assert_eq!(lease_a.config_dir(), canonical_config_dir(&dir_a).as_path());
+
+        let err = ServiceMutationLease::acquire(&dir_a)
+            .err()
+            .expect("two concurrent Windows lease holders on same dir must fail");
+        assert!(
+            err.contains("another service mutation is in progress"),
+            "unexpected error: {err}"
+        );
+
+        let lease_b = ServiceMutationLease::acquire(&dir_b).unwrap();
+        drop(lease_b);
+        drop(lease_a);
+
+        let reacquired = ServiceMutationLease::acquire(&dir_a).unwrap();
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
