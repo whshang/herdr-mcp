@@ -1959,6 +1959,155 @@ pub(super) mod joined {
     }
 
     #[test]
+    fn legacy_worker_stock_1_4_1_no_declaration_split_job_fails_closed_with_stepping_stone_next_action()
+     {
+        struct StopInstallGuard;
+        impl Drop for StopInstallGuard {
+            fn drop(&mut self) {
+                let _ = crate::updater::clear_stop_before_worker_install_for_test();
+            }
+        }
+
+        const STEPPING_STONE_NEXT_ACTION: &str = "herdr-mcp update apply --manifest https://github.com/whshang/herdr-mcp/releases/download/v1.5.2/runtime-manifest.json";
+        let _guard = crate::test_env::lock();
+
+        // Subcase A: pre-lease check blocks stock v1.4.1 SplitCandidateV1 when verified manifest omits legacy_compatible_pairs.
+        {
+            let rig = JoinedRig::new();
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let before_plist = fs::read(&rig.plist).unwrap();
+            let before_link = fs::read_link(rig.config.join("runtime/current")).unwrap();
+
+            crate::updater::stop_before_worker_install_for_test();
+            let _stop_guard = StopInstallGuard;
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(SOURCE_BYTES),
+                || {
+                    legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation"),
+                "expected fail-closed unqualified error, got: {err}"
+            );
+            assert!(
+                err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected stepping-stone next_action in error, got: {err}"
+            );
+            assert!(
+                !err.contains("stopped before selected worker install"),
+                "stock 1.4.1 bypassed UnqualifiedSplitLegacy into GenericInstall: {err}"
+            );
+            assert!(
+                crate::updater::clear_stop_before_worker_install_for_test(),
+                "stop hook should still be armed because GenericInstall must never be reached"
+            );
+
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+            assert_eq!(final_job.worker_pid, Some(std::process::id()));
+            let detail = final_job.detail.as_deref().unwrap_or("");
+            assert!(
+                detail.contains("legacy_worker_unqualified_before_activation")
+                    && detail.contains(STEPPING_STONE_NEXT_ACTION),
+                "unexpected job detail: {detail}"
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), before_plist);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                before_link
+            );
+            let status_view =
+                super::super::update_status_view(Some(&final_job), "1.4.1", json!({}));
+            assert_eq!(status_view["next_action"], STEPPING_STONE_NEXT_ACTION);
+        }
+
+        // Subcase B: TOCTOU swap to stock v1.4.1 under ServiceMutationLease is caught before GenericInstall.
+        {
+            let rig = JoinedRig::new();
+            let swapped_bytes = b"swapped-stock-1.4.1-binary";
+            let installed_bin = rig
+                .config
+                .join("runtime/generations")
+                .join(&rig.gen_a)
+                .join("herdr-mcp");
+            let swap_script = format!(
+                "printf '%s' 'swapped-stock-1.4.1-binary' > '{}'\n",
+                installed_bin.display()
+            );
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, &swap_script);
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let before_plist = fs::read(&rig.plist).unwrap();
+            let before_link = fs::read_link(rig.config.join("runtime/current")).unwrap();
+
+            crate::updater::stop_before_worker_install_for_test();
+            let _stop_guard = StopInstallGuard;
+            let err = super::super::legacy_pair::with_test_stock_1_4_1_sha256(
+                &sha256_bytes(swapped_bytes),
+                || {
+                    legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                        crate::run_public_argv(
+                            ["update", "worker", "--job", &job_id].map(str::to_owned),
+                            |_| Ok(()),
+                        )
+                    })
+                },
+            )
+            .unwrap_err();
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation"),
+                "expected fail-closed unqualified error, got: {err}"
+            );
+            assert!(
+                err.contains(STEPPING_STONE_NEXT_ACTION),
+                "expected stepping-stone next_action in error, got: {err}"
+            );
+            assert!(
+                crate::updater::clear_stop_before_worker_install_for_test(),
+                "stop hook should still be armed because GenericInstall must never be reached"
+            );
+
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed");
+            assert_eq!(final_job.worker_pid, Some(std::process::id()));
+            let detail = final_job.detail.as_deref().unwrap_or("");
+            assert!(detail.contains(STEPPING_STONE_NEXT_ACTION), "{detail}");
+            assert_eq!(fs::read(&rig.plist).unwrap(), before_plist);
+            assert_eq!(
+                fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                before_link
+            );
+        }
+    }
+
+    #[test]
     fn legacy_worker_declared_bridge_missing_proof_refused_independently_of_layout() {
         let _guard = crate::test_env::lock();
         for remove_plist in [false, true] {
@@ -7561,9 +7710,9 @@ pub(super) mod joined {
     fn legacy_worker_production_bridge_accepts_1_5_1_and_refuses_non_1_5_or_mismatch() {
         let _guard = crate::test_env::lock();
 
-        // 1. Valid 1.5.1 manifest + qualification + job is bridged end-to-end (exit 75).
-        {
-            let rig = ProductionBridgeRig::new_for_version("1.5.1");
+        // 1. Valid 1.5.1 and 1.6.0 manifests + qualification + job are bridged end-to-end (exit 75).
+        for bridge_ver in ["1.5.1", "1.6.0"] {
+            let rig = ProductionBridgeRig::new_for_version(bridge_ver);
             let owner_pid = rig.owner_child.0.id() as libc::pid_t;
             let state = Arc::new(Mutex::new(FakeEdgeServerState {
                 records: HashMap::new(),
@@ -7588,7 +7737,7 @@ pub(super) mod joined {
             let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
-                        target_version: "1.5.1".to_owned(),
+                        target_version: bridge_ver.to_owned(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -7620,17 +7769,17 @@ pub(super) mod joined {
                 &fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(journal["target_version"], "1.5.1");
+            assert_eq!(journal["target_version"], bridge_ver);
             assert_eq!(
                 journal["target_asset_name"],
-                format!("herdr-mcp-1.5.1-{PLATFORM}")
+                format!("herdr-mcp-{bridge_ver}-{PLATFORM}")
             );
             assert_eq!(journal["phase"], "chosen");
             let row = UpdateStore::read_existing_job(&paths, &rig.job_id)
                 .unwrap()
                 .unwrap();
             assert_eq!(row.state, "program_chosen_pending_new_owner");
-            assert_eq!(row.version, "1.5.1");
+            assert_eq!(row.version, bridge_ver);
             assert_eq!(
                 fs::read_link(rig.config.join("runtime/current")).unwrap(),
                 Path::new("generations").join(&rig.gen_b)
@@ -7641,7 +7790,7 @@ pub(super) mod joined {
             rig.assert_untouched_sidecars();
         }
 
-        // 2. Compiled non-1.5.x (1.4.1), 1.6.0, and mismatched job-vs-manifest versions all refuse.
+        // 2. Compiled non-bridge (1.4.1), 1.7.0, and mismatched job-vs-manifest versions all refuse.
         for (case, job_ver, manifest_ver, binary_ver) in [
             (
                 "compiled_1_4_1_binary",
@@ -7649,7 +7798,7 @@ pub(super) mod joined {
                 "1.4.1",
                 crate::updater::legacy_pair::compiled_bridge_target_version(),
             ),
-            ("non_1_5_x_1_6_0", "1.6.0", "1.6.0", "1.6.0"),
+            ("non_bridge_1_7_0", "1.7.0", "1.7.0", "1.7.0"),
             ("job_manifest_mismatch", "1.5.0", "1.5.1", "1.5.1"),
             ("manifest_binary_mismatch", "1.5.1", "1.5.1", "1.5.0"),
         ] {

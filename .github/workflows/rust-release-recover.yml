@@ -329,9 +329,9 @@ jobs:
                       raise SystemExit(f"legacy qualification source_sha256 mismatch: {qual_name}")
                   if qual_obj.get("target_sha256") != pair["target_sha256"] or qual_obj.get("platform") != platform:
                       raise SystemExit(f"legacy qualification binding mismatch: {qual_name}")
-          if re.fullmatch(r"1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", source_version) and manifest.get("state_schema_migration") is None:
+          if re.fullmatch(r"1\.[56]\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", source_version) and manifest.get("state_schema_migration") is None:
               if "aarch64-apple-darwin" not in seen_legacy_platforms:
-                  raise SystemExit("1.5.x release manifest must declare aarch64-apple-darwin legacy_compatible_pairs")
+                  raise SystemExit("1.5.x/1.6.x release manifest must declare aarch64-apple-darwin legacy_compatible_pairs")
           actual = {p.name for p in root.iterdir() if p.is_file()}
           if actual != expected:
               missing = sorted(expected - actual)
@@ -351,7 +351,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$SOURCE_VERSION" =~ ^1\.5\.[0-9]+([+-].*)?$ ]] || jq -e '.state_schema_migration != null' release-assets/runtime-manifest.json >/dev/null 2>&1; then
+          if [[ ! "$SOURCE_VERSION" =~ ^1\.[56]\.[0-9]+([+-].*)?$ ]] || jq -e '.state_schema_migration != null' release-assets/runtime-manifest.json >/dev/null 2>&1; then
             exit 0
           fi
           regen_root="$RUNNER_TEMP/legacy-qual-src-${SOURCE_DIGEST}"

@@ -495,8 +495,13 @@ test("user receives a deterministic legacy pair qualification asset | Given a 1.
   assert.equal(isLegacyBridgeTargetVersion("1.5.0"), true);
   assert.equal(isLegacyBridgeTargetVersion("1.5.0-rc.1"), true);
   assert.equal(isLegacyBridgeTargetVersion("1.5.2"), true);
+  assert.equal(isLegacyBridgeTargetVersion("1.6.0"), true);
+  assert.equal(isLegacyBridgeTargetVersion("1.6.0-rc.1"), true);
+  assert.equal(isLegacyBridgeTargetVersion("1.6.2"), true);
   assert.equal(isLegacyBridgeTargetVersion("1.4.1"), false);
-  assert.equal(isLegacyBridgeTargetVersion("1.6.0"), false);
+  assert.equal(isLegacyBridgeTargetVersion("1.7.0"), false);
+  assert.equal(isLegacyBridgeTargetVersion("1.6"), false);
+  assert.equal(isLegacyBridgeTargetVersion("1.56.0"), false);
 
   const root = await mkdtemp(join(tmpdir(), "herdr-legacy-qual-gen-"));
   const assetsDir = join(root, "assets");
@@ -563,8 +568,40 @@ test("user receives a deterministic legacy pair qualification asset | Given a 1.
       qualification_sha256: again.sha256,
     }]);
 
-    // Non-1.5 versions are skipped cleanly by --if-1.5 without writing any qualification file.
-    for (const version of ["1.4.1", "1.6.0"]) {
+    // 1.6.x is admitted by --if-1.5 and produces a manifest-bound qualification asset.
+    {
+      const assets160Dir = join(root, "assets-1.6.0");
+      await mkdir(assets160Dir, { recursive: true });
+      await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), '[package]\nname = "herdr-mcp"\nversion = "1.6.0"\n');
+      for (const target of RUST_RELEASE_TARGETS) {
+        const content = target === "aarch64-apple-darwin" ? "isolated 1.6.0 artifact" : `binary-160-${target}`;
+        await writeFile(join(assets160Dir, releaseAssetName("1.6.0", target)), content);
+      }
+      await writeFile(join(assets160Dir, edgeReleaseAssetName("1.6.0")), "export default {};\n");
+      const out160 = execFileSync(
+        process.execPath,
+        [generatorCli, "--root", root, "--assets-dir", assets160Dir, "--if-1.5"],
+        { encoding: "utf8" },
+      );
+      assert.match(out160, /^legacy-pair-qualification-1\.6\.0-aarch64-apple-darwin\.json [a-f0-9]{64}\n$/);
+      const manifest160 = await buildRustReleaseManifest({
+        root,
+        assetsDir: assets160Dir,
+        repo: "whshang/herdr-mcp",
+        tag: "v1.6.0",
+        repositoryId: "1340180695",
+        sourceCommit: "d".repeat(40),
+        sourceRef: "refs/tags/v1.6.0",
+      });
+      assert.equal(manifest160.legacy_compatible_pairs?.length, 1);
+      assert.equal(
+        manifest160.legacy_compatible_pairs[0].qualification_asset,
+        "legacy-pair-qualification-1.6.0-aarch64-apple-darwin.json",
+      );
+    }
+
+    // Non-bridge versions are skipped cleanly by --if-1.5 without writing any qualification file.
+    for (const version of ["1.4.1", "1.7.0"]) {
       const skipAssetsDir = join(root, `assets-${version}`);
       await mkdir(skipAssetsDir, { recursive: true });
       await writeFile(join(root, "crates", "herdr-mcp", "Cargo.toml"), `[package]\nname = "herdr-mcp"\nversion = "${version}"\n`);
@@ -687,6 +724,8 @@ test("user release and recovery workflows bind legacy pair qualification | Given
   assert.doesNotMatch(recover, /node scripts\/build-legacy-pair-qualification\.mjs/);
   assert.match(recover, /da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c/);
   assert.match(recover, /qual_obj\.get\("source_sha256"\) != pair\["source_sha256"\]/);
+  assert.match(recover, /1\\.\[56\]\\./);
+  assert.match(recover, /\^1\\.\[56\]\\\.\[0-9\]\+/);
 });
 
 test("user matches the pinned stock baseline | Given stock v1.4.1 commit 6c194d8fcc7acc1e76a4cfccc45f560386ebbc03 | When inspecting LEGACY_BRIDGE_PROFILES | Then sourceSha256ByPlatform, stateSchema, and contract match git history", (t) => {

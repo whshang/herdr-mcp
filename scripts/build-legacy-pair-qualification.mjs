@@ -23,7 +23,7 @@ export const LEGACY_BRIDGE_SOURCE_SHA256 = Object.freeze({
 });
 
 export function isLegacyBridgeTargetVersion(version) {
-  return typeof version === "string" && /^1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version);
+  return typeof version === "string" && /^1\.[56]\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version);
 }
 
 async function resolvePreviousStateSchema(root, contract) {
