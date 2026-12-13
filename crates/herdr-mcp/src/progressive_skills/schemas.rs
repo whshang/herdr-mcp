@@ -318,7 +318,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "workspace_id": {
                         "type": "string",
                         "maxLength": 128,
-                        "description": "Scoped bulk ack: acknowledge every still-unacknowledged terminal receipt in this workspace. Requires no task_id/task_ids; may be combined with target and before_ms."
+                        "description": "Scoped bulk ack: acknowledge every still-unacknowledged terminal receipt in this workspace. Requires no task_id/task_ids; may be combined with target and before_ms. Receipts with an open decision gate are never acked and are reported in skipped_gated."
                     },
                     "target": {
                         "type": "string",

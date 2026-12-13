@@ -30,6 +30,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const RECORD_TTL_MS: u64 = 24 * 60 * 60_000;
 const PROMPT_OPERATION_KIND: &str = "herdr_prompt";
 const PROMPT_TASK_OPERATION_KIND: &str = "herdr_prompt_task";
+/// Terminal prompt-task lifecycle wire strings. Shared with the scoped-gate
+/// SQL so the Rust predicate and the SQLite predicate cannot drift apart.
+pub(crate) const TERMINAL_LIFECYCLE_STRINGS: &[&str] =
+    &["completed", "blocked", "failed", "delivery_uncertain"];
 const PROMPT_TASK_TTL_MS: u64 = 7 * 24 * 60 * 60_000;
 /// S4: repair redispatches allowed for one receipt. Caller-identified via
 /// `repair_of`; the budget is per receipt, not per lane, and exhaustion is a
@@ -215,10 +219,7 @@ enum PromptTaskLifecycle {
 
 impl PromptTaskLifecycle {
     fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Blocked | Self::Failed | Self::DeliveryUncertain
-        )
+        TERMINAL_LIFECYCLE_STRINGS.contains(&self.as_str())
     }
 
     fn as_str(&self) -> &'static str {
@@ -1814,7 +1815,51 @@ impl PromptRegistry {
         before_ms: Option<u64>,
         parent_session_ref: Option<&str>,
     ) -> Value {
-        let tasks = match self.list_terminal_tasks() {
+        // The gated count, the terminal ledger and each terminal receipt's
+        // gate must be read from one SQLite snapshot (#1023 round-4). With
+        // two snapshots a gate resolution plus completion between the reads
+        // can project the same receipt as both `skipped_gated` and `acked`.
+        // One store lock hold and one transaction keep all three reads on the
+        // same view; the open-gate index still bounds the gated count.
+        let Some(store_arc) = self.inner.store.as_ref() else {
+            return json!({
+                "ok": true, "acked": [], "not_found": [], "skipped_gated": 0,
+            });
+        };
+        let mut store = match store_arc.lock() {
+            Ok(store) => store,
+            Err(_) => {
+                return json!({
+                    "ok": false, "code": "agent_task_store_unavailable",
+                    "message": "agent task store lock unavailable",
+                });
+            }
+        };
+        let (skipped_gated, rows) = match store.scoped_ack_snapshot(
+            PROMPT_TASK_OPERATION_KIND,
+            workspace_id,
+            target,
+            before_ms,
+            parent_session_ref,
+            now_ms(),
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return json!({
+                    "ok": false, "code": "agent_task_store_unavailable", "message": error,
+                });
+            }
+        };
+        drop(store);
+        let decoded = rows
+            .into_iter()
+            .map(|(record, gate)| {
+                let mut task = decode_task_record(&record)?;
+                task.gate = gate;
+                Ok(task)
+            })
+            .collect::<Result<Vec<PromptTaskRecord>, String>>();
+        let tasks = match decoded {
             Ok(tasks) => tasks,
             Err(error) => {
                 return json!({
@@ -1822,30 +1867,37 @@ impl PromptRegistry {
                 });
             }
         };
+        let mut seen = std::collections::HashSet::new();
         let ids = tasks
             .iter()
             .filter(|task| {
-                task.is_terminal()
-                    && task.acknowledged_at_ms.is_none()
-                    && task.gate.is_none()
-                    && workspace_id.is_none_or(|workspace_id| {
-                        task.workspace_id.as_deref() == Some(workspace_id)
-                    })
+                if !seen.insert(task.task_id.as_str()) {
+                    return false;
+                }
+                if task.acknowledged_at_ms.is_some() {
+                    return false;
+                }
+                let in_scope = workspace_id
+                    .is_none_or(|workspace_id| task.workspace_id.as_deref() == Some(workspace_id))
                     && target.is_none_or(|target| task_matches_target(task, target, None))
                     && before_ms.is_none_or(|before_ms| task.updated_at_ms <= before_ms)
                     && parent_session_ref.is_none_or(|parent_session_ref| {
                         task.parent_session_ref.as_deref() == Some(parent_session_ref)
-                    })
+                    });
+                in_scope && task.is_terminal()
             })
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
         if ids.is_empty() {
-            return json!({"ok": true, "acked": [], "not_found": []});
+            return json!({
+                "ok": true, "acked": [], "not_found": [], "skipped_gated": skipped_gated,
+            });
         }
         let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let mut result = self.task_ack_many(&borrowed, None);
         if result.get("ok").and_then(Value::as_bool) == Some(true) {
             result["scoped"] = json!(true);
+            result["skipped_gated"] = json!(skipped_gated);
         }
         result
     }
@@ -16627,6 +16679,205 @@ mod tests {
         );
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "invalid_params");
+
+        drop(registry);
+        remove_task_db(&db_path);
+    }
+
+    /// user store owner | Given the shared terminal lifecycle strings and the
+    /// lifecycle enum | When membership is compared with every variant | Then
+    /// the strings match the Rust terminal predicate exactly and stay unique.
+    #[test]
+    fn terminal_lifecycle_strings_match_enum() {
+        let all = [
+            PromptTaskLifecycle::AwaitingActivity,
+            PromptTaskLifecycle::AwaitingPriorSettle,
+            PromptTaskLifecycle::Running,
+            PromptTaskLifecycle::Completed,
+            PromptTaskLifecycle::Blocked,
+            PromptTaskLifecycle::Failed,
+            PromptTaskLifecycle::DeliveryUncertain,
+        ];
+        for lifecycle in all {
+            let expected = matches!(
+                lifecycle,
+                PromptTaskLifecycle::Completed
+                    | PromptTaskLifecycle::Blocked
+                    | PromptTaskLifecycle::Failed
+                    | PromptTaskLifecycle::DeliveryUncertain
+            );
+            assert_eq!(lifecycle.is_terminal(), expected, "{}", lifecycle.as_str());
+            assert_eq!(
+                TERMINAL_LIFECYCLE_STRINGS.contains(&lifecycle.as_str()),
+                expected,
+                "{}",
+                lifecycle.as_str()
+            );
+        }
+        let unique = TERMINAL_LIFECYCLE_STRINGS
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), TERMINAL_LIFECYCLE_STRINGS.len());
+    }
+
+    /// user orchestrator | Given one running task whose worker reported done
+    /// while a decision gate is open plus two ungated receipts | When a scoped
+    /// ack runs | Then the gated receipt is counted in skipped_gated and never
+    /// acked, while the two ungated receipts are acked.
+    #[test]
+    fn task_ack_scoped_reports_gated_receipts_as_skipped_gated() {
+        let (db_path, registry) = task_registry("ack-scope-gated");
+        for index in 0..2 {
+            registry
+                .save_task(
+                    &escalation_task(
+                        &format!("dispatch:prompt:open-{index}"),
+                        "child",
+                        PromptTaskLifecycle::Completed,
+                        100,
+                    ),
+                    None,
+                )
+                .unwrap();
+        }
+        // Open the gate through the real entrypoint while the task is still
+        // running, then let the worker report completion through the real
+        // report entrypoint. The open gate keeps the task active with
+        // `worker_done_at_ms` set — this is where a real gated receipt lives.
+        registry
+            .save_task(
+                &escalation_task(
+                    "dispatch:prompt:gated",
+                    "child",
+                    PromptTaskLifecycle::Running,
+                    100,
+                ),
+                None,
+            )
+            .unwrap();
+        let gate = task_call_with_parent_session(
+            &registry,
+            decision_gates::CREATE,
+            &json!({
+                "task_id": "dispatch:prompt:gated",
+                "question": "continue?",
+                "options": ["yes", "no"],
+            }),
+            None,
+        );
+        assert_eq!(gate["ok"], true, "{gate}");
+        let report = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": "dispatch:prompt:gated",
+                "dispatch_id": "dispatch:prompt:gated",
+                "kind": "worker_done",
+            }),
+            None,
+        );
+        assert_eq!(report["ok"], true, "{report}");
+        let held = registry
+            .load_task("dispatch:prompt:gated")
+            .unwrap()
+            .unwrap();
+        assert!(held.gate.is_some(), "gate must stay open: {held:?}");
+        assert!(
+            held.worker_done_at_ms.is_some(),
+            "worker_done must be recorded: {held:?}"
+        );
+        assert_eq!(held.lifecycle, PromptTaskLifecycle::Running);
+        assert!(!held.is_terminal(), "gate keeps the receipt non-terminal");
+
+        // An equally gated receipt in another workspace must not inflate the
+        // count for the w1 scope. It stays pending for its own scope.
+        let mut outside = escalation_task(
+            "dispatch:prompt:gated-out",
+            "child",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        outside.workspace_id = Some("w2".to_owned());
+        outside.pane_id = Some("w2:p2".to_owned());
+        registry.save_task(&outside, None).unwrap();
+        let outside_gate = task_call_with_parent_session(
+            &registry,
+            decision_gates::CREATE,
+            &json!({
+                "task_id": "dispatch:prompt:gated-out",
+                "question": "continue?",
+                "options": ["yes", "no"],
+            }),
+            None,
+        );
+        assert_eq!(outside_gate["ok"], true, "{outside_gate}");
+        let outside_report = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": "dispatch:prompt:gated-out",
+                "dispatch_id": "dispatch:prompt:gated-out",
+                "kind": "worker_done",
+            }),
+            None,
+        );
+        assert_eq!(outside_report["ok"], true, "{outside_report}");
+
+        let ack = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"workspace_id": "w1"}),
+            None,
+        );
+        assert_eq!(ack["ok"], true, "{ack}");
+        assert_eq!(ack["acked"].as_array().unwrap().len(), 2, "{ack}");
+        assert_eq!(ack["skipped_gated"], 1, "{ack}");
+        assert!(
+            !ack["acked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "dispatch:prompt:gated"),
+            "gated receipt must not be acked: {ack}"
+        );
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:gated")
+                .unwrap()
+                .unwrap()
+                .acknowledged_at_ms,
+            None,
+            "a gated receipt must never be acked"
+        );
+
+        // The out-of-scope gate is not folded into the w1 count above, but it
+        // is still reported when its own workspace is in scope.
+        let outside_ack = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"workspace_id": "w2"}),
+            None,
+        );
+        assert_eq!(outside_ack["ok"], true, "{outside_ack}");
+        assert_eq!(
+            outside_ack["acked"].as_array().unwrap().len(),
+            0,
+            "{outside_ack}"
+        );
+        assert_eq!(outside_ack["skipped_gated"], 1, "{outside_ack}");
+
+        // The gated receipt stays pending: a second scoped ack still reports
+        // it as skipped, without re-acking the now-acknowledged receipts.
+        let again = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"workspace_id": "w1"}),
+            None,
+        );
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["acked"].as_array().unwrap().len(), 0, "{again}");
+        assert_eq!(again["skipped_gated"], 1, "{again}");
 
         drop(registry);
         remove_task_db(&db_path);
