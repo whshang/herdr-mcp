@@ -741,26 +741,6 @@ async fn run_host_async_inner<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let host_status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
-    let tcc_guard = InProcessTccGuard::activate();
-    // Capture and validate the running binary's generation once, before any
-    // readiness or Link work, so no Link attempt can re-derive a different one.
-    let host_generation = std::env::current_exe()
-        .map(|executable| crate::link::daemon::managed_host_generation(&executable))
-        .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
-    let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
-        &RuntimePaths::discover()?,
-        &host_generation,
-    ));
-    let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
-    update_status(&host_status, |status| {
-        status.tcc = Some(host_tcc.clone());
-    });
-    let initial_tcc_probe = tokio::task::spawn_blocking({
-        let controller = host_tcc.clone();
-        move || controller.verify_now()
-    });
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx_for_task = shutdown_tx.clone();
     let shutdown_task = tokio::spawn(async move {
@@ -842,6 +822,36 @@ where
             }
         }
     }
+
+    // Initialize TCC identity inspection and child guards only after precommit
+    // recovery and bridge takeover prechecks pass, so refused startups never
+    // spawn/register child processes or write TCC state.
+    let host_status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
+    let tcc_guard = InProcessTccGuard::activate();
+    // Capture and validate the running binary's generation once, before any
+    // readiness or Link work, so no Link attempt can re-derive a different one.
+    let host_generation = std::env::current_exe()
+        .map(|executable| crate::link::daemon::managed_host_generation(&executable))
+        .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
+    let discovered_paths = match RuntimePaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            shutdown_task.abort();
+            return Err(error);
+        }
+    };
+    let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
+        &discovered_paths,
+        &host_generation,
+    ));
+    let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
+    update_status(&host_status, |status| {
+        status.tcc = Some(host_tcc.clone());
+    });
+    let initial_tcc_probe = tokio::task::spawn_blocking({
+        let controller = host_tcc.clone();
+        move || controller.verify_now()
+    });
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut prepared =
