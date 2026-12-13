@@ -50,14 +50,13 @@ fn subscribe_socket(
 ) -> Result<EventStream, HerdrError> {
     use std::os::unix::net::UnixStream;
 
-    let mut stream = UnixStream::connect(client.socket_path()).map_err(|error| HerdrError {
-        code: match error.kind() {
+    let mut stream = UnixStream::connect(client.socket_path()).map_err(|error| {
+        let code = match error.kind() {
             std::io::ErrorKind::NotFound => "socket_missing",
             std::io::ErrorKind::ConnectionRefused => "connection_refused",
             _ => "socket_error",
-        }
-        .to_owned(),
-        message: format!("{}: {error}", client.socket_path().display()),
+        };
+        HerdrError::before_write(code, format!("{}: {error}", client.socket_path().display()))
     })?;
     let io_timeout = duration.min(READ_TICK).max(Duration::from_millis(10));
     stream
@@ -76,10 +75,8 @@ fn subscribe_socket(
         "method": "events.subscribe",
         "params": {"subscriptions": subscriptions},
     });
-    let mut encoded = serde_json::to_vec(&request).map_err(|error| HerdrError {
-        code: "encode_error".to_owned(),
-        message: error.to_string(),
-    })?;
+    let mut encoded = serde_json::to_vec(&request)
+        .map_err(|error| HerdrError::before_write("encode_error", error.to_string()))?;
     encoded.push(b'\n');
     stream.write_all(&encoded).map_err(stream_error)?;
 
@@ -116,10 +113,8 @@ fn subscribe_socket(
         "method": "events.subscribe",
         "params": {"subscriptions": subscriptions},
     });
-    let mut encoded = serde_json::to_vec(&request).map_err(|error| HerdrError {
-        code: "encode_error".to_owned(),
-        message: error.to_string(),
-    })?;
+    let mut encoded = serde_json::to_vec(&request)
+        .map_err(|error| HerdrError::before_write("encode_error", error.to_string()))?;
     encoded.push(b'\n');
     stream.write_all(&encoded).map_err(stream_error)?;
 
@@ -151,19 +146,17 @@ fn next_event_until(
             Ok(0) => {
                 // EOF is a disconnected peer, not a no-event timeout. Callers
                 // use this error to leave the live loop and enter reconnect.
-                return Err(HerdrError {
-                    code: "event_stream_closed".to_owned(),
-                    message: "events.subscribe peer closed the stream".to_owned(),
-                });
+                return Err(HerdrError::after_write(
+                    "event_stream_closed",
+                    "events.subscribe peer closed the stream",
+                ));
             }
             Ok(count) => {
                 if stream.buffer.len().saturating_add(count) > MAX_EVENT_LINE_BYTES {
-                    return Err(HerdrError {
-                        code: "event_frame_too_large".to_owned(),
-                        message: format!(
-                            "events.subscribe frame exceeded {MAX_EVENT_LINE_BYTES} bytes"
-                        ),
-                    });
+                    return Err(HerdrError::after_write(
+                        "event_frame_too_large",
+                        format!("events.subscribe frame exceeded {MAX_EVENT_LINE_BYTES} bytes"),
+                    ));
                 }
                 stream.buffer.extend_from_slice(&chunk[..count]);
             }
@@ -208,12 +201,10 @@ fn next_event_until(
             Ok(0) => return Err(event_stream_closed()),
             Ok(count) => {
                 if stream.buffer.len().saturating_add(count) > MAX_EVENT_LINE_BYTES {
-                    return Err(HerdrError {
-                        code: "event_frame_too_large".to_owned(),
-                        message: format!(
-                            "events.subscribe frame exceeded {MAX_EVENT_LINE_BYTES} bytes"
-                        ),
-                    });
+                    return Err(HerdrError::after_write(
+                        "event_frame_too_large",
+                        format!("events.subscribe frame exceeded {MAX_EVENT_LINE_BYTES} bytes"),
+                    ));
                 }
                 stream.buffer.extend_from_slice(&chunk[..count]);
             }
@@ -267,10 +258,10 @@ fn is_windows_pipe_closed(error: &std::io::Error) -> bool {
 
 #[cfg(windows)]
 fn event_stream_closed() -> HerdrError {
-    HerdrError {
-        code: "event_stream_closed".to_owned(),
-        message: "events.subscribe peer closed the stream".to_owned(),
-    }
+    HerdrError::after_write(
+        "event_stream_closed",
+        "events.subscribe peer closed the stream",
+    )
 }
 
 fn take_line(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
@@ -289,24 +280,21 @@ fn parse_event_line(line: &[u8]) -> Result<Option<Value>, HerdrError> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(None);
     }
-    let envelope: Value = serde_json::from_slice(line).map_err(|error| HerdrError {
-        code: "parse_error".to_owned(),
-        message: format!("invalid events.subscribe envelope: {error}"),
+    let envelope: Value = serde_json::from_slice(line).map_err(|error| {
+        HerdrError::after_write(
+            "parse_error",
+            format!("invalid events.subscribe envelope: {error}"),
+        )
     })?;
 
     if let Some(error) = envelope.get("error") {
-        return Err(HerdrError {
-            code: error
+        return Err(HerdrError::after_write(
+            error
                 .get("code")
                 .and_then(Value::as_str)
-                .unwrap_or("event_stream_error")
-                .to_owned(),
-            message: error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-        });
+                .unwrap_or("event_stream_error"),
+            error.get("message").and_then(Value::as_str).unwrap_or(""),
+        ));
     }
 
     let Some(event) = envelope.get("event") else {
@@ -326,17 +314,14 @@ fn parse_event_line(line: &[u8]) -> Result<Option<Value>, HerdrError> {
 }
 
 fn stream_error(error: std::io::Error) -> HerdrError {
-    HerdrError {
-        code: if error.kind() == std::io::ErrorKind::TimedOut
-            || error.kind() == std::io::ErrorKind::WouldBlock
-        {
-            "timeout"
-        } else {
-            "socket_error"
-        }
-        .to_owned(),
-        message: error.to_string(),
-    }
+    let code = if error.kind() == std::io::ErrorKind::TimedOut
+        || error.kind() == std::io::ErrorKind::WouldBlock
+    {
+        "timeout"
+    } else {
+        "socket_error"
+    };
+    HerdrError::after_write(code, error.to_string())
 }
 
 #[cfg(all(test, unix))]

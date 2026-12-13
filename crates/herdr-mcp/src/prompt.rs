@@ -1,7 +1,7 @@
 pub(crate) mod decision_gates;
 mod role_targets;
 
-use crate::herdr::{HerdrClient, HerdrError};
+use crate::herdr::{HerdrClient, HerdrError, HerdrSendPhase};
 use crate::mutation;
 use crate::state_cache::EventCache;
 use crate::state_store::decision_gates::DecisionGate;
@@ -11,7 +11,7 @@ use crate::state_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -328,7 +328,9 @@ struct CoreTaskInit {
 }
 
 enum CoreParentReadiness {
-    Ready,
+    /// Ready to notify; carries the `if` guard for the send (`Some("idle")`
+    /// when the probe saw `idle`, `None` for `done` or a never-reported 7501).
+    Ready(Option<&'static str>),
     Busy,
     Unavailable(String),
 }
@@ -732,12 +734,61 @@ fn dispatch_definitely_not_delivered(result: &Value) -> bool {
 std::thread_local! {
     // Scoped to the test thread, records attempts before any IO can occur.
     static H3_PROMPT_CALLS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
+    static NOTIFICATION_CLAIM_TTL_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static REPAIR_LOCK_HOOK: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InFlightNotificationClaim {
+    token: u64,
+    claimed_at_ms: u64,
+    deadline: std::time::Instant,
+}
+
+impl InFlightNotificationClaim {
+    fn is_expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InFlightClaimState {
+    NotHeld,
+    Active,
+    Expired,
 }
 
 struct PromptRegistryInner {
     // Serialize durable task read/modify/write across report, lifecycle, ack and
     // parent notification so a stale snapshot cannot erase an accepted report.
     task_mutations: Mutex<()>,
+    parent_notifications: Mutex<HashMap<String, bool>>,
+    /// Parent-notification claims this process has written `in_flight` and not
+    /// yet finalized, keyed by task id with a monotonic token and claim time.
+    /// The stale in-flight pass never touches an active claim here before
+    /// `PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS` of monotonic time has passed, and
+    /// pre-send verification aborts any send whose claim expired or moved.
+    notification_claims: Mutex<HashMap<String, InFlightNotificationClaim>>,
+    /// Monotonic token generator for parent-notification claim batches.
+    notification_claim_seq: AtomicU64,
+    /// Round-robin cursor (last swept `parent_target`) for the periodic parent
+    /// notification sweep so slow TUI probes cannot starve Core targets.
+    parent_sweep_cursor: Mutex<Option<String>>,
+    /// Lightweight in-memory index of durable tasks that still need tracker
+    /// attention: every non-terminal task plus terminal tasks whose
+    /// notification_state is still "pending". `None` means "not hydrated" and
+    /// always falls back to a full `list_tasks` scan; `Some(empty)` lets the
+    /// tracker skip both the supersession-repair pass and the reconcile pass
+    /// without decoding any history rows. Every `save_task` /
+    /// `persist_task_with_supersede` write mutates it, and each full scan
+    /// rebuilds it, so a stale miss self-heals on the next write or scan.
+    /// The first hydration includes every active row and pending terminal
+    /// notification, not only the recent task window. `task_activity_writes`
+    /// (below) prevents that snapshot from clobbering a concurrent insert.
+    task_activity_index: Mutex<Option<HashMap<String, Option<i64>>>>,
+    /// Monotonic counter bumped on every task-row persist; the index refresh
+    /// uses it as a happens-before guard against interleaved writes.
+    task_activity_writes: AtomicU64,
     role_dispatches: Mutex<()>,
     /// Idempotency keys whose resumable spawn checkpoint is being continued,
     /// so two concurrent replays cannot both prompt the same agent.
@@ -779,6 +830,12 @@ impl InertPromptState {
         Self {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -800,6 +857,45 @@ impl InertPromptState {
 #[derive(Clone)]
 pub struct PromptRegistry {
     inner: Arc<PromptRegistryInner>,
+}
+
+/// Per-parent notification reservation. The map value is the "rescan
+/// requested" flag a concurrent notifier sets instead of sending itself.
+struct ParentNotificationGuard<'a> {
+    active: &'a Mutex<HashMap<String, bool>>,
+    target: &'a str,
+    released: bool,
+}
+
+impl ParentNotificationGuard<'_> {
+    /// Ends one round. Returns true (keeping the reservation) when another
+    /// notifier asked for a rescan meanwhile; otherwise releases the
+    /// reservation in the same critical section that read the flag, so a
+    /// later notifier either sees it held and flags, or finds it free.
+    fn rescan_requested(&mut self) -> bool {
+        let Ok(mut active) = self.active.lock() else {
+            return false;
+        };
+        if let Some(rescan) = active.get_mut(self.target)
+            && *rescan
+        {
+            *rescan = false;
+            return true;
+        }
+        active.remove(self.target);
+        self.released = true;
+        false
+    }
+}
+
+impl Drop for ParentNotificationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released
+            && let Ok(mut active) = self.active.lock()
+        {
+            active.remove(self.target);
+        }
+    }
 }
 
 /// One in-flight spawn resume. Dropping it releases the key for the next replay.
@@ -903,20 +999,15 @@ impl PromptRegistry {
         if snapshot.terminal_state.as_deref() == Some("finished") {
             return CoreParentReadiness::Busy;
         }
-        if snapshot.reported == Some(false) || snapshot.is_idle_or_done() {
-            CoreParentReadiness::Ready
+        if snapshot.reported == Some(false) {
+            CoreParentReadiness::Ready(None)
+        } else if snapshot.state.as_deref() == Some("idle") {
+            CoreParentReadiness::Ready(Some("idle"))
+        } else if snapshot.is_idle_or_done() {
+            CoreParentReadiness::Ready(None)
         } else {
             CoreParentReadiness::Busy
         }
-    }
-
-    fn send_to_core_terminal(
-        &self,
-        terminal: &str,
-        text: &str,
-        expected_core_target: Option<&Value>,
-    ) -> Value {
-        self.send_to_core_terminal_with_if(terminal, text, expected_core_target, None)
     }
 
     fn send_to_core_terminal_with_if(
@@ -932,6 +1023,26 @@ impl PromptRegistry {
             text,
             expected_core_target,
             if_state,
+        )
+    }
+
+    fn send_to_core_terminal_with_if_and_deadline(
+        &self,
+        terminal: &str,
+        text: &str,
+        expected_core_target: Option<&Value>,
+        if_state: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> Value {
+        let selection = self.core_selection();
+        crate::core_terminal::send_core_terminal_rpc_with_client_and_deadline(
+            &selection,
+            None,
+            terminal,
+            text,
+            expected_core_target,
+            if_state,
+            deadline,
         )
     }
 
@@ -1039,6 +1150,12 @@ impl PromptRegistry {
         let registry = Self {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -1427,29 +1544,45 @@ impl PromptRegistry {
         };
         let now = self.now_ms();
         let mut rows = vec![encode_task_ledger_row(task, request_hash, now)?];
-        for mut prior in self.unacknowledged_priors(task)? {
+        let mut priors = self.unacknowledged_priors(task)?;
+        for prior in &mut priors {
             prior.steering_state = Some("superseded".to_owned());
             prior.superseded_by = Some(task.task_id.clone());
             prior.updated_at_ms = now;
-            rows.push(encode_task_ledger_row(&prior, None, now)?);
+            rows.push(encode_task_ledger_row(prior, None, now)?);
         }
-        let mut store = store
-            .lock()
-            .map_err(|_| "agent task store lock unavailable".to_owned())?;
-        // Same unknown-key preservation as `save_task`: merging against the
-        // stored row happens under the lock that guards the batch write.
-        for row in &mut rows {
-            let stored_json = store
-                .operation_ledger(&row.id)?
-                .filter(|record| record.kind == PROMPT_TASK_OPERATION_KIND)
-                .and_then(|record| record.result_json);
-            row.json = merge_task_json(stored_json.as_deref(), std::mem::take(&mut row.json));
-        }
-        let inputs = rows
+        let task_expires_at = rows[0].expires_at;
+        let prior_expiries = rows[1..]
             .iter()
-            .map(TaskLedgerRow::as_input)
-            .collect::<Vec<OperationLedgerInput<'_>>>();
-        store.put_operation_ledgers_atomic(&inputs)
+            .map(|row| row.expires_at)
+            .collect::<Vec<_>>();
+        {
+            let mut store = store
+                .lock()
+                .map_err(|_| "agent task store lock unavailable".to_owned())?;
+            // Same unknown-key preservation as `save_task`: merging against the
+            // stored row happens under the lock that guards the batch write.
+            for row in &mut rows {
+                let stored_json = store
+                    .operation_ledger(&row.id)?
+                    .filter(|record| record.kind == PROMPT_TASK_OPERATION_KIND)
+                    .and_then(|record| record.result_json);
+                row.json = merge_task_json(stored_json.as_deref(), std::mem::take(&mut row.json));
+            }
+            let inputs = rows
+                .iter()
+                .map(TaskLedgerRow::as_input)
+                .collect::<Vec<OperationLedgerInput<'_>>>();
+            store.put_operation_ledgers_atomic(&inputs)?;
+        }
+        // `note_task_persisted` needs the decoded lifecycle/notification fields,
+        // which the row encoding does not carry, so fold the in-memory records
+        // back in after releasing `store`.
+        self.note_task_persisted(task, task_expires_at);
+        for (prior, expires_at) in priors.iter().zip(prior_expiries) {
+            self.note_task_persisted(prior, expires_at);
+        }
+        Ok(())
     }
 
     /// Idempotent repair path: re-apply supersession for one existing task.
@@ -1953,6 +2086,23 @@ impl PromptRegistry {
         };
         let now_ms = self.now_ms();
         let decision = {
+            #[cfg(test)]
+            let repair_hook = REPAIR_LOCK_HOOK.with(|hook| hook.borrow().clone());
+            #[cfg(test)]
+            if let Some((entered_tx, _)) = &repair_hook {
+                let _ = entered_tx.send(());
+            }
+            let Ok(_mutation_guard) = self.inner.task_mutations.lock() else {
+                return json!({
+                    "ok": false,
+                    "code": "agent_task_store_unavailable",
+                    "message": "agent task mutation lock unavailable",
+                });
+            };
+            #[cfg(test)]
+            if let Some((_, acquired_tx)) = &repair_hook {
+                let _ = acquired_tx.send(());
+            }
             let mut store = match store.lock() {
                 Ok(store) => store,
                 Err(_) => {
@@ -2685,7 +2835,14 @@ impl PromptRegistry {
                 loop {
                     match cursor.has_changed() {
                         Ok(true) => {
-                            let _ = cursor.borrow_and_update();
+                            // Coalesce consecutive cursor jumps: events that
+                            // arrived while the previous pass ran are already
+                            // inside the next snapshot, so drain the watch
+                            // backlog and spend a single scan on the whole
+                            // burst instead of one reconcile pass per event.
+                            while cursor.has_changed().unwrap_or(false) {
+                                let _ = cursor.borrow_and_update();
+                            }
                             let Some(inner) = weak.upgrade() else {
                                 return;
                             };
@@ -2753,13 +2910,12 @@ impl PromptRegistry {
     /// identical to the arrival order `persist_task_with_supersede` encodes —
     /// and re-marking the same rows is idempotent, so this pass is safe to run
     /// on every reconcile, at startup and afterwards.
-    fn repair_supersession_gaps(&self) {
-        let Ok(tasks) = self.list_tasks(512) else {
-            return;
-        };
+    /// Same pass over a caller-supplied snapshot so the tracker spends one
+    /// `list_tasks(512)` decode per cursor event instead of two.
+    fn repair_supersession_gaps_in(&self, tasks: &[PromptTaskRecord]) {
         let now = self.now_ms();
         let mut repaired: Vec<PromptTaskRecord> = Vec::new();
-        for prior in &tasks {
+        for prior in tasks {
             if prior.is_terminal() {
                 continue;
             }
@@ -2796,58 +2952,123 @@ impl PromptRegistry {
         if repaired.is_empty() {
             return;
         }
-        let Some(store) = self.inner.store.as_ref() else {
+        // The scan above ran without `task_mutations`; a concurrent
+        // worker_done / ack / notification write may have moved a row since.
+        // Re-read every candidate under the mutation lock and heal it only
+        // while it is still byte-for-byte the version the scan saw, so a stale
+        // snapshot can never roll a newer row back to active/pending.
+        let Ok(_guard) = self.inner.task_mutations.lock() else {
             return;
         };
-        let Ok(mut store) = store.lock() else {
+        repaired.retain(|healed| {
+            let Some(scanned) = tasks.iter().find(|task| task.task_id == healed.task_id) else {
+                return false;
+            };
+            matches!(self.load_task(&healed.task_id), Ok(Some(current)) if current == *scanned)
+        });
+        if repaired.is_empty() {
             return;
-        };
-        let mut rows = Vec::with_capacity(repaired.len());
-        for task in &repaired {
-            match encode_task_ledger_row(task, None, now) {
-                Ok(mut row) => {
-                    let stored_json = store
-                        .operation_ledger(&row.id)
-                        .ok()
-                        .flatten()
-                        .filter(|record| record.kind == PROMPT_TASK_OPERATION_KIND)
-                        .and_then(|record| record.result_json);
-                    row.json = merge_task_json(stored_json.as_deref(), row.json);
-                    rows.push(row);
-                }
-                Err(_) => return,
-            }
         }
-        let inputs = rows
-            .iter()
-            .map(TaskLedgerRow::as_input)
-            .collect::<Vec<OperationLedgerInput<'_>>>();
-        let _ = store.put_operation_ledgers_atomic(&inputs);
+        let _ = self.save_tasks_atomic(&repaired);
     }
 
+    /// One full task-list scan feeds both tracker passes: the supersession
+    /// repair reads the same snapshot the reconcile loop then walks, so each
+    /// cursor event costs one `list_tasks(512)` decode instead of two. When
+    /// the activity index is hydrated and empty there is nothing that could
+    /// need attention, so both passes are skipped without touching the store.
+    /// The initial hydration also checks the unbounded active and pending
+    /// terminal phases, so a long-lived task cannot be evicted by newer
+    /// terminal history. A row written between the scan and a pass is still
+    /// folded into the index by its own `note_task_persisted`.
     fn reconcile_active_tasks(&self) {
         #[cfg(test)]
         H3_PROMPT_CALLS.with(|a| {
             let (r, n, t) = a.get();
             a.set((r + 1, n, t));
         });
-        self.repair_supersession_gaps();
-        let Ok(tasks) = self.list_tasks(512) else {
+        if self.task_activity_index_idle() {
+            return;
+        }
+        let hydrate_full_index = self.task_activity_index_unhydrated();
+        let writes_before = self.inner.task_activity_writes.load(Ordering::SeqCst);
+        let Ok(recent_entries) = self.list_tasks_with_expiry(512) else {
             return;
         };
-        for task in tasks {
+        let recent_tasks: Vec<PromptTaskRecord> = recent_entries
+            .iter()
+            .map(|(task, _)| task.clone())
+            .collect();
+        let tracker_tasks = if hydrate_full_index {
+            let Ok(active_entries) = self.list_active_tasks_with_expiry() else {
+                return;
+            };
+            let Ok(pending_terminal_entries) = self.list_terminal_tasks_with_expiry() else {
+                return;
+            };
+            let mut tracker_entries = Vec::with_capacity(
+                recent_entries.len() + active_entries.len() + pending_terminal_entries.len(),
+            );
+            tracker_entries.extend(recent_entries);
+            tracker_entries.extend(active_entries);
+            tracker_entries.extend(pending_terminal_entries.into_iter().filter(|(task, _)| {
+                task.notification_state == "pending" && task.parent_target.is_some()
+            }));
+            self.refresh_task_activity_index(&tracker_entries, writes_before);
+            tracker_entries.into_iter().map(|(task, _)| task).collect()
+        } else {
+            recent_tasks.clone()
+        };
+        self.repair_supersession_gaps_in(&recent_tasks);
+        let mut seen = HashSet::with_capacity(tracker_tasks.len());
+        for task in tracker_tasks {
+            if !seen.insert(task.task_id.clone()) {
+                continue;
+            }
             if task.is_terminal() {
-                if task.notification_state == "pending" {
+                if task.notification_state == "pending" && task.parent_target.is_some() {
                     self.maybe_notify_parent(&task);
+                } else {
+                    self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
                 }
             } else {
                 let _ = self.reconcile_task(&task.task_id);
             }
         }
+        for task_id in self.task_activity_index_task_ids() {
+            if !seen.insert(task_id.clone()) {
+                continue;
+            }
+            self.reconcile_indexed_task_id(&task_id);
+        }
+    }
+
+    fn reconcile_indexed_task_id(&self, task_id: &str) {
+        let read_writes = self.inner.task_activity_writes.load(Ordering::SeqCst);
+        match self.load_live_task(task_id) {
+            Ok(Some(task)) => {
+                if !Self::task_needs_tracker_attention(&task) {
+                    self.evict_task_activity_index_if_unchanged(task_id, read_writes);
+                    return;
+                }
+                if task.is_terminal() {
+                    self.maybe_notify_parent(&task);
+                } else {
+                    let _ = self.reconcile_task(&task.task_id);
+                }
+            }
+            Ok(None) => {
+                self.evict_task_activity_index_if_unchanged(task_id, read_writes);
+            }
+            Err(_) => {}
+        }
     }
 
     fn reconcile_activity_timeouts(&self) {
-        let Ok(tasks) = self.list_tasks(512) else {
+        if self.task_activity_index_idle() {
+            return;
+        }
+        let Ok(tasks) = self.list_active_tasks() else {
             return;
         };
         for task in tasks {
@@ -2860,8 +3081,12 @@ impl PromptRegistry {
     /// #1113 F1 & #1111: bounded, non-reentrant sweep for `herdr-core` tasks:
     /// 1. Poll OSC 7501 status for active (non-terminal) `core:` tasks; stops
     ///    observing each task as soon as it becomes terminal.
-    /// 2. Retry pending terminal notifications for `core:` parents once the
-    ///    parent's 7501 status becomes `idle`/`done` (or `reported == false`).
+    /// 2. Retry pending terminal notifications — `core:` parents once the
+    ///    parent's 7501 status becomes `idle`/`done` (or `reported == false`),
+    ///    TUI parents once `agent.get` reports `idle`/`done` — bounded per
+    ///    round and rotated round-robin across parents so slow TUI probes
+    ///    cannot starve Core status or stale-claim scans.
+    ///    No pending rows means no RPC at all.
     fn sweep_core_tasks(&self) {
         if self
             .inner
@@ -2886,40 +3111,106 @@ impl PromptRegistry {
                 if !task.is_terminal()
                     && (task.target.starts_with("core:") || task.remote_machine.is_some())
                 {
-                    let _ = self.reconcile_task(&task.task_id);
+                    let _ = self.reconcile_task_inner(&task.task_id, false);
                 }
             }
         }
-        if let Ok(terminal_tasks) = self.list_terminal_tasks() {
-            for task in terminal_tasks {
-                if task.notification_state == "pending"
-                    && task
-                        .parent_target
-                        .as_deref()
-                        .is_some_and(|parent| parent.starts_with("core:"))
-                {
-                    self.maybe_notify_parent(&task);
-                }
-            }
+        self.sweep_pending_parent_notifications_bounded(
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND,
+            PARENT_NOTIFICATION_SWEEP_TIME_BUDGET,
+        );
+    }
+
+    /// Retry pending parent notifications with a per-round parent cap and
+    /// monotonic time budget, rotating round-robin across distinct
+    /// `parent_target` keys so slow or unreachable TUI probes never starve
+    /// Core parents or delay subsequent Core status / stale-claim sweeps.
+    fn sweep_pending_parent_notifications_bounded(
+        &self,
+        max_parents: usize,
+        time_budget: Duration,
+    ) -> usize {
+        if max_parents == 0 {
+            return 0;
         }
+        let Ok(terminal_tasks) = self.list_terminal_tasks() else {
+            return 0;
+        };
+        let mut by_parent: BTreeMap<String, PromptTaskRecord> = BTreeMap::new();
+        for task in terminal_tasks {
+            if task.notification_state != "pending" {
+                continue;
+            }
+            let Some(parent) = task.parent_target.as_deref() else {
+                continue;
+            };
+            by_parent.entry(parent.to_owned()).or_insert(task);
+        }
+        if by_parent.is_empty() {
+            if let Ok(mut cursor) = self.inner.parent_sweep_cursor.lock() {
+                *cursor = None;
+            }
+            return 0;
+        }
+        let last_parent = self
+            .inner
+            .parent_sweep_cursor
+            .lock()
+            .ok()
+            .and_then(|cursor| cursor.clone());
+        let ordered: Vec<(String, PromptTaskRecord)> = match last_parent {
+            Some(ref last) => {
+                use std::ops::Bound::{Excluded, Included, Unbounded};
+                by_parent
+                    .range::<str, _>((Excluded(last.as_str()), Unbounded))
+                    .chain(by_parent.range::<str, _>((Unbounded, Included(last.as_str()))))
+                    .map(|(parent, task)| (parent.clone(), task.clone()))
+                    .collect()
+            }
+            None => by_parent
+                .iter()
+                .map(|(parent, task)| (parent.clone(), task.clone()))
+                .collect(),
+        };
+        let started = std::time::Instant::now();
+        let mut swept = 0usize;
+        let mut last_visited: Option<String> = None;
+        for (parent, task) in ordered {
+            if swept >= max_parents || (swept > 0 && started.elapsed() >= time_budget) {
+                break;
+            }
+            self.maybe_notify_parent(&task);
+            swept += 1;
+            last_visited = Some(parent);
+        }
+        if let Some(visited) = last_visited
+            && let Ok(mut cursor) = self.inner.parent_sweep_cursor.lock()
+        {
+            *cursor = Some(visited);
+        }
+        swept
     }
 
     /// Finalize terminal parent notifications left `in_flight` by a prior
-    /// process crash/restart as `uncertain`, matching budget interrupt recovery
-    /// semantics (never silently stuck in `in_flight`, never blindly re-sent).
+    /// process crash/restart or an overdue in-process send as `uncertain`,
+    /// matching budget interrupt recovery semantics (never silently stuck in
+    /// `in_flight`, never blindly re-sent).
     fn reconcile_stale_in_flight_notifications(&self) {
         let Ok(terminal_tasks) = self.list_terminal_tasks() else {
             return;
         };
         let started_at = self.inner.process_started_at_ms;
-        if started_at == 0 {
-            return;
-        }
+        let now_scan = self.now_ms();
         let stale_ids: Vec<String> = terminal_tasks
             .into_iter()
             .filter(|task| {
-                task.notification_state == "in_flight"
-                    && task.notification_at_ms.unwrap_or(0) < started_at
+                stale_in_flight_reason(
+                    task,
+                    started_at,
+                    now_scan,
+                    self.notification_claim_state(&task.task_id),
+                )
+                .is_some()
             })
             .map(|task| task.task_id)
             .collect();
@@ -2934,14 +3225,18 @@ impl PromptRegistry {
             let Ok(Some(mut task)) = self.load_task(&task_id) else {
                 continue;
             };
-            if task.notification_state == "in_flight"
-                && task.notification_at_ms.unwrap_or(0) < started_at
-            {
+            let claimed_here = self.notification_claim(&task_id);
+            let claim_state = match claimed_here {
+                Some(claim) if claim.is_expired() => InFlightClaimState::Expired,
+                Some(_) => InFlightClaimState::Active,
+                None => InFlightClaimState::NotHeld,
+            };
+            if let Some(reason) = stale_in_flight_reason(&task, started_at, now, claim_state) {
+                if let Some(claim) = claimed_here {
+                    self.release_notification_claims(std::slice::from_ref(&task_id), claim.token);
+                }
                 task.notification_state = "uncertain".to_owned();
-                task.notification_error = Some(
-                    "process restarted while parent notification was in_flight; delivery outcome unknown"
-                        .to_owned(),
-                );
+                task.notification_error = Some(reason.to_owned());
                 task.updated_at_ms = now;
                 let _ = self.save_task(&task, None);
             }
@@ -2956,6 +3251,9 @@ impl PromptRegistry {
     /// entirely (the default 20-minute stall liveness projection is unchanged
     /// and emits nothing). Never terminates a task.
     fn sweep_task_budgets(&self) {
+        if self.task_activity_index_idle() {
+            return;
+        }
         // Active tasks only: the bounded recent-512 window can evict a still
         // running task behind newer terminal history and silence its caps
         // forever (S5 review P1-5).
@@ -3073,10 +3371,18 @@ impl PromptRegistry {
                 // #1111: hold Core parent budget notifications pending while the
                 // parent reports a non-idle OSC 7501 state; sweep retries when idle.
                 match self.check_core_parent_readiness(core_terminal) {
-                    CoreParentReadiness::Ready => {
+                    CoreParentReadiness::Ready(if_state) => {
                         // #1108: route budget notifications for a `core:<terminal>` parent
                         // through `herdr_mcp.core.terminals.send` (zero fallback to TUI).
-                        let send_result = self.send_to_core_terminal(core_terminal, &text, None);
+                        // An `idle` parent is sent with `if="idle"` so a parent that
+                        // turned busy since the probe is refused (`not_delivered` →
+                        // stays `pending`); `done`/unreported parents carry no `if`.
+                        let send_result = self.send_to_core_terminal_with_if(
+                            core_terminal,
+                            &text,
+                            None,
+                            if_state,
+                        );
                         if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
                             notification_state = "delivered".to_owned();
                         } else {
@@ -3105,15 +3411,15 @@ impl PromptRegistry {
                     }
                 }
             } else if let Some(client) = tui_client {
-                match client.call_with_timeout(
+                match client.call_with_deadline(
                     "agent.prompt",
                     json!({"target": parent_target, "text": text}),
-                    Duration::from_secs(10),
+                    std::time::Instant::now() + Duration::from_secs(10),
                 ) {
                     Ok(_) => notification_state = "delivered".to_owned(),
                     Err(error) => {
                         notification_state = if definitely_not_delivered(&error) {
-                            "not_delivered".to_owned()
+                            "pending".to_owned()
                         } else {
                             "uncertain".to_owned()
                         };
@@ -3159,6 +3465,10 @@ impl PromptRegistry {
             });
             if let Some(error) = notification_error {
                 row["notification_error"] = json!(error);
+            } else if notification_state == "delivered"
+                && let Some(object) = row.as_object_mut()
+            {
+                object.remove("notification_error");
             }
             let _ = now;
         }
@@ -3174,8 +3484,15 @@ impl PromptRegistry {
         let Some(pane_id) = task.pane_id.as_deref() else {
             return "no_pane".to_owned();
         };
-        let Some(state) = agent_state_of(client, pane_id) else {
-            return "agent_gone".to_owned();
+        let state = match probe_agent_state_with_deadline(
+            client,
+            pane_id,
+            std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+        ) {
+            Ok(Some(state)) => state,
+            Ok(None) => return "agent_gone".to_owned(),
+            Err(error) if agent_gone_code(&error.code) => return "agent_gone".to_owned(),
+            Err(_) => return "probe_failed".to_owned(),
         };
         if state.agent_status.as_deref() != Some("working") {
             return "no_active_turn".to_owned();
@@ -3201,10 +3518,10 @@ impl PromptRegistry {
             // prove the pane still belongs to this task.
             _ => return "turn_unverifiable".to_owned(),
         }
-        match client.call_with_timeout(
+        match client.call_with_deadline(
             "pane.send_keys",
             json!({"pane_id": pane_id, "keys": ["C-c"]}),
-            Duration::from_secs(5),
+            std::time::Instant::now() + Duration::from_secs(5),
         ) {
             Ok(_) => "sent".to_owned(),
             Err(error) => {
@@ -3217,150 +3534,285 @@ impl PromptRegistry {
         }
     }
 
+    /// Notify the parent that one or more of its child tasks turned terminal.
+    ///
+    /// `task_mutations` never spans a socket call: the parent liveness probe
+    /// and the notification send both run unlocked, and every durable
+    /// read-modify-write is fenced by a short lock that re-validates state.
+    /// The `in_flight` claim + claimed-at timestamp + monotonic token act as
+    /// the optimistic concurrency guard: a `task_ack`, a stale-claim sweep,
+    /// or a superseding update that lands before the RPC is sent aborts or
+    /// narrows the send in `verify_notification_claim_before_send`, and any
+    /// concurrent mutation while the RPC is on the wire prevents write-back
+    /// from clobbering the newer fact.
+    ///
+    /// One pass at a time owns a parent. A notifier that finds the parent
+    /// reserved flags a rescan instead of returning silently; the owner then
+    /// runs another round before releasing, so a child that turned terminal
+    /// while the owner's batch was on the wire is not left `pending`.
     fn maybe_notify_parent(&self, trigger: &PromptTaskRecord) {
         #[cfg(test)]
         H3_PROMPT_CALLS.with(|a| {
             let (r, n, t) = a.get();
             a.set((r, n + 1, t));
         });
-        let Ok(_guard) = self.inner.task_mutations.lock() else {
-            return;
-        };
-        self.maybe_notify_parent_locked(trigger);
-    }
-
-    fn maybe_notify_parent_locked(&self, trigger: &PromptTaskRecord) {
-        let Some(parent_target) = trigger.parent_target.as_deref() else {
-            return;
-        };
         if !trigger.is_terminal() || trigger.notification_state != "pending" {
             return;
         }
+        let Some(parent_target) = trigger.parent_target.as_deref() else {
+            return;
+        };
+        // #1111: a `core:<terminal>` parent is probed and notified through the
+        // explicit Core surface only; a TUI parent needs the local client.
         let core_parent_terminal = parent_target.strip_prefix("core:");
-        let tui_client = if let Some(core_terminal) = core_parent_terminal {
-            // #1111: deliver Core parent completion notifications only when the
-            // parent's OSC 7501 state is `idle`/`done` or `reported == false`.
-            if !matches!(
-                self.check_core_parent_readiness(core_terminal),
-                CoreParentReadiness::Ready
-            ) {
-                return;
+        let tui_client = match core_parent_terminal {
+            Some(_) => None,
+            None => {
+                let Some(client) = self.inner.client.as_ref() else {
+                    return;
+                };
+                Some(client)
             }
-            None
-        } else {
-            let Some(client) = self.inner.client.as_ref() else {
+        };
+        let active = &self.inner.parent_notifications;
+        {
+            let Ok(mut targets) = active.lock() else {
                 return;
             };
-            let Some(parent_state) = agent_state_of(client, parent_target) else {
-                return;
-            };
-            if !matches!(parent_state.agent_status.as_deref(), Some("idle" | "done")) {
+            if let Some(rescan) = targets.get_mut(parent_target) {
+                *rescan = true;
                 return;
             }
-            Some(client)
-        };
-
-        let Ok(all_tasks) = self.list_tasks(512) else {
-            return;
-        };
-
-        let mut pending = all_tasks
-            .into_iter()
-            .filter(|task| {
-                task.parent_target.as_deref() == Some(parent_target)
-                    && task.is_terminal()
-                    && task.notification_state == "pending"
-            })
-            .collect::<Vec<_>>();
-        if pending.is_empty() {
-            return;
+            targets.insert(parent_target.to_owned(), false);
         }
-        pending.sort_by(|left, right| {
-            task_notification_priority(right)
-                .cmp(&task_notification_priority(left))
-                .then_with(|| {
-                    left.terminal_cursor
-                        .unwrap_or(u64::MAX)
-                        .cmp(&right.terminal_cursor.unwrap_or(u64::MAX))
+        let mut reservation = ParentNotificationGuard {
+            active,
+            target: parent_target,
+            released: false,
+        };
+        let mut trigger_task_id = Some(trigger.task_id.as_str());
+        // Bounded: past the cap the reservation is released as-is and any
+        // remaining `pending` rows fall to the periodic notification sweep.
+        for _ in 0..PARENT_NOTIFICATION_MAX_ROUNDS {
+            self.notify_parent_round(
+                parent_target,
+                core_parent_terminal,
+                tui_client,
+                trigger_task_id.take(),
+            );
+            if !reservation.rescan_requested() {
+                break;
+            }
+        }
+    }
+
+    /// One claim → verify → send → write-back round for `parent_target`. The
+    /// first round is fenced on the triggering row still being `pending`; a
+    /// rescan round (`trigger_task_id == None`) just collects whatever is pending.
+    fn notify_parent_round(
+        &self,
+        parent_target: &str,
+        core_parent_terminal: Option<&str>,
+        tui_client: Option<&HerdrClient>,
+        trigger_task_id: Option<&str>,
+    ) {
+        // Probe while holding the parent-specific reservation, before claiming
+        // rows, so busy or unreachable parents do not count as send attempts.
+        // #1111: a Core parent is ready only when its OSC 7501 state is
+        // `idle`/`done` or it never reported 7501; otherwise the rows stay
+        // `pending` for the bounded Core sweep to retry.
+        let core_send_if = match (core_parent_terminal, tui_client) {
+            (Some(core_terminal), _) => match self.check_core_parent_readiness(core_terminal) {
+                CoreParentReadiness::Ready(if_state) => if_state,
+                CoreParentReadiness::Busy | CoreParentReadiness::Unavailable(_) => return,
+            },
+            (None, Some(client)) => {
+                if !matches!(
+                    probe_agent_state_with_deadline(
+                        client,
+                        parent_target,
+                        std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+                    ),
+                    Ok(Some(state)) if matches!(state.agent_status.as_deref(), Some("idle" | "done"))
+                ) {
+                    return;
+                }
+                None
+            }
+            (None, None) => return,
+        };
+
+        // Claim phase: keep durable state changes under the short mutation lock.
+        let (claimed, claimed_at, claim_token) = {
+            let Ok(_guard) = self.inner.task_mutations.lock() else {
+                return;
+            };
+            if let Some(trigger_task_id) = trigger_task_id {
+                match self.load_task(trigger_task_id) {
+                    Ok(Some(fresh))
+                        if fresh.is_terminal()
+                            && fresh.notification_state == "pending"
+                            && fresh.parent_target.as_deref() == Some(parent_target) => {}
+                    _ => return,
+                }
+            }
+            let Ok(terminal_tasks) = self.list_terminal_tasks() else {
+                return;
+            };
+            let mut pending = terminal_tasks
+                .into_iter()
+                .filter(|task| {
+                    task.parent_target.as_deref() == Some(parent_target)
+                        && task.is_terminal()
+                        && task.notification_state == "pending"
                 })
-        });
-        pending.truncate(32);
-        let attention = task_attention_advice(pending.iter());
-
-        let now = self.now_ms();
-        for task in &mut pending {
-            task.notification_state = "in_flight".to_owned();
-            task.notification_attempts = task.notification_attempts.saturating_add(1);
-            task.notification_at_ms = Some(now);
-            task.notification_error = None;
-            task.updated_at_ms = now;
-            if self.save_task(task, None).is_err() {
+                .collect::<Vec<_>>();
+            if pending.is_empty() {
                 return;
+            }
+            pending.sort_by(|left, right| {
+                task_notification_priority(right)
+                    .cmp(&task_notification_priority(left))
+                    .then_with(|| {
+                        left.terminal_cursor
+                            .unwrap_or(u64::MAX)
+                            .cmp(&right.terminal_cursor.unwrap_or(u64::MAX))
+                    })
+            });
+            pending.truncate(32);
+
+            let now = self.now_ms();
+            for task in &mut pending {
+                task.notification_state = "in_flight".to_owned();
+                task.notification_attempts = task.notification_attempts.saturating_add(1);
+                task.notification_at_ms = Some(now);
+                task.notification_error = None;
+                task.updated_at_ms = now;
+            }
+            // All-or-nothing: a partially claimed batch would leave rows
+            // `in_flight` that this round never sends. The claims are
+            // registered first (both under `task_mutations`), so the stale
+            // pass can never observe an unregistered in-flight row of ours.
+            let claimed_ids = pending
+                .iter()
+                .map(|task| task.task_id.clone())
+                .collect::<Vec<_>>();
+            let claim_token = self
+                .inner
+                .notification_claim_seq
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            self.register_notification_claims(&claimed_ids, claim_token, now);
+            if self.save_tasks_atomic(&pending).is_err() {
+                self.release_notification_claims(&claimed_ids, claim_token);
+                return;
+            }
+            (pending, now, claim_token)
+        };
+
+        if core_parent_terminal.is_none() {
+            let Some(client) = tui_client else {
+                return;
+            };
+            // The parent may have become busy while the batch was assembled.
+            match probe_agent_state_with_deadline(
+                client,
+                parent_target,
+                std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+            ) {
+                Ok(Some(state))
+                    if matches!(state.agent_status.as_deref(), Some("idle" | "done")) => {}
+                Ok(_) => {
+                    self.finalize_notification_claim(
+                        &claimed,
+                        claimed_at,
+                        claim_token,
+                        "pending",
+                        None,
+                        now_ms(),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.finalize_notification_claim(
+                        &claimed,
+                        claimed_at,
+                        claim_token,
+                        "pending",
+                        Some(truncate_chars(&error.message, 512)),
+                        now_ms(),
+                    );
+                    return;
+                }
             }
         }
 
-        let mut lines = vec![format!(
-            "Herdr child-task update: {} terminal task(s).",
-            pending.len()
-        )];
-        for task in &pending {
-            let attention_state = task_attention_state(&attention, &task.task_id)
-                .map(|state| format!(" [attention={state}]"))
-                .unwrap_or_default();
-            // The final excerpt deliberately stays out of the wake text: child
-            // pane output must not be typed into the parent's prompt, and TUI
-            // agents end their screen with chrome rather than the outcome.
-            lines.push(format!(
-                "- {}: {} (child {}, turn {}, terminal_seq {}){}",
-                task.task_id,
-                task.lifecycle.as_str(),
-                task.target,
-                task.turn_id.as_deref().unwrap_or("unverified"),
-                task.terminal_cursor
-                    .map(|cursor| cursor.to_string())
-                    .unwrap_or_else(|| "unknown".to_owned()),
-                attention_state
-            ));
-        }
-        lines.push(
-            "Attention is advisory. Use durable task facts as authority: verify_completion enters deterministic validation; continue_unobserved leaves independent running children alone. Do not re-dispatch a terminal or delivery-uncertain task blindly."
-                .to_owned(),
-        );
-        let text = lines.join("\n");
+        // Blocker #2 guard: re-verify under `task_mutations` that our claim is
+        // still valid (not marked uncertain/superseded/acknowledged, and not
+        // past the 120s in-process monotonic bound) right before firing the RPC.
+        let Some((pending, text, claim_deadline)) =
+            self.verify_notification_claim_before_send(&claimed, claimed_at, claim_token)
+        else {
+            return;
+        };
 
         if let Some(core_terminal) = core_parent_terminal {
+            if std::time::Instant::now() >= claim_deadline {
+                self.finalize_notification_claim(
+                    &pending,
+                    claimed_at,
+                    claim_token,
+                    "pending",
+                    None,
+                    now_ms(),
+                );
+                return;
+            }
             // #1108: notify a `core:<terminal>` parent via the explicit Core
-            // send surface (force=false, wait=false, zero fallback to TUI).
-            let send_result = self.send_to_core_terminal(core_terminal, &text, None);
+            // send surface (force=false, wait=false, zero fallback to TUI). The
+            // send runs with no lock held. A parent probed `idle` is sent with
+            // `if="idle"` so Core refuses atomically if it turned busy since the
+            // probe; that `status_mismatch` comes back `not_delivered` and the
+            // rows return to `pending`. `done` / never-reported parents are sent
+            // without `if` (Core's `if` accepts only `idle`/`working`).
+            let send_result = self.send_to_core_terminal_with_if_and_deadline(
+                core_terminal,
+                &text,
+                None,
+                core_send_if,
+                Some(claim_deadline),
+            );
             let finished_at = now_ms();
             if send_result.get("ok").and_then(Value::as_bool) == Some(true) {
-                for task in &mut pending {
-                    task.notification_state = "delivered".to_owned();
-                    task.notification_at_ms = Some(finished_at);
-                    task.notification_error = None;
-                    task.updated_at_ms = finished_at;
-                    let _ = self.save_task(task, None);
-                }
+                self.finalize_notification_claim(
+                    &pending,
+                    claimed_at,
+                    claim_token,
+                    "delivered",
+                    None,
+                    finished_at,
+                );
             } else {
-                let definitely_not_delivered =
-                    send_result.get("delivery_state").and_then(Value::as_str)
-                        == Some("not_delivered");
+                let state = if send_result.get("delivery_state").and_then(Value::as_str)
+                    == Some("not_delivered")
+                {
+                    "pending"
+                } else {
+                    "uncertain"
+                };
                 let error_message = send_result
                     .get("message")
                     .and_then(Value::as_str)
                     .or_else(|| send_result.get("code").and_then(Value::as_str))
                     .unwrap_or("herdr-core parent notification failed");
-                for task in &mut pending {
-                    task.notification_state = if definitely_not_delivered {
-                        "pending".to_owned()
-                    } else {
-                        "uncertain".to_owned()
-                    };
-                    task.notification_at_ms = Some(finished_at);
-                    task.notification_error = Some(truncate_chars(error_message, 512));
-                    task.updated_at_ms = finished_at;
-                    let _ = self.save_task(task, None);
-                }
+                self.finalize_notification_claim(
+                    &pending,
+                    claimed_at,
+                    claim_token,
+                    state,
+                    Some(truncate_chars(error_message, 512)),
+                    finished_at,
+                );
             }
             return;
         }
@@ -3368,54 +3820,353 @@ impl PromptRegistry {
         let Some(client) = tui_client else {
             return;
         };
-        let outcome = client.call_with_timeout(
+        // Slow path: the notification RPC runs with no lock held, so a slow
+        // parent cannot stall concurrent register_task / task_ack /
+        // task_report behind a socket round trip. Cap the RPC deadline to the
+        // remaining claim lifetime so a stuck connect/send never outlives the
+        // stale-claim window and delivers after being marked `uncertain`.
+        let send_deadline = claim_deadline.min(std::time::Instant::now() + Duration::from_secs(10));
+        let outcome = client.call_with_deadline(
             "agent.prompt",
             json!({"target": parent_target, "text": text}),
-            Duration::from_secs(10),
+            send_deadline,
         );
         let finished_at = now_ms();
+
+        // Write-back phase: a row is only finalized while it still carries
+        // the exact `in_flight` claim stamped above. `task_ack` flips the
+        // state to `acknowledged` and a concurrent notifier re-stamps
+        // `notification_at_ms`, so either mutation during the RPC makes this
+        // pass skip the row instead of clobbering the newer fact.
         match outcome {
-            Ok(_) => {
-                for task in &mut pending {
-                    task.notification_state = "delivered".to_owned();
-                    task.notification_at_ms = Some(finished_at);
-                    task.notification_error = None;
-                    task.updated_at_ms = finished_at;
-                    let _ = self.save_task(task, None);
-                }
-            }
+            Ok(_) => self.finalize_notification_claim(
+                &pending,
+                claimed_at,
+                claim_token,
+                "delivered",
+                None,
+                finished_at,
+            ),
             Err(error) => {
-                let definitely_not_delivered = definitely_not_delivered(&error);
-                for task in &mut pending {
-                    task.notification_state = if definitely_not_delivered {
-                        "pending".to_owned()
-                    } else {
-                        "uncertain".to_owned()
-                    };
-                    task.notification_at_ms = Some(finished_at);
-                    task.notification_error = Some(truncate_chars(&error.message, 512));
-                    task.updated_at_ms = finished_at;
-                    let _ = self.save_task(task, None);
+                let state = if definitely_not_delivered(&error) {
+                    "pending"
+                } else {
+                    "uncertain"
+                };
+                self.finalize_notification_claim(
+                    &pending,
+                    claimed_at,
+                    claim_token,
+                    state,
+                    Some(truncate_chars(&error.message, 512)),
+                    finished_at,
+                );
+            }
+        }
+    }
+
+    /// Re-verify under `task_mutations` right before sending that each claimed
+    /// row still belongs to this process's active claim (`in_flight` with
+    /// `claimed_at`, matching `claim_token`, and within the 120s monotonic
+    /// bound). Rows that already moved (`uncertain`, `acknowledged`, etc.) are
+    /// dropped untouched; rows still `in_flight` whose local claim expired
+    /// before the stale sweep ran are reverted cleanly to `pending` (because
+    /// the RPC has not been sent yet). Returns `None` if no valid rows remain.
+    fn verify_notification_claim_before_send(
+        &self,
+        claimed: &[PromptTaskRecord],
+        claimed_at: u64,
+        claim_token: u64,
+    ) -> Option<(Vec<PromptTaskRecord>, String, std::time::Instant)> {
+        let Ok(_guard) = self.inner.task_mutations.lock() else {
+            return None;
+        };
+        let now = self.now_ms();
+        let mut valid = Vec::with_capacity(claimed.len());
+        let mut min_deadline: Option<std::time::Instant> = None;
+        let mut expired_to_pending = Vec::new();
+        let mut to_release = Vec::new();
+
+        for claimed_task in claimed {
+            let Ok(Some(mut task)) = self.load_task(&claimed_task.task_id) else {
+                to_release.push(claimed_task.task_id.clone());
+                continue;
+            };
+            let durable_matches = task.is_terminal()
+                && task.notification_state == "in_flight"
+                && task.notification_at_ms == Some(claimed_at);
+            if !durable_matches {
+                to_release.push(claimed_task.task_id.clone());
+                continue;
+            }
+            let local_claim = self.notification_claim(&claimed_task.task_id);
+            let local_valid = local_claim.filter(|claim| {
+                claim.token == claim_token
+                    && claim.claimed_at_ms == claimed_at
+                    && !claim.is_expired()
+            });
+            if let Some(claim) = local_valid {
+                min_deadline = Some(match min_deadline {
+                    Some(current) => current.min(claim.deadline),
+                    None => claim.deadline,
+                });
+                valid.push(task);
+            } else {
+                to_release.push(claimed_task.task_id.clone());
+                task.notification_state = "pending".to_owned();
+                task.notification_at_ms = Some(now);
+                task.notification_error = None;
+                task.updated_at_ms = now;
+                expired_to_pending.push(task);
+            }
+        }
+        if let Err(error) = self.save_tasks_atomic(&expired_to_pending) {
+            eprintln!(
+                "[herdr-mcp prompt] pre-send expired-claim revert to pending failed for {} task(s): {error}",
+                expired_to_pending.len()
+            );
+        }
+        self.release_notification_claims(&to_release, claim_token);
+        let min_deadline = min_deadline?;
+        let text = format_parent_notification_text(&valid);
+        Some((valid, text, min_deadline))
+    }
+
+    /// Finalize the notification outcome on every row this pass still owns.
+    /// Rows are re-loaded under the mutation lock; a claim whose state or
+    /// timestamp moved since `claimed_at` is left to whoever mutated it. A
+    /// failed write leaves the rows `in_flight`; the Core sweeper's stale
+    /// in-flight pass turns them `uncertain` after
+    /// `PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS`, without waiting for a restart.
+    fn finalize_notification_claim(
+        &self,
+        claimed: &[PromptTaskRecord],
+        claimed_at: u64,
+        claim_token: u64,
+        state: &str,
+        notification_error: Option<String>,
+        finished_at: u64,
+    ) {
+        let Ok(_guard) = self.inner.task_mutations.lock() else {
+            return;
+        };
+        let mut owned = Vec::with_capacity(claimed.len());
+        for claimed_task in claimed {
+            let Ok(Some(mut task)) = self.load_task(&claimed_task.task_id) else {
+                continue;
+            };
+            if task.notification_state != "in_flight"
+                || task.notification_at_ms != Some(claimed_at)
+                || !self
+                    .notification_claim(&claimed_task.task_id)
+                    .is_some_and(|claim| {
+                        claim.token == claim_token && claim.claimed_at_ms == claimed_at
+                    })
+            {
+                continue;
+            }
+            task.notification_state = state.to_owned();
+            task.notification_at_ms = Some(finished_at);
+            task.notification_error = notification_error.clone();
+            task.updated_at_ms = finished_at;
+            owned.push(task);
+        }
+        let write_back = self.save_tasks_atomic(&owned);
+        // Released even when the write failed: the rows then read as an
+        // unregistered `in_flight` claim, which the stale pass finalizes
+        // `uncertain` once the bound passes instead of waiting for a restart.
+        let claimed_ids = claimed
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect::<Vec<_>>();
+        self.release_notification_claims(&claimed_ids, claim_token);
+        if let Err(error) = write_back {
+            eprintln!(
+                "[herdr-mcp prompt] parent notification write-back ({state}) failed for {} task(s): {error}",
+                owned.len()
+            );
+        }
+    }
+
+    fn register_notification_claims(&self, task_ids: &[String], token: u64, claimed_at_ms: u64) {
+        if let Ok(mut claims) = self.inner.notification_claims.lock() {
+            #[cfg(test)]
+            let ttl = NOTIFICATION_CLAIM_TTL_OVERRIDE
+                .with(|cell| cell.get())
+                .unwrap_or_else(|| Duration::from_millis(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS));
+            #[cfg(not(test))]
+            let ttl = Duration::from_millis(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS);
+            let deadline = std::time::Instant::now() + ttl;
+            for task_id in task_ids {
+                claims.insert(
+                    task_id.clone(),
+                    InFlightNotificationClaim {
+                        token,
+                        claimed_at_ms,
+                        deadline,
+                    },
+                );
+            }
+        }
+    }
+
+    fn release_notification_claims(&self, task_ids: &[String], expected_token: u64) {
+        if task_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut claims) = self.inner.notification_claims.lock() {
+            for task_id in task_ids {
+                if claims
+                    .get(task_id)
+                    .is_some_and(|claim| claim.token == expected_token)
+                {
+                    claims.remove(task_id);
                 }
             }
         }
     }
 
+    fn notification_claim(&self, task_id: &str) -> Option<InFlightNotificationClaim> {
+        self.inner
+            .notification_claims
+            .lock()
+            .ok()
+            .and_then(|claims| claims.get(task_id).copied())
+    }
+
+    fn notification_claim_state(&self, task_id: &str) -> InFlightClaimState {
+        match self.notification_claim(task_id) {
+            Some(claim) if claim.is_expired() => InFlightClaimState::Expired,
+            Some(_) => InFlightClaimState::Active,
+            None => InFlightClaimState::NotHeld,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn expire_notification_claim_for_test(&self, task_id: &str) {
+        self.set_notification_claim_deadline_for_test(task_id, std::time::Instant::now());
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_notification_claim_deadline_for_test(
+        &self,
+        task_id: &str,
+        deadline: std::time::Instant,
+    ) {
+        if let Ok(mut claims) = self.inner.notification_claims.lock()
+            && let Some(claim) = claims.get_mut(task_id)
+        {
+            claim.deadline = deadline;
+        }
+    }
+
+    /// Persist several task rows in one SQLite transaction: every row lands or
+    /// none does. Unknown stored keys are preserved exactly like `save_task`.
+    fn save_tasks_atomic(&self, tasks: &[PromptTaskRecord]) -> Result<(), String> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.inner.store.as_ref() else {
+            return Ok(());
+        };
+        let expiries = {
+            let mut store = store
+                .lock()
+                .map_err(|_| "agent task store lock unavailable".to_owned())?;
+            let now = now_ms();
+            let mut rows = Vec::with_capacity(tasks.len());
+            let mut expiries = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let mut row = encode_task_ledger_row(task, None, now)?;
+                let stored_json = store
+                    .operation_ledger(&row.id)?
+                    .filter(|record| record.kind == PROMPT_TASK_OPERATION_KIND)
+                    .and_then(|record| record.result_json);
+                row.json = merge_task_json(stored_json.as_deref(), row.json);
+                expiries.push(row.expires_at);
+                rows.push(row);
+            }
+            let inputs = rows
+                .iter()
+                .map(TaskLedgerRow::as_input)
+                .collect::<Vec<OperationLedgerInput<'_>>>();
+            store.put_operation_ledgers_atomic(&inputs)?;
+            expiries
+        };
+        for (task, expires_at) in tasks.iter().zip(expiries) {
+            self.note_task_persisted(task, expires_at);
+        }
+        Ok(())
+    }
+
+    /// Reconcile one task against the event cache without ever holding
+    /// `task_mutations` across a socket call or a large file read.
+    ///
+    /// Three phases, mirroring the durable task ledger's own concurrency
+    /// model:
+    ///   1. short lock — apply the in-memory state machine, record whether a
+    ///      terminal transition armed the one-shot final-excerpt read, and
+    ///      persist the transition itself;
+    ///   2. no lock — run `read_final_excerpt` (agent.get + agent.read + a
+    ///      bounded session-tail read, worst case ~21s before) while every
+    ///      other register/report/ack path proceeds unblocked;
+    ///   3. short lock — attach the excerpt only when the durable record
+    ///      still proves the same terminal transition, so a concurrent
+    ///      `task_report`/`task_ack`/supersession is never overwritten by a
+    ///      stale snapshot (optimistic concurrency guard).
+    ///
+    /// The parent notification runs last and likewise keeps its RPCs
+    /// lock-free (see `maybe_notify_parent`).
     fn reconcile_task(&self, task_id: &str) -> Result<Option<PromptTaskRecord>, String> {
+        self.reconcile_task_inner(task_id, true)
+    }
+
+    fn reconcile_task_inner(
+        &self,
+        task_id: &str,
+        notify_parent: bool,
+    ) -> Result<Option<PromptTaskRecord>, String> {
         #[cfg(test)]
         H3_PROMPT_CALLS.with(|a| {
             let (r, n, t) = a.get();
             a.set((r, n, t + 1));
         });
-        let _guard = self
-            .inner
-            .task_mutations
-            .lock()
-            .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
-        self.reconcile_task_locked(task_id)
+        let mut deferred = DeferredExcerpt::default();
+        let saved = {
+            let _guard = self
+                .inner
+                .task_mutations
+                .lock()
+                .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
+            self.reconcile_task_locked(task_id, &mut deferred)?
+        };
+        let Some(saved) = saved else {
+            return Ok(None);
+        };
+        if deferred.armed {
+            self.capture_deferred_excerpt(&saved, deferred.expected_state_change_seq);
+        }
+        // Unconditional when `notify_parent` is true: the notify path
+        // re-validates terminal + pending on a fresh row, and the excerpt
+        // write-back above may be the write that completes the record. Periodic
+        // sweeps pass `notify_parent = false` so newly-terminal rows flow
+        // through `sweep_pending_parent_notifications_bounded` (8-parent cap
+        // and 4s budget).
+        if notify_parent {
+            self.maybe_notify_parent(&saved);
+        }
+        self.load_task(task_id)
     }
 
-    fn reconcile_task_locked(&self, task_id: &str) -> Result<Option<PromptTaskRecord>, String> {
+    /// In-memory half of [`reconcile_task`]. `deferred` carries the
+    /// final-excerpt intent across the lock boundary; everything the old code
+    /// did inline except `read_final_excerpt` and parent notification still
+    /// happens here under `task_mutations`.
+    fn reconcile_task_locked(
+        &self,
+        task_id: &str,
+        deferred: &mut DeferredExcerpt,
+    ) -> Result<Option<PromptTaskRecord>, String> {
         let Some(mut task) = self.load_task(task_id)? else {
             return Ok(None);
         };
@@ -3434,7 +4185,6 @@ impl PromptRegistry {
             task.notification_state = "pending".to_owned();
             update_steering(&mut task);
             self.save_task(&task, None)?;
-            self.maybe_notify_parent_locked(&task);
             return self.load_task(task_id);
         }
         // #1113 F2: Remote TUI tasks (`machine` set) reconcile strictly via
@@ -3444,11 +4194,10 @@ impl PromptRegistry {
             let changed = self.reconcile_remote_tui_task_locked(&mut task, &machine);
             if changed {
                 self.save_task(&task, None)?;
-                if task.is_terminal() {
-                    self.maybe_notify_parent_locked(&task);
-                    if let Some(reloaded) = self.load_task(task_id)? {
-                        task = reloaded;
-                    }
+                if task.is_terminal()
+                    && let Some(reloaded) = self.load_task(task_id)?
+                {
+                    task = reloaded;
                 }
             }
             return Ok(Some(task));
@@ -3460,11 +4209,10 @@ impl PromptRegistry {
             let changed = self.reconcile_core_task_locked(&mut task, &core_terminal);
             if changed {
                 self.save_task(&task, None)?;
-                if task.is_terminal() {
-                    self.maybe_notify_parent_locked(&task);
-                    if let Some(reloaded) = self.load_task(task_id)? {
-                        task = reloaded;
-                    }
+                if task.is_terminal()
+                    && let Some(reloaded) = self.load_task(task_id)?
+                {
+                    task = reloaded;
                 }
             }
             return Ok(Some(task));
@@ -3479,7 +4227,6 @@ impl PromptRegistry {
         if task.is_terminal() {
             if changed {
                 self.save_task(&task, None)?;
-                self.maybe_notify_parent_locked(&task);
                 if let Some(reloaded) = self.load_task(task_id)? {
                     task = reloaded;
                 }
@@ -3507,7 +4254,6 @@ impl PromptRegistry {
             changed |= mark_delivery_uncertain(&mut task, self.now_ms(), reason);
             if changed {
                 self.save_task(&task, None)?;
-                self.maybe_notify_parent_locked(&task);
                 if let Some(reloaded) = self.load_task(task_id)? {
                     task = reloaded;
                 }
@@ -3515,14 +4261,13 @@ impl PromptRegistry {
             return Ok(Some(task));
         }
         let digest = cache.digest_since(task.last_cursor);
-        changed |= self.apply_task_window(&mut task, digest.cursor, &digest.events)?;
+        changed |= self.apply_task_window(&mut task, digest.cursor, &digest.events, deferred)?;
         if changed {
             self.save_task(&task, None)?;
-            if task.is_terminal() {
-                self.maybe_notify_parent_locked(&task);
-                if let Some(reloaded) = self.load_task(task_id)? {
-                    task = reloaded;
-                }
+            if task.is_terminal()
+                && let Some(reloaded) = self.load_task(task_id)?
+            {
+                task = reloaded;
             }
         }
         Ok(Some(task))
@@ -3815,6 +4560,49 @@ impl PromptRegistry {
         }
     }
 
+    /// Lock-free phase 2/3 of the deferred capture: the read runs with no
+    /// locks held, then the excerpt is attached under `task_mutations` only
+    /// when the durable row still describes the same terminal transition it
+    /// was read for — same lifecycle, terminal status, cursor and timestamp,
+    /// and no `final_excerpt` yet. A concurrent `task_report`, `task_ack`, a
+    /// supersession heal, or a supervisor hold that reverted the settle all
+    /// fail the comparison, so the older snapshot can never overwrite them.
+    fn capture_deferred_excerpt(&self, saved: &PromptTaskRecord, expected_seq: Option<u64>) {
+        let Some(excerpt) = read_final_excerpt(self.inner.client.as_ref(), saved, expected_seq)
+        else {
+            return;
+        };
+        let Ok(_guard) = self.inner.task_mutations.lock() else {
+            return;
+        };
+        let Ok(Some(mut task)) = self.load_task(&saved.task_id) else {
+            return;
+        };
+        if !Self::same_terminal_transition(&task, saved) {
+            return;
+        }
+        task.final_excerpt = Some(excerpt);
+        task.updated_at_ms = self.now_ms();
+        let _ = self.save_task(&task, None);
+    }
+
+    /// Optimistic guard for the deferred excerpt write-back: every field that
+    /// identifies the terminal transition the excerpt was fenced on must be
+    /// unchanged. Concurrent `task_report`/`task_ack` writes (heartbeat,
+    /// ack, budget rows) leave these alone, so attaching the excerpt is still
+    /// safe and never rewrites their newer facts.
+    fn same_terminal_transition(current: &PromptTaskRecord, saved: &PromptTaskRecord) -> bool {
+        current.task_id == saved.task_id
+            && current.is_terminal()
+            && current.lifecycle == saved.lifecycle
+            && current.terminal_status == saved.terminal_status
+            && current.terminal_cursor == saved.terminal_cursor
+            && current.terminal_at_ms == saved.terminal_at_ms
+            && current.last_cursor == saved.last_cursor
+            && current.awaiting_children == saved.awaiting_children
+            && current.final_excerpt.is_none()
+    }
+
     /// Applies one ordered cache window to a task record that is neither
     /// terminal nor fenced: event history gap detection, the supervisor settle
     /// hold, and cursor bookkeeping in the one place `reconcile_task` uses.
@@ -3827,6 +4615,7 @@ impl PromptRegistry {
         task: &mut PromptTaskRecord,
         cursor: u64,
         events: &[Value],
+        deferred: &mut DeferredExcerpt,
     ) -> Result<bool, String> {
         if task.gate.is_some() {
             return Ok(false);
@@ -3834,7 +4623,13 @@ impl PromptRegistry {
         let mut changed = if cursor.saturating_sub(task.last_cursor) > 2048 {
             mark_delivery_uncertain(task, now_ms(), "event_history_gap")
         } else {
-            apply_events_with_final_excerpt(self.inner.client.as_ref(), Some(self), task, events)?
+            apply_events_with_final_excerpt(
+                self.inner.client.as_ref(),
+                Some(self),
+                task,
+                events,
+                Some(deferred),
+            )?
         };
         if cursor > task.last_cursor {
             task.last_cursor = cursor;
@@ -3909,22 +4704,48 @@ impl PromptRegistry {
         Ok(Some(task))
     }
 
+    fn load_live_task(&self, task_id: &str) -> Result<Option<PromptTaskRecord>, String> {
+        let Some(store) = self.inner.store.as_ref() else {
+            return Ok(None);
+        };
+        let store = store
+            .lock()
+            .map_err(|_| "agent task store lock unavailable".to_owned())?;
+        let Some(record) = store.operation_ledger(task_id)? else {
+            return Ok(None);
+        };
+        if record.kind != PROMPT_TASK_OPERATION_KIND {
+            return Ok(None);
+        }
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        if record.expires_at.is_some_and(|exp| exp <= now) {
+            return Ok(None);
+        }
+        let mut task = decode_task_record(&record)?;
+        task.gate = store.open_decision_gate(task_id)?;
+        Ok(Some(task))
+    }
+
     fn list_tasks(&self, limit: usize) -> Result<Vec<PromptTaskRecord>, String> {
+        Ok(self
+            .list_tasks_with_expiry(limit)?
+            .into_iter()
+            .map(|(task, _)| task)
+            .collect())
+    }
+
+    fn list_tasks_with_expiry(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(PromptTaskRecord, Option<i64>)>, String> {
         let Some(store) = self.inner.store.as_ref() else {
             return Ok(vec![]);
         };
         let store = store
             .lock()
             .map_err(|_| "agent task store lock unavailable".to_owned())?;
-        store
-            .operation_ledgers(PROMPT_TASK_OPERATION_KIND, limit)?
-            .into_iter()
-            .map(|record| {
-                let mut task = decode_task_record(&record)?;
-                task.gate = store.open_decision_gate(&task.task_id)?;
-                Ok(task)
-            })
-            .collect()
+        let records = store.operation_ledgers(PROMPT_TASK_OPERATION_KIND, limit)?;
+        decode_ledger_records_with_expiry(&store, records)
     }
 
     /// Every task whose ledger row is still non-terminal, unbounded by the
@@ -3933,21 +4754,24 @@ impl PromptRegistry {
     /// review P1-5). Open gates stay live the same way `list_tasks` sees
     /// them, so gated tasks still appear here.
     fn list_active_tasks(&self) -> Result<Vec<PromptTaskRecord>, String> {
+        Ok(self
+            .list_active_tasks_with_expiry()?
+            .into_iter()
+            .map(|(task, _)| task)
+            .collect())
+    }
+
+    fn list_active_tasks_with_expiry(
+        &self,
+    ) -> Result<Vec<(PromptTaskRecord, Option<i64>)>, String> {
         let Some(store) = self.inner.store.as_ref() else {
             return Ok(vec![]);
         };
         let store = store
             .lock()
             .map_err(|_| "agent task store lock unavailable".to_owned())?;
-        store
-            .operation_ledgers_by_phase(PROMPT_TASK_OPERATION_KIND, "active")?
-            .into_iter()
-            .map(|record| {
-                let mut task = decode_task_record(&record)?;
-                task.gate = store.open_decision_gate(&task.task_id)?;
-                Ok(task)
-            })
-            .collect()
+        let records = store.operation_ledgers_by_phase(PROMPT_TASK_OPERATION_KIND, "active")?;
+        decode_ledger_records_with_expiry(&store, records)
     }
 
     /// Every terminal-phase task ledger, unbounded like `list_active_tasks`:
@@ -3956,21 +4780,24 @@ impl PromptRegistry {
     /// that window must never be reported as not-found or counted as already
     /// acknowledged (#1005 review: unscanned receipts are not acked).
     fn list_terminal_tasks(&self) -> Result<Vec<PromptTaskRecord>, String> {
+        Ok(self
+            .list_terminal_tasks_with_expiry()?
+            .into_iter()
+            .map(|(task, _)| task)
+            .collect())
+    }
+
+    fn list_terminal_tasks_with_expiry(
+        &self,
+    ) -> Result<Vec<(PromptTaskRecord, Option<i64>)>, String> {
         let Some(store) = self.inner.store.as_ref() else {
             return Ok(vec![]);
         };
         let store = store
             .lock()
             .map_err(|_| "agent task store lock unavailable".to_owned())?;
-        store
-            .operation_ledgers_by_phase(PROMPT_TASK_OPERATION_KIND, "terminal")?
-            .into_iter()
-            .map(|record| {
-                let mut task = decode_task_record(&record)?;
-                task.gate = store.open_decision_gate(&task.task_id)?;
-                Ok(task)
-            })
-            .collect()
+        let records = store.operation_ledgers_by_phase(PROMPT_TASK_OPERATION_KIND, "terminal")?;
+        decode_ledger_records_with_expiry(&store, records)
     }
 
     /// Core terminal addresses this runtime created (from task receipts) plus
@@ -4003,40 +4830,266 @@ impl PromptRegistry {
         let Some(store) = self.inner.store.as_ref() else {
             return Ok(());
         };
-        let mut store = store
-            .lock()
-            .map_err(|_| "agent task store lock unavailable".to_owned())?;
-        // Preserve keys this build does not know (#332 B-1 review P2): a row
-        // written by a newer schema keeps its extra fields when this runtime
-        // rewrites `result_json`. Read happens under the same store lock that
-        // guards the write below.
-        let stored_json = store
-            .operation_ledger(&task.task_id)?
-            .filter(|record| record.kind == PROMPT_TASK_OPERATION_KIND)
-            .and_then(|record| record.result_json);
-        let encoded = merge_task_json(
-            stored_json.as_deref(),
-            serde_json::to_string(task)
-                .map_err(|error| format!("cannot encode agent task: {error}"))?,
-        );
-        let now = now_ms();
-        let expires_at = now.saturating_add(prompt_task_ttl_ms());
-        store.put_operation_ledger(OperationLedgerInput {
-            op_id: &task.task_id,
-            kind: PROMPT_TASK_OPERATION_KIND,
-            idempotency_key: task.idempotency_key_digest.as_deref(),
-            request_hash,
-            phase: if task.is_terminal() {
-                "terminal"
-            } else {
-                "active"
-            },
-            state: task.lifecycle.as_str(),
-            result_json: &encoded,
-            now_ms: i64::try_from(now).unwrap_or(i64::MAX),
-            expires_at: Some(i64::try_from(expires_at).unwrap_or(i64::MAX)),
-        })
+        let expires_at = {
+            let mut store = store
+                .lock()
+                .map_err(|_| "agent task store lock unavailable".to_owned())?;
+            // Preserve keys this build does not know (#332 B-1 review P2): a row
+            // written by a newer schema keeps its extra fields when this runtime
+            // rewrites `result_json`. Read happens under the same store lock that
+            // guards the write below.
+            let stored_json = store
+                .operation_ledger(&task.task_id)?
+                .filter(|record| record.kind == PROMPT_TASK_OPERATION_KIND)
+                .and_then(|record| record.result_json);
+            let encoded = merge_task_json(
+                stored_json.as_deref(),
+                serde_json::to_string(task)
+                    .map_err(|error| format!("cannot encode agent task: {error}"))?,
+            );
+            let now = now_ms();
+            let expires_at =
+                Some(i64::try_from(now.saturating_add(prompt_task_ttl_ms())).unwrap_or(i64::MAX));
+            store.put_operation_ledger(OperationLedgerInput {
+                op_id: &task.task_id,
+                kind: PROMPT_TASK_OPERATION_KIND,
+                idempotency_key: task.idempotency_key_digest.as_deref(),
+                request_hash,
+                phase: if task.is_terminal() {
+                    "terminal"
+                } else {
+                    "active"
+                },
+                state: task.lifecycle.as_str(),
+                result_json: &encoded,
+                now_ms: i64::try_from(now).unwrap_or(i64::MAX),
+                expires_at,
+            })?;
+            expires_at
+        };
+        self.note_task_persisted(task, expires_at);
+        Ok(())
     }
+
+    /// A task row still needs tracker attention while it is non-terminal or
+    /// its terminal notification to a `parent_target` has not been sent yet.
+    /// Terminal rows without a `parent_target` have nobody to notify and drain
+    /// immediately; anything else (acknowledged, delivered, failed notification,
+    /// gated terminal) is idle for the tracker.
+    fn task_needs_tracker_attention(task: &PromptTaskRecord) -> bool {
+        !task.is_terminal()
+            || (task.notification_state == "pending" && task.parent_target.is_some())
+    }
+
+    /// Fold one committed write into the activity index. `None` stays `None`:
+    /// an index that has never been hydrated cannot trust a single write to
+    /// represent the whole ledger, so it keeps falling back to full scans
+    /// until `reconcile_active_tasks` rebuilds it.
+    fn note_task_persisted(&self, task: &PromptTaskRecord, expires_at: Option<i64>) {
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let needs_attention =
+            Self::task_needs_tracker_attention(task) && expires_at.is_none_or(|exp| exp > now);
+        if let Ok(mut index) = self.inner.task_activity_index.lock() {
+            self.inner
+                .task_activity_writes
+                .fetch_add(1, Ordering::SeqCst);
+            if let Some(map) = index.as_mut() {
+                if needs_attention {
+                    map.insert(task.task_id.clone(), expires_at);
+                } else {
+                    map.remove(&task.task_id);
+                }
+            }
+        } else {
+            self.inner
+                .task_activity_writes
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Rebuild the index from the first authoritative scan. Later writes are
+    /// folded incrementally by `note_task_persisted`, so replacing a hydrated
+    /// index with a recent-window snapshot would evict older active tasks.
+    fn refresh_task_activity_index(
+        &self,
+        tasks: &[(PromptTaskRecord, Option<i64>)],
+        writes_before: u64,
+    ) {
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        let mut map = HashMap::with_capacity(tasks.len());
+        for (task, expires_at) in tasks {
+            if Self::task_needs_tracker_attention(task) && expires_at.is_none_or(|exp| exp > now) {
+                map.insert(task.task_id.clone(), *expires_at);
+            }
+        }
+        let Ok(mut index) = self.inner.task_activity_index.lock() else {
+            return;
+        };
+        if index.is_some() {
+            return;
+        }
+        if self.inner.task_activity_writes.load(Ordering::SeqCst) != writes_before {
+            return;
+        }
+        *index = Some(map);
+    }
+
+    fn evict_task_activity_index_if_unchanged(&self, task_id: &str, writes_before: u64) {
+        let Ok(mut index) = self.inner.task_activity_index.lock() else {
+            return;
+        };
+        if self.inner.task_activity_writes.load(Ordering::SeqCst) != writes_before {
+            return;
+        }
+        if let Some(map) = index.as_mut() {
+            map.remove(task_id);
+        }
+    }
+
+    fn task_activity_index_unhydrated(&self) -> bool {
+        self.inner
+            .task_activity_index
+            .lock()
+            .ok()
+            .is_some_and(|index| index.is_none())
+    }
+
+    fn task_activity_index_task_ids(&self) -> Vec<String> {
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        self.inner
+            .task_activity_index
+            .lock()
+            .ok()
+            .and_then(|mut index| {
+                index.as_mut().map(|map| {
+                    map.retain(|_, exp| exp.is_none_or(|e| e > now));
+                    map.keys().cloned().collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Cheap pre-scan gate: only a hydrated, empty index proves no tracker
+    /// work exists. Unhydrated or non-empty indexes must still scan.
+    fn task_activity_index_idle(&self) -> bool {
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        self.inner
+            .task_activity_index
+            .lock()
+            .ok()
+            .is_some_and(|mut index| {
+                index.as_mut().is_some_and(|map| {
+                    map.retain(|_, exp| exp.is_none_or(|e| e > now));
+                    map.is_empty()
+                })
+            })
+    }
+}
+
+/// Format the parent notification wake message for one verified batch.
+fn decode_ledger_records_with_expiry(
+    store: &StateStore,
+    records: Vec<OperationLedgerRecord>,
+) -> Result<Vec<(PromptTaskRecord, Option<i64>)>, String> {
+    records
+        .into_iter()
+        .map(|record| {
+            let expires_at = record.expires_at;
+            let mut task = decode_task_record(&record)?;
+            task.gate = store.open_decision_gate(&task.task_id)?;
+            Ok((task, expires_at))
+        })
+        .collect()
+}
+
+fn format_parent_notification_text(pending: &[PromptTaskRecord]) -> String {
+    let attention = task_attention_advice(pending.iter());
+    let mut lines = vec![format!(
+        "Herdr child-task update: {} terminal task(s).",
+        pending.len()
+    )];
+    for task in pending {
+        let attention_state = task_attention_state(&attention, &task.task_id)
+            .map(|state| format!(" [attention={state}]"))
+            .unwrap_or_default();
+        // The final excerpt deliberately stays out of the wake text: child
+        // pane output must not be typed into the parent's prompt, and TUI
+        // agents end their screen with chrome rather than the outcome.
+        lines.push(format!(
+            "- {}: {} (child {}, turn {}, terminal_seq {}){}",
+            task.task_id,
+            task.lifecycle.as_str(),
+            task.target,
+            task.turn_id.as_deref().unwrap_or("unverified"),
+            task.terminal_cursor
+                .map(|cursor| cursor.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            attention_state
+        ));
+    }
+    lines.push(
+        "Attention is advisory. Use durable task facts as authority: verify_completion enters deterministic validation; continue_unobserved leaves independent running children alone. Do not re-dispatch a terminal or delivery-uncertain task blindly."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+/// Longest a parent notification may stay `in_flight` in this process. Both
+/// send paths are bounded far below it (TUI `agent.prompt` 10 s), so a row
+/// still `in_flight` past it lost its write-back (e.g. a store error) and is
+/// finalized `uncertain` by the Core sweeper instead of waiting for a restart.
+const PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS: u64 = 120_000;
+
+/// Rounds one `maybe_notify_parent` call may run for a parent (the first plus
+/// rescans requested by concurrent notifiers) before leaving the rest to the
+/// periodic notification sweep.
+const PARENT_NOTIFICATION_MAX_ROUNDS: usize = 3;
+
+/// Maximum distinct `parent_target` entries one periodic sweep round probes,
+/// paired with `PARENT_NOTIFICATION_SWEEP_TIME_BUDGET` and round-robin
+/// rotation so slow TUI probes cannot starve Core status or stale-claim scans.
+const PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND: usize = 8;
+
+/// Soft monotonic time budget for parent-notification probes in a single
+/// periodic sweep round (at least one parent is always swept per round).
+const PARENT_NOTIFICATION_SWEEP_TIME_BUDGET: Duration = Duration::from_secs(4);
+
+/// Why an `in_flight` parent notification can no longer be finalized by its
+/// sender. A claim this process still holds (`Active`) is spared until
+/// `PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS` elapses; any other row is stale
+/// when its monotonic hold expired, a prior process claimed it, or its
+/// wall-clock claim is older than the bound (a lost write-back, or a claim by
+/// another process sharing the store).
+fn stale_in_flight_reason(
+    task: &PromptTaskRecord,
+    process_started_at_ms: u64,
+    now: u64,
+    claim_state: InFlightClaimState,
+) -> Option<&'static str> {
+    if task.notification_state != "in_flight" {
+        return None;
+    }
+    match claim_state {
+        InFlightClaimState::Active => return None,
+        InFlightClaimState::Expired => {
+            return Some(
+                "parent notification send exceeded its in-process bound; delivery outcome unknown",
+            );
+        }
+        InFlightClaimState::NotHeld => {}
+    }
+    let claimed_at = task.notification_at_ms.unwrap_or(0);
+    if process_started_at_ms != 0 && claimed_at < process_started_at_ms {
+        return Some(
+            "process restarted while parent notification was in_flight; delivery outcome unknown",
+        );
+    }
+    if claimed_at.saturating_add(PARENT_NOTIFICATION_IN_FLIGHT_STALE_MS) <= now {
+        return Some(
+            "parent notification stayed in_flight without a write-back; delivery outcome unknown",
+        );
+    }
+    None
 }
 
 /// Single store-backed ownership projection for Core terminals created by this
@@ -4862,6 +5915,18 @@ const FINAL_EXCERPT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// If the pane's state cannot be revalidated promptly, omit the excerpt.
 const FINAL_EXCERPT_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Carries the one-shot final-excerpt intent across the `task_mutations` lock
+/// boundary. `reconcile_task` arms it in the locked pass, runs
+/// `read_final_excerpt` unlocked, then attaches the result under a guarded
+/// write-back. `expected_state_change_seq` is the terminal event's producer
+/// sequence; `None` already fails the capture fence closed inside
+/// `read_final_excerpt`.
+#[derive(Debug, Default)]
+struct DeferredExcerpt {
+    armed: bool,
+    expected_state_change_seq: Option<u64>,
+}
+
 /// Applies cache events to a durable task record, keeps a supervisor that
 /// completed while its children still run non-terminal, and — exactly once at
 /// an eligible terminal transition — captures the bounded final excerpt of the
@@ -4874,11 +5939,17 @@ const FINAL_EXCERPT_VERIFY_TIMEOUT: Duration = Duration::from_secs(1);
 /// callers with no ledger to consult. A failed child lookup returns an error
 /// before anything is persisted, so the caller retries the same window instead
 /// of settling a supervisor early.
+/// `deferred` is `Some` only on the `reconcile_task` path: there the excerpt
+/// read must not run under `task_mutations`, so this function records the
+/// intent instead of performing the socket/file I/O. Every other caller
+/// passes `None` and keeps the inline capture (used by tests that already own
+/// the record).
 fn apply_events_with_final_excerpt(
     client: Option<&HerdrClient>,
     registry: Option<&PromptRegistry>,
     task: &mut PromptTaskRecord,
     events: &[Value],
+    deferred: Option<&mut DeferredExcerpt>,
 ) -> Result<bool, String> {
     let mut changed = false;
     let mut terminal_state_change_seq = None;
@@ -4922,7 +5993,18 @@ fn apply_events_with_final_excerpt(
         && final_excerpt_eligible(task)
         && !batch_proves_pane_advanced(task, events, terminal_state_change_seq)
     {
-        task.final_excerpt = read_final_excerpt(client, task, terminal_state_change_seq);
+        match deferred {
+            // The reconcile path defers the socket/file read until the caller
+            // has released `task_mutations`; the write-back re-validates the
+            // terminal transition before attaching the excerpt.
+            Some(slot) => {
+                slot.armed = true;
+                slot.expected_state_change_seq = terminal_state_change_seq;
+            }
+            None => {
+                task.final_excerpt = read_final_excerpt(client, task, terminal_state_change_seq);
+            }
+        }
     }
     Ok(changed)
 }
@@ -10285,6 +11367,15 @@ fn agent_state_of(client: &HerdrClient, target: &str) -> Option<AgentState> {
         .ok()?;
     agent_state_from_value(&result)
 }
+
+fn probe_agent_state_with_deadline(
+    client: &HerdrClient,
+    target: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<AgentState>, HerdrError> {
+    let result = client.call_with_deadline("agent.get", json!({"target": target}), deadline)?;
+    Ok(agent_state_from_value(&result))
+}
 /// #332 B-2: one bounded `pane.process_info` observation that lets
 /// `agent.task.status` answer "what is holding the pane" instead of folding a
 /// blocked prompt into a vague boolean. Returns `None` when the probe cannot
@@ -10861,7 +11952,7 @@ fn stable_digest(parts: &[&[u8]]) -> String {
 }
 
 fn definitely_not_delivered(error: &HerdrError) -> bool {
-    matches!(error.code.as_str(), "socket_missing" | "connection_refused")
+    matches!(error.send_phase, HerdrSendPhase::BeforeWrite)
 }
 
 fn is_agent_status_wait_timeout(message: &str) -> bool {
@@ -13737,6 +14828,12 @@ mod tests {
         PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -14311,10 +15408,7 @@ mod tests {
             "pi",
             Some(&before),
             true,
-            HerdrError {
-                code: "timeout".to_owned(),
-                message: "timed out waiting for agent status".to_owned(),
-            },
+            HerdrError::after_write("timeout", "timed out waiting for agent status"),
             "dispatch:prompt:test-timeout",
         );
         assert_eq!(result["failure_phase"], "post_submission_status_wait");
@@ -14347,10 +15441,7 @@ mod tests {
             "pi",
             Some(&before),
             true,
-            HerdrError {
-                code: "unexpected_eof".to_owned(),
-                message: "connection closed mid-request".to_owned(),
-            },
+            HerdrError::after_write("unexpected_eof", "connection closed mid-request"),
             "dispatch:prompt:test-uncertain",
         );
         assert_eq!(result["ok"], false);
@@ -14389,10 +15480,7 @@ mod tests {
             "w1:p9",
             None,
             false,
-            HerdrError {
-                code: "agent_not_found".to_owned(),
-                message: "no agent is bound to pane w1:p9".to_owned(),
-            },
+            HerdrError::after_write("agent_not_found", "no agent is bound to pane w1:p9"),
             "dispatch:prompt:missing-agent",
         );
         assert_eq!(result["failure_phase"], "resolve");
@@ -14433,6 +15521,12 @@ mod tests {
         let registry = PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -14816,7 +15910,12 @@ mod tests {
         let settle = json!({"cursor": 1, "pane_id": "w1:p1", "agent_status": "done"});
         assert!(
             !registry
-                .apply_task_window(&mut held, 1, std::slice::from_ref(&settle))
+                .apply_task_window(
+                    &mut held,
+                    1,
+                    std::slice::from_ref(&settle),
+                    &mut DeferredExcerpt::default()
+                )
                 .unwrap()
         );
         assert_eq!(held.lifecycle, PromptTaskLifecycle::Running);
@@ -14837,7 +15936,7 @@ mod tests {
         let mut released = registry.load_task(&task.task_id).unwrap().unwrap();
         assert!(
             registry
-                .apply_task_window(&mut released, 1, &[settle])
+                .apply_task_window(&mut released, 1, &[settle], &mut DeferredExcerpt::default())
                 .unwrap()
         );
         registry.save_task(&released, None).unwrap();
@@ -16293,6 +17392,12 @@ mod tests {
         let registry = PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -16492,6 +17597,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
         assert!(changed);
@@ -16532,6 +17638,7 @@ mod tests {
                 "cursor": 102,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
         assert!(!changed_again);
@@ -16588,6 +17695,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -16661,6 +17769,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -16714,6 +17823,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -16756,6 +17866,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -16797,6 +17908,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -16842,6 +17954,7 @@ mod tests {
                     "pane": {"pane_id": "w1:p1", "agent_status": "working", "state_change_seq": 3}
                 }),
             ],
+            None,
         )
         .unwrap();
 
@@ -16892,6 +18005,7 @@ mod tests {
                 "agent_status": "done",
                 "type": "pane.agent_status_changed"
             })],
+            None,
         )
         .unwrap();
 
@@ -16956,6 +18070,7 @@ mod tests {
                     "type": "pane.agent_status_changed"
                 }),
             ],
+            None,
         )
         .unwrap();
 
@@ -16999,6 +18114,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -17053,6 +18169,7 @@ mod tests {
                     "type": "pane.agent_status_changed"
                 }),
             ],
+            None,
         )
         .unwrap();
 
@@ -17112,6 +18229,7 @@ mod tests {
                     "pane": {"pane_id": "w1:p1", "agent_status": "done"}
                 }),
             ],
+            None,
         )
         .unwrap();
 
@@ -17170,6 +18288,7 @@ mod tests {
                 "agent_status": "done",
                 "type": "pane.agent_status_changed"
             })],
+            None,
         )
         .unwrap();
 
@@ -17231,6 +18350,7 @@ mod tests {
                     "pane": {"pane_id": "w1:p1", "agent_status": "done"}
                 }),
             ],
+            None,
         )
         .unwrap();
 
@@ -17285,6 +18405,7 @@ mod tests {
                     "state_change_seq": 2
                 }
             })],
+            None,
         )
         .unwrap();
 
@@ -17330,6 +18451,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
 
@@ -17379,6 +18501,7 @@ mod tests {
                     "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
                 }),
             ],
+            None,
         )
         .unwrap();
 
@@ -17426,6 +18549,7 @@ mod tests {
             None,
             &mut task,
             &[json!({"cursor": 101, "pane_id": "w1:p1", "type": "pane.closed"})],
+            None,
         )
         .unwrap();
         assert!(changed);
@@ -17461,6 +18585,12 @@ mod tests {
         let registry = PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -17525,6 +18655,7 @@ mod tests {
                 "cursor": 101,
                 "pane": {"pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}
             })],
+            None,
         )
         .unwrap();
         assert!(changed);
@@ -17609,6 +18740,7 @@ mod tests {
             let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
             let responses = vec![
                 json!({"result": {"agent": {"pane_id": "w9:p9", "agent_status": "idle", "state_change_seq": 9}}}),
+                json!({"result": {"agent": {"pane_id": "w9:p9", "agent_status": "idle", "state_change_seq": 9}}}),
                 json!({"result": {"ok": true}}),
             ];
             for mut response in responses {
@@ -17648,6 +18780,12 @@ mod tests {
         let registry = PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -18424,6 +19562,7 @@ mod tests {
                 &mut settled,
                 101,
                 &[json!({"cursor": 101, "pane_id": "w1:p1", "agent_status": "done"})],
+                &mut DeferredExcerpt::default(),
             )
             .unwrap();
         assert!(held);
@@ -18458,6 +19597,7 @@ mod tests {
                     &mut child,
                     201,
                     &[json!({"cursor": 201, "pane_id": "w1:p2", "agent_status": "done"})],
+                    &mut DeferredExcerpt::default(),
                 )
                 .unwrap()
         );
@@ -18500,6 +19640,7 @@ mod tests {
                     &mut resettled,
                     301,
                     &[json!({"cursor": 301, "pane_id": "w1:p1", "agent_status": "done"})],
+                    &mut DeferredExcerpt::default(),
                 )
                 .unwrap()
         );
@@ -18757,6 +19898,7 @@ mod tests {
                     &mut blocked,
                     101,
                     &[json!({"cursor": 101, "pane_id": "w1:p1", "agent_status": "blocked"})],
+                    &mut DeferredExcerpt::default(),
                 )
                 .unwrap()
         );
@@ -18825,6 +19967,12 @@ mod tests {
         let registry = PromptRegistry {
             inner: Arc::new(PromptRegistryInner {
                 task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
                 spawn_resumes: Mutex::new(HashSet::new()),
                 spawn_early_exit_watch_disabled: AtomicBool::new(false),
@@ -18909,6 +20057,7 @@ mod tests {
                     &mut held,
                     101,
                     &[json!({"cursor": 101, "pane_id": "w1:p1", "agent_status": "done"})],
+                    &mut DeferredExcerpt::default(),
                 )
                 .unwrap()
         );
@@ -19756,6 +20905,162 @@ mod tests {
         assert!(stored.budget_events.is_empty());
         assert!(!stored.is_terminal());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn tui_budget_notification_before_write_failure_stays_pending_and_retries() {
+        let (path, mut registry, clock) = worker_registry("s5-tui-budget-retry");
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        Arc::get_mut(&mut registry.inner).unwrap().client = Some(HerdrClient::new(&socket));
+
+        let mut task = escalation_task(
+            "s5-tui-budget-retry-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task.parent_target = Some("w1:p1".to_owned());
+        task.max_runtime_ms = Some(60_000);
+        task.created_at_ms = clock.load(Ordering::SeqCst);
+        task.updated_at_ms = clock.load(Ordering::SeqCst);
+        registry.save_task(&task, None).unwrap();
+
+        clock.fetch_add(61_000, Ordering::SeqCst);
+        registry.sweep_task_budgets();
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(stored.budget_events.len(), 1);
+        assert_eq!(stored.budget_events[0]["notification_state"], "pending");
+        assert!(stored.budget_events[0]["notification_error"].is_string());
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = repeating_spawn_server(
+            UnixListener::bind(&socket).unwrap(),
+            stop.clone(),
+            vec![("agent.prompt", json!({"prompt": {"status": "submitted"}}))],
+            requests.clone(),
+        );
+        registry.sweep_task_budgets();
+        let retried = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(retried.budget_events.len(), 1);
+        assert_eq!(retried.budget_events[0]["notification_state"], "delivered");
+        assert!(retried.budget_events[0].get("notification_error").is_none());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn budget_interrupt_probe_error_distinguishes_probe_failed_from_agent_gone() {
+        // 1. Missing socket -> probe_failed (must not misreport as agent_gone).
+        let (path1, mut registry1, clock1) = worker_registry("s5-int-probe-fail");
+        let missing_socket = temp_socket();
+        let _sock_guard_missing = crate::test_env::TempUnixSocketGuard::file(&missing_socket);
+        Arc::get_mut(&mut registry1.inner).unwrap().client =
+            Some(HerdrClient::new(&missing_socket));
+        let mut task1 = escalation_task(
+            "s5-int-probe-fail-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task1.parent_target = Some("w1:p1".to_owned());
+        task1.pane_id = Some("w1:p9".to_owned());
+        task1.turn_seq = Some(3);
+        task1.max_runtime_ms = Some(60_000);
+        task1.on_budget = Some("interrupt".to_owned());
+        task1.created_at_ms = clock1.load(Ordering::SeqCst);
+        task1.updated_at_ms = clock1.load(Ordering::SeqCst);
+        registry1.save_task(&task1, None).unwrap();
+        clock1.fetch_add(61_000, Ordering::SeqCst);
+        registry1.sweep_task_budgets();
+        let stored1 = registry1.load_task(&task1.task_id).unwrap().unwrap();
+        assert_eq!(stored1.budget_events.len(), 1);
+        assert_eq!(stored1.budget_events[0]["interrupt_state"], "probe_failed");
+        let _ = fs::remove_file(path1);
+
+        // 2. agent.get returns agent_not_found -> agent_gone.
+        let (path2, mut registry2, clock2) = worker_registry("s5-int-agent-gone-err");
+        let socket2 = temp_socket();
+        let _sock_guard2 = crate::test_env::TempUnixSocketGuard::file(&socket2);
+        let requests2 = Arc::new(Mutex::new(Vec::new()));
+        let stop2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server2 = repeating_spawn_server(
+            UnixListener::bind(&socket2).unwrap(),
+            stop2.clone(),
+            vec![
+                ("agent.prompt", json!({"prompt": {"status": "submitted"}})),
+                (
+                    "agent.get",
+                    json!({"error": {"code": "agent_not_found", "message": "gone"}}),
+                ),
+            ],
+            requests2,
+        );
+        Arc::get_mut(&mut registry2.inner).unwrap().client = Some(HerdrClient::new(&socket2));
+        let mut task2 = escalation_task(
+            "s5-int-agent-gone-err-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task2.parent_target = Some("w1:p1".to_owned());
+        task2.pane_id = Some("w1:p9".to_owned());
+        task2.turn_seq = Some(3);
+        task2.max_runtime_ms = Some(60_000);
+        task2.on_budget = Some("interrupt".to_owned());
+        task2.created_at_ms = clock2.load(Ordering::SeqCst);
+        task2.updated_at_ms = clock2.load(Ordering::SeqCst);
+        registry2.save_task(&task2, None).unwrap();
+        clock2.fetch_add(61_000, Ordering::SeqCst);
+        registry2.sweep_task_budgets();
+        let stored2 = registry2.load_task(&task2.task_id).unwrap().unwrap();
+        assert_eq!(stored2.budget_events.len(), 1);
+        assert_eq!(stored2.budget_events[0]["interrupt_state"], "agent_gone");
+        stop2.store(true, Ordering::SeqCst);
+        server2.join().unwrap();
+        let _ = fs::remove_file(path2);
+
+        // 3. agent.get returns {"agent": null} -> agent_gone.
+        let (path3, mut registry3, clock3) = worker_registry("s5-int-agent-gone-null");
+        let socket3 = temp_socket();
+        let _sock_guard3 = crate::test_env::TempUnixSocketGuard::file(&socket3);
+        let requests3 = Arc::new(Mutex::new(Vec::new()));
+        let stop3 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server3 = repeating_spawn_server(
+            UnixListener::bind(&socket3).unwrap(),
+            stop3.clone(),
+            vec![
+                ("agent.prompt", json!({"prompt": {"status": "submitted"}})),
+                ("agent.get", json!({"agent": null})),
+            ],
+            requests3,
+        );
+        Arc::get_mut(&mut registry3.inner).unwrap().client = Some(HerdrClient::new(&socket3));
+        let mut task3 = escalation_task(
+            "s5-int-agent-gone-null-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task3.parent_target = Some("w1:p1".to_owned());
+        task3.pane_id = Some("w1:p9".to_owned());
+        task3.turn_seq = Some(3);
+        task3.max_runtime_ms = Some(60_000);
+        task3.on_budget = Some("interrupt".to_owned());
+        task3.created_at_ms = clock3.load(Ordering::SeqCst);
+        task3.updated_at_ms = clock3.load(Ordering::SeqCst);
+        registry3.save_task(&task3, None).unwrap();
+        clock3.fetch_add(61_000, Ordering::SeqCst);
+        registry3.sweep_task_budgets();
+        let stored3 = registry3.load_task(&task3.task_id).unwrap().unwrap();
+        assert_eq!(stored3.budget_events.len(), 1);
+        assert_eq!(stored3.budget_events[0]["interrupt_state"], "agent_gone");
+        stop3.store(true, Ordering::SeqCst);
+        server3.join().unwrap();
+        let _ = fs::remove_file(path3);
     }
 
     /// user planner | Given invalid budget params | When dispatch parses them |
@@ -22948,5 +24253,2014 @@ exit 2
         );
 
         remove_task_db(&db_path);
+    }
+
+    fn lock_split_test_registry(
+        store: Arc<Mutex<StateStore>>,
+        cache: Option<Arc<EventCache>>,
+        client: Option<HerdrClient>,
+    ) -> PromptRegistry {
+        PromptRegistry {
+            inner: Arc::new(PromptRegistryInner {
+                task_mutations: Mutex::new(()),
+                parent_notifications: Mutex::new(HashMap::new()),
+                notification_claims: Mutex::new(HashMap::new()),
+                notification_claim_seq: AtomicU64::new(0),
+                parent_sweep_cursor: Mutex::new(None),
+                task_activity_index: Mutex::new(None),
+                task_activity_writes: AtomicU64::new(0),
+                role_dispatches: Mutex::new(()),
+                spawn_resumes: Mutex::new(HashSet::new()),
+                spawn_early_exit_watch_disabled: AtomicBool::new(false),
+                #[cfg(test)]
+                clock: None,
+                core_sweep_in_flight: AtomicBool::new(false),
+                core_sweeper_started: AtomicBool::new(false),
+                process_started_at_ms: now_ms(),
+                core_socket_override: Mutex::new(None),
+                handoff_injected_panes: Mutex::new(HashSet::new()),
+                store: Some(store),
+                cache,
+                client,
+            }),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_pending_notification_survives_recent_terminal_window() {
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut pending = excerpt_test_task("dispatch:prompt:old-pending");
+        pending.lifecycle = PromptTaskLifecycle::Completed;
+        pending.parent_target = Some("w1:p0".to_owned());
+        pending.notification_state = "pending".to_owned();
+        pending.updated_at_ms = 1;
+        registry.save_task(&pending, None).unwrap();
+        for index in 0..513 {
+            let mut task = excerpt_test_task(&format!("dispatch:prompt:delivered-{index}"));
+            task.lifecycle = PromptTaskLifecycle::Completed;
+            task.notification_state = "delivered".to_owned();
+            task.updated_at_ms = 10_000 + index;
+            registry.save_task(&task, None).unwrap();
+        }
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            for _ in 0..3 {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
+                    break;
+                };
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "agent.get" => json!({"agent": {"pane_id": "w1:p0", "agent_status": "idle"}}),
+                    "agent.prompt" => json!({"ok": true}),
+                    method => panic!("unexpected method {method}"),
+                };
+                assert!(write_fake_reply(
+                    &mut stream,
+                    &json!({"id": request["id"], "result": result}).to_string()
+                ));
+            }
+        });
+        registry.maybe_notify_parent(&pending);
+        assert_eq!(
+            registry
+                .load_task(&pending.task_id)
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "delivered"
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notification_rechecks_parent_before_send() {
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:parent-became-busy");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            for status in ["idle", "working"] {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
+                    break;
+                };
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    break;
+                };
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "agent.get");
+                assert!(write_fake_reply(
+                    &mut stream,
+                    &json!({
+                        "id": request["id"],
+                        "result": {"agent": {"pane_id": "w1:p0", "agent_status": status}}
+                    })
+                    .to_string()
+                ));
+            }
+        });
+        registry.maybe_notify_parent(&task);
+        server.join().unwrap();
+        assert_eq!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "pending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notifications_to_same_parent_are_single_flight() {
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut first = excerpt_test_task("dispatch:prompt:single-flight-a");
+        first.lifecycle = PromptTaskLifecycle::Completed;
+        first.parent_target = Some("w1:p0".to_owned());
+        first.notification_state = "pending".to_owned();
+        registry.save_task(&first, None).unwrap();
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let server_gate = Arc::clone(&gate);
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+            let mut handlers = Vec::new();
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let gate = Arc::clone(&server_gate);
+                let seen = seen_tx.clone();
+                handlers.push(thread::spawn(move || {
+                    let Some(line) =
+                        read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                    else {
+                        return;
+                    };
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        return;
+                    };
+                    let result = match request["method"].as_str().unwrap() {
+                        "agent.get" => {
+                            json!({"agent": {"pane_id": "w1:p0", "agent_status": "idle"}})
+                        }
+                        "agent.prompt" => {
+                            let _ = seen.send(());
+                            let (lock, cond) = &*gate;
+                            let (_guard, _) = cond
+                                .wait_timeout_while(
+                                    lock.lock().unwrap(),
+                                    FAKE_SOCKET_REPEATING_TIMEOUT,
+                                    |released| !*released,
+                                )
+                                .unwrap();
+                            json!({"ok": true})
+                        }
+                        method => panic!("unexpected method {method}"),
+                    };
+                    let _ = write_fake_reply(
+                        &mut stream,
+                        &json!({"id": request["id"], "result": result}).to_string(),
+                    );
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&first));
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut second = excerpt_test_task("dispatch:prompt:single-flight-b");
+        second.lifecycle = PromptTaskLifecycle::Completed;
+        second.parent_target = Some("w1:p0".to_owned());
+        second.notification_state = "pending".to_owned();
+        registry.save_task(&second, None).unwrap();
+        registry.maybe_notify_parent(&second);
+        assert_eq!(
+            registry
+                .inner
+                .parent_notifications
+                .lock()
+                .unwrap()
+                .get("w1:p0")
+                .copied(),
+            Some(true),
+            "second notifier must flag rescan rather than running a concurrent prompt"
+        );
+        assert!(
+            seen_rx.try_recv().is_err(),
+            "same parent received two concurrent prompts"
+        );
+
+        let (lock, cond) = &*gate;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        notifier.join().unwrap();
+        // Second round from rescan delivered `second`; consume its prompt signal.
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:single-flight-a")
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "delivered"
+        );
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:single-flight-b")
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "delivered"
+        );
+    }
+
+    /// user parent keeps its ack | Given a `core:` parent whose Core
+    /// `terminal.send` is still on the wire | When the child task is acked
+    /// concurrently | Then `task_mutations` is free during the send and the
+    /// write-back leaves the newer `acknowledged` state untouched (#1062, #1111).
+    #[cfg(unix)]
+    #[test]
+    fn slow_core_parent_send_neither_blocks_nor_overwrites_concurrent_ack() {
+        use std::io::Write;
+        let core_sock = portable_tmp_socket("slow-core-parent");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _ = fs::remove_file(&core_sock);
+        let listener = UnixListener::bind(&core_sock).unwrap();
+        let (send_seen_tx, send_seen_rx) = std::sync::mpsc::channel::<Value>();
+        let (send_release_tx, send_release_rx) = std::sync::mpsc::channel::<()>();
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+            let mut sent = false;
+            while !sent {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                while let Some(line) = read_fake_line(&mut reader) {
+                    let request: Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = request["id"].clone();
+                    let result = match request["method"].as_str() {
+                        Some("hello") => json!({
+                            "generation": 1, "protocol": 1, "version": "0.1.22",
+                            "core_id": "core_prompt_test",
+                            "methods": ["terminal.get", "terminal.send"]
+                        }),
+                        Some("terminal.get") => json!({
+                            "address": request["params"]["terminal"], "state": "live",
+                            "reported": true, "status": {"state": "idle", "app": "pi"},
+                            "turn": 0, "status_ms": 1_700_000_000_000u64, "keep": false
+                        }),
+                        Some("terminal.send") => {
+                            let _ = send_seen_tx.send(request["params"].clone());
+                            let _ = send_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                            sent = true;
+                            json!({"terminal": request["params"]["terminal"], "delivered": true, "turn": 1})
+                        }
+                        _ => return,
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                    if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let registry =
+            PromptRegistry::with_store(Arc::new(Mutex::new(StateStore::open(":memory:").unwrap())));
+        registry.set_core_socket_for_test(core_sock);
+        let mut task = excerpt_test_task("dispatch:prompt:core-notify-gated");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("core:t2q".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+        let send_params = send_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("core parent notification reached terminal.send");
+        assert_eq!(
+            send_params["if"], "idle",
+            "a parent probed idle must be sent with if=idle so a busy parent is refused atomically"
+        );
+
+        assert!(
+            registry.inner.task_mutations.try_lock().is_ok(),
+            "task_mutations must not be held across the Core send"
+        );
+        let claimed = registry
+            .load_task("dispatch:prompt:core-notify-gated")
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.notification_state, "in_flight");
+        // The stale in-flight pass must leave an active claim this process still holds alone.
+        registry.reconcile_stale_in_flight_notifications();
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:core-notify-gated")
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "in_flight"
+        );
+        let ack = registry.task_ack("dispatch:prompt:core-notify-gated");
+        assert_eq!(ack["ok"], true, "{ack}");
+
+        send_release_tx.send(()).unwrap();
+        notifier.join().unwrap();
+        server.join().unwrap();
+        let stored = registry
+            .load_task("dispatch:prompt:core-notify-gated")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.notification_state, "acknowledged",
+            "the stale send write-back must not overwrite a concurrent ack"
+        );
+    }
+
+    /// user parent hears about every child | Given child A's notification is
+    /// on the wire to an idle TUI parent | When child B turns terminal and its
+    /// notifier finds the parent reserved | Then the owner rescans after A, so
+    /// A and B are each delivered exactly once and B is never left pending.
+    #[cfg(unix)]
+    #[test]
+    fn child_finishing_during_parent_send_is_delivered_by_rescan() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let terminal_child = |task_id: &str| {
+            let mut task = excerpt_test_task(task_id);
+            task.lifecycle = PromptTaskLifecycle::Completed;
+            task.terminal_status = Some("done".to_owned());
+            task.terminal_at_ms = Some(1);
+            task.parent_target = Some("w1:p0".to_owned());
+            task.notification_state = "pending".to_owned();
+            task
+        };
+        let child_a = terminal_child("dispatch:prompt:rescan-a");
+        registry.save_task(&child_a, None).unwrap();
+
+        // Fake parent: `agent.get` is always idle; the first `agent.prompt`
+        // blocks until released so child B can finish while it is on the wire.
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (first_seen_tx, first_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = {
+            let prompts = Arc::clone(&prompts);
+            FakeSocketServer::spawn(listener, move |listener, stop| {
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+                while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                    let Some(line) =
+                        read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                    else {
+                        continue;
+                    };
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let response = match request["method"].as_str() {
+                        Some("agent.get") => json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}}),
+                        Some("agent.prompt") => {
+                            let text = request["params"]["text"].as_str().unwrap_or("").to_owned();
+                            let first = {
+                                let mut prompts = prompts.lock().unwrap();
+                                prompts.push(text);
+                                prompts.len() == 1
+                            };
+                            if first {
+                                let _ = first_seen_tx.send(());
+                                let _ = release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                            }
+                            json!({"id": request["id"], "result": {"ok": true}})
+                        }
+                        _ => continue,
+                    };
+                    let _ = write_fake_reply(&mut stream, &response.to_string());
+                }
+            })
+        };
+
+        let notify_registry = registry.clone();
+        let notify_a = child_a.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_a));
+        first_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("child A notification reached the parent");
+
+        let child_b = terminal_child("dispatch:prompt:rescan-b");
+        registry.save_task(&child_b, None).unwrap();
+        // The parent is reserved by A's pass: B's notifier must hand off, not block.
+        registry.maybe_notify_parent(&child_b);
+
+        release_tx.send(()).unwrap();
+        notifier.join().unwrap();
+        server.join().unwrap();
+
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert!(prompts[0].contains("rescan-a") && !prompts[0].contains("rescan-b"));
+        assert!(prompts[1].contains("rescan-b") && !prompts[1].contains("rescan-a"));
+        for task_id in ["dispatch:prompt:rescan-a", "dispatch:prompt:rescan-b"] {
+            let stored = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(stored.notification_state, "delivered", "{task_id}");
+            assert_eq!(stored.notification_attempts, 1, "{task_id}");
+        }
+        assert!(
+            registry
+                .inner
+                .parent_notifications
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stale_in_flight_reason_spares_claims_this_process_still_holds() {
+        let mut task = excerpt_test_task("dispatch:prompt:stale-reason");
+        task.notification_state = "in_flight".to_owned();
+        task.notification_at_ms = Some(1);
+        let started_at = 1_000;
+        let now = 10_000_000;
+        // Held actively here: only monotonic age counts, so an old/foreign clock stamp is ignored.
+        assert_eq!(
+            stale_in_flight_reason(&task, started_at, now, InFlightClaimState::Active),
+            None
+        );
+        // Held here but exceeded monotonic bound: marked uncertain.
+        assert!(
+            stale_in_flight_reason(&task, started_at, now, InFlightClaimState::Expired)
+                .is_some_and(|reason| reason.contains("in-process bound"))
+        );
+        // Not held: a pre-start stamp is a restart leftover.
+        assert!(
+            stale_in_flight_reason(&task, started_at, now, InFlightClaimState::NotHeld)
+                .is_some_and(|reason| reason.contains("process restarted"))
+        );
+        // Not held, claimed after start but past the bound: lost write-back.
+        task.notification_at_ms = Some(started_at + 1);
+        assert!(
+            stale_in_flight_reason(&task, started_at, now, InFlightClaimState::NotHeld)
+                .is_some_and(|reason| reason.contains("without a write-back"))
+        );
+        task.notification_at_ms = Some(now - 1);
+        assert_eq!(
+            stale_in_flight_reason(&task, started_at, now, InFlightClaimState::NotHeld),
+            None
+        );
+        task.notification_state = "pending".to_owned();
+        assert_eq!(
+            stale_in_flight_reason(&task, started_at, now, InFlightClaimState::NotHeld),
+            None
+        );
+    }
+
+    /// user parent is told once it frees up | Given a TUI parent that was busy
+    /// when its child finished | When the parent turns idle and no new event
+    /// cursor ever arrives | Then the periodic sweep delivers the pending
+    /// notification exactly once and later sweeps send nothing more.
+    #[cfg(unix)]
+    #[test]
+    fn periodic_sweep_delivers_tui_parent_notification_once_parent_turns_idle() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:sweep-tui");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let parent_busy = Arc::new(AtomicBool::new(true));
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = {
+            let parent_busy = Arc::clone(&parent_busy);
+            let prompts = Arc::clone(&prompts);
+            FakeSocketServer::spawn(listener, move |listener, stop| {
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+                while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                    let Some(line) =
+                        read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                    else {
+                        continue;
+                    };
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let response = match request["method"].as_str() {
+                        Some("agent.get") => {
+                            let status = if parent_busy.load(Ordering::SeqCst) {
+                                "working"
+                            } else {
+                                "idle"
+                            };
+                            json!({"id": request["id"], "result": {"agent": {
+                                "pane_id": "w1:p0", "agent_status": status, "state_change_seq": 9}}})
+                        }
+                        Some("agent.prompt") => {
+                            prompts
+                                .lock()
+                                .unwrap()
+                                .push(request["params"]["text"].as_str().unwrap_or("").to_owned());
+                            json!({"id": request["id"], "result": {"ok": true}})
+                        }
+                        _ => continue,
+                    };
+                    let _ = write_fake_reply(&mut stream, &response.to_string());
+                }
+            })
+        };
+
+        registry.sweep_core_tasks();
+        let held = registry
+            .load_task("dispatch:prompt:sweep-tui")
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.notification_state, "pending");
+        assert_eq!(
+            held.notification_attempts, 0,
+            "a busy parent is not an attempt"
+        );
+
+        parent_busy.store(false, Ordering::SeqCst);
+        registry.sweep_core_tasks();
+        registry.sweep_core_tasks();
+        server.join().unwrap();
+
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("dispatch:prompt:sweep-tui"));
+        let delivered = registry
+            .load_task("dispatch:prompt:sweep-tui")
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.notification_state, "delivered");
+        assert_eq!(delivered.notification_attempts, 1);
+    }
+
+    /// #1062 regression: while the parent-notification `agent.prompt` is still
+    /// on the wire, `task_mutations` is free — a concurrent `task_ack` and
+    /// `register_task` complete without waiting, and the ack the RPC raced
+    /// with is never overwritten by the notification write-back.
+    #[cfg(unix)]
+    #[test]
+    fn slow_parent_prompt_neither_blocks_nor_overwrites_concurrent_ack() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:notify-gated");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.terminal_cursor = Some(7);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let (prompt_seen_tx, prompt_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (prompt_release_tx, prompt_release_rx) = std::sync::mpsc::channel::<()>();
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            for _ in 0..3 {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
+                    return;
+                };
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    return;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => {
+                        json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                    }
+                    Some("agent.prompt") => {
+                        let _ = prompt_seen_tx.send(());
+                        let _ = prompt_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        json!({"id": request["id"], "result": {"ok": true}})
+                    }
+                    _ => return,
+                };
+                if !write_fake_reply(&mut stream, &response.to_string()) {
+                    return;
+                }
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+
+        prompt_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("notification prompt reached the fake server");
+
+        let ack_deadline = std::time::Instant::now();
+        let ack = registry.task_ack("dispatch:prompt:notify-gated");
+        assert_eq!(ack["ok"], true, "{ack}");
+        assert!(
+            ack_deadline.elapsed() < Duration::from_secs(5),
+            "task_ack must not wait on the in-flight notification RPC"
+        );
+        let registered = registry
+            .register_task(RegisterTaskInput {
+                task_id: "dispatch:prompt:concurrent-register",
+                target: "w1:p9",
+                requested_target: None,
+                fingerprint: "fp-concurrent",
+                idempotency_key: None,
+                before: None,
+                after: None,
+                submitted: Some(true),
+                start_cursor: 0,
+                parent_target: None,
+                parent_session_ref: None,
+                stall_after_ms: None,
+                max_runtime_ms: None,
+                on_budget: None,
+                request_id: None,
+                foreground_blocker: None,
+                audit: None,
+            })
+            .unwrap();
+        assert!(registered.is_some());
+
+        let _ = prompt_release_tx.send(());
+        notifier.join().unwrap();
+        server.join().unwrap();
+
+        let stored = registry
+            .load_task("dispatch:prompt:notify-gated")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.notification_state, "acknowledged");
+        assert!(stored.acknowledged_at_ms.is_some());
+    }
+
+    /// #1062 regression: while the deferred `read_final_excerpt` is blocked
+    /// inside `agent.read`, `task_mutations` is free — a concurrent `task_ack`
+    /// completes immediately and is preserved by the guarded write-back.
+    #[cfg(unix)]
+    #[test]
+    fn slow_excerpt_read_neither_blocks_nor_overwrites_concurrent_ack() {
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let registry = lock_split_test_registry(
+            store,
+            Some(Arc::clone(&cache)),
+            Some(HerdrClient::new(&socket)),
+        );
+
+        let task_id = "dispatch:prompt:excerpt-gated";
+        let mut task = excerpt_test_task(task_id);
+        task.boot_epoch = Some("test-boot".to_owned());
+        task.start_cursor = 0;
+        task.last_cursor = 0;
+        registry.save_task(&task, None).unwrap();
+
+        let (read_seen_tx, read_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (read_release_tx, read_release_rx) = std::sync::mpsc::channel::<()>();
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            for _ in 0..4 {
+                let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) else {
+                    return;
+                };
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    return;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => {
+                        json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p1", "agent_status": "done", "state_change_seq": 2}}})
+                    }
+                    Some("agent.read") => {
+                        let _ = read_seen_tx.send(());
+                        let _ = read_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        json!({"id": request["id"], "result": {"read": {
+                            "content": "final report: T1062-DONE\n"}}})
+                    }
+                    Some("pane.layout") => {
+                        let mut response = wide_layout_response();
+                        response["id"] = request["id"].clone();
+                        response
+                    }
+                    _ => return,
+                };
+                if !write_fake_reply(&mut stream, &response.to_string()) {
+                    return;
+                }
+            }
+        });
+
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "workspace_id": "w1",
+            "data": {
+                "pane_id": "w1:p1",
+                "pane": {"pane_id": "w1:p1", "workspace_id": "w1",
+                         "agent_status": "done", "state_change_seq": 2},
+            },
+        }));
+
+        let reconcile_registry = registry.clone();
+        let reconciler = thread::spawn(move || reconcile_registry.reconcile_task(task_id).unwrap());
+
+        read_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("deferred excerpt read reached the fake server");
+
+        let ack_deadline = std::time::Instant::now();
+        let ack = registry.task_ack(task_id);
+        assert_eq!(ack["ok"], true, "{ack}");
+        assert!(
+            ack_deadline.elapsed() < Duration::from_secs(5),
+            "task_ack must not wait on the deferred excerpt read"
+        );
+
+        let _ = read_release_tx.send(());
+        let saved = reconciler.join().unwrap().expect("task still stored");
+        server.join().unwrap();
+
+        let stored = registry.load_task(task_id).unwrap().unwrap();
+        assert_eq!(stored.notification_state, "acknowledged");
+        assert!(stored.is_terminal());
+        let excerpt = stored
+            .final_excerpt
+            .as_deref()
+            .expect("guarded write-back still attaches the excerpt after an ack");
+        assert!(excerpt.contains("T1062-DONE"), "excerpt: {excerpt:?}");
+        assert!(saved.is_terminal());
+        assert_eq!(saved.notification_state, "acknowledged");
+        assert!(saved.acknowledged_at_ms.is_some());
+        assert_eq!(saved.final_excerpt, stored.final_excerpt);
+    }
+
+    /// #1062: a hydrated, empty activity index lets the tracker skip both the
+    /// supersession repair and the reconcile pass without decoding history;
+    /// the next `save_task` re-arms the index and the pass runs again.
+    #[test]
+    fn idle_activity_index_skips_full_scan_until_next_persist() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let registry = lock_split_test_registry(Arc::clone(&store), Some(cache), None);
+
+        registry.reconcile_active_tasks();
+        assert!(registry.task_activity_index_idle());
+
+        let mut foreign = excerpt_test_task("dispatch:prompt:foreign-write");
+        foreign.boot_epoch = None;
+        let encoded = serde_json::to_string(&foreign).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .put_operation_ledger(OperationLedgerInput {
+                op_id: &foreign.task_id,
+                kind: PROMPT_TASK_OPERATION_KIND,
+                idempotency_key: None,
+                request_hash: None,
+                phase: "active",
+                state: foreign.lifecycle.as_str(),
+                result_json: &encoded,
+                now_ms: i64::try_from(foreign.updated_at_ms).unwrap_or(i64::MAX),
+                expires_at: None,
+            })
+            .unwrap();
+        registry.reconcile_active_tasks();
+        let still = registry.load_task(&foreign.task_id).unwrap().unwrap();
+        assert_eq!(
+            still.lifecycle,
+            PromptTaskLifecycle::Running,
+            "idle index must skip the reconcile pass entirely"
+        );
+
+        registry.save_task(&foreign, None).unwrap();
+        assert!(!registry.task_activity_index_idle());
+        registry.reconcile_active_tasks();
+        let reconciled = registry.load_task(&foreign.task_id).unwrap().unwrap();
+        assert_eq!(
+            reconciled.lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain,
+            "re-armed index must scan and fail the boot-fence closed"
+        );
+    }
+
+    #[test]
+    fn activity_index_refresh_rejects_a_write_after_snapshot() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, None);
+        let writes_before = registry.inner.task_activity_writes.load(Ordering::SeqCst);
+
+        let task = excerpt_test_task("dispatch:prompt:index-write-race");
+        registry.save_task(&task, None).unwrap();
+        registry.refresh_task_activity_index(&[], writes_before);
+
+        assert!(
+            !registry.task_activity_index_idle(),
+            "a snapshot taken before a persist must not publish an empty index"
+        );
+        registry.reconcile_active_tasks();
+        assert!(!registry.task_activity_index_idle());
+    }
+
+    #[test]
+    fn initial_activity_index_includes_old_active_tasks() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let mut old_active = excerpt_test_task("dispatch:prompt:old-active");
+        old_active.stall_after_ms = Some(1);
+        old_active.created_at_ms = 1;
+        old_active.updated_at_ms = 1;
+
+        let mut tasks = vec![old_active];
+        for index in 0..513 {
+            let mut terminal = excerpt_test_task(&format!("dispatch:prompt:terminal-{index}"));
+            terminal.lifecycle = PromptTaskLifecycle::Completed;
+            terminal.terminal_status = Some("done".to_owned());
+            terminal.terminal_at_ms = Some(10_000 + index);
+            terminal.notification_state = "delivered".to_owned();
+            terminal.created_at_ms = 10_000 + index;
+            terminal.updated_at_ms = 10_000 + index;
+            tasks.push(terminal);
+        }
+        let encoded = tasks
+            .iter()
+            .map(|task| serde_json::to_string(task).unwrap())
+            .collect::<Vec<_>>();
+        let inputs = tasks
+            .iter()
+            .zip(encoded.iter())
+            .map(|(task, result_json)| OperationLedgerInput {
+                op_id: &task.task_id,
+                kind: PROMPT_TASK_OPERATION_KIND,
+                idempotency_key: None,
+                request_hash: None,
+                phase: if task.is_terminal() {
+                    "terminal"
+                } else {
+                    "active"
+                },
+                state: task.lifecycle.as_str(),
+                result_json,
+                now_ms: i64::try_from(task.updated_at_ms).unwrap_or(i64::MAX),
+                expires_at: None,
+            })
+            .collect::<Vec<_>>();
+        store
+            .lock()
+            .unwrap()
+            .put_operation_ledgers_atomic(&inputs)
+            .unwrap();
+
+        let registry = PromptRegistry::with_store_only(Arc::clone(&store));
+        registry.reconcile_active_tasks();
+        assert!(
+            !registry.task_activity_index_idle(),
+            "an active task outside the recent terminal window must keep tracking armed"
+        );
+        registry.sweep_task_budgets();
+
+        let stored = registry
+            .load_task("dispatch:prompt:old-active")
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .budget_events
+                .iter()
+                .any(|event| event.get("event").and_then(Value::as_str) == Some("agent_stalled")),
+            "the old active task must still receive its stall event"
+        );
+    }
+
+    /// Blocker #2 regression: if an in-flight claim expires past 120s and is
+    /// marked `uncertain` while the notifier is stalled before sending, the
+    /// pre-send check sees the invalidated claim and aborts without sending.
+    #[cfg(unix)]
+    #[test]
+    fn parent_notification_aborts_send_after_claim_marked_uncertain() {
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:blocker2-uncertain");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let (second_probe_seen_tx, second_probe_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (second_probe_release_tx, second_probe_release_rx) = std::sync::mpsc::channel::<()>();
+        let prompt_count = Arc::new(AtomicU64::new(0));
+        let prompt_count_bg = Arc::clone(&prompt_count);
+
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            let mut probe_idx = 0usize;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => {
+                        probe_idx += 1;
+                        if probe_idx == 2 {
+                            let _ = second_probe_seen_tx.send(());
+                            let _ =
+                                second_probe_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        }
+                        json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                    }
+                    Some("agent.prompt") => {
+                        prompt_count_bg.fetch_add(1, Ordering::SeqCst);
+                        json!({"id": request["id"], "result": {"ok": true}})
+                    }
+                    other => panic!("unexpected method {other:?}"),
+                };
+                let _ = write_fake_reply(&mut stream, &response.to_string());
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+
+        second_probe_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notifier claimed row and reached pre-send recheck probe");
+
+        assert_eq!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "in_flight"
+        );
+        // Simulate 120s monotonic expiry + stale sweeper transitioning the row to `uncertain`.
+        registry.expire_notification_claim_for_test(&task.task_id);
+        registry.reconcile_stale_in_flight_notifications();
+        assert_eq!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "uncertain"
+        );
+
+        second_probe_release_tx.send(()).unwrap();
+        notifier.join().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            prompt_count.load(Ordering::SeqCst),
+            0,
+            "an expired/uncertain claim must never fire agent.prompt"
+        );
+        let final_row = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(final_row.notification_state, "uncertain");
+        assert!(registry.notification_claim(&task.task_id).is_none());
+    }
+
+    /// Blocker #2 regression: if the local claim expires before the stale
+    /// sweeper runs, pre-send verification aborts the send and cleanly reverts
+    /// the unsent `in_flight` row back to `pending`.
+    #[cfg(unix)]
+    #[test]
+    fn parent_notification_aborts_send_when_local_claim_expired_before_stale_sweep() {
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:blocker2-expired-revert");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let (second_probe_seen_tx, second_probe_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (second_probe_release_tx, second_probe_release_rx) = std::sync::mpsc::channel::<()>();
+        let prompt_count = Arc::new(AtomicU64::new(0));
+        let prompt_count_bg = Arc::clone(&prompt_count);
+
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            let mut probe_idx = 0usize;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => {
+                        probe_idx += 1;
+                        if probe_idx == 2 {
+                            let _ = second_probe_seen_tx.send(());
+                            let _ =
+                                second_probe_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        }
+                        json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                    }
+                    Some("agent.prompt") => {
+                        prompt_count_bg.fetch_add(1, Ordering::SeqCst);
+                        json!({"id": request["id"], "result": {"ok": true}})
+                    }
+                    other => panic!("unexpected method {other:?}"),
+                };
+                let _ = write_fake_reply(&mut stream, &response.to_string());
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+
+        second_probe_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notifier reached second probe");
+
+        registry.expire_notification_claim_for_test(&task.task_id);
+        second_probe_release_tx.send(()).unwrap();
+        notifier.join().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(prompt_count.load(Ordering::SeqCst), 0);
+        let final_row = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(final_row.notification_state, "pending");
+        assert!(registry.notification_claim(&task.task_id).is_none());
+    }
+
+    /// Blocker #2 unit check: when one row in a claimed batch was acked
+    /// concurrently, pre-send verification excludes it from the formatted wake
+    /// message and releases its claim entry while keeping the valid sibling.
+    #[test]
+    fn verify_notification_claim_before_send_drops_acked_row_and_keeps_valid_sibling() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, None);
+
+        let claimed_at = 50_000;
+        let mut row_a = excerpt_test_task("dispatch:prompt:preverify-a");
+        row_a.lifecycle = PromptTaskLifecycle::Completed;
+        row_a.terminal_status = Some("done".to_owned());
+        row_a.parent_target = Some("w1:p0".to_owned());
+        row_a.notification_state = "in_flight".to_owned();
+        row_a.notification_at_ms = Some(claimed_at);
+
+        let mut row_b = excerpt_test_task("dispatch:prompt:preverify-b");
+        row_b.lifecycle = PromptTaskLifecycle::Completed;
+        row_b.terminal_status = Some("done".to_owned());
+        row_b.parent_target = Some("w1:p0".to_owned());
+        row_b.notification_state = "in_flight".to_owned();
+        row_b.notification_at_ms = Some(claimed_at);
+
+        let claimed = vec![row_a.clone(), row_b.clone()];
+        registry.save_tasks_atomic(&claimed).unwrap();
+        let token = 42;
+        registry.register_notification_claims(
+            &[row_a.task_id.clone(), row_b.task_id.clone()],
+            token,
+            claimed_at,
+        );
+
+        let ack = registry.task_ack(&row_a.task_id);
+        assert_eq!(ack["ok"], true, "{ack}");
+
+        let (valid, text, _deadline) = registry
+            .verify_notification_claim_before_send(&claimed, claimed_at, token)
+            .expect("valid sibling B remains");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].task_id, row_b.task_id);
+        assert!(text.contains(&row_b.task_id));
+        assert!(!text.contains(&row_a.task_id));
+        assert!(registry.notification_claim(&row_a.task_id).is_none());
+        assert!(registry.notification_claim(&row_b.task_id).is_some());
+    }
+
+    /// Blocker #3 regression: periodic sweep caps distinct parents per round
+    /// and rotates round-robin across rounds until every parent is delivered.
+    #[cfg(unix)]
+    #[test]
+    fn periodic_sweep_caps_parents_per_round_and_rotates_round_robin() {
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let total_parents = PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND + 3;
+        let mut task_ids = Vec::with_capacity(total_parents);
+        for idx in 0..total_parents {
+            let task_id = format!("dispatch:prompt:sweep-cap-{idx:02}");
+            let mut task = excerpt_test_task(&task_id);
+            task.lifecycle = PromptTaskLifecycle::Completed;
+            task.terminal_status = Some("done".to_owned());
+            task.terminal_at_ms = Some(100 + idx as u64);
+            task.parent_target = Some(format!("w1:p{idx:02}"));
+            task.notification_state = "pending".to_owned();
+            registry.save_task(&task, None).unwrap();
+            task_ids.push(task_id);
+        }
+
+        let prompted_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prompted_targets_bg = Arc::clone(&prompted_targets);
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => json!({"id": request["id"], "result": {"agent": {
+                        "pane_id": request["params"]["target"], "agent_status": "idle", "state_change_seq": 1}}}),
+                    Some("agent.prompt") => {
+                        prompted_targets_bg.lock().unwrap().push(
+                            request["params"]["target"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned(),
+                        );
+                        json!({"id": request["id"], "result": {"ok": true}})
+                    }
+                    _ => continue,
+                };
+                let _ = write_fake_reply(&mut stream, &response.to_string());
+            }
+        });
+
+        registry.sweep_core_tasks();
+        assert_eq!(
+            prompted_targets.lock().unwrap().len(),
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND,
+            "first round must be capped at PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND"
+        );
+        let delivered_round1 = task_ids
+            .iter()
+            .filter(|id| registry.load_task(id).unwrap().unwrap().notification_state == "delivered")
+            .count();
+        assert_eq!(
+            delivered_round1,
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+
+        registry.sweep_core_tasks();
+        assert_eq!(prompted_targets.lock().unwrap().len(), total_parents);
+        for id in &task_ids {
+            assert_eq!(
+                registry.load_task(id).unwrap().unwrap().notification_state,
+                "delivered"
+            );
+        }
+
+        // Round 3 finds no remaining pending parents.
+        registry.sweep_core_tasks();
+        assert_eq!(prompted_targets.lock().unwrap().len(), total_parents);
+        server.join().unwrap();
+    }
+
+    /// Blocker #3 regression: when the per-round time budget expires after
+    /// sweeping a TUI parent, the round yields and advances its round-robin
+    /// cursor so the following round sweeps the Core parent instead of
+    /// repeatedly starting from the same slow TUI parent.
+    #[cfg(unix)]
+    #[test]
+    fn periodic_sweep_time_budget_rotates_past_slow_tui_parent_without_starving_core_parent() {
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = UnixListener::bind(&tui_sock).unwrap();
+        let tui_server = FakeSocketServer::spawn(tui_listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => json!({"id": request["id"], "result": {"agent": {
+                        "pane_id": "w1:p0", "agent_status": "working", "state_change_seq": 1}}}),
+                    _ => continue,
+                };
+                let _ = write_fake_reply(&mut stream, &response.to_string());
+            }
+        });
+
+        let core_mock = StatefulMockCore::start(
+            "blocker3-rr",
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+        core_mock.set_terminal(
+            "t1",
+            json!({
+                "address": "t1",
+                "state": "live",
+                "reported": true,
+                "status": {"state": "idle", "app": "pi"},
+                "turn": 0
+            }),
+        );
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&tui_sock)));
+        registry.set_core_socket_for_test(core_mock.sock_path.clone());
+
+        let mut tui_child = excerpt_test_task("dispatch:prompt:rr-tui");
+        tui_child.lifecycle = PromptTaskLifecycle::Completed;
+        tui_child.terminal_status = Some("done".to_owned());
+        tui_child.parent_target = Some("a-tui:p0".to_owned());
+        tui_child.notification_state = "pending".to_owned();
+        registry.save_task(&tui_child, None).unwrap();
+
+        let mut core_child = excerpt_test_task("dispatch:prompt:rr-core");
+        core_child.lifecycle = PromptTaskLifecycle::Completed;
+        core_child.terminal_status = Some("done".to_owned());
+        core_child.parent_target = Some("core:t1".to_owned());
+        core_child.notification_state = "pending".to_owned();
+        registry.save_task(&core_child, None).unwrap();
+
+        // Round 1 with a zero time budget sweeps `a-tui:p0` (always makes
+        // forward progress of 1 parent) and stops before `core:t1`.
+        let swept1 = registry.sweep_pending_parent_notifications_bounded(8, Duration::ZERO);
+        assert_eq!(swept1, 1);
+        assert_eq!(core_mock.call_count("terminal.send", Some("t1")), 0);
+        assert_eq!(
+            registry
+                .load_task(&core_child.task_id)
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "pending"
+        );
+
+        // Round 2 resumes right after `a-tui:p0`, reaches `core:t1`, and delivers.
+        let swept2 = registry.sweep_pending_parent_notifications_bounded(8, Duration::ZERO);
+        assert_eq!(swept2, 1);
+        assert_eq!(core_mock.call_count("terminal.send", Some("t1")), 1);
+        assert_eq!(
+            registry
+                .load_task(&core_child.task_id)
+                .unwrap()
+                .unwrap()
+                .notification_state,
+            "delivered"
+        );
+        tui_server.join().unwrap();
+    }
+
+    /// Blocker #1 regression: active Core tasks that transition to terminal
+    /// inside `sweep_core_tasks` must route their parent notifications through
+    /// `sweep_pending_parent_notifications_bounded` so the 8-parents/round cap
+    /// is never bypassed.
+    #[cfg(unix)]
+    #[test]
+    fn periodic_sweep_newly_terminal_core_tasks_respect_parent_cap() {
+        let core_mock = StatefulMockCore::start(
+            "blocker1-cap",
+            vec!["server.status", "terminal.get", "terminal.send"],
+            vec!["status"],
+            None,
+            json!([]),
+        );
+        let total = PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND + 2;
+        for idx in 0..total {
+            core_mock.set_terminal(
+                &format!("w{idx:02}"),
+                json!({
+                    "address": format!("w{idx:02}"),
+                    "state": "live",
+                    "reported": true,
+                    "status": {"state": "idle", "app": "pi"},
+                    "turn": 2
+                }),
+            );
+            core_mock.set_terminal(
+                &format!("p{idx:02}"),
+                json!({
+                    "address": format!("p{idx:02}"),
+                    "state": "live",
+                    "reported": true,
+                    "status": {"state": "idle", "app": "pi"},
+                    "turn": 0
+                }),
+            );
+        }
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, None);
+        registry.set_core_socket_for_test(core_mock.sock_path.clone());
+
+        let mut task_ids = Vec::with_capacity(total);
+        for idx in 0..total {
+            let task_id = format!("dispatch:prompt:sweep-newly-term-{idx:02}");
+            let mut task = excerpt_test_task(&task_id);
+            task.target = format!("core:w{idx:02}");
+            task.core_baseline_turn = Some(1);
+            task.core_require_working_before_done = false;
+            task.parent_target = Some(format!("core:p{idx:02}"));
+            task.notification_state = "pending".to_owned();
+            registry.save_task(&task, None).unwrap();
+            task_ids.push(task_id);
+        }
+
+        // Round 1: all `total` active Core tasks turn terminal, but only
+        // `PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND` parents are notified.
+        registry.sweep_core_tasks();
+        let mut delivered_round1 = 0usize;
+        let mut pending_round1 = 0usize;
+        let mut sent_round1 = 0usize;
+        for (idx, task_id) in task_ids.iter().enumerate() {
+            let row = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(row.lifecycle, PromptTaskLifecycle::Completed);
+            if row.notification_state == "delivered" {
+                delivered_round1 += 1;
+            } else if row.notification_state == "pending" {
+                pending_round1 += 1;
+            }
+            sent_round1 += core_mock.call_count("terminal.send", Some(&format!("p{idx:02}")));
+        }
+        assert_eq!(
+            delivered_round1,
+            PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND
+        );
+        assert_eq!(pending_round1, 2);
+        assert_eq!(sent_round1, PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND);
+
+        // Round 2: the remaining 2 parents are delivered.
+        registry.sweep_core_tasks();
+        for (idx, task_id) in task_ids.iter().enumerate() {
+            let row = registry.load_task(task_id).unwrap().unwrap();
+            assert_eq!(row.notification_state, "delivered");
+            assert_eq!(
+                core_mock.call_count("terminal.send", Some(&format!("p{idx:02}"))),
+                1
+            );
+        }
+    }
+
+    /// Blocker #2 regression: `notify_parent_round` caps the TUI `agent.prompt`
+    /// RPC deadline to the remaining `InFlightNotificationClaim` deadline so a
+    /// stuck RPC times out within the claim window instead of waiting the full
+    /// 10s default and delivering after the stale sweeper marked it `uncertain`.
+    #[cfg(unix)]
+    #[test]
+    fn tui_parent_send_caps_rpc_deadline_to_claim_budget() {
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:blocker2-cap-deadline");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let (second_probe_seen_tx, second_probe_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (second_probe_release_tx, second_probe_release_rx) = std::sync::mpsc::channel::<()>();
+        let (prompt_seen_tx, prompt_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (prompt_release_tx, prompt_release_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+            let deadline = std::time::Instant::now() + FAKE_SOCKET_ACCEPT_TIMEOUT;
+            let mut probe_idx = 0usize;
+            while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                let Some(line) = read_fake_line(&mut BufReader::new(stream.try_clone().unwrap()))
+                else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let response = match request["method"].as_str() {
+                    Some("agent.get") => {
+                        probe_idx += 1;
+                        if probe_idx == 2 {
+                            let _ = second_probe_seen_tx.send(());
+                            let _ =
+                                second_probe_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        }
+                        json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                    }
+                    Some("agent.prompt") => {
+                        let _ = prompt_seen_tx.send(());
+                        let _ = prompt_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        json!({"id": request["id"], "result": {"ok": true}})
+                    }
+                    other => panic!("unexpected method {other:?}"),
+                };
+                let _ = write_fake_reply(&mut stream, &response.to_string());
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+
+        second_probe_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notifier reached second probe");
+
+        let started = std::time::Instant::now();
+        registry.set_notification_claim_deadline_for_test(
+            &task.task_id,
+            started + Duration::from_millis(350),
+        );
+        second_probe_release_tx.send(()).unwrap();
+        prompt_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("agent.prompt must reach server before claim deadline");
+        notifier.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "TUI send must abort at claim deadline, not wait 10s: {:?}",
+            started.elapsed()
+        );
+        let _ = prompt_release_tx.send(());
+        server.join().unwrap();
+
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(stored.notification_state, "uncertain");
+    }
+
+    /// Blocker #3 regression: `record_repair_attempt` acquires `task_mutations`
+    /// before `store`, so a concurrent whole-row write-back (such as deferred
+    /// excerpt or notification write-back) cannot overwrite the repair increment.
+    #[test]
+    fn record_repair_attempt_serializes_with_task_mutations_writeback() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, None);
+
+        let mut task = excerpt_test_task("dispatch:prompt:blocker3-repair-lock");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.repair_attempts = 0;
+        task.final_excerpt = None;
+        registry.save_task(&task, None).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Value>();
+        let mutation_guard = registry.inner.task_mutations.lock().unwrap();
+
+        let repair_registry = registry.clone();
+        let repair_id = task.task_id.clone();
+        let worker = thread::spawn(move || {
+            REPAIR_LOCK_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some((entered_tx, acquired_tx));
+            });
+            let result = repair_registry.record_repair_attempt(&repair_id);
+            REPAIR_LOCK_HOOK.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
+            let _ = done_tx.send(result);
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repair thread reached task_mutations.lock()");
+        assert!(
+            acquired_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "record_repair_attempt must block while task_mutations is held"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "record_repair_attempt must not finish while task_mutations is held"
+        );
+        // Under `task_mutations`, perform a whole-row read-modify-write and verify
+        // `record_repair_attempt` waits until the guard is released.
+        let mut updated = registry.load_task(&task.task_id).unwrap().unwrap();
+        updated.final_excerpt = Some("captured".to_owned());
+        registry.save_task(&updated, None).unwrap();
+        drop(mutation_guard);
+
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repair thread acquired task_mutations after release");
+        let repair_result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repair thread finished after lock release");
+        worker.join().unwrap();
+
+        assert_eq!(repair_result["ok"], true, "{repair_result}");
+        assert_eq!(repair_result["attempts"], 1);
+        let reloaded = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(reloaded.final_excerpt.as_deref(), Some("captured"));
+        assert_eq!(reloaded.repair_attempts, 1);
+    }
+
+    /// Blocker #4 regression: a terminal task with no `parent_target` has
+    /// nobody to notify and must drain from the activity index even when its
+    /// `notification_state` remains `"pending"`, both on hydration and on
+    /// incremental `save_task`.
+    #[test]
+    fn activity_index_drains_terminal_task_without_parent_target() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+
+        let mut parentless = excerpt_test_task("dispatch:prompt:blocker4-parentless");
+        parentless.lifecycle = PromptTaskLifecycle::Completed;
+        parentless.terminal_status = Some("done".to_owned());
+        parentless.terminal_at_ms = Some(10);
+        parentless.parent_target = None;
+        parentless.notification_state = "pending".to_owned();
+
+        let fresh_registry = lock_split_test_registry(Arc::clone(&store), None, None);
+        fresh_registry.save_task(&parentless, None).unwrap();
+        fresh_registry.reconcile_active_tasks();
+        assert!(
+            fresh_registry.task_activity_index_idle(),
+            "hydrating over a parentless terminal task must drain to idle"
+        );
+
+        let incremental_registry = lock_split_test_registry(
+            Arc::new(Mutex::new(StateStore::open(":memory:").unwrap())),
+            None,
+            None,
+        );
+        incremental_registry.reconcile_active_tasks();
+        assert!(incremental_registry.task_activity_index_idle());
+
+        let mut active = excerpt_test_task("dispatch:prompt:blocker4-transition");
+        active.parent_target = None;
+        incremental_registry.save_task(&active, None).unwrap();
+        assert!(
+            !incremental_registry.task_activity_index_idle(),
+            "active parentless task stays tracked until terminal"
+        );
+
+        active.lifecycle = PromptTaskLifecycle::Completed;
+        active.terminal_status = Some("done".to_owned());
+        active.terminal_at_ms = Some(20);
+        active.notification_state = "pending".to_owned();
+        incremental_registry.save_task(&active, None).unwrap();
+        assert!(
+            incremental_registry.task_activity_index_idle(),
+            "transitioning to parentless terminal must remove the task from the index"
+        );
+    }
+
+    /// Blocker #4 regression: the activity index and its fallback `load_live_task`
+    /// path must enforce ledger TTL (`expires_at`), evicting expired rows instead
+    /// of keeping them forever or reconciling expired rows by ID.
+    #[test]
+    fn activity_index_evicts_expired_task_and_respects_ttl_on_id_lookup() {
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let registry = lock_split_test_registry(Arc::clone(&store), Some(cache), None);
+
+        let mut task = excerpt_test_task("dispatch:prompt:blocker4-ttl");
+        task.boot_epoch = None;
+        registry.save_task(&task, None).unwrap();
+        // Hydrate index while the row is live; do not call `reconcile_active_tasks`
+        // before expiring, or boot-epoch fence would transition it now.
+        let writes_before = registry.inner.task_activity_writes.load(Ordering::SeqCst);
+        registry.refresh_task_activity_index(&[(task.clone(), Some(i64::MAX))], writes_before);
+        assert!(!registry.task_activity_index_idle());
+
+        // Expire the row directly in SQLite (`expires_at = 1`), leaving the
+        // cached index entry temporarily stale until the fallback ID read runs.
+        let encoded = serde_json::to_string(&task).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .put_operation_ledger(OperationLedgerInput {
+                op_id: &task.task_id,
+                kind: PROMPT_TASK_OPERATION_KIND,
+                idempotency_key: None,
+                request_hash: None,
+                phase: "active",
+                state: task.lifecycle.as_str(),
+                result_json: &encoded,
+                now_ms: 1,
+                expires_at: Some(1),
+            })
+            .unwrap();
+
+        registry.reconcile_active_tasks();
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(
+            stored.lifecycle,
+            PromptTaskLifecycle::Running,
+            "expired row must not be reconciled via fallback id lookup"
+        );
+        assert!(
+            registry.task_activity_index_idle(),
+            "expired row must be evicted from the activity index"
+        );
+
+        // A fresh registry hydrating over an already-expired active row also stays idle.
+        let fresh = lock_split_test_registry(store, None, None);
+        fresh.reconcile_active_tasks();
+        assert!(fresh.task_activity_index_idle());
+    }
+
+    /// Round-3 Blocker 3 regression: send-phase classification uses the typed
+    /// `HerdrSendPhase` enum rather than matching error codes or messages.
+    #[test]
+    fn definitely_not_delivered_uses_send_phase_not_code_or_message() {
+        let before = HerdrError::before_write("timeout", "timed out");
+        let after = HerdrError::after_write("timeout", "timed out");
+        assert!(definitely_not_delivered(&before));
+        assert!(!definitely_not_delivered(&after));
+
+        let socket = temp_socket();
+        let _guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let client = HerdrClient::new(&socket);
+
+        let retryable_failure = prompt_failure(&client, "w1:p0", None, false, before, "d-before");
+        assert_eq!(retryable_failure["retryable"], json!(true));
+        assert!(retryable_failure.get("delivery_uncertain").is_none());
+
+        let uncertain_failure = prompt_failure(&client, "w1:p0", None, false, after, "d-after");
+        assert_eq!(uncertain_failure["retryable"], json!(false));
+        assert_eq!(uncertain_failure["delivery_uncertain"], json!(true));
+    }
+
+    /// Round-3 Blocker 2 regression: Core parent notifications pass the claim
+    /// deadline into `terminal.send` (shared across connect + hello + send),
+    /// keeping stalled `hello` `pending` and aborting stalled `terminal.send`
+    /// at the claim deadline rather than waiting 10s.
+    #[cfg(unix)]
+    #[test]
+    fn core_parent_send_passes_claim_deadline_through_handshake_and_send() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        fn run_case(stall_hello: bool, ttl: Duration) -> (String, usize, Duration) {
+            let sock_path = portable_tmp_socket(if stall_hello {
+                "r3-core-hello"
+            } else {
+                "r3-core-send"
+            });
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+
+            let (stalled_seen_tx, stalled_seen_rx) = std::sync::mpsc::channel::<()>();
+            let (stalled_release_tx, stalled_release_rx) = std::sync::mpsc::channel::<()>();
+            let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let send_count_bg = Arc::clone(&send_count);
+
+            let server = FakeSocketServer::spawn(listener, move |listener, stop| {
+                let deadline = std::time::Instant::now() + FAKE_SOCKET_REPEATING_TIMEOUT;
+                let mut conn_idx = 0usize;
+                while let Some(mut stream) = accept_fake_connection(&listener, &stop, deadline) {
+                    conn_idx += 1;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let hello_req: Value = serde_json::from_str(&line).unwrap();
+                    if conn_idx == 2 && stall_hello {
+                        let _ = stalled_seen_tx.send(());
+                        let _ = stalled_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                        continue;
+                    }
+                    let hello_reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": hello_req["id"],
+                        "result": {
+                            "generation": 1,
+                            "version": "0.1.23-test",
+                            "core": {"id": "core-r3-test", "name": "core-r3"},
+                            "framed": false,
+                            "methods": ["hello", "terminal.get", "terminal.send"],
+                            "features": ["framed"],
+                        }
+                    });
+                    let _ = writeln!(stream, "{hello_reply}");
+                    let _ = stream.flush();
+
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match req["method"].as_str() {
+                        Some("terminal.get") => json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "address": "t7",
+                                "state": "live",
+                                "reported": true,
+                                "status": {"state": "idle", "app": "pi"},
+                                "turn": 1,
+                            }
+                        }),
+                        Some("terminal.send") => {
+                            send_count_bg.fetch_add(1, Ordering::SeqCst);
+                            if conn_idx == 2 && !stall_hello {
+                                let _ = stalled_seen_tx.send(());
+                                let _ = stalled_release_rx.recv_timeout(FAKE_SOCKET_ACCEPT_TIMEOUT);
+                                continue;
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {"turn": 2, "started": true, "status": "idle"}
+                            })
+                        }
+                        other => panic!("unexpected Core RPC {other:?}"),
+                    };
+                    let _ = writeln!(stream, "{reply}");
+                    let _ = stream.flush();
+                }
+            });
+
+            let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+            let registry = lock_split_test_registry(store, None, None);
+            registry.set_core_socket_for_test(sock_path);
+
+            let mut task = excerpt_test_task("dispatch:prompt:r3-core-claim");
+            task.lifecycle = PromptTaskLifecycle::Completed;
+            task.terminal_status = Some("done".to_owned());
+            task.terminal_at_ms = Some(1);
+            task.parent_target = Some("core:t7".to_owned());
+            task.notification_state = "pending".to_owned();
+            registry.save_task(&task, None).unwrap();
+
+            let started = std::time::Instant::now();
+            NOTIFICATION_CLAIM_TTL_OVERRIDE.with(|cell| cell.set(Some(ttl)));
+            registry.maybe_notify_parent(&task);
+            NOTIFICATION_CLAIM_TTL_OVERRIDE.with(|cell| cell.set(None));
+            let elapsed = started.elapsed();
+
+            stalled_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Core connection reached expected stall point");
+            let _ = stalled_release_tx.send(());
+            server.join().unwrap();
+
+            let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+            (
+                stored.notification_state,
+                send_count.load(Ordering::SeqCst),
+                elapsed,
+            )
+        }
+
+        // Case A: hello stalls past claim deadline -> not_delivered (stays pending), zero sends.
+        let (state_a, sends_a, elapsed_a) = run_case(true, Duration::from_millis(120));
+        assert_eq!(state_a, "pending");
+        assert_eq!(sends_a, 0);
+        assert!(
+            elapsed_a < Duration::from_secs(2),
+            "elapsed_a={elapsed_a:?}"
+        );
+
+        // Case B: hello succeeds, terminal.send stalls past claim deadline -> uncertain (<2s, not 10s).
+        let (state_b, sends_b, elapsed_b) = run_case(false, Duration::from_millis(250));
+        assert_eq!(state_b, "uncertain");
+        assert_eq!(sends_b, 1);
+        assert!(
+            elapsed_b < Duration::from_secs(2),
+            "elapsed_b={elapsed_b:?}"
+        );
+    }
+
+    /// Round-3 Blocker 3 regression: a TUI connect timeout / saturated backlog
+    /// failure before writing any `agent.prompt` bytes keeps the notification
+    /// `pending` (retryable) instead of permanently marking it `uncertain`.
+    #[cfg(unix)]
+    #[test]
+    fn pre_write_connect_timeout_keeps_tui_notification_pending() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener as StdUnixListener;
+
+        let socket = temp_socket();
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = lock_split_test_registry(store, None, Some(HerdrClient::new(&socket)));
+
+        let mut task = excerpt_test_task("dispatch:prompt:r3-prewrite-pending");
+        task.lifecycle = PromptTaskLifecycle::Completed;
+        task.terminal_status = Some("done".to_owned());
+        task.terminal_at_ms = Some(1);
+        task.parent_target = Some("w1:p0".to_owned());
+        task.notification_state = "pending".to_owned();
+        registry.save_task(&task, None).unwrap();
+
+        let (second_probe_seen_tx, second_probe_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (second_probe_release_tx, second_probe_release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server_socket = socket.clone();
+        let server = thread::spawn(move || {
+            let mut probe2_stream = None;
+            let mut probe2_id = Value::Null;
+            for probe_idx in 1..=2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "agent.get");
+                if probe_idx == 1 {
+                    let _ = write_fake_reply(
+                        &mut stream,
+                        &json!({"id": request["id"], "result": {"agent": {
+                            "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                        .to_string(),
+                    );
+                } else {
+                    probe2_id = request["id"].clone();
+                    probe2_stream = Some(stream);
+                    let _ = second_probe_seen_tx.send(());
+                    let _ = second_probe_release_rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+
+            // Replace the listening socket with a saturated `listen(fd, 1)`
+            // backlog BEFORE replying to probe 2 on the already-accepted stream.
+            drop(listener);
+            let _ = std::fs::remove_file(&server_socket);
+
+            let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(raw >= 0);
+            let listener_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            let bytes = server_socket.as_os_str().as_bytes();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    addr.sun_path.as_mut_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+            let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                addr.sun_len = addr_len as u8;
+            }
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        listener_fd.as_raw_fd(),
+                        (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(listener_fd.as_raw_fd(), 1) }, 0);
+
+            let mut held = Vec::new();
+            for _ in 0..32 {
+                match crate::runtime_adapter::connect_unix_stream_with_timeout(
+                    &server_socket,
+                    Duration::from_millis(15),
+                ) {
+                    Ok(stream) => held.push(stream),
+                    Err(_) => break,
+                }
+            }
+            assert!(!held.is_empty());
+
+            let mut stream2 = probe2_stream.unwrap();
+            let _ = write_fake_reply(
+                &mut stream2,
+                &json!({"id": probe2_id, "result": {"agent": {
+                    "pane_id": "w1:p0", "agent_status": "idle", "state_change_seq": 9}}})
+                .to_string(),
+            );
+            drop(stream2);
+
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let raw_listener = StdUnixListener::from(listener_fd);
+            raw_listener.set_nonblocking(true).unwrap();
+            while let Ok((mut stream, _)) = raw_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                assert!(
+                    !buf.contains("r3-prewrite-pending"),
+                    "pre-write connect failure must not transmit prompt payload: {buf:?}"
+                );
+            }
+        });
+
+        let notify_registry = registry.clone();
+        let notify_task = task.clone();
+        let notifier = thread::spawn(move || notify_registry.maybe_notify_parent(&notify_task));
+
+        second_probe_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notifier reached second probe");
+
+        registry.set_notification_claim_deadline_for_test(
+            &task.task_id,
+            std::time::Instant::now() + Duration::from_millis(200),
+        );
+        second_probe_release_tx.send(()).unwrap();
+        notifier.join().unwrap();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(stored.notification_state, "pending");
+        assert!(stored.notification_error.is_some());
     }
 }
