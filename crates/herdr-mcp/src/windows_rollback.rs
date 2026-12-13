@@ -67,23 +67,26 @@ pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(crate) fn verify_generation_binary_against_ledger(
-    config_dir: &Path,
+pub(crate) fn is_activated_generation_record(
+    record: &crate::state_store::RuntimeGenerationRecord,
+) -> bool {
+    matches!(record.state.as_str(), "active" | "previous" | "rolled_back")
+        && record.activated_at.is_some()
+}
+
+fn verify_generation_binary_for_record(
     generations_dir: &Path,
     generation_id: &str,
     role: &str,
+    record: &crate::state_store::RuntimeGenerationRecord,
 ) -> Result<(PathBuf, String), String> {
-    if !valid_windows_generation_id(generation_id) {
-        return Err(format!("invalid Windows {role} generation id"));
+    if !is_activated_generation_record(record) {
+        return Err(format!(
+            "Windows {role} generation {generation_id} has never been activated in generation ledger (state={})",
+            record.state
+        ));
     }
-    let expected_sha =
-        crate::state_store::read_runtime_generation_sha256_readonly(config_dir, generation_id)?
-            .ok_or_else(|| {
-                format!(
-                    "Windows {role} generation {generation_id} is missing from generation ledger"
-                )
-            })?;
-    if !valid_sha256_hex(&expected_sha) {
+    if !valid_sha256_hex(&record.sha256) {
         return Err(format!(
             "Windows {role} generation {generation_id} has invalid SHA-256 in generation ledger"
         ));
@@ -101,13 +104,249 @@ pub(crate) fn verify_generation_binary_against_ledger(
         ));
     }
     let actual_sha = file_sha256(&binary)?;
-    if actual_sha != expected_sha {
+    if actual_sha != record.sha256 {
         return Err(format!(
             "Windows {role} binary {} failed SHA-256 verification against generation ledger",
             binary.display()
         ));
     }
-    Ok((binary, expected_sha))
+    Ok((binary, record.sha256.clone()))
+}
+
+pub(crate) fn verify_generation_binary_against_ledger(
+    config_dir: &Path,
+    generations_dir: &Path,
+    generation_id: &str,
+    role: &str,
+) -> Result<(PathBuf, String), String> {
+    if !valid_windows_generation_id(generation_id) {
+        return Err(format!("invalid Windows {role} generation id"));
+    }
+    let record = crate::state_store::read_runtime_generation_readonly(config_dir, generation_id)?
+        .ok_or_else(|| {
+        format!("Windows {role} generation {generation_id} is missing from generation ledger")
+    })?;
+    verify_generation_binary_for_record(generations_dir, generation_id, role, &record)
+}
+
+fn verify_pre_ledger_generation(
+    generations_dir: &Path,
+    current_binary: &Path,
+    prev: &str,
+) -> Result<(PathBuf, String), String> {
+    let prev_bin = generations_dir.join(prev).join("herdr-mcp.exe");
+    let prev_sha = file_sha256(&prev_bin)?;
+    if prev != format!("rust-{}", &prev_sha[..16]) {
+        return Err(format!(
+            "Windows previous generation {prev} is missing from generation ledger"
+        ));
+    }
+    let active_sha = file_sha256(current_binary).map_err(|error| {
+        format!(
+            "cannot adopt Windows previous generation {prev}: active binary {} is missing or unreadable ({error})",
+            current_binary.display()
+        )
+    })?;
+    if active_sha != prev_sha {
+        return Err(format!(
+            "Windows active binary does not match previous generation {prev}"
+        ));
+    }
+    Ok((prev_bin, prev_sha))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_single_host_install_ledger(
+    config_dir: &Path,
+    generations_dir: &Path,
+    current_binary: &Path,
+    generation_id: &str,
+    generation_binary: &Path,
+    sha: &str,
+    previous_generation: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<String>, String> {
+    let mut store = crate::state_store::StateStore::open_in_dir(config_dir, "state")?;
+    if let Some(existing) = store.runtime_generation(generation_id)?
+        && existing.sha256 != sha
+    {
+        return Err(format!(
+            "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
+        ));
+    }
+    let previous_generation_sha = if let Some(prev) = previous_generation {
+        if !valid_windows_generation_id(prev) {
+            return Err("invalid Windows previous generation id".to_owned());
+        }
+        if let Some(existing_prev) = store.runtime_generation(prev)? {
+            if !is_activated_generation_record(&existing_prev) {
+                return Err(format!(
+                    "Windows previous generation {prev} has never been activated in generation ledger (state={})",
+                    existing_prev.state
+                ));
+            }
+            if !valid_sha256_hex(&existing_prev.sha256) {
+                return Err(format!(
+                    "Windows previous generation {prev} has invalid SHA-256 in generation ledger"
+                ));
+            }
+            Some(existing_prev.sha256)
+        } else {
+            if store.active_runtime_generation()?.is_some() {
+                return Err(format!(
+                    "Windows previous generation {prev} is missing from generation ledger"
+                ));
+            }
+            let (prev_bin, prev_sha) =
+                verify_pre_ledger_generation(generations_dir, current_binary, prev)?;
+            store.stage_runtime_generation(
+                prev,
+                &prev_bin.to_string_lossy(),
+                &prev_sha,
+                "windows-adopt",
+                now_ms,
+            )?;
+            store.activate_runtime_generation(prev, now_ms)?;
+            Some(prev_sha)
+        }
+    } else {
+        None
+    };
+    store.stage_runtime_generation(
+        generation_id,
+        &generation_binary.to_string_lossy(),
+        sha,
+        "service-install",
+        now_ms,
+    )?;
+    Ok(previous_generation_sha)
+}
+
+pub(crate) fn verify_split_migration_previous_generation(
+    config_dir: &Path,
+    generations_dir: &Path,
+    current_binary: &Path,
+    generation_id: &str,
+    sha: &str,
+    previous_generation: &str,
+) -> Result<String, String> {
+    if !valid_windows_generation_id(previous_generation) {
+        return Err("invalid Windows previous generation id".to_owned());
+    }
+    if let Some(existing) =
+        crate::state_store::read_runtime_generation_readonly(config_dir, generation_id)?
+        && existing.sha256 != sha
+    {
+        return Err(format!(
+            "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
+        ));
+    }
+    if let Some(record) =
+        crate::state_store::read_runtime_generation_readonly(config_dir, previous_generation)?
+    {
+        let (_, verified_sha) = verify_generation_binary_for_record(
+            generations_dir,
+            previous_generation,
+            "previous",
+            &record,
+        )?;
+        Ok(verified_sha)
+    } else {
+        let (_, prev_sha) =
+            verify_pre_ledger_generation(generations_dir, current_binary, previous_generation)?;
+        Ok(prev_sha)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_split_migration_ledger_for_cutover(
+    config_dir: &Path,
+    generations_dir: &Path,
+    generation_id: &str,
+    generation_binary: &Path,
+    sha: &str,
+    previous_generation: Option<&str>,
+    previous_generation_sha: Option<&str>,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut store = crate::state_store::StateStore::open_in_dir(config_dir, "state")?;
+    if let Some(existing) = store.runtime_generation(generation_id)?
+        && existing.sha256 != sha
+    {
+        return Err(format!(
+            "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
+        ));
+    }
+    if let (Some(prev), Some(prev_sha)) = (previous_generation, previous_generation_sha)
+        && store.runtime_generation(prev)?.is_none()
+    {
+        let prev_bin = generations_dir.join(prev).join("herdr-mcp.exe");
+        store.stage_runtime_generation(
+            prev,
+            &prev_bin.to_string_lossy(),
+            prev_sha,
+            "windows-adopt",
+            now_ms,
+        )?;
+        store.activate_runtime_generation(prev, now_ms)?;
+    }
+    store.stage_runtime_generation(
+        generation_id,
+        &generation_binary.to_string_lossy(),
+        sha,
+        "service-install",
+        now_ms,
+    )?;
+    store.activate_runtime_generation(generation_id, now_ms)
+}
+
+pub(crate) fn sync_ledger_active_generation_for_restore_split(
+    config_dir: &Path,
+    target_generation: &str,
+    target_binary: &Path,
+    target_sha: &str,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut store = crate::state_store::StateStore::open_in_dir(config_dir, "state")?;
+    if let Some(existing) = store.runtime_generation(target_generation)? {
+        if existing.sha256 != target_sha {
+            return Err(format!(
+                "Windows split restore target {target_generation} failed SHA-256 verification against generation ledger"
+            ));
+        }
+    } else {
+        store.stage_runtime_generation(
+            target_generation,
+            &target_binary.to_string_lossy(),
+            target_sha,
+            "windows-restore-split",
+            now_ms,
+        )?;
+    }
+    store.activate_runtime_generation(target_generation, now_ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowsLinkRecoveryPlan {
+    pub(crate) reconcile_link: bool,
+    pub(crate) verify_link_ready: bool,
+}
+
+pub(crate) fn host_link_configured_for_config(
+    config: &crate::config::Config,
+    env_map: &std::collections::HashMap<String, String>,
+) -> bool {
+    crate::link::run::host_edge_config_present(config, env_map)
+}
+
+pub(crate) fn plan_link_recovery(
+    previous_link_enabled: bool,
+    effective_host_link_configured: bool,
+) -> WindowsLinkRecoveryPlan {
+    WindowsLinkRecoveryPlan {
+        reconcile_link: previous_link_enabled || effective_host_link_configured,
+        verify_link_ready: effective_host_link_configured,
+    }
 }
 
 pub(crate) fn rollback_generation_after_install(
@@ -1156,6 +1395,480 @@ mod tests {
         assert_eq!(fs::read(&create_nested).unwrap(), b"created");
         assert!(!remove_me.exists());
         assert!(!already_absent.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_windows_rollback_and_availability_reject_never_activated_staged_candidate() {
+        let fx = LedgerFixture::new("reject-staged-candidate");
+        let staged_bytes = b"failed-install-staged-exe".to_vec();
+        let staged_sha = sha256_bytes(&staged_bytes);
+        let staged_gen = format!("rust-{}", &staged_sha[..16]);
+        let staged_bin = fx.generations_dir.join(&staged_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(staged_bin.parent().unwrap()).unwrap();
+        fs::write(&staged_bin, &staged_bytes).unwrap();
+
+        let store = StateStore::open_in_dir(&fx.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &staged_gen,
+                &staged_bin.to_string_lossy(),
+                &staged_sha,
+                "service-install",
+                30,
+            )
+            .unwrap();
+        drop(store);
+
+        write_rollback_record(&fx.rollback_path, &sample_record(&staged_gen)).unwrap();
+        assert!(!generation_rollback_available(
+            &fx.config_dir,
+            &fx.rollback_path,
+            Some(&fx.curr_gen),
+            &fx.generations_dir,
+            false,
+        ));
+
+        let err = plan_windows_rollback(
+            &fx.config_dir,
+            Some(sample_record(&staged_gen)),
+            Some(&fx.curr_gen),
+            &fx.generations_dir,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("never been activated"), "{err}");
+
+        let curr_record = sample_record(&fx.curr_gen);
+        let mut ops = MockRollbackOps::new(&fx.config_dir, curr_record);
+        let tx_err = execute_rollback_transaction(
+            &fx.config_dir,
+            &fx.rollback_path,
+            Some(&fx.curr_gen),
+            &fx.generations_dir,
+            false,
+            false,
+            &mut ops,
+        )
+        .unwrap_err();
+        assert!(tx_err.contains("never been activated"), "{tx_err}");
+        assert_eq!(ops.captured, 0);
+        assert!(ops.applied.is_empty());
+    }
+
+    #[test]
+    fn prepare_single_host_install_ledger_adoption_requires_verified_active_exe_and_marks_activated()
+     {
+        let root = unique_dir("adopt-pre-ledger");
+        let config_dir = root.join("config");
+        let runtime_dir = config_dir.join("runtime");
+        let generations_dir = runtime_dir.join("generations");
+        let current_dir = runtime_dir.join("current");
+        fs::create_dir_all(&generations_dir).unwrap();
+        fs::create_dir_all(&current_dir).unwrap();
+
+        let prev_bytes = b"pre-ledger-prev-exe".to_vec();
+        let prev_sha = sha256_bytes(&prev_bytes);
+        let prev_gen = format!("rust-{}", &prev_sha[..16]);
+        let prev_bin = generations_dir.join(&prev_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(prev_bin.parent().unwrap()).unwrap();
+        fs::write(&prev_bin, &prev_bytes).unwrap();
+
+        let new_bytes = b"new-install-exe".to_vec();
+        let new_sha = sha256_bytes(&new_bytes);
+        let new_gen = format!("rust-{}", &new_sha[..16]);
+        let new_bin = generations_dir.join(&new_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(new_bin.parent().unwrap()).unwrap();
+        fs::write(&new_bin, &new_bytes).unwrap();
+
+        let current_bin = current_dir.join("herdr-mcp.exe");
+
+        // Missing runtime/current binary must refuse adoption and not register prev.
+        let missing_err = prepare_single_host_install_ledger(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_bin,
+            &new_sha,
+            Some(&prev_gen),
+            100,
+        )
+        .unwrap_err();
+        assert!(
+            missing_err.contains("missing or unreadable"),
+            "{missing_err}"
+        );
+        assert!(
+            crate::state_store::read_runtime_generation_readonly(&config_dir, &prev_gen)
+                .unwrap()
+                .is_none()
+        );
+
+        // Mismatched runtime/current binary must refuse adoption and not register prev.
+        fs::write(&current_bin, b"wrong-active-exe").unwrap();
+        let mismatch_err = prepare_single_host_install_ledger(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_bin,
+            &new_sha,
+            Some(&prev_gen),
+            101,
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err.contains("does not match previous generation"),
+            "{mismatch_err}"
+        );
+        assert!(
+            crate::state_store::read_runtime_generation_readonly(&config_dir, &prev_gen)
+                .unwrap()
+                .is_none()
+        );
+
+        // Matching active binary adopts prev as activated and stages new_gen.
+        fs::write(&current_bin, &prev_bytes).unwrap();
+        let adopted_sha = prepare_single_host_install_ledger(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_bin,
+            &new_sha,
+            Some(&prev_gen),
+            102,
+        )
+        .unwrap();
+        assert_eq!(adopted_sha.as_deref(), Some(prev_sha.as_str()));
+
+        let mut store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+        let prev_record = store.runtime_generation(&prev_gen).unwrap().unwrap();
+        assert_eq!(prev_record.state, "active");
+        assert_eq!(prev_record.activated_at, Some(102));
+        assert_eq!(
+            store.runtime_generation(&new_gen).unwrap().unwrap().state,
+            "staged"
+        );
+
+        // Activating new_gen demotes prev to "previous" with activated_at preserved.
+        store.activate_runtime_generation(&new_gen, 103).unwrap();
+        drop(store);
+        let plan = plan_windows_rollback(
+            &config_dir,
+            Some(sample_record(&prev_gen)),
+            Some(&new_gen),
+            &generations_dir,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.target_sha256, prev_sha);
+
+        // Unregistered prev is rejected when ledger already has an active generation.
+        let rogue_bytes = b"rogue-unregistered-exe".to_vec();
+        let rogue_sha = sha256_bytes(&rogue_bytes);
+        let rogue_gen = format!("rust-{}", &rogue_sha[..16]);
+        let rogue_bin = generations_dir.join(&rogue_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(rogue_bin.parent().unwrap()).unwrap();
+        fs::write(&rogue_bin, &rogue_bytes).unwrap();
+        fs::write(&current_bin, &rogue_bytes).unwrap();
+        let active_err = prepare_single_host_install_ledger(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_bin,
+            &new_sha,
+            Some(&rogue_gen),
+            104,
+        )
+        .unwrap_err();
+        assert!(
+            active_err.contains("missing from generation ledger"),
+            "{active_err}"
+        );
+
+        // Existing staged-but-never-activated previous generation is also rejected.
+        let staged_only_bytes = b"staged-only-exe".to_vec();
+        let staged_only_sha = sha256_bytes(&staged_only_bytes);
+        let staged_only_gen = format!("rust-{}", &staged_only_sha[..16]);
+        let staged_only_bin = generations_dir.join(&staged_only_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(staged_only_bin.parent().unwrap()).unwrap();
+        fs::write(&staged_only_bin, &staged_only_bytes).unwrap();
+        let store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &staged_only_gen,
+                &staged_only_bin.to_string_lossy(),
+                &staged_only_sha,
+                "service-install",
+                105,
+            )
+            .unwrap();
+        drop(store);
+        let staged_err = prepare_single_host_install_ledger(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_bin,
+            &new_sha,
+            Some(&staged_only_gen),
+            106,
+        )
+        .unwrap_err();
+        assert!(staged_err.contains("never been activated"), "{staged_err}");
+
+        // Reinstalling the same pre-ledger generation on a clean ledger adopts and activates it.
+        let same_root = unique_dir("adopt-reinstall-same");
+        let same_config = same_root.join("config");
+        let same_gens = same_config.join("runtime").join("generations");
+        let same_curr_dir = same_config.join("runtime").join("current");
+        fs::create_dir_all(same_gens.join(&prev_gen)).unwrap();
+        fs::create_dir_all(&same_curr_dir).unwrap();
+        let same_prev_bin = same_gens.join(&prev_gen).join("herdr-mcp.exe");
+        let same_curr_bin = same_curr_dir.join("herdr-mcp.exe");
+        fs::write(&same_prev_bin, &prev_bytes).unwrap();
+        fs::write(&same_curr_bin, &prev_bytes).unwrap();
+        let same_sha = prepare_single_host_install_ledger(
+            &same_config,
+            &same_gens,
+            &same_curr_bin,
+            &prev_gen,
+            &same_prev_bin,
+            &prev_sha,
+            Some(&prev_gen),
+            200,
+        )
+        .unwrap();
+        assert_eq!(same_sha.as_deref(), Some(prev_sha.as_str()));
+        let same_rec =
+            crate::state_store::read_runtime_generation_readonly(&same_config, &prev_gen)
+                .unwrap()
+                .unwrap();
+        assert!(is_activated_generation_record(&same_rec));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&same_root);
+    }
+
+    #[test]
+    fn link_recovery_plan_follows_effective_host_edge_config_even_when_previous_link_disabled() {
+        assert_eq!(
+            plan_link_recovery(false, false),
+            WindowsLinkRecoveryPlan {
+                reconcile_link: false,
+                verify_link_ready: false,
+            }
+        );
+        assert_eq!(
+            plan_link_recovery(true, false),
+            WindowsLinkRecoveryPlan {
+                reconcile_link: true,
+                verify_link_ready: false,
+            }
+        );
+        assert_eq!(
+            plan_link_recovery(false, true),
+            WindowsLinkRecoveryPlan {
+                reconcile_link: true,
+                verify_link_ready: true,
+            }
+        );
+        assert_eq!(
+            plan_link_recovery(true, true),
+            WindowsLinkRecoveryPlan {
+                reconcile_link: true,
+                verify_link_ready: true,
+            }
+        );
+
+        let empty_env = std::collections::HashMap::new();
+        let instance = crate::instance::InstanceId::default_instance();
+        let base_cfg = crate::config::Config::missing_file_default_for_instance(&instance);
+        assert!(!host_link_configured_for_config(&base_cfg, &empty_env));
+
+        let mut with_device = base_cfg.clone();
+        with_device.edge_device_id = Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned());
+        assert!(host_link_configured_for_config(&with_device, &empty_env));
+
+        let mut with_origin = base_cfg.clone();
+        with_origin.edge_public_origin = Some("https://edge.example".to_owned());
+        assert!(host_link_configured_for_config(&with_origin, &empty_env));
+
+        let mut with_upstream = base_cfg.clone();
+        with_upstream.edge_link_upstream_origin = Some("https://upstream.example".to_owned());
+        assert!(host_link_configured_for_config(&with_upstream, &empty_env));
+
+        let mut edge_env = std::collections::HashMap::new();
+        edge_env.insert(
+            "HERDR_EDGE_URL".to_owned(),
+            "https://edge.example".to_owned(),
+        );
+        assert!(host_link_configured_for_config(&base_cfg, &edge_env));
+    }
+
+    #[test]
+    fn verify_split_migration_previous_generation_rejects_unverified_without_creating_state_db() {
+        let root = unique_dir("split-preflight");
+        let config_dir = root.join("config");
+        let runtime_dir = config_dir.join("runtime");
+        let generations_dir = runtime_dir.join("generations");
+        let current_dir = runtime_dir.join("current");
+        fs::create_dir_all(&generations_dir).unwrap();
+        fs::create_dir_all(&current_dir).unwrap();
+
+        let prev_bytes = b"split-prev-exe".to_vec();
+        let prev_sha = sha256_bytes(&prev_bytes);
+        let prev_gen = format!("rust-{}", &prev_sha[..16]);
+        let prev_bin = generations_dir.join(&prev_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(prev_bin.parent().unwrap()).unwrap();
+        fs::write(&prev_bin, &prev_bytes).unwrap();
+
+        let new_bytes = b"split-new-exe".to_vec();
+        let new_sha = sha256_bytes(&new_bytes);
+        let new_gen = format!("rust-{}", &new_sha[..16]);
+
+        let current_bin = current_dir.join("herdr-mcp.exe");
+        // Missing current_binary fails without creating state.db.
+        let err = verify_split_migration_previous_generation(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_sha,
+            &prev_gen,
+        )
+        .unwrap_err();
+        assert!(err.contains("missing or unreadable"), "{err}");
+        assert!(!config_dir.join("state.db").exists());
+
+        // Mismatched current_binary fails without creating state.db.
+        fs::write(&current_bin, b"corrupted").unwrap();
+        let err = verify_split_migration_previous_generation(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_sha,
+            &prev_gen,
+        )
+        .unwrap_err();
+        assert!(err.contains("does not match previous generation"), "{err}");
+        assert!(!config_dir.join("state.db").exists());
+
+        // Matching pre-ledger host passes without creating state.db.
+        fs::write(&current_bin, &prev_bytes).unwrap();
+        let verified_sha = verify_split_migration_previous_generation(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_sha,
+            &prev_gen,
+        )
+        .unwrap();
+        assert_eq!(verified_sha, prev_sha);
+        assert!(!config_dir.join("state.db").exists());
+
+        // Staged-only ledger entry for previous_generation must be rejected.
+        let store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &prev_gen,
+                &prev_bin.to_string_lossy(),
+                &prev_sha,
+                "service-install",
+                50,
+            )
+            .unwrap();
+        drop(store);
+        let err = verify_split_migration_previous_generation(
+            &config_dir,
+            &generations_dir,
+            &current_bin,
+            &new_gen,
+            &new_sha,
+            &prev_gen,
+        )
+        .unwrap_err();
+        assert!(err.contains("never been activated"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_split_migration_ledger_and_restore_split_keep_active_generation_consistent() {
+        let root = unique_dir("split-ledger-sync");
+        let config_dir = root.join("config");
+        let generations_dir = config_dir.join("runtime").join("generations");
+        fs::create_dir_all(&generations_dir).unwrap();
+
+        let prev_bytes = b"split-prev-sync".to_vec();
+        let prev_sha = sha256_bytes(&prev_bytes);
+        let prev_gen = format!("rust-{}", &prev_sha[..16]);
+        let prev_bin = generations_dir.join(&prev_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(prev_bin.parent().unwrap()).unwrap();
+        fs::write(&prev_bin, &prev_bytes).unwrap();
+
+        let new_bytes = b"split-new-sync".to_vec();
+        let new_sha = sha256_bytes(&new_bytes);
+        let new_gen = format!("rust-{}", &new_sha[..16]);
+        let new_bin = generations_dir.join(&new_gen).join("herdr-mcp.exe");
+        fs::create_dir_all(new_bin.parent().unwrap()).unwrap();
+        fs::write(&new_bin, &new_bytes).unwrap();
+
+        sync_split_migration_ledger_for_cutover(
+            &config_dir,
+            &generations_dir,
+            &new_gen,
+            &new_bin,
+            &new_sha,
+            Some(&prev_gen),
+            Some(&prev_sha),
+            100,
+        )
+        .unwrap();
+
+        let store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            new_gen
+        );
+        let prev_rec = store.runtime_generation(&prev_gen).unwrap().unwrap();
+        assert_eq!(prev_rec.state, "previous");
+        assert!(is_activated_generation_record(&prev_rec));
+        drop(store);
+
+        sync_ledger_active_generation_for_restore_split(
+            &config_dir,
+            &prev_gen,
+            &prev_bin,
+            &prev_sha,
+            200,
+        )
+        .unwrap();
+        let store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            prev_gen
+        );
+        assert_eq!(
+            store.runtime_generation(&new_gen).unwrap().unwrap().state,
+            "previous"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

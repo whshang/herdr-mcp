@@ -9762,10 +9762,10 @@ pub(crate) fn read_runtime_generation_in(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn read_runtime_generation_sha256_readonly(
+pub(crate) fn read_runtime_generation_readonly(
     config_dir: &Path,
     generation_id: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<RuntimeGenerationRecord>, String> {
     reject_symlink(config_dir, "state dir")?;
     let state_db_path = config_dir.join("state.db");
     match std::fs::symlink_metadata(&state_db_path) {
@@ -9790,7 +9790,7 @@ pub(crate) fn read_runtime_generation_sha256_readonly(
             .map_err(|error| format!("cannot open state.db read-only: {error}"))?;
     conn.busy_timeout(std::time::Duration::from_secs(2))
         .map_err(|error| format!("cannot configure state.db read-only timeout: {error}"))?;
-    read_runtime_generation_in(&conn, generation_id).map(|record| record.map(|entry| entry.sha256))
+    read_runtime_generation_in(&conn, generation_id)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -11965,6 +11965,54 @@ mod tests {
                 .unwrap(),
             Some(512)
         );
+    }
+
+    #[test]
+    fn read_runtime_generation_readonly_returns_state_and_timestamps_without_creating_db() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            read_runtime_generation_readonly(&dir, "rust-a")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !dir.join("state.db").exists(),
+            "read-only query must not create missing state.db"
+        );
+
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("rust-a", "/runtime/a", "sha-a", "install", 10)
+            .unwrap();
+        store
+            .stage_runtime_generation("rust-b", "/runtime/b", "sha-b", "install", 20)
+            .unwrap();
+        let staged_b = read_runtime_generation_readonly(&dir, "rust-b")
+            .unwrap()
+            .expect("staged generation should be readable");
+        assert_eq!(staged_b.state, "staged");
+        assert_eq!(staged_b.activated_at, None);
+        assert_eq!(staged_b.sha256, "sha-b");
+
+        store.activate_runtime_generation("rust-a", 30).unwrap();
+        let active_a = read_runtime_generation_readonly(&dir, "rust-a")
+            .unwrap()
+            .expect("active generation should be readable");
+        assert_eq!(active_a.state, "active");
+        assert_eq!(active_a.activated_at, Some(30));
+        assert_eq!(active_a.deactivated_at, None);
+
+        store.activate_runtime_generation("rust-b", 40).unwrap();
+        let previous_a = read_runtime_generation_readonly(&dir, "rust-a")
+            .unwrap()
+            .expect("demoted generation should be readable");
+        assert_eq!(previous_a.state, "previous");
+        assert_eq!(previous_a.activated_at, Some(30));
+        assert_eq!(previous_a.deactivated_at, Some(40));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

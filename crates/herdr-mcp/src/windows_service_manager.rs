@@ -11,9 +11,12 @@ use crate::tcc_auth::unix_now_ms;
 use crate::windows_rollback::{
     StagedRollbackRecord, WINDOWS_ROLLBACK_FILE, WINDOWS_ROLLBACK_SCHEMA, WindowsRollbackOps,
     WindowsRollbackRecord, execute_rollback_transaction, file_sha256,
-    generation_rollback_available, restore_artifact_bytes, rollback_generation_after_install,
-    valid_sha256_hex, valid_windows_generation_id as valid_generation_id,
-    verify_generation_binary_against_ledger,
+    generation_rollback_available, host_link_configured_for_config, is_activated_generation_record,
+    plan_link_recovery, prepare_single_host_install_ledger, restore_artifact_bytes,
+    rollback_generation_after_install, sync_ledger_active_generation_for_restore_split,
+    sync_split_migration_ledger_for_cutover, valid_sha256_hex,
+    valid_windows_generation_id as valid_generation_id, verify_generation_binary_against_ledger,
+    verify_split_migration_previous_generation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -278,7 +281,7 @@ impl WindowsLifecycleBoundary for RealWindowsBoundary {
     }
 
     fn link_required(&self, paths: &WindowsPaths) -> Result<bool, String> {
-        enrolled_device_id(paths).map(|device| device.is_some())
+        host_link_configured(paths)
     }
 
     fn health_link_status(&mut self, port: u16) -> Result<LinkHealthObservation, String> {
@@ -498,6 +501,14 @@ fn enrolled_device_id(paths: &WindowsPaths) -> Result<Option<String>, String> {
     Ok(config.edge_device_id)
 }
 
+fn host_link_configured(paths: &WindowsPaths) -> Result<bool, String> {
+    let instance = paths.instance_id()?;
+    let (config, _) =
+        Config::read_only_for_instance(&paths.config_dir.join("config.json"), &instance)?;
+    let env_map: std::collections::HashMap<String, String> = env::vars().collect();
+    Ok(host_link_configured_for_config(&config, &env_map))
+}
+
 pub fn prepare_candidate_environment(port: u16) -> Result<(), String> {
     if env::var_os("HERDR_MCP_TOKEN").is_some() {
         return Ok(());
@@ -670,87 +681,14 @@ fn install() -> Result<(), String> {
         ));
     }
     let previous_link_enabled = link_enabled(&paths)?;
-    let migration = legacy_migration_with_lease(
+    let (migration, previous_generation_sha) = prepare_install_with_lease(
         &paths,
         &lease,
         &generation_id,
+        &generation_binary,
+        &sha,
         previous_generation.as_deref(),
     )?;
-    let previous_generation_sha = if migration.is_none() {
-        let store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-        if let Some(existing) = store.runtime_generation(&generation_id)?
-            && existing.sha256 != sha
-        {
-            return Err(format!(
-                "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
-            ));
-        }
-        let now_ms = unix_now_ms_i64();
-        store.stage_runtime_generation(
-            &generation_id,
-            &generation_binary.to_string_lossy(),
-            &sha,
-            "service-install",
-            now_ms,
-        )?;
-        if let Some(prev) = previous_generation.as_deref() {
-            if let Some(existing_prev) = store.runtime_generation(prev)? {
-                if !valid_sha256_hex(&existing_prev.sha256) {
-                    return Err(format!(
-                        "Windows previous generation {prev} has invalid SHA-256 in generation ledger"
-                    ));
-                }
-                Some(existing_prev.sha256)
-            } else {
-                // Adopt a pre-ledger Windows generation only when its binary matches `rust-<sha[..16]>`.
-                let prev_bin = paths.generations_dir.join(prev).join("herdr-mcp.exe");
-                let prev_sha = file_sha256(&prev_bin)?;
-                if prev != format!("rust-{}", &prev_sha[..16]) {
-                    return Err(format!(
-                        "Windows previous generation {prev} is missing from generation ledger"
-                    ));
-                }
-                if paths.current_binary.exists() && file_sha256(&paths.current_binary)? != prev_sha
-                {
-                    return Err(format!(
-                        "Windows active binary does not match previous generation {prev}"
-                    ));
-                }
-                store.stage_runtime_generation(
-                    prev,
-                    &prev_bin.to_string_lossy(),
-                    &prev_sha,
-                    "windows-adopt",
-                    now_ms,
-                )?;
-                Some(prev_sha)
-            }
-        } else {
-            None
-        }
-    } else if let Some(prev) = previous_generation.as_deref() {
-        if let Some(ledger_sha) =
-            crate::state_store::read_runtime_generation_sha256_readonly(&paths.config_dir, prev)?
-        {
-            if !valid_sha256_hex(&ledger_sha) {
-                return Err(format!(
-                    "Windows previous generation {prev} has invalid SHA-256 in generation ledger"
-                ));
-            }
-            Some(ledger_sha)
-        } else {
-            let prev_bin = paths.generations_dir.join(prev).join("herdr-mcp.exe");
-            let prev_sha = file_sha256(&prev_bin)?;
-            if prev != format!("rust-{}", &prev_sha[..16]) {
-                return Err(format!(
-                    "Windows previous generation {prev} is missing from generation ledger"
-                ));
-            }
-            Some(prev_sha)
-        }
-    } else {
-        None
-    };
 
     let ctx = InstallContext {
         lease,
@@ -783,16 +721,93 @@ fn install() -> Result<(), String> {
     }))
 }
 
+#[allow(clippy::type_complexity)]
+fn prepare_install_with_lease(
+    paths: &WindowsPaths,
+    lease: &ServiceMutationLease,
+    generation_id: &str,
+    generation_binary: &Path,
+    sha: &str,
+    previous_generation: Option<&str>,
+) -> Result<
+    (
+        Option<(
+            WindowsMigrationSnapshot,
+            migration_journal::PersistedMigrationJournal,
+        )>,
+        Option<String>,
+    ),
+    String,
+> {
+    if let Some(prev) = previous_generation {
+        let runtime = read_snapshot_file(&paths.legacy_runtime_process())?;
+        let link = read_snapshot_file(&paths.legacy_link_process())?;
+        if runtime.is_some() || link.is_some() {
+            let prev_sha = verify_split_migration_previous_generation(
+                &paths.config_dir,
+                &paths.generations_dir,
+                &paths.current_binary,
+                generation_id,
+                sha,
+                prev,
+            )?;
+            let migration = legacy_migration_with_lease(paths, lease, generation_id, Some(prev))?;
+            return Ok((migration, Some(prev_sha)));
+        }
+    }
+    let prev_sha = prepare_single_host_install_ledger(
+        &paths.config_dir,
+        &paths.generations_dir,
+        &paths.current_binary,
+        generation_id,
+        generation_binary,
+        sha,
+        previous_generation,
+        unix_now_ms_i64(),
+    )?;
+    Ok((None, prev_sha))
+}
+
+fn abort_uncommitted_migration_journal(
+    config_dir: &Path,
+    lease: &ServiceMutationLease,
+    migration_id: &str,
+    detail: String,
+) -> Result<(), String> {
+    executor::begin_pre_commit_abort(
+        config_dir,
+        lease,
+        migration_id,
+        detail.clone(),
+        unix_now_ms(),
+    )?;
+    executor::complete_pre_commit_abort(config_dir, lease, migration_id, detail, unix_now_ms())?;
+    Ok(())
+}
+
 fn install_cutover_with(
     ctx: InstallContext<'_>,
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
     let paths = ctx.paths;
     if file_sha256(ctx.generation_binary)? != ctx.sha {
-        return Err(format!(
+        let error = format!(
             "Windows target generation {} failed SHA-256 verification",
             ctx.generation_id
-        ));
+        );
+        if let Some((_, journal)) = &ctx.migration
+            && let Err(abort_error) = abort_uncommitted_migration_journal(
+                &paths.config_dir,
+                &ctx.lease,
+                &journal.journal.migration_id,
+                error.clone(),
+            )
+        {
+            return Err(format!(
+                "{error}; additionally failed to abort migration journal: {abort_error}"
+            ));
+        }
+        return Err(error);
     }
 
     let mut staged_rollback = None;
@@ -838,6 +853,7 @@ fn install_cutover_with(
         )?;
     }
 
+    let mut ledger_activated_for_cutover = false;
     let activation = (|| -> Result<(), String> {
         if let Some((_, journal)) = &ctx.migration {
             let captured_link_pid = read_process_record(&paths.legacy_link_process(), LINK_KIND)?
@@ -887,6 +903,20 @@ fn install_cutover_with(
                 unix_now_ms(),
             )?;
             verify_post_cutover_with(paths, boundary)?;
+            sync_split_migration_ledger_for_cutover(
+                &paths.config_dir,
+                &paths.generations_dir,
+                ctx.generation_id,
+                ctx.generation_binary,
+                ctx.sha,
+                ctx.previous_generation,
+                ctx.previous_generation_sha,
+                unix_now_ms_i64(),
+            )?;
+            ledger_activated_for_cutover = true;
+            remove_process_record(&paths.legacy_runtime_process())?;
+            remove_process_record(&paths.legacy_link_process())?;
+            remove_process_record(&paths.rollback_record())?;
             executor::complete_step(
                 &paths.config_dir,
                 &ctx.lease,
@@ -923,16 +953,17 @@ fn install_cutover_with(
                     "pre-commit activation failed".to_owned(),
                     unix_now_ms(),
                 );
-                restore_legacy_topology(&ctx, snapshot, boundary).and_then(|()| {
-                    executor::complete_pre_commit_abort(
-                        &paths.config_dir,
-                        &ctx.lease,
-                        &journal.journal.migration_id,
-                        "legacy Windows topology restored".to_owned(),
-                        unix_now_ms(),
-                    )
-                    .map(|_| ())
-                })
+                restore_legacy_topology(&ctx, snapshot, boundary, ledger_activated_for_cutover)
+                    .and_then(|()| {
+                        executor::complete_pre_commit_abort(
+                            &paths.config_dir,
+                            &ctx.lease,
+                            &journal.journal.migration_id,
+                            "legacy Windows topology restored".to_owned(),
+                            unix_now_ms(),
+                        )
+                        .map(|_| ())
+                    })
             }
         } else {
             restore_single_host_topology(&ctx, boundary)
@@ -947,20 +978,6 @@ fn install_cutover_with(
         };
     }
 
-    if ctx.migration.is_some() {
-        let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
-        store.stage_runtime_generation(
-            ctx.generation_id,
-            &ctx.generation_binary.to_string_lossy(),
-            ctx.sha,
-            "service-install",
-            unix_now_ms_i64(),
-        )?;
-        store.activate_runtime_generation(ctx.generation_id, unix_now_ms_i64())?;
-        remove_process_record(&paths.legacy_runtime_process())?;
-        remove_process_record(&paths.legacy_link_process())?;
-        remove_process_record(&paths.rollback_record())?;
-    }
     Ok(())
 }
 
@@ -1016,6 +1033,7 @@ fn restore_legacy_topology(
     ctx: &InstallContext<'_>,
     snapshot: &WindowsMigrationSnapshot,
     boundary: &mut dyn WindowsLifecycleBoundary,
+    ledger_activated_for_cutover: bool,
 ) -> Result<(), String> {
     let paths = ctx.paths;
     boundary
@@ -1024,6 +1042,9 @@ fn restore_legacy_topology(
     remove_process_record(&paths.host_process).ok();
     restore_generation(paths, ctx.previous_generation, ctx.previous_generation_sha)?;
     restore_windows_migration(paths, snapshot)?;
+    if ledger_activated_for_cutover && let Some(prev) = ctx.previous_generation {
+        activate_ledger_generation(&paths.config_dir, prev)?;
+    }
     let expected_run = autostart_command(paths)?;
     boundary.restore_run_value(
         &paths.run_value_name,
@@ -1125,6 +1146,11 @@ fn restore_single_host_state(
     set_link_enabled(paths, target.previous_link_enabled)?;
     if let Some(expected_gen) = target.previous_generation {
         start_runtime_with(paths, boundary)?;
+        let link_plan =
+            plan_link_recovery(target.previous_link_enabled, boundary.link_required(paths)?);
+        if link_plan.reconcile_link {
+            boundary.reconcile_link(paths)?;
+        }
         let active_record =
             read_process_record(&paths.host_process, HOST_KIND)?.ok_or_else(|| {
                 "restored Windows single-host process record is missing after startup".to_owned()
@@ -1135,11 +1161,8 @@ fn restore_single_host_state(
                 active_record.generation
             ));
         }
-        if target.previous_link_enabled {
-            boundary.reconcile_link(paths)?;
-            if boundary.link_required(paths)? {
-                verify_post_cutover_with(paths, boundary)?;
-            }
+        if link_plan.verify_link_ready {
+            verify_post_cutover_with(paths, boundary)?;
         }
     } else {
         remove_process_record(&paths.host_process)?;
@@ -1269,57 +1292,81 @@ fn legacy_migration_with_lease(
         runtime_status: read_snapshot_file(&paths.runtime_status_path())?,
         enrolled_device: enrolled_device_id(paths)?,
     };
+    let encoded_backup = encode_backup_snapshot(&snapshot)?;
     let journal = executor::open_windows(
         lease,
         target_generation,
         previous_generation.to_owned(),
         HostOwnerMode::SeparateWindowsOwners,
     )?;
-    let backup_digest = write_backup_snapshot(
-        &migration_journal::windows_backup_path(&paths.config_dir, &journal.journal.migration_id),
-        &snapshot,
-    )?;
-    for (step, detail) in [
-        (MigrationStepKind::Inventory, backup_digest),
-        (
-            MigrationStepKind::StageGeneration,
-            "not_applicable_on_windows".to_owned(),
-        ),
-        (
-            MigrationStepKind::StageHostService,
-            "not_applicable_on_windows".to_owned(),
-        ),
-        (
-            MigrationStepKind::VerifyTccAuthorization,
-            "not_applicable_on_windows".to_owned(),
-        ),
-    ] {
-        executor::begin_step(
+    let init_result = (|| -> Result<(), String> {
+        let backup_digest = write_backup_snapshot_bytes(
+            &migration_journal::windows_backup_path(
+                &paths.config_dir,
+                &journal.journal.migration_id,
+            ),
+            &encoded_backup,
+        )?;
+        for (step, detail) in [
+            (MigrationStepKind::Inventory, backup_digest),
+            (
+                MigrationStepKind::StageGeneration,
+                "not_applicable_on_windows".to_owned(),
+            ),
+            (
+                MigrationStepKind::StageHostService,
+                "not_applicable_on_windows".to_owned(),
+            ),
+            (
+                MigrationStepKind::VerifyTccAuthorization,
+                "not_applicable_on_windows".to_owned(),
+            ),
+        ] {
+            executor::begin_step(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                step,
+                None,
+                unix_now_ms(),
+            )?;
+            executor::complete_step(
+                &paths.config_dir,
+                lease,
+                &journal.journal.migration_id,
+                step,
+                Some(detail),
+                unix_now_ms(),
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = init_result {
+        if let Err(abort_error) = abort_uncommitted_migration_journal(
             &paths.config_dir,
             lease,
             &journal.journal.migration_id,
-            step,
-            None,
-            unix_now_ms(),
-        )?;
-        executor::complete_step(
-            &paths.config_dir,
-            lease,
-            &journal.journal.migration_id,
-            step,
-            Some(detail),
-            unix_now_ms(),
-        )?;
+            format!("legacy Windows migration preparation failed: {error}"),
+        ) {
+            return Err(format!(
+                "{error}; additionally failed to abort migration journal: {abort_error}"
+            ));
+        }
+        return Err(error);
     }
     Ok(Some((snapshot, journal)))
 }
 
-fn write_backup_snapshot(
-    path: &Path,
-    snapshot: &WindowsMigrationSnapshot,
-) -> Result<String, String> {
+fn encode_backup_snapshot(snapshot: &WindowsMigrationSnapshot) -> Result<Vec<u8>, String> {
     let bytes = serde_json::to_vec_pretty(snapshot)
         .map_err(|error| format!("cannot encode Windows migration backup: {error}"))?;
+    if bytes.len() as u64 > MAX_WINDOWS_BACKUP_BYTES {
+        return Err("Windows migration backup exceeds the recovery size limit".to_owned());
+    }
+    Ok(bytes)
+}
+
+fn write_backup_snapshot_bytes(path: &Path, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 > MAX_WINDOWS_BACKUP_BYTES {
         return Err("Windows migration backup exceeds the recovery size limit".to_owned());
     }
@@ -1329,7 +1376,7 @@ fn write_backup_snapshot(
     }
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
     let _ = fs::remove_file(&temp);
-    fs::write(&temp, &bytes)
+    fs::write(&temp, bytes)
         .map_err(|error| format!("cannot stage Windows migration backup: {error}"))?;
     if path.exists() {
         fs::remove_file(path)
@@ -1339,7 +1386,7 @@ fn write_backup_snapshot(
         let _ = fs::remove_file(&temp);
         format!("cannot persist Windows migration backup: {error}")
     })?;
-    Ok(format!("sha256:{:x}", Sha256::digest(&bytes)))
+    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
 }
 
 fn read_backup_snapshot(
@@ -1511,23 +1558,33 @@ fn restore_split_with(
         .join(&target_generation)
         .join("herdr-mcp.exe");
     let target_sha = file_sha256(&target_binary)?;
-    if let Some(ledger_sha) = crate::state_store::read_runtime_generation_sha256_readonly(
-        &paths.config_dir,
-        &target_generation,
-    )? && ledger_sha != target_sha
+    if let Some(ledger_record) =
+        crate::state_store::read_runtime_generation_readonly(&paths.config_dir, &target_generation)?
     {
+        if !is_activated_generation_record(&ledger_record) {
+            return Err(format!(
+                "Windows split restore target {target_generation} has never been activated in generation ledger (state={})",
+                ledger_record.state
+            ));
+        }
+        if ledger_record.sha256 != target_sha {
+            return Err(format!(
+                "Windows split restore target {target_generation} failed SHA-256 verification against generation ledger"
+            ));
+        }
+    } else if target_generation != format!("rust-{}", &target_sha[..16]) {
         return Err(format!(
-            "Windows split restore target {target_generation} failed SHA-256 verification against generation ledger"
+            "Windows split restore target {target_generation} is missing from generation ledger"
         ));
     }
 
     let current_gen = current_generation(paths)
         .ok_or_else(|| "Windows runtime/current generation marker is missing".to_owned())?;
-    let current_sha = match crate::state_store::read_runtime_generation_sha256_readonly(
+    let current_sha = match crate::state_store::read_runtime_generation_readonly(
         &paths.config_dir,
         &current_gen,
     )? {
-        Some(sha) => sha,
+        Some(record) => record.sha256,
         None => file_sha256(
             &paths
                 .generations_dir
@@ -1535,6 +1592,7 @@ fn restore_split_with(
                 .join("herdr-mcp.exe"),
         )?,
     };
+    let previous_rollback_record = read_snapshot_file(&paths.rollback_record())?;
     let current_snapshot = WindowsMigrationSnapshot {
         current_generation: read_snapshot_file(&paths.current_generation)?,
         runtime_record: None,
@@ -1585,6 +1643,8 @@ fn restore_split_with(
         unix_now_ms(),
     )?;
 
+    let mut ledger_synced_for_reverse = false;
+    let mut rollback_record_removed = false;
     let reverse_result = (|| -> Result<(), String> {
         boundary.stop_managed_process(&paths.host_process, HOST_KIND)?;
         remove_process_record(&paths.host_process)?;
@@ -1627,6 +1687,16 @@ fn restore_split_with(
         {
             return Err("restored legacy Windows Link process is not active".into());
         }
+        sync_ledger_active_generation_for_restore_split(
+            &paths.config_dir,
+            &target_generation,
+            &target_binary,
+            &target_sha,
+            unix_now_ms_i64(),
+        )?;
+        ledger_synced_for_reverse = true;
+        remove_process_record(&paths.rollback_record())?;
+        rollback_record_removed = true;
         executor::complete_step(
             &paths.config_dir,
             &lease,
@@ -1662,6 +1732,21 @@ fn restore_split_with(
             remove_process_record(&paths.legacy_runtime_process()).ok();
             restore_generation(paths, Some(&current_gen), Some(&current_sha))
                 .and_then(|()| restore_windows_migration(paths, &current_snapshot))
+                .and_then(|()| {
+                    if rollback_record_removed {
+                        restore_artifact_bytes([(
+                            paths.rollback_record().as_path(),
+                            &previous_rollback_record,
+                        )])?;
+                    }
+                    Ok(())
+                })
+                .and_then(|()| {
+                    if ledger_synced_for_reverse {
+                        activate_ledger_generation(&paths.config_dir, &current_gen)?;
+                    }
+                    Ok(())
+                })
                 .and_then(|()| start_runtime_with(paths, boundary))
                 .and_then(|()| {
                     executor::complete_pre_commit_abort(
@@ -1683,8 +1768,6 @@ fn restore_split_with(
             )),
         };
     }
-
-    remove_process_record(&paths.rollback_record())?;
 
     Ok(json!({
         "ok": true,
@@ -3016,6 +3099,7 @@ mod tests {
         fail_stage_rollback_record: Option<String>,
         fail_commit_rollback_record: Option<String>,
         config_dir: Option<PathBuf>,
+        edge_url_env: Option<String>,
         legacy_supports_host: bool,
         run_value: Option<String>,
     }
@@ -3041,6 +3125,7 @@ mod tests {
                 fail_stage_rollback_record: None,
                 fail_commit_rollback_record: None,
                 config_dir: None,
+                edge_url_env: None,
                 legacy_supports_host: false,
                 run_value: None,
             }
@@ -3160,7 +3245,14 @@ mod tests {
         }
 
         fn link_required(&self, paths: &WindowsPaths) -> Result<bool, String> {
-            enrolled_device_id(paths).map(|device| device.is_some())
+            let instance = paths.instance_id()?;
+            let (config, _) =
+                Config::read_only_for_instance(&paths.config_dir.join("config.json"), &instance)?;
+            let mut env_map = std::collections::HashMap::new();
+            if let Some(url) = &self.edge_url_env {
+                env_map.insert("HERDR_EDGE_URL".to_owned(), url.clone());
+            }
+            Ok(host_link_configured_for_config(&config, &env_map))
         }
 
         fn health_link_status(&mut self, _port: u16) -> Result<LinkHealthObservation, String> {
@@ -4420,5 +4512,378 @@ mod tests {
         );
         assert!(err.contains("Link did not become ready"), "{err}");
         assert!(!err.contains("was restored"), "{err}");
+    }
+
+    #[test]
+    fn public_rollback_rejects_failed_staged_candidate_and_real_legacy_adoption_requires_active_exe()
+     {
+        let fx = MigrationFixture::new("real-adopt-staged");
+        fs::remove_file(fx.paths.config_dir.join("state.db")).unwrap();
+
+        let lease = ServiceMutationLease::acquire(&fx.paths.config_dir).unwrap();
+        // Missing runtime/current binary must refuse pre-ledger adoption without registering legacy_gen.
+        fs::remove_file(&fx.paths.current_binary).unwrap();
+        let err = prepare_install_with_lease(
+            &fx.paths,
+            &lease,
+            &fx.new_gen,
+            &fx.new_bin,
+            &fx.new_sha,
+            Some(&fx.legacy_gen),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing or unreadable"), "{err}");
+        assert!(
+            crate::state_store::read_runtime_generation_readonly(
+                &fx.paths.config_dir,
+                &fx.legacy_gen
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Restoring active exe allows real pre-ledger adoption and install.
+        fs::write(&fx.paths.current_binary, &fx.legacy_bytes).unwrap();
+        let (migration, prev_sha) = prepare_install_with_lease(
+            &fx.paths,
+            &lease,
+            &fx.new_gen,
+            &fx.new_bin,
+            &fx.new_sha,
+            Some(&fx.legacy_gen),
+        )
+        .unwrap();
+        assert!(migration.is_none());
+        assert_eq!(prev_sha.as_deref(), Some(fx.legacy_sha.as_str()));
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        boundary.seed_active(
+            &fx.paths.host_process,
+            &ManagedProcessRecord {
+                schema_version: PROCESS_RECORD_SCHEMA,
+                kind: HOST_KIND.to_owned(),
+                pid: 12_000,
+                creation_time_100ns: 5_555,
+                generation: fx.legacy_gen.clone(),
+            },
+        );
+        let ctx = InstallContext {
+            lease,
+            paths: &fx.paths,
+            generation_binary: &fx.new_bin,
+            generation_id: &fx.new_gen,
+            sha: &fx.new_sha,
+            previous_generation: Some(&fx.legacy_gen),
+            previous_generation_sha: prev_sha.as_deref(),
+            previous_startup_shortcut: true,
+            previous_legacy_run: false,
+            previous_link_enabled: false,
+            migration: None,
+        };
+        install_cutover_with(ctx, &mut boundary).unwrap();
+
+        // Stage a failed 3rd generation without activating it, tamper rollback record to target it.
+        let bad_bytes = b"failed-candidate-exe".to_vec();
+        let bad_sha = format!("{:x}", Sha256::digest(&bad_bytes));
+        let bad_gen = format!("rust-{}", &bad_sha[..16]);
+        let bad_bin = fx
+            .paths
+            .generations_dir
+            .join(&bad_gen)
+            .join("herdr-mcp.exe");
+        fs::create_dir_all(bad_bin.parent().unwrap()).unwrap();
+        fs::write(&bad_bin, &bad_bytes).unwrap();
+        let store = StateStore::open_in_dir(&fx.paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &bad_gen,
+                &bad_bin.to_string_lossy(),
+                &bad_sha,
+                "service-install",
+                999,
+            )
+            .unwrap();
+        drop(store);
+
+        let saved_record = fs::read(fx.paths.rollback_record()).unwrap();
+        let tampered_record = WindowsRollbackRecord {
+            schema_version: WINDOWS_ROLLBACK_SCHEMA,
+            previous_generation: bad_gen,
+            previous_startup_shortcut: true,
+            previous_legacy_run: false,
+            previous_link_enabled: false,
+        };
+        crate::windows_rollback::write_rollback_record(
+            &fx.paths.rollback_record(),
+            &tampered_record,
+        )
+        .unwrap();
+        boundary.stops.clear();
+        boundary.spawns.clear();
+        assert!(!is_generation_rollback_available(&fx.paths));
+        let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(err.contains("never been activated"), "{err}");
+        assert!(boundary.stops.is_empty());
+        assert!(boundary.spawns.is_empty());
+
+        // Restoring original rollback record allows rolling back to adopted legacy_gen.
+        fs::write(fx.paths.rollback_record(), saved_record).unwrap();
+        let result = rollback_with(&fx.paths, &mut boundary).unwrap();
+        assert_eq!(result["restored_generation"], fx.legacy_gen);
+    }
+
+    #[test]
+    fn recovery_and_rollback_reconcile_and_verify_link_when_edge_configured_despite_previous_link_disabled()
+     {
+        let fx = MigrationFixture::new("link-recovery-edge-cfg");
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+        set_link_enabled(&fx.paths, false).unwrap();
+        fs::write(
+            fx.paths.runtime_control_path(),
+            format!("{{\"desired_active\":\"{}\"}}\n", fx.legacy_gen),
+        )
+        .unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.legacy_supports_host = true;
+        install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap();
+
+        // Simulate stale control file before rollback even though previous_link_enabled was false.
+        fs::write(
+            fx.paths.runtime_control_path(),
+            format!("{{\"desired_active\":\"{}\"}}\n", fx.new_gen),
+        )
+        .unwrap();
+        let result = rollback_with(&fx.paths, &mut boundary).unwrap();
+        assert_eq!(result["restored_generation"], fx.legacy_gen);
+        let control: Value =
+            serde_json::from_slice(&fs::read(fx.paths.runtime_control_path()).unwrap()).unwrap();
+        assert_eq!(control["desired_active"], fx.legacy_gen);
+
+        // If Link fails during recovery even with previous_link_enabled=false, recovery must fail honestly.
+        let fx_degraded = MigrationFixture::new("link-recovery-edge-degraded");
+        fs::write(
+            fx_degraded.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+        set_link_enabled(&fx_degraded.paths, false).unwrap();
+        let mut degraded_boundary = FakeWindowsBoundary::new(
+            &fx_degraded.legacy_gen,
+            &fx_degraded.new_gen,
+            &fx_degraded.legacy_bytes,
+            &fx_degraded.new_bytes,
+        );
+        degraded_boundary.legacy_supports_host = true;
+        install_cutover_with(fx_degraded.install_ctx(None), &mut degraded_boundary).unwrap();
+
+        degraded_boundary.fail_link_ready =
+            Some("degraded link with previous_link_enabled=false".to_owned());
+        let err = rollback_with(&fx_degraded.paths, &mut degraded_boundary).unwrap_err();
+        assert!(
+            err.contains("failed to restore previous active generation"),
+            "{err}"
+        );
+        assert!(err.contains("Link did not become ready"), "{err}");
+    }
+
+    #[test]
+    fn legacy_migration_preflight_verification_failure_leaves_no_journal_and_allows_retry() {
+        let fx = MigrationFixture::new("preflight-no-journal");
+        fs::remove_file(fx.paths.config_dir.join("state.db")).unwrap();
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        fx.seed_legacy_processes(&mut boundary);
+
+        // Corrupt runtime/current exe before preflight: verification must fail BEFORE opening journal.
+        fs::write(&fx.paths.current_binary, b"corrupted-active-exe").unwrap();
+        let lease = ServiceMutationLease::acquire(&fx.paths.config_dir).unwrap();
+        let err = prepare_install_with_lease(
+            &fx.paths,
+            &lease,
+            &fx.new_gen,
+            &fx.new_bin,
+            &fx.new_sha,
+            Some(&fx.legacy_gen),
+        )
+        .unwrap_err();
+        assert!(err.contains("does not match previous generation"), "{err}");
+        assert!(migration_journal::has_no_migration_journal(
+            &fx.paths.config_dir
+        ));
+        assert!(!fx.paths.config_dir.join("state.db").exists());
+
+        // Fixing runtime/current exe allows immediate retry without manual journal cleanup.
+        fs::write(&fx.paths.current_binary, &fx.legacy_bytes).unwrap();
+        let (migration, prev_sha) = prepare_install_with_lease(
+            &fx.paths,
+            &lease,
+            &fx.new_gen,
+            &fx.new_bin,
+            &fx.new_sha,
+            Some(&fx.legacy_gen),
+        )
+        .unwrap();
+        assert!(migration.is_some());
+        let ctx = InstallContext {
+            lease,
+            paths: &fx.paths,
+            generation_binary: &fx.new_bin,
+            generation_id: &fx.new_gen,
+            sha: &fx.new_sha,
+            previous_generation: Some(&fx.legacy_gen),
+            previous_generation_sha: prev_sha.as_deref(),
+            previous_startup_shortcut: true,
+            previous_legacy_run: false,
+            previous_link_enabled: false,
+            migration,
+        };
+        install_cutover_with(ctx, &mut boundary).unwrap();
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::AlreadyCommitted
+        );
+    }
+
+    #[test]
+    fn split_migration_syncs_ledger_before_commit_and_restore_split_syncs_active_generation() {
+        // 1. Pre-commit ledger write failure aborts migration instead of failing post-commit.
+        let fx_abort = MigrationFixture::new("split-precommit-ledger-fail");
+        fs::remove_file(fx_abort.paths.config_dir.join("state.db")).unwrap();
+        let mut abort_boundary = FakeWindowsBoundary::new(
+            &fx_abort.legacy_gen,
+            &fx_abort.new_gen,
+            &fx_abort.legacy_bytes,
+            &fx_abort.new_bytes,
+        );
+        fx_abort.seed_legacy_processes(&mut abort_boundary);
+        let lease = ServiceMutationLease::acquire(&fx_abort.paths.config_dir).unwrap();
+        let (migration, prev_sha) = prepare_install_with_lease(
+            &fx_abort.paths,
+            &lease,
+            &fx_abort.new_gen,
+            &fx_abort.new_bin,
+            &fx_abort.new_sha,
+            Some(&fx_abort.legacy_gen),
+        )
+        .unwrap();
+        // Inject a conflicting ledger entry for new_gen after preflight so ledger sync fails pre-commit.
+        let store = StateStore::open_in_dir(&fx_abort.paths.config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &fx_abort.new_gen,
+                &fx_abort.new_bin.to_string_lossy(),
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "tampered",
+                50,
+            )
+            .unwrap();
+        drop(store);
+        let err = install_cutover_with(
+            InstallContext {
+                lease,
+                paths: &fx_abort.paths,
+                generation_binary: &fx_abort.new_bin,
+                generation_id: &fx_abort.new_gen,
+                sha: &fx_abort.new_sha,
+                previous_generation: Some(&fx_abort.legacy_gen),
+                previous_generation_sha: prev_sha.as_deref(),
+                previous_startup_shortcut: true,
+                previous_legacy_run: false,
+                previous_link_enabled: false,
+                migration,
+            },
+            &mut abort_boundary,
+        )
+        .unwrap_err();
+        assert!(err.contains("ledger SHA-256 mismatch"), "{err}");
+        assert!(err.contains("restored"), "{err}");
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fx_abort.paths.config_dir).outcome,
+            migration_journal::ResumeOutcome::RolledBack
+        );
+
+        // 2. Clean pre-ledger split cutover adopts legacy_gen, activates new_gen, and restore_split syncs back.
+        let fx = MigrationFixture::new("split-ledger-roundtrip");
+        fs::remove_file(fx.paths.config_dir.join("state.db")).unwrap();
+        set_link_enabled(&fx.paths, true).unwrap();
+        fs::write(
+            fx.paths.config_dir.join("config.json"),
+            b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n",
+        )
+        .unwrap();
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.config_dir = Some(fx.paths.config_dir.clone());
+        fx.seed_legacy_processes(&mut boundary);
+        let lease = ServiceMutationLease::acquire(&fx.paths.config_dir).unwrap();
+        let (migration, prev_sha) = prepare_install_with_lease(
+            &fx.paths,
+            &lease,
+            &fx.new_gen,
+            &fx.new_bin,
+            &fx.new_sha,
+            Some(&fx.legacy_gen),
+        )
+        .unwrap();
+        install_cutover_with(
+            InstallContext {
+                lease,
+                paths: &fx.paths,
+                generation_binary: &fx.new_bin,
+                generation_id: &fx.new_gen,
+                sha: &fx.new_sha,
+                previous_generation: Some(&fx.legacy_gen),
+                previous_generation_sha: prev_sha.as_deref(),
+                previous_startup_shortcut: true,
+                previous_legacy_run: false,
+                previous_link_enabled: true,
+                migration,
+            },
+            &mut boundary,
+        )
+        .unwrap();
+
+        let store = StateStore::open_in_dir(&fx.paths.config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            fx.new_gen
+        );
+        let prev_rec = store.runtime_generation(&fx.legacy_gen).unwrap().unwrap();
+        assert_eq!(prev_rec.state, "previous");
+        assert!(is_activated_generation_record(&prev_rec));
+        drop(store);
+
+        thread::sleep(Duration::from_millis(2));
+        restore_split_with(&fx.paths, &mut boundary).unwrap();
+        let store = StateStore::open_in_dir(&fx.paths.config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            fx.legacy_gen
+        );
+        assert_eq!(
+            store
+                .runtime_generation(&fx.new_gen)
+                .unwrap()
+                .unwrap()
+                .state,
+            "previous"
+        );
     }
 }
