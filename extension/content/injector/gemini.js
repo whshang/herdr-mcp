@@ -7,6 +7,7 @@ const GEMINI_ADAPTER_CAPABILITIES = Object.freeze({
 });
 const GEMINI_ADAPTER_POLICY = Object.freeze({
   experimentalStorageFlag: "experimentalGeminiEnabled",
+  accountScopedUrl: true,
   operationalHud: false,
   submitAckTimeoutMs: 4000,
   jsonBridge: false,
@@ -26,15 +27,15 @@ const GEMINI_COMPOSER_SELECTORS = Object.freeze([
 ]);
 const GEMINI_STOP_TESTID_RE = /^(?:stop|stop-button|chat-input-stop|chat-stop|chat-stop-button|composer-stop|composer-stop-button|stop-generation|stop-generation-button|stop-response|stop-response-button|stop-streaming|stop-streaming-button)$/i;
 const GEMINI_STOP_LABEL_RE = /^(?:stop|stop response|stop generating|stop streaming|stop output|stop reply|stop answer|interrupt|interrupt response|停止|停止回应|停止响应|停止回答|停止生成|停止输出|停止回复|停止流式|停止流式传输|停止回應|停止響應|停止產生|停止輸出|停止回覆|中断|中断回应|中断响应|中断回答|中断生成|中斷|中斷回應|中斷產生|中止|中止回应|中止生成|生成を停止|回答を停止|応答を停止|出力を停止)$/i;
-const GEMINI_NON_GENERATION_STOP_LABEL_RE = /\b(?:dictate|mic|microphone|audio|listen|read|speak|speaking|tts|voice|share|sharing)\b|语音|語音|麦克风|麥克風|朗读|朗讀|音频|音頻|音声|マイク|読み上げ/i;
-const GEMINI_NON_SEND_LABEL_RE = /\b(?:stop|dictate|mic|microphone|voice)\b|停止|中断|中斷|中止|语音|語音|麦克风|麥克風|音声|マイク/i;
+const GEMINI_NON_GENERATION_STOP_LABEL_RE = /\b(?:dictate|mic|microphone|audio|listen|listening|read|speak|speaking|tts|voice|share|sharing|feedback)\b|语音|語音|麦克风|麥克風|朗读|朗讀|音频|音頻|音声|マイク|読み上げ|反馈|反饋|フィードバック/i;
+const GEMINI_NON_SEND_LABEL_RE = /\b(?:stop|dictate|mic|microphone|voice|audio|tts|listen|listening|feedback|report|share|sharing)\b|停止|中断|中斷|中止|语音|語音|麦克风|麥克風|音声|マイク|音频|音頻|朗读|朗讀|反馈|反饋|フィードバック/i;
 const GEMINI_EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
 const GEMINI_DISPLAY_EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}$/;
 const GEMINI_EMAIL_EXTRACT_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const GEMINI_USER_INDEX_RE = /^(?:0|[1-9][0-9]?)$/;
-const GEMINI_NON_ANSWER_ANCESTORS = "model-thoughts, thinking-overlay, spark-thinking-steps, remy-goal-status-footer, message-actions";
-const GEMINI_NON_ANSWER_STRIP_SELECTOR = ".cdk-visually-hidden, .screen-reader-model-response-label, .code-block-decoration, .header-formatted, model-thoughts, thinking-overlay, spark-thinking-steps, remy-goal-status-footer, message-actions";
-const GEMINI_NON_ANSWER_MARKERS = "model-thoughts, thinking-overlay, spark-thinking-steps, remy-goal-status-footer, message-actions, .screen-reader-model-response-label, .response-container-header-processing-state";
+const GEMINI_NON_ANSWER_ANCESTORS = 'model-thoughts, thinking-overlay, spark-thinking-steps, remy-goal-status-footer, message-actions, [role="status"]';
+const GEMINI_NON_ANSWER_STRIP_SELECTOR = '.cdk-visually-hidden, .screen-reader-model-response-label, .code-block-decoration, .header-formatted, model-thoughts, thinking-overlay, spark-thinking-steps, remy-goal-status-footer, message-actions, [role="status"]';
+const GEMINI_NON_ANSWER_MARKERS = 'model-thoughts, thinking-overlay, spark-thinking-steps, remy-goal-status-footer, message-actions, .screen-reader-model-response-label, .response-container-header-processing-state, [role="status"]';
 
 // Whitespace-canonical FNV-1a 32-bit digest so DOM settlement stays synchronous
 // and resilient when turn wrapper IDs or DOM ordinals shift across reloads.
@@ -110,9 +111,27 @@ class GeminiAdapter extends BaseAdapter {
 
   getComposerScope() {
     const input = this.getInputEl();
-    return input?.closest?.("input-area-v2, .input-area-container, fieldset, form")
-      || input?.parentElement?.parentElement
-      || null;
+    if (input) {
+      return input.closest?.("input-area-v2, .input-area-container, fieldset, form")
+        || input.parentElement?.parentElement
+        || null;
+    }
+    return document.querySelector?.("input-area-v2, .input-area-container") || null;
+  }
+
+  isWithinComposerScope(element) {
+    if (!element) return false;
+    const composerScope = this.getComposerScope();
+    if (!composerScope) return false;
+    if (typeof composerScope.contains === "function") {
+      return composerScope.contains(element);
+    }
+    let cursor = element;
+    while (cursor) {
+      if (cursor === composerScope) return true;
+      cursor = cursor.parentElement;
+    }
+    return false;
   }
 
   getInputEl() {
@@ -140,7 +159,7 @@ class GeminiAdapter extends BaseAdapter {
       return true;
     }
     if (this.hasClassToken(element, "stop")) return true;
-    if (element.querySelector?.('mat-icon[fonticon="mic"], mat-icon[fonticon="stop"], .stop-icon')) {
+    if (element.querySelector?.('mat-icon[fonticon="mic"], mat-icon[fonticon="stop"], mat-icon[fonticon="volume_up"], mat-icon[fonticon="volume_off"], .stop-icon')) {
       return true;
     }
     const meta = [
@@ -148,14 +167,40 @@ class GeminiAdapter extends BaseAdapter {
       element.getAttribute?.("title"),
       element.getAttribute?.("data-test-id"),
       element.getAttribute?.("data-testid"),
+      element.innerText,
+      element.textContent,
     ]
-      .map((value) => String(value || "").trim())
+      .map((value) => this.normalizeWhitespace(value))
       .filter(Boolean)
       .join(" ");
     return Boolean(meta && GEMINI_NON_SEND_LABEL_RE.test(meta));
   }
 
+  isSendButton(element) {
+    if (!element || !this.elementVisible(element) || !this.isWithinComposerScope(element)) return false;
+    if (this.isNonSendControl(element)) return false;
+    if (this.hasClassToken(element, "send-button") || Boolean(element.closest?.(".send-button"))) return true;
+    const testId = String(
+      element.getAttribute?.("data-test-id") || element.getAttribute?.("data-testid") || "",
+    ).trim();
+    if (/^(?:send-button|chat-input-send|composer-send|chat-submit)$/i.test(testId)) return true;
+    if (element.querySelector?.('mat-icon[fonticon="send"]')) return true;
+    const labels = [
+      element.getAttribute?.("aria-label"),
+      element.getAttribute?.("title"),
+      element.innerText,
+      element.textContent,
+    ];
+    for (const raw of labels) {
+      const normalized = this.normalizeWhitespace(raw);
+      if (normalized && /\b(?:send|submit)\b|发送|傳送|發送|提交|送信/i.test(normalized)) return true;
+    }
+    return false;
+  }
+
   getSendButtonCandidates() {
+    const composerScope = this.getComposerScope();
+    if (!composerScope || typeof composerScope.querySelectorAll !== "function") return [];
     const selectors = [
       "button.send-button",
       ".send-button button",
@@ -169,24 +214,15 @@ class GeminiAdapter extends BaseAdapter {
       'button[aria-label*="發送"]',
       'button[aria-label*="提交"]',
       'button[aria-label*="送信"]',
+      'button, [role="button"]',
     ];
     const seen = new Set();
     const output = [];
     for (const selector of selectors) {
-      for (const element of document.querySelectorAll(selector)) {
-        if (seen.has(element) || !this.elementVisible(element) || this.isNonSendControl(element)) continue;
+      for (const element of composerScope.querySelectorAll(selector)) {
+        if (seen.has(element) || !this.isSendButton(element)) continue;
         seen.add(element);
         output.push(element);
-      }
-    }
-    const composerScope = this.getComposerScope();
-    if (composerScope && typeof composerScope.querySelectorAll === "function") {
-      for (const element of composerScope.querySelectorAll('button, [role="button"]')) {
-        if (seen.has(element) || !this.elementVisible(element) || this.isNonSendControl(element)) continue;
-        if (element.querySelector?.('mat-icon[fonticon="send"]')) {
-          seen.add(element);
-          output.push(element);
-        }
       }
     }
     return output;
@@ -197,23 +233,30 @@ class GeminiAdapter extends BaseAdapter {
   }
 
   isExplicitStopElement(element) {
-    if (!element || !this.elementVisible(element)) return false;
+    if (!element || !this.elementVisible(element) || !this.isWithinComposerScope(element)) return false;
     if (element.closest?.("model-response, message-actions, tts-control, speech-dictation-mic-button")) {
       return false;
     }
+    const meta = [
+      element.getAttribute?.("aria-label"),
+      element.getAttribute?.("title"),
+      element.getAttribute?.("data-test-id"),
+      element.getAttribute?.("data-testid"),
+      element.innerText,
+      element.textContent,
+    ]
+      .map((value) => this.normalizeWhitespace(value))
+      .filter(Boolean)
+      .join(" ");
+    if (meta && GEMINI_NON_GENERATION_STOP_LABEL_RE.test(meta)) return false;
+    if (element.querySelector?.('mat-icon[fonticon="mic"], mat-icon[fonticon="volume_up"], mat-icon[fonticon="volume_off"]')) {
+      return false;
+    }
+
     const testId = String(
       element.getAttribute?.("data-test-id") || element.getAttribute?.("data-testid") || "",
     ).trim();
     if (testId && GEMINI_STOP_TESTID_RE.test(testId)) return true;
-
-    const ariaAndTitle = [
-      element.getAttribute?.("aria-label"),
-      element.getAttribute?.("title"),
-    ]
-      .map((value) => String(value || "").trim())
-      .filter(Boolean)
-      .join(" ");
-    if (ariaAndTitle && GEMINI_NON_GENERATION_STOP_LABEL_RE.test(ariaAndTitle)) return false;
 
     if (this.hasClassToken(element, "send-button") && this.hasClassToken(element, "stop")) {
       return true;
@@ -234,6 +277,8 @@ class GeminiAdapter extends BaseAdapter {
   }
 
   getStopButtonCandidates() {
+    const composerScope = this.getComposerScope();
+    if (!composerScope || typeof composerScope.querySelectorAll !== "function") return [];
     const selectors = [
       "button.send-button.stop",
       ".send-button button.stop",
@@ -262,19 +307,12 @@ class GeminiAdapter extends BaseAdapter {
       'button[title*="中断"]',
       'button[title*="中斷"]',
       'button[title*="中止"]',
+      'button, [role="button"]',
     ];
     const seen = new Set();
     const output = [];
     for (const selector of selectors) {
-      for (const element of document.querySelectorAll(selector)) {
-        if (seen.has(element) || !this.isExplicitStopElement(element)) continue;
-        seen.add(element);
-        output.push(element);
-      }
-    }
-    const composerScope = this.getComposerScope();
-    if (composerScope && typeof composerScope.querySelectorAll === "function") {
-      for (const element of composerScope.querySelectorAll('button, [role="button"]')) {
+      for (const element of composerScope.querySelectorAll(selector)) {
         if (seen.has(element) || !this.isExplicitStopElement(element)) continue;
         seen.add(element);
         output.push(element);
@@ -337,7 +375,7 @@ class GeminiAdapter extends BaseAdapter {
   }
 
   extractAssistantText(element) {
-    if (!element) return "";
+    if (!element || !this.elementVisible(element)) return "";
     const answerSelectors = [
       "message-content .markdown.markdown-main-panel",
       "model-response-content message-content",
@@ -347,15 +385,9 @@ class GeminiAdapter extends BaseAdapter {
     ];
     let answerEl = null;
     for (const selector of answerSelectors) {
-      let candidates = [];
-      if (typeof element.querySelectorAll === "function") {
-        candidates = [...element.querySelectorAll(selector)];
-      } else {
-        const one = element.querySelector?.(selector) || null;
-        if (one) candidates = [one];
-      }
-      for (const candidate of candidates) {
-        if (candidate?.closest?.(GEMINI_NON_ANSWER_ANCESTORS)) continue;
+      for (const candidate of element.querySelectorAll?.(selector) || []) {
+        if (!this.elementVisible(candidate)) continue;
+        if (candidate.closest?.(GEMINI_NON_ANSWER_ANCESTORS)) continue;
         answerEl = candidate;
         break;
       }
@@ -364,10 +396,11 @@ class GeminiAdapter extends BaseAdapter {
     if (answerEl) {
       return this.extractCleanNodeText(answerEl, GEMINI_NON_ANSWER_STRIP_SELECTOR);
     }
-    if (element.querySelector?.(GEMINI_NON_ANSWER_MARKERS)) {
+    if (element.querySelector?.(GEMINI_NON_ANSWER_MARKERS)
+        || element.querySelector?.("message-content, .model-response-text")) {
       return "";
     }
-    return this.normalizeWhitespace(element.innerText || element.textContent || "");
+    return this.extractCleanNodeText(element, GEMINI_NON_ANSWER_STRIP_SELECTOR);
   }
 
   buildMessageRef(role, element, ordinal, text) {
@@ -408,7 +441,10 @@ class GeminiAdapter extends BaseAdapter {
 
   isResponseStreaming(responseEl) {
     if (!responseEl || !this.elementVisible(responseEl)) return false;
-    if (responseEl.getAttribute?.("aria-busy") === "true") return true;
+    if (responseEl.getAttribute?.("aria-busy") === "true"
+        || responseEl.getAttribute?.("data-is-streaming") === "true") {
+      return true;
+    }
     const busySelectors = [
       '[aria-busy="true"]',
       '[data-is-streaming="true"]',
@@ -417,17 +453,21 @@ class GeminiAdapter extends BaseAdapter {
       '[role="progressbar"]',
     ];
     for (const selector of busySelectors) {
-      const matches = typeof responseEl.querySelectorAll === "function"
-        ? [...responseEl.querySelectorAll(selector)]
-        : (responseEl.querySelector?.(selector) ? [responseEl.querySelector(selector)] : []);
-      if (matches.some((node) => this.elementVisible(node))) return true;
+      for (const node of responseEl.querySelectorAll?.(selector) || []) {
+        if (this.elementVisible(node)) return true;
+      }
     }
     const footer = responseEl.querySelector?.(".response-footer") || null;
     if (footer && !this.hasClassToken(footer, "complete")) {
-      const actions = responseEl.querySelector?.("message-actions") || null;
-      if (!actions || !this.elementVisible(actions)) return true;
+      return true;
     }
     return false;
+  }
+
+  hasExplicitResponseCompletion(responseEl) {
+    if (!responseEl || !this.elementVisible(responseEl)) return false;
+    const footer = responseEl.querySelector?.(".response-footer") || null;
+    return Boolean(footer && this.hasClassToken(footer, "complete"));
   }
 
   isGenerationInProgress() {
@@ -454,21 +494,31 @@ class GeminiAdapter extends BaseAdapter {
     if (turnMatch) {
       const targetTurnId = turnMatch[1];
       const targetDigest = turnMatch[2] || null;
-      acceptedUser = users.find((element) => this.getTurnId(element) === targetTurnId) || null;
-      if (!acceptedUser && targetDigest) {
-        acceptedUser = [...users].reverse().find(
+      const exactTurn = users.find((element) => this.getTurnId(element) === targetTurnId) || null;
+      if (exactTurn) {
+        if (targetDigest && geminiCanonicalTextDigest(this.extractUserText(exactTurn)) !== targetDigest) {
+          return null;
+        }
+        acceptedUser = exactTurn;
+      } else if (targetDigest) {
+        const digestMatches = users.filter(
           (element) => geminiCanonicalTextDigest(this.extractUserText(element)) === targetDigest,
-        ) || null;
+        );
+        if (digestMatches.length !== 1) return null;
+        acceptedUser = digestMatches[0];
       }
     } else {
       const userOrdinal = Number(ordinalMatch[1]);
       const targetDigest = ordinalMatch[2] || null;
-      const byDigest = targetDigest
-        ? ([...users].reverse().find(
+      if (targetDigest) {
+        const digestMatches = users.filter(
           (element) => geminiCanonicalTextDigest(this.extractUserText(element)) === targetDigest,
-        ) || null)
-        : null;
-      acceptedUser = byDigest || users[userOrdinal] || null;
+        );
+        if (digestMatches.length !== 1) return null;
+        acceptedUser = digestMatches[0];
+      } else {
+        acceptedUser = users[userOrdinal] || null;
+      }
     }
     if (!acceptedUser) return null;
 
@@ -502,14 +552,10 @@ class GeminiAdapter extends BaseAdapter {
         }
       }
       if (!assistantElement) return null;
-      if (!hasLaterUser) {
-        hasLaterUser = transcript
-          .slice(acceptedIndex + 1)
-          .some((element) => users.includes(element) || String(element.tagName || "").toLowerCase() === "user-query");
-      }
     }
 
     if (this.isResponseStreaming(assistantElement)) return null;
+    if (!this.hasExplicitResponseCompletion(assistantElement)) return null;
     if (!hasLaterUser && this.isGenerationInProgress()) return null;
 
     const assistantText = this.extractAssistantText(assistantElement);
@@ -517,27 +563,25 @@ class GeminiAdapter extends BaseAdapter {
     const assistantOrdinal = assistants.indexOf(assistantElement);
     const assistantMessageId = this.buildMessageRef("assistant", assistantElement, assistantOrdinal, assistantText);
     if (!assistantMessageId) return null;
+    const actualUserRef = this.buildMessageRef(
+      "user",
+      acceptedUser,
+      acceptedUserIndex,
+      this.extractUserText(acceptedUser),
+    );
+    if (!actualUserRef) return null;
 
     return {
       ok: true,
       currentNodeRole: "assistant",
       finished: true,
       messageId: assistantMessageId,
-      userMessageId: acceptedUserMessageRef,
+      userMessageId: actualUserRef,
       text: assistantText,
     };
   }
 
   async readWizGlobalData() {
-    const direct = (typeof window !== "undefined" && window?.WIZ_global_data)
-      || globalThis?.WIZ_global_data
-      || null;
-    if (direct && typeof direct === "object") {
-      return {
-        oPEP7c: typeof direct.oPEP7c === "string" ? direct.oPEP7c : null,
-        QrtxK: direct.QrtxK != null ? String(direct.QrtxK) : null,
-      };
-    }
     if (typeof chrome === "undefined" || typeof chrome.runtime?.sendMessage !== "function") {
       return null;
     }
@@ -562,20 +606,25 @@ class GeminiAdapter extends BaseAdapter {
   }
 
   readSignOutOptionsEmails() {
-    const selectors = [
-      'a.mavatar-footer-left[href*="accounts.google.com/SignOutOptions"][aria-label]',
-      'a[href^="https://accounts.google.com/SignOutOptions"][aria-label]',
-      'a[href*="accounts.google.com/SignOutOptions"][aria-label]',
-    ];
     const emails = new Set();
-    for (const selector of selectors) {
-      for (const element of document.querySelectorAll(selector)) {
-        const label = String(element.getAttribute?.("aria-label") || "");
-        const matches = label.match(GEMINI_EMAIL_EXTRACT_RE) || [];
-        for (const raw of matches) {
-          const normalized = raw.trim().toLowerCase();
-          if (GEMINI_EMAIL_RE.test(normalized)) emails.add(normalized);
-        }
+    for (const element of document.querySelectorAll("a[href][aria-label]")) {
+      const rawHref = String(element.getAttribute?.("href") || "").trim();
+      if (!rawHref) continue;
+      let parsed = null;
+      try {
+        parsed = new URL(rawHref, location.href);
+      } catch (_) {
+        continue;
+      }
+      if (parsed.origin !== "https://accounts.google.com"
+          || !parsed.pathname.startsWith("/SignOutOptions")) {
+        continue;
+      }
+      const label = String(element.getAttribute?.("aria-label") || "");
+      const matches = label.match(GEMINI_EMAIL_EXTRACT_RE) || [];
+      for (const raw of matches) {
+        const normalized = raw.trim().toLowerCase();
+        if (normalized.length <= 320 && GEMINI_EMAIL_RE.test(normalized)) emails.add(normalized);
       }
     }
     return [...emails];
@@ -587,17 +636,16 @@ class GeminiAdapter extends BaseAdapter {
     const userIndex = GEMINI_USER_INDEX_RE.test(rawIndex) ? rawIndex : null;
 
     const rawWizEmail = typeof wiz?.oPEP7c === "string" ? wiz.oPEP7c.trim().toLowerCase() : "";
-    let email = GEMINI_EMAIL_RE.test(rawWizEmail) ? rawWizEmail : null;
-
-    if (!email) {
-      const domEmails = this.readSignOutOptionsEmails();
-      if (domEmails.length > 1) {
-        return { nativeIdentity: null, email: null, userIndex, reason: "email_conflict" };
-      }
-      if (domEmails.length === 1) {
-        email = domEmails[0];
-      }
+    const wizEmail = rawWizEmail.length <= 320 && GEMINI_EMAIL_RE.test(rawWizEmail) ? rawWizEmail : null;
+    const domEmails = this.readSignOutOptionsEmails();
+    if (domEmails.length > 1) {
+      return { nativeIdentity: null, email: null, userIndex, reason: "email_conflict" };
     }
+    const domEmail = domEmails.length === 1 ? domEmails[0] : null;
+    if (wizEmail && domEmail && wizEmail !== domEmail) {
+      return { nativeIdentity: null, email: null, userIndex, reason: "email_conflict" };
+    }
+    const email = wizEmail || domEmail || null;
 
     if (!email || !globalThis.crypto?.subtle) {
       return { nativeIdentity: null, email: null, userIndex };

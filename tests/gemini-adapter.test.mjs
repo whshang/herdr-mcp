@@ -4,7 +4,11 @@ import { createHash, webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
+import { formatPlatformAccountDisplay } from "../extension/account-display.js";
+
 const source = readFileSync(new URL("../extension/content/injector/gemini.js", import.meta.url), "utf8");
+const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
 
 function geminiDigest(text) {
   const canonical = String(text).replace(/[\u00a0\ufeff]/g, " ").split(/\s+/u).filter(Boolean).join(" ");
@@ -16,8 +20,52 @@ function geminiDigest(text) {
   return hash.toString(16).padStart(8, "0");
 }
 
+function splitOutsideBrackets(input, delimiterRe) {
+  const text = String(input || "");
+  const out = [];
+  let current = "";
+  let bracketDepth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      current += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        current += text[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (bracketDepth === 0 && delimiterRe.test(ch)) {
+      if (current.trim()) out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) out.push(current.trim());
+  return out;
+}
+
 function splitTopLevelSelectors(selectorList) {
-  return String(selectorList || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return splitOutsideBrackets(selectorList, /^,$/);
 }
 
 function matchCompound(el, compound) {
@@ -70,7 +118,7 @@ function matchCompound(el, compound) {
 }
 
 function matchSingleSelector(el, selector) {
-  const parts = String(selector || "").trim().split(/\s+/).filter(Boolean);
+  const parts = splitOutsideBrackets(selector, /^\s$/);
   if (!parts.length) return false;
   if (!matchCompound(el, parts[parts.length - 1])) return false;
   let cursor = el.parentElement;
@@ -154,6 +202,14 @@ function element({
     querySelector(selectorList) {
       return node.querySelectorAll(selectorList)[0] || null;
     },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === node) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
     cloneNode(deep = false) {
       const clonedChildren = deep ? node.children.map((child) => child.cloneNode(true)) : [];
       return element({
@@ -182,7 +238,6 @@ function element({
 }
 
 function harness(url = "https://gemini.google.com/app/0123456789abcdef", options = {}) {
-  const selectors = new Map();
   let roots = [];
   const collectFromRoots = (selectorList) => {
     const out = [];
@@ -203,19 +258,14 @@ function harness(url = "https://gemini.google.com/app/0123456789abcdef", options
   };
   const document = {
     querySelector(selector) {
-      if (selectors.has(selector)) return (selectors.get(selector) || [])[0] || null;
       return collectFromRoots(selector)[0] || null;
     },
     querySelectorAll(selector) {
-      if (selectors.has(selector)) return selectors.get(selector) || [];
       return collectFromRoots(selector);
     },
   };
   const location = new URL(url);
   const window = {};
-  if (options.wizGlobalData !== undefined) {
-    window.WIZ_global_data = options.wizGlobalData;
-  }
   class BaseAdapter {
     elementVisible(candidate) { return Boolean(candidate?.visible); }
   }
@@ -224,13 +274,31 @@ function harness(url = "https://gemini.google.com/app/0123456789abcdef", options
     return adapter;
   };
   const runtimeMessages = [];
-  const chrome = options.chrome || (options.onSendMessage
+  const onSendMessage = options.onSendMessage || (options.wizGlobalData !== undefined
+    ? (msg, cb) => {
+        if (msg?.type === "h2w_read_gemini_wiz_data") {
+          const wiz = options.wizGlobalData;
+          cb(wiz && typeof wiz === "object"
+            ? {
+                ok: true,
+                data: {
+                  oPEP7c: typeof wiz.oPEP7c === "string" ? wiz.oPEP7c : null,
+                  QrtxK: wiz.QrtxK != null ? String(wiz.QrtxK) : null,
+                },
+              }
+            : { ok: true, data: null });
+          return;
+        }
+        cb(null);
+      }
+    : null);
+  const chrome = options.chrome || (onSendMessage
     ? {
         runtime: {
           lastError: null,
           sendMessage(msg, cb) {
             runtimeMessages.push(msg);
-            options.onSendMessage(msg, cb);
+            onSendMessage(msg, cb);
           },
         },
       }
@@ -259,9 +327,6 @@ function harness(url = "https://gemini.google.com/app/0123456789abcdef", options
     location,
     window,
     runtimeMessages,
-    set(selector, values) {
-      selectors.set(selector, Array.isArray(values) ? values : [values]);
-    },
     setRoots(nodes) {
       roots = Array.isArray(nodes) ? nodes : [nodes];
     },
@@ -664,13 +729,17 @@ test("user gets exact Gemini result settlement with streaming and later-user iso
   h.setRoots([noAssistantTurn1, settledTurn2]);
   assert.equal(h.adapter.getResultSettlementSnapshot(userRef1), null);
 
-  // Drifted container id recovers via text digest.
+  // Drifted container id recovers via text digest and keeps the live turn ref.
   const driftedTurn1 = makeTurn("turn999999999999", "prompt 1", "recovered answer", { complete: true });
   h.setRoots([driftedTurn1]);
   const recovered = h.adapter.getResultSettlementSnapshot(userRef1);
   assert.equal(recovered?.ok, true);
   assert.equal(recovered?.text, "recovered answer");
   assert.equal(recovered?.messageId, "gemini-dom-v1:0123456789abcdef:assistant:turn:turn999999999999");
+  assert.equal(
+    recovered?.userMessageId,
+    `gemini-dom-v1:0123456789abcdef:user:turn:turn999999999999:t${geminiDigest("prompt 1")}`,
+  );
 
   // Cross-session or invalid ref returns null.
   assert.equal(
@@ -776,4 +845,750 @@ test("user gets verified Gemini account identity and metadata | Given WIZ_global
     userIndex: "0",
   });
   assert.equal(await hMissing.adapter.getAccountNativeIdentity(), null);
+});
+
+test("user fails closed on multi-account Gemini session routing | Given a tab switched from Account A to Account B under the same canonical conversation | When cached actuation, canonical recovery, and content actuation run | Then Account A commands fail closed and never target Account B", async () => {
+  const sliceBg = (startMarker, endMarker) => {
+    const start = backgroundSource.indexOf(startMarker);
+    const end = backgroundSource.indexOf(endMarker, start);
+    assert.ok(start >= 0 && end > start, `missing background slice: ${startMarker}`);
+    return backgroundSource.slice(start, end);
+  };
+  const registrySource = sliceBg("const UUID_RE =", "\nconst RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS =");
+  const browserConvSource = sliceBg("function browserConversationInfo(", "\nasync function getBrowserObservationGeneration(");
+  const urlParsersSource = sliceBg("function browserConversationInfoFromSupportedUrl(", "\nfunction enrichConversationInfoWithBrowserScope(");
+  const canonicalRecoverySource = sliceBg("async function findBrowserSessionTargetByCanonicalIdentity(", "\nasync function recoverBrowserSessionTarget(");
+  const recoverySource = sliceBg("async function recoverBrowserSessionTarget(", "\nasync function resolveBrowserCreateAnchorWindow(");
+  const postEvidenceSource = sliceBg("async function postBrowserActuationEvidence(", "\nfunction contentActuationEvidenceWithReason(");
+  const contentReasonSource = sliceBg("function contentActuationEvidenceWithReason(", "\nfunction unavailableBrowserActuationEvidence(");
+  const unavailableSource = sliceBg("function unavailableBrowserActuationEvidence(", "\nfunction shouldCloseArchivedChatGptTab(");
+  const handleActuationSource = sliceBg("async function handleBrowserActuation(", "\nasync function handlePushBlock(");
+
+  const sessionA = "br_" + "a".repeat(64);
+  const sessionB = "br_" + "b".repeat(64);
+  const acctRefA = "ba_" + "1".repeat(64);
+  const acctRefB = "ba_" + "2".repeat(64);
+  const acctIdA = "google-account-sha256:" + "a".repeat(64);
+  const acctIdB = "google-account-sha256:" + "b".repeat(64);
+  const convKey = "https://gemini.google.com/app/0123456789abcdef";
+
+  const sentActuations = [];
+  const postedEvidence = [];
+  const browserSessionTargets = new Map([
+    [sessionA, {
+      provider: "gemini",
+      tabId: 42,
+      convKey,
+      conversationId: "0123456789abcdef",
+      projectId: null,
+      observationGeneration: 17,
+      accountRef: acctRefA,
+      accountNativeIdentity: acctIdA,
+      spaceRef: null,
+      lastSeenAt: 1000,
+    }],
+  ]);
+  const browserTabScopes = new Map([
+    [42, {
+      provider: "gemini",
+      accountRef: acctRefB,
+      accountNativeIdentity: acctIdB,
+      sessionRef: sessionB,
+      spaceRef: null,
+      observationGeneration: 17,
+      lastSeenAt: 2000,
+    }],
+  ]);
+
+  const tabRecord = { id: 42, url: "https://gemini.google.com/u/1/app/0123456789abcdef", status: "complete" };
+  const chrome = {
+    tabs: {
+      async get(tabId) {
+        if (tabId !== 42) throw new Error("missing tab");
+        return { ...tabRecord };
+      },
+      async query() {
+        return [{ ...tabRecord }];
+      },
+      async remove() {},
+    },
+  };
+  const CFG = { experimentalGeminiEnabled: true };
+  const experimentalSiteEnabled = (site) => site !== "gemini" || CFG.experimentalGeminiEnabled === true;
+  const hostPermissionPatternForUrl = (raw) => `${new URL(raw).origin}/*`;
+  const activeH2WTabUrlsForProvider = async () => ["*://gemini.google.com/*"];
+  const sendTabMessageWithTimeout = async (tabId, msg) => {
+    if (tabId === 42 && msg?.type === "h2w_get_convkey") {
+      return {
+        convKey,
+        url: tabRecord.url,
+        site: "gemini",
+        browserSessionRef: sessionB,
+        browserGeneration: 17,
+      };
+    }
+    return null;
+  };
+  const sendBrowserActuationTabMessage = async (tabId, payload) => {
+    sentActuations.push({ tabId, payload });
+    return { evidence: { command_accepted: true, resource_available: true, rejected: false, result: null } };
+  };
+  const localHerdrFetch = async (_url, init) => {
+    postedEvidence.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({}) };
+  };
+
+  const bg = new Function(
+    "chrome", "CFG", "experimentalSiteEnabled", "hostPermissionPatternForUrl",
+    "activeH2WTabUrlsForProvider", "sendTabMessageWithTimeout", "sendBrowserActuationTabMessage",
+    "localHerdrFetch", "browserActuationUrl", "STATE_FETCH_MS",
+    "browserSessionTargets", "browserTabScopes", "archiveTabCloseInFlight",
+    "chatGptConversationInfo", "conversationInfoFromSupportedUrl", "callLog",
+    `
+    ${registrySource}
+    ${urlParsersSource}
+    ${browserConvSource}
+    ${postEvidenceSource}
+    ${contentReasonSource}
+    ${unavailableSource}
+    ${canonicalRecoverySource}
+    ${recoverySource}
+    ${handleActuationSource}
+    return { handleBrowserActuation };
+    `,
+  )(
+    chrome, CFG, experimentalSiteEnabled, hostPermissionPatternForUrl,
+    activeH2WTabUrlsForProvider, sendTabMessageWithTimeout, sendBrowserActuationTabMessage,
+    localHerdrFetch, () => "http://127.0.0.1:1/actuation", 2000,
+    browserSessionTargets, browserTabScopes, new Set(),
+    () => null, () => null, () => {},
+  );
+
+  // 1a. Cached-target path must fail closed and evict stale sessionA target.
+  await bg.handleBrowserActuation({
+    protocol: "herdr-browser-actuation/v1",
+    actuation_id: `ba_${"1".repeat(16)}`,
+    dispatch_id: `bd_${"2".repeat(64)}`,
+    operation: "herdr_mcp.browser_dispatch.stop",
+    expected_generation: 17,
+    params: {
+      provider: "gemini",
+      session_ref: sessionA,
+      account_ref: acctRefA,
+      canonical_url: convKey,
+    },
+  });
+  assert.equal(sentActuations.length, 0, "cached-target path must never actuate tab switched to Account B");
+  assert.equal(browserSessionTargets.has(sessionA), false, "stale cached target must be invalidated");
+  assert.ok(postedEvidence.length >= 1 && postedEvidence[0].resource_available === false);
+
+  // 1b. Canonical-URL recovery path (cache miss) must NOT re-select Account B's tab for sessionA.
+  browserSessionTargets.delete(sessionA);
+  postedEvidence.length = 0;
+  await bg.handleBrowserActuation({
+    protocol: "herdr-browser-actuation/v1",
+    actuation_id: `ba_${"3".repeat(16)}`,
+    dispatch_id: `bd_${"4".repeat(64)}`,
+    operation: "herdr_mcp.browser_dispatch.stop",
+    expected_generation: 17,
+    params: {
+      provider: "gemini",
+      session_ref: sessionA,
+      account_ref: acctRefA,
+      canonical_url: convKey,
+    },
+  });
+  assert.equal(sentActuations.length, 0, "canonical recovery must never select Account B's tab for Account A");
+  assert.equal(browserSessionTargets.has(sessionA), false, "canonical recovery must not cache mismatched target");
+  assert.ok(postedEvidence.length >= 1 && postedEvidence[0].resource_available === false);
+
+  // 1c. Content-script path must verify live account / session before clicking stop or submitting.
+  const evidenceStart = wakeSource.indexOf("  function browserActuationEvidence(");
+  const evidenceEnd = wakeSource.indexOf("  function providerMessageSnapshot(", evidenceStart);
+  const baselineHelperStart = wakeSource.indexOf("  function chatGptDispatchBaselineRejectionReason(");
+  const commandStart = wakeSource.indexOf("  async function performBrowserActuationCommand(");
+  const commandEnd = wakeSource.indexOf("  async function reportBrowserResultSettlement(", commandStart);
+  assert.ok(evidenceStart >= 0 && evidenceEnd > evidenceStart && baselineHelperStart >= 0 && commandEnd > commandStart);
+
+  let stopClicks = 0;
+  let clearedScopes = 0;
+  const performCommand = new Function("ctx", `
+    const ADAPTER = {
+      name: "gemini",
+      policy: { accountScopedUrl: true },
+      capabilities: { browserActuation: true, stopGeneration: true },
+      getConversationKey: () => ctx.convKey,
+      getCanonicalConversationUrl: () => ctx.convKey,
+      getStopButtonCandidates: () => [{
+        disabled: false,
+        getAttribute: () => null,
+        click: () => { ctx.onStopClick(); },
+      }],
+      elementVisible: () => true,
+      getAccountObservation: async () => ({ nativeIdentity: ctx.liveAccountId, email: "b@example.com" }),
+    };
+    const browserAccountObservation = async () => ({ nativeIdentity: ctx.liveAccountId, email: "b@example.com" });
+    const clearBrowserRegistrationScope = () => { ctx.onClearScope(); };
+    const document = { hidden: false };
+    const isTurnInProgress = () => true;
+    const wait = async () => {};
+    let registeredBrowserSessionRef = ctx.sessionA;
+    let registeredBrowserGeneration = 17;
+    let registeredConvKey = ctx.convKey;
+    let registeredAccountNativeIdentity = ctx.acctIdA;
+    const acceptedDispatchAssignments = new Map();
+    const providerCanonicalConversationObserved = () => true;
+    ${wakeSource.slice(evidenceStart, evidenceEnd)}
+    ${wakeSource.slice(baselineHelperStart, commandEnd)}
+    return performBrowserActuationCommand;
+  `)({
+    convKey,
+    sessionA,
+    acctIdA,
+    liveAccountId: acctIdB,
+    onStopClick: () => { stopClicks += 1; },
+    onClearScope: () => { clearedScopes += 1; },
+  });
+
+  const contentEvidence = await performCommand({
+    operation: "herdr_mcp.browser_dispatch.stop",
+    expected_generation: 17,
+    expectedConvKey: convKey,
+    expectedSessionRef: sessionA,
+    expectedAccountNativeIdentity: acctIdA,
+    params: { session_ref: sessionA },
+  });
+  assert.equal(stopClicks, 0, "content script must not click stop when live account switched to B");
+  assert.equal(contentEvidence.command_accepted, false);
+  assert.equal(contentEvidence.resource_available, false);
+  assert.equal(contentEvidence.result?.error, "browser_session_account_mismatch");
+  assert.ok(clearedScopes >= 1);
+});
+
+test("user enforces sender origin frame documentId and MAIN-world checks for Gemini WIZ | Given unauthorized frames, foreign senders, missing documentId, or navigated MAIN world | When h2w_read_gemini_wiz_data runs | Then background fails closed, pins documentIds, and MAIN func reads each field once with validation", async () => {
+  const handlerStart = backgroundSource.indexOf('  if (msg?.type === "h2w_read_gemini_wiz_data") {');
+  const handlerEnd = backgroundSource.indexOf('\n  if (msg?.type === "h2w_get_config") {', handlerStart);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, "h2w_read_gemini_wiz_data handler must exist");
+  const handlerSource = backgroundSource.slice(handlerStart, handlerEnd);
+
+  const executeCalls = [];
+  let experimentalGeminiEnabled = true;
+  const dispatchWiz = new Function(
+    "chrome", "configReady", "experimentalSiteEnabled",
+    `return async function(msg, sender) {
+      return await new Promise((sendResponse) => {
+        ${handlerSource}
+      });
+    };`,
+  )(
+    {
+      runtime: { id: "ext-runtime-id" },
+      scripting: {
+        async executeScript(spec) {
+          executeCalls.push(spec);
+          return [{ result: { oPEP7c: "user@example.com", QrtxK: "0" } }];
+        },
+      },
+    },
+    Promise.resolve(),
+    (site) => site === "gemini" && experimentalGeminiEnabled,
+  );
+
+  // Foreign extension id rejected.
+  const badId = await dispatchWiz(
+    { type: "h2w_read_gemini_wiz_data" },
+    { id: "evil-ext", frameId: 0, documentId: "doc-1", url: "https://gemini.google.com/app/0123456789abcdef", tab: { id: 7, url: "https://gemini.google.com/app/0123456789abcdef" } },
+  );
+  assert.equal(badId.ok, false);
+  assert.equal(executeCalls.length, 0);
+
+  // Non-zero frameId rejected.
+  const badFrame = await dispatchWiz(
+    { type: "h2w_read_gemini_wiz_data" },
+    { id: "ext-runtime-id", frameId: 3, documentId: "doc-1", url: "https://evil.example/sub", origin: "https://evil.example", tab: { id: 7, url: "https://gemini.google.com/app/0123456789abcdef" } },
+  );
+  assert.equal(badFrame.ok, false);
+  assert.equal(executeCalls.length, 0);
+
+  // Missing documentId rejected (fail-closed pinning).
+  const missingDoc = await dispatchWiz(
+    { type: "h2w_read_gemini_wiz_data" },
+    { id: "ext-runtime-id", frameId: 0, url: "https://gemini.google.com/app/0123456789abcdef", tab: { id: 7, url: "https://gemini.google.com/app/0123456789abcdef" } },
+  );
+  assert.equal(missingDoc.ok, false);
+  assert.equal(executeCalls.length, 0);
+
+  // Foreign sender.url / origin rejected even if tab.url looks like Gemini.
+  const badSenderUrl = await dispatchWiz(
+    { type: "h2w_read_gemini_wiz_data" },
+    { id: "ext-runtime-id", frameId: 0, documentId: "doc-1", url: "https://evil.example/", origin: "https://evil.example", tab: { id: 7, url: "https://gemini.google.com/app/0123456789abcdef" } },
+  );
+  assert.equal(badSenderUrl.ok, false);
+  assert.equal(executeCalls.length, 0);
+
+  // Valid top-level Gemini document passes and pins target.documentIds.
+  const valid = await dispatchWiz(
+    { type: "h2w_read_gemini_wiz_data" },
+    { id: "ext-runtime-id", frameId: 0, documentId: "doc-42", url: "https://gemini.google.com/app/0123456789abcdef", origin: "https://gemini.google.com", tab: { id: 7, url: "https://gemini.google.com/app/0123456789abcdef" } },
+  );
+  assert.equal(valid.ok, true);
+  assert.equal(executeCalls.length, 1);
+  assert.deepEqual(executeCalls[0].target, { tabId: 7, documentIds: ["doc-42"] });
+  assert.equal(executeCalls[0].world, "MAIN");
+
+  // MAIN-world func re-checks location.origin and reads oPEP7c / QrtxK once each with validation.
+  const runMainFunc = (origin, wizProps) => {
+    const counts = { oPEP7c: 0, QrtxK: 0 };
+    const wiz = {};
+    if (wizProps !== null) {
+      Object.defineProperty(wiz, "oPEP7c", {
+        enumerable: true,
+        get() { counts.oPEP7c += 1; return wizProps.oPEP7c; },
+      });
+      Object.defineProperty(wiz, "QrtxK", {
+        enumerable: true,
+        get() { counts.QrtxK += 1; return wizProps.QrtxK; },
+      });
+    }
+    const ctx = vm.createContext({
+      location: { origin },
+      window: { WIZ_global_data: wizProps === null ? null : wiz },
+    });
+    const fn = vm.runInContext(`(${executeCalls[0].func.toString()})`, ctx);
+    return { res: fn(), counts };
+  };
+
+  assert.equal(runMainFunc("https://evil.example", { oPEP7c: "a@example.com", QrtxK: "0" }).res, null);
+
+  const goodMain = runMainFunc("https://gemini.google.com", { oPEP7c: "User@example.com", QrtxK: 1 });
+  assert.equal(goodMain.counts.oPEP7c, 1);
+  assert.equal(goodMain.counts.QrtxK, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(goodMain.res)), { oPEP7c: "user@example.com", QrtxK: "1" });
+
+  const badMain = runMainFunc("https://gemini.google.com", { oPEP7c: `${"a".repeat(310)}@example.com`, QrtxK: "not-digits" });
+  assert.equal(badMain.counts.oPEP7c, 1);
+  assert.equal(badMain.counts.QrtxK, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(badMain.res)), { oPEP7c: null, QrtxK: null });
+});
+
+test("user rejects conflicting WIZ vs SignOutOptions emails and spoofed SignOutOptions links | Given WIZ and SignOutOptions disagree or SignOutOptions points off-origin | When getAccountObservation runs | Then conflicts and spoofed URLs fail closed while valid emails format like Claude and Grok", async () => {
+  // 1. WIZ says a@example.com while valid SignOutOptions anchor says b@example.com -> email_conflict.
+  const hConflict = harness("https://gemini.google.com/u/0/app/0123456789abcdef", {
+    onSendMessage(msg, cb) {
+      assert.equal(msg.type, "h2w_read_gemini_wiz_data");
+      cb({ ok: true, data: { oPEP7c: "a@example.com", QrtxK: "0" } });
+    },
+  });
+  hConflict.setRoots([
+    element({
+      tagName: "a",
+      attrs: {
+        href: "https://accounts.google.com/SignOutOptions?hl=en",
+        "aria-label": "Google Account: Other (b@example.com)",
+      },
+    }),
+  ]);
+  const obsConflict = await hConflict.adapter.getAccountObservation();
+  assert.deepEqual(JSON.parse(JSON.stringify(obsConflict)), {
+    nativeIdentity: null,
+    email: null,
+    userIndex: "0",
+    reason: "email_conflict",
+  });
+
+  // 2. Spoofed SignOutOptions substring in query param on foreign origin must never be trusted.
+  const hSpoof = harness("https://gemini.google.com/app/0123456789abcdef");
+  hSpoof.setRoots([
+    element({
+      tagName: "a",
+      attrs: {
+        href: "https://example.org/?continue=accounts.google.com/SignOutOptions",
+        "aria-label": "Google Account: Fake (spoof@example.com)",
+      },
+    }),
+  ]);
+  const obsSpoof = await hSpoof.adapter.getAccountObservation();
+  assert.deepEqual(JSON.parse(JSON.stringify(obsSpoof)), {
+    nativeIdentity: null,
+    email: null,
+    userIndex: null,
+  });
+
+  // 3. Valid email formats into display label matching Claude/Grok convention.
+  const hValid = harness("https://gemini.google.com/u/0/app/0123456789abcdef", {
+    onSendMessage(_msg, cb) {
+      cb({ ok: true, data: { oPEP7c: "User@example.com", QrtxK: "0" } });
+    },
+  });
+  const obsValid = await hValid.adapter.getAccountObservation();
+  assert.equal(obsValid.email, "user@example.com");
+  assert.equal(formatPlatformAccountDisplay("gemini", obsValid.email), "gemini-user@example.com");
+});
+
+test("user prevents misattributed Gemini settlement on edited, drifted, or ambiguous turns | Given edited prompt, ambiguous duplicate prompts, or ordinal digest mismatch | When getResultSettlementSnapshot runs | Then ambiguous or mismatched turns return null and drifted recovery keeps its own ref", () => {
+  const h = harness();
+  const makeTurn = (turnId, promptText, answerText, { withContainer = true } = {}) => {
+    const user = element({
+      tagName: "user-query",
+      children: [
+        element({
+          tagName: "div",
+          className: "query-text",
+          children: [element({ tagName: "p", className: "query-text-line", text: promptText })],
+        }),
+      ],
+    });
+    const resp = element({
+      tagName: "model-response",
+      children: [
+        element({
+          tagName: "message-content",
+          children: [element({ tagName: "div", className: "markdown markdown-main-panel", text: answerText })],
+        }),
+        element({ tagName: "div", className: "response-footer complete" }),
+      ],
+    });
+    if (!withContainer) return [user, resp];
+    return element({
+      tagName: "div",
+      id: turnId,
+      className: "conversation-container",
+      children: [user, resp],
+    });
+  };
+
+  // 1. Exact turn-id hit whose prompt was edited must return null.
+  const editedTurn = makeTurn("turn1", "edited prompt", "edited answer");
+  h.setRoots([editedTurn]);
+  const turn1GoRef = `gemini-dom-v1:0123456789abcdef:user:turn:turn1:t${geminiDigest("go")}`;
+  assert.equal(h.adapter.getResultSettlementSnapshot(turn1GoRef), null);
+
+  // 2. Drifted turn-id with two identical "go" prompts is ambiguous -> null.
+  h.setRoots([
+    makeTurn("turn2", "go", "answer 2"),
+    makeTurn("turn3", "go", "answer 3"),
+  ]);
+  assert.equal(h.adapter.getResultSettlementSnapshot(turn1GoRef), null);
+
+  // 3. Ordinal ref with digest mismatch at ordinal 0 must NOT fall back to ordinal 0.
+  const ordinal0GoRef = `gemini-dom-v1:0123456789abcdef:user:0:t${geminiDigest("go")}`;
+  h.setRoots([makeTurn("turnA", "other prompt", "other answer")]);
+  assert.equal(h.adapter.getResultSettlementSnapshot(ordinal0GoRef), null);
+
+  // 4. Ordinal ref with two "go" prompts is ambiguous -> null.
+  h.setRoots([
+    makeTurn("turnA", "go", "answer A"),
+    makeTurn("turnB", "go", "answer B"),
+  ]);
+  assert.equal(h.adapter.getResultSettlementSnapshot(ordinal0GoRef), null);
+
+  // 5. Unambiguous drifted turn must NOT stamp turn1 onto turn999.
+  h.setRoots([makeTurn("turn999", "go", "recovered answer")]);
+  const recovered = h.adapter.getResultSettlementSnapshot(turn1GoRef);
+  assert.equal(recovered?.ok, true);
+  assert.equal(recovered?.userMessageId, `gemini-dom-v1:0123456789abcdef:user:turn:turn999:t${geminiDigest("go")}`);
+});
+
+test("user requires explicit Gemini completion evidence and visible non-status text | Given root data-is-streaming, missing complete footer, role=status placeholder, or hidden message-content | When streaming and settlement checks run | Then incomplete turns stay open, status text is ignored, and visible message-content wins", () => {
+  const h = harness();
+  const makeContainer = (resp) => element({
+    tagName: "div",
+    id: "turn1",
+    className: "conversation-container",
+    children: [
+      element({
+        tagName: "user-query",
+        children: [element({ tagName: "div", className: "query-text", children: [element({ tagName: "p", className: "query-text-line", text: "go" })] })],
+      }),
+      resp,
+    ],
+  });
+  const ref = `gemini-dom-v1:0123456789abcdef:user:turn:turn1:t${geminiDigest("go")}`;
+
+  // 1. Root data-is-streaming="true" without Stop button or footer stays busy and does not settle.
+  const rootStreaming = element({
+    tagName: "model-response",
+    attrs: { "data-is-streaming": "true" },
+    children: [element({ tagName: "message-content", text: "partial" })],
+  });
+  h.setRoots([makeContainer(rootStreaming)]);
+  assert.equal(h.adapter.isResponseStreaming(rootStreaming), true);
+  assert.equal(h.adapter.isGenerationInProgress(), true);
+  assert.equal(h.adapter.getResultSettlementSnapshot(ref), null);
+
+  // 2. Missing .response-footer.complete (even with visible message-actions) never settles.
+  const incompleteFooter = element({
+    tagName: "model-response",
+    children: [
+      element({ tagName: "message-content", text: "partial" }),
+      element({ tagName: "div", className: "response-footer" }),
+      element({ tagName: "message-actions" }),
+    ],
+  });
+  h.setRoots([makeContainer(incompleteFooter)]);
+  assert.equal(h.adapter.isResponseStreaming(incompleteFooter), true);
+  assert.equal(h.adapter.getResultSettlementSnapshot(ref), null);
+
+  const noFooter = element({
+    tagName: "model-response",
+    children: [element({ tagName: "message-content", text: "partial" })],
+  });
+  h.setRoots([makeContainer(noFooter)]);
+  assert.equal(h.adapter.getResultSettlementSnapshot(ref), null);
+
+  // 3. role="status" placeholder ("Working...") is never extracted as final answer.
+  const statusOnly = element({
+    tagName: "model-response",
+    children: [
+      element({ tagName: "div", attrs: { role: "status" }, text: "Working..." }),
+      element({ tagName: "div", className: "response-footer complete" }),
+    ],
+  });
+  h.setRoots([makeContainer(statusOnly)]);
+  assert.equal(h.adapter.getMessageSnapshot("assistant").text, "");
+  assert.equal(h.adapter.getResultSettlementSnapshot(ref), null);
+
+  // 4. Hidden message-content before visible message-content is skipped.
+  const hiddenFirst = element({
+    tagName: "model-response",
+    children: [
+      element({ tagName: "message-content", text: "stale hidden", visible: false }),
+      element({ tagName: "message-content", text: "visible final", visible: true }),
+      element({ tagName: "div", className: "response-footer complete" }),
+    ],
+  });
+  h.setRoots([makeContainer(hiddenFirst)]);
+  assert.equal(h.adapter.getMessageSnapshot("assistant").text, "visible final");
+  assert.equal(h.adapter.getResultSettlementSnapshot(ref)?.text, "visible final");
+});
+
+test("user scopes Gemini Send and Stop controls to composer and excludes audio or feedback buttons | Given out-of-composer buttons, Stop audio with stop-button testid, and Submit feedback | When Send and Stop candidates or wake isSendButton run | Then only genuine composer controls match", () => {
+  const h = harness();
+  const qlEditor = element({
+    tagName: "div",
+    className: "ql-editor textarea",
+    attrs: { contenteditable: "true", role: "textbox" },
+  });
+  const sendBtn = element({
+    tagName: "button",
+    className: "send-button",
+    attrs: { "aria-label": "Send message" },
+    children: [element({ tagName: "mat-icon", attrs: { fonticon: "send" } })],
+  });
+  const stopAudioBtn = element({
+    tagName: "button",
+    attrs: { "data-test-id": "stop-button", "aria-label": "Stop audio" },
+  });
+  const inComposerFeedbackBtn = element({
+    tagName: "button",
+    attrs: { "aria-label": "Submit feedback" },
+  });
+  const inputArea = element({
+    tagName: "input-area-v2",
+    children: [qlEditor, sendBtn, stopAudioBtn, inComposerFeedbackBtn],
+  });
+  const outsideStopBtn = element({
+    tagName: "button",
+    attrs: { "aria-label": "停止" },
+  });
+  const outsideFeedbackBtn = element({
+    tagName: "button",
+    attrs: { "aria-label": "Submit feedback" },
+  });
+  h.setRoots([inputArea, outsideStopBtn, outsideFeedbackBtn]);
+
+  const stopCandidates = h.adapter.getStopButtonCandidates();
+  assert.equal(stopCandidates.includes(outsideStopBtn), false, "out-of-composer Stop must be excluded");
+  assert.equal(stopCandidates.includes(stopAudioBtn), false, "Stop audio must be excluded before data-test-id match");
+
+  const sendCandidates = h.adapter.getSendButtonCandidates();
+  assert.equal(sendCandidates.includes(outsideFeedbackBtn), false, "out-of-composer Submit feedback must be excluded");
+  assert.equal(sendCandidates.includes(inComposerFeedbackBtn), false, "in-composer Submit feedback must be excluded");
+  assert.equal(sendCandidates.length, 1);
+  assert.equal(sendCandidates[0], sendBtn);
+
+  // Shared wake.js isSendButton must also reject out-of-composer feedback for Gemini.
+  const sendHelperStart = wakeSource.indexOf("  function sendButtonReady(");
+  const sendHelperEnd = wakeSource.indexOf("  function findSendButton(", sendHelperStart);
+  assert.ok(sendHelperStart >= 0 && sendHelperEnd > sendHelperStart);
+  const isSendButton = new Function(
+    "ADAPTER", "elementVisible",
+    `${wakeSource.slice(sendHelperStart, sendHelperEnd)}; return isSendButton;`,
+  )(h.adapter, (el) => h.adapter.elementVisible(el));
+
+  assert.equal(isSendButton(outsideFeedbackBtn), false, "shared wake.js isSendButton must reject out-of-composer Submit feedback");
+  assert.equal(isSendButton(inComposerFeedbackBtn), false, "shared wake.js isSendButton must reject in-composer Submit feedback");
+  assert.equal(isSendButton(sendBtn), true, "shared wake.js isSendButton must accept genuine composer Send button");
+});
+
+test("user invalidates Gemini targets and fails closed on hot-disable | Given Gemini was enabled and cached | When experimentalGeminiEnabled is turned off | Then Gemini caches are cleared and actuation and settlement fail closed", async () => {
+  const sliceBg = (startMarker, endMarker) => {
+    const start = backgroundSource.indexOf(startMarker);
+    const end = backgroundSource.indexOf(endMarker, start);
+    assert.ok(start >= 0 && end > start, `missing background slice: ${startMarker}`);
+    return backgroundSource.slice(start, end);
+  };
+  const registrySource = sliceBg("const UUID_RE =", "\nconst RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS =");
+  const tabUrlsSource = sliceBg("function experimentalSiteEnabled(", "\nfunction hostPermissionPatternForUrl(");
+  const urlParsersSource = sliceBg("function browserConversationInfoFromSupportedUrl(", "\nfunction enrichConversationInfoWithBrowserScope(");
+  const browserConvSource = sliceBg("function browserConversationInfo(", "\nasync function getBrowserObservationGeneration(");
+  const postEvidenceSource = sliceBg("async function postBrowserActuationEvidence(", "\nfunction contentActuationEvidenceWithReason(");
+  const contentReasonSource = sliceBg("function contentActuationEvidenceWithReason(", "\nfunction unavailableBrowserActuationEvidence(");
+  const unavailableSource = sliceBg("function unavailableBrowserActuationEvidence(", "\nfunction shouldCloseArchivedChatGptTab(");
+  const canonicalRecoverySource = sliceBg("async function findBrowserSessionTargetByCanonicalIdentity(", "\nasync function recoverBrowserSessionTarget(");
+  const recoverySource = sliceBg("async function recoverBrowserSessionTarget(", "\nasync function resolveBrowserCreateAnchorWindow(");
+  const handleActuationSource = sliceBg("async function handleBrowserActuation(", "\nasync function handlePushBlock(");
+  const setConfigSource = sliceBg('  if (msg?.type === "h2w_set_config") {', '\n  if (msg?.type === "h2w_set_project_automation") {');
+  const browserResultSource = sliceBg('  if (msg?.type === "h2w_browser_result") {', '\n  if (msg?.type === "h2w_turn_ended") {');
+
+  const geminiSession = "br_" + "e".repeat(64);
+  const claudeSession = "br_" + "f".repeat(64);
+  const convKey = "https://gemini.google.com/app/0123456789abcdef";
+  const browserSessionTargets = new Map([
+    [geminiSession, {
+      provider: "gemini",
+      tabId: 55,
+      convKey,
+      conversationId: "0123456789abcdef",
+      projectId: null,
+      observationGeneration: 17,
+      accountRef: "ba_" + "1".repeat(64),
+      accountNativeIdentity: "google-account-sha256:" + "a".repeat(64),
+      spaceRef: null,
+      lastSeenAt: 1000,
+    }],
+    [claudeSession, {
+      provider: "claude",
+      tabId: 56,
+      convKey: "https://claude.ai/chat/11111111-2222-3333-4444-555555555555",
+      conversationId: "11111111-2222-3333-4444-555555555555",
+      projectId: null,
+      observationGeneration: 17,
+      accountRef: "ba_" + "2".repeat(64),
+      spaceRef: null,
+      lastSeenAt: 1000,
+    }],
+  ]);
+  const browserTabScopes = new Map([
+    [55, { provider: "gemini", sessionRef: geminiSession, observationGeneration: 17 }],
+    [56, { provider: "claude", sessionRef: claudeSession, observationGeneration: 17 }],
+  ]);
+
+  let CFG = { experimentalZAiEnabled: false, experimentalDeepSeekEnabled: false, experimentalGeminiEnabled: true };
+  const sentTabMessages = [];
+  const postedEvidence = [];
+  const dispatchResults = [];
+  const storage = {};
+  const chrome = {
+    storage: {
+      local: {
+        async set(obj) { Object.assign(storage, obj); },
+        async remove() {},
+      },
+    },
+    tabs: {
+      async get(tabId) {
+        if (tabId === 55) return { id: 55, url: convKey, status: "complete" };
+        throw new Error("missing");
+      },
+      async query() { return []; },
+      async remove() {},
+    },
+  };
+
+  const bg = new Function(
+    "chrome", "CFG", "browserSessionTargets", "browserTabScopes",
+    "sentTabMessages", "postedEvidence", "dispatchResults",
+    "chatGptConversationInfo", "conversationInfoFromSupportedUrl",
+    "setLocale", "normalizeAutomationMode", "defaultManualContinueMessage",
+    "syncDynamicContentScripts", "rebuildStreams", "notifyAutomationChanged",
+    "configReady", "localHerdrFetch", "browserActuationUrl", "STATE_FETCH_MS",
+    "postBrowserDispatchResult", "sendTabMessageWithTimeout", "sendBrowserActuationTabMessage",
+    "hostPermissionPatternForUrl", "archiveTabCloseInFlight", "callLog",
+    `
+    ${registrySource}
+    ${tabUrlsSource}
+    ${urlParsersSource}
+    ${browserConvSource}
+    ${postEvidenceSource}
+    ${contentReasonSource}
+    ${unavailableSource}
+    ${canonicalRecoverySource}
+    ${recoverySource}
+    ${handleActuationSource}
+    async function dispatchSetConfig(msg) {
+      return await new Promise((sendResponse) => {
+        ${setConfigSource}
+      });
+    }
+    async function dispatchBrowserResult(msg) {
+      return await new Promise((sendResponse) => {
+        ${browserResultSource}
+      });
+    }
+    return { handleBrowserActuation, dispatchSetConfig, dispatchBrowserResult };
+    `,
+  )(
+    chrome, CFG, browserSessionTargets, browserTabScopes,
+    sentTabMessages, postedEvidence, dispatchResults,
+    () => null, () => null,
+    async () => {}, (v) => v || "manual", () => "Continue",
+    async () => {}, async () => {}, async () => {},
+    Promise.resolve(),
+    async (_u, init) => { postedEvidence.push(JSON.parse(init.body)); return { ok: true, json: async () => ({}) }; },
+    () => "http://127.0.0.1:1/actuation", 2000,
+    async (payload) => { dispatchResults.push(payload); return { result_settled: true }; },
+    async () => null,
+    async (tabId, payload) => { sentTabMessages.push({ tabId, payload }); return { evidence: { command_accepted: true, resource_available: true } }; },
+    (raw) => `${new URL(raw).origin}/*`, new Set(), () => {},
+  );
+
+  // Flip experimentalGeminiEnabled -> false via h2w_set_config.
+  const cfgResp = await bg.dispatchSetConfig({
+    type: "h2w_set_config",
+    config: { experimentalGeminiEnabled: false },
+  });
+  assert.equal(cfgResp.ok, true);
+  assert.equal(browserSessionTargets.has(geminiSession), false, "Gemini cached target must be invalidated on disable");
+  assert.equal(browserTabScopes.has(55), false, "Gemini tab scope must be invalidated on disable");
+  assert.equal(browserSessionTargets.has(claudeSession), true, "non-Gemini target must stay intact");
+  assert.equal(browserTabScopes.has(56), true, "non-Gemini tab scope must stay intact");
+
+  // Re-seed stale cache manually to ensure handleBrowserActuation ALSO refuses when disabled.
+  browserSessionTargets.set(geminiSession, {
+    provider: "gemini",
+    tabId: 55,
+    convKey,
+    conversationId: "0123456789abcdef",
+    projectId: null,
+    observationGeneration: 17,
+    accountRef: "ba_" + "1".repeat(64),
+    accountNativeIdentity: "google-account-sha256:" + "a".repeat(64),
+    spaceRef: null,
+    lastSeenAt: 1000,
+  });
+  await bg.handleBrowserActuation({
+    protocol: "herdr-browser-actuation/v1",
+    actuation_id: `ba_${"7".repeat(16)}`,
+    dispatch_id: `bd_${"8".repeat(64)}`,
+    operation: "herdr_mcp.browser_dispatch.stop",
+    expected_generation: 17,
+    params: { provider: "gemini", session_ref: geminiSession, canonical_url: convKey },
+  });
+  assert.equal(sentTabMessages.length, 0, "disabled Gemini must not dispatch actuation to tab");
+  assert.equal(postedEvidence[0]?.result?.error, "browser_provider_disabled");
+
+  // Pending settlement report for Gemini must also be rejected when disabled.
+  const resultResp = await bg.dispatchBrowserResult({
+    type: "h2w_browser_result",
+    dispatch_id: `bd_${"9".repeat(64)}`,
+    provider: "gemini",
+    session_ref: geminiSession,
+    generation: 17,
+    accepted_user_message_ref: "gemini-dom-v1:0123456789abcdef:user:turn:turn1",
+    assistant_message_ref: "gemini-dom-v1:0123456789abcdef:assistant:turn:turn1",
+    assistant_text: "answer",
+  });
+  assert.equal(resultResp.ok, false);
+  assert.equal(dispatchResults.length, 0, "disabled Gemini must not post dispatch result");
 });

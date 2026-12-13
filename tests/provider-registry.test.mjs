@@ -597,7 +597,6 @@ test(
     const claudeUuid = "11111111-2222-3333-4444-555555555555";
     const grokUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     const grokProjectUuid = "99999999-8888-7777-6666-555555555555";
-    const id512 = "a".repeat(512);
     const id513 = "a".repeat(513);
 
     const urlTable = [
@@ -637,6 +636,7 @@ test(
       // Gemini (shared baseline subset; strict /app/<hex16> & /u/<0..99>/app/<hex16> tested separately)
       "https://gemini.google.com/app/0123456789abcdef",
       "https://gemini.google.com/app/0123456789abcdef/?hl=en#top",
+      "https://gemini.google.com/u/0/app/conv-1",
       "https://gemini.google.com/u/1/spark/chat/spark-1?pageId=none",
       "https://gemini.google.com/u/123/spark/chat/spark-2/",
       "https://gemini.google.com/u/1234/spark/chat/spark-3",

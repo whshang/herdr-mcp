@@ -59,15 +59,48 @@ function normalizeHerdrMentionAlias(value) {
   const CORE = window.HerdrChatGptArtifactCore;
   if (!ADAPTER) { console.warn("[h2w] no adapter; skipping"); return; }
   const experimentalFlag = ADAPTER.policy?.experimentalStorageFlag || null;
+  let experimentalSiteActive = true;
+  async function isExperimentalSiteAllowed() {
+    if (!experimentalFlag) return true;
+    if (!experimentalSiteActive) return false;
+    try {
+      if (typeof chrome !== "undefined" && typeof chrome.storage?.local?.get === "function") {
+        const cfg = await chrome.storage.local.get([experimentalFlag]);
+        if (cfg?.[experimentalFlag] !== true) {
+          experimentalSiteActive = false;
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
   if (experimentalFlag) {
     try {
       const cfg = await chrome.storage.local.get([experimentalFlag]);
       if (cfg?.[experimentalFlag] !== true) {
+        experimentalSiteActive = false;
         console.log(`[h2w] ${ADAPTER.name} integration is experimental and disabled`);
         return;
       }
     } catch (_) {
       return;
+    }
+    if (typeof chrome.storage?.onChanged?.addListener === "function") {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName !== "local" || !changes || !Object.prototype.hasOwnProperty.call(changes, experimentalFlag)) {
+          return;
+        }
+        if (changes[experimentalFlag]?.newValue !== true) {
+          experimentalSiteActive = false;
+          registeredBrowserSessionRef = null;
+          registeredBrowserGeneration = null;
+          if (typeof registeredAccountNativeIdentity !== "undefined") registeredAccountNativeIdentity = null;
+          acceptedDispatchAssignments.clear();
+          browserResultProbeState = null;
+        }
+      });
     }
   }
   const SPEAKS = window.__H2W_SPEAKS_JSON__ || null;
@@ -893,6 +926,9 @@ function normalizeHerdrMentionAlias(value) {
 
   function isSendButton(btn) {
     if (!sendButtonReady(btn)) return false;
+    if (typeof ADAPTER.isSendButton === "function") {
+      return Boolean(ADAPTER.isSendButton(btn));
+    }
     const blob = [
       btn.getAttribute("data-testid") || "",
       btn.getAttribute("aria-label") || "",
@@ -2674,6 +2710,9 @@ function normalizeHerdrMentionAlias(value) {
     const dispatchId = typeof command?.dispatch_id === "string" ? command.dispatch_id : "";
     const expectedGeneration = Number(command?.expected_generation || 0);
     const evidence = browserActuationEvidence(expectedGeneration);
+    if (typeof isExperimentalSiteAllowed === "function" && !await isExperimentalSiteAllowed()) {
+      return browserUnavailableEvidence(evidence, "browser_provider_disabled");
+    }
     const creatingSession = command?.operation === "herdr_mcp.browser_session.create";
     if (!adapterSupports("browserActuation")
         || !Number.isSafeInteger(expectedGeneration)
@@ -2682,6 +2721,53 @@ function normalizeHerdrMentionAlias(value) {
     }
     if (command?.expectedConvKey && command.expectedConvKey !== ADAPTER.getConversationKey()) {
       return browserUnavailableEvidence(evidence, "browser_session_identity_mismatch");
+    }
+    const isDispatchCommand = command?.operation === "herdr_mcp.browser_dispatch.submit"
+      || command?.operation === "herdr_mcp.browser_dispatch.stop";
+    const accountScoped = ADAPTER.policy?.accountScopedUrl === true;
+    const targetSessionRef = typeof command?.expectedSessionRef === "string" && command.expectedSessionRef
+      ? command.expectedSessionRef
+      : (typeof command?.params?.session_ref === "string" ? command.params.session_ref : "");
+    if (isDispatchCommand && (accountScoped || targetSessionRef)) {
+      if (!targetSessionRef || targetSessionRef !== registeredBrowserSessionRef) {
+        return browserUnavailableEvidence(evidence, "browser_session_identity_mismatch");
+      }
+      if (expectedGeneration !== registeredBrowserGeneration) {
+        return browserUnavailableEvidence(evidence, "browser_session_generation_mismatch");
+      }
+      const knownAccountIdentity = typeof registeredAccountNativeIdentity === "string"
+        ? registeredAccountNativeIdentity
+        : null;
+      const expectedAccountIdentity = typeof command?.expectedAccountNativeIdentity === "string"
+          && command.expectedAccountNativeIdentity
+        ? command.expectedAccountNativeIdentity
+        : knownAccountIdentity;
+      if (command?.expectedAccountNativeIdentity
+          && knownAccountIdentity
+          && knownAccountIdentity !== command.expectedAccountNativeIdentity) {
+        return browserUnavailableEvidence(evidence, "browser_session_account_mismatch");
+      }
+      if (accountScoped) {
+        let liveAccountIdentity = null;
+        try {
+          if (typeof browserAccountObservation === "function") {
+            liveAccountIdentity = (await browserAccountObservation())?.nativeIdentity || null;
+          } else if (typeof ADAPTER.getAccountObservation === "function") {
+            liveAccountIdentity = (await ADAPTER.getAccountObservation())?.nativeIdentity || null;
+          } else if (typeof ADAPTER.getAccountNativeIdentity === "function") {
+            liveAccountIdentity = (await ADAPTER.getAccountNativeIdentity()) || null;
+          }
+        } catch (_) {
+          liveAccountIdentity = null;
+        }
+        if (!liveAccountIdentity || (expectedAccountIdentity && liveAccountIdentity !== expectedAccountIdentity)) {
+          registeredBrowserSessionRef = null;
+          registeredBrowserGeneration = null;
+          if (typeof registeredAccountNativeIdentity !== "undefined") registeredAccountNativeIdentity = null;
+          if (typeof clearBrowserRegistrationScope === "function") clearBrowserRegistrationScope();
+          return browserUnavailableEvidence(evidence, "browser_session_account_mismatch");
+        }
+      }
     }
     if (creatingSession) {
       const params = command?.params && typeof command.params === "object" ? command.params : {};
@@ -3307,6 +3393,9 @@ function normalizeHerdrMentionAlias(value) {
   // and fails closed on anything unknown or unbound. No physical tab focus is
   // required: the identities come from the provider snapshot, not tab activity.
   async function reportBrowserResultSettlement(serverSnapshot, onRejected = () => {}) {
+    if (typeof isExperimentalSiteAllowed === "function" && !await isExperimentalSiteAllowed()) {
+      return false;
+    }
     if (!registeredBrowserSessionRef || !Number.isSafeInteger(registeredBrowserGeneration)) {
       return false;
     }
@@ -3467,6 +3556,9 @@ function normalizeHerdrMentionAlias(value) {
   // explicit identity rejections stop probes until a new assignment.
   let browserResultProbeState = null;
   async function observeBrowserResultSettlement(options = {}) {
+    if (typeof isExperimentalSiteAllowed === "function" && !await isExperimentalSiteAllowed()) {
+      return false;
+    }
     const immediate = options?.immediate === true;
     const convKey = ADAPTER.getConversationKey();
     const sessionRef = registeredBrowserSessionRef;
@@ -3542,6 +3634,7 @@ function normalizeHerdrMentionAlias(value) {
   // never the provider account's raw native identity.
   let registeredConvKey = null;
   let registeredBrowserSessionRef = null;
+  let registeredAccountNativeIdentity = null;
   // #624: ChatGPT generates its auto-title after the first assistant reply, so
   // the title projected during session creation gets overwritten. Keep the
   // projected target and the outcome of the single bounded reapply so the
@@ -3696,6 +3789,25 @@ function normalizeHerdrMentionAlias(value) {
     chrome.runtime.onMessage.addListener(() => { noteHiddenTimerActivity(); });
   } catch (_) { /* timers then simply stay armed */ }
 
+  async function verifyLiveSessionScope(convKey) {
+    const liveAccount = typeof browserAccountObservation === "function"
+      ? await browserAccountObservation().catch(() => null)
+      : null;
+    const liveNativeIdentity = liveAccount?.nativeIdentity || null;
+    if (!liveNativeIdentity
+        || (registeredAccountNativeIdentity && liveNativeIdentity !== registeredAccountNativeIdentity)) {
+      registeredBrowserSessionRef = null;
+      registeredBrowserGeneration = null;
+      registeredAccountNativeIdentity = null;
+      clearBrowserRegistrationScope();
+      if (convKey && liveNativeIdentity) {
+        await registerCurrentConversation("account-switch-recovery", { refreshObservation: true }).catch(() => null);
+        return ADAPTER.getConversationKey();
+      }
+    }
+    return convKey;
+  }
+
   // ---- Message listener ----
   try {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -3724,6 +3836,9 @@ function normalizeHerdrMentionAlias(value) {
       if (msg?.type === "h2w_get_convkey") {
         void (async () => {
           let convKey = ADAPTER.getConversationKey();
+          if (ADAPTER.policy?.accountScopedUrl === true || msg?.verifyIdentity === true) {
+            convKey = await verifyLiveSessionScope(convKey);
+          }
           // An explicit refresh re-runs the ordinary content registration even
           // when this route already holds a registration from an older extension
           // generation; without it the handshake stays a pure read and returns
@@ -4317,7 +4432,10 @@ function normalizeHerdrMentionAlias(value) {
     // Never attempt to associate a ChatGPT route when no authenticated
     // identity is available. A fresh tab can have conflicting login endpoints
     // during an account switch; report only a bounded diagnostic state.
-    if (ADAPTER.name === "chatgpt" && !accountNativeIdentity) {
+    if ((ADAPTER.name === "chatgpt" || ADAPTER.policy?.accountScopedUrl === true) && !accountNativeIdentity) {
+      registeredBrowserSessionRef = null;
+      registeredBrowserGeneration = null;
+      registeredAccountNativeIdentity = null;
       clearBrowserRegistrationScope();
       return null;
     }
@@ -4340,6 +4458,7 @@ function normalizeHerdrMentionAlias(value) {
         if (ADAPTER.getConversationKey() !== convKey) {
           registeredBrowserSessionRef = null;
           registeredBrowserGeneration = null;
+          registeredAccountNativeIdentity = null;
           registeredHerdrAppKeyword = null;
           registeredConversationBound = false;
         }
@@ -4383,6 +4502,7 @@ function normalizeHerdrMentionAlias(value) {
           registeredConvKey = null;
           registeredBrowserSessionRef = null;
           registeredBrowserGeneration = null;
+          registeredAccountNativeIdentity = null;
           registeredHerdrAppKeyword = null;
           registeredConversationBound = false;
         }
@@ -4414,6 +4534,7 @@ function normalizeHerdrMentionAlias(value) {
       if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
         registeredBrowserSessionRef = null;
         registeredBrowserGeneration = null;
+        registeredAccountNativeIdentity = null;
         registeredHerdrAppKeyword = null;
         registeredConversationBound = false;
       }
@@ -4452,6 +4573,7 @@ function normalizeHerdrMentionAlias(value) {
           if (ADAPTER.getConversationKey() !== convKey) {
             registeredBrowserSessionRef = null;
             registeredBrowserGeneration = null;
+            registeredAccountNativeIdentity = null;
             registeredHerdrAppKeyword = null;
             registeredConversationBound = false;
           }
@@ -4464,6 +4586,7 @@ function normalizeHerdrMentionAlias(value) {
         && response.browser_session_ref
         ? response.browser_session_ref
         : null;
+      registeredAccountNativeIdentity = registeredBrowserSessionRef ? accountNativeIdentity : null;
       registeredBrowserGeneration = Number.isSafeInteger(response?.browser_generation)
         && response.browser_generation > 0
         ? response.browser_generation
@@ -4527,6 +4650,7 @@ function normalizeHerdrMentionAlias(value) {
       // Browser Registry target while the new route is still registering.
       registeredBrowserSessionRef = null;
       registeredBrowserGeneration = null;
+      registeredAccountNativeIdentity = null;
       registeredHerdrAppKeyword = null;
       registeredConversationBound = false;
     }

@@ -226,6 +226,7 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
     tabPattern: "*://gemini.google.com/*",
     permPattern: "https://gemini.google.com/*",
     experimentalFlag: "experimentalGeminiEnabled",
+    accountScopedUrl: true,
     scriptSpec: Object.freeze({
       id: "herdr-experimental-gemini",
       matches: ["https://gemini.google.com/*"],
@@ -490,6 +491,16 @@ function experimentalSiteEnabled(site) {
   return flag ? CFG[flag] === true : true;
 }
 
+function invalidateProviderBrowserTargets(site) {
+  if (typeof site !== "string" || !site) return;
+  for (const [sessionRef, target] of browserSessionTargets.entries()) {
+    if (target?.provider === site) browserSessionTargets.delete(sessionRef);
+  }
+  for (const [tabId, scope] of browserTabScopes.entries()) {
+    if (scope?.provider === site) browserTabScopes.delete(tabId);
+  }
+}
+
 async function activeH2WTabUrls() {
   const urls = [];
   for (const site of CORE_TAB_PROVIDER_ORDER) {
@@ -594,6 +605,14 @@ async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds =
       ? (experimentalSiteEnabled(entry.site) && await hasHostPermission(entry.permPattern))
       : await hasHostPermission(entry.permPattern);
     if (!permitted) {
+      if (tier === "experimental") {
+        for (const [sessionRef, target] of browserSessionTargets.entries()) {
+          if (target?.provider === entry.site) browserSessionTargets.delete(sessionRef);
+        }
+        for (const [tabId, scope] of browserTabScopes.entries()) {
+          if (scope?.provider === entry.site) browserTabScopes.delete(tabId);
+        }
+      }
       if (registered.has(registration.id)) {
         try { await chrome.scripting.unregisterContentScripts({ ids: [registration.id] }); } catch (_) {}
       }
@@ -970,8 +989,17 @@ function reclaimUnboundConversationState(oldBindings, newBindings) {
 
 if (chrome.storage?.onChanged?.addListener) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes?.herdrWakeBindings) return;
-    reclaimUnboundConversationState(changes.herdrWakeBindings.oldValue, changes.herdrWakeBindings.newValue);
+    if (areaName !== "local" || !changes) return;
+    if (changes.herdrWakeBindings) {
+      reclaimUnboundConversationState(changes.herdrWakeBindings.oldValue, changes.herdrWakeBindings.newValue);
+    }
+    for (const entry of PROVIDER_ENTRIES) {
+      if (entry.tier !== "experimental" || !entry.experimentalFlag) continue;
+      if (!Object.prototype.hasOwnProperty.call(changes, entry.experimentalFlag)) continue;
+      const enabled = changes[entry.experimentalFlag]?.newValue === true;
+      CFG[entry.experimentalFlag] = enabled;
+      if (!enabled) invalidateProviderBrowserTargets(entry.site);
+    }
   });
 }
 
@@ -2562,6 +2590,8 @@ async function observeBrowserConversation({
   browserTabScopes.set(tabId, {
     provider,
     accountRef: account.resource?.resource_ref || null,
+    accountNativeIdentity,
+    sessionRef: null,
     spaceRef,
     projectId: pageInfo.project_id || null,
     projectName: pageInfo.project_name || null,
@@ -2593,6 +2623,15 @@ async function observeBrowserConversation({
   });
   const sessionRef = session.resource?.resource_ref || null;
   if (!sessionRef) return null;
+  const currentTabScope = browserTabScopes.get(tabId);
+  if (currentTabScope && currentTabScope.provider === provider) {
+    currentTabScope.sessionRef = sessionRef;
+  }
+  for (const [existingRef, existingTarget] of browserSessionTargets.entries()) {
+    if (existingRef !== sessionRef && existingTarget?.tabId === tabId) {
+      browserSessionTargets.delete(existingRef);
+    }
+  }
   browserSessionTargets.set(sessionRef, {
     provider,
     tabId,
@@ -2601,6 +2640,7 @@ async function observeBrowserConversation({
     projectId: pageInfo.project_id || null,
     observationGeneration,
     accountRef: account.resource?.resource_ref || null,
+    accountNativeIdentity,
     spaceRef,
     lastSeenAt: Date.now(),
   });
@@ -3916,7 +3956,13 @@ async function closeArchivedChatGptTabAfterProjectHome({
   }
 }
 
-async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUrl, expectedGeneration) {
+async function findBrowserSessionTargetByCanonicalIdentity(
+  provider,
+  canonicalUrl,
+  expectedGeneration,
+  expectedSessionRef = null,
+  expectedAccountRef = null,
+) {
   const canonicalInfo = browserConversationInfo(provider, canonicalUrl);
   if (!canonicalInfo?.conversation_id) return { target: null, ambiguous: false };
   const canonicalPattern = hostPermissionPatternForUrl(canonicalInfo.convKey || canonicalUrl);
@@ -3934,6 +3980,8 @@ async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUr
       const scope = browserTabScopes.get(tab.id) || null;
       if (scope && (scope.provider !== provider
           || scope.observationGeneration !== expectedGeneration
+          || (expectedSessionRef && scope.sessionRef && scope.sessionRef !== expectedSessionRef)
+          || (expectedAccountRef && scope.accountRef && scope.accountRef !== expectedAccountRef)
           || (canonicalInfo.project_id && scope.projectId && scope.projectId !== canonicalInfo.project_id))) {
         continue;
       }
@@ -3945,6 +3993,8 @@ async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUr
         projectId: live.project_id || null,
         observationGeneration: expectedGeneration,
         accountRef: scope?.accountRef || null,
+        accountNativeIdentity: scope?.accountNativeIdentity || null,
+        sessionRef: scope?.sessionRef || null,
         spaceRef: scope?.spaceRef || null,
         lastSeenAt: Date.now(),
       };
@@ -4841,6 +4891,16 @@ async function handleBrowserActuation(command) {
     return;
   }
   const sessionRef = String(params.session_ref || "");
+  const requestedProvider = String(params.provider || "");
+  const requestedProviderEntry = requestedProvider ? getProviderEntry(requestedProvider) : null;
+  if (requestedProviderEntry?.tier === "experimental" && !experimentalSiteEnabled(requestedProviderEntry.site)) {
+    invalidateProviderBrowserTargets(requestedProviderEntry.site);
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "browser_provider_disabled"),
+    );
+    return;
+  }
   let actuationSessionRef = sessionRef;
   let temporaryArchiveStatusTabId = null;
   const closeTemporaryArchiveStatusTab = async () => {
@@ -4854,16 +4914,32 @@ async function handleBrowserActuation(command) {
     temporaryArchiveStatusTabId = null;
   };
   let target = browserSessionTargets.get(sessionRef) || null;
+  let targetIdentityMismatch = false;
   if (target) {
     let cachedTab = null;
     try { cachedTab = await chrome.tabs.get(target.tabId); } catch (_) {}
     const cachedProvider = target.provider || "chatgpt";
     const cachedLive = browserConversationInfo(cachedProvider, cachedTab?.url || "");
+    const cachedScope = browserTabScopes.get(target.tabId) || null;
+    const requestedAccountRef = String(params.account_ref || "").trim();
+    const cachedScopeMatches = !cachedScope || (
+      cachedScope.provider === cachedProvider
+      && cachedScope.observationGeneration === expectedGeneration
+      && (!cachedScope.sessionRef || cachedScope.sessionRef === sessionRef)
+      && (!target.accountRef || !cachedScope.accountRef || cachedScope.accountRef === target.accountRef)
+      && (!target.accountNativeIdentity || !cachedScope.accountNativeIdentity
+        || cachedScope.accountNativeIdentity === target.accountNativeIdentity)
+    );
+    const cachedParamsMatch = (!requestedProvider || requestedProvider === cachedProvider)
+      && (!requestedAccountRef || !target.accountRef || target.accountRef === requestedAccountRef);
     const cachedTargetCurrent = target.observationGeneration === expectedGeneration
       && Boolean(cachedTab)
       && cachedLive?.conversation_id === target.conversationId
-      && cachedLive?.convKey === target.convKey;
+      && cachedLive?.convKey === target.convKey
+      && cachedScopeMatches
+      && cachedParamsMatch;
     if (!cachedTargetCurrent) {
+      if (!cachedScopeMatches || !cachedParamsMatch) targetIdentityMismatch = true;
       browserSessionTargets.delete(sessionRef);
       target = null;
     }
@@ -4896,6 +4972,8 @@ async function handleBrowserActuation(command) {
             providerRecovery,
             canonicalUrlRecovery,
             expectedGeneration,
+            sessionRef,
+            String(params.account_ref || "") || null,
           );
           if (existing.ambiguous) {
             await postBrowserActuationEvidence(
@@ -4909,6 +4987,24 @@ async function handleBrowserActuation(command) {
             return;
           }
           target = existing.target;
+          if (target && getProviderEntry(providerRecovery)?.accountScopedUrl === true) {
+            let verifiedLive = null;
+            try {
+              verifiedLive = await sendTabMessageWithTimeout(
+                target.tabId,
+                { type: "h2w_get_convkey", verifyIdentity: true },
+                1000,
+              );
+            } catch (_) {}
+            const verifiedScope = browserTabScopes.get(target.tabId) || null;
+            if (!verifiedLive
+                || verifiedLive.browserSessionRef !== sessionRef
+                || Number(verifiedLive.browserGeneration || 0) !== expectedGeneration
+                || (verifiedScope && verifiedScope.sessionRef && verifiedScope.sessionRef !== sessionRef)) {
+              targetIdentityMismatch = true;
+              target = null;
+            }
+          }
           if (target) browserSessionTargets.set(sessionRef, target);
         }
       }
@@ -4990,7 +5086,7 @@ async function handleBrowserActuation(command) {
         actuationId,
         unavailableBrowserActuationEvidence(
           expectedGeneration,
-          "browser_session_target_unavailable",
+          targetIdentityMismatch ? "browser_session_account_mismatch" : "browser_session_target_unavailable",
           recovered.observedGeneration,
         ),
       );
@@ -5013,6 +5109,16 @@ async function handleBrowserActuation(command) {
   let tab = null;
   try { tab = await chrome.tabs.get(target.tabId); } catch (_) {}
   const targetProvider = target.provider || "chatgpt";
+  const targetProviderEntry = getProviderEntry(targetProvider);
+  if (targetProviderEntry?.tier === "experimental" && !experimentalSiteEnabled(targetProviderEntry.site)) {
+    invalidateProviderBrowserTargets(targetProviderEntry.site);
+    await closeTemporaryArchiveStatusTab();
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "browser_provider_disabled"),
+    );
+    return;
+  }
   const live = browserConversationInfo(targetProvider, tab?.url || "");
   if (!tab || live?.conversation_id !== target.conversationId || live?.convKey !== target.convKey) {
     browserSessionTargets.delete(sessionRef);
@@ -5022,6 +5128,60 @@ async function handleBrowserActuation(command) {
       unavailableBrowserActuationEvidence(expectedGeneration, "browser_session_tab_identity_mismatch"),
     );
     return;
+  }
+  const liveScope = browserTabScopes.get(target.tabId) || null;
+  const requestedAccountRef = String(params.account_ref || "").trim();
+  if (liveScope && (
+    liveScope.provider !== targetProvider
+    || liveScope.observationGeneration !== expectedGeneration
+    || (liveScope.sessionRef && liveScope.sessionRef !== actuationSessionRef)
+    || (target.accountRef && liveScope.accountRef && liveScope.accountRef !== target.accountRef)
+    || (requestedAccountRef && liveScope.accountRef && liveScope.accountRef !== requestedAccountRef)
+    || (target.accountNativeIdentity && liveScope.accountNativeIdentity
+      && liveScope.accountNativeIdentity !== target.accountNativeIdentity)
+  )) {
+    browserSessionTargets.delete(sessionRef);
+    await closeTemporaryArchiveStatusTab();
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "browser_session_account_mismatch"),
+    );
+    return;
+  }
+  if (targetProviderEntry?.accountScopedUrl === true
+      && (operation === "herdr_mcp.browser_dispatch.submit"
+        || operation === "herdr_mcp.browser_dispatch.stop")) {
+    let liveProbe = null;
+    try {
+      liveProbe = await sendTabMessageWithTimeout(
+        target.tabId,
+        { type: "h2w_get_convkey", verifyIdentity: true },
+        1000,
+      );
+    } catch (_) {}
+    const probedScope = browserTabScopes.get(target.tabId) || null;
+    const probedGeneration = Number(liveProbe?.browserGeneration || 0);
+    if (!liveProbe
+        || liveProbe.browserSessionRef !== actuationSessionRef
+        || probedGeneration !== expectedGeneration
+        || (probedScope && (
+          (probedScope.sessionRef && probedScope.sessionRef !== actuationSessionRef)
+          || (target.accountRef && probedScope.accountRef && probedScope.accountRef !== target.accountRef)
+          || (target.accountNativeIdentity && probedScope.accountNativeIdentity
+            && probedScope.accountNativeIdentity !== target.accountNativeIdentity)
+        ))) {
+      browserSessionTargets.delete(sessionRef);
+      await closeTemporaryArchiveStatusTab();
+      await postBrowserActuationEvidence(
+        actuationId,
+        unavailableBrowserActuationEvidence(
+          expectedGeneration,
+          "browser_session_account_mismatch",
+          Number.isSafeInteger(probedGeneration) && probedGeneration > 0 ? probedGeneration : expectedGeneration,
+        ),
+      );
+      return;
+    }
   }
   try {
     const actuationParams = operation === "herdr_mcp.browser_session.archive_status"
@@ -5036,6 +5196,8 @@ async function handleBrowserActuation(command) {
         expected_generation: expectedGeneration,
         params: actuationParams,
         expectedConvKey: target.convKey,
+        expectedSessionRef: actuationSessionRef,
+        expectedAccountNativeIdentity: target.accountNativeIdentity || liveScope?.accountNativeIdentity || null,
       },
     });
     const evidence = response?.evidence && typeof response.evidence === "object"
@@ -11406,7 +11568,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         registeringSite,
         String(msg.accountDisplayEmail || ""),
       );
-      if (registeringSite === "chatgpt" && sender.tab?.id && !accountNativeIdentity) {
+      if ((registeringSite === "chatgpt" || registeringProvider?.accountScopedUrl === true)
+          && sender.tab?.id
+          && !accountNativeIdentity) {
         browserTabScopes.delete(sender.tab.id);
         for (const [sessionRef, target] of browserSessionTargets) {
           if (target?.tabId === sender.tab.id) browserSessionTargets.delete(sessionRef);
@@ -11697,31 +11861,75 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "h2w_read_gemini_wiz_data") {
     void (async () => {
       await configReady;
-      const tabId = sender.tab?.id;
-      let senderOrigin = "";
-      try { senderOrigin = new URL(String(sender.tab?.url || "")).origin; } catch (_) {}
-      if (!tabId || senderOrigin !== "https://gemini.google.com" || !experimentalSiteEnabled("gemini")) {
+      const runtimeId = typeof chrome?.runtime?.id === "string" ? chrome.runtime.id : "";
+      const tabId = sender?.tab?.id;
+      const documentId = typeof sender?.documentId === "string" ? sender.documentId.trim() : "";
+      let senderUrlOrigin = "";
+      let tabUrlOrigin = "";
+      try { senderUrlOrigin = new URL(String(sender?.url || "")).origin; } catch (_) {}
+      try { tabUrlOrigin = new URL(String(sender?.tab?.url || "")).origin; } catch (_) {}
+      const senderOriginValid = sender?.origin === undefined || sender.origin === "https://gemini.google.com";
+      if (!runtimeId
+          || sender?.id !== runtimeId
+          || sender?.frameId !== 0
+          || !Number.isSafeInteger(tabId)
+          || tabId <= 0
+          || !documentId
+          || !senderOriginValid
+          || senderUrlOrigin !== "https://gemini.google.com"
+          || tabUrlOrigin !== "https://gemini.google.com"
+          || !experimentalSiteEnabled("gemini")) {
         sendResponse({ ok: false, error: "gemini-wiz-unavailable" });
         return;
       }
       try {
         const res = await chrome.scripting.executeScript({
-          target: { tabId },
+          target: { tabId, documentIds: [documentId] },
           world: "MAIN",
           func: () => {
             try {
+              if (location?.origin !== "https://gemini.google.com") return null;
               const wiz = window?.WIZ_global_data;
               if (!wiz || typeof wiz !== "object") return null;
-              return {
-                oPEP7c: typeof wiz.oPEP7c === "string" ? wiz.oPEP7c : null,
-                QrtxK: wiz.QrtxK != null ? String(wiz.QrtxK) : null,
-              };
+              const rawEmail = wiz.oPEP7c;
+              const rawIndex = wiz.QrtxK;
+              let email = null;
+              if (typeof rawEmail === "string") {
+                const normalized = rawEmail.trim().toLowerCase();
+                if (normalized.length > 0
+                    && normalized.length <= 320
+                    && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(normalized)) {
+                  email = normalized;
+                }
+              }
+              let userIndex = null;
+              if (typeof rawIndex === "string" || typeof rawIndex === "number") {
+                const normalizedIndex = String(rawIndex).trim();
+                if (/^(?:0|[1-9][0-9]?)$/.test(normalizedIndex)) {
+                  userIndex = normalizedIndex;
+                }
+              }
+              return { oPEP7c: email, QrtxK: userIndex };
             } catch (_) {
               return null;
             }
           },
         });
-        sendResponse({ ok: true, data: res?.[0]?.result || null });
+        const raw = res?.[0]?.result;
+        if (!raw || typeof raw !== "object") {
+          sendResponse({ ok: true, data: null });
+          return;
+        }
+        const email = typeof raw.oPEP7c === "string"
+            && raw.oPEP7c.length > 0
+            && raw.oPEP7c.length <= 320
+            && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(raw.oPEP7c)
+          ? raw.oPEP7c
+          : null;
+        const userIndex = typeof raw.QrtxK === "string" && /^(?:0|[1-9][0-9]?)$/.test(raw.QrtxK)
+          ? raw.QrtxK
+          : null;
+        sendResponse({ ok: true, data: { oPEP7c: email, QrtxK: userIndex } });
       } catch (e) {
         sendResponse({ ok: false, error: e?.message || String(e) });
       }
@@ -12020,6 +12228,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           "jevJudgeModel",
         ]);
       } catch (e) {}
+      for (const entry of PROVIDER_ENTRIES) {
+        if (entry.tier === "experimental" && !experimentalSiteEnabled(entry.site)) {
+          invalidateProviderBrowserTargets(entry.site);
+        }
+      }
       await syncDynamicContentScripts();
       void rebuildStreams();
       sendResponse({ ok: true });
@@ -12673,6 +12886,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === "h2w_browser_result") {
     void (async () => {
+      await configReady;
       const dispatchId = String(msg?.dispatch_id || "").trim();
       const provider = String(msg?.provider || "").trim();
       const sessionRef = String(msg?.session_ref || "").trim();
@@ -12680,6 +12894,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const acceptedUserMessageRef = String(msg?.accepted_user_message_ref || "").trim();
       const assistantMessageRef = String(msg?.assistant_message_ref || "").trim();
       const assistantText = String(msg?.assistant_text || "").trim();
+      const providerEntry = getProviderEntry(provider);
+      if (providerEntry?.tier === "experimental" && !experimentalSiteEnabled(providerEntry.site)) {
+        invalidateProviderBrowserTargets(providerEntry.site);
+        sendResponse({ ok: false, skipped: true, error: "experimental-site-disabled" });
+        return;
+      }
       if (!/^bd_[0-9a-f]{64}$/.test(dispatchId)
           || !provider
           || !sessionRef
