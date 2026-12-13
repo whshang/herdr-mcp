@@ -118,6 +118,7 @@ struct GitStatusCacheEntry {
 /// under that root — or under any alias sharing its repo identity — lands
 /// while the probe is in flight, so the stale result is never published.
 struct GitStatusInFlight {
+    owner: thread::ThreadId,
     done: Mutex<bool>,
     ready: Condvar,
     invalidated: std::sync::atomic::AtomicBool,
@@ -179,6 +180,54 @@ static GIT_STATUS_CACHE: OnceLock<Mutex<GitStatusCacheState>> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static DERIVE_ROUTING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DERIVE_ROUTING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DERIVE_ROUTING_DEPTH_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(2) };
+}
+
+#[cfg(test)]
+struct DeriveRoutingDepthGuard;
+
+#[cfg(test)]
+impl DeriveRoutingDepthGuard {
+    fn enter() -> Self {
+        let next = DERIVE_ROUTING_DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            depth.set(next);
+            next
+        });
+        let guard = Self;
+        let limit = DERIVE_ROUTING_DEPTH_LIMIT.with(std::cell::Cell::get);
+        assert!(
+            next <= limit,
+            "re-entrant projects::derive_routing call on the same thread (depth {next} > limit {limit})"
+        );
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for DeriveRoutingDepthGuard {
+    fn drop(&mut self) {
+        DERIVE_ROUTING_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(test)]
+struct DeriveRoutingDepthLimitGuard(usize);
+
+#[cfg(test)]
+impl DeriveRoutingDepthLimitGuard {
+    fn new(limit: usize) -> Self {
+        let prev = DERIVE_ROUTING_DEPTH_LIMIT.with(|cell| cell.replace(limit));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for DeriveRoutingDepthLimitGuard {
+    fn drop(&mut self) {
+        DERIVE_ROUTING_DEPTH_LIMIT.with(|cell| cell.set(self.0));
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +645,8 @@ pub fn derive(snapshot: &Value) -> ProjectTopology {
 /// recomputed.
 pub fn derive_routing(snapshot: &Value) -> ProjectTopology {
     #[cfg(test)]
+    let _depth_guard = DeriveRoutingDepthGuard::enter();
+    #[cfg(test)]
     DERIVE_ROUTING_CALLS.with(|count| count.set(count.get() + 1));
     derive_inner(snapshot, false)
 }
@@ -875,6 +926,9 @@ fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
 
 fn git_toplevel_tcc_safe(snapshot: &Value, cwd: &Path) -> Option<PathBuf> {
     if should_use_broker_for_toplevel(snapshot, cwd) {
+        if crate::tcc_broker::is_in_process_broker_dispatch() {
+            return None;
+        }
         return cached_git_status(snapshot, cwd).map(|status| status.root);
     }
     git_toplevel(cwd)
@@ -929,6 +983,9 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
             return entry.value.clone();
         }
         if let Some(waiter) = state.in_flight.get(&key).cloned() {
+            if waiter.owner == thread::current().id() {
+                return None;
+            }
             drop(state);
             let mut done = waiter
                 .done
@@ -1000,6 +1057,7 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
             continue;
         }
         let waiter = Arc::new(GitStatusInFlight {
+            owner: thread::current().id(),
             done: Mutex::new(false),
             ready: Condvar::new(),
             invalidated: std::sync::atomic::AtomicBool::new(false),
@@ -1241,7 +1299,11 @@ fn git_status_uncached(snapshot: &Value, root: &Path) -> Option<GitStatus> {
         .get()
         .and_then(|delays| delays.lock().ok().and_then(|map| map.get(root).copied()));
     let result = if should_use_stable_broker(snapshot, root) {
-        broker_git_status(snapshot, root)
+        if crate::tcc_broker::is_in_process_broker_dispatch() {
+            None
+        } else {
+            broker_git_status(snapshot, root)
+        }
     } else {
         git_status_direct(root).map(|(dirty, changed_files)| GitStatus {
             root: root.to_path_buf(),
@@ -1811,6 +1873,7 @@ mod tests {
         // Simulate a probe that died without its cleanup: an orphan marker
         // with no live prober. A waiter must not block on it forever.
         let orphan = Arc::new(GitStatusInFlight {
+            owner: thread::current().id(),
             done: Mutex::new(false),
             ready: Condvar::new(),
             invalidated: std::sync::atomic::AtomicBool::new(false),
@@ -2180,6 +2243,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn declared_protected_repo_storage_routes_linked_checkout_to_broker() {
+        let _env_guard = crate::test_env::lock();
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let checkout = PathBuf::from("/tmp/herdr-linked-checkout-not-present");
         let repo_root = home.join("Documents").join("repo-not-present");
@@ -2200,6 +2264,7 @@ mod tests {
 
     #[test]
     fn herdr_managed_worktree_root_discovery_does_not_require_broker() {
+        let _env_guard = crate::test_env::lock();
         let home = PathBuf::from(
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -2389,5 +2454,339 @@ mod tests {
         }
 
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct TestHomeRestore(Option<std::ffi::OsString>);
+    #[cfg(unix)]
+    impl Drop for TestHomeRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(val) => std::env::set_var("HOME", val),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
+    struct TestDirCleanup(PathBuf);
+    impl Drop for TestDirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn setup_test_home() -> (TestDirCleanup, TestHomeRestore, PathBuf, PathBuf) {
+        let base = temp_dir();
+        fs::create_dir_all(&base).unwrap();
+        let cleanup = TestDirCleanup(base.clone());
+        let base = fs::canonicalize(&base).unwrap();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let restore = TestHomeRestore(std::env::var_os("HOME"));
+        unsafe { std::env::set_var("HOME", &home) };
+        (cleanup, restore, base, home)
+    }
+
+    #[cfg(unix)]
+    fn run_test_git(dir: &Path, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(unix)]
+    fn activate_test_host_tcc(
+        home: &Path,
+        ttl_ms: u64,
+        with_identity: bool,
+        now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> (
+        Arc<crate::tcc_auth::HostTccController>,
+        crate::tcc_auth::HostTccActiveGuard,
+    ) {
+        let config_dir = home.join(".config/herdr-mcp");
+        fs::create_dir_all(&config_dir).unwrap();
+        let identity = with_identity.then(|| crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        });
+        let controller = Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            cfg!(target_os = "macos"),
+            config_dir,
+            None,
+            Some(crate::tcc_auth::managed_host_bundle_path(home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            identity,
+            ttl_ms,
+            Arc::new(|| crate::tcc_auth::BoundedProbeOutcome::Granted),
+            now_fn,
+        ));
+        let guard = crate::tcc_auth::HostTccActiveGuard::activate(controller.clone());
+        (controller, guard)
+    }
+
+    #[cfg(unix)]
+    fn test_workspace_snapshot(cwd: &Path, worktree: Option<(&Path, &Path)>) -> Value {
+        let mut ws = json!({"workspace_id": "w1", "name": "main"});
+        if let Some((checkout, repo_root)) = worktree {
+            ws["worktree"] = json!({
+                "checkout_path": checkout.to_string_lossy(),
+                "repo_root": repo_root.to_string_lossy(),
+            });
+        }
+        json!({
+            "workspaces": [ws],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": cwd.to_string_lossy()}],
+            "agents": []
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_host_in_process_tcc_derive_routing_does_not_recurse_on_protected_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, base, home) = setup_test_home();
+        let repo = home.join("Documents/repro-repo");
+        let alias = base.join("alias-to-protected");
+        fs::create_dir_all(&repo).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        let hello = repo.join("hello.txt");
+        fs::write(&hello, "hello single-host\n").unwrap();
+        symlink(&repo, &alias).unwrap();
+
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        let snapshot = test_workspace_snapshot(&repo, None);
+        let alias_snapshot = test_workspace_snapshot(&alias, None);
+
+        // Inside in-process broker dispatch, nested derive_routing stays at depth 1.
+        {
+            let _limit = DeriveRoutingDepthLimitGuard::new(1);
+            invalidate_git_status_cache_all();
+            reset_derive_routing_call_count();
+            let git_val = crate::tcc_broker::route_fs_git(
+                "git",
+                &snapshot,
+                &json!({"root": repo.to_string_lossy(), "action": "status"}),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(derive_routing_call_count(), 1);
+            assert_eq!(git_val["ok"], false, "unexpected git result: {git_val}");
+            assert_eq!(git_val["reason"], "outside_managed_roots");
+
+            let fs_val = crate::tcc_broker::route_fs_git(
+                "fs_read",
+                &snapshot,
+                &json!({"path": hello.to_string_lossy()}),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(fs_val["ok"], true, "unexpected fs_read result: {fs_val}");
+            assert!(
+                fs_val["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("hello single-host")
+            );
+
+            invalidate_git_status_cache_all();
+            reset_derive_routing_call_count();
+            let full = derive(&snapshot);
+            assert_eq!(derive_routing_call_count(), 1);
+            let full_project = full.projects.get(&repo).expect("repo cwd missing");
+            assert_eq!(full_project.vcs, None);
+            assert!(!full_project.managed);
+        }
+
+        // Outside dispatch, derive_routing enters broker once (inner depth 2) and stops.
+        for (snap, path) in [(&snapshot, &repo), (&alias_snapshot, &alias)] {
+            invalidate_git_status_cache_all();
+            reset_derive_routing_call_count();
+            let topology = derive_routing(snap);
+            assert_eq!(derive_routing_call_count(), 2);
+            let project = topology.projects.get(path).expect("cwd missing");
+            assert_eq!(project.vcs, None);
+            assert!(!project.managed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_host_declared_herdr_worktree_observes_git_status_with_stale_auth_cache() {
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, base, home) = setup_test_home();
+        let normal_repo = base.join("normal-repo");
+        let worktree = home.join(".herdr/worktrees/normal-repo/feature");
+        fs::create_dir_all(&normal_repo).unwrap();
+        fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+
+        run_test_git(&normal_repo, &["init", "-q"]);
+        fs::write(normal_repo.join("README.md"), "init\n").unwrap();
+        run_test_git(&normal_repo, &["add", "README.md"]);
+        run_test_git(
+            &normal_repo,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        run_test_git(
+            &normal_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        fs::write(worktree.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        let now_ms = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+        let clock = now_ms.clone();
+        let (controller, _host_tcc_guard) = activate_test_host_tcc(
+            &home,
+            5_000,
+            false,
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+        let _ = controller.verify_now();
+        now_ms.store(1_700_000_006_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+
+        let snapshot = test_workspace_snapshot(&worktree, Some((&worktree, &normal_repo)));
+        let _limit = DeriveRoutingDepthLimitGuard::new(1);
+        invalidate_git_status_cache_all();
+        let topology = derive(&snapshot);
+        let project = topology
+            .projects
+            .get(&worktree)
+            .expect("declared worktree root missing");
+        assert_eq!(project.vcs, Some("git"));
+        assert!(project.managed);
+        assert!(project.git_status_observed);
+        assert!(project.dirty);
+        assert_eq!(project.changed_files, 1);
+        assert_eq!(project.git_status_source, Some("tcc_broker"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_host_declared_secret_protected_repo_still_refused_by_validate_existing() {
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, _base, home) = setup_test_home();
+        let secret_repo = home.join("Documents/.ssh/repo");
+        fs::create_dir_all(&secret_repo).unwrap();
+        run_test_git(&secret_repo, &["init", "-q"]);
+        fs::write(secret_repo.join("dirty.txt"), "secret\n").unwrap();
+
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        let (controller, _host_tcc_guard) =
+            activate_test_host_tcc(&home, 60_000, true, Arc::new(|| 1_700_000_000_000));
+        let verified = controller.verify_now();
+        assert!(verified.ready);
+        assert!(crate::tcc_auth::managed_host_protected_roots_ready_cached());
+
+        let snapshot = test_workspace_snapshot(&secret_repo, Some((&secret_repo, &secret_repo)));
+        let _limit = DeriveRoutingDepthLimitGuard::new(1);
+        invalidate_git_status_cache_all();
+        let topology = derive(&snapshot);
+        let project = topology
+            .projects
+            .get(&secret_repo)
+            .expect("declared secret repo root missing");
+        assert!(!project.git_status_observed);
+        assert!(!project.dirty);
+        assert_eq!(project.changed_files, 0);
+
+        let git_val = crate::tcc_broker::route_fs_git(
+            "git",
+            &snapshot,
+            &json!({"root": secret_repo.to_string_lossy(), "action": "status"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(git_val["ok"], false, "unexpected git result: {git_val}");
+        assert_eq!(git_val["reason"], "secret_path_denied");
+    }
+
+    #[test]
+    fn cached_git_status_breaks_same_thread_reentrancy_without_waiting() {
+        struct InFlightCleanup(PathBuf);
+        impl Drop for InFlightCleanup {
+            fn drop(&mut self) {
+                if let Some(cache) = GIT_STATUS_CACHE.get() {
+                    let mut state = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.in_flight.remove(&self.0);
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_dir();
+        invalidate_git_status_cache_all();
+        reset_git_status_probe_count(&root);
+        let in_flight = Arc::new(GitStatusInFlight {
+            owner: thread::current().id(),
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+            invalidated: std::sync::atomic::AtomicBool::new(false),
+            repo_identity: None,
+            started_epoch: 0,
+        });
+        GIT_STATUS_CACHE
+            .get_or_init(|| Mutex::new(GitStatusCacheState::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+            .insert(root.clone(), in_flight.clone());
+        let _cleanup = InFlightCleanup(root.clone());
+
+        let result = cached_git_status(&json!({}), &root);
+        assert!(result.is_none());
+        assert!(
+            !in_flight
+                .invalidated
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(!*in_flight.done.lock().unwrap());
+        assert_eq!(git_status_probe_count(&root), 0);
+        let still_registered = GIT_STATUS_CACHE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .in_flight
+            .get(&root)
+            .is_some_and(|current| Arc::ptr_eq(current, &in_flight));
+        assert!(
+            still_registered,
+            "same-thread re-entry must leave outer in_flight marker intact"
+        );
     }
 }
