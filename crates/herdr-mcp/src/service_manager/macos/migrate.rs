@@ -1427,10 +1427,13 @@ pub(super) fn execute_host_migration(
     } else {
         None
     };
-    let use_app_bundle = paths
-        .config_dir
-        .join("local-signing-identity.json")
-        .exists();
+    // An explicit `--app` must never silently fall back to the bare
+    // single-host layout; a missing identity is refused by App signing.
+    let use_app_bundle = app
+        || paths
+            .config_dir
+            .join("local-signing-identity.json")
+            .exists();
     if should_pause_for_first_app_grant(use_app_bundle, || {
         crate::updater::is_confirmed_bridge_generation(&paths.config_dir)
     })? {
