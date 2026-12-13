@@ -897,12 +897,15 @@ struct GitStatus {
 }
 
 fn git_statuses(snapshot: &Value, roots: &[PathBuf]) -> HashMap<PathBuf, GitStatus> {
+    let in_broker_dispatch = crate::tcc_broker::is_in_process_broker_dispatch();
     thread::scope(|scope| {
         let jobs = roots
             .iter()
             .map(|root| {
                 let root = root.clone();
                 scope.spawn(move || {
+                    let _dispatch_guard = in_broker_dispatch
+                        .then(crate::tcc_broker::InProcessBrokerDispatchGuard::enter);
                     let status = cached_git_status(snapshot, &root);
                     (root, status)
                 })
@@ -916,8 +919,41 @@ fn git_statuses(snapshot: &Value, roots: &[PathBuf]) -> HashMap<PathBuf, GitStat
     })
 }
 
+std::thread_local! {
+    static IN_FLIGHT_GIT_STATUS_KEYS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ActiveGitStatusProbeGuard {
+    key: PathBuf,
+}
+
+impl ActiveGitStatusProbeGuard {
+    fn enter(key: PathBuf) -> Self {
+        IN_FLIGHT_GIT_STATUS_KEYS.with(|keys| keys.borrow_mut().push(key.clone()));
+        Self { key }
+    }
+}
+
+impl Drop for ActiveGitStatusProbeGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_GIT_STATUS_KEYS.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            if let Some(pos) = keys.iter().rposition(|entry| entry == &self.key) {
+                keys.remove(pos);
+            }
+        });
+    }
+}
+
 fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
     let key = root.to_path_buf();
+    // Same-thread re-entrancy guard: if this thread already owns an in-flight
+    // probe for `key`, waiting on `in_flight[key]` would deadlock and evict our
+    // own ancestor probe every `GIT_STATUS_WAIT_TIMEOUT`.
+    if IN_FLIGHT_GIT_STATUS_KEYS.with(|keys| keys.borrow().iter().any(|active| active == &key)) {
+        return None;
+    }
     let cache = GIT_STATUS_CACHE.get_or_init(|| Mutex::new(GitStatusCacheState::default()));
     loop {
         let state = cache
@@ -1015,6 +1051,7 @@ fn cached_git_status(snapshot: &Value, root: &Path) -> Option<GitStatus> {
             key: key.clone(),
             waiter: waiter.clone(),
         };
+        let _active_probe_guard = ActiveGitStatusProbeGuard::enter(key.clone());
         let value = git_status_uncached(snapshot, root);
         let mut state = cache
             .lock()
@@ -1315,7 +1352,9 @@ fn repo_identity_for(root: &Path) -> Option<PathBuf> {
 }
 
 fn should_use_stable_broker(snapshot: &Value, path: &Path) -> bool {
-    if crate::tcc_broker::is_broker_child_process() {
+    if crate::tcc_broker::is_broker_child_process()
+        || crate::tcc_broker::is_in_process_broker_dispatch()
+    {
         return false;
     }
     // Decide from the lexical form first: resolving a protected path to answer
@@ -2389,5 +2428,210 @@ mod tests {
         }
 
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn single_host_in_process_tcc_derive_routing_does_not_recurse_on_protected_cwd() {
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(val) => std::env::set_var("HOME", val),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            }
+        }
+        struct WaitTimeoutRestore(PathBuf);
+        impl Drop for WaitTimeoutRestore {
+            fn drop(&mut self) {
+                set_git_status_wait_timeout(&self.0, None);
+            }
+        }
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let base = temp_dir();
+        fs::create_dir_all(&base).unwrap();
+        let _dir_cleanup = DirCleanup(base.clone());
+        let base = fs::canonicalize(&base).unwrap();
+        let home = base.join("home");
+        let config_dir = home.join(".config/herdr-mcp");
+        let docs = home.join("Documents");
+        let repo = docs.join("repro-repo");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let hello = repo.join("hello.txt");
+        fs::write(&hello, "hello single-host\n").unwrap();
+
+        let _home_guard = HomeRestore(std::env::var_os("HOME"));
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        let _wait_restore = WaitTimeoutRestore(repo.clone());
+        set_git_status_wait_timeout(&repo, Some(Duration::from_millis(50)));
+        invalidate_git_status_cache_all();
+
+        let snapshot = json!({
+            "workspaces": [{"workspace_id": "w1", "name": "main"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": repo.to_string_lossy()}],
+            "agents": []
+        });
+
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+
+        // Case A: ungranted host TCC must complete promptly without recursing.
+        let lock_token = crate::test_env::lock_token_if_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let snap_a = snapshot.clone();
+        let repo_a = repo.clone();
+        let hello_a = hello.clone();
+        std::thread::spawn(move || {
+            let _adopted = crate::test_env::adopt_lock_token(lock_token);
+            let topology = derive_routing(&snap_a);
+            let git_res = crate::tcc_broker::route_fs_git(
+                "git",
+                &snap_a,
+                &json!({"root": repo_a.to_string_lossy(), "action": "status"}),
+            );
+            let fs_res = crate::tcc_broker::route_fs_git(
+                "fs_read",
+                &snap_a,
+                &json!({"path": hello_a.to_string_lossy()}),
+            );
+            let _ = tx.send((topology, git_res, fs_res));
+        });
+        let (topology_a, git_res_a, fs_res_a) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("derive_routing + route_fs_git must not hang/recurse");
+        let project_a = topology_a
+            .projects
+            .get(&repo)
+            .expect("operational fallback should retain repo cwd");
+        assert_eq!(project_a.vcs, None);
+        assert!(!project_a.managed);
+        let git_val_a = git_res_a.unwrap().unwrap();
+        assert_eq!(git_val_a["ok"], false);
+        assert!(fs_res_a.unwrap().is_ok());
+        let (reqs_a, _) = crate::tcc_broker::in_process_tcc_stats();
+        assert!(
+            reqs_a <= 5,
+            "expected bounded in-process TCC requests without recursion, got {reqs_a}"
+        );
+
+        // Case B: granted host TCC discovers the protected Git root and serves fs_read.
+        invalidate_git_status_cache_all();
+        let bundle = crate::tcc_auth::managed_host_bundle_path(&home);
+        let identity = crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = std::sync::Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            Some(bundle),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            60_000,
+            std::sync::Arc::new(|| crate::tcc_auth::BoundedProbeOutcome::Granted),
+            std::sync::Arc::new(|| 1_700_000_000_000),
+        ));
+        let _host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(controller.clone());
+        let verified = controller.verify_now();
+        assert!(verified.ready);
+
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let snap_b = snapshot.clone();
+        let hello_b = hello.clone();
+        std::thread::spawn(move || {
+            let _adopted = crate::test_env::adopt_lock_token(lock_token);
+            let topology = derive_routing(&snap_b);
+            let full = derive(&snap_b);
+            let fs_res = crate::tcc_broker::route_fs_git(
+                "fs_read",
+                &snap_b,
+                &json!({"path": hello_b.to_string_lossy()}),
+            );
+            let _ = tx_b.send((topology, full, fs_res));
+        });
+        let (topology_b, full_b, fs_res_b) = rx_b
+            .recv_timeout(Duration::from_secs(2))
+            .expect("granted host TCC derive/route_fs_git must not hang/recurse");
+        assert_eq!(topology_b.projects[&repo].vcs, Some("git"));
+        assert!(topology_b.projects[&repo].managed);
+        assert!(full_b.projects[&repo].git_status_observed);
+        let fs_val_b = fs_res_b.unwrap().unwrap();
+        assert_eq!(
+            fs_val_b["ok"], true,
+            "unexpected fs_read result: {fs_val_b}"
+        );
+        assert!(
+            fs_val_b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("hello single-host")
+        );
+    }
+
+    #[test]
+    fn cached_git_status_breaks_same_thread_reentrancy_without_waiting() {
+        struct InFlightCleanup(PathBuf);
+        impl Drop for InFlightCleanup {
+            fn drop(&mut self) {
+                if let Some(cache) = GIT_STATUS_CACHE.get() {
+                    let mut state = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.in_flight.remove(&self.0);
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_dir();
+        invalidate_git_status_cache_all();
+        let in_flight = Arc::new(GitStatusInFlight {
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+            invalidated: std::sync::atomic::AtomicBool::new(false),
+            repo_identity: None,
+            started_epoch: 0,
+        });
+        GIT_STATUS_CACHE
+            .get_or_init(|| Mutex::new(GitStatusCacheState::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+            .insert(root.clone(), in_flight);
+        let _cleanup = InFlightCleanup(root.clone());
+
+        let _active = ActiveGitStatusProbeGuard::enter(root.clone());
+        let started = std::time::Instant::now();
+        let result = cached_git_status(&json!({}), &root);
+        assert!(result.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "re-entrant cached_git_status waited on its own in-flight marker ({:?})",
+            started.elapsed()
+        );
     }
 }
