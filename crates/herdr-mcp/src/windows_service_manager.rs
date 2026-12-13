@@ -363,17 +363,20 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
         ServiceCommand::Status => print_json(&status_value()?)?,
         ServiceCommand::Start => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             require_autostart(&paths)?;
             start_runtime(&paths)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Stop => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             stop_managed_process(&paths.host_process, HOST_KIND)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Restart => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             require_autostart(&paths)?;
             stop_managed_process(&paths.host_process, HOST_KIND)?;
             start_runtime(&paths)?;
@@ -1322,6 +1325,7 @@ fn remove_windows_user_cli(paths: &WindowsPaths) -> Result<bool, String> {
 
 fn uninstall() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
+    let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     stop_managed_process(&paths.host_process, HOST_KIND)?;
     remove_autostart_if_owned(&paths)?;
     set_link_enabled(&paths, false)?;
