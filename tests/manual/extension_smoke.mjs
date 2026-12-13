@@ -250,15 +250,18 @@ ok(backgroundSource.includes('operation === "herdr_mcp.browser_page.lifecycle"')
     && backgroundSource.includes('ownership: page.ownership')
     && !backgroundSource.includes('tab_id: page.tab_id'),
   "BrowserPage lifecycle opens inactive owned tabs, preserves claimed user tabs, and keeps raw tab ids extension-local");
-ok(backgroundSource.includes("EXPERIMENTAL_SITE_PERMISSION_PATTERNS")
-    && backgroundSource.includes('gemini: "https://gemini.google.com/*"')
-    && backgroundSource.includes("await hasHostPermission(EXPERIMENTAL_SITE_PERMISSION_PATTERNS[site])"),
+ok(backgroundSource.includes("PROVIDER_REGISTRY")
+    && backgroundSource.includes('tier: "experimental"')
+    && backgroundSource.includes('permPattern: "https://gemini.google.com/*"')
+    && backgroundSource.includes("experimentalSiteEnabled(entry.site)")
+    && backgroundSource.includes("await hasHostPermission(entry.permPattern)"),
   "experimental content-script registration requires its feature flag and live Chrome access to the target origin");
-ok(backgroundSource.includes("SUPPORTED_SITE_PERMISSION_PATTERNS")
-    && backgroundSource.includes('grok: "https://grok.com/*"')
+ok(backgroundSource.includes("PROVIDER_REGISTRY")
+    && backgroundSource.includes('tier: "supported_dynamic"')
+    && backgroundSource.includes('permPattern: "https://grok.com/*"')
     && backgroundSource.includes('id: "herdr-supported-grok"')
     && backgroundSource.includes('RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS = ["herdr-experimental-grok"]')
-    && backgroundSource.includes("await hasHostPermission(permissionPattern)")
+    && backgroundSource.includes("await hasHostPermission(entry.permPattern)")
     && !backgroundSource.includes("syncSupportedOptionalContentScripts")
     && manifest.host_permissions?.includes("<all_urls>"),
   "supported Grok inherits install-time all-site access and still fails closed if Chrome restricts its origin");

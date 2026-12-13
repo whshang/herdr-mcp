@@ -84,73 +84,201 @@ const BROWSER_IDENTITY_SHAPE_EVIDENCE_KEYS = Object.freeze({
 const CHATGPT_PERF_SCRIPT_VERSION = "9";
 const CHATGPT_PERF_VERSION_STORAGE_KEY = "chatgptPerfScriptVersion";
 const CHATGPT_PERF_MIGRATION_ALARM = "h2w-chatgpt-perf-migration";
-const CORE_TAB_URLS = ["*://claude.ai/*", "*://chatgpt.com/*"];
-const EXPERIMENTAL_TAB_URLS = {
-  "z.ai": "*://chat.z.ai/*",
-  deepseek: "*://chat.deepseek.com/*",
-  gemini: "*://gemini.google.com/*",
-};
-const EXPERIMENTAL_SITE_PERMISSION_PATTERNS = {
-  "z.ai": "https://chat.z.ai/*",
-  deepseek: "https://chat.deepseek.com/*",
-  gemini: "https://gemini.google.com/*",
-};
-const SUPPORTED_DYNAMIC_TAB_URLS = { grok: "*://grok.com/*" };
-const SUPPORTED_SITE_PERMISSION_PATTERNS = { grok: "https://grok.com/*" };
-const EXPERIMENTAL_CONTENT_SCRIPTS = [
-  {
-    id: "herdr-experimental-zai",
-    site: "z.ai",
-    matches: ["https://chat.z.ai/*"],
-    js: [
-      "content/base.js", "content/injector/zai.js", "content/webmcp/speaks-json.js",
-      "content/webmcp/json-bridge-core.js", "content/webmcp/json-bridge.js", "performance-core.js",
-      "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-      "content/hud/hud.js", "content/wake.js",
-    ],
-    runAt: "document_idle",
-    persistAcrossSessions: true,
-  },
-  {
-    id: "herdr-experimental-deepseek",
-    site: "deepseek",
-    matches: ["https://chat.deepseek.com/*"],
-    js: [
-      "content/base.js", "content/injector/deepseek.js", "content/webmcp/speaks-json.js",
-      "content/webmcp/json-bridge-core.js", "content/webmcp/json-bridge.js", "performance-core.js",
-      "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-      "content/hud/hud.js", "content/wake.js",
-    ],
-    runAt: "document_idle",
-    persistAcrossSessions: true,
-  },
-  {
-    id: "herdr-experimental-gemini",
-    site: "gemini",
-    matches: ["https://gemini.google.com/*"],
-    js: [
-      "content/base.js", "content/injector/gemini.js", "performance-core.js",
-      "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-      "content/hud/hud.js", "content/wake.js",
-    ],
-    runAt: "document_idle",
-    persistAcrossSessions: true,
-  },
-];
-const SUPPORTED_DYNAMIC_CONTENT_SCRIPTS = [
-  {
-    id: "herdr-supported-grok",
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isRootSiteHomeUrl = (url) => url.pathname === "/" && !url.search && !url.hash;
+const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
+  chatgpt: Object.freeze({
+    site: "chatgpt",
+    tier: "core",
+    origin: "https://chatgpt.com",
+    tabPattern: "*://chatgpt.com/*",
+    permPattern: "https://chatgpt.com/*",
+    experimentalFlag: null,
+    scriptSpec: null,
+    parseConversation: chatGptConversationInfo,
+    isHome: null,
+    label: "ChatGPT",
+  }),
+  claude: Object.freeze({
+    site: "claude",
+    tier: "core",
+    origin: "https://claude.ai",
+    tabPattern: "*://claude.ai/*",
+    permPattern: "https://claude.ai/*",
+    experimentalFlag: null,
+    scriptSpec: null,
+    parseConversation(rawUrl) {
+      try {
+        const url = new URL(String(rawUrl || ""));
+        if (url.origin !== "https://claude.ai") return null;
+        const match = url.pathname.match(/^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
+        if (!match) return null;
+        const conversationId = match[1].toLowerCase();
+        return {
+          site: "claude",
+          conversation_id: conversationId,
+          project_id: null,
+          convKey: `${url.origin}/chat/${conversationId}`,
+        };
+      } catch (_) {
+        return null;
+      }
+    },
+    isHome: isRootSiteHomeUrl,
+    label: "Claude",
+  }),
+  grok: Object.freeze({
     site: "grok",
-    matches: ["https://grok.com/*"],
-    js: [
-      "content/base.js", "content/injector/grok.js", "performance-core.js",
-      "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
-      "content/hud/hud.js", "content/wake.js",
-    ],
-    runAt: "document_idle",
-    persistAcrossSessions: true,
-  },
-];
+    tier: "supported_dynamic",
+    origin: "https://grok.com",
+    tabPattern: "*://grok.com/*",
+    permPattern: "https://grok.com/*",
+    experimentalFlag: null,
+    scriptSpec: Object.freeze({
+      id: "herdr-supported-grok",
+      matches: ["https://grok.com/*"],
+      js: [
+        "content/base.js", "content/injector/grok.js", "performance-core.js",
+        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
+        "content/hud/hud.js", "content/wake.js",
+      ],
+      runAt: "document_idle",
+      persistAcrossSessions: true,
+    }),
+    parseConversation(rawUrl) {
+      try {
+        const url = new URL(String(rawUrl || ""));
+        if (url.origin !== "https://grok.com") return null;
+        const directMatch = url.pathname.match(/^\/(c|bot)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
+        if (directMatch) {
+          const prefix = directMatch[1].toLowerCase();
+          const conversationId = directMatch[2].toLowerCase();
+          return {
+            site: "grok",
+            conversation_id: conversationId,
+            project_id: null,
+            convKey: `${url.origin}/${prefix}/${conversationId}`,
+          };
+        }
+
+        const projectMatch = url.pathname.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
+        const chatValues = url.searchParams.getAll("chat");
+        if (!projectMatch || chatValues.length !== 1 || !UUID_RE.test(chatValues[0])) return null;
+        const projectId = projectMatch[1].toLowerCase();
+        const conversationId = chatValues[0].toLowerCase();
+        return {
+          site: "grok",
+          conversation_id: conversationId,
+          project_id: projectId,
+          pageKey: providerProjectPageKey("grok", projectId),
+          convKey: `${url.origin}/project/${projectId}?chat=${conversationId}`,
+        };
+      } catch (_) {
+        return null;
+      }
+    },
+    isHome: isRootSiteHomeUrl,
+    label: "Grok",
+  }),
+  "z.ai": Object.freeze({
+    site: "z.ai",
+    tier: "experimental",
+    origin: "https://chat.z.ai",
+    tabPattern: "*://chat.z.ai/*",
+    permPattern: "https://chat.z.ai/*",
+    experimentalFlag: "experimentalZAiEnabled",
+    scriptSpec: Object.freeze({
+      id: "herdr-experimental-zai",
+      matches: ["https://chat.z.ai/*"],
+      js: [
+        "content/base.js", "content/injector/zai.js", "content/webmcp/speaks-json.js",
+        "content/webmcp/json-bridge-core.js", "content/webmcp/json-bridge.js", "performance-core.js",
+        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
+        "content/hud/hud.js", "content/wake.js",
+      ],
+      runAt: "document_idle",
+      persistAcrossSessions: true,
+    }),
+    parseConversation: null,
+    isHome: null,
+    label: "z.ai",
+  }),
+  deepseek: Object.freeze({
+    site: "deepseek",
+    tier: "experimental",
+    origin: "https://chat.deepseek.com",
+    tabPattern: "*://chat.deepseek.com/*",
+    permPattern: "https://chat.deepseek.com/*",
+    experimentalFlag: "experimentalDeepSeekEnabled",
+    scriptSpec: Object.freeze({
+      id: "herdr-experimental-deepseek",
+      matches: ["https://chat.deepseek.com/*"],
+      js: [
+        "content/base.js", "content/injector/deepseek.js", "content/webmcp/speaks-json.js",
+        "content/webmcp/json-bridge-core.js", "content/webmcp/json-bridge.js", "performance-core.js",
+        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
+        "content/hud/hud.js", "content/wake.js",
+      ],
+      runAt: "document_idle",
+      persistAcrossSessions: true,
+    }),
+    parseConversation: null,
+    isHome: null,
+    label: "DeepSeek",
+  }),
+  gemini: Object.freeze({
+    site: "gemini",
+    tier: "experimental",
+    origin: "https://gemini.google.com",
+    tabPattern: "*://gemini.google.com/*",
+    permPattern: "https://gemini.google.com/*",
+    experimentalFlag: "experimentalGeminiEnabled",
+    scriptSpec: Object.freeze({
+      id: "herdr-experimental-gemini",
+      matches: ["https://gemini.google.com/*"],
+      js: [
+        "content/base.js", "content/injector/gemini.js", "performance-core.js",
+        "content/hud/state-view.js", "content/hud/tooltip.js", "content/hud/renderer.js",
+        "content/hud/hud.js", "content/wake.js",
+      ],
+      runAt: "document_idle",
+      persistAcrossSessions: true,
+    }),
+    parseConversation(rawUrl) {
+      try {
+        const url = new URL(String(rawUrl || ""));
+        if (url.origin !== "https://gemini.google.com") return null;
+        const appMatch = url.pathname.match(/^\/app\/([^/?#]+)\/?$/);
+        const sparkMatch = url.pathname.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)\/?$/);
+        const encodedId = appMatch?.[1] || sparkMatch?.[2] || null;
+        if (!encodedId) return null;
+        const conversationId = decodeURIComponent(encodedId);
+        if (!conversationId || conversationId.length > 512 || /[\u0000-\u001f\u007f]/.test(conversationId)) return null;
+        const convKey = appMatch
+          ? `${url.origin}/app/${encodeURIComponent(conversationId)}`
+          : `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`;
+        return {
+          site: "gemini",
+          conversation_id: conversationId,
+          project_id: null,
+          convKey,
+        };
+      } catch (_) {
+        return null;
+      }
+    },
+    isHome: null,
+    label: "Gemini",
+  }),
+}));
+const PROVIDER_ENTRIES = Object.freeze(Object.values(PROVIDER_REGISTRY));
+const PROVIDER_BY_ORIGIN = new Map(PROVIDER_ENTRIES.map((entry) => [entry.origin, entry]));
+function supportedBrowserRegistryProviders() {
+  return PROVIDER_ENTRIES.filter(
+    (entry) => (entry.tier === "core" || entry.tier === "supported_dynamic")
+      && typeof entry.parseConversation === "function",
+  );
+}
 const RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS = ["herdr-experimental-grok"];
 const PUSH_CONNECT_MS = 5000;
 // The Rust push endpoint emits an SSE heartbeat every 15s. A Native Messaging
@@ -338,31 +466,27 @@ function isJsonBridgeConversation(convKey) {
 }
 
 function experimentalSiteEnabled(site) {
-  if (site === "z.ai") return CFG.experimentalZAiEnabled === true;
-  if (site === "deepseek") return CFG.experimentalDeepSeekEnabled === true;
-  if (site === "gemini") return CFG.experimentalGeminiEnabled === true;
-  return true;
+  const flag = PROVIDER_REGISTRY[site]?.experimentalFlag;
+  return flag ? CFG[flag] === true : true;
 }
 
 async function activeH2WTabUrls() {
-  const urls = [...CORE_TAB_URLS];
-  for (const [site, pattern] of Object.entries(EXPERIMENTAL_TAB_URLS)) {
-    if (experimentalSiteEnabled(site)) urls.push(pattern);
-  }
-  for (const [site, pattern] of Object.entries(SUPPORTED_DYNAMIC_TAB_URLS)) {
-    const permissionPattern = SUPPORTED_SITE_PERMISSION_PATTERNS[site];
-    if (permissionPattern && await hasHostPermission(permissionPattern)) urls.push(pattern);
+  const urls = [];
+  for (const entry of PROVIDER_ENTRIES) {
+    if (entry.tier === "core") {
+      urls.push(entry.tabPattern);
+    } else if (entry.tier === "experimental") {
+      if (experimentalSiteEnabled(entry.site)) urls.push(entry.tabPattern);
+    } else if (entry.tier === "supported_dynamic") {
+      if (entry.permPattern && await hasHostPermission(entry.permPattern)) urls.push(entry.tabPattern);
+    }
   }
   return urls;
 }
 
 async function activeH2WTabUrlsForProvider(provider) {
   const urls = await activeH2WTabUrls();
-  const pattern = provider === "chatgpt"
-    ? "*://chatgpt.com/*"
-    : provider === "claude"
-      ? "*://claude.ai/*"
-      : EXPERIMENTAL_TAB_URLS[provider] || SUPPORTED_DYNAMIC_TAB_URLS[provider] || null;
+  const pattern = PROVIDER_REGISTRY[provider]?.tabPattern || null;
   if (!pattern) return urls;
   return urls.includes(pattern) ? [pattern] : [];
 }
@@ -407,78 +531,62 @@ async function reloadOpenTabsAfterDynamicRegistration(site, matches) {
   }
 }
 
-async function syncExperimentalContentScripts() {
+async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds = [] }) {
   if (!chrome.scripting?.getRegisteredContentScripts
     || !chrome.scripting?.registerContentScripts
     || !chrome.scripting?.unregisterContentScripts) return;
-  const ids = EXPERIMENTAL_CONTENT_SCRIPTS.map((spec) => spec.id);
-  let current = [];
-  try { current = await chrome.scripting.getRegisteredContentScripts({ ids }); } catch (_) { return; }
-  const registered = new Set(current.map((item) => item.id));
-  for (const spec of EXPERIMENTAL_CONTENT_SCRIPTS) {
-    const { site, ...registration } = spec;
-    const permitted = experimentalSiteEnabled(site)
-      && await hasHostPermission(EXPERIMENTAL_SITE_PERMISSION_PATTERNS[site]);
-    if (!permitted) {
-      if (registered.has(spec.id)) {
-        try { await chrome.scripting.unregisterContentScripts({ ids: [spec.id] }); } catch (_) {}
-      }
-      continue;
-    }
-    let newlyRegistered = false;
-    try {
-      if (registered.has(spec.id) && chrome.scripting?.updateContentScripts) {
-        await chrome.scripting.updateContentScripts([registration]);
-      } else if (!registered.has(spec.id)) {
-        await chrome.scripting.registerContentScripts([registration]);
-        newlyRegistered = true;
-      }
-    } catch (error) {
-      callLog(`experimental content script sync failed for ${site}:`, error?.message || String(error));
-      continue;
-    }
-    if (newlyRegistered) await reloadOpenTabsAfterDynamicRegistration(site, registration.matches);
-  }
-}
-
-async function syncSupportedContentScripts() {
-  if (!chrome.scripting?.getRegisteredContentScripts
-    || !chrome.scripting?.registerContentScripts
-    || !chrome.scripting?.unregisterContentScripts) return;
+  const entries = PROVIDER_ENTRIES.filter((entry) => entry.tier === tier && entry.scriptSpec);
   const ids = [
-    ...SUPPORTED_DYNAMIC_CONTENT_SCRIPTS.map((spec) => spec.id),
-    ...RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS,
+    ...entries.map((entry) => entry.scriptSpec.id),
+    ...retiredIds,
   ];
   let current = [];
   try { current = await chrome.scripting.getRegisteredContentScripts({ ids }); } catch (_) { return; }
   const registered = new Set(current.map((item) => item.id));
-  for (const retiredId of RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS) {
+  for (const retiredId of retiredIds) {
     if (!registered.has(retiredId)) continue;
     try { await chrome.scripting.unregisterContentScripts({ ids: [retiredId] }); } catch (_) {}
   }
-  for (const spec of SUPPORTED_DYNAMIC_CONTENT_SCRIPTS) {
-    const { site, ...registration } = spec;
-    const permitted = await hasHostPermission(SUPPORTED_SITE_PERMISSION_PATTERNS[site]);
+  for (const entry of entries) {
+    const registration = {
+      ...entry.scriptSpec,
+      matches: [...entry.scriptSpec.matches],
+      js: [...entry.scriptSpec.js],
+    };
+    const permitted = tier === "experimental"
+      ? (experimentalSiteEnabled(entry.site) && await hasHostPermission(entry.permPattern))
+      : await hasHostPermission(entry.permPattern);
     if (!permitted) {
-      if (registered.has(spec.id)) {
-        try { await chrome.scripting.unregisterContentScripts({ ids: [spec.id] }); } catch (_) {}
+      if (registered.has(registration.id)) {
+        try { await chrome.scripting.unregisterContentScripts({ ids: [registration.id] }); } catch (_) {}
       }
       continue;
     }
     let newlyRegistered = false;
     try {
-      if (registered.has(spec.id) && chrome.scripting?.updateContentScripts) {
+      if (registered.has(registration.id) && chrome.scripting?.updateContentScripts) {
         await chrome.scripting.updateContentScripts([registration]);
-      } else if (!registered.has(spec.id)) {
+      } else if (!registered.has(registration.id)) {
         await chrome.scripting.registerContentScripts([registration]);
         newlyRegistered = true;
       }
     } catch (error) {
-      callLog(`supported content script sync failed for ${site}:`, error?.message || String(error));
+      callLog(`${logPrefix} content script sync failed for ${entry.site}:`, error?.message || String(error));
       continue;
     }
-    if (newlyRegistered) await reloadOpenTabsAfterDynamicRegistration(site, registration.matches);
+    if (newlyRegistered) await reloadOpenTabsAfterDynamicRegistration(entry.site, registration.matches);
   }
+}
+
+async function syncExperimentalContentScripts() {
+  await syncProviderContentScriptsForTier("experimental", { logPrefix: "experimental" });
+}
+
+async function syncSupportedContentScripts() {
+  await syncProviderContentScriptsForTier("supported_dynamic", {
+    logPrefix: "supported",
+    retiredIds: RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS,
+  });
 }
 
 async function syncDynamicContentScripts() {
@@ -849,15 +957,11 @@ function clearActionBadge() {
 }
 
 function browserConversationInfoFromSupportedUrl(rawUrl) {
-  const core = conversationInfoFromSupportedUrl(rawUrl);
-  if (core) return core;
-  const claude = claudeConversationInfo(rawUrl);
-  if (claude) return claude;
-  const grok = grokConversationInfo(rawUrl);
-  if (grok) return grok;
-  if (experimentalSiteEnabled("gemini")) {
-    const gemini = geminiConversationInfo(rawUrl);
-    if (gemini) return gemini;
+  for (const entry of PROVIDER_ENTRIES) {
+    if (typeof entry.parseConversation !== "function") continue;
+    if (entry.tier === "experimental" && !experimentalSiteEnabled(entry.site)) continue;
+    const parsed = entry.parseConversation(rawUrl);
+    if (parsed) return parsed;
   }
   return null;
 }
@@ -866,15 +970,14 @@ function providerProjectPageKey(site, projectId) {
   const rawId = String(projectId || "").trim();
   if (!rawId) return null;
   if (site === "chatgpt" && /^g-p-[A-Za-z0-9_-]+$/.test(rawId)) {
-    return `https://chatgpt.com/g/${encodeURIComponent(rawId)}`;
+    return `${PROVIDER_REGISTRY.chatgpt.origin}/g/${encodeURIComponent(rawId)}`;
   }
-  if (!["claude", "grok"].includes(site)
-      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawId)) {
+  if (!["claude", "grok"].includes(site) || !UUID_RE.test(rawId)) {
     return null;
   }
   const id = rawId.toLowerCase();
-  const origin = site === "claude" ? "https://claude.ai" : "https://grok.com";
-  return `${origin}/project/${id}`;
+  const origin = PROVIDER_REGISTRY[site]?.origin;
+  return origin ? `${origin}/project/${id}` : null;
 }
 
 function browserProjectPageInfoFromSupportedUrl(rawUrl) {
@@ -907,14 +1010,11 @@ function browserProjectPageInfoFromSupportedUrl(rawUrl) {
 function browserSiteHomeInfoFromSupportedUrl(rawUrl) {
   try {
     const url = new URL(String(rawUrl || ""));
-    const site = url.origin === "https://claude.ai"
-      ? "claude"
-      : url.origin === "https://grok.com"
-        ? "grok"
-        : null;
-    if (!site || url.pathname !== "/" || url.search || url.hash) return null;
+    const entry = PROVIDER_BY_ORIGIN.get(url.origin);
+    if (!entry || typeof entry.isHome !== "function" || !entry.isHome(url)) return null;
+    if (entry.tier === "experimental" && !experimentalSiteEnabled(entry.site)) return null;
     return {
-      site,
+      site: entry.site,
       project_id: null,
       conversation_id: null,
       convKey: null,
@@ -1959,88 +2059,9 @@ function browserActuationUrl() {
   return `${CFG.herdrMcpUrl.replace(/\/+$/, "")}/extension/browser/actuation`;
 }
 
-function geminiConversationInfo(rawUrl) {
-  try {
-    const url = new URL(String(rawUrl || ""));
-    if (url.origin !== "https://gemini.google.com") return null;
-    const appMatch = url.pathname.match(/^\/app\/([^/?#]+)\/?$/);
-    const sparkMatch = url.pathname.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)\/?$/);
-    const encodedId = appMatch?.[1] || sparkMatch?.[2] || null;
-    if (!encodedId) return null;
-    const conversationId = decodeURIComponent(encodedId);
-    if (!conversationId || conversationId.length > 512 || /[\u0000-\u001f\u007f]/.test(conversationId)) return null;
-    const convKey = appMatch
-      ? `${url.origin}/app/${encodeURIComponent(conversationId)}`
-      : `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`;
-    return {
-      site: "gemini",
-      conversation_id: conversationId,
-      project_id: null,
-      convKey,
-    };
-  } catch (_) {
-    return null;
-  }
-}
-
-function claudeConversationInfo(rawUrl) {
-  try {
-    const url = new URL(String(rawUrl || ""));
-    if (url.origin !== "https://claude.ai") return null;
-    const match = url.pathname.match(/^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
-    if (!match) return null;
-    const conversationId = match[1].toLowerCase();
-    return {
-      site: "claude",
-      conversation_id: conversationId,
-      project_id: null,
-      convKey: `${url.origin}/chat/${conversationId}`,
-    };
-  } catch (_) {
-    return null;
-  }
-}
-
-function grokConversationInfo(rawUrl) {
-  try {
-    const url = new URL(String(rawUrl || ""));
-    if (url.origin !== "https://grok.com") return null;
-    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const directMatch = url.pathname.match(/^\/(c|bot)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
-    if (directMatch) {
-      const prefix = directMatch[1].toLowerCase();
-      const conversationId = directMatch[2].toLowerCase();
-      return {
-        site: "grok",
-        conversation_id: conversationId,
-        project_id: null,
-        convKey: `${url.origin}/${prefix}/${conversationId}`,
-      };
-    }
-
-    const projectMatch = url.pathname.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i);
-    const chatValues = url.searchParams.getAll("chat");
-    if (!projectMatch || chatValues.length !== 1 || !uuid.test(chatValues[0])) return null;
-    const projectId = projectMatch[1].toLowerCase();
-    const conversationId = chatValues[0].toLowerCase();
-    return {
-      site: "grok",
-      conversation_id: conversationId,
-      project_id: projectId,
-      pageKey: providerProjectPageKey("grok", projectId),
-      convKey: `${url.origin}/project/${projectId}?chat=${conversationId}`,
-    };
-  } catch (_) {
-    return null;
-  }
-}
-
 function browserConversationInfo(provider, rawUrl) {
-  if (provider === "chatgpt") return chatGptConversationInfo(rawUrl);
-  if (provider === "gemini") return geminiConversationInfo(rawUrl);
-  if (provider === "claude") return claudeConversationInfo(rawUrl);
-  if (provider === "grok") return grokConversationInfo(rawUrl);
-  return null;
+  const parser = PROVIDER_REGISTRY[provider]?.parseConversation;
+  return typeof parser === "function" ? parser(rawUrl) : null;
 }
 
 async function getBrowserObservationGeneration(provider = null, capabilities = null) {
@@ -2424,7 +2445,7 @@ async function observeBrowserConversation({
   reservationRef = null,
 }) {
   if (!tabId || !pageInfo || !accountNativeIdentity) return null;
-  if (!["chatgpt", "gemini", "claude", "grok"].includes(provider)) return null;
+  if (typeof PROVIDER_REGISTRY[provider]?.parseConversation !== "function") return null;
   const endpoint = browserEndpoint || await registerLocalBrowserEndpoint();
   if (!endpoint?.endpoint_ref) return null;
   const profileSeed = await getOrCreateBrowserProfileSeed();
@@ -2612,9 +2633,12 @@ async function setLocalBrowserWebchatControlConsent() {
 
 async function recoverOpenChatGptBrowserRegistry() {
   let tabs = [];
+  let recoverySites = null;
   try {
+    const providers = supportedBrowserRegistryProviders();
+    recoverySites = new Set(providers.map((entry) => entry.site));
     tabs = await chrome.tabs.query({
-      url: ["*://chatgpt.com/*", "*://claude.ai/*", "*://grok.com/*"],
+      url: providers.map((entry) => entry.tabPattern),
     });
   } catch (_) {
     return { observed: 0 };
@@ -2632,7 +2656,7 @@ async function recoverOpenChatGptBrowserRegistry() {
       // never receives raw account identity on this handshake and does not
       // implement a second identity source.
       const pageInfo = await conversationInfoForTab(tab.id, { refreshObservation: true });
-      if (["chatgpt", "claude", "grok"].includes(pageInfo?.site) && pageInfo?.convKey) observed += 1;
+      if (recoverySites.has(pageInfo?.site) && pageInfo?.convKey) observed += 1;
     } catch (error) {
       callLog("browser registry recovery failed:", error?.message || String(error));
     }
@@ -11285,12 +11309,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await configReady;
       const rawRegisteringSite = String(msg.site || "").trim();
       const registeringSite = rawRegisteringSite === "claude.ai" ? "claude" : rawRegisteringSite;
-      if (["z.ai", "deepseek", "gemini"].includes(registeringSite) && !experimentalSiteEnabled(registeringSite)) {
+      const registeringProvider = PROVIDER_REGISTRY[registeringSite] || null;
+      if (registeringProvider?.tier === "experimental" && !experimentalSiteEnabled(registeringSite)) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
-      if (registeringSite === "grok"
-          && !await hasHostPermission(SUPPORTED_SITE_PERMISSION_PATTERNS.grok)) {
+      if (registeringProvider?.tier === "supported_dynamic"
+          && !await hasHostPermission(registeringProvider.permPattern)) {
         sendResponse({ ok: false, error: "site-access-disabled" });
         return;
       }
@@ -11326,7 +11351,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : { pageKey: projectKey }),
         };
       }
-      const browserPageInfo = ["chatgpt", "gemini", "claude", "grok"].includes(registeringSite)
+      const browserPageInfo = typeof registeringProvider?.parseConversation === "function"
         ? pageInfo
         : browserConversationInfo(registeringSite, msg.url || msg.convKey);
       // #786: a provisional `local-chatgpt:<uuid>` route is not a provider
@@ -11409,7 +11434,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (migration.migrated) {
             matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
           }
-        } else if (!["gemini", "claude", "grok"].includes(registeringSite)) {
+        } else if (typeof registeringProvider?.parseConversation !== "function") {
           const migration = await migrateZaiRootConversationState(
             bindings,
             String(msg.convKey || ""),
