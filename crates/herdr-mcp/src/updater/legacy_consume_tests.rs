@@ -1932,11 +1932,24 @@ pub(super) mod joined {
         serde_json::to_vec(&manifest).unwrap()
     }
 
-    #[test]
-    fn legacy_worker_no_declaration_split_job_keeps_baseline_generic_install_route() {
-        let _guard = crate::test_env::lock();
+    struct StopInstallGuard;
+    impl Drop for StopInstallGuard {
+        fn drop(&mut self) {
+            let _ = crate::updater::clear_stop_before_worker_install_for_test();
+        }
+    }
+
+    fn prepare_no_decl_split_worker(
+        extra_script: &str,
+    ) -> (
+        JoinedRig,
+        crate::paths::RuntimePaths,
+        String,
+        PathBuf,
+        crate::updater::legacy_pair::VerifiedTargetManifest,
+    ) {
         let rig = JoinedRig::new();
-        let (job_id, target_sha) = setup_probeable_candidate(&rig, "");
+        let (job_id, target_sha) = setup_probeable_candidate(&rig, extra_script);
         let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
         let verified = verified_target_manifest_after_sigstore_for_test(
             &manifest_bytes,
@@ -1944,18 +1957,396 @@ pub(super) mod joined {
             &target_sha,
         )
         .unwrap();
-        crate::updater::stop_before_worker_install_for_test();
-        let err = legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
-            crate::run_public_argv(
-                ["update", "worker", "--job", &job_id].map(str::to_owned),
-                |_| Ok(()),
-            )
-        })
+        let paths = crate::paths::RuntimePaths::discover().unwrap();
+        let staged_bin = PathBuf::from(
+            UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap()
+                .binary_path,
+        );
+        (rig, paths, job_id, staged_bin, verified)
+    }
+
+    fn exec_no_decl_split_worker(
+        job_id: &str,
+        verified: crate::updater::legacy_pair::VerifiedTargetManifest,
+        stock_sha: Option<&str>,
+        arm_stop: bool,
+        pre_recheck: Option<Box<dyn FnOnce()>>,
+        pre_claim: Option<Box<dyn FnMut(usize)>>,
+    ) -> (String, bool) {
+        if arm_stop {
+            crate::updater::stop_before_worker_install_for_test();
+        }
+        let _stop_guard = StopInstallGuard;
+        let run_worker = || {
+            legacy_worker::with_verified_target_manifest(verified, "1.5.0", || {
+                crate::run_public_argv(
+                    ["update", "worker", "--job", job_id].map(str::to_owned),
+                    |_| Ok(()),
+                )
+            })
+        };
+        let run_with_claim = || match pre_claim {
+            Some(hook) => {
+                crate::updater::with_before_ordinary_claim_hook_for_test(hook, run_worker)
+            }
+            None => run_worker(),
+        };
+        let run_with_recheck = || match pre_recheck {
+            Some(hook) => crate::updater::with_before_first_under_lock_recheck_hook_for_test(
+                hook,
+                run_with_claim,
+            ),
+            None => run_with_claim(),
+        };
+        let err = match stock_sha {
+            Some(sha) => {
+                super::super::legacy_pair::with_test_stock_1_4_1_sha256(sha, run_with_recheck)
+            }
+            None => run_with_recheck(),
+        }
         .unwrap_err();
+        let stop_remained_armed =
+            arm_stop && crate::updater::clear_stop_before_worker_install_for_test();
+        (err, stop_remained_armed)
+    }
+
+    #[test]
+    fn legacy_worker_no_declaration_split_job_keeps_baseline_generic_install_route() {
+        let _guard = crate::test_env::lock();
+        let (_rig, _paths, job_id, _staged_bin, verified) = prepare_no_decl_split_worker("");
+        let (err, stop_remained_armed) =
+            exec_no_decl_split_worker(&job_id, verified, None, true, None, None);
+        assert!(!stop_remained_armed);
         assert_eq!(
             err,
             "stopped before selected worker install: GenericInstall { layout: Some(SplitCandidateV1) }"
         );
+    }
+
+    #[test]
+    fn legacy_worker_stock_1_4_1_no_declaration_split_and_swap_sequences_fail_closed() {
+        let _guard = crate::test_env::lock();
+        let stepping_stone = crate::updater::STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION;
+
+        for case in [
+            "precheck_stock",
+            "probe_toctou_swap_to_stock",
+            "under_lock_swap_to_stock_with_failing_probe",
+            "under_lock_swap_to_stock_then_probe_swap_back",
+            "precheck_stock_then_atomic_swap_back_to_non_stock",
+            "precheck_stock_then_swap_to_empty_binary_generation",
+            "precheck_stock_then_chmod_0111_binary",
+        ] {
+            let rig = JoinedRig::new();
+            let installed_bin = rig
+                .config
+                .join("runtime/generations")
+                .join(&rig.gen_a)
+                .join("herdr-mcp");
+            let swapped_stock_bytes = b"swapped-stock-1.4.1-binary";
+            let extra_script = match case {
+                "probe_toctou_swap_to_stock" => format!(
+                    "printf '%s' 'swapped-stock-1.4.1-binary' > '{}'\n",
+                    installed_bin.display()
+                ),
+                "under_lock_swap_to_stock_with_failing_probe" => "exit 42\n".to_owned(),
+                "under_lock_swap_to_stock_then_probe_swap_back" => format!(
+                    "printf '%s' '{}' > '{}'\n",
+                    std::str::from_utf8(SOURCE_BYTES).unwrap(),
+                    installed_bin.display()
+                ),
+                _ => String::new(),
+            };
+            let (job_id, target_sha) = setup_probeable_candidate(&rig, &extra_script);
+            let manifest_bytes = build_target_manifest_bytes(&target_sha, None);
+            let verified = verified_target_manifest_after_sigstore_for_test(
+                &manifest_bytes,
+                "v1.5.0",
+                &target_sha,
+            )
+            .unwrap();
+            let paths = crate::paths::RuntimePaths::discover().unwrap();
+            let staged_bin = PathBuf::from(
+                UpdateStore::read_existing_job(&paths, &job_id)
+                    .unwrap()
+                    .unwrap()
+                    .binary_path,
+            );
+            let before_plist = fs::read(&rig.plist).unwrap();
+            let before_link = fs::read_link(rig.config.join("runtime/current")).unwrap();
+            let stock_sha = match case {
+                "precheck_stock"
+                | "precheck_stock_then_atomic_swap_back_to_non_stock"
+                | "precheck_stock_then_swap_to_empty_binary_generation"
+                | "precheck_stock_then_chmod_0111_binary" => sha256_bytes(SOURCE_BYTES),
+                _ => sha256_bytes(swapped_stock_bytes),
+            };
+            let pre_recheck: Option<Box<dyn FnOnce()>> = match case {
+                "under_lock_swap_to_stock_with_failing_probe"
+                | "under_lock_swap_to_stock_then_probe_swap_back" => Some(Box::new(move || {
+                    fs::write(&installed_bin, swapped_stock_bytes).unwrap();
+                })),
+                "precheck_stock_then_atomic_swap_back_to_non_stock" => {
+                    let current_link = rig.config.join("runtime/current");
+                    let temp_link = rig.config.join("runtime/current.tmp");
+                    let gen_b_rel = Path::new("generations").join(&rig.gen_b);
+                    Some(Box::new(move || {
+                        std::os::unix::fs::symlink(&gen_b_rel, &temp_link).unwrap();
+                        fs::rename(&temp_link, &current_link).unwrap();
+                    }))
+                }
+                "precheck_stock_then_swap_to_empty_binary_generation" => {
+                    let empty_bin = rig.config.join("runtime/generations/rust-empty/herdr-mcp");
+                    let current_link = rig.config.join("runtime/current");
+                    let temp_link = rig.config.join("runtime/current.tmp");
+                    let empty_rel = Path::new("generations/rust-empty");
+                    Some(Box::new(move || {
+                        fs::create_dir_all(empty_bin.parent().unwrap()).unwrap();
+                        fs::write(&empty_bin, b"").unwrap();
+                        fs::set_permissions(&empty_bin, fs::Permissions::from_mode(0o700)).unwrap();
+                        std::os::unix::fs::symlink(empty_rel, &temp_link).unwrap();
+                        fs::rename(&temp_link, &current_link).unwrap();
+                    }))
+                }
+                "precheck_stock_then_chmod_0111_binary" => Some(Box::new(move || {
+                    fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o111)).unwrap();
+                })),
+                _ => None,
+            };
+
+            let (err, stop_remained_armed) = exec_no_decl_split_worker(
+                &job_id,
+                verified,
+                Some(&stock_sha),
+                true,
+                pre_recheck,
+                None,
+            );
+
+            assert!(
+                err.contains("legacy_worker_unqualified_before_activation")
+                    && err.contains(stepping_stone),
+                "[{case}] expected fail-closed stepping-stone error, got: {err}"
+            );
+            assert!(
+                !err.contains("stopped before selected worker install"),
+                "[{case}] bypassed UnqualifiedSplitLegacy into GenericInstall: {err}"
+            );
+            assert!(
+                stop_remained_armed,
+                "[{case}] stop hook should still be armed because GenericInstall must never be reached"
+            );
+            let store = UpdateStore::open(&paths).unwrap();
+            assert!(
+                store.active_update_job().unwrap().is_none(),
+                "[{case}] job must reach terminal state with no active job"
+            );
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_job.state, "failed", "[{case}]");
+            let expected_pid = (case == "probe_toctou_swap_to_stock").then_some(std::process::id());
+            assert_eq!(final_job.worker_pid, expected_pid, "[{case}]");
+            assert!(
+                final_job.detail.as_deref().is_some_and(|d| d
+                    .contains("legacy_worker_unqualified_before_activation")
+                    && d.contains(stepping_stone)),
+                "[{case}] unexpected job detail: {:?}",
+                final_job.detail
+            );
+            assert!(
+                !staged_bin.exists(),
+                "[{case}] candidate must be cleaned up"
+            );
+            assert_eq!(fs::read(&rig.plist).unwrap(), before_plist, "[{case}]");
+            if !matches!(
+                case,
+                "precheck_stock_then_atomic_swap_back_to_non_stock"
+                    | "precheck_stock_then_swap_to_empty_binary_generation"
+            ) {
+                assert_eq!(
+                    fs::read_link(rig.config.join("runtime/current")).unwrap(),
+                    before_link,
+                    "[{case}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_worker_stock_1_4_1_status_surfaces_stepping_stone_over_worker_update_and_tcc_pause() {
+        let _guard = crate::test_env::lock();
+        let stepping_stone = crate::updater::STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION;
+        let (rig, paths, job_id, _staged_bin, verified) = prepare_no_decl_split_worker("");
+        let _err = exec_no_decl_split_worker(
+            &job_id,
+            verified,
+            Some(&sha256_bytes(SOURCE_BYTES)),
+            false,
+            None,
+            None,
+        );
+
+        let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_job.state, "failed");
+        let persisted_detail = final_job.detail.as_deref().unwrap_or("");
+        assert!(
+            persisted_detail.contains(stepping_stone)
+                && persisted_detail.contains("do not re-run plain `herdr-mcp update apply`"),
+            "persisted job.detail must warn against plain apply and surface stepping stone: {persisted_detail}"
+        );
+
+        // New status renderer: stepping-stone next_action takes precedence over worker_update_required.
+        let new_status = super::super::update_status_view(
+            Some(&final_job),
+            "1.4.1",
+            json!({
+                "configured": true,
+                "update_required": true,
+                "edge_version": "1.4.0",
+                "target_version": "1.4.1",
+            }),
+        );
+        assert_eq!(
+            new_status["next_action"], stepping_stone,
+            "new update_status_view must prioritize stepping-stone over worker update: {new_status}"
+        );
+
+        // Historical TCC update pause record must NOT override stepping-stone next_action in public `update status`.
+        crate::tcc_auth::persist_tcc_update_pause(
+            &rig.config,
+            &crate::tcc_auth::TccUpdatePauseRecord {
+                schema_version: 1,
+                paused: true,
+                code: crate::tcc_auth::UPDATE_PAUSED_TCC_CODE.into(),
+                reason: "adhoc_cdhash_changed".into(),
+                target_version: "1.5.0".into(),
+                target_tag: "v1.5.0".into(),
+                current_identity: None,
+                candidate_identity: None,
+                authorization_state: crate::single_host::TccAuthorizationState::Granted,
+                identity_transition: crate::tcc_auth::IdentityTransition::AuthorizationLost,
+                one_command_guidance: "herdr-mcp update apply --force".into(),
+                next_action: "herdr-mcp update apply --force".into(),
+                recorded_at_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+        let (status_res, status_stdout) = crate::updater::capture_json_output_for_test(|| {
+            crate::run_public_argv(["update", "status"].map(str::to_owned), |_| Ok(()))
+        });
+        assert_eq!(status_res.unwrap(), ExitCode::SUCCESS);
+        let status_json: Value = serde_json::from_str(&status_stdout).unwrap();
+        assert_eq!(status_json["update_paused"], json!(true));
+        assert_eq!(
+            status_json["next_action"],
+            json!(stepping_stone),
+            "valid historical TCC pause must not override stepping-stone next_action: {status_json}"
+        );
+        assert!(
+            status_json["job"]["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(stepping_stone)),
+            "public update status job.detail must retain stepping-stone command: {status_json}"
+        );
+    }
+
+    #[test]
+    fn legacy_worker_pid_late_write_and_ownership_rules() {
+        let _guard = crate::test_env::lock();
+        let stepping_stone = crate::updater::STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION;
+        let my_pid = std::process::id();
+        let other_pid = if my_pid == u32::MAX { 1 } else { my_pid + 1 };
+
+        for case in [
+            "stock_same_pid_late_write",
+            "stock_different_pid_late_write",
+            "stock_preexisting_different_pid",
+            "non_stock_same_pid_late_write",
+        ] {
+            let (_rig, paths, job_id, staged_bin, verified) = prepare_no_decl_split_worker("");
+            if case == "stock_preexisting_different_pid" {
+                let conn = Connection::open(paths.config_dir.join("update/state.db")).unwrap();
+                conn.execute(
+                    "UPDATE update_jobs SET worker_pid = ?2 WHERE job_id = ?1",
+                    params![&job_id, i64::from(other_pid)],
+                )
+                .unwrap();
+            }
+            let injected_pid = match case {
+                "stock_same_pid_late_write" | "non_stock_same_pid_late_write" => Some(my_pid),
+                "stock_different_pid_late_write" => Some(other_pid),
+                _ => None,
+            };
+            let pre_claim: Option<Box<dyn FnMut(usize)>> = injected_pid.map(|pid| {
+                let hook_paths = paths.clone();
+                let hook_job_id = job_id.clone();
+                Box::new(move |attempt: usize| {
+                    if attempt == 0 {
+                        let conn =
+                            Connection::open(hook_paths.config_dir.join("update/state.db")).unwrap();
+                        conn.execute(
+                            "UPDATE update_jobs SET worker_pid = ?2, updated_at = updated_at + 10 WHERE job_id = ?1",
+                            params![&hook_job_id, i64::from(pid)],
+                        )
+                        .unwrap();
+                    }
+                }) as Box<dyn FnMut(usize)>
+            });
+            let stock_sha =
+                (case != "non_stock_same_pid_late_write").then(|| sha256_bytes(SOURCE_BYTES));
+            let (err, stop_remained_armed) = exec_no_decl_split_worker(
+                &job_id,
+                verified,
+                stock_sha.as_deref(),
+                true,
+                None,
+                pre_claim,
+            );
+            assert!(
+                stop_remained_armed,
+                "[{case}] stop hook must remain armed because GenericInstall must never be reached"
+            );
+
+            let final_job = UpdateStore::read_existing_job(&paths, &job_id)
+                .unwrap()
+                .unwrap();
+            if case == "stock_same_pid_late_write" {
+                assert!(
+                    err.contains("legacy_worker_unqualified_before_activation")
+                        && err.contains(stepping_stone),
+                    "[{case}] expected fail-closed stepping-stone error, got: {err}"
+                );
+                assert_eq!(final_job.state, "failed", "[{case}]");
+                assert_eq!(final_job.worker_pid, Some(my_pid), "[{case}]");
+                assert!(
+                    final_job
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains(stepping_stone)),
+                    "[{case}] unexpected detail: {:?}",
+                    final_job.detail
+                );
+                assert!(!staged_bin.exists(), "[{case}]");
+            } else {
+                assert_eq!(
+                    err, "update job changed concurrently before worker claim",
+                    "[{case}]"
+                );
+                assert_eq!(final_job.state, "queued", "[{case}]");
+                let expected_pid = if case == "non_stock_same_pid_late_write" {
+                    my_pid
+                } else {
+                    other_pid
+                };
+                assert_eq!(final_job.worker_pid, Some(expected_pid), "[{case}]");
+                assert!(staged_bin.exists(), "[{case}]");
+            }
+        }
     }
 
     #[test]
@@ -7561,9 +7952,9 @@ pub(super) mod joined {
     fn legacy_worker_production_bridge_accepts_1_5_1_and_refuses_non_1_5_or_mismatch() {
         let _guard = crate::test_env::lock();
 
-        // 1. Valid 1.5.1 manifest + qualification + job is bridged end-to-end (exit 75).
-        {
-            let rig = ProductionBridgeRig::new_for_version("1.5.1");
+        // 1. Valid 1.5.1 and 1.6.0 manifests + qualification + job are bridged end-to-end (exit 75).
+        for bridge_ver in ["1.5.1", "1.6.0"] {
+            let rig = ProductionBridgeRig::new_for_version(bridge_ver);
             let owner_pid = rig.owner_child.0.id() as libc::pid_t;
             let state = Arc::new(Mutex::new(FakeEdgeServerState {
                 records: HashMap::new(),
@@ -7588,7 +7979,7 @@ pub(super) mod joined {
             let (res, stdout) = crate::updater::capture_json_output_for_test(|| {
                 legacy_worker::with_declared_bridge_context(
                     legacy_worker::DeclaredBridgeTestContext {
-                        target_version: "1.5.1".to_owned(),
+                        target_version: bridge_ver.to_owned(),
                         target_manifest: verified,
                         owner_pid: Some(owner_pid),
                         owner_pid_under_lease: None,
@@ -7620,17 +8011,17 @@ pub(super) mod joined {
                 &fs::read(rig.config.join("update/bridge-tx/active.json")).unwrap(),
             )
             .unwrap();
-            assert_eq!(journal["target_version"], "1.5.1");
+            assert_eq!(journal["target_version"], bridge_ver);
             assert_eq!(
                 journal["target_asset_name"],
-                format!("herdr-mcp-1.5.1-{PLATFORM}")
+                format!("herdr-mcp-{bridge_ver}-{PLATFORM}")
             );
             assert_eq!(journal["phase"], "chosen");
             let row = UpdateStore::read_existing_job(&paths, &rig.job_id)
                 .unwrap()
                 .unwrap();
             assert_eq!(row.state, "program_chosen_pending_new_owner");
-            assert_eq!(row.version, "1.5.1");
+            assert_eq!(row.version, bridge_ver);
             assert_eq!(
                 fs::read_link(rig.config.join("runtime/current")).unwrap(),
                 Path::new("generations").join(&rig.gen_b)
@@ -7641,7 +8032,7 @@ pub(super) mod joined {
             rig.assert_untouched_sidecars();
         }
 
-        // 2. Compiled non-1.5.x (1.4.1), 1.6.0, and mismatched job-vs-manifest versions all refuse.
+        // 2. Compiled non-bridge (1.4.1), 1.7.0, and mismatched job-vs-manifest versions all refuse.
         for (case, job_ver, manifest_ver, binary_ver) in [
             (
                 "compiled_1_4_1_binary",
@@ -7649,7 +8040,7 @@ pub(super) mod joined {
                 "1.4.1",
                 crate::updater::legacy_pair::compiled_bridge_target_version(),
             ),
-            ("non_1_5_x_1_6_0", "1.6.0", "1.6.0", "1.6.0"),
+            ("non_bridge_1_7_0", "1.7.0", "1.7.0", "1.7.0"),
             ("job_manifest_mismatch", "1.5.0", "1.5.1", "1.5.1"),
             ("manifest_binary_mismatch", "1.5.1", "1.5.1", "1.5.0"),
         ] {
