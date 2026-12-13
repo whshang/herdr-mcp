@@ -2604,19 +2604,66 @@ pub(super) mod joined {
     }
 
     fn test_source_sleep_bytes() -> &'static Vec<u8> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
         static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         BYTES.get_or_init(|| {
-            let tmp =
-                std::env::temp_dir().join(format!("h3-sleep-fixture-{}.bin", std::process::id()));
-            fs::copy("/bin/sleep", &tmp).unwrap();
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700));
-            let _ = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&tmp)
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical temp dir")
+                .join(format!("h3-sleep-fixture-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create sleep fixture dir");
+            let _dir_guard = TempDirGuard(dir.clone());
+            let src_path = dir.join("sleep_fixture.c");
+            let bin_path = dir.join("sleep_fixture");
+            fs::write(
+                &src_path,
+                concat!(
+                    "#include <stdlib.h>\n",
+                    "#include <unistd.h>\n",
+                    "int main(int argc, char **argv) {\n",
+                    "    unsigned secs = argc > 1 ? (unsigned)atoi(argv[1]) : 60;\n",
+                    "    sleep(secs ? secs : 60);\n",
+                    "    return 0;\n",
+                    "}\n",
+                ),
+            )
+            .expect("write sleep fixture source");
+            let cc_result = Command::new("/usr/bin/cc")
+                .args(["-O2", "-o"])
+                .arg(&bin_path)
+                .arg(&src_path)
                 .output();
-            let bytes = fs::read(&tmp).unwrap();
-            let _ = fs::remove_file(&tmp);
-            bytes
+            match cc_result {
+                Ok(output) if output.status.success() => {
+                    let bytes = fs::read(&bin_path).expect("read compiled sleep fixture");
+                    assert!(
+                        !bytes.is_empty(),
+                        "compiled sleep fixture must not be empty"
+                    );
+                    bytes
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    panic!(
+                        "failed to compile native sleep fixture ({}): {}",
+                        output.status,
+                        stderr.trim()
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    fs::read("/bin/sleep").expect("read /bin/sleep fallback")
+                }
+                Err(err) => {
+                    panic!("failed to invoke /usr/bin/cc for sleep fixture: {err}");
+                }
+            }
         })
     }
 

@@ -507,6 +507,7 @@ struct HostTestHooks {
     link_budget: Option<RestartBudget>,
     link_attempt_factory: Option<LinkAttemptFactory>,
     handover_probe: Option<LegacyLinkHandoverProbe>,
+    startup_exe_override: Option<std::path::PathBuf>,
     #[cfg(target_os = "macos")]
     precommit_action: Option<crate::service_manager::HostStartRecoveryAction>,
 }
@@ -543,6 +544,7 @@ where
             link_budget: None,
             link_attempt_factory: None,
             handover_probe: None,
+            startup_exe_override: None,
             precommit_action: Some(action),
         }),
     )
@@ -602,38 +604,9 @@ async fn run_precommit_health_only_with_stop_timeout(
         .map(|addr| addr.port())
         .unwrap_or(port);
 
-    let health_payload = json!({
-        "ok": true,
-        "runtime": "rust-candidate",
-        "version": crate::runtime_meta::runtime_version(),
-        "channel": crate::runtime_meta::runtime_channel(),
-        "runtime_generation": generation_id,
-        "build": crate::runtime_meta::build_info(),
-        "precommit": {
-            "mode": "health_only",
-            "transaction_id": transaction_id,
-            "generation_id": generation_id,
-            "pid": pid,
-            "business_admitted": false,
-        },
-        "single_host": {
-            "mode": "single_host",
-            "pid": pid,
-            "precommit_health_only": true,
-            "business_admitted": false,
-            "supervision": { "crash_loop": false },
-            "subsystems": {
-                "mcp": {
-                    "state": "precommit_health_only",
-                    "running": false,
-                    "bound_port": bound_port,
-                },
-                "supervisor": { "state": "absent", "running": false },
-                "link": { "state": "absent", "running": false },
-                "tcc": { "running": true },
-            }
-        }
-    });
+    let build_info = crate::runtime_meta::build_info();
+    let tx_id = transaction_id.to_owned();
+    let gen_id = generation_id.to_owned();
     let refused_payload = json!({
         "ok": false,
         "error": "precommit_business_not_admitted",
@@ -643,12 +616,42 @@ async fn run_precommit_health_only_with_stop_timeout(
     let app = Router::new()
         .route(
             "/health",
-            get({
-                let payload = health_payload;
-                move || {
-                    let payload = payload.clone();
-                    async move { (StatusCode::OK, Json(payload)) }
-                }
+            get(move || {
+                let tcc_running = tcc_broker::in_process_readonly_enabled()
+                    && crate::tcc_auth::active_host_tcc().is_some();
+                let payload = json!({
+                    "ok": true,
+                    "runtime": "rust-candidate",
+                    "version": crate::runtime_meta::runtime_version(),
+                    "channel": crate::runtime_meta::runtime_channel(),
+                    "runtime_generation": gen_id,
+                    "build": build_info,
+                    "precommit": {
+                        "mode": "health_only",
+                        "transaction_id": tx_id,
+                        "generation_id": gen_id,
+                        "pid": pid,
+                        "business_admitted": false,
+                    },
+                    "single_host": {
+                        "mode": "single_host",
+                        "pid": pid,
+                        "precommit_health_only": true,
+                        "business_admitted": false,
+                        "supervision": { "crash_loop": false },
+                        "subsystems": {
+                            "mcp": {
+                                "state": "precommit_health_only",
+                                "running": false,
+                                "bound_port": bound_port,
+                            },
+                            "supervisor": { "state": "absent", "running": false },
+                            "link": { "state": "absent", "running": false },
+                            "tcc": { "running": tcc_running },
+                        }
+                    }
+                });
+                async move { (StatusCode::OK, Json(payload)) }
             }),
         )
         .fallback({
@@ -743,22 +746,29 @@ where
 {
     let host_status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
     let tcc_guard = InProcessTccGuard::activate();
-    // Capture and validate the running binary's generation once, before any
-    // readiness or Link work, so no Link attempt can re-derive a different one.
-    let host_generation = std::env::current_exe()
-        .map(|executable| crate::link::daemon::managed_host_generation(&executable))
-        .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
-    let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
-        &RuntimePaths::discover()?,
-        &host_generation,
+    let startup_paths = RuntimePaths::discover()?;
+    #[cfg(test)]
+    let startup_exe_override = test_hooks
+        .as_mut()
+        .and_then(|hooks| hooks.startup_exe_override.take());
+    #[cfg(not(test))]
+    let startup_exe_override: Option<std::path::PathBuf> = None;
+    // Capture and validate the running binary's startup identity and generation
+    // once at entry before any recovery or precommit wait, without spawning
+    // `codesign` or writing child-registry/TCC auth files.
+    let startup_identity = crate::tcc_auth::HostStartupIdentity::capture_with_exe(
+        &startup_paths,
+        startup_exe_override.or_else(|| std::env::current_exe().ok()),
+        crate::runtime_meta::runtime_generation(),
+    );
+    let host_generation = startup_identity.host_generation.clone();
+    let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_deferred_for_host(
+        &startup_paths,
+        startup_identity,
     ));
     let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
     update_status(&host_status, |status| {
         status.tcc = Some(host_tcc.clone());
-    });
-    let initial_tcc_probe = tokio::task::spawn_blocking({
-        let controller = host_tcc.clone();
-        move || controller.verify_now()
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -806,12 +816,10 @@ where
                 .await
                 {
                     Ok(PrecommitWaitResult::AdmitBusiness(bound_port)) => {
-                        let precheck = crate::paths::RuntimePaths::discover().and_then(|p| {
-                            crate::updater::precheck_bridge_owner_takeover_paths(
-                                &p.config_dir,
-                                &p.effective_candidate_state_dir(),
-                            )
-                        });
+                        let precheck = crate::updater::precheck_bridge_owner_takeover_paths(
+                            &startup_paths.config_dir,
+                            &startup_paths.effective_candidate_state_dir(),
+                        );
                         if let Err(error) = precheck {
                             shutdown_task.abort();
                             return Err(error);
@@ -842,6 +850,14 @@ where
             }
         }
     }
+
+    // Defer side-effecting TCC identity inspection (`codesign` spawn / child
+    // registry write) and initial FDA probe (`tcc-runtime-auth.json` write)
+    // until after precommit recovery and bridge takeover prechecks pass.
+    let initial_tcc_probe = tokio::task::spawn_blocking({
+        let controller = host_tcc.clone();
+        move || controller.verify_now()
+    });
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut prepared =
@@ -2519,6 +2535,7 @@ pub(crate) mod tests {
                 )),
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
+                startup_exe_override: None,
                 #[cfg(target_os = "macos")]
                 precommit_action: None,
             };
@@ -3545,6 +3562,7 @@ pub(crate) mod tests {
                 )),
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
+                startup_exe_override: None,
                 #[cfg(target_os = "macos")]
                 precommit_action: None,
             };
@@ -3708,6 +3726,487 @@ pub(crate) mod tests {
         assert!(default_instance_requires_stop_proof(&config_dir, false));
         drop(opened);
         drop(lease);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn precommit_health_tcc_running_is_truthful_with_and_without_guards() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-precommit-tcc-truth");
+        let home = root.join("home");
+        let cfg_dir = root.join("config");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "runtime": { "port": 19903, "backend": "none" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let home_s = home.to_string_lossy().into_owned();
+        let cfg_s = cfg_dir.to_string_lossy().into_owned();
+        let state_s = state_dir.to_string_lossy().into_owned();
+        let fake_sock = root.join("herdr-unused.sock");
+        let sock_s = fake_sock.to_string_lossy().into_owned();
+        let gen_id = "rust-1111222233334444";
+        let tx_id = "aptx-tcc-truthful";
+        let _scoped_env = ScopedEnv::apply(&[
+            ("HOME", Some(&home_s)),
+            ("HERDR_MCP_INSTANCE", Some("precommittruth")),
+            ("HERDR_MCP_CONFIG_DIR", Some(&cfg_s)),
+            ("HERDR_MCP_STATE_DIR", Some(&state_s)),
+            ("HERDR_SOCKET_PATH", Some(&sock_s)),
+            ("HERDR_MCP_TOKEN", Some("precommit-truth-token")),
+            ("HERDR_MCP_RUNTIME_GENERATION", Some(gen_id)),
+            ("HERDR_MCP_RUNTIME_BACKEND", Some("none")),
+            ("HERDR_MCP_PERMISSIONS_DRY_RUN", Some("1")),
+            ("HERDR_EXTENSION_IPC_SOCKET", None),
+        ]);
+
+        let tx_dir = cfg_dir.join("runtime").join("app-transactions");
+        fs::create_dir_all(&tx_dir).unwrap();
+        let lease = crate::service_manager::ServiceMutationLease::acquire(&cfg_dir).unwrap();
+        let self_pid = u64::from(std::process::id());
+        let journal_json = json!({
+            "schema_version": 1,
+            "transaction_id": tx_id,
+            "kind": "update",
+            "state": "in_progress",
+            "cutover_committed": false,
+            "from_layout": "single_host_app_v1",
+            "to_layout": "single_host_app_v1",
+            "app_bundle": {
+                "app_path": "/Applications/Herdr MCP.app",
+                "new_bundle_sha256": "a".repeat(64),
+                "new_generation_id": gen_id,
+                "signing_certificate_fingerprint": "fp",
+                "signing_designated_requirement": "req",
+                "rename_stage": crate::migration_journal::AppBundleRenameStage::Bootstrapped,
+                "new_owner_pid": self_pid,
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+        });
+        fs::write(
+            tx_dir.join(format!("{tx_id}.json")),
+            serde_json::to_vec(&journal_json).unwrap(),
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Part A & B: calling run_precommit_health_only directly without both
+            // active guards must NEVER claim tcc.running == true.
+            assert!(!tcc_broker::in_process_readonly_enabled());
+            assert!(crate::tcc_auth::active_host_tcc().is_none());
+
+            let probe_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let direct_port = probe_listener.local_addr().unwrap().port();
+            drop(probe_listener);
+
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let cfg_clone = cfg_dir.clone();
+            let direct_handle = tokio::spawn(async move {
+                run_precommit_health_only_with_stop_timeout(
+                    direct_port,
+                    tx_id,
+                    gen_id,
+                    &cfg_clone,
+                    stop_rx,
+                    Duration::from_millis(120),
+                )
+                .await
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let (status_a, health_a) = loop {
+                if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", direct_port)) {
+                    drop(stream);
+                    break loopback_http_json(direct_port, "GET", "/health", None, None).await;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "direct precommit listener did not bind"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            assert_eq!(status_a, 200);
+            assert_eq!(
+                health_a["single_host"]["subsystems"]["tcc"]["running"],
+                json!(false)
+            );
+            assert!(!crate::service_manager::host_precommit_health_matches(
+                &health_a, gen_id, self_pid, tx_id,
+            ));
+
+            // Part B: only InProcessTccGuard active (HostTccActiveGuard still absent) -> still false.
+            let tcc_guard_only = InProcessTccGuard::activate();
+            let (status_b, health_b) =
+                loopback_http_json(direct_port, "GET", "/health", None, None).await;
+            assert_eq!(status_b, 200);
+            assert_eq!(
+                health_b["single_host"]["subsystems"]["tcc"]["running"],
+                json!(false)
+            );
+            assert!(!crate::service_manager::host_precommit_health_matches(
+                &health_b, gen_id, self_pid, tx_id,
+            ));
+            drop(tcc_guard_only);
+
+            stop_tx.send(true).unwrap();
+            assert_eq!(
+                direct_handle.await.unwrap().unwrap(),
+                PrecommitWaitResult::Shutdown
+            );
+
+            // Part C: real host entrypoint activates both guards at entry, reports
+            // tcc.running == true truthfully without spawning codesign or writing TCC auth.
+            let host_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let host_port = host_listener.local_addr().unwrap().port();
+            drop(host_listener);
+
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let action = crate::service_manager::HostStartRecoveryAction::PrecommitHealthOnly {
+                transaction_id: tx_id.to_owned(),
+                generation_id: gen_id.to_owned(),
+                config_dir: cfg_dir.clone(),
+            };
+            let host_handle = tokio::spawn(run_host_for_precommit_test(
+                host_port,
+                RuntimeBackendSelection {
+                    backend: RuntimeBackend::None,
+                    source: "test",
+                    herdr_core_socket: None,
+                },
+                action,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            ));
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let (status_c, health_c) = loop {
+                if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", host_port)) {
+                    drop(stream);
+                    break loopback_http_json(host_port, "GET", "/health", None, None).await;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "host precommit listener did not bind"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            assert_eq!(status_c, 200);
+            assert_eq!(
+                health_c["single_host"]["subsystems"]["tcc"]["running"],
+                json!(true)
+            );
+            assert!(crate::service_manager::host_precommit_health_matches(
+                &health_c, gen_id, self_pid, tx_id,
+            ));
+            assert!(tcc_broker::in_process_readonly_enabled());
+            assert!(crate::tcc_auth::active_host_tcc().is_some());
+            assert!(!cfg_dir.join("child-process-registry.json").exists());
+            assert!(!cfg_dir.join("tcc-runtime-auth.json").exists());
+
+            shutdown_tx.send(()).unwrap();
+            let exit = tokio::time::timeout(Duration::from_secs(5), host_handle)
+                .await
+                .expect("precommit host exits on shutdown")
+                .expect("host task must not panic")
+                .expect("host clean exit");
+            assert_eq!(exit, ExitCode::SUCCESS);
+            assert!(!tcc_broker::in_process_readonly_enabled());
+            assert!(crate::tcc_auth::active_host_tcc().is_none());
+        });
+
+        drop(lease);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deferred_tcc_init_refuses_when_runtime_current_switches_during_precommit() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-precommit-switch-gen");
+        let home = root.join("home");
+        let cfg_dir = root.join("config");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "runtime": { "port": 19904, "backend": "none" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let gen_a = "rust-aaaa111122223333";
+        let gen_b = "rust-bbbb444455556666";
+        let dir_a = cfg_dir.join("runtime").join("generations").join(gen_a);
+        let dir_b = cfg_dir.join("runtime").join("generations").join(gen_b);
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let bin_a = dir_a.join("herdr-mcp");
+        let bin_b = dir_b.join("herdr-mcp");
+        fs::write(&bin_a, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&bin_b, b"#!/bin/sh\necho b\nexit 0\n").unwrap();
+        let current_link = cfg_dir.join("runtime").join("current");
+        std::os::unix::fs::symlink(Path::new("generations").join(gen_a), &current_link).unwrap();
+
+        let home_s = home.to_string_lossy().into_owned();
+        let cfg_s = cfg_dir.to_string_lossy().into_owned();
+        let state_s = state_dir.to_string_lossy().into_owned();
+        let fake_sock = root.join("herdr-unused.sock");
+        let sock_s = fake_sock.to_string_lossy().into_owned();
+        let _scoped_env = ScopedEnv::apply(&[
+            ("HOME", Some(&home_s)),
+            ("HERDR_MCP_INSTANCE", Some("precommitswitch")),
+            ("HERDR_MCP_CONFIG_DIR", Some(&cfg_s)),
+            ("HERDR_MCP_STATE_DIR", Some(&state_s)),
+            ("HERDR_SOCKET_PATH", Some(&sock_s)),
+            ("HERDR_MCP_TOKEN", Some("precommit-switch-token")),
+            ("HERDR_MCP_RUNTIME_GENERATION", Some(gen_a)),
+            ("HERDR_MCP_RUNTIME_BACKEND", Some("none")),
+            ("HERDR_MCP_PERMISSIONS_DRY_RUN", Some("1")),
+            ("HERDR_EXTENSION_IPC_SOCKET", None),
+        ]);
+
+        let tx_id = "aptx-switch-during-precommit";
+        let tx_dir = cfg_dir.join("runtime").join("app-transactions");
+        fs::create_dir_all(&tx_dir).unwrap();
+        let lease = crate::service_manager::ServiceMutationLease::acquire(&cfg_dir).unwrap();
+        let self_pid = u64::from(std::process::id());
+        let precommit_journal = json!({
+            "schema_version": 1,
+            "transaction_id": tx_id,
+            "kind": "update",
+            "state": "in_progress",
+            "cutover_committed": false,
+            "from_layout": "single_host_app_v1",
+            "to_layout": "single_host_app_v1",
+            "app_bundle": {
+                "app_path": "/Applications/Herdr MCP.app",
+                "new_bundle_sha256": "a".repeat(64),
+                "new_generation_id": gen_a,
+                "signing_certificate_fingerprint": "fp",
+                "signing_designated_requirement": "req",
+                "rename_stage": crate::migration_journal::AppBundleRenameStage::Bootstrapped,
+                "new_owner_pid": self_pid,
+            },
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+        });
+        fs::write(
+            tx_dir.join(format!("{tx_id}.json")),
+            serde_json::to_vec(&precommit_journal).unwrap(),
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let probe_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = probe_listener.local_addr().unwrap().port();
+            drop(probe_listener);
+
+            let (bound_port_tx, bound_port_rx) = tokio::sync::oneshot::channel();
+            let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            let hooks = HostTestHooks {
+                bound_port_tx: Some(bound_port_tx),
+                status_tx: Some(status_tx),
+                link_budget: None,
+                link_attempt_factory: None,
+                handover_probe: None,
+                startup_exe_override: Some(current_link.join("herdr-mcp")),
+                precommit_action: Some(
+                    crate::service_manager::HostStartRecoveryAction::PrecommitHealthOnly {
+                        transaction_id: tx_id.to_owned(),
+                        generation_id: gen_a.to_owned(),
+                        config_dir: cfg_dir.clone(),
+                    },
+                ),
+            };
+
+            let host_handle = tokio::spawn(run_host_async_inner(
+                port,
+                RuntimeBackendSelection {
+                    backend: RuntimeBackend::None,
+                    source: "test",
+                    herdr_core_socket: None,
+                },
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Some(hooks),
+            ));
+
+            // Wait until the precommit health listener is up and serving generation A.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let (pre_status, pre_health) = loop {
+                if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    drop(stream);
+                    break loopback_http_json(port, "GET", "/health", None, None).await;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "precommit listener did not bind"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            assert_eq!(pre_status, 200);
+            assert_eq!(pre_health["runtime_generation"], json!(gen_a));
+            assert_eq!(
+                pre_health["single_host"]["subsystems"]["tcc"]["running"],
+                json!(true)
+            );
+            assert!(!cfg_dir.join("tcc-runtime-auth.json").exists());
+            assert!(!cfg_dir.join("child-process-registry.json").exists());
+
+            // Simulate concurrent switch of runtime/current -> B while precommit is
+            // exiting / before deferred TCC initialization runs.
+            let tmp_link = cfg_dir.join("runtime").join("current.next");
+            std::os::unix::fs::symlink(Path::new("generations").join(gen_b), &tmp_link).unwrap();
+            fs::rename(&tmp_link, &current_link).unwrap();
+
+            // Commit the transaction so precommit admits business startup.
+            let committed_journal = json!({
+                "schema_version": 1,
+                "transaction_id": tx_id,
+                "kind": "update",
+                "state": "committed",
+                "cutover_committed": true,
+                "from_layout": "single_host_app_v1",
+                "to_layout": "single_host_app_v1",
+                "app_bundle": {
+                    "app_path": "/Applications/Herdr MCP.app",
+                    "new_bundle_sha256": "a".repeat(64),
+                    "old_generation_id": "rust-0000000000000000",
+                    "new_generation_id": gen_a,
+                    "signing_certificate_fingerprint": "fp",
+                    "signing_designated_requirement": "req",
+                    "rename_stage": "committed",
+                    "new_owner_pid": self_pid,
+                },
+                "created_at_ms": 1,
+                "updated_at_ms": 2,
+            });
+            fs::write(
+                tx_dir.join(format!("{tx_id}.json")),
+                serde_json::to_vec(&committed_journal).unwrap(),
+            )
+            .unwrap();
+            let ptr = json!({
+                "schema_version": 1,
+                "transaction_id": tx_id,
+                "journal_file": format!("{tx_id}.json"),
+                "cutover_committed": true,
+                "committed_owner_pid": self_pid,
+            });
+            fs::write(
+                tx_dir.join("active.json"),
+                serde_json::to_vec(&ptr).unwrap(),
+            )
+            .unwrap();
+            drop(lease);
+
+            let admitted_port = tokio::time::timeout(Duration::from_secs(5), bound_port_rx)
+                .await
+                .expect("host admitted business port")
+                .expect("bound port sent");
+            assert_eq!(admitted_port, port);
+            let host_status = tokio::time::timeout(Duration::from_secs(5), status_rx)
+                .await
+                .expect("host status captured")
+                .expect("status sent");
+
+            // Wait until the full MCP server is serving `/health` (which runs after
+            // `initial_tcc_probe.await` completes).
+            let biz_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let biz_health = loop {
+                if let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    drop(stream);
+                    let (st, payload) =
+                        loopback_http_json(port, "GET", "/health", None, None).await;
+                    if st == 200 && payload["single_host"]["subsystems"]["mcp"]["state"] == "ready"
+                    {
+                        break payload;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < biz_deadline,
+                    "business /health did not become ready"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            assert_eq!(biz_health["runtime_generation"], json!(gen_a));
+            assert_eq!(
+                biz_health["single_host"]["subsystems"]["tcc"]["state"],
+                json!("unknown")
+            );
+            assert_eq!(
+                biz_health["single_host"]["subsystems"]["tcc"]["protected_exec_refused"],
+                json!(true)
+            );
+
+            let tcc_snap = host_status
+                .read()
+                .unwrap()
+                .tcc
+                .as_ref()
+                .expect("host_tcc attached at entry")
+                .snapshot();
+            assert!(
+                tcc_snap
+                    .host_boot_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(&format!("{gen_a}-pid-"))),
+                "host_boot_id must stay bound to entry generation {gen_a}, got {:?}",
+                tcc_snap.host_boot_id
+            );
+            assert_eq!(tcc_snap.probe, "startup_identity_mismatch");
+            assert_eq!(tcc_snap.authorization_state, TccAuthorizationState::Unknown);
+            assert!(!tcc_snap.ready);
+            assert!(tcc_snap.code_identity.is_none());
+            assert!(
+                tcc_snap
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("runtime_current_changed_after_startup")),
+                "unexpected mismatch reason: {:?}",
+                tcc_snap.reason
+            );
+            assert!(!cfg_dir.join("tcc-runtime-auth.json").exists());
+            assert!(!cfg_dir.join("child-process-registry.json").exists());
+
+            shutdown_tx.send(()).unwrap();
+            let exit = tokio::time::timeout(Duration::from_secs(5), host_handle)
+                .await
+                .expect("host exits on shutdown")
+                .expect("host task must not panic")
+                .expect("host clean exit");
+            assert_eq!(exit, ExitCode::SUCCESS);
+        });
 
         let _ = fs::remove_dir_all(&root);
     }

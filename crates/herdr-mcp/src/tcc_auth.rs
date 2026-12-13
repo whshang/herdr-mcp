@@ -1639,9 +1639,187 @@ pub(crate) fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BinaryFileIdentity {
+    pub(crate) canonical_path: PathBuf,
+    #[cfg(unix)]
+    pub(crate) dev_ino: Option<(u64, u64)>,
+}
+
+impl BinaryFileIdentity {
+    /// Capture the resolved file identity without spawning subprocesses or writing state.
+    pub(crate) fn capture(path: &Path) -> Option<Self> {
+        if !path.is_file() {
+            return None;
+        }
+        let canonical_path = std::fs::canonicalize(path).ok()?;
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&canonical_path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        Some(Self {
+            canonical_path,
+            #[cfg(unix)]
+            dev_ino,
+        })
+    }
+}
+
+/// Process startup identity captured once at host entry before recovery or precommit
+/// waits, so deferred TCC inspection and probing never bind to a post-switch generation.
+#[derive(Debug, Clone)]
+pub(crate) struct HostStartupIdentity {
+    pub(crate) host_generation: String,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) env_generation: Option<String>,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) startup_exe: Option<BinaryFileIdentity>,
+    pub(crate) startup_active_bin: Option<BinaryFileIdentity>,
+}
+
+impl HostStartupIdentity {
+    pub(crate) fn capture_with_exe(
+        paths: &crate::paths::RuntimePaths,
+        current_exe: Option<PathBuf>,
+        env_generation: Option<String>,
+    ) -> Self {
+        let host_generation = current_exe
+            .as_deref()
+            .map(crate::link::daemon::managed_host_generation)
+            .unwrap_or_else(|| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
+        let startup_exe = current_exe.as_deref().and_then(BinaryFileIdentity::capture);
+        let startup_active_bin =
+            BinaryFileIdentity::capture(&active_runtime_binary_path(&paths.config_dir));
+        Self {
+            host_generation,
+            env_generation,
+            startup_exe,
+            startup_active_bin,
+        }
+    }
+
+    pub(crate) fn initial_target_path(&self) -> Option<PathBuf> {
+        self.startup_active_bin
+            .as_ref()
+            .or(self.startup_exe.as_ref())
+            .map(|id| id.canonical_path.clone())
+    }
+
+    /// Re-verify that the active runtime target still matches the host's startup
+    /// identity before deferred `codesign` inspection, FDA probing, or persisting
+    /// `tcc-runtime-auth.json`.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn resolve_verified_tcc_target(
+        &self,
+        config_dir: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let current_active = BinaryFileIdentity::capture(&active_runtime_binary_path(config_dir));
+        let current_active_gen = current_active.as_ref().and_then(|id| {
+            let generation = crate::link::daemon::managed_host_generation(&id.canonical_path);
+            (generation != crate::link::daemon::DEFAULT_RUNTIME_GENERATION).then_some(generation)
+        });
+
+        if let Some(entry_exe) = self.startup_exe.as_ref() {
+            let now_exe = BinaryFileIdentity::capture(&entry_exe.canonical_path);
+            if now_exe.as_ref() != Some(entry_exe) {
+                return Err(format!(
+                    "startup_executable_changed: {}",
+                    entry_exe.canonical_path.display()
+                ));
+            }
+        }
+
+        if self.host_generation != crate::link::daemon::DEFAULT_RUNTIME_GENERATION {
+            if let Some(env_gen) = self.env_generation.as_deref()
+                && env_gen != self.host_generation
+            {
+                return Err(format!(
+                    "startup_env_generation_mismatch: env={env_gen} exe={}",
+                    self.host_generation
+                ));
+            }
+            match (self.startup_active_bin.as_ref(), current_active.as_ref()) {
+                (Some(entry_active), Some(now_active)) => {
+                    if now_active != entry_active
+                        || current_active_gen.as_deref() != Some(self.host_generation.as_str())
+                    {
+                        return Err(format!(
+                            "runtime_current_changed_after_startup: expected={} actual={}",
+                            self.host_generation,
+                            current_active_gen.as_deref().unwrap_or("unmanaged")
+                        ));
+                    }
+                }
+                (Some(_), None) => {
+                    return Err("runtime_current_removed_after_startup".to_owned());
+                }
+                (None, Some(_)) => {
+                    if current_active_gen.as_deref() != Some(self.host_generation.as_str()) {
+                        return Err(format!(
+                            "runtime_current_changed_after_startup: expected={} actual={}",
+                            self.host_generation,
+                            current_active_gen.as_deref().unwrap_or("unmanaged")
+                        ));
+                    }
+                }
+                (None, None) => {}
+            }
+            return Ok(self
+                .startup_exe
+                .as_ref()
+                .map(|id| id.canonical_path.clone()));
+        }
+
+        if let Some(expected_gen) = self.env_generation.as_deref() {
+            let entry_matched_expected = self.startup_active_bin.as_ref().is_some_and(|entry| {
+                crate::link::daemon::managed_host_generation(&entry.canonical_path) == expected_gen
+            });
+            match (self.startup_active_bin.as_ref(), current_active.as_ref()) {
+                (Some(entry_active), Some(now_active)) => {
+                    if current_active_gen.as_deref() != Some(expected_gen)
+                        || (entry_matched_expected && now_active != entry_active)
+                    {
+                        return Err(format!(
+                            "runtime_current_changed_after_startup: expected={expected_gen} actual={}",
+                            current_active_gen.as_deref().unwrap_or("unmanaged")
+                        ));
+                    }
+                }
+                (Some(_), None) => {
+                    return Err("runtime_current_removed_after_startup".to_owned());
+                }
+                (None, Some(_)) => {
+                    if current_active_gen.as_deref() != Some(expected_gen) {
+                        return Err(format!(
+                            "runtime_current_changed_after_startup: expected={expected_gen} actual={}",
+                            current_active_gen.as_deref().unwrap_or("unmanaged")
+                        ));
+                    }
+                }
+                (None, None) => {}
+            }
+        } else if current_active != self.startup_active_bin {
+            return Err("runtime_current_changed_after_startup".to_owned());
+        }
+
+        Ok(current_active.map(|id| id.canonical_path).or_else(|| {
+            self.startup_exe
+                .as_ref()
+                .map(|id| id.canonical_path.clone())
+        }))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HostTccInner {
     snapshot: RuntimeTccAuthSnapshot,
+    target_path: Option<PathBuf>,
+    current_identity: Option<RuntimeCodeIdentity>,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    identity_inspected: bool,
     last_probe_ms: Option<u64>,
     had_granted: bool,
     pending_grant: bool,
@@ -1660,12 +1838,12 @@ struct HostTccInner {
 pub(crate) struct HostTccController {
     is_macos: bool,
     config_dir: PathBuf,
-    target_path: Option<PathBuf>,
     bundle_path: Option<PathBuf>,
     bundle_id: String,
     host_pid: u32,
     host_boot_id: String,
-    current_identity: Option<RuntimeCodeIdentity>,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    startup_identity: Option<HostStartupIdentity>,
     ttl_ms: u64,
     probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
     now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -1686,19 +1864,26 @@ impl std::fmt::Debug for HostTccController {
 }
 
 impl HostTccController {
-    pub(crate) fn new_for_host(paths: &crate::paths::RuntimePaths, host_generation: &str) -> Self {
+    /// Construct a host TCC controller bound to `startup_identity` without
+    /// spawning `/usr/bin/codesign`, registering child processes, or persisting state.
+    pub(crate) fn new_deferred_for_host(
+        paths: &crate::paths::RuntimePaths,
+        startup_identity: HostStartupIdentity,
+    ) -> Self {
         let is_macos = cfg!(target_os = "macos");
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let bundle_path = home.as_deref().map(managed_host_bundle_path);
-        let active_bin = active_runtime_binary_path(&paths.config_dir);
-        let target_path = if active_bin.is_file() {
-            Some(active_bin)
-        } else {
-            std::env::current_exe().ok()
-        };
-        let current_identity = target_path.as_deref().map(inspect_runtime_code_identity);
+        let target_path = startup_identity.initial_target_path();
+        #[cfg(not(target_os = "macos"))]
+        let current_identity = Some(RuntimeCodeIdentity::not_applicable());
+        #[cfg(target_os = "macos")]
+        let current_identity = None;
         let host_pid = std::process::id();
-        let host_boot_id = format!("{host_generation}-pid-{host_pid}-{}", unix_now_ms());
+        let host_boot_id = format!(
+            "{}-pid-{host_pid}-{}",
+            startup_identity.host_generation,
+            unix_now_ms()
+        );
         let probe_home = home.clone();
         let probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync> = Arc::new(move || {
             #[cfg(target_os = "macos")]
@@ -1714,7 +1899,7 @@ impl HostTccController {
                 BoundedProbeOutcome::NotApplicable
             }
         });
-        Self::with_injected(
+        Self::new_inner(
             is_macos,
             paths.config_dir.clone(),
             target_path,
@@ -1723,12 +1908,15 @@ impl HostTccController {
             host_pid,
             host_boot_id,
             current_identity,
+            !is_macos,
+            Some(startup_identity),
             HOST_TCC_PROBE_TTL_MS,
             probe_fn,
             Arc::new(unix_now_ms),
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_injected(
         is_macos: bool,
@@ -1739,6 +1927,39 @@ impl HostTccController {
         host_pid: u32,
         host_boot_id: String,
         current_identity: Option<RuntimeCodeIdentity>,
+        ttl_ms: u64,
+        probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
+        now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        Self::new_inner(
+            is_macos,
+            config_dir,
+            target_path,
+            bundle_path,
+            bundle_id,
+            host_pid,
+            host_boot_id,
+            current_identity,
+            true,
+            None,
+            ttl_ms,
+            probe_fn,
+            now_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        is_macos: bool,
+        config_dir: PathBuf,
+        target_path: Option<PathBuf>,
+        bundle_path: Option<PathBuf>,
+        bundle_id: String,
+        host_pid: u32,
+        host_boot_id: String,
+        current_identity: Option<RuntimeCodeIdentity>,
+        identity_inspected: bool,
+        startup_identity: Option<HostStartupIdentity>,
         ttl_ms: u64,
         probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
         now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -1783,18 +2004,20 @@ impl HostTccController {
         Self {
             is_macos,
             config_dir,
-            target_path,
             bundle_path,
             bundle_id,
             host_pid,
             host_boot_id,
-            current_identity,
+            startup_identity,
             ttl_ms,
             probe_fn,
             now_fn,
             probe_lock: Mutex::new(()),
             state: Mutex::new(HostTccInner {
                 snapshot: initial_snapshot,
+                target_path,
+                current_identity,
+                identity_inspected,
                 last_probe_ms: None,
                 had_granted: false,
                 pending_grant: false,
@@ -1802,8 +2025,11 @@ impl HostTccController {
         }
     }
 
-    fn make_snapshot(
+    #[allow(clippy::too_many_arguments)]
+    fn make_snapshot_for(
         &self,
+        target_path: Option<&Path>,
+        current_identity: Option<RuntimeCodeIdentity>,
         authorization_state: TccAuthorizationState,
         probe: String,
         probed_at_ms: Option<u64>,
@@ -1813,9 +2039,7 @@ impl HostTccController {
         build_snapshot(
             self.is_macos,
             authorization_state,
-            self.target_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            target_path.map(|p| p.to_string_lossy().into_owned()),
             self.is_macos
                 .then(|| {
                     self.bundle_path
@@ -1826,12 +2050,31 @@ impl HostTccController {
             self.is_macos.then(|| self.bundle_id.clone()),
             Some(self.host_pid),
             Some(self.host_boot_id.clone()),
-            self.current_identity.clone(),
+            current_identity,
             probe,
             probed_at_ms,
             reason,
             next_step,
         )
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn record_identity_mismatch(&self, now: u64, reason: String) -> RuntimeTccAuthSnapshot {
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let snapshot = self.make_snapshot_for(
+            guard.target_path.as_deref(),
+            None,
+            TccAuthorizationState::Unknown,
+            "startup_identity_mismatch".to_owned(),
+            Some(now),
+            Some(reason),
+            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+        );
+        guard.had_granted = false;
+        guard.pending_grant = false;
+        guard.last_probe_ms = Some(now);
+        guard.snapshot = snapshot.clone();
+        snapshot
     }
 
     /// Read-only projection of the host's last verified snapshot (zero syscalls).
@@ -1863,20 +2106,29 @@ impl HostTccController {
             return self.snapshot();
         }
         let now = (self.now_fn)();
-        let snapshot = self.make_snapshot(
-            TccAuthorizationState::PendingVerification,
-            "pending_verification".to_owned(),
-            Some(now),
-            Some("permissions_grant_pending_verification".to_owned()),
-            Some(TCC_GRANT_NEXT_STEP.to_owned()),
-        );
-        {
+        let (snapshot, current_identity) = {
             let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let snapshot = self.make_snapshot_for(
+                guard.target_path.as_deref(),
+                guard.current_identity.clone(),
+                TccAuthorizationState::PendingVerification,
+                "pending_verification".to_owned(),
+                Some(now),
+                Some("permissions_grant_pending_verification".to_owned()),
+                Some(TCC_GRANT_NEXT_STEP.to_owned()),
+            );
             guard.pending_grant = true;
             guard.last_probe_ms = None;
             guard.snapshot = snapshot.clone();
+            (snapshot, guard.current_identity.clone())
+        };
+        if self.startup_identity.as_ref().is_none_or(|startup| {
+            startup
+                .resolve_verified_tcc_target(&self.config_dir)
+                .is_ok()
+        }) {
+            self.persist_best_effort(current_identity.as_ref(), &snapshot, now);
         }
-        self.persist_best_effort(&snapshot, now);
         snapshot
     }
 
@@ -1889,19 +2141,46 @@ impl HostTccController {
         if !self.is_macos {
             return self.snapshot();
         }
+        if let Some(startup) = self.startup_identity.as_ref() {
+            let verified_target = match startup.resolve_verified_tcc_target(&self.config_dir) {
+                Ok(target) => target,
+                Err(reason) => return self.record_identity_mismatch((self.now_fn)(), reason),
+            };
+            let needs_inspect = !self
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .identity_inspected;
+            if needs_inspect {
+                let inspected = verified_target
+                    .as_deref()
+                    .map(inspect_runtime_code_identity);
+                if let Err(reason) = startup.resolve_verified_tcc_target(&self.config_dir) {
+                    return self.record_identity_mismatch((self.now_fn)(), reason);
+                }
+                let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                guard.target_path = verified_target;
+                guard.current_identity = inspected;
+                guard.identity_inspected = true;
+            }
+        }
         let now = (self.now_fn)();
         let persisted = read_persisted_runtime_tcc_auth(&self.config_dir)
             .ok()
             .flatten();
 
-        let (mut had_granted, mut pending_grant) = {
+        let (target_path, current_identity, mut had_granted, mut pending_grant) = {
             let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            (guard.had_granted, guard.pending_grant)
+            (
+                guard.target_path.clone(),
+                guard.current_identity.clone(),
+                guard.had_granted,
+                guard.pending_grant,
+            )
         };
 
         let mut persisted_lost = false;
-        if let (Some(record), Some(current)) = (persisted.as_ref(), self.current_identity.as_ref())
-        {
+        if let (Some(record), Some(current)) = (persisted.as_ref(), current_identity.as_ref()) {
             match compare_identities(&record.code_identity, current) {
                 IdentityTransition::AuthorizationLost
                     if current.identifier.as_deref()
@@ -1915,15 +2194,22 @@ impl HostTccController {
                     pending_grant = false;
                 }
                 IdentityTransition::AuthorizationLost => {
+                    if let Some(startup) = self.startup_identity.as_ref()
+                        && let Err(reason) = startup.resolve_verified_tcc_target(&self.config_dir)
+                    {
+                        return self.record_identity_mismatch(now, reason);
+                    }
                     if is_foreign_signer_same_bundle_id(&record.code_identity, current) {
-                        let snapshot = self.make_snapshot(
+                        let snapshot = self.make_snapshot_for(
+                            target_path.as_deref(),
+                            current_identity.clone(),
                             TccAuthorizationState::AuthorizationLost,
                             "foreign_signer".to_owned(),
                             Some(now),
                             Some("foreign_signer_destroyed_grant".to_owned()),
                             Some(TCC_READD_NEXT_STEP.to_owned()),
                         );
-                        self.persist_best_effort(&snapshot, now);
+                        self.persist_best_effort(current_identity.as_ref(), &snapshot, now);
                         let mut guard =
                             self.state.lock().unwrap_or_else(|error| error.into_inner());
                         guard.had_granted = false;
@@ -1937,14 +2223,16 @@ impl HostTccController {
                         current,
                         IdentityTransition::AuthorizationLost,
                     );
-                    let snapshot = self.make_snapshot(
+                    let snapshot = self.make_snapshot_for(
+                        target_path.as_deref(),
+                        current_identity.clone(),
                         TccAuthorizationState::Required,
                         "identity_changed".to_owned(),
                         Some(now),
                         Some(reason),
                         Some(TCC_GRANT_NEXT_STEP.to_owned()),
                     );
-                    self.persist_best_effort(&snapshot, now);
+                    self.persist_best_effort(current_identity.as_ref(), &snapshot, now);
                     let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
                     guard.had_granted = false;
                     guard.pending_grant = false;
@@ -1970,12 +2258,19 @@ impl HostTccController {
 
         let outcome = (self.probe_fn)();
         let now = (self.now_fn)();
+        if let Some(startup) = self.startup_identity.as_ref()
+            && let Err(reason) = startup.resolve_verified_tcc_target(&self.config_dir)
+        {
+            return self.record_identity_mismatch(now, reason);
+        }
         let (snapshot, new_had_granted, new_pending) = match outcome {
             BoundedProbeOutcome::Granted => {
                 #[cfg(any(target_os = "macos", test))]
                 let _ = macos_permissions::clear_authorization_required(&self.config_dir);
                 (
-                    self.make_snapshot(
+                    self.make_snapshot_for(
+                        target_path.as_deref(),
+                        current_identity.clone(),
                         TccAuthorizationState::Granted,
                         "host_verified".to_owned(),
                         Some(now),
@@ -1989,7 +2284,9 @@ impl HostTccController {
             BoundedProbeOutcome::Denied => {
                 if pending_grant {
                     (
-                        self.make_snapshot(
+                        self.make_snapshot_for(
+                            target_path.as_deref(),
+                            current_identity.clone(),
                             TccAuthorizationState::PendingVerification,
                             "denied".to_owned(),
                             Some(now),
@@ -2001,7 +2298,9 @@ impl HostTccController {
                     )
                 } else if persisted_lost {
                     (
-                        self.make_snapshot(
+                        self.make_snapshot_for(
+                            target_path.as_deref(),
+                            current_identity.clone(),
                             TccAuthorizationState::AuthorizationLost,
                             "denied".to_owned(),
                             Some(now),
@@ -2018,7 +2317,9 @@ impl HostTccController {
                         "tcc_permission_denied"
                     };
                     (
-                        self.make_snapshot(
+                        self.make_snapshot_for(
+                            target_path.as_deref(),
+                            current_identity.clone(),
                             TccAuthorizationState::Required,
                             "denied".to_owned(),
                             Some(now),
@@ -2037,7 +2338,9 @@ impl HostTccController {
                     TccAuthorizationState::Required
                 };
                 (
-                    self.make_snapshot(
+                    self.make_snapshot_for(
+                        target_path.as_deref(),
+                        current_identity.clone(),
                         state,
                         "timeout".to_owned(),
                         Some(now),
@@ -2055,7 +2358,9 @@ impl HostTccController {
                     TccAuthorizationState::Unknown
                 };
                 (
-                    self.make_snapshot(
+                    self.make_snapshot_for(
+                        target_path.as_deref(),
+                        current_identity.clone(),
                         state,
                         "probe_target_absent".to_owned(),
                         Some(now),
@@ -2073,7 +2378,9 @@ impl HostTccController {
                     TccAuthorizationState::Unknown
                 };
                 (
-                    self.make_snapshot(
+                    self.make_snapshot_for(
+                        target_path.as_deref(),
+                        current_identity.clone(),
                         state,
                         "unknown".to_owned(),
                         Some(now),
@@ -2085,7 +2392,9 @@ impl HostTccController {
                 )
             }
             BoundedProbeOutcome::NotApplicable => (
-                self.make_snapshot(
+                self.make_snapshot_for(
+                    target_path.as_deref(),
+                    current_identity.clone(),
                     TccAuthorizationState::NotApplicable,
                     "not_applicable".to_owned(),
                     Some(now),
@@ -2097,7 +2406,7 @@ impl HostTccController {
             ),
         };
 
-        self.persist_best_effort(&snapshot, now);
+        self.persist_best_effort(current_identity.as_ref(), &snapshot, now);
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         guard.had_granted = new_had_granted;
         guard.pending_grant = new_pending;
@@ -2129,8 +2438,13 @@ impl HostTccController {
         self.verify_now()
     }
 
-    fn persist_best_effort(&self, snapshot: &RuntimeTccAuthSnapshot, now_ms: u64) {
-        let Some(identity) = self.current_identity.as_ref() else {
+    fn persist_best_effort(
+        &self,
+        current_identity: Option<&RuntimeCodeIdentity>,
+        snapshot: &RuntimeTccAuthSnapshot,
+        now_ms: u64,
+    ) {
+        let Some(identity) = current_identity else {
             return;
         };
         let record = PersistedRuntimeTccAuth {
@@ -3815,5 +4129,73 @@ mod tests {
             ),
             TccUpdateGateDecision::Pause(_)
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deferred_host_tcc_refuses_app_launch_probe_when_runtime_current_switches() {
+        let _env_guard = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-tcc-app-switch-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        let app_exe = home
+            .join("Applications")
+            .join("Herdr MCP.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("herdr-mcp");
+        fs::create_dir_all(app_exe.parent().unwrap()).unwrap();
+        fs::write(&app_exe, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let gen_a = "rust-aaaa111122223333";
+        let gen_b = "rust-bbbb444455556666";
+        let dir_a = config_dir.join("runtime").join("generations").join(gen_a);
+        let dir_b = config_dir.join("runtime").join("generations").join(gen_b);
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("herdr-mcp"), b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(dir_b.join("herdr-mcp"), b"#!/bin/sh\necho b\nexit 0\n").unwrap();
+        let current_link = config_dir.join("runtime").join("current");
+        std::os::unix::fs::symlink(Path::new("generations").join(gen_a), &current_link).unwrap();
+
+        let paths = crate::paths::RuntimePaths {
+            instance: crate::instance::InstanceId::default_instance(),
+            config_dir: config_dir.clone(),
+            config_file: config_dir.join("config.json"),
+            dev_state_dir: root.join("dev-state"),
+            herdr_socket: None,
+        };
+        let startup_identity =
+            HostStartupIdentity::capture_with_exe(&paths, Some(app_exe), Some(gen_a.to_owned()));
+        assert_eq!(
+            startup_identity.host_generation,
+            crate::link::daemon::DEFAULT_RUNTIME_GENERATION
+        );
+        let controller = HostTccController::new_deferred_for_host(&paths, startup_identity);
+
+        // Switch runtime/current -> gen_b before deferred verify_now runs.
+        let tmp_link = config_dir.join("runtime").join("current.next");
+        std::os::unix::fs::symlink(Path::new("generations").join(gen_b), &tmp_link).unwrap();
+        fs::rename(&tmp_link, &current_link).unwrap();
+
+        let snap = controller.verify_now();
+        assert_eq!(snap.probe, "startup_identity_mismatch");
+        assert_eq!(snap.authorization_state, TccAuthorizationState::Unknown);
+        assert!(!snap.ready);
+        assert!(snap.code_identity.is_none());
+        assert!(
+            snap.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("runtime_current_changed_after_startup")),
+            "unexpected reason: {:?}",
+            snap.reason
+        );
+        assert!(!runtime_auth_path(&config_dir).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -472,6 +472,8 @@ pub(crate) fn installed_service_layout(
     }
 }
 
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use macos::host_precommit_health_matches;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     HostStartRecoveryAction, PrecommitHostDisposition, PrecommitPollOutcome, activate_host_update,
