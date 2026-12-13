@@ -11,7 +11,7 @@ use crate::state_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -199,6 +199,12 @@ struct RegisterTaskInput<'a> {
     /// while the prompt was still unacknowledged. `None` skips the field.
     foreground_blocker: Option<Value>,
     audit: Option<Value>,
+    /// JSONL path and identity observed before `agent.prompt`. `None` tells
+    /// `register_task_with_core_init` to observe it outside `task_mutations`.
+    pre_submit_session: Option<SessionEvidence>,
+    /// Unforgeable `[herdr-task ... nonce=...]` marker injected into the
+    /// prompt when `inject_task_identity` was enabled for a local TUI dispatch.
+    session_evidence_marker: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -514,6 +520,58 @@ struct PromptTaskRecord {
     remote_tui_status: Option<crate::herdr_native::RemoteTuiAgentSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     audit: Option<Value>,
+    /// Agent session JSONL path and length captured before `agent.prompt`,
+    /// plus the dispatch turn that owns that offset. Growth after the offset
+    /// counts only until the next task's baseline on the same path. Absent
+    /// when the pane had no path session; older rows still decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_turn_id: Option<String>,
+    /// Internal-only injected `[herdr-task ... nonce=...]` marker. Never
+    /// projected in `public_json_at` or recomputed during transcript probing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_marker: Option<String>,
+    /// `(dev, ino)` of the session file at the baseline stat. A later stat
+    /// with a different identity is a rotation, not growth of this dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_ino: Option<u64>,
+    /// SHA-256 of the first 64 bytes at submit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_prefix: Option<String>,
+    /// Monotonic submit sequence of the `SessionWindow` published before
+    /// `agent.prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_window_seq: Option<u64>,
+    /// Set once a shorter file, replacement inode, or unreadable stat is
+    /// observed. Later growth of the same path is then not this dispatch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    session_evidence_closed: bool,
+    /// Last accepted `(dev, ino, len, btime_ns)` of the session file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_seen_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_seen_ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_seen_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_btime_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_evidence_seen_btime_ns: Option<u64>,
+    /// Independent recovery reason (`activity_start_timeout` or
+    /// `recovery_closed`) so parent notification clearing/updating
+    /// `notification_error` cannot reopen a sealed timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_uncertain_reason: Option<String>,
+    /// True after transcript growth moved this task to `Running`, until a
+    /// structured event or `worker_done` report carrying this task's own turn
+    /// arrives. Internal-only gate so un-attributed pane events cannot settle it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    transcript_delivery_only: bool,
     #[serde(skip)]
     gate: Option<DecisionGate>,
 }
@@ -675,6 +733,9 @@ impl PromptTaskRecord {
             if let Some(audit) = &self.audit {
                 object.insert("audit".to_owned(), json!(audit));
             }
+            if let Some(reason) = &self.delivery_uncertain_reason {
+                object.insert("delivery_uncertain_reason".to_owned(), json!(reason));
+            }
             // S4: `delivery_uncertain` means "may already have been delivered".
             // The row therefore carries the read-only check a caller can run to
             // find out, instead of a bare doubt. The pane echo cursor is the
@@ -688,7 +749,7 @@ impl PromptTaskRecord {
                         "action": "herdr_mcp.agent.read",
                         "target": pane,
                         "cursor": self.terminal_cursor,
-                        "reason": self.notification_error,
+                        "reason": self.delivery_uncertain_reason.clone().or_else(|| self.notification_error.clone()),
                         "meaning": "the prompt may or may not have reached the agent; read the pane before re-dispatching",
                     }),
                 );
@@ -736,6 +797,52 @@ std::thread_local! {
     static H3_PROMPT_CALLS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
     static NOTIFICATION_CLAIM_TTL_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static REPAIR_LOCK_HOOK: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
+    /// Test hook to simulate a session window write failure before `agent.prompt`.
+    static FAIL_NEXT_SESSION_WINDOW_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook invoked unlocked during `observe_session_evidence`.
+    static OBSERVE_SESSION_EVIDENCE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+    /// Test hook invoked unlocked between Phase 2 and Phase 3 of `reconcile_task_inner`.
+    static TRANSCRIPT_PROBE_BEFORE_RELOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
+#[derive(Debug)]
+struct ActiveTranscriptProbe {
+    probe_id: u64,
+    task_id: String,
+    mutated: bool,
+}
+
+struct ActiveTranscriptProbeGuard<'a> {
+    registry: &'a PromptRegistry,
+    probe_id: u64,
+}
+
+impl ActiveTranscriptProbeGuard<'_> {
+    fn take_mutated(self) -> bool {
+        let mutated = if let Ok(mut probes) = self.registry.inner.active_transcript_probes.lock() {
+            probes
+                .iter()
+                .position(|probe| probe.probe_id == self.probe_id)
+                .map(|idx| probes.swap_remove(idx).mutated)
+                .unwrap_or(true)
+        } else {
+            true
+        };
+        std::mem::forget(self);
+        mutated
+    }
+}
+
+impl Drop for ActiveTranscriptProbeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut probes) = self.registry.inner.active_transcript_probes.lock()
+            && let Some(idx) = probes
+                .iter()
+                .position(|probe| probe.probe_id == self.probe_id)
+        {
+            probes.swap_remove(idx);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -809,6 +916,15 @@ struct PromptRegistryInner {
     clock: Option<Arc<AtomicU64>>,
     core_socket_override: Mutex<Option<PathBuf>>,
     handoff_injected_panes: Mutex<HashSet<String>>,
+    /// Round-robin cursor (last swept `task_id`) for bounded task
+    /// reconciliation so >64 recoverable/active tasks never starve.
+    reconcile_sweep_cursor: Mutex<Option<String>>,
+    /// Monotonic counter bumped whenever a `SessionWindow` is published or a
+    /// task with `session_evidence_path.is_some()` is persisted.
+    session_window_generation: AtomicU64,
+    /// Per-task revision watch for in-flight lock-free transcript probes.
+    active_transcript_probes: Mutex<Vec<ActiveTranscriptProbe>>,
+    transcript_probe_seq: AtomicU64,
     store: Option<Arc<Mutex<StateStore>>>,
     cache: Option<Arc<EventCache>>,
     client: Option<HerdrClient>,
@@ -846,6 +962,10 @@ impl InertPromptState {
                 clock: None,
                 core_socket_override: Mutex::new(admitted_core_socket),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: None,
                 client: None,
@@ -1166,6 +1286,10 @@ impl PromptRegistry {
                 clock: None,
                 core_socket_override: Mutex::new(admitted_core_socket),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: Some(cache),
                 client: Some(client),
@@ -1329,10 +1453,35 @@ impl PromptRegistry {
             request_id,
             foreground_blocker,
             audit,
+            pre_submit_session,
+            session_evidence_marker,
         } = input;
         if submitted == Some(false) || self.inner.store.is_none() {
+            let _ = self.take_session_window(task_id);
             return Ok(None);
         }
+        let is_core_target = target.starts_with("core:");
+        let is_remote_tui = core_init.remote_machine.is_some();
+        let raw_pane_id = if is_remote_tui {
+            None
+        } else {
+            after
+                .and_then(|state| state.pane_id.clone())
+                .or_else(|| before.and_then(|state| state.pane_id.clone()))
+        };
+        // Observe session baseline before acquiring `task_mutations` so
+        // canonicalize/stat/open/read never block task mutations.
+        let mut session_evidence = match pre_submit_session {
+            Some(evidence) => evidence,
+            None if !is_core_target && !is_remote_tui => {
+                self.observe_session_evidence(raw_pane_id.as_deref())
+            }
+            None => SessionEvidence::none(),
+        };
+        if let Some(path) = session_evidence.path.take() {
+            session_evidence.path = Some(canonical_session_path(&path));
+        }
+
         let guard = self
             .inner
             .task_mutations
@@ -1345,22 +1494,18 @@ impl PromptRegistry {
             // idempotent and only touches still-unacknowledged records on this
             // lane, so the retry heals the crash window before returning.
             self.supersede_unacknowledged_tasks(&existing)?;
+            drop(guard);
+            let _ = self.take_session_window(task_id);
             return Ok(Some(existing));
         }
 
         let now = self.now_ms();
-        let pane_id = after
-            .and_then(|state| state.pane_id.clone())
-            .or_else(|| before.and_then(|state| state.pane_id.clone()));
+        let pane_id = raw_pane_id;
         let workspace_id = pane_id
             .as_deref()
             .and_then(|pane_id| self.workspace_for_pane(pane_id));
         let baseline_status = before.and_then(|state| state.agent_status.clone());
         let baseline_seq = before.and_then(|state| state.state_change_seq);
-        let is_core_target = target.starts_with("core:");
-        let is_remote_tui = core_init.remote_machine.is_some();
-        let pane_id = if is_remote_tui { None } else { pane_id };
-        let workspace_id = if is_remote_tui { None } else { workspace_id };
         let mut lifecycle = if (is_core_target || is_remote_tui) && submitted == Some(true) {
             PromptTaskLifecycle::Running
         } else if baseline_status.as_deref() == Some("working") {
@@ -1371,10 +1516,10 @@ impl PromptRegistry {
             PromptTaskLifecycle::AwaitingActivity
         };
         let mut activity_observed = (is_core_target || is_remote_tui) && submitted == Some(true);
-        // This is the Runtime-owned turn envelope for this submission. It is
-        // stable immediately, while exact_native_turn remains false until Herdr
-        // exposes a native prompt-turn identity.
-        let mut turn_id = Some(runtime_turn_id(task_id, "dispatch"));
+        // This is the Runtime-owned turn envelope for this submission. Keeping
+        // it invariant across submit-time activity ensures an injected
+        // `--turn-id` matches `task.turn_id` on late recovery.
+        let turn_id = Some(runtime_turn_id(task_id, "dispatch"));
         let after_status = after.and_then(|state| state.agent_status.as_deref());
         let after_seq = after.and_then(|state| state.state_change_seq);
         let seq_advanced = baseline_seq
@@ -1385,10 +1530,6 @@ impl PromptRegistry {
         {
             lifecycle = PromptTaskLifecycle::Running;
             activity_observed = true;
-            turn_id = Some(runtime_turn_id(
-                task_id,
-                &format!("seq:{}", after_seq.unwrap_or_default()),
-            ));
         }
         // Pin the dispatch to the pane's observed seq when one was reported;
         // an interrupt later refuses once the pane moves past it.
@@ -1396,6 +1537,19 @@ impl PromptRegistry {
             after_seq
         } else {
             baseline_seq
+        };
+        let window_seq = if session_evidence.path.is_some() {
+            self.open_session_windows()
+                .ok()
+                .and_then(|windows| {
+                    windows
+                        .into_iter()
+                        .find(|window| window.task_id == task_id)
+                        .map(|window| window.seq)
+                })
+                .or_else(|| Some(reserve_session_window_seq()))
+        } else {
+            None
         };
 
         let mut record = PromptTaskRecord {
@@ -1415,7 +1569,7 @@ impl PromptRegistry {
             lifecycle,
             activity_observed,
             prior_settle_observed: false,
-            turn_id,
+            turn_id: turn_id.clone(),
             turn_seq,
             exact_native_turn: false,
             terminal_status: None,
@@ -1479,6 +1633,22 @@ impl PromptRegistry {
             remote_tui_seq_field: None,
             remote_tui_status: core_init.remote_tui_status,
             audit,
+            session_evidence_path: session_evidence.path,
+            session_evidence_bytes: session_evidence.bytes,
+            session_evidence_turn_id: turn_id,
+            session_evidence_marker: session_evidence_marker.map(str::to_owned),
+            session_evidence_dev: session_evidence.dev,
+            session_evidence_ino: session_evidence.ino,
+            session_evidence_prefix: session_evidence.prefix,
+            session_window_seq: window_seq,
+            session_evidence_closed: false,
+            session_evidence_seen_dev: session_evidence.dev,
+            session_evidence_seen_ino: session_evidence.ino,
+            session_evidence_seen_len: session_evidence.bytes,
+            session_evidence_btime_ns: session_evidence.btime_ns,
+            session_evidence_seen_btime_ns: session_evidence.btime_ns,
+            delivery_uncertain_reason: None,
+            transcript_delivery_only: false,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
             mark_delivery_uncertain(&mut record, now, "delivery_state_unknown_at_submit");
@@ -1489,6 +1659,7 @@ impl PromptRegistry {
         record.on_budget = on_budget.map(str::to_owned);
         record.request_id = request_id.map(str::to_owned);
         self.persist_task_with_supersede(&record, Some(fingerprint))?;
+        let _ = self.take_session_window_locked(task_id);
         drop(guard);
         if is_core_target || is_remote_tui {
             return Ok(Some(record));
@@ -1640,20 +1811,65 @@ impl PromptRegistry {
         if kind == "heartbeat" && task.is_terminal() {
             return json!({"ok": false, "code": "agent_task_terminal"});
         }
+        // A restart, an unconsumed event gap, or a store with no event cache
+        // closes recovery before a matching worker_done can complete the old
+        // timeout. A pending gate does not skip this fence.
+        if activity_timeout_open(&task)
+            && (self.seal_recovery_fences(&mut task) || self.inner.cache.is_none())
+        {
+            if self.inner.cache.is_none() {
+                task.delivery_uncertain_reason = Some("recovery_closed".to_owned());
+                task.notification_error = Some("event_cache_unavailable".to_owned());
+                task.updated_at_ms = self.now_ms();
+            }
+            if let Err(error) = self.save_task(&task, None) {
+                return json!({"ok": false, "code": "agent_task_store_unavailable", "message": error});
+            }
+        }
+        let reported_turn = match optional_str(params, "turn_id") {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        if reported_turn.is_some_and(|turn_id| {
+            task.turn_id
+                .as_deref()
+                .is_some_and(|current| current != turn_id)
+        }) {
+            return json!({"ok": false, "code": "task_identity_mismatch"});
+        }
         let now = self.now_ms();
-        let newly_completed = kind == "worker_done" && !task.is_terminal() && task.gate.is_none();
+        let turn_matches = reported_turn
+            .is_some_and(|turn_id| !turn_id.is_empty() && task.turn_id.as_deref() == Some(turn_id));
+        let recoverable = activity_timeout_open(&task);
+        let strict_turn_required = recoverable || task.transcript_delivery_only;
+        let newly_completed = kind == "worker_done"
+            && task.gate.is_none()
+            && ((!task.is_terminal() && !strict_turn_required)
+                || (strict_turn_required && turn_matches));
         if kind == "heartbeat" {
             task.last_heartbeat_at_ms = Some(now);
+        } else if strict_turn_required && !turn_matches {
+            drop(guard);
+            return json!({
+                "ok": false,
+                "code": "worker_done_turn_required",
+                "message": "activity_start_timeout and transcript recovery require the stored turn_id",
+                "task": task.public_json_at(now),
+            });
         } else {
             task.worker_done_at_ms = Some(now);
             task.worker_done_summary = summary;
             if newly_completed {
+                clear_receipt_for_recovery(&mut task);
                 task.lifecycle = PromptTaskLifecycle::Completed;
                 task.terminal_status = Some("worker_done".to_owned());
                 task.status_source = Some("worker_done".to_owned());
                 task.terminal_at_ms = Some(now);
                 task.terminal_cursor = None;
                 task.awaiting_children = None;
+                task.notification_error = None;
+                task.delivery_uncertain_reason = None;
+                task.transcript_delivery_only = false;
                 task.notification_state = "pending".to_owned();
                 update_steering(&mut task);
             }
@@ -2358,15 +2574,15 @@ impl PromptRegistry {
         }
         let reconcilable = tasks
             .iter()
-            .filter(|task| in_scope(task) && !task.is_terminal())
+            .filter(|task| {
+                in_scope(task) && (!task.is_terminal() || delivery_timeout_can_recover(task))
+            })
             .map(|task| task.task_id.clone())
-            .collect::<Vec<_>>();
+            .collect::<BTreeSet<_>>();
         if reconcilable.is_empty() {
             return Ok(false);
         }
-        for task_id in &reconcilable {
-            self.reconcile_task(task_id)?;
-        }
+        self.reconcile_candidates_bounded(reconcilable, MAX_RECONCILE_TASKS_PER_SWEEP, true)?;
         Ok(self.list_tasks(512)?.iter().any(pending))
     }
 
@@ -2383,6 +2599,7 @@ impl PromptRegistry {
             since_ms,
         } = *query;
         self.reconcile_active_tasks();
+        self.reconcile_recoverable_timeouts();
         let tasks = self.list_tasks(512)?;
         let scoped = tasks
             .iter()
@@ -2859,6 +3076,7 @@ impl PromptRegistry {
                         let registry = PromptRegistry { inner };
                         registry.reconcile_activity_timeouts();
                         registry.sweep_task_budgets();
+                        registry.reconcile_recoverable_timeouts();
                         last_timeout_scan = std::time::Instant::now();
                     }
                 }
@@ -3012,7 +3230,8 @@ impl PromptRegistry {
             tracker_entries.extend(recent_entries);
             tracker_entries.extend(active_entries);
             tracker_entries.extend(pending_terminal_entries.into_iter().filter(|(task, _)| {
-                task.notification_state == "pending" && task.parent_target.is_some()
+                delivery_timeout_can_recover(task)
+                    || (task.notification_state == "pending" && task.parent_target.is_some())
             }));
             self.refresh_task_activity_index(&tracker_entries, writes_before);
             tracker_entries.into_iter().map(|(task, _)| task).collect()
@@ -3021,47 +3240,102 @@ impl PromptRegistry {
         };
         self.repair_supersession_gaps_in(&recent_tasks);
         let mut seen = HashSet::with_capacity(tracker_tasks.len());
+        let mut reconcile_ids = BTreeSet::new();
         for task in tracker_tasks {
             if !seen.insert(task.task_id.clone()) {
                 continue;
             }
-            if task.is_terminal() {
-                if task.notification_state == "pending" && task.parent_target.is_some() {
-                    self.maybe_notify_parent(&task);
-                } else {
-                    self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
-                }
+            if !task.is_terminal() || delivery_timeout_can_recover(&task) {
+                reconcile_ids.insert(task.task_id);
+            } else if task.notification_state == "pending" && task.parent_target.is_some() {
+                self.maybe_notify_parent(&task);
             } else {
-                let _ = self.reconcile_task(&task.task_id);
+                self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
             }
         }
         for task_id in self.task_activity_index_task_ids() {
             if !seen.insert(task_id.clone()) {
                 continue;
             }
-            self.reconcile_indexed_task_id(&task_id);
+            let read_writes = self.inner.task_activity_writes.load(Ordering::SeqCst);
+            match self.load_live_task(&task_id) {
+                Ok(Some(task)) => {
+                    if !Self::task_needs_tracker_attention(&task) {
+                        self.evict_task_activity_index_if_unchanged(&task_id, read_writes);
+                    } else if !task.is_terminal() || delivery_timeout_can_recover(&task) {
+                        reconcile_ids.insert(task.task_id);
+                    } else {
+                        self.maybe_notify_parent(&task);
+                    }
+                }
+                Ok(None) => {
+                    self.evict_task_activity_index_if_unchanged(&task_id, read_writes);
+                }
+                Err(_) => {}
+            }
         }
+        let _ =
+            self.reconcile_candidates_bounded(reconcile_ids, MAX_RECONCILE_TASKS_PER_SWEEP, false);
     }
 
-    fn reconcile_indexed_task_id(&self, task_id: &str) {
-        let read_writes = self.inner.task_activity_writes.load(Ordering::SeqCst);
-        match self.load_live_task(task_id) {
-            Ok(Some(task)) => {
-                if !Self::task_needs_tracker_attention(&task) {
-                    self.evict_task_activity_index_if_unchanged(task_id, read_writes);
-                    return;
-                }
-                if task.is_terminal() {
-                    self.maybe_notify_parent(&task);
-                } else {
-                    let _ = self.reconcile_task(&task.task_id);
-                }
-            }
-            Ok(None) => {
-                self.evict_task_activity_index_if_unchanged(task_id, read_writes);
-            }
-            Err(_) => {}
+    fn reconcile_candidates_bounded(
+        &self,
+        candidates: BTreeSet<String>,
+        max_tasks: usize,
+        propagate_err: bool,
+    ) -> Result<usize, String> {
+        if candidates.is_empty() || max_tasks == 0 {
+            return Ok(0);
         }
+        let last_task = self
+            .inner
+            .reconcile_sweep_cursor
+            .lock()
+            .ok()
+            .and_then(|cursor| cursor.clone());
+        let ordered: Vec<String> = match last_task {
+            Some(ref last) => {
+                use std::ops::Bound::{Excluded, Included, Unbounded};
+                candidates
+                    .range::<str, _>((Excluded(last.as_str()), Unbounded))
+                    .chain(candidates.range::<str, _>((Unbounded, Included(last.as_str()))))
+                    .cloned()
+                    .collect()
+            }
+            None => candidates.iter().cloned().collect(),
+        };
+        let mut swept = 0usize;
+        let mut last_visited: Option<String> = None;
+        for task_id in ordered.into_iter().take(max_tasks) {
+            if propagate_err {
+                self.reconcile_task(&task_id)?;
+            } else {
+                let _ = self.reconcile_task(&task_id);
+            }
+            swept += 1;
+            last_visited = Some(task_id);
+        }
+        if let Some(visited) = last_visited
+            && let Ok(mut cursor) = self.inner.reconcile_sweep_cursor.lock()
+        {
+            *cursor = Some(visited);
+        }
+        Ok(swept)
+    }
+
+    fn reconcile_recoverable_timeouts(&self) {
+        if self.task_activity_index_idle() {
+            return;
+        }
+        let Ok(tasks) = self.list_terminal_tasks() else {
+            return;
+        };
+        let candidates = tasks
+            .into_iter()
+            .filter(delivery_timeout_can_recover)
+            .map(|task| task.task_id)
+            .collect::<BTreeSet<_>>();
+        let _ = self.reconcile_candidates_bounded(candidates, MAX_RECONCILE_TASKS_PER_SWEEP, false);
     }
 
     fn reconcile_activity_timeouts(&self) {
@@ -3071,11 +3345,12 @@ impl PromptRegistry {
         let Ok(tasks) = self.list_active_tasks() else {
             return;
         };
-        for task in tasks {
-            if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
-                let _ = self.reconcile_task(&task.task_id);
-            }
-        }
+        let candidates = tasks
+            .into_iter()
+            .filter(|task| task.lifecycle == PromptTaskLifecycle::AwaitingActivity)
+            .map(|task| task.task_id)
+            .collect::<BTreeSet<_>>();
+        let _ = self.reconcile_candidates_bounded(candidates, MAX_RECONCILE_TASKS_PER_SWEEP, false);
     }
 
     /// #1113 F1 & #1111: bounded, non-reentrant sweep for `herdr-core` tasks:
@@ -4132,13 +4407,73 @@ impl PromptRegistry {
             a.set((r, n, t + 1));
         });
         let mut deferred = DeferredExcerpt::default();
-        let saved = {
+        let phase1 = {
             let _guard = self
                 .inner
                 .task_mutations
                 .lock()
                 .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
-            self.reconcile_task_locked(task_id, &mut deferred)?
+            let Some(task) = self.load_task(task_id)? else {
+                return Ok(None);
+            };
+            let activity_timed_out = task.lifecycle == PromptTaskLifecycle::AwaitingActivity
+                && self.now_ms().saturating_sub(task.updated_at_ms)
+                    >= PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS;
+            let needs_transcript_probe = task.gate.is_none()
+                && (activity_timed_out || delivery_timeout_can_recover(&task))
+                && task.worker_done_at_ms.is_none()
+                && task.remote_machine.is_none()
+                && !task.target.starts_with("core:")
+                && self.inner.cache.as_ref().is_some_and(|cache| {
+                    task.boot_epoch.as_deref() == Some(cache.boot_id())
+                        && !has_event_history_gap(
+                            task.last_cursor,
+                            cache.digest_since(task.last_cursor).cursor,
+                        )
+                })
+                && task.session_evidence_path.is_some()
+                && task.session_evidence_bytes.is_some()
+                && task.session_evidence_marker.is_some()
+                && !task.session_evidence_closed
+                && task.session_evidence_turn_id.as_deref() == task.turn_id.as_deref();
+            if needs_transcript_probe {
+                let window_gen_before = self.inner.session_window_generation.load(Ordering::SeqCst);
+                let probe_watch = self.begin_transcript_probe_watch(task_id);
+                (Some((task, window_gen_before, probe_watch)), None)
+            } else {
+                (
+                    None,
+                    self.reconcile_task_locked(task_id, None, &mut deferred)?,
+                )
+            }
+        };
+        let saved = match phase1 {
+            (None, saved) => saved,
+            (Some((snapshot, window_gen_before, probe_watch)), _) => {
+                // Phase 2: lock-free filesystem stat/read + next-baseline query.
+                let probe = self.probe_session_transcript(&snapshot);
+                #[cfg(test)]
+                TRANSCRIPT_PROBE_BEFORE_RELOCK_HOOK.with(|hook| {
+                    if let Some(cb) = hook.borrow_mut().as_mut() {
+                        cb();
+                    }
+                });
+                // Phase 3: re-acquire `task_mutations`, verify no task mutation
+                // or session-window generation drift occurred, then apply.
+                let _guard = self
+                    .inner
+                    .task_mutations
+                    .lock()
+                    .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
+                let mutated = probe_watch.take_mutated();
+                let pending = PendingTranscriptProbe {
+                    snapshot,
+                    probe,
+                    window_gen_before,
+                    mutated,
+                };
+                self.reconcile_task_locked(task_id, Some(&pending), &mut deferred)?
+            }
         };
         let Some(saved) = saved else {
             return Ok(None);
@@ -4160,28 +4495,42 @@ impl PromptRegistry {
 
     /// In-memory half of [`reconcile_task`]. `deferred` carries the
     /// final-excerpt intent across the lock boundary; everything the old code
-    /// did inline except `read_final_excerpt` and parent notification still
-    /// happens here under `task_mutations`.
+    /// did inline except `read_final_excerpt`, `probe_session_transcript`, and
+    /// parent notification still happens here under `task_mutations`.
     fn reconcile_task_locked(
         &self,
         task_id: &str,
+        transcript_probe: Option<&PendingTranscriptProbe>,
         deferred: &mut DeferredExcerpt,
     ) -> Result<Option<PromptTaskRecord>, String> {
         let Some(mut task) = self.load_task(task_id)? else {
             return Ok(None);
         };
-        if task.gate.is_some() || task.is_terminal() {
+        let probe_valid = transcript_probe.is_some_and(|pending| {
+            !pending.mutated
+                && task == pending.snapshot
+                && self.inner.session_window_generation.load(Ordering::SeqCst)
+                    == pending.window_gen_before
+        });
+        // `activity_start_timeout` stays in the ledger as delivery_uncertain,
+        // but a later same-dispatch report or event may still recover it.
+        // Boot-mismatch and history-gap uncertainty stay fail-closed.
+        if task.gate.is_some() || (task.is_terminal() && !delivery_timeout_can_recover(&task)) {
             return Ok(Some(task));
         }
         // A report received during a gate is durable, but completes only after
         // the gate is released. This explicit report does not depend on cache cursors.
         if let Some(done_at) = task.worker_done_at_ms {
+            clear_receipt_for_recovery(&mut task);
             task.lifecycle = PromptTaskLifecycle::Completed;
             task.terminal_status = Some("worker_done".to_owned());
             task.status_source = Some("worker_done".to_owned());
             task.terminal_at_ms = Some(done_at);
             task.terminal_cursor = None;
             task.awaiting_children = None;
+            task.notification_error = None;
+            task.delivery_uncertain_reason = None;
+            task.transcript_delivery_only = false;
             task.notification_state = "pending".to_owned();
             update_steering(&mut task);
             self.save_task(&task, None)?;
@@ -4217,14 +4566,17 @@ impl PromptRegistry {
             }
             return Ok(Some(task));
         }
+        let now = self.now_ms();
         let mut changed = false;
-        if task.lifecycle == PromptTaskLifecycle::AwaitingActivity
-            && self.now_ms().saturating_sub(task.updated_at_ms)
-                >= PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS
-        {
-            changed |= mark_delivery_uncertain(&mut task, self.now_ms(), "activity_start_timeout");
-        }
-        if task.is_terminal() {
+        let activity_timed_out = task.lifecycle == PromptTaskLifecycle::AwaitingActivity
+            && now.saturating_sub(task.updated_at_ms) >= PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS;
+        let Some(cache) = self.inner.cache.as_ref() else {
+            // Without an event cache, transcript growth alone cannot prove
+            // recovery (matching `worker_done` store-only behavior): never run
+            // transcript recovery here.
+            if activity_timed_out {
+                changed |= mark_delivery_uncertain(&mut task, now, "activity_start_timeout");
+            }
             if changed {
                 self.save_task(&task, None)?;
                 if let Some(reloaded) = self.load_task(task_id)? {
@@ -4232,15 +4584,10 @@ impl PromptRegistry {
                 }
             }
             return Ok(Some(task));
-        }
-        let Some(cache) = self.inner.cache.as_ref() else {
-            return Ok(Some(task));
         };
-        // Boot-epoch fence: the persisted cursor is only meaningful against
-        // the EventCache of the process that recorded it. A different (or
-        // unknown, for pre-epoch records) boot means the cursor cannot be
-        // trusted and later events from the new cache may belong to unrelated
-        // conversations — fail closed, never optimistically complete.
+        // Boot-epoch fence comes before any transcript recovery. A cursor from
+        // another process, and a file that grew across that restart, are both
+        // incomplete evidence.
         let boot_mismatch = match task.boot_epoch.as_deref() {
             Some(epoch) => epoch != cache.boot_id(),
             None => true, // legacy record without an epoch: fail closed
@@ -4251,7 +4598,7 @@ impl PromptRegistry {
             } else {
                 "runtime_boot_unknown"
             };
-            changed |= mark_delivery_uncertain(&mut task, self.now_ms(), reason);
+            changed |= self.seal_uncertain(&mut task, reason);
             if changed {
                 self.save_task(&task, None)?;
                 if let Some(reloaded) = self.load_task(task_id)? {
@@ -4261,12 +4608,36 @@ impl PromptRegistry {
             return Ok(Some(task));
         }
         let digest = cache.digest_since(task.last_cursor);
-        changed |= self.apply_task_window(&mut task, digest.cursor, &digest.events, deferred)?;
+        if has_event_history_gap(task.last_cursor, digest.cursor) {
+            changed |= self.seal_uncertain(&mut task, "event_history_gap");
+            if digest.cursor > task.last_cursor {
+                task.last_cursor = digest.cursor;
+                changed = true;
+            }
+        } else {
+            let mut recovered_from_transcript = false;
+            if probe_valid && let Some(pending) = transcript_probe {
+                let scan = apply_transcript_probe(&mut task, &pending.probe);
+                if scan != TranscriptScan::Unchanged || pending.probe.closed {
+                    changed = true;
+                }
+                if scan == TranscriptScan::Grew
+                    && (activity_timed_out || delivery_timeout_can_recover(&task))
+                {
+                    note_transcript_delivery(&mut task, now);
+                    changed = true;
+                    recovered_from_transcript = true;
+                }
+            }
+            if activity_timed_out && !recovered_from_transcript {
+                changed |= mark_delivery_uncertain(&mut task, now, "activity_start_timeout");
+            }
+            changed |=
+                self.apply_task_window(&mut task, digest.cursor, &digest.events, deferred)?;
+        }
         if changed {
             self.save_task(&task, None)?;
-            if task.is_terminal()
-                && let Some(reloaded) = self.load_task(task_id)?
-            {
+            if let Some(reloaded) = self.load_task(task_id)? {
                 task = reloaded;
             }
         }
@@ -4620,8 +4991,8 @@ impl PromptRegistry {
         if task.gate.is_some() {
             return Ok(false);
         }
-        let mut changed = if cursor.saturating_sub(task.last_cursor) > 2048 {
-            mark_delivery_uncertain(task, now_ms(), "event_history_gap")
+        let mut changed = if has_event_history_gap(task.last_cursor, cursor) {
+            self.seal_uncertain(task, "event_history_gap")
         } else {
             apply_events_with_final_excerpt(
                 self.inner.client.as_ref(),
@@ -4636,6 +5007,414 @@ impl PromptRegistry {
             changed = true;
         }
         Ok(changed)
+    }
+
+    fn begin_transcript_probe_watch(&self, task_id: &str) -> ActiveTranscriptProbeGuard<'_> {
+        let probe_id = self
+            .inner
+            .transcript_probe_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        if let Ok(mut probes) = self.inner.active_transcript_probes.lock() {
+            probes.push(ActiveTranscriptProbe {
+                probe_id,
+                task_id: task_id.to_owned(),
+                mutated: false,
+            });
+        }
+        ActiveTranscriptProbeGuard {
+            registry: self,
+            probe_id,
+        }
+    }
+
+    /// Record an unrecoverable delivery fence. An activity-start timeout that
+    /// is already terminal still loses its recovery reason here.
+    fn seal_uncertain(&self, task: &mut PromptTaskRecord, reason: &str) -> bool {
+        if task.lifecycle == PromptTaskLifecycle::DeliveryUncertain
+            && task.delivery_uncertain_reason.as_deref() == Some("activity_start_timeout")
+        {
+            task.delivery_uncertain_reason = Some("recovery_closed".to_owned());
+            task.notification_error = Some(reason.to_owned());
+            task.updated_at_ms = self.now_ms();
+            return true;
+        }
+        if task.lifecycle == PromptTaskLifecycle::DeliveryUncertain
+            && task.delivery_uncertain_reason.is_none()
+            && task.notification_state == "pending"
+            && task.notification_error.as_deref() == Some("activity_start_timeout")
+        {
+            task.delivery_uncertain_reason = Some("recovery_closed".to_owned());
+            task.notification_error = Some(reason.to_owned());
+            task.updated_at_ms = self.now_ms();
+            return true;
+        }
+        mark_delivery_uncertain(task, self.now_ms(), reason)
+    }
+
+    /// Boot change and event-history gap, shared by reconcile and task_report.
+    /// Returns whether the task record changed.
+    fn seal_recovery_fences(&self, task: &mut PromptTaskRecord) -> bool {
+        let Some(cache) = self.inner.cache.as_ref() else {
+            return false;
+        };
+        let boot_mismatch = match task.boot_epoch.as_deref() {
+            Some(epoch) => epoch != cache.boot_id(),
+            None => true,
+        };
+        if boot_mismatch {
+            let reason = if task.boot_epoch.is_some() {
+                "runtime_boot_changed"
+            } else {
+                "runtime_boot_unknown"
+            };
+            return self.seal_uncertain(task, reason);
+        }
+        let digest = cache.digest_since(task.last_cursor);
+        if has_event_history_gap(task.last_cursor, digest.cursor) {
+            let mut changed = self.seal_uncertain(task, "event_history_gap");
+            if digest.cursor > task.last_cursor {
+                task.last_cursor = digest.cursor;
+                changed = true;
+            }
+            return changed;
+        }
+        false
+    }
+
+    /// Persist one in-flight session window before `agent.prompt`, using a
+    /// pre-observed `SessionEvidence` (no filesystem IO under `task_mutations`).
+    /// Returns `Ok(None)` when this pane has no session file to bound.
+    fn publish_session_window(
+        &self,
+        task_id: &str,
+        pane_id: Option<&str>,
+        evidence: &SessionEvidence,
+    ) -> Result<Option<u64>, String> {
+        #[cfg(test)]
+        if FAIL_NEXT_SESSION_WINDOW_PUBLISH.with(|flag| flag.replace(false)) {
+            return Err("injected session window write failure".to_owned());
+        }
+        let Some(canonical_path) = evidence.path.as_deref() else {
+            return Ok(None);
+        };
+        let _order = self
+            .inner
+            .task_mutations
+            .lock()
+            .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
+        let seq = reserve_session_window_seq();
+        let Some(store) = self.inner.store.as_ref() else {
+            return Ok(None);
+        };
+        {
+            let mut store = store
+                .lock()
+                .map_err(|_| "agent task store lock unavailable".to_owned())?;
+            let mut open = load_session_windows(&store)?;
+            let now = self.now_ms();
+            open.retain(|window| {
+                window.task_id != task_id
+                    && now.saturating_sub(window.published_at_ms) < SESSION_WINDOW_TTL_MS
+            });
+            open.push(SessionWindow {
+                task_id: task_id.to_owned(),
+                pane_id: pane_id.map(str::to_owned),
+                path: canonical_path.to_owned(),
+                bytes: evidence.bytes.unwrap_or(0),
+                dev: evidence.dev,
+                ino: evidence.ino,
+                seq,
+                published_at_ms: now,
+            });
+            save_session_windows(&mut store, &open, now)?;
+        }
+        self.inner
+            .session_window_generation
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(Some(seq))
+    }
+
+    fn take_session_window_locked(&self, task_id: &str) -> Result<Option<SessionWindow>, String> {
+        let Some(store) = self.inner.store.as_ref() else {
+            return Ok(None);
+        };
+        let mut store = store
+            .lock()
+            .map_err(|_| "agent task store lock unavailable".to_owned())?;
+        let mut open = load_session_windows(&store)?;
+        let window = open
+            .iter()
+            .find(|window| window.task_id == task_id)
+            .cloned();
+        if window.is_some() {
+            open.retain(|window| window.task_id != task_id);
+            save_session_windows(&mut store, &open, self.now_ms())?;
+        }
+        Ok(window)
+    }
+
+    fn take_session_window(&self, task_id: &str) -> Result<Option<SessionWindow>, String> {
+        self.take_session_window_locked(task_id)
+    }
+
+    fn open_session_windows(&self) -> Result<Vec<SessionWindow>, String> {
+        let Some(store) = self.inner.store.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let store = store
+            .lock()
+            .map_err(|_| "agent task store lock unavailable".to_owned())?;
+        load_session_windows(&store)
+    }
+
+    /// Path session identity captured at submit (lock-free). A missing file is
+    /// length 0 with no device identity; an unreadable path records no baseline.
+    fn observe_session_evidence(&self, pane_id: Option<&str>) -> SessionEvidence {
+        #[cfg(test)]
+        OBSERVE_SESSION_EVIDENCE_HOOK.with(|hook| {
+            if let Some(cb) = hook.borrow_mut().as_mut() {
+                cb();
+            }
+        });
+        let Some(raw_path) = self.session_path_for_pane(pane_id) else {
+            return SessionEvidence::none();
+        };
+        let path = canonical_session_path(&raw_path);
+        match session_file_stat(Path::new(&path)) {
+            SessionFileStat::Missing => SessionEvidence::missing_file(path),
+            SessionFileStat::File {
+                len,
+                dev,
+                ino,
+                btime_ns,
+            } => SessionEvidence::known(path, len, dev, ino, btime_ns),
+            SessionFileStat::Unreadable => SessionEvidence::none(),
+        }
+    }
+
+    fn session_path_for_pane(&self, pane_id: Option<&str>) -> Option<String> {
+        let pane_id = pane_id?;
+        let snapshot = self.inner.cache.as_ref()?.snapshot();
+        for collection in ["agents", "panes"] {
+            let path = snapshot
+                .get(collection)
+                .and_then(Value::as_array)
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.get("pane_id").and_then(Value::as_str) == Some(pane_id))
+                })
+                .and_then(session_path_from_agent_value);
+            if let Some(path) = path {
+                return Some(path.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Lock-free transcript probe run outside `task_mutations`.
+    /// Verifies file identity, next-submit boundary (matching both canonical
+    /// path and `(dev, ino)` so symlink aliases cannot bypass it), and parses
+    /// newly added JSONL user-input records in `[baseline, end)` looking for
+    /// the stored unforgeable `session_evidence_marker` as a standalone line.
+    fn probe_session_transcript(&self, task: &PromptTaskRecord) -> TranscriptProbe {
+        let (Some(baseline), Some(raw_path), Some(expected_marker)) = (
+            task.session_evidence_bytes,
+            task.session_evidence_path.as_deref(),
+            task.session_evidence_marker
+                .as_deref()
+                .filter(|marker| !marker.is_empty()),
+        ) else {
+            return TranscriptProbe::unchanged();
+        };
+        if task.session_evidence_closed
+            || task.session_evidence_turn_id.as_deref() != task.turn_id.as_deref()
+        {
+            return TranscriptProbe::unchanged();
+        }
+        let path = canonical_session_path(raw_path);
+        let baseline_identity = task
+            .session_evidence_dev
+            .zip(task.session_evidence_ino)
+            .filter(|(dev, ino)| !(*dev == 0 && *ino == 0));
+        let seen_identity = task
+            .session_evidence_seen_dev
+            .zip(task.session_evidence_seen_ino)
+            .filter(|(dev, ino)| !(*dev == 0 && *ino == 0));
+        let identity = baseline_identity.or(seen_identity);
+        let reference_btime = task
+            .session_evidence_btime_ns
+            .or(task.session_evidence_seen_btime_ns);
+        let (len, dev, ino, btime_ns) = match session_file_stat(Path::new(&path)) {
+            SessionFileStat::File {
+                len,
+                dev,
+                ino,
+                btime_ns,
+            } => (len, dev, ino, btime_ns),
+            SessionFileStat::Missing
+                if baseline == 0
+                    && task.session_evidence_seen_dev.is_none()
+                    && identity.is_none() =>
+            {
+                return TranscriptProbe::unchanged();
+            }
+            SessionFileStat::Missing | SessionFileStat::Unreadable => {
+                return TranscriptProbe::sealed();
+            }
+        };
+        if len < baseline
+            || task
+                .session_evidence_seen_len
+                .is_some_and(|seen| len < seen)
+        {
+            return TranscriptProbe::sealed();
+        }
+        if task
+            .session_evidence_seen_len
+            .is_some_and(|seen| seen < baseline && len > seen && len > baseline)
+        {
+            return TranscriptProbe::sealed();
+        }
+        if let Some((expected_dev, expected_ino)) = identity
+            && (dev != expected_dev || ino != expected_ino)
+        {
+            return TranscriptProbe::sealed();
+        }
+        if identity.is_none() && baseline > 0 {
+            return TranscriptProbe::sealed();
+        }
+        if baseline == 0 {
+            let provable_identity = dev != 0 || ino != 0;
+            let admissible = provable_identity
+                && match (reference_btime, btime_ns) {
+                    (Some(expected), Some(current)) => expected == current,
+                    (None, Some(_)) => task.session_evidence_seen_dev.is_none(),
+                    _ => false,
+                };
+            if !admissible {
+                return TranscriptProbe::sealed();
+            }
+        }
+        if baseline > 0
+            && let Some(expected) = task.session_evidence_prefix.as_deref()
+        {
+            let current = file_prefix_digest(Path::new(&path), baseline as usize);
+            match current {
+                Some(current) if current == expected => {}
+                _ => return TranscriptProbe::sealed(),
+            }
+        } else if baseline > 0 {
+            return TranscriptProbe::sealed();
+        }
+        let observed_changed = task.session_evidence_seen_dev != Some(dev)
+            || task.session_evidence_seen_ino != Some(ino)
+            || task.session_evidence_seen_len != Some(len)
+            || task.session_evidence_seen_btime_ns != btime_ns;
+        let current_identity = (dev != 0 || ino != 0).then_some((dev, ino));
+        let Ok(next) = self.next_session_baseline(task, &path, current_identity) else {
+            return TranscriptProbe {
+                scan: if observed_changed {
+                    TranscriptScan::Observed
+                } else {
+                    TranscriptScan::Unchanged
+                },
+                closed: false,
+                seen_dev: Some(dev),
+                seen_ino: Some(ino),
+                seen_len: Some(len),
+                seen_btime_ns: btime_ns,
+            };
+        };
+        let end = next.unwrap_or(len).min(len);
+        let matched = if end > baseline {
+            read_transcript_window(Path::new(&path), baseline, end).is_some_and(|window_bytes| {
+                transcript_bytes_match_user_marker(&window_bytes, expected_marker)
+            })
+        } else {
+            false
+        };
+        let scan = if matched {
+            TranscriptScan::Grew
+        } else if observed_changed {
+            TranscriptScan::Observed
+        } else {
+            TranscriptScan::Unchanged
+        };
+        TranscriptProbe {
+            scan,
+            closed: false,
+            seen_dev: Some(dev),
+            seen_ino: Some(ino),
+            seen_len: Some(len),
+            seen_btime_ns: btime_ns,
+        }
+    }
+
+    /// Smallest baseline of a later submit on the same session file (matched
+    /// by canonical path or non-zero `(dev, ino)` so symlink aliases cannot
+    /// cross another dispatch's boundary).
+    fn next_session_baseline(
+        &self,
+        task: &PromptTaskRecord,
+        canonical_path: &str,
+        current_identity: Option<(u64, u64)>,
+    ) -> Result<Option<u64>, String> {
+        let mut next = None;
+        let now = self.now_ms();
+        let tasks = self
+            .list_active_tasks()?
+            .into_iter()
+            .chain(self.list_terminal_tasks()?);
+        for other in tasks {
+            if other.task_id == task.task_id {
+                continue;
+            }
+            let same_path = other
+                .session_evidence_path
+                .as_deref()
+                .is_some_and(|p| canonical_session_path(p) == canonical_path);
+            let other_identity = other
+                .session_evidence_dev
+                .zip(other.session_evidence_ino)
+                .filter(|(d, i)| !(*d == 0 && *i == 0));
+            let same_inode = current_identity.is_some() && other_identity == current_identity;
+            if !same_path && !same_inode {
+                continue;
+            }
+            let Some(other_baseline) = other.session_evidence_bytes else {
+                continue;
+            };
+            if !session_window_is_later(&other, task) {
+                continue;
+            }
+            next = Some(next.map_or(other_baseline, |current: u64| current.min(other_baseline)));
+        }
+        let open = self.open_session_windows()?;
+        for window in open {
+            if window.task_id == task.task_id
+                || now.saturating_sub(window.published_at_ms) >= SESSION_WINDOW_TTL_MS
+            {
+                continue;
+            }
+            let same_path = canonical_session_path(&window.path) == canonical_path;
+            let window_identity = window
+                .dev
+                .zip(window.ino)
+                .filter(|(d, i)| !(*d == 0 && *i == 0));
+            let same_inode = current_identity.is_some() && window_identity == current_identity;
+            if !same_path && !same_inode {
+                continue;
+            }
+            let later = task
+                .session_window_seq
+                .is_none_or(|current| window.seq > current);
+            if !later {
+                continue;
+            }
+            next = Some(next.map_or(window.bytes, |current: u64| current.min(window.bytes)));
+        }
+        Ok(next)
     }
 
     /// Number of non-terminal tasks that still name this task as their parent.
@@ -4878,6 +5657,7 @@ impl PromptRegistry {
     /// gated terminal) is idle for the tracker.
     fn task_needs_tracker_attention(task: &PromptTaskRecord) -> bool {
         !task.is_terminal()
+            || delivery_timeout_can_recover(task)
             || (task.notification_state == "pending" && task.parent_target.is_some())
     }
 
@@ -4886,6 +5666,18 @@ impl PromptRegistry {
     /// represent the whole ledger, so it keeps falling back to full scans
     /// until `reconcile_active_tasks` rebuilds it.
     fn note_task_persisted(&self, task: &PromptTaskRecord, expires_at: Option<i64>) {
+        if let Ok(mut probes) = self.inner.active_transcript_probes.lock() {
+            for probe in probes.iter_mut() {
+                if probe.task_id == task.task_id {
+                    probe.mutated = true;
+                }
+            }
+        }
+        if task.session_evidence_path.is_some() {
+            self.inner
+                .session_window_generation
+                .fetch_add(1, Ordering::SeqCst);
+        }
         let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
         let needs_attention =
             Self::task_needs_tracker_attention(task) && expires_at.is_none_or(|exp| exp > now);
@@ -5249,7 +6041,88 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "remote_tui_seq_field",
     "remote_tui_status",
     "audit",
+    "session_evidence_path",
+    "session_evidence_bytes",
+    "session_evidence_turn_id",
+    "session_evidence_marker",
+    "session_evidence_dev",
+    "session_evidence_ino",
+    "session_evidence_prefix",
+    "session_window_seq",
+    "session_evidence_closed",
+    "session_evidence_seen_dev",
+    "session_evidence_seen_ino",
+    "session_evidence_seen_len",
+    "session_evidence_btime_ns",
+    "session_evidence_seen_btime_ns",
+    "delivery_uncertain_reason",
+    "transcript_delivery_only",
 ];
+
+const SESSION_WINDOW_LEDGER_ID: &str = "op:prompt:session-windows";
+const SESSION_WINDOW_LEDGER_KIND: &str = "herdr_prompt_session_window";
+
+const SESSION_WINDOW_TTL_MS: u64 = 30 * 60 * 1000;
+const MAX_RECONCILE_TASKS_PER_SWEEP: usize = 64;
+const INITIAL_DIGEST_TAIL_GAP_LIMIT: u64 = 64;
+const EVENT_HISTORY_GAP_LIMIT: u64 = 2048;
+const MAX_TRANSCRIPT_SCAN_BYTES: usize = 2 * 1024 * 1024;
+
+/// `EventCache::digest_since(0)` only returns the trailing 64 events
+/// (`INITIAL_DIGEST_TAIL`). A task still at cursor 0 when the cache has passed
+/// 64 events has an unobservable history gap and must fail closed instead of
+/// falling through to transcript recovery.
+fn has_event_history_gap(last_cursor: u64, digest_cursor: u64) -> bool {
+    if last_cursor == 0 {
+        digest_cursor > INITIAL_DIGEST_TAIL_GAP_LIMIT
+    } else {
+        digest_cursor.saturating_sub(last_cursor) > EVENT_HISTORY_GAP_LIMIT
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SessionWindow {
+    task_id: String,
+    pane_id: Option<String>,
+    path: String,
+    bytes: u64,
+    dev: Option<u64>,
+    ino: Option<u64>,
+    seq: u64,
+    #[serde(default)]
+    published_at_ms: u64,
+}
+
+fn load_session_windows(store: &StateStore) -> Result<Vec<SessionWindow>, String> {
+    let Some(record) = store.operation_ledger(SESSION_WINDOW_LEDGER_ID)? else {
+        return Ok(Vec::new());
+    };
+    let Some(json) = record.result_json.as_deref() else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(json).map_err(|error| format!("cannot decode session windows: {error}"))
+}
+
+fn save_session_windows(
+    store: &mut StateStore,
+    windows: &[SessionWindow],
+    now_ms: u64,
+) -> Result<(), String> {
+    let json = serde_json::to_string(windows)
+        .map_err(|error| format!("cannot encode session windows: {error}"))?;
+    let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    store.put_operation_ledger(OperationLedgerInput {
+        op_id: SESSION_WINDOW_LEDGER_ID,
+        kind: SESSION_WINDOW_LEDGER_KIND,
+        idempotency_key: None,
+        request_hash: None,
+        phase: "open",
+        state: "open",
+        result_json: json.as_str(),
+        now_ms: now,
+        expires_at: None,
+    })
+}
 
 /// Overlay `new_json` onto the row's stored `result_json`, keeping only keys
 /// this struct does not serialize (anything outside `KNOWN_TASK_KEYS`).
@@ -5289,6 +6162,9 @@ fn mark_delivery_uncertain(task: &mut PromptTaskRecord, now_ms: u64, reason: &st
     task.terminal_at_ms = Some(now_ms);
     task.notification_state = "pending".to_owned();
     task.notification_error = Some(reason.to_owned());
+    if reason == "activity_start_timeout" {
+        task.delivery_uncertain_reason = Some(reason.to_owned());
+    }
     task.updated_at_ms = now_ms;
     update_steering(task);
     true
@@ -5805,6 +6681,450 @@ fn task_event_type(event: &Value) -> String {
         .replace('.', "_")
 }
 
+/// `activity_start_timeout` is the only `delivery_uncertain` reason a later
+/// same-dispatch observation may leave. Boot changes and history gaps stay
+/// fail-closed: their cursors are not evidence for this prompt.
+/// The timeout itself is still open. A pending gate does not close it:
+/// reports must seal and check the turn before recording worker_done.
+fn activity_timeout_open(task: &PromptTaskRecord) -> bool {
+    if task.lifecycle != PromptTaskLifecycle::DeliveryUncertain {
+        return false;
+    }
+    match task.delivery_uncertain_reason.as_deref() {
+        Some("activity_start_timeout") => true,
+        None => {
+            task.notification_state == "pending"
+                && task.notification_error.as_deref() == Some("activity_start_timeout")
+        }
+        _ => false,
+    }
+}
+
+fn delivery_timeout_can_recover(task: &PromptTaskRecord) -> bool {
+    task.gate.is_none() && activity_timeout_open(task)
+}
+
+/// Submit order on one session file. The window stamp is published before
+/// `agent.prompt`. Rows that predate the stamp fall back to registration time.
+fn session_window_is_later(other: &PromptTaskRecord, task: &PromptTaskRecord) -> bool {
+    match (other.session_window_seq, task.session_window_seq) {
+        (Some(later), Some(earlier)) => later > earlier,
+        _ => {
+            other.created_at_ms > task.created_at_ms
+                || (other.created_at_ms == task.created_at_ms && other.task_id > task.task_id)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SessionEvidence {
+    path: Option<String>,
+    bytes: Option<u64>,
+    dev: Option<u64>,
+    ino: Option<u64>,
+    btime_ns: Option<u64>,
+    prefix: Option<String>,
+}
+
+impl SessionEvidence {
+    fn none() -> Self {
+        Self {
+            path: None,
+            bytes: None,
+            dev: None,
+            ino: None,
+            btime_ns: None,
+            prefix: None,
+        }
+    }
+
+    fn missing_file(path: impl Into<String>) -> Self {
+        Self {
+            path: Some(path.into()),
+            bytes: Some(0),
+            dev: None,
+            ino: None,
+            btime_ns: None,
+            prefix: None,
+        }
+    }
+
+    fn known(path: impl Into<String>, len: u64, dev: u64, ino: u64, btime_ns: Option<u64>) -> Self {
+        let path = path.into();
+        let prefix = file_prefix_digest(Path::new(&path), len as usize);
+        Self {
+            path: Some(path),
+            bytes: Some(len),
+            dev: Some(dev),
+            ino: Some(ino),
+            btime_ns,
+            prefix,
+        }
+    }
+}
+
+/// Result of one transcript scan, ordered by how strong the signal is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptScan {
+    /// Nothing durable changed and the file did not grow past the baseline.
+    Unchanged,
+    /// The recorded file identity or seal state moved; persist it, but the
+    /// scan did not prove this dispatch produced the injected user message.
+    Observed,
+    /// The file identity held and newly added structured user-input JSONL in
+    /// `[baseline, end)` carried this dispatch's unforgeable marker line.
+    Grew,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TranscriptProbe {
+    scan: TranscriptScan,
+    closed: bool,
+    seen_dev: Option<u64>,
+    seen_ino: Option<u64>,
+    seen_len: Option<u64>,
+    seen_btime_ns: Option<u64>,
+}
+
+impl TranscriptProbe {
+    fn unchanged() -> Self {
+        Self {
+            scan: TranscriptScan::Unchanged,
+            closed: false,
+            seen_dev: None,
+            seen_ino: None,
+            seen_len: None,
+            seen_btime_ns: None,
+        }
+    }
+
+    fn sealed() -> Self {
+        Self {
+            scan: TranscriptScan::Observed,
+            closed: true,
+            seen_dev: None,
+            seen_ino: None,
+            seen_len: None,
+            seen_btime_ns: None,
+        }
+    }
+}
+
+struct PendingTranscriptProbe {
+    snapshot: PromptTaskRecord,
+    probe: TranscriptProbe,
+    window_gen_before: u64,
+    mutated: bool,
+}
+
+fn apply_transcript_probe(task: &mut PromptTaskRecord, probe: &TranscriptProbe) -> TranscriptScan {
+    if probe.closed {
+        task.session_evidence_closed = true;
+        return TranscriptScan::Observed;
+    }
+    if probe.seen_dev.is_some() || probe.seen_ino.is_some() || probe.seen_len.is_some() {
+        task.session_evidence_seen_dev = probe.seen_dev;
+        task.session_evidence_seen_ino = probe.seen_ino;
+        task.session_evidence_seen_len = probe.seen_len;
+        task.session_evidence_seen_btime_ns = probe.seen_btime_ns;
+    }
+    probe.scan
+}
+
+fn canonical_session_path(path: &str) -> String {
+    let p = Path::new(path);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon.to_string_lossy().into_owned();
+    }
+    if let (Some(parent), Some(file_name)) = (p.parent(), p.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name).to_string_lossy().into_owned();
+    }
+    path.to_owned()
+}
+
+fn generate_delivery_nonce() -> Option<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Some(out)
+}
+
+fn dispatch_task_marker(task_id: &str, dispatch_id: &str, turn_id: &str, nonce: &str) -> String {
+    format!(
+        "[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_id} nonce={nonce}]"
+    )
+}
+
+fn read_transcript_window(path: &Path, start: u64, end: u64) -> Option<Vec<u8>> {
+    if end <= start {
+        return None;
+    }
+    let to_read = (end - start).min(MAX_TRANSCRIPT_SCAN_BYTES as u64);
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(to_read.min(64 * 1024) as usize);
+    file.take(to_read).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn text_segments_from_content(content: Option<&Value>) -> Vec<&str> {
+    match content {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| {
+                let block_type = block.get("type").and_then(Value::as_str)?;
+                if matches!(block_type, "text" | "input_text") {
+                    block.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Extract user-input text segments from a real JSONL transcript record:
+/// - Codex `response_item`: `type == "response_item"`, `payload.type == "message"`, `payload.role == "user"` (`text`/`input_text` content blocks or string)
+/// - Codex `event_msg`: `type == "event_msg"`, `payload.type == "user_message"`, `payload.message` string
+/// - Claude / Pi / standard: top-level `type` is absent or `"user"` | `"message"`, `message.role == "user"` (or top-level `role == "user"`), `content` string or `text`/`input_text` blocks (ignoring `tool_result`).
+fn user_text_from_session_value(value: &Value) -> Vec<&str> {
+    let top_type = value.get("type").and_then(Value::as_str);
+    if top_type == Some("response_item") {
+        let Some(payload) = value.get("payload") else {
+            return Vec::new();
+        };
+        if payload.get("type").and_then(Value::as_str) == Some("message")
+            && payload.get("role").and_then(Value::as_str) == Some("user")
+        {
+            return text_segments_from_content(payload.get("content"));
+        }
+        return Vec::new();
+    }
+    if top_type == Some("event_msg") {
+        let Some(payload) = value.get("payload") else {
+            return Vec::new();
+        };
+        if payload.get("type").and_then(Value::as_str) == Some("user_message")
+            && let Some(msg) = payload.get("message").and_then(Value::as_str)
+        {
+            return vec![msg];
+        }
+        return Vec::new();
+    }
+    if matches!(top_type, None | Some("user" | "message")) {
+        let message = value.get("message").unwrap_or(value);
+        if message.get("role").and_then(Value::as_str) == Some("user") {
+            return text_segments_from_content(message.get("content"));
+        }
+    }
+    Vec::new()
+}
+
+/// Newly added transcript bytes count as delivery evidence ONLY when they parse
+/// as valid JSONL user-input records containing `expected_marker` as an exact
+/// standalone line. Raw non-JSON lines, arbitrary JSON objects, assistant/tool
+/// echoes, and inline prose quoting the marker are all rejected.
+fn transcript_bytes_match_user_marker(bytes: &[u8], expected_marker: &str) -> bool {
+    if expected_marker.is_empty() {
+        return false;
+    }
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        for segment in user_text_from_session_value(&value) {
+            if segment
+                .lines()
+                .any(|sub| sub.trim_end_matches('\r') == expected_marker)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+enum SessionFileStat {
+    Missing,
+    Unreadable,
+    File {
+        len: u64,
+        dev: u64,
+        ino: u64,
+        btime_ns: Option<u64>,
+    },
+}
+
+fn session_file_stat(path: &Path) -> SessionFileStat {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let (dev, ino) = file_identity(&meta);
+            SessionFileStat::File {
+                len: meta.len(),
+                dev,
+                ino,
+                btime_ns: file_created_ns(&meta),
+            }
+        }
+        Ok(_) => SessionFileStat::Unreadable,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SessionFileStat::Missing,
+        Err(_) => SessionFileStat::Unreadable,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override for `file_created_ns`: `Some(None)` simulates a platform
+    /// that reports no creation stamp at all.
+    static TEST_FILE_CREATED_NS: core::cell::Cell<Option<Option<u64>>> = const { core::cell::Cell::new(None) };
+    /// Test override for `file_identity`: `Some((0, 0))` simulates a platform
+    /// without a device/inode identity.
+    static TEST_FILE_IDENTITY: core::cell::Cell<Option<(u64, u64)>> = const { core::cell::Cell::new(None) };
+}
+
+fn file_created_ns(meta: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(stamp) = TEST_FILE_CREATED_NS.get() {
+        return stamp;
+    }
+    meta.created()
+        .ok()
+        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+}
+
+const SESSION_PREFIX_BYTES: usize = 64;
+
+fn file_prefix_digest(path: &Path, baseline: usize) -> Option<String> {
+    let limit = baseline.min(SESSION_PREFIX_BYTES);
+    if limit == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut prefix = vec![0_u8; limit];
+    let count = file.read(&mut prefix).ok()?;
+    if count == 0 {
+        return None;
+    }
+    Some(format!("{:x}", Sha256::digest(&prefix[..count])))
+}
+
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(identity) = TEST_FILE_IDENTITY.get() {
+        return identity;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+fn reserve_session_window_seq() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0) as u64;
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.max(tick).saturating_add(1))
+    })
+    .unwrap_or(tick.saturating_add(1))
+}
+
+fn identity_mismatch(task: &PromptTaskRecord, value: &Value) -> bool {
+    value
+        .get("dispatch_id")
+        .and_then(Value::as_str)
+        .is_some_and(|dispatch_id| dispatch_id != task.dispatch_id)
+        || value
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .is_some_and(|turn_id| {
+                task.turn_id
+                    .as_deref()
+                    .is_some_and(|current| current != turn_id)
+            })
+}
+
+fn event_identity<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
+    event
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            event
+                .get("pane")
+                .and_then(|pane| pane.get(key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// Recoverable timeout and transcript-only tasks require both `dispatch_id`
+/// and `turn_id` matching this task before an event can settle or recover them.
+fn recoverable_event_names_this_turn(task: &PromptTaskRecord, event: &Value) -> bool {
+    let Some(dispatch_id) = event_identity(event, "dispatch_id") else {
+        return false;
+    };
+    let Some(turn_id) = event_identity(event, "turn_id") else {
+        return false;
+    };
+    dispatch_id == task.dispatch_id && task.turn_id.as_deref() == Some(turn_id)
+}
+
+fn event_names_other_turn(task: &PromptTaskRecord, event: &Value) -> bool {
+    identity_mismatch(task, event)
+        || event
+            .get("pane")
+            .is_some_and(|pane| identity_mismatch(task, pane))
+}
+
+fn clear_receipt_for_recovery(task: &mut PromptTaskRecord) {
+    task.acknowledged_at_ms = None;
+    task.notification_attempts = 0;
+    task.notification_at_ms = None;
+}
+
+/// Verified user-input transcript growth proved the prompt reached the agent.
+/// Move to `Running` with `transcript_delivery_only = true` so subsequent
+/// settlement still requires a structured event or report naming this turn.
+fn note_transcript_delivery(task: &mut PromptTaskRecord, now_ms: u64) {
+    clear_receipt_for_recovery(task);
+    task.activity_observed = true;
+    task.transcript_delivery_only = true;
+    task.lifecycle = PromptTaskLifecycle::Running;
+    task.terminal_status = None;
+    task.terminal_cursor = None;
+    task.terminal_at_ms = None;
+    task.notification_error = None;
+    task.delivery_uncertain_reason = None;
+    task.notification_state = "pending".to_owned();
+    task.updated_at_ms = now_ms;
+    update_steering(task);
+}
+
 fn event_matches_task_pane(task: &PromptTaskRecord, event: &Value) -> bool {
     let pane_id = event.get("pane_id").and_then(Value::as_str).or_else(|| {
         event
@@ -5817,16 +7137,33 @@ fn event_matches_task_pane(task: &PromptTaskRecord, event: &Value) -> bool {
 
 fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
     let cursor = event.get("cursor").and_then(Value::as_u64).unwrap_or(0);
-    if task.is_terminal() || cursor <= task.start_cursor || cursor <= task.last_cursor {
+    let recoverable = delivery_timeout_can_recover(task);
+    let require_turn_identity = recoverable || task.transcript_delivery_only;
+    if (!recoverable && task.is_terminal())
+        || cursor <= task.start_cursor
+        || cursor <= task.last_cursor
+    {
         return false;
     }
     if !event_matches_task_pane(task, event) {
+        return false;
+    }
+    if require_turn_identity {
+        if !recoverable_event_names_this_turn(task, event) {
+            return false;
+        }
+    } else if event_names_other_turn(task, event) {
         return false;
     }
 
     let kind = task_event_type(event);
     let now = now_ms();
     if matches!(kind.as_str(), "pane_closed" | "pane_exited") {
+        // A closed pane is not evidence that the timed-out prompt arrived.
+        if recoverable {
+            return false;
+        }
+        task.transcript_delivery_only = false;
         task.lifecycle = PromptTaskLifecycle::Failed;
         task.terminal_status = Some(kind);
         task.terminal_cursor = Some(cursor);
@@ -5853,6 +7190,16 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
 
     match status {
         "working" => {
+            if recoverable {
+                clear_receipt_for_recovery(task);
+                task.terminal_status = None;
+                task.terminal_cursor = None;
+                task.terminal_at_ms = None;
+                task.notification_error = None;
+                task.delivery_uncertain_reason = None;
+                task.notification_state = "pending".to_owned();
+            }
+            task.transcript_delivery_only = false;
             task.activity_observed = true;
             task.lifecycle = PromptTaskLifecycle::Running;
             if task.turn_id.is_none() {
@@ -5872,7 +7219,9 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
             update_steering(task);
             true
         }
+        "blocked" if recoverable => false,
         "blocked" => {
+            task.transcript_delivery_only = false;
             if !task.activity_observed {
                 task.activity_observed = true;
                 if task.turn_id.is_none() {
@@ -5891,7 +7240,9 @@ fn apply_task_event(task: &mut PromptTaskRecord, event: &Value) -> bool {
             update_steering(task);
             true
         }
+        "idle" | "done" if recoverable => false,
         "idle" | "done" if task.activity_observed => {
+            task.transcript_delivery_only = false;
             task.lifecycle = PromptTaskLifecycle::Completed;
             task.terminal_status = Some(status.to_owned());
             task.terminal_cursor = Some(cursor);
@@ -6194,11 +7545,7 @@ fn logical_excerpt_from_agent_session(
         return None;
     }
     let agent = response.get("agent").unwrap_or(&response);
-    let session = agent.get("agent_session")?;
-    if session.get("kind").and_then(Value::as_str) != Some("path") {
-        return None;
-    }
-    let path = session.get("value").and_then(Value::as_str)?;
+    let path = session_path_from_agent_value(agent)?;
     let text = read_session_tail_text(Path::new(path))?;
     let excerpt = shape_final_excerpt(&text);
     if excerpt.trim().is_empty() {
@@ -6214,6 +7561,17 @@ fn logical_excerpt_from_agent_session(
         )
         .ok()?;
     pane_still_serves_capture(&after, target, capture_seq, terminal_status).then_some(excerpt)
+}
+
+/// `agent_session` path value. Shared by the narrow-pane excerpt and the
+/// activity-start delivery check so both read the same transcript.
+fn session_path_from_agent_value(agent: &Value) -> Option<&str> {
+    let session = agent.get("agent_session")?;
+    if session.get("kind").and_then(Value::as_str) != Some("path") {
+        return None;
+    }
+    let path = session.get("value").and_then(Value::as_str)?;
+    (!path.is_empty()).then_some(path)
 }
 
 /// True when the pane still reports this task's pane id, terminal status and
@@ -8057,6 +9415,8 @@ pub fn run_with_caller_and_core_context(
                         request_id,
                         foreground_blocker: None,
                         audit: None,
+                        pre_submit_session: None,
+                        session_evidence_marker: None,
                     },
                     CoreTaskInit {
                         managed_terminal: None,
@@ -8208,6 +9568,8 @@ pub fn run_with_caller_and_core_context(
                 request_id,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             },
             CoreTaskInit {
                 managed_terminal: Some(address),
@@ -8426,6 +9788,8 @@ pub fn run_with_caller_and_core_context(
                 request_id,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             },
             CoreTaskInit {
                 managed_terminal: None,
@@ -8778,14 +10142,30 @@ pub fn run_with_caller_and_core_context(
     let mut dispatch_text = injection
         .as_ref()
         .map_or_else(|| text.to_owned(), |injection| injection.text.clone());
+    let turn_for_report = runtime_turn_id(task_id, "dispatch");
+    let mut session_marker: Option<String> = None;
     if inject_task_identity {
         // Runtime-generated ids are bounded and contain no caller/session data.
         // Keep this after fingerprinting and the replay return above.
-        dispatch_text.push_str(&format!(
-            "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
-        ));
+        // The turn id matches `register_task_with_core_init` so a late
+        // `worker_done` can cite it, and for local TUI dispatches we attach a
+        // 128-bit crypto random nonce kept internal on the durable row.
+        if core_target_terminal.is_none()
+            && let Some(nonce) = generate_delivery_nonce()
+        {
+            let marker = dispatch_task_marker(task_id, &dispatch_id, &turn_for_report, &nonce);
+            dispatch_text.push_str(&format!(
+                "\n{marker}\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --turn-id {turn_for_report} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+            ));
+            session_marker = Some(marker);
+        } else {
+            dispatch_text.push_str(&format!(
+                "\n[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_for_report}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --turn-id {turn_for_report} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+            ));
+        }
     }
     let mut core_dispatch_init: Option<CoreTaskInit> = None;
+    let mut pre_submit_session: Option<SessionEvidence> = None;
     let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
         let effective_expected_target = core_ref_binding
             .as_ref()
@@ -9090,6 +10470,28 @@ pub fn run_with_caller_and_core_context(
             "target": target,
             "text": dispatch_text,
         });
+        // Lock-free pre-submit baseline observation (Blocker 4), followed by
+        // lock-held window publish without filesystem IO. If publishing fails
+        // before sending, release any handoff mark and keyed reservation
+        // before returning `retryable=true`.
+        let pre_submit = registry.observe_session_evidence(pane_id);
+        if let Err(error) = registry.publish_session_window(task_id, pane_id, &pre_submit) {
+            if let (Some((pane_id, _)), Some(injection)) = (&handoff_target, &injection)
+                && injection.marked_now
+            {
+                registry.unmark_handoff_injected(pane_id);
+            }
+            let failure = json!({
+                "ok": false,
+                "code": "agent_task_store_unavailable",
+                "message": error,
+                "submitted": false,
+                "delivery_state": "not_delivered",
+                "retryable": true,
+            });
+            return finish_spawn_failure(registry, idempotency_key, &fingerprint, task_id, failure);
+        }
+        pre_submit_session = Some(pre_submit);
 
         // A spawn dispatch submits its prompt with only what is left of the chain
         // the caller is waiting for; every other dispatch keeps the default budget.
@@ -9110,6 +10512,9 @@ pub fn run_with_caller_and_core_context(
             Err(error) => prompt_failure(client, target, before.as_ref(), false, error, task_id),
         }
     };
+    if dispatch_definitely_not_delivered(&result) {
+        let _ = registry.take_session_window(task_id);
+    }
     if let Some(audit) = dispatch_audit.as_mut() {
         let root = audit
             .get("project_root")
@@ -9241,6 +10646,8 @@ pub fn run_with_caller_and_core_context(
             request_id,
             foreground_blocker,
             audit: dispatch_audit.clone(),
+            pre_submit_session,
+            session_evidence_marker: session_marker.as_deref(),
         },
         core_dispatch_init.unwrap_or_default(),
     ) {
@@ -12566,14 +13973,30 @@ mod tests {
             server.join().unwrap();
             let task_id = first["task_id"].as_str().unwrap();
             let dispatch_id = first["dispatch_id"].as_str().unwrap();
-            let expected = if inject {
-                format!(
-                    "original text\n\n[herdr-task task_id={task_id} dispatch_id={dispatch_id}]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
-                )
+            let turn_id = runtime_turn_id(task_id, "dispatch");
+            let sent = texts.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1);
+            if inject {
+                let prefix = format!(
+                    "original text\n\n[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_id} nonce="
+                );
+                let suffix = format!(
+                    "]\nReport completion exactly once: herdr-mcp agent report --task-id {task_id} --dispatch-id {dispatch_id} --turn-id {turn_id} --kind worker_done. For long tasks, report --kind heartbeat periodically."
+                );
+                assert!(
+                    sent[0].starts_with(&prefix),
+                    "unexpected prompt: {}",
+                    sent[0]
+                );
+                assert!(sent[0].ends_with(&suffix), "unexpected prompt: {}", sent[0]);
+                let nonce = &sent[0][prefix.len()..sent[0].len() - suffix.len()];
+                assert_eq!(nonce.len(), 32);
+                assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert!(first["task"].get("session_evidence_marker").is_none());
+                assert!(first["task"].get("transcript_delivery_only").is_none());
             } else {
-                "original text\n".to_owned()
-            };
-            assert_eq!(*texts.lock().unwrap(), vec![expected]);
+                assert_eq!(sent, vec!["original text\n".to_owned()]);
+            }
             assert_eq!(first["task"]["task_id"], task_id);
             assert_eq!(first["task"]["dispatch_id"], dispatch_id);
             // Reload the durable ledger and toggle the option: target/text
@@ -12943,6 +14366,8 @@ mod tests {
                 request_id: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .expect("store present, so the task is registered");
@@ -14844,6 +16269,10 @@ mod tests {
                 clock: None,
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: Some(cache),
                 client: None,
@@ -15162,6 +16591,8 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .unwrap();
@@ -15360,6 +16791,8 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .unwrap();
@@ -15537,6 +16970,10 @@ mod tests {
                 clock: None,
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(Arc::clone(&store)),
                 cache: Some(Arc::clone(&cache)),
                 client: None,
@@ -15573,6 +17010,8 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .unwrap();
@@ -15721,6 +17160,22 @@ mod tests {
             remote_tui_seq_field: None,
             remote_tui_status: None,
             audit: None,
+            session_evidence_path: None,
+            session_evidence_bytes: None,
+            session_evidence_turn_id: None,
+            session_evidence_marker: None,
+            session_evidence_dev: None,
+            session_evidence_ino: None,
+            session_evidence_prefix: None,
+            session_window_seq: None,
+            session_evidence_closed: false,
+            session_evidence_seen_dev: None,
+            session_evidence_seen_ino: None,
+            session_evidence_seen_len: None,
+            session_evidence_btime_ns: None,
+            session_evidence_seen_btime_ns: None,
+            delivery_uncertain_reason: None,
+            transcript_delivery_only: false,
         }
     }
 
@@ -17408,6 +18863,10 @@ mod tests {
                 clock: None,
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: None,
                 client: Some(HerdrClient::new(&socket)),
@@ -17564,6 +19023,22 @@ mod tests {
             remote_tui_seq_field: None,
             remote_tui_status: None,
             audit: None,
+            session_evidence_path: None,
+            session_evidence_bytes: None,
+            session_evidence_turn_id: None,
+            session_evidence_marker: None,
+            session_evidence_dev: None,
+            session_evidence_ino: None,
+            session_evidence_prefix: None,
+            session_window_seq: None,
+            session_evidence_closed: false,
+            session_evidence_seen_dev: None,
+            session_evidence_seen_ino: None,
+            session_evidence_seen_len: None,
+            session_evidence_btime_ns: None,
+            session_evidence_seen_btime_ns: None,
+            delivery_uncertain_reason: None,
+            transcript_delivery_only: false,
         }
     }
 
@@ -18601,6 +20076,10 @@ mod tests {
                 clock: None,
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: None,
                 client: Some(HerdrClient::new(&socket)),
@@ -18796,6 +20275,10 @@ mod tests {
                 clock: None,
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: None,
                 client: Some(HerdrClient::new(&socket)),
@@ -18864,6 +20347,8 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .unwrap();
@@ -18900,6 +20385,8 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .unwrap();
@@ -19008,6 +20495,8 @@ mod tests {
             on_budget: None,
             foreground_blocker: None,
             audit: None,
+            pre_submit_session: None,
+            session_evidence_marker: None,
         };
 
         crate::state_store::test_hooks::inject_ledger_batch_failure_after(Some(1));
@@ -19084,6 +20573,8 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap()
             .unwrap();
@@ -19287,6 +20778,22 @@ mod tests {
         task.managed_core_terminal = Some("t1".to_owned());
         task.core_spawn_gap_cwd = Some("/tmp/spawn-gap".to_owned());
         task.core_spawn_gap_since_ms = Some(1);
+        task.session_evidence_path = Some("/tmp/session.jsonl".to_owned());
+        task.session_evidence_bytes = Some(1);
+        task.session_evidence_turn_id = Some("turn:1".to_owned());
+        task.session_evidence_marker = Some("[herdr-task]".to_owned());
+        task.session_evidence_dev = Some(1);
+        task.session_evidence_ino = Some(2);
+        task.session_evidence_prefix = Some("abc".to_owned());
+        task.session_window_seq = Some(1);
+        task.session_evidence_closed = true;
+        task.session_evidence_seen_dev = Some(1);
+        task.session_evidence_seen_ino = Some(2);
+        task.session_evidence_seen_len = Some(10);
+        task.session_evidence_btime_ns = Some(123);
+        task.session_evidence_seen_btime_ns = Some(123);
+        task.delivery_uncertain_reason = Some("activity_start_timeout".to_owned());
+        task.transcript_delivery_only = true;
         let value: Value = serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
         let keys = value.as_object().unwrap();
         for key in keys.keys() {
@@ -19296,6 +20803,9 @@ mod tests {
             );
         }
         assert!(!keys.contains_key("gate"), "gate must never persist");
+        let public = task.public_json_at(100);
+        assert!(public.get("session_evidence_marker").is_none());
+        assert!(public.get("transcript_delivery_only").is_none());
     }
     /// user coordinator | Given a superseded task that the agent picks up
     /// anyway | When its own turn event arrives | Then its stage advances to
@@ -19983,6 +21493,10 @@ mod tests {
                 clock: None,
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache: Some(cache),
                 client: None,
@@ -21358,8 +22872,9 @@ mod tests {
             let sends = core_sends.lock().unwrap();
             assert_eq!(sends.len(), 1);
             assert_eq!(sends[0].0, "t16");
+            let turn_id = runtime_turn_id(&task_id, "dispatch");
             assert!(sends[0].1.contains(&format!(
-                "[herdr-task task_id={task_id} dispatch_id={dispatch_id}]"
+                "[herdr-task task_id={task_id} dispatch_id={dispatch_id} turn_id={turn_id}]"
             )));
             assert!(sends[0].1.contains("herdr-mcp agent report"));
             assert_eq!(sends[0].2["force"], json!(false));
@@ -23981,6 +25496,8 @@ exit 2
                     request_id: None,
                     foreground_blocker: None,
                     audit: None,
+                    pre_submit_session: None,
+                    session_evidence_marker: None,
                 },
                 CoreTaskInit {
                     core_id: None,
@@ -24060,6 +25577,8 @@ exit 2
                     request_id: None,
                     foreground_blocker: None,
                     audit: None,
+                    pre_submit_session: None,
+                    session_evidence_marker: None,
                 },
                 CoreTaskInit {
                     managed_terminal: Some("t7".to_owned()),
@@ -24279,6 +25798,10 @@ exit 2
                 process_started_at_ms: now_ms(),
                 core_socket_override: Mutex::new(None),
                 handoff_injected_panes: Mutex::new(HashSet::new()),
+                reconcile_sweep_cursor: Mutex::new(None),
+                session_window_generation: AtomicU64::new(0),
+                active_transcript_probes: Mutex::new(Vec::new()),
+                transcript_probe_seq: AtomicU64::new(0),
                 store: Some(store),
                 cache,
                 client,
@@ -24930,6 +26453,8 @@ exit 2
                 request_id: None,
                 foreground_blocker: None,
                 audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
             })
             .unwrap();
         assert!(registered.is_some());
@@ -26262,5 +27787,1131 @@ exit 2
         let stored = registry.load_task(&task.task_id).unwrap().unwrap();
         assert_eq!(stored.notification_state, "pending");
         assert!(stored.notification_error.is_some());
+    }
+
+    struct TestHookReset;
+    impl Drop for TestHookReset {
+        fn drop(&mut self) {
+            FAIL_NEXT_SESSION_WINDOW_PUBLISH.set(false);
+            OBSERVE_SESSION_EVIDENCE_HOOK.with(|hook| *hook.borrow_mut() = None);
+            TRANSCRIPT_PROBE_BEFORE_RELOCK_HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    fn extract_injected_marker(prompt_text: &str) -> String {
+        prompt_text
+            .lines()
+            .find(|line| line.starts_with("[herdr-task ") && line.ends_with(']'))
+            .expect("injected prompt must contain [herdr-task ...] line")
+            .to_owned()
+    }
+
+    #[test]
+    fn late_working_event_recovers_activity_start_timeout_and_rejects_unattributed_or_terminal_events()
+     {
+        let (db_path, mut registry) = task_registry("late-working-1009");
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        Arc::get_mut(&mut registry.inner).unwrap().cache = Some(Arc::clone(&cache));
+
+        let task_id = "dispatch:prompt:late-working";
+        let before = AgentState {
+            pane_id: Some("w1:p1".to_owned()),
+            agent_status: Some("idle".to_owned()),
+            state_change_seq: Some(1),
+            kind: None,
+        };
+        let registered = registry
+            .register_task(RegisterTaskInput {
+                task_id,
+                target: "child",
+                requested_target: None,
+                fingerprint: "fp-late-working",
+                idempotency_key: None,
+                before: Some(&before),
+                after: None,
+                submitted: Some(true),
+                start_cursor: 0,
+                parent_target: Some("parent"),
+                parent_session_ref: None,
+                stall_after_ms: None,
+                max_runtime_ms: None,
+                on_budget: None,
+                request_id: None,
+                foreground_blocker: None,
+                audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
+            })
+            .unwrap()
+            .unwrap();
+        let turn_id = registered.turn_id.clone().unwrap();
+
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        let timed_out = registry.task_status(task_id);
+        assert_eq!(timed_out["task"]["lifecycle"], "delivery_uncertain");
+        assert_eq!(
+            timed_out["task"]["delivery_uncertain_reason"],
+            "activity_start_timeout"
+        );
+
+        // Un-attributed, wrong-turn, and non-working events must not recover from DeliveryUncertain.
+        let mut probe_task = registry.load_task(task_id).unwrap().unwrap();
+        assert!(!apply_task_event(
+            &mut probe_task,
+            &json!({"cursor": 1, "pane_id": "w1:p1", "agent_status": "working"})
+        ));
+        assert!(!apply_task_event(
+            &mut probe_task,
+            &json!({
+                "cursor": 1,
+                "pane_id": "w1:p1",
+                "agent_status": "working",
+                "dispatch_id": "other",
+                "turn_id": turn_id,
+            })
+        ));
+        assert!(!apply_task_event(
+            &mut probe_task,
+            &json!({
+                "cursor": 1,
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+                "dispatch_id": task_id,
+                "turn_id": turn_id,
+            })
+        ));
+        assert!(!apply_task_event(
+            &mut probe_task,
+            &json!({
+                "cursor": 1,
+                "pane_id": "w1:p1",
+                "agent_status": "blocked",
+                "dispatch_id": task_id,
+                "turn_id": turn_id,
+            })
+        ));
+        assert!(!apply_task_event(
+            &mut probe_task,
+            &json!({
+                "cursor": 1,
+                "type": "pane.closed",
+                "pane_id": "w1:p1",
+                "dispatch_id": task_id,
+                "turn_id": turn_id,
+            })
+        ));
+
+        // Matching (dispatch_id, turn_id) working event recovers DeliveryUncertain -> Running.
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "working",
+            "dispatch_id": task_id,
+            "turn_id": turn_id,
+            "state_change_seq": 2,
+        }));
+        let recovered = registry.task_status(task_id);
+        assert_eq!(recovered["task"]["lifecycle"], "running", "{recovered}");
+        assert_eq!(recovered["task"]["activity_observed"], true);
+        assert!(recovered["task"].get("delivery_uncertain_reason").is_none());
+        assert!(recovered["task"]["notification_error"].is_null());
+
+        drop(registry);
+        remove_task_db(&db_path);
+    }
+
+    #[test]
+    fn late_worker_done_recovers_activity_start_timeout_and_enforces_turn_and_fences() {
+        let (db_path, mut registry) = task_registry("late-worker-done-1009");
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        Arc::get_mut(&mut registry.inner).unwrap().cache = Some(Arc::clone(&cache));
+
+        let task_id = "dispatch:prompt:late-done";
+        let before = AgentState {
+            pane_id: Some("w1:p1".to_owned()),
+            agent_status: Some("idle".to_owned()),
+            state_change_seq: Some(1),
+            kind: None,
+        };
+        let registered = registry
+            .register_task(RegisterTaskInput {
+                task_id,
+                target: "child",
+                requested_target: None,
+                fingerprint: "fp-late-done",
+                idempotency_key: None,
+                before: Some(&before),
+                after: None,
+                submitted: Some(true),
+                start_cursor: 0,
+                parent_target: None,
+                parent_session_ref: None,
+                stall_after_ms: None,
+                max_runtime_ms: None,
+                on_budget: None,
+                request_id: None,
+                foreground_blocker: None,
+                audit: None,
+                pre_submit_session: None,
+                session_evidence_marker: None,
+            })
+            .unwrap()
+            .unwrap();
+        let turn_id = registered.turn_id.clone().unwrap();
+
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            registry.task_status(task_id)["task"]["lifecycle"],
+            "delivery_uncertain"
+        );
+
+        // Missing turn_id is rejected without consuming worker_done_at_ms.
+        let missing = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task_id, "dispatch_id": task_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["code"], "worker_done_turn_required");
+        assert!(
+            registry
+                .load_task(task_id)
+                .unwrap()
+                .unwrap()
+                .worker_done_at_ms
+                .is_none()
+        );
+
+        // Wrong turn_id is rejected as task_identity_mismatch.
+        let wrong = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task_id,
+                "dispatch_id": task_id,
+                "turn_id": "turn:agent:wrong",
+                "kind": "worker_done",
+            }),
+            None,
+        );
+        assert_eq!(wrong["ok"], false);
+        assert_eq!(wrong["code"], "task_identity_mismatch");
+
+        // Matching turn_id recovers DeliveryUncertain -> Completed with status_source=worker_done.
+        let done = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task_id,
+                "dispatch_id": task_id,
+                "turn_id": turn_id,
+                "kind": "worker_done",
+                "summary": "late finished",
+            }),
+            None,
+        );
+        assert_eq!(done["ok"], true, "{done}");
+        assert_eq!(done["task"]["lifecycle"], "completed");
+        assert_eq!(done["task"]["terminal_status"], "worker_done");
+        assert_eq!(done["task"]["status_source"], "worker_done");
+        assert!(done["task"].get("delivery_uncertain_reason").is_none());
+
+        // Sealed boot-mismatch timeout stays DeliveryUncertain even with matching turn_id.
+        let mut sealed = excerpt_test_task("dispatch:prompt:late-done-boot-sealed");
+        sealed.lifecycle = PromptTaskLifecycle::DeliveryUncertain;
+        sealed.terminal_status = Some("delivery_uncertain".to_owned());
+        sealed.delivery_uncertain_reason = Some("activity_start_timeout".to_owned());
+        sealed.notification_error = Some("activity_start_timeout".to_owned());
+        sealed.boot_epoch = Some("old-boot".to_owned());
+        registry.save_task(&sealed, None).unwrap();
+        let sealed_report = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": sealed.task_id,
+                "dispatch_id": sealed.dispatch_id,
+                "turn_id": sealed.turn_id,
+                "kind": "worker_done",
+            }),
+            None,
+        );
+        assert_eq!(sealed_report["ok"], true);
+        assert_eq!(sealed_report["task"]["lifecycle"], "delivery_uncertain");
+        assert_eq!(
+            sealed_report["task"]["delivery_uncertain_reason"],
+            "recovery_closed"
+        );
+        assert_eq!(
+            sealed_report["task"]["notification_error"],
+            "runtime_boot_changed"
+        );
+
+        drop(registry);
+        remove_task_db(&db_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_first_response_with_verified_jsonl_growth_recovers_while_true_non_delivery_stays_uncertain()
+     {
+        let dir = env::temp_dir().join(format!("herdr-1009-slow-first-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let server = scripted_dispatch_server(
+            listener,
+            vec![
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}}),
+                json!({"result": {"process": null}}),
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 2}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 2}}}}),
+                json!({"result": {"process": null}}),
+            ],
+            texts.clone(),
+        );
+
+        let db_path = dir.join("state.sqlite");
+        let store = Arc::new(Mutex::new(StateStore::open(&db_path).unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": session_path}}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": session_path}}],
+        })));
+        let mut registry =
+            lock_split_test_registry(store, Some(cache), Some(HerdrClient::new(&socket)));
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let client = HerdrClient::new(&socket);
+
+        let first = run(
+            &client,
+            &registry,
+            &json!({
+                "target": "w1:p1",
+                "text": "slow inference task",
+                "idempotency_key": "k-slow-first-1",
+                "inject_task_identity": true,
+            }),
+        );
+        assert_eq!(first["ok"], true, "{first}");
+        let task1 = first["task_id"].as_str().unwrap().to_owned();
+        let marker1 = extract_injected_marker(&texts.lock().unwrap()[0]);
+
+        // Simulate agent writing structured Codex user-input record containing the injected marker.
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": format!("slow inference task\n{marker1}\nReport completion...")}]
+                }
+            })
+        )
+        .unwrap();
+        drop(file);
+
+        // Advance past activity_start_timeout: JSONL evidence prevents misjudging as delivery_uncertain.
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 5,
+            Ordering::SeqCst,
+        );
+        let status1 = registry.task_status(&task1);
+        assert_eq!(status1["task"]["lifecycle"], "running", "{status1}");
+        assert_eq!(status1["task"]["activity_observed"], true);
+
+        // Second dispatch: true non-delivery (no JSONL growth) enters and stays DeliveryUncertain.
+        let second = run(
+            &client,
+            &registry,
+            &json!({
+                "target": "w1:p1",
+                "text": "dropped task",
+                "idempotency_key": "k-slow-first-2",
+                "inject_task_identity": true,
+            }),
+        );
+        assert_eq!(second["ok"], true, "{second}");
+        let task2 = second["task_id"].as_str().unwrap().to_owned();
+        clock.store(
+            base_ms + 2 * PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 10,
+            Ordering::SeqCst,
+        );
+        let status2 = registry.task_status(&task2);
+        assert_eq!(
+            status2["task"]["lifecycle"], "delivery_uncertain",
+            "{status2}"
+        );
+        assert_eq!(
+            status2["task"]["delivery_uncertain_reason"],
+            "activity_start_timeout"
+        );
+
+        server.join().unwrap();
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_send_session_window_failure_releases_key_and_retries_without_duplicate_dispatch() {
+        let _reset = TestHookReset;
+        let dir = env::temp_dir().join(format!("herdr-1009-window-fail-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        // Attempt 1 fails before agent.prompt (only 1 agent.get RPC); Attempt 2 calls agent.get + agent.prompt (total 3).
+        let server = scripted_dispatch_server(
+            listener,
+            vec![
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "working", "state_change_seq": 2}}}}),
+            ],
+            texts.clone(),
+        );
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": session_path}}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": session_path}}],
+        })));
+        let registry =
+            lock_split_test_registry(store.clone(), Some(cache), Some(HerdrClient::new(&socket)));
+        let client = HerdrClient::new(&socket);
+        let args = json!({
+            "target": "w1:p1",
+            "text": "window fail retry",
+            "idempotency_key": "k-window-fail-1",
+            "inject_task_identity": true,
+        });
+
+        FAIL_NEXT_SESSION_WINDOW_PUBLISH.set(true);
+        let failed = run(&client, &registry, &args);
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!(failed["code"], "agent_task_store_unavailable");
+        assert_eq!(failed["submitted"], false);
+        assert_eq!(failed["delivery_state"], "not_delivered");
+        assert_eq!(failed["retryable"], true);
+        assert_eq!(texts.lock().unwrap().len(), 0);
+
+        let key_hash = stable_digest(&[b"herdr_prompt/idempotency", b"k-window-fail-1"]);
+        let op_id = format!("op:prompt:{}", &key_hash[..32]);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .operation_ledger(&op_id)
+                .unwrap()
+                .is_none(),
+            "known pre-send failure must release keyed reservation"
+        );
+
+        // Retry with the same key sends once; third call replays with 0 additional RPCs (0 -> 1 -> 1).
+        let retried = run(&client, &registry, &args);
+        assert_eq!(retried["ok"], true, "{retried}");
+        assert_eq!(texts.lock().unwrap().len(), 1);
+        let replayed = run(&client, &registry, &args);
+        assert_eq!(replayed["ok"], true, "{replayed}");
+        assert_eq!(replayed["idempotent_replay"], true);
+        assert_eq!(texts.lock().unwrap().len(), 1);
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_persisted_pending_row_stays_fail_closed_in_flight() {
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let registry = PromptRegistry::with_store_only(Arc::clone(&store));
+        let client = HerdrClient::new(&socket);
+
+        let key = "k-unknown-pending";
+        let args = json!({
+            "target": "w1:p1",
+            "text": "must not auto-release",
+            "idempotency_key": key,
+        });
+        let base = request_fingerprint("w1:p1", "must not auto-release");
+        let audit_identity = format!("readonly=false\nowned_paths={:?}", Vec::<String>::new());
+        let fingerprint = stable_digest(&[
+            b"herdr_prompt/dispatch/audit",
+            base.as_bytes(),
+            audit_identity.as_bytes(),
+        ]);
+        let BeginPrompt::Reserved(_) = registry.begin(key, &fingerprint).unwrap() else {
+            panic!("expected initial reservation");
+        };
+
+        // Calling run() against an unknown persisted `pending` row must fail closed with
+        // `idempotency_in_flight` and issue zero RPCs (socket has no listener!).
+        let result = run(&client, &registry, &args);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["code"], "idempotency_in_flight", "{result}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninjected_dispatch_and_public_projection_never_leak_or_recover_via_transcript() {
+        let dir = env::temp_dir().join(format!("herdr-1009-uninjected-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let server = scripted_dispatch_server(
+            listener,
+            vec![
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}}),
+                json!({"result": {"process": null}}),
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}}),
+                json!({"result": {"process": null}}),
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}}),
+                json!({"result": {"process": null}}),
+            ],
+            texts.clone(),
+        );
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": session_path}}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": session_path}}],
+        })));
+        let mut registry =
+            lock_split_test_registry(store, Some(cache), Some(HerdrClient::new(&socket)));
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let client = HerdrClient::new(&socket);
+
+        let r1 = run(
+            &client,
+            &registry,
+            &json!({"target": "w1:p1", "text": "one", "idempotency_key": "k-nonce-1", "inject_task_identity": true}),
+        );
+        let r2 = run(
+            &client,
+            &registry,
+            &json!({"target": "w1:p1", "text": "two", "idempotency_key": "k-nonce-2", "inject_task_identity": true}),
+        );
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(r2["ok"], true, "{r2}");
+        let m1 = extract_injected_marker(&texts.lock().unwrap()[0]);
+        let m2 = extract_injected_marker(&texts.lock().unwrap()[1]);
+        assert_ne!(m1, m2, "per-dispatch nonces must be distinct");
+        let n1 = m1.split("nonce=").nth(1).unwrap().trim_end_matches(']');
+        assert_eq!(n1.len(), 32);
+        assert!(
+            !r1.to_string().contains(n1),
+            "public response must never leak nonce"
+        );
+
+        // Uninjected dispatch: inject_task_identity = false
+        let r3 = run(
+            &client,
+            &registry,
+            &json!({"target": "w1:p1", "text": "plain", "idempotency_key": "k-uninjected", "inject_task_identity": false}),
+        );
+        assert_eq!(r3["ok"], true, "{r3}");
+        let task3_id = r3["task_id"].as_str().unwrap().to_owned();
+        let stored3 = registry.load_task(&task3_id).unwrap().unwrap();
+        assert!(stored3.session_evidence_marker.is_none());
+
+        // Even if someone appends a forged marker-like user message, uninjected dispatch stays DeliveryUncertain.
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": format!("[herdr-task task_id={task3_id} dispatch_id={task3_id} turn_id={} nonce=0000]", stored3.turn_id.as_deref().unwrap())
+                }
+            })
+        )
+        .unwrap();
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 5,
+            Ordering::SeqCst,
+        );
+        let status3 = registry.task_status(&task3_id);
+        assert_eq!(status3["task"]["lifecycle"], "delivery_uncertain");
+
+        server.join().unwrap();
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_parser_rejects_raw_non_json_arbitrary_strings_assistant_tool_and_inline_quotes() {
+        let marker = "[herdr-task task_id=t1 dispatch_id=t1 turn_id=turn:1 nonce=deadbeef01234567deadbeef01234567]";
+        let reject_cases = [
+            // Raw non-JSON line
+            format!("{marker}\n"),
+            // Arbitrary JSON object / string
+            format!("{{\"note\":\"{marker}\"}}\n"),
+            // Assistant echo
+            format!(
+                "{}\n",
+                json!({"type": "assistant", "message": {"role": "assistant", "content": marker}})
+            ),
+            // Tool result block inside user message
+            format!(
+                "{}\n",
+                json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": marker}]}})
+            ),
+            // Inline prose quoting the marker inside a user message (not standalone line)
+            format!(
+                "{}\n",
+                json!({"type": "user", "message": {"role": "user", "content": format!("please inspect {marker} carefully")}})
+            ),
+        ];
+        for raw in reject_cases {
+            assert!(
+                !transcript_bytes_match_user_marker(raw.as_bytes(), marker),
+                "must reject non-user-input or quoted marker: {raw}"
+            );
+        }
+
+        let accept_cases = [
+            // Claude / Pi user record
+            format!(
+                "{}\n",
+                json!({"type": "user", "message": {"role": "user", "content": format!("do work\n{marker}\nReport completion")}})
+            ),
+            // Codex response_item user message
+            format!(
+                "{}\n",
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("do work\n{marker}\nReport completion")}]}})
+            ),
+            // Codex event_msg user_message
+            format!(
+                "{}\n",
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": format!("do work\n{marker}")}})
+            ),
+        ];
+        for raw in accept_cases {
+            assert!(
+                transcript_bytes_match_user_marker(raw.as_bytes(), marker),
+                "must accept structured user input with standalone marker line: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_transcript_recovery_settlement_requires_same_turn_identity() {
+        let (db_path, mut registry) = task_registry("transcript-settle-turn-1009");
+        let dir = env::temp_dir().join(format!("herdr-1009-settle-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+        let baseline = fs::metadata(&session_path).unwrap().len();
+        let meta = fs::metadata(&session_path).unwrap();
+        let (dev, ino) = file_identity(&meta);
+
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        Arc::get_mut(&mut registry.inner).unwrap().cache = Some(Arc::clone(&cache));
+
+        let marker = "[herdr-task task_id=dispatch:prompt:ts-1 dispatch_id=dispatch:prompt:ts-1 turn_id=turn:agent:ts1 nonce=0123456789abcdef0123456789abcdef]";
+        let mut task = excerpt_test_task("dispatch:prompt:ts-1");
+        task.lifecycle = PromptTaskLifecycle::AwaitingActivity;
+        task.activity_observed = false;
+        task.turn_id = Some("turn:agent:ts1".to_owned());
+        task.boot_epoch = Some(cache.boot_id().to_owned());
+        task.start_cursor = 0;
+        task.last_cursor = 0;
+        task.updated_at_ms = base_ms;
+        task.session_evidence_path = Some(canonical_session_path(session_path.to_str().unwrap()));
+        task.session_evidence_bytes = Some(baseline);
+        task.session_evidence_turn_id = Some("turn:agent:ts1".to_owned());
+        task.session_evidence_marker = Some(marker.to_owned());
+        task.session_evidence_dev = Some(dev);
+        task.session_evidence_ino = Some(ino);
+        task.session_evidence_prefix = file_prefix_digest(&session_path, baseline as usize);
+        task.session_evidence_btime_ns = file_created_ns(&meta);
+        registry.save_task(&task, None).unwrap();
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{}",
+            json!({"type": "user", "message": {"role": "user", "content": format!("task\n{marker}")}})
+        )
+        .unwrap();
+
+        // Same-batch un-attributed `done` must NOT settle the transcript-recovered task.
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+        }));
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        let status = registry.task_status(&task.task_id);
+        assert_eq!(status["task"]["lifecycle"], "running", "{status}");
+
+        // `worker_done` without `turn_id` is refused with `worker_done_turn_required`.
+        let missing_turn = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({"task_id": task.task_id, "dispatch_id": task.dispatch_id, "kind": "worker_done"}),
+            None,
+        );
+        assert_eq!(missing_turn["ok"], false);
+        assert_eq!(missing_turn["code"], "worker_done_turn_required");
+
+        // Same-turn `done` event settles it to Completed.
+        cache.apply_event_for_test(json!({
+            "type": "pane.agent_status_changed",
+            "pane_id": "w1:p1",
+            "agent_status": "done",
+            "dispatch_id": task.dispatch_id,
+            "turn_id": "turn:agent:ts1",
+        }));
+        let settled = registry.task_status(&task.task_id);
+        assert_eq!(settled["task"]["lifecycle"], "completed", "{settled}");
+
+        drop(registry);
+        remove_task_db(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_reconcile_sweep_rotates_round_robin_past_64_tasks() {
+        let (db_path, mut registry) = task_registry("round-robin-65");
+        let dir = env::temp_dir().join(format!("herdr-1009-rr65-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+        let baseline = fs::metadata(&session_path).unwrap().len();
+        let meta = fs::metadata(&session_path).unwrap();
+        let (dev, ino) = file_identity(&meta);
+
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        Arc::get_mut(&mut registry.inner).unwrap().cache = Some(Arc::clone(&cache));
+
+        for idx in 0..=64 {
+            let id = format!("dispatch:prompt:rr-{idx:03}");
+            let mut task = excerpt_test_task(&id);
+            task.lifecycle = PromptTaskLifecycle::DeliveryUncertain;
+            task.terminal_status = Some("delivery_uncertain".to_owned());
+            task.delivery_uncertain_reason = Some("activity_start_timeout".to_owned());
+            task.notification_error = Some("activity_start_timeout".to_owned());
+            task.boot_epoch = Some(cache.boot_id().to_owned());
+            task.start_cursor = 0;
+            task.last_cursor = 0;
+            task.updated_at_ms = 1_000 + idx as u64;
+            if idx == 64 {
+                let marker = format!(
+                    "[herdr-task task_id={id} dispatch_id={id} turn_id=turn:agent:rr64 nonce=0123456789abcdef0123456789abcdef]"
+                );
+                task.turn_id = Some("turn:agent:rr64".to_owned());
+                task.session_evidence_path =
+                    Some(canonical_session_path(session_path.to_str().unwrap()));
+                task.session_evidence_bytes = Some(baseline);
+                task.session_evidence_turn_id = Some("turn:agent:rr64".to_owned());
+                task.session_evidence_marker = Some(marker.clone());
+                task.session_evidence_dev = Some(dev);
+                task.session_evidence_ino = Some(ino);
+                task.session_evidence_prefix = file_prefix_digest(&session_path, baseline as usize);
+                task.session_evidence_btime_ns = file_created_ns(&meta);
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&session_path)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    "{}",
+                    json!({"type": "user", "message": {"role": "user", "content": format!("rr64\n{marker}")}})
+                )
+                .unwrap();
+            }
+            registry.save_task(&task, None).unwrap();
+        }
+
+        // Sweep 1 visits 000..063 (64 tasks); 064 is not visited yet.
+        registry.reconcile_recoverable_timeouts();
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:rr-064")
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+
+        // Sweep 2 resumes past 063 and visits 064, recovering it to Running.
+        registry.reconcile_recoverable_timeouts();
+        assert_eq!(
+            registry
+                .load_task("dispatch:prompt:rr-064")
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::Running
+        );
+
+        drop(registry);
+        remove_task_db(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_rejects_stale_transcript_probe_on_window_generation_drift() {
+        let _reset = TestHookReset;
+        let (db_path, mut registry) = task_registry("window-gen-drift");
+        let dir = env::temp_dir().join(format!("herdr-1009-gendrift-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+        let canon = canonical_session_path(session_path.to_str().unwrap());
+        let baseline = fs::metadata(&session_path).unwrap().len();
+        let meta = fs::metadata(&session_path).unwrap();
+        let (dev, ino) = file_identity(&meta);
+
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        Arc::get_mut(&mut registry.inner).unwrap().cache = Some(Arc::clone(&cache));
+
+        let marker = "[herdr-task task_id=dispatch:prompt:drift-1 dispatch_id=dispatch:prompt:drift-1 turn_id=turn:agent:drift1 nonce=abcdef0123456789abcdef0123456789]";
+        let mut task = excerpt_test_task("dispatch:prompt:drift-1");
+        task.lifecycle = PromptTaskLifecycle::DeliveryUncertain;
+        task.terminal_status = Some("delivery_uncertain".to_owned());
+        task.delivery_uncertain_reason = Some("activity_start_timeout".to_owned());
+        task.notification_error = Some("activity_start_timeout".to_owned());
+        task.turn_id = Some("turn:agent:drift1".to_owned());
+        task.boot_epoch = Some(cache.boot_id().to_owned());
+        task.start_cursor = 0;
+        task.last_cursor = 0;
+        task.session_evidence_path = Some(canon.clone());
+        task.session_evidence_bytes = Some(baseline);
+        task.session_evidence_turn_id = Some("turn:agent:drift1".to_owned());
+        task.session_evidence_marker = Some(marker.to_owned());
+        task.session_evidence_dev = Some(dev);
+        task.session_evidence_ino = Some(ino);
+        task.session_evidence_prefix = file_prefix_digest(&session_path, baseline as usize);
+        task.session_evidence_btime_ns = file_created_ns(&meta);
+        registry.save_task(&task, None).unwrap();
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{}",
+            json!({"type": "user", "message": {"role": "user", "content": format!("drift\n{marker}")}})
+        )
+        .unwrap();
+
+        // Between Phase 2 and Phase 3, a newer dispatch publishes a SessionWindow at `baseline`
+        // (without touching task 1's own row!). Phase 3 must reject the stale probe.
+        let reg_clone = registry.clone();
+        let evidence2 = SessionEvidence {
+            path: Some(canon),
+            bytes: Some(baseline),
+            dev: Some(dev),
+            ino: Some(ino),
+            btime_ns: file_created_ns(&meta),
+            prefix: None,
+        };
+        let mut fired = false;
+        TRANSCRIPT_PROBE_BEFORE_RELOCK_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !fired {
+                    fired = true;
+                    reg_clone
+                        .publish_session_window(
+                            "dispatch:prompt:drift-2",
+                            Some("w1:p1"),
+                            &evidence2,
+                        )
+                        .unwrap();
+                }
+            }));
+        });
+
+        let after_drift = registry.task_status("dispatch:prompt:drift-1");
+        assert_eq!(
+            after_drift["task"]["lifecycle"], "delivery_uncertain",
+            "stale Phase 2 probe must be discarded when session_window_generation advanced: {after_drift}"
+        );
+
+        // Next clean reconcile respects the newly published boundary at `baseline` and stays uncertain.
+        let after_clean = registry.task_status("dispatch:prompt:drift-1");
+        assert_eq!(after_clean["task"]["lifecycle"], "delivery_uncertain");
+
+        drop(registry);
+        remove_task_db(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_alias_same_inode_respects_later_window_and_baseline_sampling_is_unlocked() {
+        let _reset = TestHookReset;
+        let dir = env::temp_dir().join(format!("herdr-1009-symlink-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("real-session.jsonl");
+        let alias_path = dir.join("alias-session.jsonl");
+        fs::write(&real_path, "{\"type\":\"session_meta\"}\n").unwrap();
+        std::os::unix::fs::symlink(&real_path, &alias_path).unwrap();
+
+        let socket = temp_socket();
+        let _socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let server = scripted_dispatch_server(
+            listener,
+            vec![
+                json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}}),
+                json!({"result": {"process": null}}),
+                json!({"result": {"agent": {"pane_id": "w1:p2", "agent_status": "idle", "state_change_seq": 1}}}),
+                json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p2", "agent_status": "idle", "state_change_seq": 1}}}}),
+                json!({"result": {"process": null}}),
+            ],
+            texts.clone(),
+        );
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": real_path}},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "agent_session": {"kind": "path", "value": alias_path}},
+            ],
+            "agents": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"kind": "path", "value": real_path}},
+                {"pane_id": "w1:p2", "workspace_id": "w1", "agent_session": {"kind": "path", "value": alias_path}},
+            ],
+        })));
+        let mut registry =
+            lock_split_test_registry(store, Some(cache), Some(HerdrClient::new(&socket)));
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut registry.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let client = HerdrClient::new(&socket);
+
+        let reg_hook = registry.clone();
+        let observed_unlocked = Arc::new(AtomicBool::new(false));
+        let observed_unlocked_flag = Arc::clone(&observed_unlocked);
+        OBSERVE_SESSION_EVIDENCE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(
+                    reg_hook.inner.task_mutations.try_lock().is_ok(),
+                    "observe_session_evidence must not hold task_mutations"
+                );
+                observed_unlocked_flag.store(true, Ordering::SeqCst);
+            }));
+        });
+
+        let r1 = run(
+            &client,
+            &registry,
+            &json!({"target": "w1:p1", "text": "first", "idempotency_key": "k-sym-1", "inject_task_identity": true}),
+        );
+        assert_eq!(r1["ok"], true, "{r1}");
+        let task1 = r1["task_id"].as_str().unwrap().to_owned();
+        let marker1 = extract_injected_marker(&texts.lock().unwrap()[0]);
+        assert!(observed_unlocked.load(Ordering::SeqCst));
+
+        // Append an unrelated line before task 2 submits so task 2's baseline > task 1's baseline.
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&real_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(file, "{}", json!({"type": "note", "text": "spacer"})).unwrap();
+
+        let r2 = run(
+            &client,
+            &registry,
+            &json!({"target": "w1:p2", "text": "second", "idempotency_key": "k-sym-2", "inject_task_identity": true}),
+        );
+        assert_eq!(r2["ok"], true, "{r2}");
+
+        // Append task 1's marker AFTER task 2's baseline offset: must not cross task 2's boundary.
+        writeln!(
+            file,
+            "{}",
+            json!({"type": "user", "message": {"role": "user", "content": marker1}})
+        )
+        .unwrap();
+
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            registry.task_status(&task1)["task"]["lifecycle"],
+            "delivery_uncertain"
+        );
+
+        server.join().unwrap();
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_history_gap_and_missing_cache_fences_fail_closed() {
+        assert!(!has_event_history_gap(0, 64));
+        assert!(has_event_history_gap(0, 65));
+        assert!(!has_event_history_gap(10, 2058));
+        assert!(has_event_history_gap(10, 2059));
+
+        let dir = env::temp_dir().join(format!("herdr-1009-fences-{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("session.jsonl");
+        fs::write(&session_path, "{\"type\":\"session_meta\"}\n").unwrap();
+        let baseline = fs::metadata(&session_path).unwrap().len();
+        let meta = fs::metadata(&session_path).unwrap();
+        let (dev, ino) = file_identity(&meta);
+
+        let marker = "[herdr-task task_id=dispatch:prompt:gap-1 dispatch_id=dispatch:prompt:gap-1 turn_id=turn:agent:gap1 nonce=11112222333344445555666677778888]";
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{}",
+            json!({"type": "user", "message": {"role": "user", "content": marker}})
+        )
+        .unwrap();
+
+        // 1. Store-only registry (no EventCache) refuses transcript recovery.
+        let (db_path, mut store_only) = task_registry("no-cache-fence");
+        let base_ms = now_ms();
+        let clock = Arc::new(AtomicU64::new(base_ms));
+        Arc::get_mut(&mut store_only.inner).unwrap().clock = Some(Arc::clone(&clock));
+        let mut no_cache_task = excerpt_test_task("dispatch:prompt:gap-1");
+        no_cache_task.lifecycle = PromptTaskLifecycle::AwaitingActivity;
+        no_cache_task.activity_observed = false;
+        no_cache_task.turn_id = Some("turn:agent:gap1".to_owned());
+        no_cache_task.start_cursor = 0;
+        no_cache_task.last_cursor = 0;
+        no_cache_task.updated_at_ms = base_ms;
+        no_cache_task.session_evidence_path =
+            Some(canonical_session_path(session_path.to_str().unwrap()));
+        no_cache_task.session_evidence_bytes = Some(baseline);
+        no_cache_task.session_evidence_turn_id = Some("turn:agent:gap1".to_owned());
+        no_cache_task.session_evidence_marker = Some(marker.to_owned());
+        no_cache_task.session_evidence_dev = Some(dev);
+        no_cache_task.session_evidence_ino = Some(ino);
+        no_cache_task.session_evidence_prefix =
+            file_prefix_digest(&session_path, baseline as usize);
+        no_cache_task.session_evidence_btime_ns = file_created_ns(&meta);
+        store_only.save_task(&no_cache_task, None).unwrap();
+
+        clock.store(
+            base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        let st_no_cache = store_only.task_status("dispatch:prompt:gap-1");
+        assert_eq!(st_no_cache["task"]["lifecycle"], "delivery_uncertain");
+
+        // 2. Zero-cursor past 64-event initial digest tail seals recovery_closed instead of transcript recovery.
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+            "agents": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        for _ in 0..65 {
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p2",
+                "agent_status": "idle",
+            }));
+        }
+        let mut with_cache = lock_split_test_registry(
+            Arc::new(Mutex::new(StateStore::open(":memory:").unwrap())),
+            Some(Arc::clone(&cache)),
+            None,
+        );
+        Arc::get_mut(&mut with_cache.inner).unwrap().clock = Some(Arc::clone(&clock));
+        no_cache_task.boot_epoch = Some(cache.boot_id().to_owned());
+        with_cache.save_task(&no_cache_task, None).unwrap();
+
+        let st_gap = with_cache.task_status("dispatch:prompt:gap-1");
+        assert_eq!(
+            st_gap["task"]["lifecycle"], "delivery_uncertain",
+            "{st_gap}"
+        );
+        assert_eq!(st_gap["task"]["notification_error"], "event_history_gap");
+        assert!(st_gap["task"].get("delivery_uncertain_reason").is_none());
+
+        drop(store_only);
+        remove_task_db(&db_path);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
