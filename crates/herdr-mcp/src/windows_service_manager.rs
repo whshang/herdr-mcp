@@ -185,8 +185,10 @@ struct InstallContext<'a> {
     previous_startup_shortcut: bool,
     previous_run_value: Option<&'a str>,
     previous_link_enabled: bool,
+    /// Lease held by the caller for the whole install operation. Migration
+    /// journal mutations reuse it instead of acquiring a second one.
+    lease: &'a ServiceMutationLease,
     migration: Option<(
-        ServiceMutationLease,
         WindowsMigrationSnapshot,
         migration_journal::PersistedMigrationJournal,
     )>,
@@ -363,17 +365,20 @@ pub fn run(command: ServiceCommand) -> Result<ExitCode, String> {
         ServiceCommand::Status => print_json(&status_value()?)?,
         ServiceCommand::Start => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             require_autostart(&paths)?;
             start_runtime(&paths)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Stop => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             stop_managed_process(&paths.host_process, HOST_KIND)?;
             print_json(&status_value()?)?;
         }
         ServiceCommand::Restart => {
             let paths = WindowsPaths::discover()?;
+            let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
             require_autostart(&paths)?;
             stop_managed_process(&paths.host_process, HOST_KIND)?;
             start_runtime(&paths)?;
@@ -570,6 +575,10 @@ fn reconcile_runtime_control(paths: &WindowsPaths, runtime: &RuntimePaths) -> Re
 
 fn install() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
+    // Hold the service mutation lease for the whole install: first installs and
+    // ordinary same-owner upgrades also reach `legacy_migration` (which returns
+    // `None` for them), so acquiring inside that function left them unlocked.
+    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     fs::create_dir_all(&paths.generations_dir)
         .map_err(|error| format!("cannot create Windows generations directory: {error}"))?;
     fs::create_dir_all(&paths.current_dir)
@@ -607,7 +616,12 @@ fn install() -> Result<(), String> {
         ));
     }
     let previous_link_enabled = link_enabled(&paths)?;
-    let migration = legacy_migration(&paths, &generation_id, previous_generation.as_deref())?;
+    let migration = legacy_migration(
+        &paths,
+        &lease,
+        &generation_id,
+        previous_generation.as_deref(),
+    )?;
     let ctx = InstallContext {
         paths: &paths,
         generation_binary: &generation_binary,
@@ -617,6 +631,7 @@ fn install() -> Result<(), String> {
         previous_startup_shortcut,
         previous_run_value: previous_run_value.as_deref(),
         previous_link_enabled,
+        lease: &lease,
         migration,
     };
     let mut boundary = RealWindowsBoundary;
@@ -642,7 +657,8 @@ fn install_cutover_with(
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
     let paths = ctx.paths;
-    if let Some((lease, _, journal)) = &ctx.migration {
+    let lease = ctx.lease;
+    if let Some((_, journal)) = &ctx.migration {
         executor::begin_step(
             &paths.config_dir,
             lease,
@@ -654,7 +670,7 @@ fn install_cutover_with(
     }
 
     let activation = (|| -> Result<(), String> {
-        if let Some((lease, _, journal)) = &ctx.migration {
+        if let Some((_, journal)) = &ctx.migration {
             let captured_link_pid = read_process_record(&paths.legacy_link_process(), LINK_KIND)?
                 .map(|record| record.pid);
             boundary.stop_managed_process(&paths.legacy_link_process(), LINK_KIND)?;
@@ -684,7 +700,7 @@ fn install_cutover_with(
         }
         start_runtime_with(paths, boundary)?;
         boundary.reconcile_link(paths)?;
-        if let Some((lease, _, journal)) = &ctx.migration {
+        if let Some((_, journal)) = &ctx.migration {
             executor::complete_step(
                 &paths.config_dir,
                 lease,
@@ -716,7 +732,7 @@ fn install_cutover_with(
         Ok(())
     })();
     if let Err(error) = activation {
-        let restore_result = if let Some((lease, snapshot, journal)) = &ctx.migration {
+        let restore_result = if let Some((snapshot, journal)) = &ctx.migration {
             if migration_journal::inspect_resume_state(&paths.config_dir)
                 .journal
                 .is_some_and(|persisted| persisted.journal.cutover_committed)
@@ -913,13 +929,16 @@ fn read_snapshot_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// Plan the legacy split-to-host migration using the lease the caller already
+/// holds for the enclosing install. Never acquires its own lease: the service
+/// mutation lease is not reentrant, so a nested acquire would deadlock/fail.
 fn legacy_migration(
     paths: &WindowsPaths,
+    lease: &ServiceMutationLease,
     target_generation: &str,
     previous_generation: Option<&str>,
 ) -> Result<
     Option<(
-        ServiceMutationLease,
         WindowsMigrationSnapshot,
         migration_journal::PersistedMigrationJournal,
     )>,
@@ -933,7 +952,6 @@ fn legacy_migration(
     if runtime.is_none() && link.is_none() {
         return Ok(None);
     }
-    let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     let snapshot = WindowsMigrationSnapshot {
         current_generation: read_snapshot_file(&paths.current_generation)?,
         runtime_record: runtime,
@@ -945,7 +963,7 @@ fn legacy_migration(
         enrolled_device: enrolled_device_id(paths)?,
     };
     let journal = executor::open_windows(
-        &lease,
+        lease,
         target_generation,
         previous_generation.to_owned(),
         HostOwnerMode::SeparateWindowsOwners,
@@ -971,7 +989,7 @@ fn legacy_migration(
     ] {
         executor::begin_step(
             &paths.config_dir,
-            &lease,
+            lease,
             &journal.journal.migration_id,
             step,
             None,
@@ -979,14 +997,14 @@ fn legacy_migration(
         )?;
         executor::complete_step(
             &paths.config_dir,
-            &lease,
+            lease,
             &journal.journal.migration_id,
             step,
             Some(detail),
             unix_now_ms(),
         )?;
     }
-    Ok(Some((lease, snapshot, journal)))
+    Ok(Some((snapshot, journal)))
 }
 
 fn write_backup_snapshot(
@@ -1322,6 +1340,7 @@ fn remove_windows_user_cli(paths: &WindowsPaths) -> Result<bool, String> {
 
 fn uninstall() -> Result<(), String> {
     let paths = WindowsPaths::discover()?;
+    let _lease = ServiceMutationLease::acquire(&paths.config_dir)?;
     stop_managed_process(&paths.host_process, HOST_KIND)?;
     remove_autostart_if_owned(&paths)?;
     set_link_enabled(&paths, false)?;
@@ -2975,8 +2994,8 @@ mod tests {
 
         fn install_ctx<'a>(
             &'a self,
+            lease: &'a crate::service_manager::ServiceMutationLease,
             migration: Option<(
-                crate::service_manager::ServiceMutationLease,
                 WindowsMigrationSnapshot,
                 migration_journal::PersistedMigrationJournal,
             )>,
@@ -2990,8 +3009,17 @@ mod tests {
                 previous_startup_shortcut: true,
                 previous_run_value: None,
                 previous_link_enabled: link_enabled(&self.paths).unwrap_or(false),
+                lease,
                 migration,
             }
+        }
+
+        /// One lease per simulated install, mirroring `install()`'s single
+        /// acquisition across planning and cutover. Every test below therefore
+        /// fails if the migration path acquires the (non-reentrant) lease again.
+        fn mutation_lease(&self) -> crate::service_manager::ServiceMutationLease {
+            crate::service_manager::ServiceMutationLease::acquire(&self.paths.config_dir)
+                .expect("test fixture must be able to take the service mutation lease")
         }
     }
 
@@ -3011,10 +3039,15 @@ mod tests {
         fx.seed_legacy_processes(&mut boundary);
         boundary.fail_new_host_start = Some("injected host activation failure".to_owned());
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        assert!(migration.is_some());
-
-        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+        let err = {
+            // One lease for the whole failed install; it is released when this
+            // scope ends, like `install()` returning an error.
+            let lease = fx.mutation_lease();
+            let migration =
+                legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+            assert!(migration.is_some());
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap_err()
+        };
 
         assert!(
             err.contains("injected host activation failure"),
@@ -3095,12 +3128,14 @@ mod tests {
             migration_journal::ResumeOutcome::RolledBack
         );
 
-        // Retry install must succeed after clean pre-commit rollback.
+        // Retry install must succeed after clean pre-commit rollback, i.e. the
+        // failed install released the lease: take a fresh one, as a real retry does.
         boundary.fail_new_host_start = None;
+        let lease = fx.mutation_lease();
         let retry_migration =
-            legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
         assert!(retry_migration.is_some());
-        install_cutover_with(fx.install_ctx(retry_migration), &mut boundary).unwrap();
+        install_cutover_with(fx.install_ctx(&lease, retry_migration), &mut boundary).unwrap();
         assert_eq!(
             migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
             migration_journal::ResumeOutcome::AlreadyCommitted
@@ -3110,6 +3145,7 @@ mod tests {
     #[test]
     fn legacy_migration_activation_failure_without_link_only_restarts_candidate() {
         let fx = MigrationFixture::new("no-link");
+        let lease = fx.mutation_lease();
         let mut boundary =
             FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
         boundary.seed_active(
@@ -3124,8 +3160,10 @@ mod tests {
         );
         boundary.fail_new_host_start = Some("injected host activation failure".to_owned());
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err =
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap_err();
 
         assert!(err.contains("injected host activation failure"));
         assert!(err.contains("restored"));
@@ -3153,6 +3191,7 @@ mod tests {
     #[test]
     fn legacy_migration_activate_generation_failure_restores_legacy_topology() {
         let fx = MigrationFixture::new("activate-gen-fail");
+        let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
 
         let mut boundary =
@@ -3163,8 +3202,10 @@ mod tests {
             "injected activate_generation failure".to_owned(),
         ));
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err =
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap_err();
 
         assert!(err.contains("injected activate_generation failure"));
         assert!(err.contains("restored"));
@@ -3205,6 +3246,7 @@ mod tests {
     #[test]
     fn legacy_migration_reconcile_link_failure_restores_runtime_control_and_legacy_topology() {
         let fx = MigrationFixture::new("reconcile-fail");
+        let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
         let orig_control = format!("{{\"desired_active\":\"{}\"}}\n", fx.legacy_gen).into_bytes();
         let orig_status = format!("{{\"active_generation\":\"{}\"}}\n", fx.legacy_gen).into_bytes();
@@ -3217,8 +3259,10 @@ mod tests {
         boundary.fail_reconcile_link_after_control_write =
             Some("injected reconcile_link failure".to_owned());
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err =
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap_err();
 
         assert!(err.contains("injected reconcile_link failure"));
         assert!(err.contains("restored"));
@@ -3254,6 +3298,7 @@ mod tests {
     #[test]
     fn legacy_migration_restore_failure_surfaces_both_original_and_restore_errors() {
         let fx = MigrationFixture::new("restore-fail");
+        let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
 
         let mut boundary =
@@ -3263,8 +3308,10 @@ mod tests {
         boundary.fail_legacy_candidate_start =
             Some("injected legacy candidate restart failure".to_owned());
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err =
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap_err();
 
         assert!(err.contains("injected host activation failure"));
         assert!(err.contains("injected legacy candidate restart failure"));
@@ -3281,6 +3328,7 @@ mod tests {
     #[test]
     fn single_host_upgrade_failure_keeps_single_host_restore_path() {
         let fx = MigrationFixture::new("single-host-restore");
+        let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
 
         let mut boundary =
@@ -3298,10 +3346,11 @@ mod tests {
         );
         boundary.fail_new_host_start = Some("injected single-host upgrade failure".to_owned());
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
         assert!(migration.is_none());
 
-        let err = install_cutover_with(fx.install_ctx(None), &mut boundary).unwrap_err();
+        let err = install_cutover_with(fx.install_ctx(&lease, None), &mut boundary).unwrap_err();
 
         assert!(err.contains("injected single-host upgrade failure"));
         assert!(err.contains("restored"));
@@ -3333,6 +3382,10 @@ mod tests {
     #[test]
     fn legacy_migration_success_records_split_link_stop_proof_and_admits_host_link() {
         let fx = MigrationFixture::new("proof-success");
+        // The regression point for the install-wide lease: planning and cutover
+        // run under one lease, so a nested acquire inside `legacy_migration`
+        // fails with "another service mutation is in progress".
+        let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
         fs::write(
             fx.paths.config_dir.join("config.json"),
@@ -3345,9 +3398,10 @@ mod tests {
         boundary.config_dir = Some(fx.paths.config_dir.clone());
         fx.seed_legacy_processes(&mut boundary);
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
         assert!(migration.is_some());
-        install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap();
+        install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap();
 
         assert_eq!(
             migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
@@ -3380,6 +3434,7 @@ mod tests {
     #[test]
     fn legacy_migration_post_cutover_link_failure_rolls_back_to_legacy_topology() {
         let fx = MigrationFixture::new("link-verify-fail");
+        let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
         fs::write(
             fx.paths.config_dir.join("config.json"),
@@ -3394,8 +3449,10 @@ mod tests {
             Some("stale_external_link_owner:split_link_stop_proof_missing".to_owned());
         fx.seed_legacy_processes(&mut boundary);
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        let err = install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap_err();
+        let migration =
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+        let err =
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap_err();
 
         assert!(err.contains("Windows single-host Link did not become ready"));
         assert!(err.contains("restored"));
@@ -3438,8 +3495,15 @@ mod tests {
         boundary.config_dir = Some(fx.paths.config_dir.clone());
         fx.seed_legacy_processes(&mut boundary);
 
-        let migration = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        install_cutover_with(fx.install_ctx(migration), &mut boundary).unwrap();
+        // One lease per simulated install: `install()` holds it across planning and
+        // cutover. `restore_split_with` below takes the lease itself, so each
+        // simulated install is scoped.
+        {
+            let lease = fx.mutation_lease();
+            let migration =
+                legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+            install_cutover_with(fx.install_ctx(&lease, migration), &mut boundary).unwrap();
+        }
         assert_eq!(
             migration_journal::inspect_resume_state(&fx.paths.config_dir).outcome,
             migration_journal::ResumeOutcome::AlreadyCommitted
@@ -3466,9 +3530,13 @@ mod tests {
 
         // Reinstall 1.5 without touching migration/ directory.
         thread::sleep(Duration::from_millis(2));
-        let retry = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        assert!(retry.is_some());
-        install_cutover_with(fx.install_ctx(retry), &mut boundary).unwrap();
+        {
+            let lease = fx.mutation_lease();
+            let retry =
+                legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+            assert!(retry.is_some());
+            install_cutover_with(fx.install_ctx(&lease, retry), &mut boundary).unwrap();
+        }
         assert!(migration_journal::read_split_link_stop_proof(&fx.paths.config_dir).is_some());
 
         // Simulate manual T3 §4.6 rollback (leaving committed forward journal on disk)
@@ -3478,9 +3546,13 @@ mod tests {
             .unwrap();
         restore_generation(&fx.paths, Some(&fx.legacy_gen)).unwrap();
         fx.seed_legacy_processes(&mut boundary);
-        let manual_retry = legacy_migration(&fx.paths, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
-        assert!(manual_retry.is_some());
-        install_cutover_with(fx.install_ctx(manual_retry), &mut boundary).unwrap();
+        {
+            let lease = fx.mutation_lease();
+            let manual_retry =
+                legacy_migration(&fx.paths, &lease, &fx.new_gen, Some(&fx.legacy_gen)).unwrap();
+            assert!(manual_retry.is_some());
+            install_cutover_with(fx.install_ctx(&lease, manual_retry), &mut boundary).unwrap();
+        }
         assert!(
             boundary
                 .managed_process_active(&fx.paths.host_process, HOST_KIND)
@@ -3491,6 +3563,7 @@ mod tests {
     #[test]
     fn windows_fresh_install_without_journal_admits_link_and_blocks_live_legacy_link() {
         let fx = MigrationFixture::new("fresh-no-journal");
+        let lease = fx.mutation_lease();
         // Clear legacy generation & processes to simulate a clean fresh Windows install.
         let _ = fs::remove_file(&fx.paths.current_binary);
         let _ = fs::remove_file(&fx.paths.current_generation);
@@ -3507,7 +3580,7 @@ mod tests {
             &fx.paths.config_dir
         ));
         assert!(
-            legacy_migration(&fx.paths, &fx.new_gen, None)
+            legacy_migration(&fx.paths, &lease, &fx.new_gen, None)
                 .unwrap()
                 .is_none()
         );
@@ -3521,6 +3594,7 @@ mod tests {
             previous_startup_shortcut: false,
             previous_run_value: None,
             previous_link_enabled: false,
+            lease: &lease,
             migration: None,
         };
         install_cutover_with(fresh_ctx, &mut boundary).unwrap();
