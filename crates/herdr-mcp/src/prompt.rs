@@ -30,6 +30,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const RECORD_TTL_MS: u64 = 24 * 60 * 60_000;
 const PROMPT_OPERATION_KIND: &str = "herdr_prompt";
 const PROMPT_TASK_OPERATION_KIND: &str = "herdr_prompt_task";
+/// Terminal prompt-task lifecycle wire strings. Shared with the scoped-gate
+/// SQL so the Rust predicate and the SQLite predicate cannot drift apart.
+pub(crate) const TERMINAL_LIFECYCLE_STRINGS: &[&str] =
+    &["completed", "blocked", "failed", "delivery_uncertain"];
 const PROMPT_TASK_TTL_MS: u64 = 7 * 24 * 60 * 60_000;
 /// S4: repair redispatches allowed for one receipt. Caller-identified via
 /// `repair_of`; the budget is per receipt, not per lane, and exhaustion is a
@@ -215,10 +219,7 @@ enum PromptTaskLifecycle {
 
 impl PromptTaskLifecycle {
     fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Blocked | Self::Failed | Self::DeliveryUncertain
-        )
+        TERMINAL_LIFECYCLE_STRINGS.contains(&self.as_str())
     }
 
     fn as_str(&self) -> &'static str {
@@ -1814,40 +1815,51 @@ impl PromptRegistry {
         before_ms: Option<u64>,
         parent_session_ref: Option<&str>,
     ) -> Value {
-        // A receipt held by an open decision gate lives in the *active* ledger:
-        // `task_report` records `worker_done_at_ms` but keeps the lifecycle
-        // running while the gate is open. Counting it from a second unbounded
-        // active-ledger scan decoded every row and looked up its gate one by
-        // one under the store lock. Count from the open-gate index in one
-        // bounded SQL query instead (#1023, PR #1018 item 3).
-        let skipped_gated = match self.inner.store.as_ref() {
-            Some(store) => match store.lock() {
-                Ok(store) => {
-                    match store.gated_receipt_count_in_scope(
-                        workspace_id,
-                        target,
-                        before_ms,
-                        parent_session_ref,
-                        now_ms(),
-                    ) {
-                        Ok(count) => count,
-                        Err(error) => {
-                            return json!({
-                                "ok": false, "code": "agent_task_store_unavailable", "message": error,
-                            });
-                        }
-                    }
-                }
-                Err(_) => {
-                    return json!({
-                        "ok": false, "code": "agent_task_store_unavailable",
-                        "message": "agent task store lock unavailable",
-                    });
-                }
-            },
-            None => 0,
+        // The gated count, the terminal ledger and each terminal receipt's
+        // gate must be read from one SQLite snapshot (#1023 round-4). With
+        // two snapshots a gate resolution plus completion between the reads
+        // can project the same receipt as both `skipped_gated` and `acked`.
+        // One store lock hold and one transaction keep all three reads on the
+        // same view; the open-gate index still bounds the gated count.
+        let Some(store_arc) = self.inner.store.as_ref() else {
+            return json!({
+                "ok": true, "acked": [], "not_found": [], "skipped_gated": 0,
+            });
         };
-        let tasks = match self.list_terminal_tasks() {
+        let mut store = match store_arc.lock() {
+            Ok(store) => store,
+            Err(_) => {
+                return json!({
+                    "ok": false, "code": "agent_task_store_unavailable",
+                    "message": "agent task store lock unavailable",
+                });
+            }
+        };
+        let (skipped_gated, rows) = match store.scoped_ack_snapshot(
+            PROMPT_TASK_OPERATION_KIND,
+            workspace_id,
+            target,
+            before_ms,
+            parent_session_ref,
+            now_ms(),
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return json!({
+                    "ok": false, "code": "agent_task_store_unavailable", "message": error,
+                });
+            }
+        };
+        drop(store);
+        let decoded = rows
+            .into_iter()
+            .map(|(record, gate)| {
+                let mut task = decode_task_record(&record)?;
+                task.gate = gate;
+                Ok(task)
+            })
+            .collect::<Result<Vec<PromptTaskRecord>, String>>();
+        let tasks = match decoded {
             Ok(tasks) => tasks,
             Err(error) => {
                 return json!({
@@ -16670,6 +16682,43 @@ mod tests {
 
         drop(registry);
         remove_task_db(&db_path);
+    }
+
+    /// user store owner | Given the shared terminal lifecycle strings and the
+    /// lifecycle enum | When membership is compared with every variant | Then
+    /// the strings match the Rust terminal predicate exactly and stay unique.
+    #[test]
+    fn terminal_lifecycle_strings_match_enum() {
+        let all = [
+            PromptTaskLifecycle::AwaitingActivity,
+            PromptTaskLifecycle::AwaitingPriorSettle,
+            PromptTaskLifecycle::Running,
+            PromptTaskLifecycle::Completed,
+            PromptTaskLifecycle::Blocked,
+            PromptTaskLifecycle::Failed,
+            PromptTaskLifecycle::DeliveryUncertain,
+        ];
+        for lifecycle in all {
+            let expected = matches!(
+                lifecycle,
+                PromptTaskLifecycle::Completed
+                    | PromptTaskLifecycle::Blocked
+                    | PromptTaskLifecycle::Failed
+                    | PromptTaskLifecycle::DeliveryUncertain
+            );
+            assert_eq!(lifecycle.is_terminal(), expected, "{}", lifecycle.as_str());
+            assert_eq!(
+                TERMINAL_LIFECYCLE_STRINGS.contains(&lifecycle.as_str()),
+                expected,
+                "{}",
+                lifecycle.as_str()
+            );
+        }
+        let unique = TERMINAL_LIFECYCLE_STRINGS
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), TERMINAL_LIFECYCLE_STRINGS.len());
     }
 
     /// user orchestrator | Given one running task whose worker reported done

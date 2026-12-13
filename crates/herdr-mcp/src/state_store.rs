@@ -1205,6 +1205,53 @@ fn open_bridge_bound(dir: &Path, binding: BridgeStoreBinding) -> Result<StateSto
         .map_err(|error| format!("bridge_owner_takeover_refused:store_identity_mismatch:{error}"))
 }
 
+/// Query implementation shared by `StateStore::operation_ledgers_by_phase`
+/// and the single-snapshot scoped-ack read. Taking a `&Connection` lets the
+/// caller run this query inside a read transaction alongside other scoped
+/// reads (#1023 round-4).
+pub(crate) fn operation_ledgers_by_phase_conn(
+    conn: &Connection,
+    kind: &str,
+    phase: &str,
+) -> Result<Vec<OperationLedgerRecord>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT op_id, kind, idempotency_key, request_hash, phase, state,
+                    result_json, created_at, updated_at, expires_at
+             FROM operations
+             WHERE kind = ?1
+               AND phase = ?2
+               AND (expires_at IS NULL OR expires_at > ?3)
+             ORDER BY updated_at DESC, op_id DESC",
+        )
+        .map_err(|error| format!("cannot prepare operation ledger phase query: {error}"))?;
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    let rows = statement
+        .query_map(params![kind, phase, now_ms], |row| {
+            Ok(OperationLedgerRecord {
+                op_id: row.get(0)?,
+                kind: row.get(1)?,
+                idempotency_key: row.get(2)?,
+                request_hash: row.get(3)?,
+                phase: row.get(4)?,
+                state: row.get(5)?,
+                result_json: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+                expires_at: row.get(9)?,
+            })
+        })
+        .map_err(|error| format!("cannot query operation ledger phase list: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot decode operation ledger phase list: {error}"))
+}
+
 impl StateStore {
     /// Open (creating and migrating as needed) a database at `path`.
     ///
@@ -2968,43 +3015,7 @@ impl StateStore {
         kind: &str,
         phase: &str,
     ) -> Result<Vec<OperationLedgerRecord>, String> {
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT op_id, kind, idempotency_key, request_hash, phase, state,
-                        result_json, created_at, updated_at, expires_at
-                 FROM operations
-                 WHERE kind = ?1
-                   AND phase = ?2
-                   AND (expires_at IS NULL OR expires_at > ?3)
-                 ORDER BY updated_at DESC, op_id DESC",
-            )
-            .map_err(|error| format!("cannot prepare operation ledger phase query: {error}"))?;
-        let now_ms = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(i64::MAX);
-        let rows = statement
-            .query_map(params![kind, phase, now_ms], |row| {
-                Ok(OperationLedgerRecord {
-                    op_id: row.get(0)?,
-                    kind: row.get(1)?,
-                    idempotency_key: row.get(2)?,
-                    request_hash: row.get(3)?,
-                    phase: row.get(4)?,
-                    state: row.get(5)?,
-                    result_json: row.get(6)?,
-                    created_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                    expires_at: row.get(9)?,
-                })
-            })
-            .map_err(|error| format!("cannot query operation ledger phase list: {error}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("cannot decode operation ledger phase list: {error}"))
+        operation_ledgers_by_phase_conn(&self.conn, kind, phase)
     }
 
     pub fn append_continuity_turn(
