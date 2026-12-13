@@ -1289,15 +1289,63 @@ pub(crate) use unix::*;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
     use std::thread;
     use std::time::{Duration, Instant};
 
     const FIXTURE_TOKEN: &str = "isolated-pty-fixture-token";
+    static CLI_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Path of the real CLI binary these host-backed tests spawn.
+    ///
+    /// `cargo test --bin herdr-mcp` builds only the test harness, not the CLI
+    /// executable, so the conventional `target/debug/herdr-mcp` path may not
+    /// exist. Build on demand and take the path from cargo's artifact output
+    /// instead of guessing a target layout.
+    fn cli_binary() -> PathBuf {
+        let expected = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .join("debug/herdr-mcp");
+        if expected.is_file() {
+            return expected;
+        }
+        let _build_guard = CLI_BUILD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .args([
+                "build",
+                "-p",
+                "herdr-mcp",
+                "--bin",
+                "herdr-mcp",
+                "--message-format=json-render-diagnostics",
+            ])
+            .output()
+            .expect("build herdr-mcp CLI for PTY tests");
+        assert!(
+            output.status.success(),
+            "cargo build for the PTY test host failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for line in String::from_utf8_lossy(&output.stdout).lines().rev() {
+            let Ok(artifact) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if artifact["reason"] == "compiler-artifact"
+                && artifact["target"]["name"] == "herdr-mcp"
+                && artifact["profile"]["test"].as_bool() == Some(false)
+                && let Some(executable) = artifact["executable"].as_str()
+            {
+                return PathBuf::from(executable);
+            }
+        }
+        panic!("cargo build did not report a herdr-mcp CLI executable");
+    }
 
     struct Candidate {
         child: Child,
@@ -1306,10 +1354,7 @@ mod tests {
 
     impl Candidate {
         fn start(root: &Path) -> Self {
-            let binary = std::env::var_os("CARGO_TARGET_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-                .join("debug/herdr-mcp");
+            let binary = cli_binary();
             // The host binds port 0 itself and reports the bound port on
             // stdout. Probing a port first and passing the number would race
             // every other test binary on the machine for that port.
