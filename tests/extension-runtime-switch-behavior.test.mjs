@@ -7,6 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { chatGptConversationInfo } from "../extension/continuity-core.js";
 
 const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 
@@ -18,6 +19,14 @@ function slice(startMarker, endMarker, what) {
 }
 
 function harness() {
+  // recoverOpenChatGptBrowserRegistry derives its recovery scan from the provider
+  // registry, so the registry slice is part of the real path: without it the
+  // recovery call throws and the scan silently never runs.
+  const registrySource = slice(
+    "const UUID_RE =",
+    "\nconst RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS =",
+    "PROVIDER_REGISTRY",
+  );
   const registrationSource = slice(
     "async function recoverOpenChatGptBrowserRegistry()",
     "\n/** Post one finalized turn",
@@ -25,9 +34,10 @@ function harness() {
   );
   const streamSource = slice("function stopPushStream()", "\nasync function runPushStream(", "push stream lifecycle");
   const aliveSource = slice("async function ensureAlive(", "\n// ---- Install, browser startup", "ensureAlive");
-  const calls = { registers: 0, streams: 0 };
+  const calls = { registers: 0, streams: 0, tabQueries: 0 };
   const api = new Function(
     "calls",
+    "chatGptConversationInfo",
     `
     let browserEndpoint = null;
     let pushStream = null;
@@ -35,7 +45,10 @@ function harness() {
     const configReady = Promise.resolve();
     const STATE_FETCH_MS = 1000;
     const H2W_SCRIPT_VERSION = "test";
-    const chrome = { tabs: { query: async () => [] } };
+    const chrome = { tabs: { query: async () => { calls.tabQueries += 1; return []; } } };
+    // Only reached by Grok's parseConversation, which the recovery scan never
+    // calls; it stays a stub so this test keeps no opinion on URL parsing.
+    const providerProjectPageKey = () => null;
     const conversationInfoForTab = async () => null;
     const browserRegistryUrl = () => "http://local/extension/browser/registry";
     const getOrCreateBrowserProfileSeed = async () => "seed";
@@ -52,6 +65,7 @@ function harness() {
       const endpoint = { endpoint_ref: "bep_" + String(nextRef).padStart(64, "0"), consent_revision: 0 };
       return { ok: true, status: 200, json: async () => ({ ok: true, endpoint }) };
     };
+    ${registrySource}
     ${registrationSource}
     ${streamSource}
     ${aliveSource}
@@ -61,7 +75,7 @@ function harness() {
       get pushStream() { return pushStream; },
     };
     `,
-  )(calls);
+  )(calls, chatGptConversationInfo);
   return { api, calls };
 }
 
@@ -73,6 +87,7 @@ test("user extension re-registers after a runtime switch without a worker restar
   const { api, calls } = harness();
   await api.ensureAlive({}, { ok: true, boot_id: "boot-a" });
   assert.equal(calls.registers, 1, "initial registration on boot A");
+  assert.equal(calls.tabQueries, 1, "one registry recovery scan on boot A registration");
   api.pushStream.bootId = "boot-a"; // the hello on boot A
   const first = api.endpoint.endpoint_ref;
 
@@ -80,8 +95,10 @@ test("user extension re-registers after a runtime switch without a worker restar
   await flush();
   assert.equal(calls.registers - 1, 1, "expected exactly 1 endpoint.register after the boot_id change");
   assert.notEqual(api.endpoint.endpoint_ref, first);
+  assert.equal(calls.tabQueries, 2, "one registry recovery scan per registration, as on origin/main");
 
   await api.ensureAlive({}, { ok: true, boot_id: "boot-b" });
   await flush();
   assert.equal(calls.registers, 2, "same boot_id must not register again");
+  assert.equal(calls.tabQueries, 2, "no extra recovery scan without a new registration");
 });
