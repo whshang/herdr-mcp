@@ -14,10 +14,10 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "macos", test))]
 const HINT_SETUP: &str = "run `herdr-mcp permissions setup`";
@@ -226,7 +226,7 @@ enum ProbePhase {
 /// Every claim takes a fresh generation, so a late worker can never release a
 /// newer owner's reservation.
 #[cfg(any(target_os = "macos", test))]
-struct ProbeSlot {
+pub(crate) struct ProbeSlot {
     phase: std::sync::Mutex<ProbePhase>,
     /// Signalled whenever the owning worker releases or parks the slot.
     released: std::sync::Condvar,
@@ -235,11 +235,37 @@ struct ProbeSlot {
 
 #[cfg(any(target_os = "macos", test))]
 impl ProbeSlot {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             phase: std::sync::Mutex::new(ProbePhase::Idle),
             released: std::sync::Condvar::new(),
             next_generation: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_parked(&self) -> bool {
+        matches!(*self.lock(), ProbePhase::Parked(_))
+    }
+
+    /// Block until the slot returns to [`ProbePhase::Idle`], failing the test
+    /// loudly instead of hanging CI when the owner never comes back.
+    #[cfg(test)]
+    pub(crate) fn wait_until_idle(&self) {
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + IDLE_TIMEOUT;
+        let mut phase = self.lock();
+        while *phase != ProbePhase::Idle {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "probe slot never returned to Idle within {IDLE_TIMEOUT:?} (still {phase:?})"
+            );
+            phase = self
+                .released
+                .wait_timeout(phase, remaining)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
         }
     }
 
@@ -375,7 +401,16 @@ pub(crate) fn test_reset_real_path_probes() {
     REAL_PATH_PROBES.with(|count| count.set(0));
 }
 
-/// Run `probe` on a worker thread and give up after `budget`.
+/// Outcome of running an exclusive bounded probe inside a [`ProbeSlot`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+pub(crate) enum ExclusiveProbeResult<T> {
+    Completed(T),
+    TimedOut,
+    SpawnFailed(std::io::Error),
+}
+
+/// Run `probe` on a named worker thread and give up after `budget`.
 ///
 /// `slot` is the single-worker reservation. A caller waits for a healthy
 /// in-flight probe, refuses at once while a worker is parked in a consent-gated
@@ -388,40 +423,74 @@ pub(crate) fn test_reset_real_path_probes() {
 /// `budget` covers both waiting for the running probe and the probe itself, so no
 /// caller is ever blocked longer than it asked for.
 #[cfg(any(target_os = "macos", test))]
+fn run_exclusive_probe_bounded_with_spawner<T: Send + 'static>(
+    slot: &'static ProbeSlot,
+    thread_name: &str,
+    budget: std::time::Duration,
+    probe: impl FnOnce() -> T + Send + 'static,
+    spawn: impl FnOnce(
+        &str,
+        Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> ExclusiveProbeResult<T> {
+    let deadline = std::time::Instant::now() + budget;
+    let generation = match claim_probe_slot_within_budget(slot, deadline) {
+        ProbeClaim::Claimed(generation) => generation,
+        ProbeClaim::Parked | ProbeClaim::BudgetSpent => return ExclusiveProbeResult::TimedOut,
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let owner = ProbeSlotOwner { slot, generation };
+    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        // Held across `probe`, so a panicking probe still releases the slot
+        // instead of stranding it for the life of the process.
+        let _owner = owner;
+        let value = probe();
+        drop(_owner);
+        let _ = sender.send(value);
+    });
+    if let Err(error) = spawn(thread_name, task) {
+        slot.release(generation);
+        return ExclusiveProbeResult::SpawnFailed(error);
+    }
+    match receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(value) => ExclusiveProbeResult::Completed(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // The syscall has now outlived this caller's budget, so later
+            // callers answer at once while the slot stays held until the worker
+            // really returns.
+            slot.park(generation);
+            ExclusiveProbeResult::TimedOut
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ExclusiveProbeResult::TimedOut,
+    }
+}
+
+/// Run `probe` on a named worker thread inside `slot`, giving up after `budget`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_exclusive_probe_bounded_named<T: Send + 'static>(
+    slot: &'static ProbeSlot,
+    thread_name: &str,
+    budget: std::time::Duration,
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> ExclusiveProbeResult<T> {
+    run_exclusive_probe_bounded_with_spawner(slot, thread_name, budget, probe, |name, task| {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(task)
+    })
+}
+
+/// Run `probe` on the default probe worker thread name and map spawn failures
+/// to `None` for path-resolution callers.
+#[cfg(any(target_os = "macos", test))]
 fn run_exclusive_probe_bounded<T: Send + 'static>(
     slot: &'static ProbeSlot,
     budget: std::time::Duration,
     probe: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let deadline = std::time::Instant::now() + budget;
-    let generation = match claim_probe_slot_within_budget(slot, deadline) {
-        ProbeClaim::Claimed(generation) => generation,
-        ProbeClaim::Parked | ProbeClaim::BudgetSpent => return None,
-    };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let owner = ProbeSlotOwner { slot, generation };
-    let spawned = std::thread::Builder::new()
-        .name("herdr-tcc-probe".to_owned())
-        .spawn(move || {
-            // Held across `probe`, so a panicking probe still releases the slot
-            // instead of stranding it for the life of the process.
-            let value = probe();
-            drop(owner);
-            let _ = sender.send(value);
-        });
-    if spawned.is_err() {
-        slot.release(generation);
-        return None;
-    }
-    match receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            // The syscall has now outlived this caller's budget, so later
-            // callers answer at once while the slot stays held until the worker
-            // really returns.
-            slot.park(generation);
-            None
-        }
+    match run_exclusive_probe_bounded_named(slot, "herdr-tcc-probe", budget, probe) {
+        ExclusiveProbeResult::Completed(value) => Some(value),
+        ExclusiveProbeResult::TimedOut | ExclusiveProbeResult::SpawnFailed(_) => None,
     }
 }
 
@@ -2067,7 +2136,9 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let parked =
             run_exclusive_probe_bounded(&SLOT, std::time::Duration::from_millis(20), move || {
-                let _ = released.recv();
+                released
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("the test must release the parked probe worker");
                 1_u8
             });
         assert_eq!(parked, None, "the first call times out");
@@ -2115,7 +2186,9 @@ mod tests {
         });
         // The first caller claims the slot before spawning, so the slot is
         // `Running` by the time the probe body signals.
-        started_rx.recv().unwrap();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the first probe must start");
         let waited = std::time::Instant::now();
         let second =
             run_exclusive_probe_bounded(&SLOT, std::time::Duration::from_millis(500), || 2_u8);
@@ -2421,5 +2494,35 @@ mod tests {
         );
         assert_eq!(fs::read(&target).unwrap(), b"existing-stable-broker");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Given a bounded probe slot whose worker thread fails to spawn
+    /// When `run_exclusive_probe_bounded_with_spawner` handles the spawn error
+    /// Then it releases the slot back to `Idle`, reports `SpawnFailed`, and allows subsequent probes.
+    #[test]
+    fn user_exclusive_probe_spawn_failure_releases_slot_and_reports_spawn_error() {
+        static SLOT: ProbeSlot = ProbeSlot::new();
+        let res = run_exclusive_probe_bounded_with_spawner(
+            &SLOT,
+            "herdr-tcc-probe-test",
+            Duration::from_secs(2),
+            || 7_u8,
+            |_, _| Err(std::io::Error::from(ErrorKind::WouldBlock)),
+        );
+        assert!(matches!(
+            res,
+            ExclusiveProbeResult::SpawnFailed(error) if error.kind() == ErrorKind::WouldBlock
+        ));
+        assert!(!SLOT.is_parked());
+        assert!(*SLOT.lock() == ProbePhase::Idle);
+
+        let next = run_exclusive_probe_bounded_named(
+            &SLOT,
+            "herdr-tcc-probe-test",
+            Duration::from_secs(2),
+            || 42_u8,
+        );
+        assert!(matches!(next, ExclusiveProbeResult::Completed(42)));
+        SLOT.wait_until_idle();
     }
 }

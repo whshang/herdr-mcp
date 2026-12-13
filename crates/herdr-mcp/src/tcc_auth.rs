@@ -1699,6 +1699,58 @@ struct HostTccInner {
     last_probe_ms: Option<u64>,
     had_granted: bool,
     pending_grant: bool,
+    probe_epoch: u64,
+    generation: u64,
+}
+
+impl HostTccInner {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_probe_ms = None;
+    }
+
+    fn can_coalesce(&self, seen_epoch: u64, now: u64, ttl_ms: u64) -> bool {
+        // Only a real probe in the current generation can set last_probe_ms.
+        self.probe_epoch != seen_epoch
+            && self
+                .last_probe_ms
+                .is_some_and(|t| now.saturating_sub(t) < ttl_ms)
+            && (self.snapshot.authorization_state != TccAuthorizationState::Granted
+                || self.snapshot.ready)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+static HOST_FDA_PROBE_SLOT: macos_permissions::ProbeSlot = macos_permissions::ProbeSlot::new();
+
+#[cfg(any(target_os = "macos", test))]
+const HOST_FDA_PROBE_THREAD_NAME: &str = "herdr-host-tcc-probe";
+
+#[cfg(any(target_os = "macos", test))]
+fn map_fda_probe_result(
+    result: macos_permissions::ExclusiveProbeResult<BoundedProbeOutcome>,
+) -> BoundedProbeOutcome {
+    match result {
+        macos_permissions::ExclusiveProbeResult::Completed(outcome) => outcome,
+        macos_permissions::ExclusiveProbeResult::TimedOut => BoundedProbeOutcome::TimedOut,
+        macos_permissions::ExclusiveProbeResult::SpawnFailed(error) => {
+            BoundedProbeOutcome::Unknown(format!("probe_spawn_failed: {error}"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_host_fda_probe_in_slot(
+    slot: &'static macos_permissions::ProbeSlot,
+    budget: std::time::Duration,
+    probe: impl FnOnce() -> BoundedProbeOutcome + Send + 'static,
+) -> BoundedProbeOutcome {
+    map_fda_probe_result(macos_permissions::run_exclusive_probe_bounded_named(
+        slot,
+        HOST_FDA_PROBE_THREAD_NAME,
+        budget,
+        probe,
+    ))
 }
 
 /// Host-owned TCC state machine and bounded FDA probe controller.
@@ -1723,6 +1775,12 @@ pub(crate) struct HostTccController {
     ttl_ms: u64,
     probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
     now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[cfg(any(target_os = "macos", test))]
+    probe_slot: &'static macos_permissions::ProbeSlot,
+    #[cfg(test)]
+    probe_budget_override: Option<Arc<dyn Fn() -> std::time::Duration + Send + Sync>>,
+    #[cfg(test)]
+    before_probe_lock: Option<Arc<dyn Fn() + Send + Sync>>,
     probe_lock: Mutex<()>,
     state: Mutex<HostTccInner>,
 }
@@ -1777,10 +1835,15 @@ impl HostTccController {
         let probe_fn: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync> = Arc::new(move || {
             #[cfg(target_os = "macos")]
             {
+                // Same order as the pre-single-slot probe: an unusable HOME is reported
+                // before the dry-run switch, so dry-run mode never masks it.
                 let Some(home) = probe_home.as_deref() else {
                     return BoundedProbeOutcome::Unknown("home_unavailable".to_owned());
                 };
-                run_host_fda_probe_macos(home)
+                if std::env::var_os("HERDR_MCP_PERMISSIONS_DRY_RUN").is_some() {
+                    return BoundedProbeOutcome::Unknown("permissions_dry_run".to_owned());
+                }
+                probe_fda_directories_sync(home)
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1874,14 +1937,72 @@ impl HostTccController {
             ttl_ms,
             probe_fn,
             now_fn,
+            #[cfg(any(target_os = "macos", test))]
+            probe_slot: &HOST_FDA_PROBE_SLOT,
+            #[cfg(test)]
+            probe_budget_override: None,
+            #[cfg(test)]
+            before_probe_lock: None,
             probe_lock: Mutex::new(()),
             state: Mutex::new(HostTccInner {
                 snapshot: initial_snapshot,
                 last_probe_ms: None,
                 had_granted: false,
                 pending_grant: false,
+                probe_epoch: 0,
+                generation: 0,
             }),
         }
+    }
+
+    #[cfg(test)]
+    fn with_probe_slot(mut self, slot: &'static macos_permissions::ProbeSlot) -> Self {
+        self.probe_slot = slot;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_probe_budget(
+        mut self,
+        budget_fn: Arc<dyn Fn() -> std::time::Duration + Send + Sync>,
+    ) -> Self {
+        self.probe_budget_override = Some(budget_fn);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_before_probe_lock(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_probe_lock = Some(hook);
+        self
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn probe_budget(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(budget_fn) = self.probe_budget_override.as_ref() {
+            return budget_fn();
+        }
+        macos_permissions::PROBE_TIMEOUT
+    }
+
+    fn run_bounded_probe(&self) -> BoundedProbeOutcome {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let probe_fn = self.probe_fn.clone();
+            run_host_fda_probe_in_slot(self.probe_slot, self.probe_budget(), move || probe_fn())
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            (self.probe_fn)()
+        }
+    }
+
+    fn is_fresh_granted(inner: &HostTccInner, now: u64, ttl_ms: u64) -> bool {
+        inner.snapshot.authorization_state == TccAuthorizationState::Granted
+            && inner.snapshot.ready
+            && inner
+                .last_probe_ms
+                .is_some_and(|t| now.saturating_sub(t) < ttl_ms)
     }
 
     fn current_identity(&self) -> Option<&RuntimeCodeIdentity> {
@@ -1942,11 +2063,7 @@ impl HostTccController {
         }
         let now = (self.now_fn)();
         let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        guard.snapshot.authorization_state == TccAuthorizationState::Granted
-            && guard.snapshot.ready
-            && guard
-                .last_probe_ms
-                .is_some_and(|t| now.saturating_sub(t) < self.ttl_ms)
+        Self::is_fresh_granted(&guard, now, self.ttl_ms)
     }
 
     /// Mark an interactive `permissions grant` as pending verification.
@@ -1965,10 +2082,10 @@ impl HostTccController {
         {
             let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
             guard.pending_grant = true;
-            guard.last_probe_ms = None;
+            guard.invalidate();
             guard.snapshot = snapshot.clone();
+            self.persist_best_effort(&snapshot, now);
         }
-        self.persist_best_effort(&snapshot, now);
         snapshot
     }
 
@@ -1978,18 +2095,39 @@ impl HostTccController {
             .probe_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        self.verify_now_locked()
+    }
+
+    fn publish_identity_change(
+        &self,
+        generation: u64,
+        snapshot: RuntimeTccAuthSnapshot,
+        now: u64,
+    ) -> RuntimeTccAuthSnapshot {
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.generation != generation {
+            return guard.snapshot.clone();
+        }
+        guard.invalidate();
+        guard.had_granted = false;
+        guard.pending_grant = false;
+        guard.snapshot = snapshot.clone();
+        self.persist_best_effort(&snapshot, now);
+        snapshot
+    }
+
+    fn verify_now_locked(&self) -> RuntimeTccAuthSnapshot {
         if !self.is_macos {
             return self.snapshot();
         }
+        let (generation, mut had_granted, mut pending_grant) = {
+            let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            (guard.generation, guard.had_granted, guard.pending_grant)
+        };
         let now = (self.now_fn)();
         let persisted = read_persisted_runtime_tcc_auth(&self.config_dir)
             .ok()
             .flatten();
-
-        let (mut had_granted, mut pending_grant) = {
-            let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            (guard.had_granted, guard.pending_grant)
-        };
 
         let mut persisted_lost = false;
         if let (Some(record), Some(current)) = (persisted.as_ref(), self.current_identity()) {
@@ -2014,14 +2152,7 @@ impl HostTccController {
                             Some("foreign_signer_destroyed_grant".to_owned()),
                             Some(TCC_READD_NEXT_STEP.to_owned()),
                         );
-                        self.persist_best_effort(&snapshot, now);
-                        let mut guard =
-                            self.state.lock().unwrap_or_else(|error| error.into_inner());
-                        guard.had_granted = false;
-                        guard.pending_grant = false;
-                        guard.last_probe_ms = Some(now);
-                        guard.snapshot = snapshot.clone();
-                        return snapshot;
+                        return self.publish_identity_change(generation, snapshot, now);
                     }
                     let reason = identity_change_reason(
                         Some(&record.code_identity),
@@ -2035,13 +2166,7 @@ impl HostTccController {
                         Some(reason),
                         Some(TCC_GRANT_NEXT_STEP.to_owned()),
                     );
-                    self.persist_best_effort(&snapshot, now);
-                    let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                    guard.had_granted = false;
-                    guard.pending_grant = false;
-                    guard.last_probe_ms = Some(now);
-                    guard.snapshot = snapshot.clone();
-                    return snapshot;
+                    return self.publish_identity_change(generation, snapshot, now);
                 }
                 IdentityTransition::Preserved => {
                     if record.authorization_state == TccAuthorizationState::Granted {
@@ -2059,24 +2184,28 @@ impl HostTccController {
             }
         }
 
-        let outcome = (self.probe_fn)();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.generation != generation {
+                return guard.snapshot.clone();
+            }
+            // Count starts, so a caller arriving mid-probe cannot reuse its result.
+            guard.probe_epoch = guard.probe_epoch.wrapping_add(1);
+        }
+        let outcome = self.run_bounded_probe();
         let now = (self.now_fn)();
         let (snapshot, new_had_granted, new_pending) = match outcome {
-            BoundedProbeOutcome::Granted => {
-                #[cfg(any(target_os = "macos", test))]
-                let _ = macos_permissions::clear_authorization_required(&self.config_dir);
-                (
-                    self.make_snapshot(
-                        TccAuthorizationState::Granted,
-                        "host_verified".to_owned(),
-                        Some(now),
-                        None,
-                        None,
-                    ),
-                    true,
-                    false,
-                )
-            }
+            BoundedProbeOutcome::Granted => (
+                self.make_snapshot(
+                    TccAuthorizationState::Granted,
+                    "host_verified".to_owned(),
+                    Some(now),
+                    None,
+                    None,
+                ),
+                true,
+                false,
+            ),
             BoundedProbeOutcome::Denied => {
                 if pending_grant {
                     (
@@ -2188,8 +2317,16 @@ impl HostTccController {
             ),
         };
 
-        self.persist_best_effort(&snapshot, now);
+        // Serialize receipt writes and marker cleanup with invalidation.
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.generation != generation {
+            return guard.snapshot.clone();
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if snapshot.authorization_state == TccAuthorizationState::Granted {
+            let _ = macos_permissions::clear_authorization_required(&self.config_dir);
+        }
+        self.persist_best_effort(&snapshot, now);
         guard.had_granted = new_had_granted;
         guard.pending_grant = new_pending;
         guard.last_probe_ms = Some(now);
@@ -2203,21 +2340,35 @@ impl HostTccController {
             return self.snapshot();
         }
         let now = (self.now_fn)();
-        {
+        let seen_epoch = {
             let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if guard.snapshot.authorization_state == TccAuthorizationState::AuthorizationLost {
                 return guard.snapshot.clone();
             }
-            if guard.snapshot.authorization_state == TccAuthorizationState::Granted
-                && guard.snapshot.ready
-                && guard
-                    .last_probe_ms
-                    .is_some_and(|t| now.saturating_sub(t) < self.ttl_ms)
-            {
+            if Self::is_fresh_granted(&guard, now, self.ttl_ms) {
+                return guard.snapshot.clone();
+            }
+            guard.probe_epoch
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.before_probe_lock.as_ref() {
+            hook();
+        }
+        let _probe_guard = self
+            .probe_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        {
+            let now = (self.now_fn)();
+            let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.snapshot.authorization_state == TccAuthorizationState::AuthorizationLost {
+                return guard.snapshot.clone();
+            }
+            if guard.can_coalesce(seen_epoch, now, self.ttl_ms) {
                 return guard.snapshot.clone();
             }
         }
-        self.verify_now()
+        self.verify_now_locked()
     }
 
     fn persist_best_effort(&self, snapshot: &RuntimeTccAuthSnapshot, now_ms: u64) {
@@ -2233,28 +2384,6 @@ impl HostTccController {
             reason: snapshot.reason.clone(),
         };
         let _ = persist_runtime_tcc_auth(&self.config_dir, &record);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn run_host_fda_probe_macos(home: &Path) -> BoundedProbeOutcome {
-    if std::env::var_os("HERDR_MCP_PERMISSIONS_DRY_RUN").is_some() {
-        return BoundedProbeOutcome::Unknown("permissions_dry_run".to_owned());
-    }
-    let home = home.to_path_buf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawn = std::thread::Builder::new()
-        .name("herdr-host-tcc-probe".to_owned())
-        .spawn(move || {
-            let outcome = probe_fda_directories_sync(&home);
-            let _ = tx.send(outcome);
-        });
-    if let Err(error) = spawn {
-        return BoundedProbeOutcome::Unknown(format!("probe_spawn_failed: {error}"));
-    }
-    match rx.recv_timeout(CODESIGN_PROBE_TIMEOUT) {
-        Ok(outcome) => outcome,
-        Err(_) => BoundedProbeOutcome::TimedOut,
     }
 }
 
@@ -3263,6 +3392,92 @@ mod tests {
         }
     }
 
+    /// How long a concurrency test may wait for its own threads.
+    const TEST_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Meeting gate for the concurrency tests: `parties` participants block in
+    /// [`Self::wait`] until the test releases them.
+    ///
+    /// A `std::sync::Barrier` cannot time out, so one participant that never
+    /// arrives (or a test that fails before arming it) parks every sibling and
+    /// hangs CI. Both directions here are bounded and fail loudly instead.
+    struct TestGate {
+        inner: std::sync::Mutex<TestGateInner>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct TestGateInner {
+        arrived: usize,
+        parties: usize,
+        released: bool,
+    }
+
+    impl TestGate {
+        fn new(parties: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: std::sync::Mutex::new(TestGateInner {
+                    arrived: 0,
+                    parties,
+                    released: false,
+                }),
+                changed: std::sync::Condvar::new(),
+            })
+        }
+
+        /// Block this participant until the test releases the gate.
+        fn wait(&self) {
+            let deadline = std::time::Instant::now() + TEST_GATE_TIMEOUT;
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            inner.arrived += 1;
+            self.changed.notify_all();
+            while !inner.released {
+                inner = Self::wait_until(&self.changed, inner, deadline, || {
+                    "test gate was never released".to_owned()
+                });
+            }
+        }
+
+        /// Wait (bounded) for every participant to arrive, without releasing.
+        fn await_arrivals(&self) {
+            let deadline = std::time::Instant::now() + TEST_GATE_TIMEOUT;
+            let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            while inner.arrived < inner.parties {
+                let (arrived, parties) = (inner.arrived, inner.parties);
+                inner = Self::wait_until(&self.changed, inner, deadline, || {
+                    format!("only {arrived} of {parties} participants arrived")
+                });
+            }
+        }
+
+        /// Release every parked participant.
+        fn release(&self) {
+            self.inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .released = true;
+            self.changed.notify_all();
+        }
+
+        fn wait_until<'a>(
+            changed: &std::sync::Condvar,
+            inner: std::sync::MutexGuard<'a, TestGateInner>,
+            deadline: std::time::Instant,
+            describe: impl FnOnce() -> String,
+        ) -> std::sync::MutexGuard<'a, TestGateInner> {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "{} within {TEST_GATE_TIMEOUT:?}",
+                describe()
+            );
+            changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|error| error.into_inner())
+                .0
+        }
+    }
+
     /// Main path (injected host probe + fake clock, zero real TCC changes):
     /// 1. LaunchServices bundle validation rejects `/tmp` and accepts `~/Applications/Herdr MCP.app`.
     /// 2. Host starts unauthorized -> `/health`, `single_host`, and status project `ready=false`,
@@ -4118,6 +4333,576 @@ mod tests {
         );
         assert!(!config_dir.join("child-process-registry.json").exists());
         assert!(!config_dir.join("child-process-registry.lock").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    type GateSlot = Arc<Mutex<Option<Arc<TestGate>>>>;
+
+    fn concurrent_controller(
+        root: &Path,
+        identity: Option<RuntimeCodeIdentity>,
+        probe: Arc<dyn Fn() -> BoundedProbeOutcome + Send + Sync>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        gates: &GateSlot,
+    ) -> HostTccController {
+        let gates = gates.clone();
+        HostTccController::with_injected(
+            true,
+            root.join("config"),
+            None,
+            Some(managed_host_bundle_path(root)),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9201,
+            "tcc-concurrent".to_owned(),
+            identity,
+            HOST_TCC_PROBE_TTL_MS,
+            probe,
+            clock,
+        )
+        .with_before_probe_lock(Arc::new(move || {
+            let gate = gates.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+        }))
+    }
+
+    type Verification = std::thread::JoinHandle<RuntimeTccAuthSnapshot>;
+
+    fn finish(handle: Verification) -> RuntimeTccAuthSnapshot {
+        let deadline = std::time::Instant::now() + TEST_GATE_TIMEOUT;
+        while !handle.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "verification stalled");
+            std::thread::yield_now();
+        }
+        handle.join().unwrap()
+    }
+
+    fn park_callers(
+        controller: &Arc<HostTccController>,
+        gates: &GateSlot,
+        count: usize,
+    ) -> (Arc<TestGate>, Vec<Verification>) {
+        let gate = TestGate::new(count);
+        *gates.lock().unwrap() = Some(gate.clone());
+        let handles = (0..count)
+            .map(|_| {
+                let controller = controller.clone();
+                std::thread::spawn(move || controller.verify_for_protected_exec())
+            })
+            .collect();
+        gate.await_arrivals();
+        *gates.lock().unwrap() = None;
+        (gate, handles)
+    }
+
+    #[test]
+    fn user_waiter_rechecks_grant_invalidated_before_publication() {
+        let root = unique_temp_dir("stale-grant");
+        fs::create_dir_all(root.join("config")).unwrap();
+        let gates = GateSlot::default();
+        let publication = TestGate::new(1);
+        let calls = Arc::new(AtomicU64::new(0));
+        let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let controller = Arc::new(concurrent_controller(
+            &root,
+            Some(fake_adhoc_identity(
+                "1111111111111111111111111111111111111111",
+            )),
+            {
+                let calls = calls.clone();
+                let granted = granted.clone();
+                Arc::new(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if granted.load(Ordering::SeqCst) {
+                        BoundedProbeOutcome::Granted
+                    } else {
+                        BoundedProbeOutcome::Denied
+                    }
+                })
+            },
+            {
+                let publication = publication.clone();
+                let ticks = AtomicU64::new(0);
+                Arc::new(move || {
+                    // The second clock read follows the completed FDA probe.
+                    if ticks.fetch_add(1, Ordering::SeqCst) == 1 {
+                        publication.wait();
+                    }
+                    1_700_000_000_000
+                })
+            },
+            &gates,
+        ));
+        let forced = {
+            let controller = controller.clone();
+            std::thread::spawn(move || controller.verify_now())
+        };
+        publication.await_arrivals();
+        controller.mark_pending_verification();
+        granted.store(false, Ordering::SeqCst);
+        let (gate, mut waiters) = park_callers(&controller, &gates, 1);
+        publication.release();
+        let stale = finish(forced);
+        let receipt = read_persisted_runtime_tcc_auth(&root.join("config"))
+            .unwrap()
+            .unwrap();
+        gate.release();
+        let result = finish(waiters.pop().unwrap());
+        fs::remove_dir_all(root).unwrap();
+        assert!(!result.ready);
+        assert_eq!(result.probe, "denied");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(stale.probe, "pending_verification");
+        assert_eq!(receipt.probe, "pending_verification");
+    }
+
+    #[test]
+    fn user_waiter_rechecks_changed_identity_and_expired_denial() {
+        let root = unique_temp_dir("changed-identity");
+        fs::create_dir_all(root.join("config")).unwrap();
+        let gates = GateSlot::default();
+        let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let calls = Arc::new(AtomicU64::new(0));
+        let make = |hash| {
+            let now = now.clone();
+            let calls = calls.clone();
+            Arc::new(concurrent_controller(
+                &root,
+                Some(fake_adhoc_identity(hash)),
+                Arc::new(move || {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                        BoundedProbeOutcome::Denied
+                    } else {
+                        BoundedProbeOutcome::Granted
+                    }
+                }),
+                Arc::new(move || now.load(Ordering::SeqCst)),
+                &gates,
+            ))
+        };
+        assert!(
+            make("1111111111111111111111111111111111111111")
+                .verify_now()
+                .ready
+        );
+        let controller = make("2222222222222222222222222222222222222222");
+        for expected in ["identity_changed", "denied"] {
+            let (gate, mut waiters) = park_callers(&controller, &gates, 1);
+            assert_eq!(controller.verify_now().probe, expected);
+            if expected == "denied" {
+                now.fetch_add(HOST_TCC_PROBE_TTL_MS, Ordering::SeqCst);
+            }
+            gate.release();
+            assert_eq!(finish(waiters.pop().unwrap()).probe, "host_verified");
+            now.fetch_add(HOST_TCC_PROBE_TTL_MS, Ordering::SeqCst);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Given a `HostTccController` wired to the production `HOST_FDA_PROBE_SLOT`
+    /// When multiple threads concurrently call `verify_for_protected_exec` after TTL expiry or denial
+    /// Then expired renewals coalesce inside the bounded worker thread, `Denied` is not negatively cached, `AuthorizationLost` short-circuits with zero probes, and spawn failure stays `Unknown`.
+    #[test]
+    fn user_concurrent_expired_tcc_renewals_coalesce_in_production_fda_slot() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = unique_temp_dir("herdr-tcc1-coalesce");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_outcome = Arc::new(Mutex::new(BoundedProbeOutcome::Granted));
+        let thread_names = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let barrier_slot = GateSlot::default();
+
+        let id_a = fake_local_self_signed_identity(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "1111111111111111111111111111111111111111",
+        );
+        let id_b = fake_local_self_signed_identity(
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "2222222222222222222222222222222222222222",
+        );
+
+        let controller = Arc::new(concurrent_controller(
+            &root,
+            Some(id_a.clone()),
+            {
+                let probe_calls = probe_calls.clone();
+                let probe_outcome = probe_outcome.clone();
+                let thread_names = thread_names.clone();
+                Arc::new(move || {
+                    probe_calls.fetch_add(1, Ordering::SeqCst);
+                    thread_names
+                        .lock()
+                        .unwrap()
+                        .push(std::thread::current().name().map(str::to_owned));
+                    probe_outcome.lock().unwrap().clone()
+                })
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::SeqCst))
+            },
+            &barrier_slot,
+        ));
+
+        assert!(
+            std::ptr::eq(controller.probe_slot, &HOST_FDA_PROBE_SLOT),
+            "injected controller must default to the production HOST_FDA_PROBE_SLOT"
+        );
+
+        let initial = controller.verify_now();
+        assert_eq!(initial.authorization_state, TccAuthorizationState::Granted);
+        assert!(initial.ready);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        // Advance virtual clock past TTL and coalesce 8 concurrent renewals into 1 probe.
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 10, Ordering::SeqCst);
+        let (renewals, handles) = park_callers(&controller, &barrier_slot, 8);
+        renewals.release();
+        for handle in handles {
+            let snap = finish(handle);
+            assert_eq!(snap.authorization_state, TccAuthorizationState::Granted);
+            assert!(snap.ready);
+        }
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+
+        // In-TTL call reuses cache; forced verify_now() always probes.
+        let cached = controller.verify_for_protected_exec();
+        assert!(cached.ready);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+        let forced = controller.verify_now();
+        assert!(forced.ready);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+
+        // Advance past TTL, flip to Denied, coalesce 4 concurrent callers into 1 probe.
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 10, Ordering::SeqCst);
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Denied;
+        let (denied, denied_handles) = park_callers(&controller, &barrier_slot, 4);
+        denied.release();
+        for handle in denied_handles {
+            let snap = finish(handle);
+            assert_eq!(snap.authorization_state, TccAuthorizationState::Required);
+            assert!(!snap.ready);
+        }
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 4);
+
+        // Flip back to Granted: immediate retry succeeds (no negative cache).
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Granted;
+        let recovered = controller.verify_for_protected_exec();
+        assert_eq!(
+            recovered.authorization_state,
+            TccAuthorizationState::Granted
+        );
+        assert!(recovered.ready);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 5);
+
+        let recorded_names = thread_names.lock().unwrap().clone();
+        assert_eq!(recorded_names.len(), 5);
+        assert!(
+            recorded_names
+                .iter()
+                .all(|name| name.as_deref() == Some(HOST_FDA_PROBE_THREAD_NAME)),
+            "all probes must run inside the bounded FDA slot worker thread: {recorded_names:?}"
+        );
+
+        // AuthorizationLost short-circuits verify_for_protected_exec without probing.
+        let lost_probe_calls = Arc::new(AtomicUsize::new(0));
+        let lost_controller = HostTccController::with_injected(
+            true,
+            config_dir.clone(),
+            None,
+            Some(managed_host_bundle_path(&root)),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9202,
+            "tcc1-lost-9202".to_owned(),
+            Some(id_b),
+            HOST_TCC_PROBE_TTL_MS,
+            {
+                let lost_probe_calls = lost_probe_calls.clone();
+                Arc::new(move || {
+                    lost_probe_calls.fetch_add(1, Ordering::SeqCst);
+                    BoundedProbeOutcome::Granted
+                })
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::SeqCst))
+            },
+        );
+        let lost_snap = lost_controller.verify_now();
+        assert_eq!(
+            lost_snap.authorization_state,
+            TccAuthorizationState::AuthorizationLost
+        );
+        assert_eq!(lost_probe_calls.load(Ordering::SeqCst), 0);
+        let still_lost = lost_controller.verify_for_protected_exec();
+        assert_eq!(
+            still_lost.authorization_state,
+            TccAuthorizationState::AuthorizationLost
+        );
+        assert!(!still_lost.ready);
+        assert_eq!(lost_probe_calls.load(Ordering::SeqCst), 0);
+
+        // Spawn failure mapping produces Unknown("probe_spawn_failed: ...") and never caches ready.
+        let spawn_err = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let mapped_spawn_err = map_fda_probe_result(
+            macos_permissions::ExclusiveProbeResult::SpawnFailed(spawn_err),
+        );
+        assert!(matches!(
+            mapped_spawn_err,
+            BoundedProbeOutcome::Unknown(ref detail) if detail.starts_with("probe_spawn_failed: ")
+        ));
+        let startup_fail_dir = root.join("startup-fail");
+        fs::create_dir_all(&startup_fail_dir).unwrap();
+        let startup_fail_controller = HostTccController::with_injected(
+            true,
+            startup_fail_dir,
+            None,
+            Some(managed_host_bundle_path(&root)),
+            crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
+            9203,
+            "tcc1-spawn-fail-9203".to_owned(),
+            Some(id_a),
+            HOST_TCC_PROBE_TTL_MS,
+            Arc::new(move || mapped_spawn_err.clone()),
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::SeqCst))
+            },
+        );
+        let startup_snap = startup_fail_controller.verify_now();
+        assert_eq!(
+            startup_snap.authorization_state,
+            TccAuthorizationState::Unknown
+        );
+        assert!(!startup_snap.ready);
+        assert!(
+            startup_snap
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("probe_spawn_failed: "))
+        );
+        assert!(!startup_fail_controller.is_ready_cached());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Given a caller that read `probe_epoch` before a forced verification returned `Denied`
+    /// When `mark_pending_verification` records an unprobed marker and FDA is restored before that caller resumes
+    /// Then it still runs its own probe and reports `Granted` instead of reusing the marker.
+    #[test]
+    fn user_waiting_caller_probes_instead_of_reusing_pending_verification_marker() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = unique_temp_dir("herdr-tcc1-pending-marker");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_outcome = Arc::new(Mutex::new(BoundedProbeOutcome::Granted));
+        let gate_slot = GateSlot::default();
+
+        let controller = Arc::new(concurrent_controller(
+            &root,
+            Some(fake_local_self_signed_identity(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "1111111111111111111111111111111111111111",
+            )),
+            {
+                let probe_calls = probe_calls.clone();
+                let probe_outcome = probe_outcome.clone();
+                Arc::new(move || {
+                    probe_calls.fetch_add(1, Ordering::SeqCst);
+                    probe_outcome.lock().unwrap().clone()
+                })
+            },
+            {
+                let now_ms = now_ms.clone();
+                Arc::new(move || now_ms.load(Ordering::SeqCst))
+            },
+            &gate_slot,
+        ));
+
+        // An existing grant that later expires, so the waiting caller cannot reuse it.
+        let granted = controller.verify_now();
+        assert_eq!(granted.authorization_state, TccAuthorizationState::Granted);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        now_ms.fetch_add(HOST_TCC_PROBE_TTL_MS + 10, Ordering::SeqCst);
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Denied;
+
+        // 1. The caller reads `probe_epoch`, then parks before taking `probe_lock`.
+        let (waiter_gate, mut waiters) = park_callers(&controller, &gate_slot, 1);
+
+        // 2. A forced verification really probes, returns `Denied`, and advances the epoch.
+        let denied = controller.verify_now();
+        assert_eq!(denied.authorization_state, TccAuthorizationState::Required);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+
+        // 3. `permissions grant` records a pending marker: no probe, and `last_probe_ms` is cleared.
+        let pending = controller.mark_pending_verification();
+        assert_eq!(
+            pending.authorization_state,
+            TccAuthorizationState::PendingVerification
+        );
+
+        // 4. FDA is restored before the waiting caller resumes.
+        *probe_outcome.lock().unwrap() = BoundedProbeOutcome::Granted;
+        waiter_gate.release();
+
+        let resumed = finish(waiters.pop().unwrap());
+        assert_eq!(resumed.authorization_state, TccAuthorizationState::Granted);
+        assert!(resumed.ready);
+        assert_eq!(resumed.probe, "host_verified");
+        // The waiter ran its own probe instead of reusing the unprobed marker.
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            read_persisted_runtime_tcc_auth(&config_dir)
+                .ok()
+                .flatten()
+                .map(|record| record.authorization_state),
+            Some(TccAuthorizationState::Granted)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Given a single isolated FDA probe slot whose active probe blocks past its budget
+    /// When repeated sequential, forced, and concurrent calls arrive while parked and then the worker is released
+    /// Then at most one worker thread is ever parked, callers immediately see timeout, and the slot recovers to `Granted` once released.
+    #[test]
+    fn user_timed_out_fda_probe_parks_single_thread_and_recovers_after_release() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        static TEST_FDA_SLOT: macos_permissions::ProbeSlot = macos_permissions::ProbeSlot::new();
+
+        let root = unique_temp_dir("herdr-tcc1-timeout");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let budget = Arc::new(Mutex::new(Duration::ZERO));
+        let barrier_slot = GateSlot::default();
+
+        let started_probes = Arc::new(AtomicUsize::new(0));
+        let in_flight_probes = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_probes = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let controller = Arc::new(
+            concurrent_controller(
+                &root,
+                None,
+                {
+                    let started_probes = started_probes.clone();
+                    let in_flight_probes = in_flight_probes.clone();
+                    let max_concurrent_probes = max_concurrent_probes.clone();
+                    let started_tx = started_tx.clone();
+                    let release_rx = release_rx.clone();
+                    Arc::new(move || {
+                        struct InFlightDrop(Arc<AtomicUsize>);
+                        impl Drop for InFlightDrop {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+
+                        let call_idx = started_probes.fetch_add(1, Ordering::SeqCst) + 1;
+                        let current = in_flight_probes.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _drop_guard = InFlightDrop(in_flight_probes.clone());
+                        max_concurrent_probes.fetch_max(current, Ordering::SeqCst);
+
+                        if call_idx == 1 {
+                            if let Some(tx) = started_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            release_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(TEST_GATE_TIMEOUT)
+                                .expect("test must release the parked probe worker");
+                        }
+                        BoundedProbeOutcome::Granted
+                    })
+                },
+                {
+                    let now_ms = now_ms.clone();
+                    Arc::new(move || now_ms.load(Ordering::SeqCst))
+                },
+                &barrier_slot,
+            )
+            .with_probe_slot(&TEST_FDA_SLOT)
+            .with_probe_budget({
+                let budget = budget.clone();
+                Arc::new(move || *budget.lock().unwrap())
+            }),
+        );
+
+        let first = controller.verify_for_protected_exec();
+        assert_eq!(first.authorization_state, TccAuthorizationState::Required);
+        assert!(!first.ready);
+        assert_eq!(first.probe, "timeout");
+        assert_eq!(first.reason.as_deref(), Some("tcc_probe_timed_out"));
+
+        started_rx
+            .recv_timeout(TEST_GATE_TIMEOUT)
+            .expect("first probe must park inside the slot worker");
+        assert!(TEST_FDA_SLOT.is_parked());
+        assert_eq!(started_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(in_flight_probes.load(Ordering::SeqCst), 1);
+
+        // Restore full 2s budget so recovery probe won't spuriously time out; while
+        // parked, subsequent sequential, forced, and concurrent calls must all see
+        // `timeout` immediately without spawning another worker thread.
+        *budget.lock().unwrap() = macos_permissions::PROBE_TIMEOUT;
+        for _ in 0..3 {
+            let repeated = controller.verify_for_protected_exec();
+            assert!(!repeated.ready);
+            assert_eq!(repeated.probe, "timeout");
+        }
+        let forced_while_parked = controller.verify_now();
+        assert!(!forced_while_parked.ready);
+        assert_eq!(forced_while_parked.probe, "timeout");
+
+        let (parked_callers, handles) = park_callers(&controller, &barrier_slot, 4);
+        parked_callers.release();
+        for handle in handles {
+            let snap = finish(handle);
+            assert!(!snap.ready);
+            assert_eq!(snap.probe, "timeout");
+        }
+        assert_eq!(started_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(in_flight_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(max_concurrent_probes.load(Ordering::SeqCst), 1);
+
+        // Release parked worker and wait deterministically for the slot to return to Idle.
+        release_tx.send(()).unwrap();
+        TEST_FDA_SLOT.wait_until_idle();
+        assert!(!TEST_FDA_SLOT.is_parked());
+        assert_eq!(in_flight_probes.load(Ordering::SeqCst), 0);
+
+        let recovered = controller.verify_for_protected_exec();
+        assert_eq!(
+            recovered.authorization_state,
+            TccAuthorizationState::Granted
+        );
+        assert!(recovered.ready);
+        assert_eq!(recovered.probe, "host_verified");
+        assert_eq!(started_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(max_concurrent_probes.load(Ordering::SeqCst), 1);
 
         let _ = fs::remove_dir_all(&root);
     }
