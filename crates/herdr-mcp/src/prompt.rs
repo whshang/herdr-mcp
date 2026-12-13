@@ -1814,14 +1814,40 @@ impl PromptRegistry {
         before_ms: Option<u64>,
         parent_session_ref: Option<&str>,
     ) -> Value {
-        // A terminal receipt holding an open decision gate is persisted in the
-        // *active* ledger: `task_report` records `worker_done_at_ms` but keeps
-        // the lifecycle running while the gate is open, and `save_task` phases
-        // gated rows as active. Scanning only the terminal ledger silently
-        // drops those receipts, so `skipped_gated` stays zero. Both ledgers
-        // must be considered, under the same scope filters, with each task
-        // counted at most once.
-        let mut tasks = match self.list_terminal_tasks() {
+        // A receipt held by an open decision gate lives in the *active* ledger:
+        // `task_report` records `worker_done_at_ms` but keeps the lifecycle
+        // running while the gate is open. Counting it from a second unbounded
+        // active-ledger scan decoded every row and looked up its gate one by
+        // one under the store lock. Count from the open-gate index in one
+        // bounded SQL query instead (#1023, PR #1018 item 3).
+        let skipped_gated = match self.inner.store.as_ref() {
+            Some(store) => match store.lock() {
+                Ok(store) => {
+                    match store.gated_receipt_count_in_scope(
+                        workspace_id,
+                        target,
+                        before_ms,
+                        parent_session_ref,
+                        now_ms(),
+                    ) {
+                        Ok(count) => count,
+                        Err(error) => {
+                            return json!({
+                                "ok": false, "code": "agent_task_store_unavailable", "message": error,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    return json!({
+                        "ok": false, "code": "agent_task_store_unavailable",
+                        "message": "agent task store lock unavailable",
+                    });
+                }
+            },
+            None => 0,
+        };
+        let tasks = match self.list_terminal_tasks() {
             Ok(tasks) => tasks,
             Err(error) => {
                 return json!({
@@ -1829,16 +1855,7 @@ impl PromptRegistry {
                 });
             }
         };
-        match self.list_active_tasks() {
-            Ok(active) => tasks.extend(active),
-            Err(error) => {
-                return json!({
-                    "ok": false, "code": "agent_task_store_unavailable", "message": error,
-                });
-            }
-        }
         let mut seen = std::collections::HashSet::new();
-        let mut skipped_gated = 0usize;
         let ids = tasks
             .iter()
             .filter(|task| {
@@ -1855,22 +1872,7 @@ impl PromptRegistry {
                     && parent_session_ref.is_none_or(|parent_session_ref| {
                         task.parent_session_ref.as_deref() == Some(parent_session_ref)
                     });
-                if !in_scope {
-                    return false;
-                }
-                // A receipt held by a decision gate cannot be acked. Count it
-                // so callers can tell "still pending a decision" apart from
-                // "nothing left to ack" (#1023, PR #1018 item 3). A gated task
-                // is a receipt once its worker reported done or its lifecycle
-                // reached a terminal state; the live gate is what keeps it in
-                // the active ledger.
-                if task.gate.is_some()
-                    && (task.worker_done_at_ms.is_some() || task.lifecycle.is_terminal())
-                {
-                    skipped_gated += 1;
-                    return false;
-                }
-                task.is_terminal()
+                in_scope && task.is_terminal()
             })
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
@@ -16739,6 +16741,40 @@ mod tests {
         assert_eq!(held.lifecycle, PromptTaskLifecycle::Running);
         assert!(!held.is_terminal(), "gate keeps the receipt non-terminal");
 
+        // An equally gated receipt in another workspace must not inflate the
+        // count for the w1 scope. It stays pending for its own scope.
+        let mut outside = escalation_task(
+            "dispatch:prompt:gated-out",
+            "child",
+            PromptTaskLifecycle::Running,
+            100,
+        );
+        outside.workspace_id = Some("w2".to_owned());
+        outside.pane_id = Some("w2:p2".to_owned());
+        registry.save_task(&outside, None).unwrap();
+        let outside_gate = task_call_with_parent_session(
+            &registry,
+            decision_gates::CREATE,
+            &json!({
+                "task_id": "dispatch:prompt:gated-out",
+                "question": "continue?",
+                "options": ["yes", "no"],
+            }),
+            None,
+        );
+        assert_eq!(outside_gate["ok"], true, "{outside_gate}");
+        let outside_report = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": "dispatch:prompt:gated-out",
+                "dispatch_id": "dispatch:prompt:gated-out",
+                "kind": "worker_done",
+            }),
+            None,
+        );
+        assert_eq!(outside_report["ok"], true, "{outside_report}");
+
         let ack = task_call_with_parent_session(
             &registry,
             AGENT_TASK_ACK_METHOD,
@@ -16765,6 +16801,22 @@ mod tests {
             None,
             "a gated receipt must never be acked"
         );
+
+        // The out-of-scope gate is not folded into the w1 count above, but it
+        // is still reported when its own workspace is in scope.
+        let outside_ack = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"workspace_id": "w2"}),
+            None,
+        );
+        assert_eq!(outside_ack["ok"], true, "{outside_ack}");
+        assert_eq!(
+            outside_ack["acked"].as_array().unwrap().len(),
+            0,
+            "{outside_ack}"
+        );
+        assert_eq!(outside_ack["skipped_gated"], 1, "{outside_ack}");
 
         // The gated receipt stays pending: a second scoped ack still reports
         // it as skipped, without re-acking the now-acknowledged receipts.
