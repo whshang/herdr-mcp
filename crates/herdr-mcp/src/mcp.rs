@@ -3945,10 +3945,14 @@ fn browser_conversation_url_ref(
         Some(value) => value.filter(|segment| !segment.is_empty()).collect(),
         None => return Ok(None),
     };
-    // The extension locator keys conversation identity on the page origin, so
-    // `canonical_url` keeps the claimed host the URL actually used instead of
-    // collapsing every host alias onto the first registry entry.
-    let canonical_host = host.as_str();
+    // The extension locator keys conversation identity on the page origin
+    // (`u.origin`), so `canonical_url` must reproduce that origin exactly: the
+    // claimed host the URL actually used (no alias collapsing) plus a
+    // non-default port. `ascii_serialization` lowercases the host and omits
+    // the scheme's default port, matching `URL.origin` in the extension.
+    // Adapters whose extension parser rejects a non-default origin therefore
+    // never collapse onto the default-port session of the same id.
+    let origin = parsed.origin().ascii_serialization();
     let identity = |conversation_id: String, project_id: Option<String>, canonical_url: String| {
         BrowserConversationUrlRef {
             provider: row.provider,
@@ -3962,10 +3966,6 @@ fn browser_conversation_url_ref(
     // vanity-suffix handling into the manifest; the host claim already came
     // from the registry above.
     if row.conversation_paths.is_empty() {
-        // The extension's ChatGPT parser keys `convKey` on `u.origin`, which
-        // keeps a non-default port and omits the default one; reproduce that
-        // origin exactly instead of rebuilding it from `host_str`.
-        let origin = parsed.origin().ascii_serialization();
         return match chatgpt_conversation_url_ref(raw) {
             Some((conversation_id, project_id)) => {
                 let canonical_url = match project_id.as_deref() {
@@ -3992,7 +3992,7 @@ fn browser_conversation_url_ref(
                 return Ok(None);
             };
             let canonical_url = format!(
-                "https://{canonical_host}/{}/{}",
+                "{origin}/{}/{}",
                 conversation_path.join("/"),
                 conversation_id
             );
@@ -4025,7 +4025,7 @@ fn browser_conversation_url_ref(
             return Ok(None);
         };
         let canonical_url = format!(
-            "https://{canonical_host}/{}/{}?{}={}",
+            "{origin}/{}/{}?{}={}",
             project_path.join("/"),
             project_id,
             query_key,
@@ -26114,6 +26114,20 @@ mod tests {
         assert_eq!(
             claude.canonical_url,
             format!("https://claude.ai/chat/{}", TEST_CONVERSATION_UUID)
+        );
+
+        // A non-default origin never collapses onto the default-port session:
+        // the claude extension parser rejects `https://claude.ai:8443`
+        // outright, so the port must survive here to keep the lookup missing.
+        let claude_port = browser_conversation_url_ref(&format!(
+            "https://claude.ai:8443/chat/{}",
+            TEST_CONVERSATION_UUID
+        ))
+        .expect("port claude must resolve")
+        .expect("port claude conversation URL must resolve");
+        assert_eq!(
+            claude_port.canonical_url,
+            format!("https://claude.ai:8443/chat/{}", TEST_CONVERSATION_UUID)
         );
 
         let grok_project = browser_conversation_url_ref(&format!(
