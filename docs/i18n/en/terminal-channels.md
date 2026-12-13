@@ -49,7 +49,7 @@ What works in `none` mode:
 All five terminal providers share one router under `herdr_mcp.terminal.*`:
 
 - **Read verbs**: `list`, `get`, `read`, `search`, `wait`, and `events` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed; `terminal.get` returns one target's metadata and generations without reading bodies);
-- **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (supported by `herdr-core`, `tmux`, `rex`, and `pty`), and `rm` (`herdr-core` and `pty`);
+- **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (supported by `herdr-core`, `tmux`, `rex`, and `pty`), `rm` (`herdr-core` and `pty`), `put`, `exec` (all five providers), and `dispatch_agent` (`tui` only). Whenever `put`, `exec`, or `dispatch_agent` supplies a target selector (`target`, `terminal_ref`, `backend_instance`, or `expected_generation`), the call requires a stable top-level `herdr_call` `client_request_id` (sibling of `method` and `params`, not nested inside `params`), failing closed with `invalid_params` / `not_delivered` when omitted;
 - **Explicit target prefixes**: `core:<address>`, `tui:<w:p>`, `tmux:%<pane>` (or `tmux:<session>:<window>.<pane>`), `rex:<session>/<block>`, and `pty:<id>`;
 - **Generation-bound references**: `core_ref_v1|*`, `tui_ref_v1|*`, `tmux_ref_v1|*`, `rex_ref_v1|*`, and `pty_ref_v1|*` pin endpoint identity and generation before mutations so restarted or replaced panes are never targeted by mistake;
 - **Honest result grades**: router settlement (`settle_write_outcome`) distinguishes `delivered` (`ok: true`, confirmed execution/receipt) from `accepted` (`ok: false`, `code: "delivery_accepted"`, `delivery_state: "accepted"`, `retryable: false`, `fallback_allowed: false`—the backend accepted the RPC but cannot prove completion) and `unknown` / `not_delivered` (`ok: false`, never auto-retried). Callers receiving `accepted` or `unknown` must inspect live state instead of assuming success or blindly repeating writes;
@@ -73,13 +73,18 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
 | `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
+| `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
+| `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
+| `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+
+In `terminal.list`, `herdr_methods`, and `herdr_inspect`, `delivery_state_max` reports the protocol upper bound for a write verb, not current endpoint availability—check `capabilities` for live availability (for example, unopted `tmux` write verbs report `unavailable`).
 
 ### Provider details & safety boundaries
 
 - **Built-in PTY (`pty`, macOS/Linux only)**:
   - Supported on macOS and Linux (`pty_terminal::SUPPORTED`); **Windows refuses PTY calls with `pty_unsupported_platform`** (ConPTY support is deferred). Local loopback only (`local_loopback_required` for remote/Edge callers).
   - Bounded in-process host: max `32` concurrent terminals, `2000` history lines / `256 KiB` buffer per terminal, stopped cleanly on host shutdown; host restart rotates `ptygen_*` so old `pty_ref_v1|*` references fail with `stale_target`.
-  - `run` requires `backend_instance: "pty"`, `argv` (`1`–`64` non-NUL strings, up to `32 KiB` total), and an authorized `cwd`, writing a `pty_creation_receipt`. Writes (`send`, `keys`, `kill`, `label`, `rm`) require a generation-bound `terminal_ref`; `keys` requires `allow_submit: true` for `Enter` (`submit_key_authorization_required`) and `allow_interrupt: true` for `C-c` / `Ctrl+C` (`interrupt_key_authorization_required`).
+  - `run` requires `backend_instance: "pty"`, `argv` (`1`–`64` non-NUL strings, up to `32 KiB` total; omitted when `managed_shell: true`), and an authorized `cwd`, writing a `pty_creation_receipt`. Writes (`send`, `keys`, `kill`, `label`, `rm`, `put`, `exec`) require a generation-bound `terminal_ref`; `keys` requires `allow_submit: true` for `Enter` (`submit_key_authorization_required`) and `allow_interrupt: true` for `C-c` / `Ctrl+C` (`interrupt_key_authorization_required`). `put` delivers bounded bytes atomically to a per-receipt inbox (`O_NOFOLLOW`), `exec` runs bounded `argv` in a verified `managed_shell=true` shell (`shell_busy`/`shell_state_unknown` fail closed before input), and `dispatch_agent` is unsupported (`agent_identity_unverifiable`): a PTY child is arbitrary caller-controlled code, so no OS fact proves it is the declared supported agent).
   - `wait`: waits on `text` (`1`–`512` bytes without NUL) and/or `state: "exited"` up to `timeout_ms` (`0`–`15000`, default `1000`); serialized one wait at a time; supports request cancellation (`request_cancelled`); returns `wait.outcome` (`matched`, `state_reached`, `exited`, or `checkpoint`) and sets `observation_gap: true` when snapshots are truncated/incomplete (never falsely reports `matched` on truncated history).
   - `events`: incremental observation using the shared `toc1.<base64url>` cursor (`schema_version: 1`, max `2048` bytes, `limit` `1`–`100`, default `50`), emitting `baseline`, `state_changed`, `output_changed`, `label_changed`, `removed`, and `observation_gap`; rejects foreign cursors (`invalid_cursor`) and mismatched generations (`stale_cursor`).
   - `label`: sets or clears (`null` or `1`–`128` byte non-control string) a durable label gated by creation receipt (`creation_receipt_missing`), projected on `list`, `get`, `wait`, and `events`.
@@ -94,7 +99,7 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
   - **Replaced-pane fencing**: `send`, `keys`, and `kill` match the active creation receipt across all five identity fields (`pane_id`, hashed `socket`, `endpoint_generation`, `object_generation`, and `terminal_id`). If TUI restarts or replaces the pane (even reusing the same `pane_id`), writes fail closed with `creation_receipt_missing` (`delivery_state: "not_delivered"`) and send zero RPCs to the replacement pane.
   - When `runtime.backend` is `tui`, legacy `herdr_prompt`, `herdr_since`, and `herdr_skill` continue operating on the TUI workspace/pane model.
 - **Herdr App / `herdr-core` (`hc`)**:
-  - Supports `list`/`get`/`read`/`search` plus `delivered`-graded `run`, `send` (requires `if` condition), `keys` (`allow_submit: true` / `allow_interrupt: true`), `kill` (local loopback only, requires `client_request_id`), and `rm` on receipt-owned terminals.
+  - Supports `list`/`get`/`read`/`search` plus `delivered`-graded `run`, `send` (requires `if` condition), `keys` (`allow_submit: true` / `allow_interrupt: true`), `kill` (local loopback only, requires `client_request_id`), and `rm` on receipt-owned terminals; `dispatch_agent` is unsupported (`agent_identity_unverifiable`) because `herdr-core` provides no authoritative live agent identity.
 - **Superlogical Rex (`rex`)**:
   - Connects via `rex.control.v1` WebSocket at `/api/control` over the registered Unix socket (API revisions `12`–`24`). `run` and `send` settle as `delivered`; `keys` and `kill` settle as `accepted` (`delivery_accepted`). `send`, `keys`, and `kill` require both a durable creation receipt (`creation_receipt_missing` on pre-existing or merely labeled blocks) and an explicit `backend_instance`.
 
@@ -131,7 +136,7 @@ Remote and Edge caller admission rules:
 
 - **Local loopback callers**: Admitted for all supported `herdr_mcp.terminal.*` verbs (including `pty`);
 - **Non-loopback / Edge-relayed read calls** (`terminal.list`, `terminal.get`, `terminal.read`, `terminal.search`): Require a matching entry in `terminals.remote_read_allowlist`; empty by default, failing closed with `local_loopback_required`;
-- **Edge-relayed write calls**: Receipt-gated `terminal.run`, `terminal.send`, and `terminal.keys` are admitted for Core/TUI/Rex/opted-in tmux; `terminal.kill`, `terminal.rm`, and all `pty` operations stay local-loopback-only (`local_loopback_required`);
+- **Edge-relayed write calls**: Receipt-gated `terminal.run`, `terminal.send`, and `terminal.keys` are admitted for Core/TUI/Rex/opted-in tmux; `terminal.kill`, `terminal.rm`, `terminal.put`, `terminal.exec`, `terminal.dispatch_agent`, and all `pty` operations stay local-loopback-only (`local_loopback_required`);
 - **Explicit Core observation reads**: `herdr_mcp.core.status`, `herdr_mcp.core.terminals.list`, `herdr_mcp.core.terminals.get`, and `herdr_mcp.core.terminals.read` are admitted for Edge callers without `remote_read_allowlist`;
 - **`none` mode admission**: Under `runtime.backend` = `none`, built-in `pty` (macOS/Linux) and explicitly registered `tmux` / `rex` endpoints retain their supported capabilities (`tmux` writes still require `tmux_write_opt_in`), while `core:` / `tui:` selectors and bare/unregistered calls return `terminal_runtime_not_configured`.
 

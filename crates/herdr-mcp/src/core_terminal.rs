@@ -56,7 +56,8 @@ use sha2::{Digest as _, Sha256};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
     CORE_TERMINALS_GET_METHOD, CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD,
-    CORE_TERMINALS_SEND_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    CORE_TERMINALS_SEND_METHOD, TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EXEC_METHOD,
+    TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD, TERMINAL_PUT_METHOD,
     TERMINAL_READ_METHOD, TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD,
     TERMINAL_SEND_METHOD,
 };
@@ -168,9 +169,11 @@ pub(crate) fn capabilities_json() -> Value {
         "wait": "supported",
         "events": "supported",
         "label": "supported",
+        "put": "supported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
-        "exec": "unsupported",
+        "exec": "supported",
+        "dispatch_agent": "unsupported",
     })
 }
 
@@ -2493,6 +2496,8 @@ pub(crate) fn handle_run(
             "expected_generation",
             "wait",
             "keep",
+            "managed_shell",
+            "agent_kind",
         ],
         method,
     ) {
@@ -2515,54 +2520,20 @@ pub(crate) fn handle_run(
         return err.into_json(method);
     }
 
-    let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
-        return CoreError::new(
-            "invalid_params",
-            "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
-        )
-        .into_json(method);
+    let managed_shell = match crate::terminal_ops::parse_managed_shell_flag(object) {
+        Ok(v) => v,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
     };
-    if argv_items.is_empty() || argv_items.len() > CORE_RUN_MAX_ARGV_ITEMS {
+    let agent_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+        Ok(v) => v,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    if managed_shell && agent_kind.is_some() {
         return CoreError::new(
             "invalid_params",
-            format!("herdr_mcp.terminal.run 'argv' must have 1..={CORE_RUN_MAX_ARGV_ITEMS} items"),
+            "managed_shell=true and agent_kind cannot be combined",
         )
         .into_json(method);
-    }
-    let mut argv = Vec::with_capacity(argv_items.len());
-    let mut total_argv_bytes = 0usize;
-    for (idx, item) in argv_items.iter().enumerate() {
-        let Some(arg) = item.as_str() else {
-            return CoreError::new("invalid_params", "every 'argv' entry must be a string")
-                .into_json(method);
-        };
-        if idx == 0 && arg.trim().is_empty() {
-            return CoreError::new("invalid_params", "'argv[0]' must be a non-empty executable")
-                .into_json(method);
-        }
-        if arg.contains('\0') {
-            return CoreError::new(
-                "invalid_params",
-                "'argv' entries must not contain NUL bytes",
-            )
-            .into_json(method);
-        }
-        if arg.len() > CORE_RUN_MAX_ARG_BYTES {
-            return CoreError::new(
-                "invalid_params",
-                format!("'argv' entry exceeds {CORE_RUN_MAX_ARG_BYTES} bytes"),
-            )
-            .into_json(method);
-        }
-        total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
-        if total_argv_bytes > CORE_RUN_MAX_TOTAL_ARGV_BYTES {
-            return CoreError::new(
-                "invalid_params",
-                format!("total 'argv' size exceeds {CORE_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
-            )
-            .into_json(method);
-        }
-        argv.push(arg.to_owned());
     }
 
     let Some(raw_cwd) = object.get("cwd").and_then(Value::as_str) else {
@@ -2585,6 +2556,80 @@ pub(crate) fn handle_run(
                 .unwrap_or("invalid cwd for herdr_mcp.terminal.run");
             return CoreError::new(code, message).into_json(method);
         }
+    };
+
+    let mut managed_spec: Option<crate::terminal_ops::ManagedShellSpec> = None;
+    let argv: Vec<String> = if managed_shell {
+        if object.get("argv").is_some_and(|v| !v.is_null()) {
+            return CoreError::new(
+                "invalid_params",
+                "argv must be omitted when managed_shell=true",
+            )
+            .into_json(method);
+        }
+        let spec = match crate::terminal_ops::prepare_managed_shell(&canonical_cwd) {
+            Ok(spec) => spec,
+            Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+        };
+        let argv = spec.argv.clone();
+        managed_spec = Some(spec);
+        argv
+    } else {
+        let Some(argv_items) = object.get("argv").and_then(Value::as_array) else {
+            return CoreError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.run requires a non-empty 'argv' string array",
+            )
+            .into_json(method);
+        };
+        if argv_items.is_empty() || argv_items.len() > CORE_RUN_MAX_ARGV_ITEMS {
+            return CoreError::new(
+                "invalid_params",
+                format!(
+                    "herdr_mcp.terminal.run 'argv' must have 1..={CORE_RUN_MAX_ARGV_ITEMS} items"
+                ),
+            )
+            .into_json(method);
+        }
+        let mut argv = Vec::with_capacity(argv_items.len());
+        let mut total_argv_bytes = 0usize;
+        for (idx, item) in argv_items.iter().enumerate() {
+            let Some(arg) = item.as_str() else {
+                return CoreError::new("invalid_params", "every 'argv' entry must be a string")
+                    .into_json(method);
+            };
+            if idx == 0 && arg.trim().is_empty() {
+                return CoreError::new(
+                    "invalid_params",
+                    "'argv[0]' must be a non-empty executable",
+                )
+                .into_json(method);
+            }
+            if arg.contains('\0') {
+                return CoreError::new(
+                    "invalid_params",
+                    "'argv' entries must not contain NUL bytes",
+                )
+                .into_json(method);
+            }
+            if arg.len() > CORE_RUN_MAX_ARG_BYTES {
+                return CoreError::new(
+                    "invalid_params",
+                    format!("'argv' entry exceeds {CORE_RUN_MAX_ARG_BYTES} bytes"),
+                )
+                .into_json(method);
+            }
+            total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
+            if total_argv_bytes > CORE_RUN_MAX_TOTAL_ARGV_BYTES {
+                return CoreError::new(
+                    "invalid_params",
+                    format!("total 'argv' size exceeds {CORE_RUN_MAX_TOTAL_ARGV_BYTES} bytes"),
+                )
+                .into_json(method);
+            }
+            argv.push(arg.to_owned());
+        }
+        argv
     };
 
     let name = match object.get("name") {
@@ -2693,6 +2738,8 @@ pub(crate) fn handle_run(
             labels,
             expected_target,
             socket_path,
+            managed_spec,
+            agent_kind,
         );
         CoreError::new(
             "herdr_core_windows_ipc_unverified",
@@ -2821,10 +2868,51 @@ pub(crate) fn handle_run(
             return payload;
         }
 
+        let agent_binding = if let Some(ref kind) = agent_kind {
+            match crate::terminal_ops::prepare_agent_binding(kind) {
+                Ok(spec) => Some(spec),
+                Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+            }
+        } else {
+            None
+        };
+
+        if let Some(spec) = managed_spec.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_managed_shell(store, &receipt.op_id, spec)
+        {
+            if let Some(binding) = agent_binding.as_ref() {
+                binding.cleanup();
+            }
+            return CoreError {
+                code: "state_store_unavailable".to_owned(),
+                message: format!(
+                    "Core terminal started, but managed shell metadata failed to persist: {error}"
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+        if let Some(binding) = agent_binding.as_ref()
+            && let Err(error) =
+                crate::terminal_ops::persist_agent_binding(store, &receipt.op_id, binding)
+        {
+            return CoreError {
+                code: "state_store_unavailable".to_owned(),
+                message: format!(
+                    "Core terminal started, but agent binding metadata failed to persist: {error}"
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+
         let target = format!("core:{}", record.address);
         let terminal_ref = record.terminal_ref(&session.info);
         let object_generation = record.object_generation(&session.info.endpoint_identity);
-        json!({
+        let mut resp = json!({
             "ok": true,
             "runtime": "core",
             "backend_kind": "core",
@@ -2860,8 +2948,207 @@ pub(crate) fn handle_run(
                 "object_generation": object_generation,
             },
             "capabilities": capabilities_json(),
-        })
+        });
+        if managed_shell {
+            resp["managed_shell"] = json!(true);
+        }
+        if let Some(kind) = agent_kind {
+            resp["agent_kind"] = json!(kind);
+        }
+        resp
     }
+}
+
+/// `herdr_mcp.terminal.dispatch_agent` is closed on `herdr-core`: `herdr-core`
+/// provides no authoritative live agent identity, and neither a caller-supplied
+/// `agent_kind` label nor process/template/OSC 7501 `status.app` metadata proves
+/// that a live terminal runs a supported agent. After cross-machine validation
+/// and `HERDR_MCP_READONLY` (`readonly_mode`), refuses with
+/// `agent_identity_unverifiable` (`delivery_state: "not_delivered"`) before any
+/// socket or write RPC.
+pub(crate) fn handle_dispatch_agent(
+    _core_config: &CoreEndpointConfig,
+    _store: &mut StateStore,
+    object: &Map<String, Value>,
+    _deadline: Instant,
+) -> Value {
+    let method = TERMINAL_DISPATCH_AGENT_METHOD;
+    if let Err(err) = crate::tmux_terminal::reject_cross_machine(object) {
+        return CoreError::new(err.code, err.message).into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    CoreError::new(
+        "agent_identity_unverifiable",
+        "terminal.dispatch_agent is unsupported on herdr-core terminals: herdr-core provides no authoritative live agent identity, and neither caller-supplied agent_kind nor process/OSC 7501 metadata is proof of a supported agent",
+    )
+    .into_json(method)
+}
+
+/// Receipt-gated `herdr_mcp.terminal.exec` for Core: launches bounded `argv`
+/// inside a verified `managed_shell=true` Core terminal only when both native
+/// OSC 7501 (`reported && idle`) and the shell state file prove readiness.
+pub(crate) fn handle_exec(
+    core_config: &CoreEndpointConfig,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_EXEC_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "argv",
+            "cwd",
+            "confirm_timeout_ms",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+    let argv = match crate::terminal_ops::validate_exec_argv(object) {
+        Ok(argv) => argv,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    let confirm_timeout = match crate::terminal_ops::parse_exec_confirm_timeout(object) {
+        Ok(t) => t,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    if resolved.record.status.as_deref() == Some("blocked") {
+        return CoreError::new(
+            "human_boundary_blocked",
+            format!(
+                "core terminal '{}' is in blocked state; refusing exec",
+                resolved.record.address
+            ),
+        )
+        .into_json(method);
+    }
+    if resolved.record.status.as_deref() == Some("working") {
+        return CoreError::new(
+            "shell_busy",
+            format!(
+                "core terminal '{}' is busy (status=working); refusing exec",
+                resolved.record.address
+            ),
+        )
+        .into_json(method);
+    }
+    if !resolved.record.reported || resolved.record.status.as_deref() != Some("idle") {
+        return CoreError::new(
+            "shell_state_unknown",
+            format!(
+                "core terminal '{}' does not report idle shell readiness (reported={}, status={:?})",
+                resolved.record.address, resolved.record.reported, resolved.record.status
+            ),
+        )
+        .into_json(method);
+    }
+
+    let shell = match crate::terminal_ops::verify_managed_shell_ready(store, &receipt.op_id) {
+        Ok(shell) => shell,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    let exec_cwd = match crate::terminal_ops::resolve_exec_cwd(object, Some(&receipt.cwd)) {
+        Ok(cwd) => cwd,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before executing command in core terminal",
+        )
+        .into_json(method);
+    }
+    let job = match crate::terminal_ops::stage_exec_job(&shell, &argv, &exec_cwd) {
+        Ok(job) => job,
+        Err(err) => return CoreError::new(err.code, err.message).into_json(method),
+    };
+
+    let selection = core_selection(socket_path);
+    let expected_target = json!(resolved.info.endpoint_generation);
+    let send_text = job.launch_line.trim_end_matches('\n');
+    let send_resp = send_core_terminal_rpc(
+        &selection,
+        &resolved.record.address,
+        send_text,
+        Some(&expected_target),
+        Some("idle"),
+    );
+    if send_resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let mapped = map_core_write_rpc_error(&send_resp, socket_path, deadline);
+        if mapped.delivery_state == "not_delivered" {
+            job.cleanup_before_send();
+        }
+        return mapped.into_json(method);
+    }
+
+    let conf = crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
+    let target = format!("core:{}", resolved.record.address);
+    let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+    let object_generation = resolved
+        .record
+        .object_generation(&resolved.info.endpoint_identity);
+    let mut response = json!({
+        "ok": true,
+        "method": method,
+        "runtime": "core",
+        "backend_kind": "core",
+        "backend_instance": CORE_BUILTIN_ALIAS,
+        "fallback_allowed": false,
+        "creation_receipt_op_id": receipt.op_id,
+        "endpoint_identity": resolved.info.endpoint_identity,
+        "endpoint_generation": resolved.info.endpoint_generation,
+        "pane_id": resolved.record.address,
+        "address": resolved.record.address,
+        "target": target,
+        "terminal_ref": terminal_ref,
+        "cwd": exec_cwd.to_string_lossy(),
+        "turn": send_resp.get("turn").cloned().unwrap_or(Value::Null),
+        "identity": {
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "object_id": resolved.record.address,
+            "object_generation": object_generation,
+        },
+        "capabilities": capabilities_json(),
+    });
+    crate::terminal_ops::apply_exec_confirmation(&mut response, &job, conf);
+    response
 }
 
 /// Handles `herdr_mcp.terminal.send` for a runtime-created Core terminal.
@@ -4030,6 +4317,191 @@ pub(crate) fn handle_put(
     }
 }
 
+/// Receipt-gated `herdr_mcp.terminal.put` handler routed through `terminal_router`.
+/// Verifies an active Core creation receipt before contacting Core's `terminal.put`
+/// RPC, enforces `fs_security`/symlink refusal via `terminal_ops`, and never
+/// fabricates a `delivered` grade when Core omits or mismatches `bytes`.
+pub(crate) fn handle_routed_put(
+    core_config: &CoreEndpointConfig,
+    store: &StateStore,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_PUT_METHOD;
+    if let Err(err) = validate_allowed_keys(
+        object,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "source_path",
+            "content_base64",
+            "name",
+        ],
+        method,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = check_readonly_guard(method) {
+        return err.into_json(method);
+    }
+
+    let socket_path = match core_config {
+        CoreEndpointConfig::Configured(path) => path.as_path(),
+        CoreEndpointConfig::Unconfigured(reason) => {
+            return CoreError::new("herdr_core_socket_unconfigured", reason).into_json(method);
+        }
+        CoreEndpointConfig::Disabled => {
+            return CoreError::new(
+                "endpoint_not_registered",
+                "built-in core endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
+    };
+
+    let resolved = match resolve_single_terminal_for_write(socket_path, object, deadline) {
+        Ok(resolved) => resolved,
+        Err(err) => return err.into_json(method),
+    };
+    let receipt = match verify_owned_terminal_receipt(store, &resolved) {
+        Ok(receipt) => receipt,
+        Err(err) => return err.into_json(method),
+    };
+
+    let payload = match crate::terminal_ops::extract_and_validate_put_payload(object) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return CoreError {
+                code: err.code.to_owned(),
+                message: err.message,
+                retryable: false,
+                delivery_state: err.delivery_state,
+            }
+            .into_json(method);
+        }
+    };
+
+    if Instant::now() >= deadline {
+        return CoreError::deadline_exceeded(
+            "overall deadline exceeded before sending file to core terminal",
+        )
+        .into_json(method);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, receipt, payload);
+        CoreError::new(
+            "herdr_core_windows_ipc_unverified",
+            "herdr-core terminal.put is fail-closed on non-Unix platforms",
+        )
+        .into_json(method)
+    }
+
+    #[cfg(unix)]
+    {
+        use base64::Engine as _;
+
+        let expected_target = parse_expected_unix_target(&resolved.info.endpoint_generation);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let mut session =
+            match CoreUnixSession::connect(socket_path, expected_target.as_ref(), remaining) {
+                Ok(session) => session,
+                Err(err) => return err.into_json(method),
+            };
+        if let Err(err) = session.require_method("terminal.put") {
+            return err.into_json(method);
+        }
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload.bytes);
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        let raw = match session.rpc_call_raw(
+            "terminal.put",
+            json!({
+                "terminal": resolved.record.address,
+                "name": payload.name,
+                "data": encoded,
+            }),
+            call_timeout,
+        ) {
+            Ok(raw) => raw,
+            Err(err) => return err.into_json(method),
+        };
+
+        let expected_len = payload.bytes.len() as u64;
+        let reported_path = raw
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let reported_bytes = raw.get("bytes").and_then(Value::as_u64);
+        if reported_bytes.is_some_and(|n| n != expected_len) {
+            return CoreError {
+                code: "put_receipt_mismatch".to_owned(),
+                message: format!(
+                    "core terminal.put reported bytes={reported_bytes:?} for {expected_len}-byte payload"
+                ),
+                retryable: false,
+                delivery_state: "unknown",
+            }
+            .into_json(method);
+        }
+
+        let delivery_state = if reported_path.is_some() && reported_bytes == Some(expected_len) {
+            "delivered"
+        } else {
+            "accepted"
+        };
+        let ok = delivery_state == "delivered";
+        let target = format!("core:{}", resolved.record.address);
+        let terminal_ref = resolved.record.terminal_ref(&resolved.info);
+        let object_generation = resolved
+            .record
+            .object_generation(&resolved.info.endpoint_identity);
+        let mut response = json!({
+            "ok": ok,
+            "method": method,
+            "runtime": "core",
+            "backend_kind": "core",
+            "backend_instance": CORE_BUILTIN_ALIAS,
+            "delivery_state": delivery_state,
+            "fallback_allowed": false,
+            "creation_receipt_op_id": receipt.op_id,
+            "endpoint_identity": resolved.info.endpoint_identity,
+            "endpoint_generation": resolved.info.endpoint_generation,
+            "pane_id": resolved.record.address,
+            "address": resolved.record.address,
+            "target": target,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "core",
+                "backend_instance": CORE_BUILTIN_ALIAS,
+                "endpoint_identity": resolved.info.endpoint_identity,
+                "endpoint_generation": resolved.info.endpoint_generation,
+                "object_id": resolved.record.address,
+                "object_generation": object_generation,
+            },
+            "name": payload.name,
+            "path": reported_path.map_or(Value::Null, |p| json!(p)),
+            "bytes": reported_bytes.map_or(Value::Null, |n| json!(n)),
+            "sha256": payload.sha256,
+            "source_root": payload.source_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "capabilities": capabilities_json(),
+        });
+        if delivery_state == "accepted" {
+            response["code"] = json!("delivery_accepted");
+            response["retryable"] = json!(false);
+        }
+        response
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Receipt-verified Core cleanup gate (used by `prompt.rs::task_reclaim`)
 // ---------------------------------------------------------------------------
@@ -4333,5 +4805,224 @@ mod tests {
         );
         assert_eq!(session.info.core_name.as_deref(), Some("mock-core"));
         assert!(session.methods.contains("terminal.send"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dispatch_agent_fails_closed_with_agent_identity_unverifiable_and_zero_writes() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, temp_socket_dir};
+
+        struct EnvFixtureGuard {
+            root: PathBuf,
+            prev_state: Option<std::ffi::OsString>,
+            prev_roots: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvFixtureGuard {
+            fn drop(&mut self) {
+                match &self.prev_state {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_STATE_DIR", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_STATE_DIR") },
+                }
+                match &self.prev_roots {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_WRITE_ROOTS", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_WRITE_ROOTS") },
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        assert_eq!(capabilities_json()["dispatch_agent"], json!("unsupported"));
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("coredagfail");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let prev_state = std::env::var_os("HERDR_MCP_STATE_DIR");
+        let prev_roots = std::env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            std::env::set_var("HERDR_MCP_STATE_DIR", &state_dir);
+            std::env::set_var("HERDR_MCP_WRITE_ROOTS", &root);
+        }
+        let _fixture_guard = EnvFixtureGuard {
+            root: root.clone(),
+            prev_state,
+            prev_roots,
+        };
+
+        let fake = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.send".to_owned(),
+                ],
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+
+        let core_config = CoreEndpointConfig::Configured(core_sock.clone());
+        let mut store = StateStore::open(":memory:").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        let run_req = json!({
+            "backend_instance": "core",
+            "agent_kind": "claude",
+            "argv": ["/bin/cat"],
+            "cwd": work_dir.to_string_lossy(),
+        });
+        let created = handle_run(
+            &core_config,
+            &mut store,
+            run_req.as_object().unwrap(),
+            deadline,
+        );
+        assert_eq!(created["ok"], json!(true), "handle_run failed: {created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let addr = created["address"].as_str().unwrap().to_owned();
+
+        let assert_refused = |resp: Value, label: &str| {
+            assert_eq!(resp["ok"], json!(false), "{label}: {resp}");
+            assert_eq!(
+                resp["code"],
+                json!("agent_identity_unverifiable"),
+                "{label}: {resp}"
+            );
+            assert_eq!(
+                resp["delivery_state"],
+                json!("not_delivered"),
+                "{label}: {resp}"
+            );
+            assert_eq!(resp["fallback_allowed"], json!(false), "{label}: {resp}");
+            assert_eq!(fake.send_rpc_count(), 0, "{label}: zero writes required");
+            assert!(
+                fake.write.lock().unwrap().recorded_sends.is_empty(),
+                "{label}: recorded_sends must remain empty"
+            );
+        };
+
+        // 1. Unknown live agent identity (`/bin/cat`, status.state=idle, foreground.name="cat").
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["foreground"] = json!({
+                "pid": std::process::id(),
+                "name": "cat",
+                "cwd": work_dir.to_string_lossy(),
+            });
+            term["status"] = json!({"state": "idle"});
+        }
+        let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_UNKNOWN"});
+        assert_refused(
+            handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+            "unknown live identity",
+        );
+
+        // 2. Mismatched OSC 7501 status.app="codex" and template="codex".
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["template"] = json!("codex");
+            term["status"] = json!({"state": "idle", "app": "codex"});
+        }
+        let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_MISMATCH"});
+        assert_refused(
+            handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+            "mismatched status.app and template",
+        );
+
+        // 3. Child-claimed matching status.app="claude", template="claude", foreground.name="claude".
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["template"] = json!("claude");
+            term["foreground"]["name"] = json!("claude");
+            term["status"] = json!({"state": "idle", "app": "claude"});
+        }
+        let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_SELF_CLAIMED"});
+        assert_refused(
+            handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+            "self-claimed status.app/template/foreground",
+        );
+
+        // 4. Waiting approval and blocked/permission states also refuse with zero writes.
+        for status_val in [
+            json!({"state": "waiting_approval"}),
+            json!({"state": "blocked", "kind": "permission"}),
+        ] {
+            {
+                let mut st = fake.state.lock().unwrap();
+                let term = st
+                    .terminals
+                    .iter_mut()
+                    .find(|t| t["address"] == json!(addr))
+                    .unwrap();
+                term["status"] = status_val.clone();
+            }
+            let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_BLOCKED"});
+            assert_refused(
+                handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline),
+                &format!("human boundary {status_val}"),
+            );
+        }
+
+        // 5. HERDR_MCP_READONLY=1 refuses with readonly_mode (still zero sends),
+        // while cross-machine still refuses first with cross_machine_unsupported.
+        {
+            let _ro = crate::test_env::readonly(true);
+            let req = json!({"terminal_ref": core_ref, "prompt": "NEVER_READONLY"});
+            let ro_resp =
+                handle_dispatch_agent(&core_config, &mut store, req.as_object().unwrap(), deadline);
+            assert_eq!(ro_resp["ok"], json!(false), "{ro_resp}");
+            assert_eq!(ro_resp["code"], json!("readonly_mode"), "{ro_resp}");
+            assert_eq!(
+                ro_resp["delivery_state"],
+                json!("not_delivered"),
+                "{ro_resp}"
+            );
+            assert_eq!(ro_resp["fallback_allowed"], json!(false), "{ro_resp}");
+            assert_eq!(fake.send_rpc_count(), 0);
+            assert!(fake.write.lock().unwrap().recorded_sends.is_empty());
+
+            let xm_req =
+                json!({"machine": "other-host", "terminal_ref": core_ref, "prompt": "NEVER_XM"});
+            let xm_resp = handle_dispatch_agent(
+                &core_config,
+                &mut store,
+                xm_req.as_object().unwrap(),
+                deadline,
+            );
+            assert_eq!(xm_resp["ok"], json!(false), "{xm_resp}");
+            assert_eq!(
+                xm_resp["code"],
+                json!("cross_machine_unsupported"),
+                "{xm_resp}"
+            );
+            assert_eq!(fake.send_rpc_count(), 0);
+        }
+
+        drop(fake);
     }
 }

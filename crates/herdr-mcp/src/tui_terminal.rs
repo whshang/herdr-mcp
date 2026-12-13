@@ -132,7 +132,8 @@ pub(crate) fn capabilities_json() -> Value {
         "send_keys": "unsupported",
         "send_text": "unsupported",
         "run": "unsupported",
-        "exec": "unsupported",
+        "exec": "supported",
+        "dispatch_agent": "supported",
     })
 }
 

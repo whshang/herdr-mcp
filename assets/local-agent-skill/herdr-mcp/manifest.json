@@ -4,7 +4,7 @@
   "files": [
     {
       "path": "SKILL.md",
-      "sha256": "e26306ddf9d86e53132427d6aa3b809696e771953a1aad87f73eea7f59089f8f"
+      "sha256": "fe6e305a17b5a61d854872ab21bdbcd5ff09484c1716949d9eb363e12bb17ad5"
     },
     {
       "path": "references/browser-control.md",
@@ -12,7 +12,7 @@
     },
     {
       "path": "references/herdr-runtime.md",
-      "sha256": "a68ef05014eaa307d0b5dc72d4656e53f20ddf5818064dc1e2e195979323a04b"
+      "sha256": "df6bcc3412aa2d9c608d55f90a5d102031214c4fcc15259b73b7693b3c72feef"
     },
     {
       "path": "references/memory.md",
@@ -20,11 +20,11 @@
     },
     {
       "path": "references/webchat-control.md",
-      "sha256": "1a72286076a405766e41ae185600f3e4d011b8f12ce37d372641f8801196cd61"
+      "sha256": "1e1e4be61c161e9572e90eaa122c0a7ae17b857f8a32aba0faf253c00a899730"
     },
     {
       "path": "references/webchat.md",
-      "sha256": "4d89882f71ea5968581d4b77c2a22cda4ec1cfd7a5c95947682678b09e3b87b3"
+      "sha256": "c2d60e540718c90e962289413563a9eb8b7fc0a35df285aa5bb680995511fd0a"
     },
     {
       "path": "references/resources.md",

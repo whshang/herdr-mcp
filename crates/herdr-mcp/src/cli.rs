@@ -484,6 +484,11 @@ pub enum WebChatCommand {
     DispatchStatus {
         dispatch_id: String,
     },
+    Stop {
+        dispatch_id: String,
+        expected_generation: Option<i64>,
+        idempotency_key: Option<String>,
+    },
     FanoutStatus {
         work_chain_id: String,
     },
@@ -3613,7 +3618,7 @@ User path:\n\
   herdr-mcp agent gate resolve --gate-id ID --resolution TEXT  (independent interactive TTY only; retype option)\n\
   herdr-mcp agent report --task-id ID --dispatch-id ID --kind heartbeat|worker_done [--summary TEXT]  (trusted local IPC only)\n\
   herdr-mcp memory <resume|search> ...  (bounded Work Memory access for local coding agents)\n\
-  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|open|archive|archive-status|handoff> ...  (supported local WebChat control)\n\
+  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff> ...  (supported local WebChat control)\n\
   herdr-mcp profile check --file <profile.json>  (read-only desired-vs-actual workstation drift)\n\
   herdr-mcp instance list  (default + named instance inventory; default is read-only)\n\
   herdr-mcp instance reap <name> --confirm  (ownership-checked named-instance uninstall; never default)\n\
@@ -4476,6 +4481,52 @@ mod tests {
         assert!(webchat_help().contains(
             "herdr-mcp webchat archive-status --session-ref REF --expected-generation N"
         ));
+    }
+
+    #[test]
+    fn webchat_stop_parses_dispatch_and_optional_flags() {
+        assert_eq!(
+            parse(args(&["webchat", "stop", "bd_dispatch_1"]))
+                .unwrap()
+                .command,
+            Command::WebChat(WebChatCommand::Stop {
+                dispatch_id: "bd_dispatch_1".to_owned(),
+                expected_generation: None,
+                idempotency_key: None,
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "webchat",
+                "stop",
+                "bd_dispatch_1",
+                "--expected-generation",
+                "7",
+                "--idempotency-key",
+                "stop-key-1",
+            ]))
+            .unwrap()
+            .command,
+            Command::WebChat(WebChatCommand::Stop {
+                dispatch_id: "bd_dispatch_1".to_owned(),
+                expected_generation: Some(7),
+                idempotency_key: Some("stop-key-1".to_owned()),
+            })
+        );
+        assert!(parse(args(&["webchat", "stop"])).is_err());
+        assert!(parse(args(&["webchat", "stop", "bd_dispatch_1", "--bogus", "1"])).is_err());
+        assert!(webchat_help().contains("herdr-mcp webchat stop <dispatch_id>"));
+        assert!(crate::cli::help().contains("dispatch-status|stop|"));
+        for flag in ["--help", "-h"] {
+            assert!(matches!(
+                parse(args(&["webchat", "dispatch-status", flag]))
+                    .unwrap()
+                    .command,
+                Command::Help {
+                    section: HelpSection::WebChat
+                }
+            ));
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@
 五大终端提供者共用 `herdr_mcp.terminal.*` 命名空间下的同一套路由器：
 
 - **只读动词**：`list`、`get`、`read`、`search`、`wait` 与 `events`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
-- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持），以及 `rm`（`herdr-core` 与 `pty`）；
+- **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持）、`rm`（`herdr-core` 与 `pty`）、`put`、`exec`（五大提供者均支持）与 `dispatch_agent`（仅 `tui`）。当 `put`、`exec` 或 `dispatch_agent` 传入目标选择器（`target`、`terminal_ref`、`backend_instance` 或 `expected_generation`）时，必须在 `herdr_call` 顶层携带稳定的 `client_request_id`（与 `method` 和 `params` 同级，不可嵌套在 `params` 内），缺失时以 `invalid_params` / `not_delivered` 失败关闭；
 - **显式目标前缀**：`core:<address>`、`tui:<w:p>`、`tmux:%<pane>`（或 `tmux:<session>:<window>.<pane>`）、`rex:<session>/<block>` 与 `pty:<id>`；
 - **代际绑定引用**：`core_ref_v1|*`、`tui_ref_v1|*`、`tmux_ref_v1|*`、`rex_ref_v1|*`、`pty_ref_v1|*`，在变更前校验端点身份与代际，避免重启或替换窗格后误写入；
 - **诚实结果等级**：路由结算（`settle_write_outcome`）严格区分 `delivered`（`ok: true`，已确认执行/写回执）、`accepted`（`ok: false`、`code: "delivery_accepted"`、`delivery_state: "accepted"`、`retryable: false`、`fallback_allowed: false`——后端已受理 RPC 但无法证明完成）与 `unknown` / `not_delivered`（`ok: false`，绝不自动重试）。收到 `accepted` 或 `unknown` 时必须先检查实时状态，不可假定完成或盲目重发；
@@ -73,13 +73,18 @@
 | `label` | `write: delivered` | `unsupported` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `rm` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` | `write: delivered` |
 | `get` | `read` | `read` | `read` | `read` | `read` |
+| `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
+| `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
+| `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+
+在 `terminal.list`、`herdr_methods` 与 `herdr_inspect` 中，`delivery_state_max` 表示写动词的协议上限，而非当前端点可用性；实时可用性请查看 `capabilities`（例如未 opt-in 的 `tmux` 写动词会报 `unavailable`）。
 
 ### 各提供者边界与行为细节
 
 - **内置 PTY（`pty`，仅限 macOS / Linux）**：
   - 仅在 macOS 与 Linux 上可用（`pty_terminal::SUPPORTED`）；**Windows 调用 PTY 会以 `pty_unsupported_platform` 失败关闭**（ConPTY 支持留待后续实现）。仅限本机回环调用（远端/Edge 调用返回 `local_loopback_required`）。
   - 进程内有界宿主：最多 `32` 个并发终端、每个保留最多 `2000` 行 / `256 KiB` 历史输出，宿主退出时自动终止子进程；宿主重启会轮换 `ptygen_*`，旧 `pty_ref_v1|*` 引用失效（`stale_target`）。
-  - `run` 要求 `backend_instance: "pty"`、`argv`（`1`–`64` 个无 NUL 字符串，总长不超过 `32 KiB`）与受权 `cwd`，并持久化 `pty_creation_receipt`。写入（`send`、`keys`、`kill`、`label`、`rm`）必须携带代际绑定的 `terminal_ref`；`keys` 中 `Enter` 需 `allow_submit: true`（`submit_key_authorization_required`），`C-c` / `Ctrl+C` 需 `allow_interrupt: true`（`interrupt_key_authorization_required`）。
+  - `run` 要求 `backend_instance: "pty"`、`argv`（`1`–`64` 个无 NUL 字符串，总长不超过 `32 KiB`；`managed_shell: true` 时省略 `argv`）与受权 `cwd`，并持久化 `pty_creation_receipt`。写入（`send`、`keys`、`kill`、`label`、`rm`、`put`、`exec`）必须携带代际绑定的 `terminal_ref`；`keys` 中 `Enter` 需 `allow_submit: true`（`submit_key_authorization_required`），`C-c` / `Ctrl+C` 需 `allow_interrupt: true`（`interrupt_key_authorization_required`）。`put` 以 `O_NOFOLLOW` 原子投递到回执私有收件箱；`exec` 仅在校验通过的 `managed_shell=true` shell 内执行有界 `argv`（`shell_busy`/`shell_state_unknown` 先行拒绝）；`dispatch_agent` 不受支持（`agent_identity_unverifiable`）：PTY 子进程是调用方控制的任意代码，没有任何系统事实能证明它是所声明的受支持代理）。
   - `wait`：按 `text`（`1`–`512` 字节，无 NUL）和/或 `state: "exited"` 等待，支持 `timeout_ms`（`0`–`15000`，默认 `1000`）；同时间串行执行一次等待；支持请求取消（`request_cancelled`）；返回 `wait.outcome`（`matched`、`state_reached`、`exited` 或 `checkpoint`），并在快照截断或不完整时标记 `observation_gap: true`（绝不对截断历史误报 `matched`）。
   - `events`：使用统一观测游标 `toc1.<base64url>`（`schema_version: 1`、最大 `2048` 字节、`limit` 为 `1`–`100`、默认 `50`）输出增量事件：`baseline`、`state_changed`、`output_changed`、`label_changed`、`removed` 与 `observation_gap`；跨提供者游标报 `invalid_cursor`，对象或代际不匹配报 `stale_cursor`。
   - `label`：设置或清除（`null` 或 `1`–`128` 字节无控制字符字符串）持久化标签，受创建回执门禁保护（`creation_receipt_missing`），并在 `list`、`get`、`wait`、`events` 中投影。
@@ -94,7 +99,7 @@
   - **替换窗格围栏**：`send`、`keys` 与 `kill` 必须用活动创建回执核对全部五项实时身份（`pane_id`、哈希后的 `socket`、`endpoint_generation`、`object_generation` 与 `terminal_id`）。一旦 TUI 重启或替换了窗格（即使复用了同一 `pane_id`），调用一律以 `creation_receipt_missing`（`delivery_state: "not_delivered"`）失败关闭，对替换后的窗格零写入 RPC。
   - 当 `runtime.backend` 设为 `tui` 时，传统 `herdr_prompt`、`herdr_since` 与 `herdr_skill` 继续工作在 TUI workspace/pane 模型上。
 - **Herdr App / `herdr-core`（`hc`）**：
-  - 支持 `list`/`get`/`read`/`search`，以及全部结算为 `delivered` 的 `run`、`send`（需 `if` 条件）、`keys`（`allow_submit: true` / `allow_interrupt: true`）、`kill`（仅本机回环，需 `client_request_id`）与受管 `rm`。
+  - 支持 `list`/`get`/`read`/`search`，以及全部结算为 `delivered` 的 `run`、`send`（需 `if` 条件）、`keys`（`allow_submit: true` / `allow_interrupt: true`）、`kill`（仅本机回环，需 `client_request_id`）与受管 `rm`；`dispatch_agent` 不受支持（`agent_identity_unverifiable`），因 `herdr-core` 不提供权威实时代理身份。
 - **Superlogical Rex（`rex`）**：
   - 通过 Unix socket `/api/control` 上的 `rex.control.v1` WebSocket 连接（兼容 API revision `12`–`24`）。`run` 与 `send` 结算为 `delivered`；`keys` 与 `kill` 结算为 `accepted`（`delivery_accepted`）。`send`、`keys`、`kill` 均要求持久化创建回执（已有或仅带标签的块报 `creation_receipt_missing`）以及显式 `backend_instance`。
 
@@ -131,7 +136,7 @@
 
 - **本机回环调用方**：对 `herdr_mcp.terminal.*` 全部已支持动词开放（含 `pty`）；
 - **非回环 / Edge 转发的只读调用**（`terminal.list`、`terminal.get`、`terminal.read`、`terminal.search`）：必须匹配 `terminals.remote_read_allowlist`；该字段默认为空，未配置时一律以 `local_loopback_required` 拒绝；
-- **Edge 转发的可写调用**：Core、TUI、Rex 及已 opt-in tmux 上带创建回执门禁的 `terminal.run`、`terminal.send`、`terminal.keys` 可经 Edge 转发调用；`terminal.kill`、`terminal.rm` 以及全部 `pty` 操作始终仅限本机回环（`local_loopback_required`）；
+- **Edge 转发的可写调用**：Core、TUI、Rex 及已 opt-in tmux 上带创建回执门禁的 `terminal.run`、`terminal.send`、`terminal.keys` 可经 Edge 转发调用；`terminal.kill`、`terminal.rm`、`terminal.put`、`terminal.exec`、`terminal.dispatch_agent` 以及全部 `pty` 操作始终仅限本机回环（`local_loopback_required`）；
 - **显式 Core 观测路径**：`herdr_mcp.core.status`、`herdr_mcp.core.terminals.list`、`herdr_mcp.core.terminals.get` 与 `herdr_mcp.core.terminals.read` 可由 Edge 调用方免 `remote_read_allowlist` 执行只读观测；
 - **`none` 模式准入**：当 `runtime.backend` 为 `none` 时，内置 `pty`（macOS/Linux）及已显式登记的 `tmux` / `rex` 端点保留各自能力（`tmux` 写入仍需 `tmux_write_opt_in`），而 `core:` / `tui:` 选择器以及裸/未登记调用返回 `terminal_runtime_not_configured`。
 

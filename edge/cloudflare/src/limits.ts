@@ -220,7 +220,7 @@ export function classifyOp(op: string): OpClass {
 
 /**
  * Read-only `herdr_call` methods that may be retried after connection
- * ambiguity. All terminal write/mutation verbs (`run`, `send`, `keys`, `label`, `rm`, etc.)
+ * ambiguity. All terminal write/mutation verbs (`run`, `send`, `keys`, `label`, `rm`, `put`, `exec`, `dispatch_agent`, etc.)
  * and unknown `herdr_call` methods stay conservatively classified as
  * `mutating`.
  *

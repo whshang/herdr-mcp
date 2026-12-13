@@ -138,7 +138,7 @@ herdr-mcp webchat inspect SESSION_REF
 | `browser_session.archive` | `herdr-mcp webchat archive` | 対応 |
 | `browser_session.archive_status` | `herdr-mcp webchat archive-status` | 対応（読み取り専用の provider archive 状態照合） |
 | `browser_session.open` | `herdr-mcp webchat open` | 対応 |
-| `browser_dispatch.stop` | — | 対応する私有メソッド、CLI ラッパーなし |
+| `browser_dispatch.stop` | `herdr-mcp webchat stop` | 対応 |
 | `browser_message.append` | — | 非対応 |
 | `browser_composer.set_reasoning` / `set_apps` | — | 非対応 |
 | `browser_space.create` / `browser_space.open` | — | 非対応 |
@@ -199,6 +199,7 @@ herdr-mcp webchat send \
   [--work-chain-id WORK_CHAIN_ID]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 
 `send` は dispatch オブジェクトを返します。
@@ -209,11 +210,13 @@ herdr-mcp webchat dispatch-status DISPATCH_ID
 | `dispatch.delivery_state` | `applied`、`not_applied`、`uncertain`、`rejected`、`browser_offline`、`resource_unavailable`、`stopped` |
 | `dispatch.execution_state` | 対象ターンがまだ実行中か |
 | `dispatch.result.settled` / `assistant_message_ref` / `evidence_id` | そのターンの永続的な settlement 証拠 |
+| `dispatch.result.answer` | 認可済みかつ settled 済みのときに返る assistant 回答（`text` は最大 256 KiB で保存されたターンから切り出した 64 KiB の UTF-8 境界プレフィックス、`truncated`、`bytes` は元の完全なバイト長、`assistant_message_ref`、`evidence_id`）。未確定または `uncertain` のときは含まれません |
+| `dispatch.result.answer_unavailable` | settled 済みでも回答を投影できない場合に返ります。修復可能: `caller_grant_missing`（一致する provider-scope grant、または `authorization_principal_ref` を持つ非ローカル経路で一致する呼び出し元認可が不足しています。信頼された 0600 Unix IPC リスナー経由のローカル CLI はローカルで session grant を解決します。通常の loopback TCP 呼び出し元は対象外です）。修復不可: `scope_unavailable`、`no_turn`、`store_error` |
 | `replayed` | 同じ idempotency key で記録済み dispatch を返した場合 `true` |
 
-タイムアウト後の「再開」は再送**ではありません**。同じ `dispatch_id` で `dispatch-status` を読み、`uncertain` なら `herdr-mcp webchat inspect SESSION_REF` と実際のページを再観測してから判断します。`browser_offline` / `resource_unavailable` は対象が現在到達不能という意味です。待って再観測し、生存確認のために idempotency key を変えないでください。`browser_session.create` では、返された証拠が `message_submitted=false` かつ `retry_safe=true` を明示的に証明する一時的な `resource_unavailable` に限り、再観測後に同じ key で再 actuation できます。Runtime はその reservation を `not_applied` として永続化します。`uncertain` は reconciliation 専用のままで、`source_session_unavailable` が自動的に別の対象へ切り替わることもありません。
+タイムアウト後の「再開」は再送**ではありません**。同じ `dispatch_id` で `dispatch-status` を読み、`uncertain` なら `herdr-mcp webchat inspect SESSION_REF` と実際のページを再観測してから判断します。`browser_offline` / `resource_unavailable` は対象が現在到達不能という意味です。待って再観測し、生存確認のために idempotency key を変えないでください。`browser_session.create` では、返された証拠が `message_submitted=false` かつ `retry_safe=true` を明示的に証明する一時的な `resource_unavailable` に限り、再観測後に同じ key で再 actuation できます。Runtime はその reservation を `not_applied` として永続化します。`uncertain` は reconciliation 専用のままで、`source_session_unavailable` が自動的に別の対象へ切り替わることもありません。呼び出し元スコープ内で settled 済みの dispatch のみが `dispatch.result.answer` を含みます（settled 前の一部テキストは決して返しません）。非ローカルの呼び出し元は一致する provider-scope grant と、`authorization_principal_ref` が記録されている場合は一致する呼び出し元認可が必要です（認可欠落は拒否されます）。信頼されたローカル loopback/IPC CLI 経路は許可され、ローカルで session grant を解決します。
 
-実行中ターンの停止は別の私有操作（`herdr_mcp.browser_dispatch.stop`）で、現在 CLI ラッパーはありません。CLI しか無い場合はその境界を正直に報告し、停止したふりをしないでください。
+実行中ターンの停止には `herdr-mcp webchat stop DISPATCH_ID`（`herdr_mcp.browser_dispatch.stop` のラッパー）を使います。拡張の実停止証拠（`generation_stopped` / `rejected`）に基づいて `stop_outcome`（`stopped`、`stop_requested`、`already_settled`、`not_stopped`）を正直に返し（`already_settled` は dispatch の永続化された settled 状態に基づきます）、すでに settled の dispatch は終端状態のまま上書きされません。
 
 ### ワークフロー D —— Canonical handoff
 
@@ -357,7 +360,7 @@ Agent は次の順で進めます。
 存在しない能力に対して文書や実装を積み上げないよう、ここを明示します。
 
 - **非対応の browser 操作**（runtime は `code: "unsupported"` を返す）：`browser_space.create`、`browser_space.open`、`browser_message.append`、`browser_composer.set_reasoning`、`browser_composer.set_apps`、および `reasoning_effort` か `required_apps` を伴う `browser_dispatch.submit`。
-- **対応しているが現在 CLI ラッパーが無いもの**：`browser_dispatch.stop`、`browser_endpoint.inspect`、`browser_space.inspect`。runtime MCP の私有メソッド境界から到達できます。`browser_session.open` は `herdr-mcp webchat open` で利用できます。
+- **対応しているが現在 CLI ラッパーが無いもの**：`browser_endpoint.inspect`、`browser_space.inspect`。runtime MCP の私有メソッド境界から到達できます。`browser_session.open` は `herdr-mcp webchat open` で利用でき、`browser_dispatch.stop` は `herdr-mcp webchat stop` で利用できます。
 - **Handoff**：canonical な準備経路は `herdr_mcp.browser_handoff.prepare` で、ローカル Agent は `herdr-mcp webchat handoff` から使います（再利用し、続けて source ベースの配送を行う）。Web planner と extension HUD は引き続き私有メソッドを直接呼びます。通常の `webchat create` も正確な source-window affinity のため `--source-url` を受け取れますが、handoff packet の生成や書き換えは行いません。
 - **`ego-browser`** は開発/UAT インフラで、ユーザー依存でも、この control plane の代替でもありません。
 - **公開されていないもの**：ユーザーの非公開 ChatGPT 履歴本文の読み出し、dispatch 契約での添付送信、任意の DOM アクセス、registry が報告しない provider。

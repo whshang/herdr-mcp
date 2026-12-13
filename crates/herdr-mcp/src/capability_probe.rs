@@ -173,8 +173,12 @@ fn reported_bool(source: &str, observed_at_ms: i64, detail: String) -> Evidence<
     }
 }
 
-fn safe_self_description_agent(agent: &str) -> bool {
+pub(crate) fn is_supported_agent_kind(agent: &str) -> bool {
     SAFE_SELF_DESCRIPTION_AGENTS.contains(&agent)
+}
+
+fn safe_self_description_agent(agent: &str) -> bool {
+    is_supported_agent_kind(agent)
 }
 
 #[derive(Debug, Default)]

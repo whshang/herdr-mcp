@@ -42,8 +42,9 @@ use crate::config::{
 use crate::core_terminal::{self, CORE_BUILTIN_ALIAS, CORE_REF_PREFIX, CoreEndpointConfig};
 use crate::paths::RuntimePaths;
 use crate::progressive_skills::{
-    TERMINAL_EVENTS_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
-    TERMINAL_LABEL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
+    TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD,
+    TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
     TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
 };
 use crate::pty_terminal;
@@ -85,17 +86,36 @@ static TERMINAL_WAIT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg_attr(not(unix), allow(dead_code))]
 const REX_FANOUT_MAX_THREADS: usize = 8;
 
+/// Namespace-level capability summary for `terminal_write_refusal` and
+/// empty-endpoint `terminal.list` responses. Derived from
+/// `TERMINAL_VERB_DESCRIPTORS` through `capability_state`: a verb is
+/// `"supported"` if any backend supports it, otherwise `"unsupported"`.
+/// Legacy non-verb keys `send_keys` and `send_text` are kept as
+/// `"unsupported"` for backward key-set compatibility.
 fn capabilities_json() -> Value {
-    json!({
-        "list": "supported",
-        "get": "supported",
-        "read": "supported",
-        "search": "supported",
-        "send_keys": "unsupported",
-        "send_text": "unsupported",
-        "run": "unsupported",
-        "exec": "unsupported",
-    })
+    const ALL_BACKENDS: [TerminalBackendKind; 5] = [
+        TerminalBackendKind::Core,
+        TerminalBackendKind::Tui,
+        TerminalBackendKind::Tmux,
+        TerminalBackendKind::Rex,
+        TerminalBackendKind::Pty,
+    ];
+    let mut map = Map::new();
+    for desc in TERMINAL_VERB_DESCRIPTORS {
+        let supported = ALL_BACKENDS.iter().any(|&kind| {
+            let available = kind != TerminalBackendKind::Pty || pty_terminal::SUPPORTED;
+            capability_state(desc, kind, available, true) == "supported"
+        });
+        let state = if supported {
+            "supported"
+        } else {
+            "unsupported"
+        };
+        map.insert(desc.verb.to_owned(), json!(state));
+    }
+    map.insert("send_keys".to_owned(), json!("unsupported"));
+    map.insert("send_text".to_owned(), json!("unsupported"));
+    Value::Object(map)
 }
 
 fn provider_kind_str(kind: TerminalBackendKind) -> &'static str {
@@ -267,7 +287,58 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         rex: VerbSupport::Read,
         pty: VerbSupport::Read,
     },
+    TerminalVerbDescriptor {
+        verb: "put",
+        method: TERMINAL_PUT_METHOD,
+        core: VerbSupport::Write("delivered"),
+        tui: VerbSupport::Write("delivered"),
+        tmux: VerbSupport::Write("delivered"),
+        rex: VerbSupport::Write("delivered"),
+        pty: VerbSupport::Write("delivered"),
+    },
+    TerminalVerbDescriptor {
+        verb: "exec",
+        method: TERMINAL_EXEC_METHOD,
+        // The `.started` proof file is written by the same-UID shell the
+        // caller controls and is therefore forgeable, so exec can never
+        // settle above accepted for any provider (PAR7 identity rule).
+        core: VerbSupport::Write("accepted"),
+        tui: VerbSupport::Write("accepted"),
+        tmux: VerbSupport::Write("accepted"),
+        rex: VerbSupport::Write("accepted"),
+        pty: VerbSupport::Write("accepted"),
+    },
+    TerminalVerbDescriptor {
+        verb: "dispatch_agent",
+        method: TERMINAL_DISPATCH_AGENT_METHOD,
+        core: VerbSupport::Unsupported,
+        tui: VerbSupport::Write("delivered"),
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Unsupported,
+    },
 ];
+
+/// The one capability state used by every projection: declared support first,
+/// then whether writes are enabled on this endpoint (tmux write opt-in,
+/// `HERDR_MCP_READONLY=1`, or remote read-only projection), then endpoint
+/// availability.
+fn capability_state(
+    desc: &TerminalVerbDescriptor,
+    kind: TerminalBackendKind,
+    available: bool,
+    write_enabled: bool,
+) -> &'static str {
+    if !desc.is_supported(kind) {
+        "unsupported"
+    } else if matches!(desc.support(kind), VerbSupport::Write(_)) && !write_enabled {
+        "unavailable"
+    } else if available {
+        "supported"
+    } else {
+        "unavailable"
+    }
+}
 
 fn provider_capabilities_json(
     kind: TerminalBackendKind,
@@ -278,24 +349,40 @@ fn provider_capabilities_json(
         .iter()
         .filter(|desc| desc.support(kind) != VerbSupport::Undeclared)
         .map(|desc| {
-            let state = if desc.is_supported(kind) {
-                if kind == TerminalBackendKind::Tmux
-                    && matches!(desc.support(kind), VerbSupport::Write(_))
-                    && !write_enabled
-                {
-                    "unavailable"
-                } else if available {
-                    "supported"
-                } else {
-                    "unavailable"
-                }
-            } else {
-                "unsupported"
-            };
+            let state = capability_state(desc, kind, available, write_enabled);
             (desc.verb.to_owned(), json!(state))
         })
         .collect();
     Value::Object(map)
+}
+
+/// Endpoint-scoped capability projection for a single tmux endpoint
+/// (`terminal.list` `endpoints[]`, `terminal.get`). It keeps the declared tmux
+/// matrix's own key set (`send_keys`/`send_text` stay `unsupported`) but routes
+/// every write verb through `capability_state`, so it can never advertise a
+/// write verb the endpoint's write opt-in refuses.
+fn tmux_endpoint_capabilities_json(write_opt_in: bool) -> Value {
+    let mut capabilities = tmux_terminal::capabilities_json();
+    let Some(map) = capabilities.as_object_mut() else {
+        return capabilities;
+    };
+    for desc in TERMINAL_VERB_DESCRIPTORS {
+        if !matches!(
+            desc.support(TerminalBackendKind::Tmux),
+            VerbSupport::Write(_)
+        ) {
+            continue;
+        }
+        if let Some(state) = map.get_mut(desc.verb) {
+            *state = json!(capability_state(
+                desc,
+                TerminalBackendKind::Tmux,
+                true,
+                write_opt_in
+            ));
+        }
+    }
+    capabilities
 }
 
 fn resolved_tmux_write_alias(
@@ -630,6 +717,7 @@ impl ProviderInventory {
                 .cmp(provider_kind_str(b.kind))
                 .then_with(|| a.instance.cmp(&b.instance))
         });
+        let writes_allowed = access.writes_allowed();
         self.0
             .into_iter()
             .map(|e| {
@@ -642,7 +730,7 @@ impl ProviderInventory {
                     "available": available,
                     "reason": e.reason,
                     "generation": e.generation,
-                    "capabilities": provider_capabilities_json(e.kind, available, e.write_enabled),
+                    "capabilities": provider_capabilities_json(e.kind, available, e.write_enabled && writes_allowed),
                 });
                 // A PTY row reports its delivery limits only while the provider is
                 // actually available; every other provider always reports them.
@@ -971,6 +1059,14 @@ pub(crate) enum TerminalReadAccess<'a> {
 }
 
 impl<'a> TerminalReadAccess<'a> {
+    /// Single decision point for whether capability projections may report
+    /// write verbs as usable: writes are local-loopback-only and closed in
+    /// readonly mode.
+    fn writes_allowed(&self) -> bool {
+        !crate::mutation::readonly_mode()
+            && matches!(self, TerminalReadAccess::LoopbackUnrestricted)
+    }
+
     fn allows_endpoint(&self, alias: &str) -> bool {
         match self {
             Self::LoopbackUnrestricted => true,
@@ -1640,6 +1736,23 @@ pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
                 if method == TERMINAL_RM_METHOD {
                     return pty_terminal::rm(method, params);
                 }
+                if method == TERMINAL_PUT_METHOD {
+                    return pty_terminal::put(method, params);
+                }
+                if method == TERMINAL_EXEC_METHOD {
+                    return pty_terminal::exec(
+                        method,
+                        params,
+                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                    );
+                }
+                if method == TERMINAL_DISPATCH_AGENT_METHOD {
+                    return pty_terminal::dispatch_agent(
+                        method,
+                        params,
+                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                    );
+                }
                 if matches!(
                     method,
                     TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD
@@ -1905,6 +2018,15 @@ fn terminal_write_call_inner(
                 TERMINAL_LABEL_METHOD => {
                     core_terminal::handle_label(&core_config, &mut store, object, deadline)
                 }
+                TERMINAL_PUT_METHOD => {
+                    core_terminal::handle_routed_put(&core_config, &store, object, deadline)
+                }
+                TERMINAL_EXEC_METHOD => {
+                    core_terminal::handle_exec(&core_config, &store, object, deadline)
+                }
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    core_terminal::handle_dispatch_agent(&core_config, &mut store, object, deadline)
+                }
                 _ => terminal_write_refusal(method),
             }
         }
@@ -1915,6 +2037,9 @@ fn terminal_write_call_inner(
                     | TERMINAL_KEYS_METHOD
                     | TERMINAL_KILL_METHOD
                     | TERMINAL_LABEL_METHOD
+                    | TERMINAL_PUT_METHOD
+                    | TERMINAL_EXEC_METHOD
+                    | TERMINAL_DISPATCH_AGENT_METHOD
             ) {
                 return terminal_write_refusal(method);
             }
@@ -1935,6 +2060,15 @@ fn terminal_write_call_inner(
                         }
                         TERMINAL_LABEL_METHOD => {
                             "herdr_mcp.terminal.label on Rex requires an explicit 'backend_instance' selector"
+                        }
+                        TERMINAL_PUT_METHOD => {
+                            "herdr_mcp.terminal.put on Rex requires an explicit 'backend_instance' selector"
+                        }
+                        TERMINAL_EXEC_METHOD => {
+                            "herdr_mcp.terminal.exec on Rex requires an explicit 'backend_instance' selector"
+                        }
+                        TERMINAL_DISPATCH_AGENT_METHOD => {
+                            "herdr_mcp.terminal.dispatch_agent on Rex requires an explicit 'backend_instance' selector"
                         }
                         _ => {
                             "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
@@ -1963,6 +2097,11 @@ fn terminal_write_call_inner(
                 TERMINAL_KEYS_METHOD => rex_terminal::handle_keys(&endpoint, object, deadline),
                 TERMINAL_KILL_METHOD => rex_terminal::handle_kill(&endpoint, object, deadline),
                 TERMINAL_LABEL_METHOD => rex_terminal::handle_label(&endpoint, object, deadline),
+                TERMINAL_PUT_METHOD => rex_terminal::handle_put(&endpoint, object, deadline),
+                TERMINAL_EXEC_METHOD => rex_terminal::handle_exec(&endpoint, object, deadline),
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    rex_terminal::handle_dispatch_agent(&endpoint, object, deadline)
+                }
                 _ => terminal_write_refusal(method),
             }
         }
@@ -2035,6 +2174,51 @@ fn terminal_write_call_inner(
                         deadline,
                     )
                 }
+                TERMINAL_PUT_METHOD => {
+                    let store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_put(
+                        &config.terminals,
+                        &tmux_bin,
+                        &store,
+                        object,
+                        deadline,
+                    )
+                }
+                TERMINAL_EXEC_METHOD => {
+                    let store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_exec(
+                        &config.terminals,
+                        &tmux_bin,
+                        &store,
+                        object,
+                        deadline,
+                    )
+                }
+                TERMINAL_DISPATCH_AGENT_METHOD => {
+                    let mut store = match core_terminal::open_default_state_store() {
+                        Ok(store) => store,
+                        Err(error) => {
+                            return router_error_json(method, "state_store_unavailable", error);
+                        }
+                    };
+                    tmux_terminal::handle_dispatch_agent(
+                        &config.terminals,
+                        &tmux_bin,
+                        &mut store,
+                        object,
+                        deadline,
+                    )
+                }
                 _ => terminal_write_refusal(method),
             }
         }
@@ -2087,6 +2271,9 @@ fn tui_terminal_write(
     object: &Map<String, Value>,
     deadline: Instant,
 ) -> Value {
+    if let Err(refusal) = crate::mutation::check_global(method) {
+        return refusal;
+    }
     let TuiEndpointConfig::Configured(socket_path) = config else {
         return tui_terminal::TuiError::new(
             "tui_unconfigured",
@@ -2102,12 +2289,407 @@ fn tui_terminal_write(
         Ok(store) => store,
         Err(error) => return router_error_json(method, "state_store_unavailable", error),
     };
+    if method == TERMINAL_PUT_METHOD {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "machine"
+                    | "backend_instance"
+                    | "target"
+                    | "terminal_ref"
+                    | "expected_generation"
+                    | "source_path"
+                    | "content_base64"
+                    | "name"
+            ) {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    format!("{method} does not accept parameter '{key}'"),
+                )
+                .into_json(method);
+            }
+        }
+        let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline)
+        {
+            Ok(receipt) => receipt,
+            Err(error) => return error,
+        };
+        let Some(receipt_cwd) = receipt
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return tui_terminal::TuiError::new(
+                "put_cwd_missing",
+                "TUI creation receipt has no working directory; pass cwd on terminal.run",
+            )
+            .into_json(method);
+        };
+        let payload = match crate::terminal_ops::extract_and_validate_put_payload(object) {
+            Ok(payload) => payload,
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "code": err.code,
+                    "method": method,
+                    "runtime": "tui",
+                    "delivery_state": err.delivery_state,
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": err.message,
+                });
+            }
+        };
+        let receipt_op_id = receipt["op_id"].as_str().unwrap_or("tui_run");
+        let published = match crate::terminal_ops::publish_put_to_receipt_inbox(
+            receipt_cwd,
+            receipt_op_id,
+            &payload,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "code": err.code,
+                    "method": method,
+                    "runtime": "tui",
+                    "delivery_state": err.delivery_state,
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": err.message,
+                });
+            }
+        };
+        return json!({
+            "ok": true,
+            "method": method,
+            "runtime": "tui",
+            "backend_kind": "tui",
+            "backend_instance": TUI_BUILTIN_ALIAS,
+            "delivery_state": "delivered",
+            "fallback_allowed": false,
+            "creation_receipt_op_id": receipt_op_id,
+            "pane_id": receipt["pane_id"],
+            "target": format!("tui:{}", receipt["pane_id"].as_str().unwrap_or_default()),
+            "name": payload.name,
+            "path": published.to_string_lossy(),
+            "bytes": payload.bytes.len(),
+            "sha256": payload.sha256,
+            "source_root": payload
+                .source_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        });
+    }
+    if method == TERMINAL_EXEC_METHOD {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "machine"
+                    | "backend_instance"
+                    | "target"
+                    | "terminal_ref"
+                    | "expected_generation"
+                    | "argv"
+                    | "cwd"
+                    | "confirm_timeout_ms"
+            ) {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    format!("{method} does not accept parameter '{key}'"),
+                )
+                .into_json(method);
+            }
+        }
+        let argv = match crate::terminal_ops::validate_exec_argv(object) {
+            Ok(argv) => argv,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let confirm_timeout = match crate::terminal_ops::parse_exec_confirm_timeout(object) {
+            Ok(t) => t,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline)
+        {
+            Ok(receipt) => receipt,
+            Err(error) => return error,
+        };
+        let receipt_op_id = receipt["op_id"].as_str().unwrap_or("tui_run");
+        let shell = match crate::terminal_ops::verify_managed_shell_ready(&store, receipt_op_id) {
+            Ok(shell) => shell,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let exec_cwd = match crate::terminal_ops::resolve_exec_cwd(
+            object,
+            receipt
+                .get("cwd")
+                .and_then(Value::as_str)
+                .or(Some(shell.record.cwd.as_str())),
+        ) {
+            Ok(cwd) => cwd,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let job = match crate::terminal_ops::stage_exec_job(&shell, &argv, &exec_cwd) {
+            Ok(job) => job,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
+        let client = crate::herdr::HerdrClient::new(socket_path);
+        if let Err(err) = client.call_with_timeout(
+            "pane.send_text",
+            json!({"pane_id": pane_id, "text": job.launch_line}),
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+        }
+        let conf =
+            crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
+        let mut resp = json!({
+            "ok": true,
+            "method": method,
+            "runtime": "tui",
+            "backend_kind": "tui",
+            "backend_instance": TUI_BUILTIN_ALIAS,
+            "fallback_allowed": false,
+            "creation_receipt_op_id": receipt_op_id,
+            "pane_id": pane_id,
+            "target": format!("tui:{pane_id}"),
+            "cwd": exec_cwd.to_string_lossy(),
+        });
+        crate::terminal_ops::apply_exec_confirmation(&mut resp, &job, conf);
+        return resp;
+    }
+    if method == TERMINAL_DISPATCH_AGENT_METHOD {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "machine"
+                    | "backend_instance"
+                    | "target"
+                    | "terminal_ref"
+                    | "expected_generation"
+                    | "prompt"
+                    | "agent_kind"
+                    | "parent_session_ref"
+            ) {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    format!("{method} does not accept parameter '{key}'"),
+                )
+                .into_json(method);
+            }
+        }
+        let prompt = match crate::terminal_ops::validate_dispatch_prompt(object) {
+            Ok(p) => p,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let requested_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+            Ok(k) => k,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let parent_session_ref = match crate::terminal_ops::optional_parent_session_ref(object) {
+            Ok(p) => p,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline)
+        {
+            Ok(receipt) => receipt,
+            Err(error) => return error,
+        };
+        let receipt_op_id = receipt["op_id"].as_str().unwrap_or("tui_run");
+        let binding = match crate::terminal_ops::load_and_verify_agent_binding(
+            &store,
+            receipt_op_id,
+            requested_kind.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
+        let client = crate::herdr::HerdrClient::new(socket_path);
+        let agent_info = match client.call_with_timeout(
+            "agent.get",
+            json!({"pane_id": pane_id}),
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let Some(agent_obj) = agent_info.get("agent").and_then(Value::as_object) else {
+            return tui_terminal::TuiError::new(
+                "agent_state_unknown",
+                format!("TUI agent.get on '{pane_id}' returned no agent object"),
+            )
+            .into_json(method);
+        };
+        let live_kind = agent_obj
+            .get("kind")
+            .or_else(|| agent_obj.get("agent_kind"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(kind) = live_kind else {
+            return tui_terminal::TuiError::new(
+                "agent_state_unknown",
+                format!(
+                    "TUI agent.get on '{pane_id}' reports no live agent kind; refusing dispatch_agent with zero writes"
+                ),
+            )
+            .into_json(method);
+        };
+        if !crate::capability_probe::is_supported_agent_kind(kind) {
+            return tui_terminal::TuiError::new(
+                "unsupported_agent_kind",
+                format!("live TUI agent kind '{kind}' is not in the supported agent allowlist"),
+            )
+            .into_json(method);
+        }
+        if !kind.eq_ignore_ascii_case(&binding.agent_kind) {
+            return tui_terminal::TuiError::new(
+                "agent_kind_mismatch",
+                format!(
+                    "live TUI agent kind '{kind}' does not match bound agent '{}'",
+                    binding.agent_kind
+                ),
+            )
+            .into_json(method);
+        }
+        let visibility = crate::agent_visibility::AgentVisibility::from_env();
+        if !visibility.is_visible(agent_obj.get("name").and_then(Value::as_str), Some(kind)) {
+            return tui_terminal::TuiError::new(
+                "agent_not_allowed",
+                "agent on target TUI pane is hidden by HERDR_MCP_AGENT_ALLOW",
+            )
+            .into_json(method);
+        }
+        let live_status = agent_obj
+            .get("status")
+            .or_else(|| agent_obj.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if let Err((code, msg)) = crate::terminal_ops::classify_agent_readiness(live_status) {
+            return tui_terminal::TuiError::new(code, msg).into_json(method);
+        }
+        if Instant::now() >= deadline {
+            return tui_terminal::TuiError::deadline_exceeded(
+                "overall deadline exceeded before dispatching to TUI agent",
+            )
+            .into_json(method);
+        }
+        let prompt_resp = match client.call_with_timeout(
+            "agent.prompt",
+            json!({"pane_id": pane_id, "text": prompt, "prompt": prompt}),
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            }
+        };
+        let has_prompt_receipt = prompt_resp
+            .get("prompt")
+            .and_then(Value::as_object)
+            .is_some_and(|p| {
+                p.get("prompt_id")
+                    .or_else(|| p.get("turn_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || p.get("accepted").and_then(Value::as_bool) == Some(true)
+            });
+        let (delivery_state, task_state, ok) = if has_prompt_receipt {
+            ("delivered", "submitted", true)
+        } else {
+            ("accepted", "accepted", false)
+        };
+        let target = format!("tui:{pane_id}");
+        let dispatch_id = match crate::terminal_ops::record_agent_dispatch(
+            &mut store,
+            crate::terminal_ops::AgentDispatchRecordInput {
+                receipt_op_id,
+                backend_kind: "tui",
+                backend_instance: TUI_BUILTIN_ALIAS,
+                target: &target,
+                agent_kind: &binding.agent_kind,
+                parent_session_ref: parent_session_ref.as_deref(),
+                delivery_state,
+                task_state,
+            },
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                return json!({
+                    "ok": false,
+                    "code": "state_store_unavailable",
+                    "method": method,
+                    "runtime": "tui",
+                    "delivery_state": "unknown",
+                    "retryable": false,
+                    "fallback_allowed": false,
+                    "message": format!("dispatched to TUI agent, but task ledger persist failed: {error}"),
+                });
+            }
+        };
+        let mut resp = json!({
+            "ok": ok,
+            "method": method,
+            "runtime": "tui",
+            "backend_kind": "tui",
+            "backend_instance": TUI_BUILTIN_ALIAS,
+            "delivery_state": delivery_state,
+            "fallback_allowed": false,
+            "creation_receipt_op_id": receipt_op_id,
+            "dispatch_id": dispatch_id,
+            "agent_kind": binding.agent_kind,
+            "parent_session_ref": parent_session_ref,
+            "task_state": task_state,
+            "task_terminal_state": Value::Null,
+            "task_completed": false,
+            "pane_id": pane_id,
+            "target": target,
+            "prompt": prompt_resp.get("prompt").cloned().unwrap_or(Value::Null),
+        });
+        if delivery_state == "accepted" {
+            resp["code"] = json!("delivery_accepted");
+            resp["retryable"] = json!(false);
+        }
+        return resp;
+    }
     let receipt = match tui_creation_receipt(&mut store, socket_path, object, method, deadline) {
         Ok(receipt) => receipt,
         Err(error) => return error,
     };
     let client = crate::herdr::HerdrClient::new(socket_path);
     if method == TERMINAL_RUN_METHOD {
+        if let Some(cmd) = receipt.get("managed_shell_command").and_then(Value::as_str) {
+            let response = client.call_with_timeout(
+                "pane.send_text",
+                json!({"pane_id": receipt["pane_id"], "text": format!("{cmd}\n")}),
+                deadline.saturating_duration_since(Instant::now()),
+            );
+            let mut resp = tui_write_response(method, &receipt, response, "run");
+            resp["managed_shell"] = json!(true);
+            return resp;
+        }
         let Some(argv) = object.get("argv").and_then(Value::as_array) else {
             return tui_terminal::TuiError::new("invalid_params", "terminal.run requires argv[]")
                 .into_json(method);
@@ -2130,7 +2712,11 @@ fn tui_terminal_write(
             json!({"pane_id": receipt["pane_id"], "text": format!("{command}\n")}),
             deadline.saturating_duration_since(Instant::now()),
         );
-        return tui_write_response(method, &receipt, response, "run");
+        let mut resp = tui_write_response(method, &receipt, response, "run");
+        if let Some(kind) = receipt.get("agent_kind").and_then(Value::as_str) {
+            resp["agent_kind"] = json!(kind);
+        }
+        return resp;
     }
     let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
     let response = match method {
@@ -2199,39 +2785,160 @@ fn tui_creation_receipt(
             )
             .into_json(method));
         }
+        let validated_cwd = match object.get("cwd") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw_cwd)) => {
+                match crate::runtime_adapter::validate_core_spawn_cwd(raw_cwd) {
+                    Ok(canonical) => Some(canonical.to_string_lossy().into_owned()),
+                    Err(refusal) => {
+                        let code = match refusal.get("code").and_then(Value::as_str) {
+                            Some("protected_path") => "protected_path",
+                            Some("path_outside_allowed_roots") => "path_outside_allowed_roots",
+                            Some("root_not_whitelisted") => "root_not_whitelisted",
+                            _ => "invalid_params",
+                        };
+                        let msg = refusal
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("invalid cwd for herdr_mcp.terminal.run");
+                        return Err(tui_terminal::TuiError::new(code, msg).into_json(method));
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.run cwd must be a string",
+                )
+                .into_json(method));
+            }
+        };
+        let managed_shell = match crate::terminal_ops::parse_managed_shell_flag(object) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(tui_terminal::TuiError::new(err.code, err.message).into_json(method));
+            }
+        };
+        let agent_kind = match crate::terminal_ops::parse_and_validate_agent_kind(object) {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(tui_terminal::TuiError::new(err.code, err.message).into_json(method));
+            }
+        };
+        if managed_shell && agent_kind.is_some() {
+            return Err(tui_terminal::TuiError::new(
+                "invalid_params",
+                "managed_shell and agent_kind are mutually exclusive on terminal.run",
+            )
+            .into_json(method));
+        }
+        let mut agent_binding = if let Some(ref kind) = agent_kind {
+            Some(
+                crate::terminal_ops::prepare_agent_binding(kind).map_err(|err| {
+                    tui_terminal::TuiError::new(err.code, err.message).into_json(method)
+                })?,
+            )
+        } else {
+            None
+        };
+        let mut managed_spec: Option<crate::terminal_ops::ManagedShellSpec> = None;
+        let managed_shell_command = if managed_shell {
+            if object.get("argv").is_some_and(|v| !v.is_null()) {
+                return Err(tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "argv must be omitted when managed_shell=true",
+                )
+                .into_json(method));
+            }
+            let Some(ref cwd_str) = validated_cwd else {
+                return Err(tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.run with managed_shell=true requires cwd",
+                )
+                .into_json(method));
+            };
+            let spec = crate::terminal_ops::prepare_managed_shell(std::path::Path::new(cwd_str))
+                .map_err(|err| {
+                    tui_terminal::TuiError::new(err.code, err.message).into_json(method)
+                })?;
+            let cmd = format!(
+                "cd {} && {} {}",
+                tui_shell_quote(cwd_str),
+                tui_shell_quote(&spec.argv[0]),
+                tui_shell_quote(&spec.argv[1]),
+            );
+            managed_spec = Some(spec);
+            Some(cmd)
+        } else {
+            None
+        };
         let client = crate::herdr::HerdrClient::new(socket_path);
         let params = json!({"workspace_id": workspace_id, "focus": false});
-        let created = client
-            .call_with_timeout(
-                "tab.create",
-                params,
-                deadline.saturating_duration_since(Instant::now()),
-            )
-            .map_err(|error| {
-                tui_terminal::TuiError::new(error.code, error.message).into_json(method)
-            })?;
+        let created = match client.call_with_timeout(
+            "tab.create",
+            params,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            Ok(c) => c,
+            Err(error) => {
+                if let Some(spec) = managed_spec.take() {
+                    spec.cleanup();
+                }
+                if let Some(binding) = agent_binding.take() {
+                    binding.cleanup();
+                }
+                return Err(
+                    tui_terminal::TuiError::new(error.code, error.message).into_json(method)
+                );
+            }
+        };
         let pane = created
             .get("root_pane")
             .or_else(|| created.get("pane"))
             .unwrap_or(&created);
-        let pane_id = pane.get("pane_id").and_then(Value::as_str).ok_or_else(|| {
-            tui_terminal::TuiError::new("run_unconfirmed", "tab.create returned no pane id")
-                .into_json(method)
-        })?;
+        let Some(pane_id) = pane.get("pane_id").and_then(Value::as_str) else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
+            return Err(tui_terminal::TuiError::new(
+                "run_unconfirmed",
+                "tab.create returned no pane id",
+            )
+            .into_json(method));
+        };
         let terminal_id = pane
             .get("terminal_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let resolved = tui_terminal::resolve_single_pane(
+        let resolved = match tui_terminal::resolve_single_pane(
             socket_path,
             &serde_json::from_value(json!({"target": format!("tui:{pane_id}")})).map_err(|_| {
                 tui_terminal::TuiError::new("run_unconfirmed", "invalid created pane target")
                     .into_json(method)
             })?,
             deadline,
-        )
-        .map_err(|error| error.into_json(method))?;
+        ) {
+            Ok(r) => r,
+            Err(error) => {
+                if let Some(spec) = managed_spec.take() {
+                    spec.cleanup();
+                }
+                if let Some(binding) = agent_binding.take() {
+                    binding.cleanup();
+                }
+                return Err(error.into_json(method));
+            }
+        };
         let Some(endpoint_generation) = resolved.info.endpoint_generation.clone() else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
             return Err(tui_terminal::TuiError::new(
                 "run_unconfirmed",
                 "TUI endpoint generation could not be established",
@@ -2239,38 +2946,78 @@ fn tui_creation_receipt(
             .into_json(method));
         };
         let Some(terminal_id) = terminal_id.or_else(|| resolved.record.terminal_id.clone()) else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
             return Err(tui_terminal::TuiError::new(
                 "run_unconfirmed",
                 "created TUI pane has no terminal identity",
             )
             .into_json(method));
         };
-        let object_generation = resolved
-            .record
-            .object_generation(&resolved.info)
-            .ok_or_else(|| {
-                tui_terminal::TuiError::new(
-                    "run_unconfirmed",
-                    "created TUI pane has no object generation",
-                )
-                .into_json(method)
-            })?;
+        let Some(object_generation) = resolved.record.object_generation(&resolved.info) else {
+            if let Some(spec) = managed_spec.take() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.take() {
+                binding.cleanup();
+            }
+            return Err(tui_terminal::TuiError::new(
+                "run_unconfirmed",
+                "created TUI pane has no object generation",
+            )
+            .into_json(method));
+        };
         let op_id = format!("tui_run_{}", now_epoch_ms_i64());
-        let receipt = json!({"op_id": op_id, "pane_id": pane_id, "terminal_id": terminal_id, "socket": tui_terminal::endpoint_identity_for_path(socket_path), "endpoint_generation": endpoint_generation, "object_generation": object_generation});
+        let mut receipt = json!({"op_id": op_id, "pane_id": pane_id, "terminal_id": terminal_id, "socket": tui_terminal::endpoint_identity_for_path(socket_path), "endpoint_generation": endpoint_generation, "object_generation": object_generation});
+        if let Some(cwd) = validated_cwd {
+            receipt["cwd"] = json!(cwd);
+        }
+        if let Some(ref kind) = agent_kind {
+            receipt["agent_kind"] = json!(kind);
+        }
+        if let Some(cmd) = managed_shell_command {
+            receipt["managed_shell"] = json!(true);
+            receipt["managed_shell_command"] = json!(cmd);
+        }
         let encoded = receipt.to_string();
-        store
-            .put_operation_ledger(OperationLedgerInput {
-                op_id: &format!("tui_receipt:{op_id}"),
-                kind: TUI_CREATION_RECEIPT_KIND,
-                idempotency_key: None,
-                request_hash: None,
-                phase: "active",
-                state: "created",
-                result_json: &encoded,
-                now_ms: now_epoch_ms_i64(),
-                expires_at: None,
-            })
-            .map_err(|error| router_error_json(method, "creation_receipt_persist_failed", error))?;
+        if let Err(error) = store.put_operation_ledger(OperationLedgerInput {
+            op_id: &format!("tui_receipt:{op_id}"),
+            kind: TUI_CREATION_RECEIPT_KIND,
+            idempotency_key: None,
+            request_hash: None,
+            phase: "active",
+            state: "created",
+            result_json: &encoded,
+            now_ms: now_epoch_ms_i64(),
+            expires_at: None,
+        }) {
+            if let Some(spec) = managed_spec.as_ref() {
+                spec.cleanup();
+            }
+            if let Some(binding) = agent_binding.as_ref() {
+                binding.cleanup();
+            }
+            return Err(router_error_json(
+                method,
+                "creation_receipt_persist_failed",
+                error,
+            ));
+        }
+        if let Some(spec) = managed_spec.as_ref()
+            && let Err(error) = crate::terminal_ops::persist_managed_shell(store, &op_id, spec)
+        {
+            return Err(router_error_json(method, "state_store_unavailable", error));
+        }
+        if let Some(binding) = agent_binding.as_ref()
+            && let Err(error) = crate::terminal_ops::persist_agent_binding(store, &op_id, binding)
+        {
+            binding.cleanup();
+            return Err(router_error_json(method, "state_store_unavailable", error));
+        }
         return Ok(receipt);
     }
     let resolved = tui_terminal::resolve_single_pane(socket_path, object, deadline)
@@ -2335,6 +3082,15 @@ fn now_epoch_ms_i64() -> i64 {
         .as_millis() as i64
 }
 
+fn write_verbs_summary(kind: TerminalBackendKind) -> String {
+    let verbs: Vec<&'static str> = TERMINAL_VERB_DESCRIPTORS
+        .iter()
+        .filter(|desc| matches!(desc.support(kind), VerbSupport::Write(_)))
+        .map(|desc| desc.verb)
+        .collect();
+    format!("terminal.{}", verbs.join("/"))
+}
+
 /// Explicit refusal for write-shaped and unknown verbs in the terminal
 /// namespace. Never routed, never partial: the operation is refused in full
 /// before any backend interaction.
@@ -2346,6 +3102,11 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         .filter(|c| !c.is_control())
         .take(96)
         .collect();
+    let core_verbs = write_verbs_summary(TerminalBackendKind::Core);
+    let tui_verbs = write_verbs_summary(TerminalBackendKind::Tui);
+    let rex_verbs = write_verbs_summary(TerminalBackendKind::Rex);
+    let tmux_verbs = write_verbs_summary(TerminalBackendKind::Tmux);
+    let pty_verbs = write_verbs_summary(TerminalBackendKind::Pty);
     json!({
         "ok": false,
         "code": "write_refused",
@@ -2354,7 +3115,7 @@ pub fn terminal_write_refusal(method: &str) -> Value {
         "fallback_allowed": false,
         "delivery_state": "not_delivered",
         "retryable": false,
-        "message": format!("terminal writes are open only for runtime-created Core terminals (terminal.run/send/keys/kill/rm/label), Rex blocks (terminal.run/send/keys/kill/label), tmux panes (terminal.run/send/keys/kill/label), and built-in PTY terminals (terminal.run/send/keys/kill/label/rm) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (writes on TUI, input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
+        "message": format!("terminal writes are open only for runtime-created Core terminals ({core_verbs}), Herdr TUI panes ({tui_verbs}), Rex blocks ({rex_verbs}), tmux panes ({tmux_verbs}), and built-in PTY terminals ({pty_verbs}) bound to a durable creation receipt; refusing '{sanitized}'. Other backends and write verbs (input, resize, attach-mutation, data channels, CLI capture) remain out of contract"),
         "incomplete": false,
         "deadline_exceeded": false,
         "capabilities": capabilities_json(),
@@ -2711,6 +3472,7 @@ fn handle_get_with_options(
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
+    let write_enabled = access.writes_allowed();
     match route {
         SingleRoute::Core => {
             let socket_path = match core_config {
@@ -2759,6 +3521,9 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
+                obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                    provider_capabilities_json(TerminalBackendKind::Core, true, write_enabled)
+                });
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -2813,6 +3578,9 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
+                obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                    provider_capabilities_json(TerminalBackendKind::Tui, true, write_enabled)
+                });
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -2846,7 +3614,9 @@ fn handle_get_with_options(
                 obj.insert("previous_endpoint_generation".to_owned(), Value::Null);
                 obj.insert(
                     "capabilities".to_owned(),
-                    tmux_terminal::capabilities_json(),
+                    tmux_endpoint_capabilities_json(
+                        terminals.tmux_write_opt_in.contains(&probe.alias) && write_enabled,
+                    ),
                 );
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
@@ -2881,10 +3651,15 @@ fn handle_get_with_options(
                 budget,
                 access.explicit_objects_for(&resolved_alias).cloned(),
             );
-            if projected.get("ok") == Some(&json!(true))
-                && let Err(err) = project_managed_label(method, &mut projected)
-            {
-                return err;
+            if projected.get("ok") == Some(&json!(true)) {
+                if let Some(obj) = projected.as_object_mut() {
+                    obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                        provider_capabilities_json(TerminalBackendKind::Rex, true, write_enabled)
+                    });
+                }
+                if let Err(err) = project_managed_label(method, &mut projected) {
+                    return err;
+                }
             }
             projected
         }
@@ -2917,7 +3692,21 @@ fn pty_get(method: &str, params: &Value) -> Value {
         return err.into_json(method);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return pty_terminal::get(method, object);
+    {
+        let mut projected = pty_terminal::get(method, object);
+        if projected.get("ok") == Some(&json!(true))
+            && let Some(obj) = projected.as_object_mut()
+        {
+            obj.entry("capabilities".to_owned()).or_insert_with(|| {
+                provider_capabilities_json(
+                    TerminalBackendKind::Pty,
+                    true,
+                    !crate::mutation::readonly_mode(),
+                )
+            });
+        }
+        projected
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     router_error_json(
         method,
@@ -3934,7 +4723,9 @@ fn handle_list_with_builtins_and_options(
                             "endpoint_generation": probe.endpoint_generation,
                             "tmux_version": probe.tmux_version,
                             "pane_count": visible_panes.len(),
-                            "capabilities": tmux_terminal::capabilities_json(),
+                            "capabilities": tmux_endpoint_capabilities_json(
+                                terminals.tmux_write_opt_in.contains(*alias) && access.writes_allowed(),
+                            ),
                         }));
                         for pane in visible_panes {
                             all_panes.push(pane.to_json(&probe));
@@ -4175,7 +4966,7 @@ fn handle_list_with_builtins_and_options(
                         );
                         endpoint_summaries.push(json!({"ok": true, "backend_kind":"pty", "backend_instance":"pty",
                             "endpoint_identity":identity, "endpoint_generation":generation, "terminal_count":entries.len(),
-                            "capabilities":provider_capabilities_json(K::Pty, true, true)}));
+                            "capabilities":provider_capabilities_json(K::Pty, true, access.writes_allowed())}));
                         all_panes.extend(entries);
                     }
                     Err(err) => {
@@ -13896,19 +14687,19 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "unsupported", "rm": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "unsupported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
@@ -14047,6 +14838,36 @@ mod tests {
                 None,
             );
             assert_eq!(got["ok"], json!(true), "{target}: {got}");
+            match idx {
+                0 => {
+                    assert_eq!(
+                        got["capabilities"],
+                        core_terminal::capabilities_json(),
+                        "{target}: {got}"
+                    );
+                    assert_eq!(
+                        got["capabilities"]["send_keys"],
+                        json!("unsupported"),
+                        "{target}: {got}"
+                    );
+                    assert_eq!(
+                        got["capabilities"]["send_text"],
+                        json!("unsupported"),
+                        "{target}: {got}"
+                    );
+                }
+                1 => assert_eq!(
+                    got["capabilities"],
+                    tui_terminal::capabilities_json(),
+                    "{target}: {got}"
+                ),
+                3 => assert_eq!(
+                    got["capabilities"],
+                    rex_terminal::capabilities_json(),
+                    "{target}: {got}"
+                ),
+                _ => {}
+            }
             assert_eq!(got["fallback_allowed"], json!(false), "{target}: {got}");
             assert_eq!(got["terminal_ref"], entry["terminal_ref"], "{target}");
             let expected_obj_gen = entry
@@ -14169,7 +14990,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported"})
+            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable", "dispatch_agent": "unsupported"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -16050,7 +16871,8 @@ mod tests {
             for row in [&listed_pty, &inspect_pty] {
                 assert_eq!(row["kind"], json!("pty"), "{row}");
                 for verb in [
-                    "events", "get", "keys", "kill", "label", "rm", "run", "send", "wait",
+                    "events", "get", "keys", "kill", "label", "rm", "run", "send", "wait", "put",
+                    "exec",
                 ] {
                     assert_eq!(
                         row["capabilities"][verb],
@@ -16058,13 +16880,29 @@ mod tests {
                         "{verb}: {row}"
                     );
                 }
-                for verb in ["run", "send", "keys", "kill", "label", "rm"] {
+                assert_eq!(
+                    row["capabilities"]["dispatch_agent"],
+                    json!("unsupported"),
+                    "dispatch_agent: {row}"
+                );
+                for verb in ["run", "send", "keys", "kill", "label", "rm", "put"] {
                     assert_eq!(
                         row["delivery_state_max"][verb],
                         json!("delivered"),
                         "{verb}: {row}"
                     );
                 }
+                // exec can never exceed accepted: the .started proof is
+                // forgeable by same-UID code (PAR7 identity rule).
+                assert_eq!(
+                    row["delivery_state_max"]["exec"],
+                    json!("accepted"),
+                    "exec: {row}"
+                );
+                assert!(
+                    row["delivery_state_max"].get("dispatch_agent").is_none(),
+                    "unsupported dispatch_agent carries no delivery grade: {row}"
+                );
                 assert!(
                     row["delivery_state_max"].get("get").is_none(),
                     "read verb must not carry a delivery limit: {row}"
@@ -16088,6 +16926,122 @@ mod tests {
         }
 
         drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R16: every projection of one tmux endpoint derives write availability
+    /// from the same write-opt-in fact. `providers[]`/`herdr_inspect` already
+    /// gate on it; `endpoints[]` and `terminal.get` used to re-emit the
+    /// declared matrix verbatim, advertising `run`/`send`/`keys`/`kill`/
+    /// `label`/`put`/`exec` as available on an endpoint that refuses them.
+    #[cfg(unix)]
+    #[test]
+    fn tmux_endpoint_capabilities_follow_write_opt_in() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::write_fake_tmux_script;
+        use std::os::unix::net::UnixListener;
+
+        const WRITE_VERBS: [&str; 7] = ["run", "send", "keys", "kill", "label", "put", "exec"];
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("r16caps");
+        let tmux_sock = root.join("tmux.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tmux_sock);
+        let _listener = UnixListener::bind(&tmux_sock).expect("bind fake tmux socket");
+        let fake_tmux = write_fake_tmux_script(&root, "R16_CAPS_LINE\n");
+        // The read-only entrypoints resolve `tmux` from PATH (no override
+        // parameter), so the fake executable is exposed there for this test.
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::copy(&fake_tmux, bin_dir.join("tmux")).unwrap();
+        let mut paths = vec![bin_dir];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let joined = std::env::join_paths(paths).expect("join PATH entries");
+        let _path_env = RestoreEnvVar::set("PATH", joined);
+
+        let mut terminals = TerminalsConfig::default();
+        terminals
+            .tmux
+            .insert("tm1".to_owned(), tmux_sock.to_string_lossy().into_owned());
+
+        // Opt-in disabled: every projection must report write verbs unavailable.
+        let listed =
+            terminal_readonly_call_with_config(&terminals, TERMINAL_LIST_METHOD, &json!({}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let listed_endpoint = listed["endpoints"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["backend_kind"] == json!("tmux")))
+            .unwrap_or_else(|| panic!("missing tmux endpoint summary: {listed}"));
+        let listed_provider = listed["providers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["kind"] == json!("tmux")))
+            .unwrap_or_else(|| panic!("missing tmux provider row: {listed}"));
+        let got = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_GET_METHOD,
+            &json!({"target": "tmux:%1"}),
+        );
+        assert_eq!(got["ok"], json!(true), "{got}");
+        for verb in WRITE_VERBS {
+            assert_eq!(
+                listed_provider["capabilities"][verb],
+                json!("unavailable"),
+                "list providers[] must not advertise write verb '{verb}' without opt-in: {listed}"
+            );
+            assert_eq!(
+                listed_endpoint["capabilities"][verb],
+                json!("unavailable"),
+                "list endpoints[] must not advertise write verb '{verb}' without opt-in: {listed}"
+            );
+            assert_eq!(
+                got["capabilities"][verb],
+                json!("unavailable"),
+                "terminal.get must not advertise write verb '{verb}' without opt-in: {got}"
+            );
+        }
+        // Read verbs and the closed verbs are unaffected by write opt-in.
+        for projection in [
+            listed_provider["capabilities"].clone(),
+            listed_endpoint["capabilities"].clone(),
+            got["capabilities"].clone(),
+        ] {
+            assert_eq!(projection["read"], json!("supported"), "{projection}");
+            assert_eq!(
+                projection["dispatch_agent"],
+                json!("unsupported"),
+                "{projection}"
+            );
+        }
+
+        // Opt-in enabled: the same projections advertise the write verbs.
+        terminals.tmux_write_opt_in.insert("tm1".to_owned());
+        let opted_list =
+            terminal_readonly_call_with_config(&terminals, TERMINAL_LIST_METHOD, &json!({}));
+        let opted_endpoint = opted_list["endpoints"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["backend_kind"] == json!("tmux")))
+            .unwrap_or_else(|| panic!("missing tmux endpoint summary: {opted_list}"));
+        let opted_get = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_GET_METHOD,
+            &json!({"target": "tmux:%1"}),
+        );
+        assert_eq!(opted_get["ok"], json!(true), "{opted_get}");
+        for verb in WRITE_VERBS {
+            assert_eq!(
+                opted_endpoint["capabilities"][verb],
+                json!("supported"),
+                "opted-in list endpoints[] must advertise '{verb}': {opted_list}"
+            );
+            assert_eq!(
+                opted_get["capabilities"][verb],
+                json!("supported"),
+                "opted-in terminal.get must advertise '{verb}': {opted_get}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -17791,5 +18745,2581 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn parity7_put_pty_main_and_failure_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let _env_guard = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("p7putpty");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        let src_dir = root.join("src");
+        let ro_dir = root.join("ro_work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "argv": ["/bin/sh", "-c", "sleep 30"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        // Main path 1: source_path
+        let src_file = src_dir.join("payload.txt");
+        let payload_bytes = b"PAR7_PTY_BYTES\n";
+        std::fs::write(&src_file, payload_bytes).unwrap();
+        let put1 = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "source_path": src_file.to_string_lossy(),
+            }),
+        );
+        assert_eq!(put1["ok"], json!(true), "{put1}");
+        assert_eq!(put1["delivery_state"], json!("delivered"), "{put1}");
+        assert_eq!(put1["bytes"], json!(payload_bytes.len()), "{put1}");
+        let dest1 = std::path::PathBuf::from(put1["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&dest1).unwrap(), payload_bytes);
+
+        // Failure 1: no-overwrite on existing destination
+        let overwrite = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "content_base64": "T1ZFUldSSVRF",
+                "name": "payload.txt",
+            }),
+        );
+        assert_eq!(overwrite["ok"], json!(false), "{overwrite}");
+        assert_eq!(overwrite["code"], json!("path_exists"), "{overwrite}");
+        assert_eq!(overwrite["delivery_state"], json!("not_delivered"));
+        assert_eq!(std::fs::read(&dest1).unwrap(), payload_bytes);
+
+        // Failure 2: symlink source refused
+        let link_src = src_dir.join("link.txt");
+        symlink(&src_file, &link_src).unwrap();
+        let sym_put = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "source_path": link_src.to_string_lossy(),
+            }),
+        );
+        assert_eq!(sym_put["ok"], json!(false), "{sym_put}");
+        assert_eq!(sym_put["code"], json!("symlink_not_allowed"), "{sym_put}");
+        assert_eq!(sym_put["delivery_state"], json!("not_delivered"));
+
+        // Main path 2: content_base64 + explicit name
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"B64_OK");
+        let put2 = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "content_base64": b64,
+                "name": "inline.bin",
+            }),
+        );
+        assert_eq!(put2["ok"], json!(true), "{put2}");
+        assert_eq!(
+            std::fs::read(put2["path"].as_str().unwrap()).unwrap(),
+            b"B64_OK"
+        );
+
+        // Failure 3: symlink replacing inbox dir refused
+        let ro_pty = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "argv": ["/bin/sh", "-c", "sleep 30"],
+                "cwd": ro_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(ro_pty["ok"], json!(true), "{ro_pty}");
+        let ro_ref = ro_pty["terminal_ref"].as_str().unwrap().to_owned();
+        let escaped = root.join("escaped");
+        std::fs::create_dir_all(&escaped).unwrap();
+        let ro_inbox = ro_dir.join(".herdr-mcp-inbox");
+        symlink(&escaped, &ro_inbox).unwrap();
+        let sym_inbox = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": ro_ref,
+                "content_base64": b64,
+                "name": "escape.txt",
+            }),
+        );
+        assert_eq!(sym_inbox["ok"], json!(false), "{sym_inbox}");
+        assert_eq!(
+            sym_inbox["code"],
+            json!("symlink_not_allowed"),
+            "{sym_inbox}"
+        );
+        std::fs::remove_file(&ro_inbox).unwrap();
+
+        // Failure 4: P1 permission insufficient -> explicit permission_denied
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let perm_err = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": ro_ref,
+                "content_base64": b64,
+                "name": "blocked.txt",
+            }),
+        );
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(perm_err["ok"], json!(false), "{perm_err}");
+        assert_eq!(perm_err["code"], json!("permission_denied"), "{perm_err}");
+        assert_eq!(perm_err["delivery_state"], json!("not_delivered"));
+
+        for r in [pty_ref, ro_ref] {
+            let _ = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_KILL_METHOD,
+                &json!({"terminal_ref": r}),
+            );
+            let _ = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RM_METHOD,
+                &json!({"terminal_ref": r}),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_put_core_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, sample_t7_terminal, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7putcore");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+
+        let fake = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.put".to_owned(),
+                ],
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        let config = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        // Failure 1: unreceipted Core terminal -> creation_receipt_missing, zero terminal.put RPCs
+        let unreceipted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "target": "core:t7",
+                "content_base64": "SEVMTE8=",
+                "name": "a.txt",
+            }),
+        );
+        assert_eq!(unreceipted["ok"], json!(false), "{unreceipted}");
+        assert_eq!(
+            unreceipted["code"],
+            json!("creation_receipt_missing"),
+            "{unreceipted}"
+        );
+        assert_eq!(fake.write.lock().unwrap().recorded_puts.len(), 0);
+
+        // Create receipt-owned Core terminal
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "sleep 10"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        // Main path: matching path + bytes -> delivered
+        let src_file = work_dir.join("core_put.txt");
+        std::fs::write(&src_file, b"CORE_PUT_OK").unwrap();
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "source_path": src_file.to_string_lossy(),
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("delivered"),
+            "{delivered}"
+        );
+        assert_eq!(delivered["bytes"], json!(11), "{delivered}");
+        assert_eq!(fake.write.lock().unwrap().recorded_puts.len(), 1);
+
+        // Failure 2: Core omits bytes -> settled honestly as accepted (ok=false)
+        fake.write.lock().unwrap().put_omit_bytes = true;
+        let accepted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "content_base64": "SEVMTE8=",
+                "name": "omit.txt",
+            }),
+        );
+        fake.write.lock().unwrap().put_omit_bytes = false;
+        assert_eq!(accepted["ok"], json!(false), "{accepted}");
+        assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
+        assert_eq!(accepted["delivery_state"], json!("accepted"), "{accepted}");
+
+        // Failure 3: Core mismatches bytes -> settled honestly as unknown
+        fake.write.lock().unwrap().put_wrong_bytes = Some(999);
+        let mismatch = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "content_base64": "SEVMTE8=",
+                "name": "bad.txt",
+            }),
+        );
+        fake.write.lock().unwrap().put_wrong_bytes = None;
+        assert_eq!(mismatch["ok"], json!(false), "{mismatch}");
+        assert_eq!(
+            mismatch["code"],
+            json!("put_receipt_mismatch"),
+            "{mismatch}"
+        );
+        assert_eq!(mismatch["delivery_state"], json!("unknown"), "{mismatch}");
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_put_tui_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7puttui");
+        let tui_sock = root.join("tui.sock");
+        let staging_sock = root.join("tui.sock.next");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &tui_sock);
+
+        let fake = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_p7tui")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "hi"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["delivery_state"], json!("accepted"), "{created}");
+        let resolved = tui_terminal::resolve_single_pane(
+            &tui_sock,
+            &serde_json::from_value(json!({"target": "tui:w1:p1"})).unwrap(),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        )
+        .unwrap();
+        let tui_ref = resolved.record.terminal_ref(&resolved.info);
+
+        let src_file = work_dir.join("tui_put.txt");
+        std::fs::write(&src_file, b"TUI_PUT_OK").unwrap();
+        let put_ok = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "source_path": src_file.to_string_lossy(),
+            }),
+        );
+        assert_eq!(put_ok["ok"], json!(true), "{put_ok}");
+        assert_eq!(put_ok["delivery_state"], json!("delivered"), "{put_ok}");
+        assert_eq!(
+            std::fs::read(put_ok["path"].as_str().unwrap()).unwrap(),
+            b"TUI_PUT_OK"
+        );
+
+        // Key failure path: replaced pane identity -> creation_receipt_missing, zero files staged
+        drop(fake);
+        let replacement = FakeTuiServer::start_replacing(
+            &tui_sock,
+            &staging_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_replaced")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "content_base64": "RkFJTA==",
+                "name": "must_not_land.txt",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["code"],
+            json!("creation_receipt_missing"),
+            "{refused}"
+        );
+        assert_eq!(refused["delivery_state"], json!("not_delivered"));
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_put_tmux_main_and_failure_paths() {
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("p7puttm");
+        let sock_path = root.join("p7put.sock");
+        let sock = B7TmuxSocketFixture::new(&tmux_bin, sock_path.clone());
+        sock.start_user_pane("userp7put");
+        let admitted = b7_write_config(&root, &[("p7tm", &sock_path)]);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "p7tm",
+                "argv": ["/bin/sh", "-c", "sleep 30"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let tm_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        let src_file = work_dir.join("tm_put.txt");
+        std::fs::write(&src_file, b"TMUX_PUT_OK").unwrap();
+        let put_ok = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "source_path": src_file.to_string_lossy(),
+            }),
+        );
+        assert_eq!(put_ok["ok"], json!(true), "{put_ok}");
+        assert_eq!(put_ok["delivery_state"], json!("delivered"), "{put_ok}");
+        assert_eq!(
+            std::fs::read(put_ok["path"].as_str().unwrap()).unwrap(),
+            b"TMUX_PUT_OK"
+        );
+
+        // Failure 1: foreign user pane %0 -> creation_receipt_missing
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "backend_instance": "p7tm",
+                "target": "tmux:%0",
+                "content_base64": "RkFJTA==",
+                "name": "bad.txt",
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+
+        // Failure 2: unopted tmux endpoint -> write_opt_in_required
+        let mut unopted_cfg = Config::default();
+        unopted_cfg
+            .terminals
+            .tmux
+            .insert("p7tm".to_owned(), sock_path.to_string_lossy().into_owned());
+        let unopted_path = root.join("unopted.json");
+        std::fs::write(&unopted_path, unopted_cfg.render()).unwrap();
+        let unopted = AdmittedBackendConfig::from_parts(
+            unopted_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+        let refused = terminal_namespace_call(
+            Some(&unopted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "content_base64": "RkFJTA==",
+                "name": "bad2.txt",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(refused["code"], json!("write_opt_in_required"), "{refused}");
+
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": tm_ref}),
+        );
+        drop(sock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parity7_put_rex_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let endpoint = server.endpoint();
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "p7putrex",
+            "rex-work",
+            &endpoint.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let rex_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        let src_file = work_dir.join("rex_put.txt");
+        std::fs::write(&src_file, b"REX_PUT_OK").unwrap();
+        let put_ok = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "source_path": src_file.to_string_lossy(),
+            }),
+        );
+        assert_eq!(put_ok["ok"], json!(true), "{put_ok}");
+        assert_eq!(put_ok["delivery_state"], json!("delivered"), "{put_ok}");
+        assert_eq!(
+            std::fs::read(put_ok["path"].as_str().unwrap()).unwrap(),
+            b"REX_PUT_OK"
+        );
+
+        // Failure 1: foreign user block -> creation_receipt_missing
+        let user_canonical = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": user_canonical,
+                "content_base64": "RkFJTA==",
+                "name": "bad.txt",
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+
+        // Failure 2: missing explicit backend_instance -> invalid_params
+        let missing_alias = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": rex_ref,
+                "content_base64": "RkFJTA==",
+                "name": "bad2.txt",
+            }),
+        );
+        assert_eq!(missing_alias["ok"], json!(false), "{missing_alias}");
+        assert_eq!(
+            missing_alias["code"],
+            json!("invalid_params"),
+            "{missing_alias}"
+        );
+
+        drop(server);
+        drop(root);
+    }
+
+    #[cfg(unix)]
+    fn load_managed_shell_record_for_test(
+        state_dir: &std::path::Path,
+        receipt_op_id: &str,
+    ) -> crate::terminal_ops::ManagedShellRecord {
+        let store = crate::state_store::StateStore::open_in_dir(state_dir, "state").unwrap();
+        let row = store
+            .operation_ledger(&crate::terminal_ops::managed_shell_ledger_id(receipt_op_id))
+            .unwrap()
+            .expect("managed shell ledger row");
+        serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn load_agent_binding_for_test(
+        state_dir: &std::path::Path,
+        receipt_op_id: &str,
+    ) -> crate::terminal_ops::AgentBindingRecord {
+        let store = crate::state_store::StateStore::open_in_dir(state_dir, "state").unwrap();
+        let row = store
+            .operation_ledger(&crate::terminal_ops::agent_binding_ledger_id(receipt_op_id))
+            .unwrap()
+            .expect("agent binding ledger row");
+        serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap()
+    }
+
+    /// Test harness that runs the REAL managed shell (`shell.sh`) as a child
+    /// process with a piped stdin. Delivery evidence (`.started`) can then only
+    /// come from the shell itself executing a forwarded launch line, matching
+    /// the production trust model: a same-uid writer that is not the verified
+    /// shell cannot satisfy the pid binding. Tests that need a genuine
+    /// `delivered` grade must use this harness instead of writing proof files
+    /// out of band.
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    struct RealManagedShellHarness {
+        child: std::process::Child,
+        jobs_dir: std::path::PathBuf,
+        shell_token: String,
+        forwarder_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        forwarder_handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    impl RealManagedShellHarness {
+        fn start(shell_rec: &crate::terminal_ops::ManagedShellRecord) -> Self {
+            let ctrl = std::path::PathBuf::from(&shell_rec.ctrl_dir);
+            let script = ctrl.join("shell.sh");
+            let child = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn real managed shell");
+            let harness = Self {
+                child,
+                jobs_dir: ctrl.join("jobs"),
+                shell_token: shell_rec.shell_token.clone(),
+                forwarder_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                forwarder_handle: None,
+            };
+            // The real shell must reach its first ready state carrying its own
+            // pid; anything else means the launcher never started.
+            let state_file = ctrl.join("state");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&state_file) {
+                    let trimmed = raw.trim().to_owned();
+                    let expected_prefix = format!("ready:{}:", harness.shell_token);
+                    let expected_suffix = format!(":{}", harness.child.id());
+                    if trimmed.starts_with(&expected_prefix) && trimmed.ends_with(&expected_suffix)
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never reached ready state with pid {}",
+                    harness.child.id()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            harness
+        }
+
+        /// Wait until the shell has provably completed job `token` and returned
+        /// to `ready`: `.started` and `.exit` prove the job ran to completion,
+        /// and checking `ready:<token>:...:<pid>` afterward guarantees the next
+        /// loop iteration has rewritten `state` before a follow-up `exec`.
+        fn wait_job_exit(&self, token: &str, timeout_ms: u64) {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let started = self.jobs_dir.join(format!("{token}.started"));
+            let exit = self.jobs_dir.join(format!("{token}.exit"));
+            while !started.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never started job {token}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            while !exit.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never finished job {token}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let state_file = self.jobs_dir.parent().unwrap().join("state");
+            let expected_prefix = format!("ready:{}:", self.shell_token);
+            let expected_suffix = format!(":{}", self.child.id());
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&state_file) {
+                    let trimmed = raw.trim();
+                    if trimmed.starts_with(&expected_prefix) && trimmed.ends_with(&expected_suffix)
+                    {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "real managed shell never returned to ready after job {token}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Start forwarding staged `jobs/<token>.sh` files as launch lines into
+        /// the real shell's stdin. Only call this after any assertions that
+        /// rely on the shell NOT having started a job (the honest `accepted`
+        /// grade when no start evidence exists yet).
+        fn start_forwarder(&mut self) {
+            if self.forwarder_handle.is_some() {
+                return;
+            }
+            let Some(mut stdin) = self.child.stdin.take() else {
+                panic!("forwarder requires the shell stdin pipe");
+            };
+            let jobs = self.jobs_dir.clone();
+            let stop = std::sync::Arc::clone(&self.forwarder_stop);
+            let handle = std::thread::spawn(move || {
+                use std::io::Write as _;
+                let mut forwarded = std::collections::BTreeSet::new();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(entries) = std::fs::read_dir(&jobs) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let name_text = name.to_string_lossy().into_owned();
+                            let Some(tok) = name_text.strip_suffix(".sh").map(str::to_owned) else {
+                                continue;
+                            };
+                            if forwarded.contains(&tok) {
+                                continue;
+                            }
+                            let line = format!("HERDR_EXEC {tok} {}\n", entry.path().display());
+                            if stdin.write_all(line.as_bytes()).is_err() {
+                                return;
+                            }
+                            forwarded.insert(tok);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            self.forwarder_handle = Some(handle);
+        }
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    impl Drop for RealManagedShellHarness {
+        fn drop(&mut self) {
+            self.forwarder_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(handle) = self.forwarder_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_file_prefix_for_test(path: &std::path::Path, prefix: &str, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && text.trim().starts_with(prefix)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for '{}' to start with '{prefix}', current={:?}",
+            path.display(),
+            std::fs::read_to_string(path)
+        );
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn parity7_exec_pty_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("p7expty");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "managed_shell": true,
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["managed_shell"], json!(true), "{created}");
+        let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let pty_id = created["pane_id"].as_str().unwrap().to_owned();
+        let shell_rec =
+            load_managed_shell_record_for_test(&state_dir, &format!("pty_receipt:{pty_id}"));
+        let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:1:", shell_rec.shell_token),
+            3000,
+        );
+
+        // Main path 1: execute command in verified managed shell
+        let exec1 = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "argv": ["/bin/echo", "PTY_EXEC_OK"],
+                "confirm_timeout_ms": 3000,
+            }),
+        );
+        assert_eq!(exec1["ok"], json!(false), "{exec1}");
+        assert_eq!(exec1["code"], json!("delivery_accepted"), "{exec1}");
+        assert_eq!(exec1["delivery_state"], json!("accepted"), "{exec1}");
+        assert_eq!(exec1["exec_state"], json!("unconfirmed"), "{exec1}");
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:2:", shell_rec.shell_token),
+            4000,
+        );
+        let exit1 = std::fs::read_to_string(
+            std::path::PathBuf::from(&shell_rec.ctrl_dir)
+                .join("jobs")
+                .join(format!("{}.exit", exec1["exec_token"].as_str().unwrap())),
+        )
+        .unwrap();
+        assert_eq!(exit1.trim(), "0");
+        let stdout1 = std::fs::read_to_string(exec1["stdout_path"].as_str().unwrap()).unwrap();
+        assert!(stdout1.contains("PTY_EXEC_OK"), "stdout={stdout1}");
+
+        // Main path 2: second exec in the SAME verified shell after it returns ready
+        let exec2 = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "argv": ["/bin/sh", "-c", "printf SAME_SHELL"],
+                "confirm_timeout_ms": 3000,
+            }),
+        );
+        assert_eq!(exec2["ok"], json!(false), "{exec2}");
+        assert_eq!(exec2["delivery_state"], json!("accepted"), "{exec2}");
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            4000,
+        );
+        let stdout2 = std::fs::read_to_string(exec2["stdout_path"].as_str().unwrap()).unwrap();
+        assert_eq!(stdout2, "SAME_SHELL");
+
+        // Failure 1: busy shell refuses new exec with zero input
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            3000,
+        );
+        let sleep_exec = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "argv": ["/bin/sleep", "2"],
+                "confirm_timeout_ms": 3000,
+            }),
+        );
+        assert_eq!(sleep_exec["ok"], json!(false), "{sleep_exec}");
+        wait_for_file_prefix_for_test(&state_file, "busy:", 2000);
+        let busy = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "argv": ["/bin/echo", "MUST_NOT_RUN"],
+            }),
+        );
+        assert_eq!(busy["ok"], json!(false), "{busy}");
+        assert_eq!(busy["code"], json!("shell_busy"), "{busy}");
+        assert_eq!(busy["delivery_state"], json!("not_delivered"), "{busy}");
+
+        // Failure 2: unknown/missing state refuses exec
+        let _ = std::fs::remove_file(&state_file);
+        let unknown_state = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "argv": ["/bin/echo", "NO_STATE"],
+            }),
+        );
+        assert_eq!(unknown_state["ok"], json!(false), "{unknown_state}");
+        assert_eq!(
+            unknown_state["code"],
+            json!("shell_state_unknown"),
+            "{unknown_state}"
+        );
+
+        // Failure 3: non-managed PTY refuses exec
+        let plain_pty = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(plain_pty["ok"], json!(true), "{plain_pty}");
+        let plain_ref = plain_pty["terminal_ref"].as_str().unwrap().to_owned();
+        let non_managed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": plain_ref,
+                "argv": ["/bin/echo", "NO"],
+            }),
+        );
+        assert_eq!(non_managed["ok"], json!(false), "{non_managed}");
+        assert_eq!(
+            non_managed["code"],
+            json!("shell_not_managed"),
+            "{non_managed}"
+        );
+
+        for r in [pty_ref, plain_ref] {
+            let _ = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_KILL_METHOD,
+                &json!({"terminal_ref": r}),
+            );
+            let _ = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RM_METHOD,
+                &json!({"terminal_ref": r}),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_exec_tmux_main_and_failure_paths() {
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("p7extm");
+        let sock_path = root.join("p7ex.sock");
+        let sock = B7TmuxSocketFixture::new(&tmux_bin, sock_path.clone());
+        sock.start_user_pane("userp7ex");
+        let admitted = b7_write_config(&root, &[("p7extm", &sock_path)]);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "p7extm",
+                "managed_shell": true,
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let tm_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
+        let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:1:", shell_rec.shell_token),
+            4000,
+        );
+
+        let exec_ok = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "argv": ["/bin/echo", "TMUX_EXEC_OK"],
+                "confirm_timeout_ms": 4000,
+            }),
+        );
+        assert_eq!(exec_ok["ok"], json!(false), "{exec_ok}");
+        assert_eq!(exec_ok["code"], json!("delivery_accepted"), "{exec_ok}");
+        assert_eq!(exec_ok["delivery_state"], json!("accepted"), "{exec_ok}");
+        assert_eq!(exec_ok["exec_state"], json!("unconfirmed"), "{exec_ok}");
+
+        // Failure 1: busy state refuses without sending keys
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:2:", shell_rec.shell_token),
+            4000,
+        );
+        let exit1 = std::fs::read_to_string(
+            std::path::PathBuf::from(&shell_rec.ctrl_dir)
+                .join("jobs")
+                .join(format!("{}.exit", exec_ok["exec_token"].as_str().unwrap())),
+        )
+        .unwrap();
+        assert_eq!(exit1.trim(), "0");
+        let stdout = std::fs::read_to_string(exec_ok["stdout_path"].as_str().unwrap()).unwrap();
+        assert!(stdout.contains("TMUX_EXEC_OK"), "stdout={stdout}");
+        std::fs::write(&state_file, "busy:fake:999\n").unwrap();
+        let busy = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "argv": ["/bin/echo", "NEVER"],
+            }),
+        );
+        assert_eq!(busy["ok"], json!(false), "{busy}");
+        assert_eq!(busy["code"], json!("shell_busy"), "{busy}");
+
+        // Failure 2: foreign pane %0 refuses with creation_receipt_missing
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "backend_instance": "p7extm",
+                "target": "tmux:%0",
+                "argv": ["/bin/echo", "NEVER"],
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": tm_ref}),
+        );
+        drop(sock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_exec_core_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, sample_t7_terminal, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7excore");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+
+        let fake = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.send".to_owned(),
+                ],
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        let config = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "managed_shell": true,
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let addr = created["address"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
+        let mut harness = RealManagedShellHarness::start(&shell_rec);
+
+        // Main path 1: RPC ACK without any start evidence -> settles honestly
+        // as accepted. The forwarder is deliberately not running yet, so the
+        // real shell cannot have executed the job inside the confirm window.
+        let accepted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "argv": ["/bin/echo", "CORE_ACK_ONLY"],
+                "confirm_timeout_ms": 40,
+            }),
+        );
+        assert_eq!(accepted["ok"], json!(false), "{accepted}");
+        assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
+        assert_eq!(accepted["delivery_state"], json!("accepted"), "{accepted}");
+        assert_eq!(accepted["exec_state"], json!("unconfirmed"), "{accepted}");
+
+        // Main path 2: even when the REAL managed shell executes the forwarded
+        // launch line and writes .started itself with its own live pid, the
+        // proof is same-UID forgeable, so the grade stays accepted.
+        harness.start_forwarder();
+        harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "argv": ["/bin/echo", "CORE_CONFIRMED"],
+                "confirm_timeout_ms": 500,
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(false), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("accepted"),
+            "{delivered}"
+        );
+
+        // Failure 1: Core status=working -> shell_busy with zero additional terminal.send RPCs
+        let sends_before = fake.write.lock().unwrap().recorded_sends.len();
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["status"] = json!({"state": "working"});
+        }
+        let busy = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "argv": ["/bin/echo", "BUSY"],
+            }),
+        );
+        assert_eq!(busy["ok"], json!(false), "{busy}");
+        assert_eq!(busy["code"], json!("shell_busy"), "{busy}");
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        // Failure 2: Core reported=false -> shell_state_unknown with zero additional sends
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["reported"] = json!(false);
+            term["status"] = json!({"state": "idle"});
+        }
+        let unknown_st = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "argv": ["/bin/echo", "UNREPORTED"],
+            }),
+        );
+        assert_eq!(unknown_st["ok"], json!(false), "{unknown_st}");
+        assert_eq!(
+            unknown_st["code"],
+            json!("shell_state_unknown"),
+            "{unknown_st}"
+        );
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_exec_tui_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7extui");
+        let tui_sock = root.join("tui.sock");
+        let staging_sock = root.join("tui.sock.next");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &tui_sock);
+
+        let fake = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_p7extui")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "managed_shell": true,
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["delivery_state"], json!("accepted"), "{created}");
+        let op_id = created["creation_receipt_op_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let resolved = tui_terminal::resolve_single_pane(
+            &tui_sock,
+            &serde_json::from_value(json!({"target": "tui:w1:p1"})).unwrap(),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        )
+        .unwrap();
+        let tui_ref = resolved.record.terminal_ref(&resolved.info);
+
+        let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
+        let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
+        let mut harness = RealManagedShellHarness::start(&shell_rec);
+
+        // Main path 1: ACK without any start evidence -> accepted. The
+        // forwarder is not running yet, so the real shell cannot start the job
+        // inside the confirm window.
+        let accepted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "argv": ["/bin/echo", "TUI_ACK"],
+                "confirm_timeout_ms": 40,
+            }),
+        );
+        assert_eq!(accepted["ok"], json!(false), "{accepted}");
+        assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
+
+        // Main path 2: even when the REAL managed shell writes .started itself,
+        // the proof is same-UID forgeable, so the grade stays accepted.
+        harness.start_forwarder();
+        harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "argv": ["/bin/echo", "TUI_OK"],
+                "confirm_timeout_ms": 500,
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(false), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("accepted"),
+            "{delivered}"
+        );
+
+        // Failure 1: busy state -> shell_busy with zero write RPCs. Wait for
+        // the shell's final post-exit ready write first: the `.exit` file is
+        // written one loop step before `ready`, so without this wait the shell
+        // can still overwrite the injected busy line.
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            4000,
+        );
+        let writes_before = fake.write_rpc_count();
+        std::fs::write(&state_file, "busy:exec_x:999\n").unwrap();
+        let busy = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "argv": ["/bin/echo", "NEVER"],
+            }),
+        );
+        assert_eq!(busy["ok"], json!(false), "{busy}");
+        assert_eq!(busy["code"], json!("shell_busy"), "{busy}");
+        assert_eq!(fake.write_rpc_count(), writes_before);
+
+        // Failure 2: replaced TUI pane -> creation_receipt_missing with zero RPCs
+        drop(fake);
+        let replacement = FakeTuiServer::start_replacing(
+            &tui_sock,
+            &staging_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_replaced")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let replaced = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "argv": ["/bin/echo", "NEVER"],
+            }),
+        );
+        assert_eq!(replaced["ok"], json!(false), "{replaced}");
+        assert_eq!(
+            replaced["code"],
+            json!("creation_receipt_missing"),
+            "{replaced}"
+        );
+        assert_eq!(replacement.write_rpc_count(), 0);
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parity7_exec_rex_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let endpoint = server.endpoint();
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "p7exrex",
+            "rex-work",
+            &endpoint.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "managed_shell": true,
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let rex_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let shell_rec = load_managed_shell_record_for_test(&state_dir, &op_id);
+        let state_file = std::path::PathBuf::from(&shell_rec.ctrl_dir).join("state");
+        let mut harness = RealManagedShellHarness::start(&shell_rec);
+
+        // Main path 1: ACK without any start evidence -> accepted. The
+        // forwarder is not running yet, so the real shell cannot start the job
+        // inside the confirm window.
+        let accepted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "argv": ["/bin/echo", "REX_ACK"],
+                "confirm_timeout_ms": 40,
+            }),
+        );
+        assert_eq!(accepted["ok"], json!(false), "{accepted}");
+        assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
+
+        // Main path 2: even when the REAL managed shell writes .started itself,
+        // the proof is same-UID forgeable, so the grade stays accepted.
+        harness.start_forwarder();
+        harness.wait_job_exit(accepted["exec_token"].as_str().unwrap(), 5000);
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "argv": ["/bin/echo", "REX_OK"],
+                "confirm_timeout_ms": 500,
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(false), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("accepted"),
+            "{delivered}"
+        );
+
+        // Failure 1: busy state -> shell_busy, zero write calls. Same post-exit
+        // ready race as the TUI case: wait for the shell's final write first.
+        wait_for_file_prefix_for_test(
+            &state_file,
+            &format!("ready:{}:3:", shell_rec.shell_token),
+            4000,
+        );
+        let writes_before = state.lock().unwrap().write_calls;
+        std::fs::write(&state_file, "busy:exec_x:999\n").unwrap();
+        let busy = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "argv": ["/bin/echo", "NEVER"],
+            }),
+        );
+        assert_eq!(busy["ok"], json!(false), "{busy}");
+        assert_eq!(busy["code"], json!("shell_busy"), "{busy}");
+        assert_eq!(state.lock().unwrap().write_calls, writes_before);
+
+        // Failure 2: foreign block -> creation_receipt_missing
+        let user_canonical = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_EXEC_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": user_canonical,
+                "argv": ["/bin/echo", "NEVER"],
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("creation_receipt_missing"),
+            "{foreign}"
+        );
+
+        drop(server);
+        drop(root);
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn parity7_dispatch_agent_pty_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("p7dagpty");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        // Even a fully bound PTY (agent_kind accepted at run time) must refuse
+        // dispatch: /bin/cat proves that the declared kind is a caller label,
+        // and no OS fact binds the live process to a supported agent identity.
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "agent_kind": "codex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("codex"), "{created}");
+        let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let pty_id = created["pane_id"].as_str().unwrap().to_owned();
+        let binding = load_agent_binding_for_test(&state_dir, &format!("pty_receipt:{pty_id}"));
+        std::fs::write(
+            &binding.state_file,
+            format!("idle:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+
+        // Main path: refused before any write with agent_identity_unverifiable.
+        let refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "prompt": "PTY_DISPATCH_PROMPT",
+                "parent_session_ref": "parent_sess_pty_1",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["delivery_state"],
+            json!("not_delivered"),
+            "{refused}"
+        );
+        assert_eq!(refused["retryable"], json!(false), "{refused}");
+
+        // The refusal is uniform: state file contents (idle or blocked) never
+        // re-open the verb, because the state channel is forgeable by the child.
+        std::fs::write(
+            &binding.state_file,
+            format!("blocked:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+        let still_refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": pty_ref,
+                "prompt": "NEVER_SEND_BLOCKED",
+            }),
+        );
+        assert_eq!(
+            still_refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{still_refused}"
+        );
+
+        // Unsupported agent kinds are still refused at run time.
+        let bad_kind = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "pty",
+                "agent_kind": "unsupported_custom_bot",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(bad_kind["ok"], json!(false), "{bad_kind}");
+        assert_eq!(
+            bad_kind["code"],
+            json!("unsupported_agent_kind"),
+            "{bad_kind}"
+        );
+
+        // PTY dispatch is unsupported in the provider capability projection.
+        let listed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "pty"}),
+        );
+        let providers = listed["providers"].as_array().expect("providers array");
+        let pty_row = providers
+            .iter()
+            .find(|p| p["instance"] == json!(crate::pty_terminal::ALIAS))
+            .expect("pty row");
+        assert_eq!(
+            pty_row["capabilities"]["dispatch_agent"],
+            json!("unsupported"),
+            "{pty_row}"
+        );
+
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": pty_ref}),
+        );
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RM_METHOD,
+            &json!({"terminal_ref": pty_ref}),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_dispatch_agent_core_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, sample_t7_terminal, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7dagcore");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+
+        let fake = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "server.status".to_owned(),
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                    "terminal.run".to_owned(),
+                    "terminal.send".to_owned(),
+                ],
+                terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        let config = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        std::fs::write(&config_path, config.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "agent_kind": "claude",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("claude"), "{created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let addr = created["address"].as_str().unwrap().to_owned();
+
+        // Main path: refused before any write. Core provides no authoritative
+        // live agent identity, so `/bin/cat` declared `claude` must never receive
+        // a dispatch prompt even when status reports idle.
+        let sends_before = fake.write.lock().unwrap().recorded_sends.len();
+        let refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "prompt": "CORE_AGENT_TASK",
+                "parent_session_ref": "parent_core_1",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["delivery_state"],
+            json!("not_delivered"),
+            "{refused}"
+        );
+        assert_eq!(refused["fallback_allowed"], json!(false), "{refused}");
+        assert_eq!(fake.send_rpc_count(), 0);
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        // Failure 1: Core human-approval/blocked state also refuses before any write
+        {
+            let mut st = fake.state.lock().unwrap();
+            let term = st
+                .terminals
+                .iter_mut()
+                .find(|t| t["address"] == json!(addr))
+                .unwrap();
+            term["status"] = json!({"state": "waiting_approval"});
+        }
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "prompt": "NEVER_APPROVAL",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("agent_identity_unverifiable"),
+            "{blocked}"
+        );
+        assert_eq!(
+            blocked["delivery_state"],
+            json!("not_delivered"),
+            "{blocked}"
+        );
+        assert_eq!(fake.send_rpc_count(), 0);
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        // Failure 2: Core foreign terminal t7 also refuses with zero writes
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "target": "core:t7",
+                "prompt": "NEVER_FOREIGN",
+            }),
+        );
+        assert_eq!(foreign["ok"], json!(false), "{foreign}");
+        assert_eq!(
+            foreign["code"],
+            json!("agent_identity_unverifiable"),
+            "{foreign}"
+        );
+        assert_eq!(
+            foreign["delivery_state"],
+            json!("not_delivered"),
+            "{foreign}"
+        );
+        assert_eq!(fake.send_rpc_count(), 0);
+        assert_eq!(
+            fake.write.lock().unwrap().recorded_sends.len(),
+            sends_before
+        );
+
+        // Core dispatch_agent is unsupported in provider capability projection.
+        let listed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "core"}),
+        );
+        let providers = listed["providers"].as_array().expect("providers array");
+        let core_row = providers
+            .iter()
+            .find(|p| p["kind"] == json!("herdr-core"))
+            .expect("core row");
+        assert_eq!(
+            core_row["capabilities"]["dispatch_agent"],
+            json!("unsupported"),
+            "{core_row}"
+        );
+
+        {
+            let _ro = crate::test_env::readonly(true);
+            let ro_resp = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_DISPATCH_AGENT_METHOD,
+                &json!({"terminal_ref": core_ref, "prompt": "NEVER_READONLY"}),
+            );
+            assert_eq!(ro_resp["ok"], json!(false), "{ro_resp}");
+            assert_eq!(ro_resp["code"], json!("readonly_mode"), "{ro_resp}");
+            assert_eq!(
+                ro_resp["delivery_state"],
+                json!("not_delivered"),
+                "{ro_resp}"
+            );
+            assert_eq!(fake.send_rpc_count(), 0);
+        }
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_dispatch_agent_tui_main_and_failure_paths() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("p7dagtui");
+        let tui_sock = root.join("tui.sock");
+        let staging_sock = root.join("tui.sock.next");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _staging_guard = crate::test_env::TempUnixSocketGuard::file(&staging_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &tui_sock);
+
+        let mut pane = sample_tui_pane("term_tui_ag");
+        pane["agent"] = json!({"kind": "codex", "name": "codex", "status": "idle"});
+        let fake = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![pane],
+                read_text_by_pane: vec![],
+            },
+        );
+        let config_path = root.join("config.json");
+        std::fs::write(&config_path, Config::default().render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "agent_kind": "codex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["delivery_state"], json!("accepted"), "{created}");
+        assert_eq!(created["agent_kind"], json!("codex"), "{created}");
+        let resolved = tui_terminal::resolve_single_pane(
+            &tui_sock,
+            &serde_json::from_value(json!({"target": "tui:w1:p1"})).unwrap(),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        )
+        .unwrap();
+        let tui_ref = resolved.record.terminal_ref(&resolved.info);
+
+        // Main path 1: correlated prompt receipt -> delivered + submitted, task_terminal_state null
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "TUI_AGENT_TASK",
+                "parent_session_ref": "parent_tui_1",
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("delivered"),
+            "{delivered}"
+        );
+        assert_eq!(delivered["task_state"], json!("submitted"), "{delivered}");
+        assert!(delivered["task_terminal_state"].is_null(), "{delivered}");
+        assert_eq!(delivered["task_completed"], json!(false), "{delivered}");
+        assert_eq!(
+            delivered["prompt"]["prompt_id"],
+            json!("fake_prompt_1"),
+            "{delivered}"
+        );
+
+        // Main path 2: plain ACK without prompt receipt -> settles honestly as accepted
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["prompt_ack_only"] = json!(true);
+        }
+        let accepted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "TUI_ACK_ONLY",
+            }),
+        );
+        assert_eq!(accepted["ok"], json!(false), "{accepted}");
+        assert_eq!(accepted["code"], json!("delivery_accepted"), "{accepted}");
+        assert_eq!(accepted["delivery_state"], json!("accepted"), "{accepted}");
+        assert_eq!(accepted["task_state"], json!("accepted"), "{accepted}");
+        assert!(accepted["task_terminal_state"].is_null(), "{accepted}");
+
+        // Failure 0: live agent omits kind identity -> agent_state_unknown with
+        // zero write RPCs (the creation-time binding must never fill in for a
+        // live identity the backend cannot verify).
+        let writes_before_missing = fake.write_rpc_count();
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["agent"] = json!({"name": "unknown-or-foreign", "status": "idle"});
+        }
+        let missing_kind = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "NEVER_MISSING_KIND",
+            }),
+        );
+        assert_eq!(missing_kind["ok"], json!(false), "{missing_kind}");
+        assert_eq!(
+            missing_kind["code"],
+            json!("agent_state_unknown"),
+            "{missing_kind}"
+        );
+        assert_eq!(
+            missing_kind["delivery_state"],
+            json!("not_delivered"),
+            "{missing_kind}"
+        );
+        assert_eq!(fake.write_rpc_count(), writes_before_missing);
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["agent"] = json!({"kind": "codex", "name": "codex", "status": "idle"});
+        }
+
+        // Failure 1: human-approval / blocked state -> human_boundary_blocked with zero write RPCs
+        let writes_before = fake.write_rpc_count();
+        {
+            let mut st = fake.state.lock().unwrap();
+            st.panes[0]["agent"]["status"] = json!("blocked");
+        }
+        let blocked = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "NEVER_BLOCKED",
+            }),
+        );
+        assert_eq!(blocked["ok"], json!(false), "{blocked}");
+        assert_eq!(
+            blocked["code"],
+            json!("human_boundary_blocked"),
+            "{blocked}"
+        );
+        assert_eq!(fake.write_rpc_count(), writes_before);
+
+        // Failure 2: replaced pane -> creation_receipt_missing with zero write RPCs
+        drop(fake);
+        let mut rep_pane = sample_tui_pane("term_tui_replaced");
+        rep_pane["agent"] = json!({"kind": "codex", "name": "codex", "status": "idle"});
+        let replacement = FakeTuiServer::start_replacing(
+            &tui_sock,
+            &staging_sock,
+            FakeTuiState {
+                panes: vec![rep_pane],
+                read_text_by_pane: vec![],
+            },
+        );
+        let replaced = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tui_ref,
+                "prompt": "NEVER_REPLACED",
+            }),
+        );
+        assert_eq!(replaced["ok"], json!(false), "{replaced}");
+        assert_eq!(
+            replaced["code"],
+            json!("creation_receipt_missing"),
+            "{replaced}"
+        );
+        assert_eq!(replacement.write_rpc_count(), 0);
+        drop(replacement);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parity7_dispatch_agent_tmux_main_and_failure_paths() {
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env_guard = crate::test_env::lock();
+        let (root, state_dir, work_dir) = b7_setup_dir("p7dagtm");
+        let sock_path = root.join("p7dag.sock");
+        let sock = B7TmuxSocketFixture::new(&tmux_bin, sock_path.clone());
+        sock.start_user_pane("userp7dag");
+        let admitted = b7_write_config(&root, &[("p7dagtm", &sock_path)]);
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "p7dagtm",
+                "agent_kind": "claude",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("claude"), "{created}");
+        let tm_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let binding = load_agent_binding_for_test(&state_dir, &op_id);
+        std::fs::write(
+            &binding.state_file,
+            format!("idle:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+
+        // Main path: refused before any tmux write. A tmux pane is arbitrary
+        // caller-controlled code and the state file is forgeable by that same
+        // process, so no verifiable supported-agent identity exists here.
+        let refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "prompt": "TMUX_DISPATCH_PROMPT",
+                "parent_session_ref": "parent_tmux_1",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["delivery_state"],
+            json!("not_delivered"),
+            "{refused}"
+        );
+
+        // Blocked or foreign selectors change nothing: the refusal happens
+        // before target resolution, so zero tmux write commands can ever run.
+        std::fs::write(
+            &binding.state_file,
+            format!(
+                "waiting_approval:{}:{}\n",
+                binding.token,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let still_refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "terminal_ref": tm_ref,
+                "prompt": "NEVER_BLOCKED",
+            }),
+        );
+        assert_eq!(
+            still_refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{still_refused}"
+        );
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "p7dagtm",
+                "target": "tmux:%0",
+                "prompt": "NEVER_FOREIGN",
+            }),
+        );
+        assert_eq!(
+            foreign["code"],
+            json!("agent_identity_unverifiable"),
+            "{foreign}"
+        );
+
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": tm_ref}),
+        );
+        drop(sock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parity7_dispatch_agent_rex_main_and_failure_paths() {
+        let _env_guard = crate::test_env::lock();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&state)).await;
+        let endpoint = server.endpoint();
+        let (root, admitted, state_dir, work_dir) = b5_setup_env(
+            "p7dagrex",
+            "rex-work",
+            &endpoint.socket_path,
+            crate::config::RuntimeBackend::Tui,
+        );
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "agent_kind": "codex",
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["agent_kind"], json!("codex"), "{created}");
+        let rex_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let op_id = created["op_id"].as_str().unwrap().to_owned();
+        let binding = load_agent_binding_for_test(&state_dir, &op_id);
+        std::fs::write(
+            &binding.state_file,
+            format!("idle:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+
+        // Main path: refused before any write with zero block.method calls.
+        let writes_before = state.lock().unwrap().write_calls;
+        let refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "prompt": "REX_DISPATCH_PROMPT",
+                "parent_session_ref": "parent_rex_1",
+            }),
+        );
+        assert_eq!(refused["ok"], json!(false), "{refused}");
+        assert_eq!(
+            refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{refused}"
+        );
+        assert_eq!(state.lock().unwrap().write_calls, writes_before);
+
+        // State file contents and target shape never re-open the verb.
+        std::fs::write(
+            &binding.state_file,
+            format!("blocked:{}:{}\n", binding.token, std::process::id()),
+        )
+        .unwrap();
+        let still_refused = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "terminal_ref": rex_ref,
+                "prompt": "NEVER_BLOCKED",
+            }),
+        );
+        assert_eq!(
+            still_refused["code"],
+            json!("agent_identity_unverifiable"),
+            "{still_refused}"
+        );
+        let user_canonical = crate::rex_terminal::canonical_address(
+            crate::rex_terminal::mock::SESSION_ID,
+            crate::rex_terminal::mock::BLOCK_ID,
+        );
+        let foreign = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({
+                "backend_instance": "rex-work",
+                "target": user_canonical,
+                "prompt": "NEVER_FOREIGN",
+            }),
+        );
+        assert_eq!(
+            foreign["code"],
+            json!("agent_identity_unverifiable"),
+            "{foreign}"
+        );
+        assert_eq!(state.lock().unwrap().write_calls, writes_before);
+
+        drop(server);
+        drop(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parity7_reconcile_verb_set_inspect_methods_and_delivery_grades() {
+        let _env_guard = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("p7rec");
+        let core_sock = root.join("core.sock");
+        let tmux_sock = root.join("tmux.sock");
+        let rex_sock = root.join("rex.sock");
+        let tui_sock = root.join("tui.sock");
+        let _core_g = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tmux_g = crate::test_env::TempUnixSocketGuard::file(&tmux_sock);
+        let _rex_g = crate::test_env::TempUnixSocketGuard::file(&rex_sock);
+        let _tui_g = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _hc = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+        let _tui_env = RestoreEnvVar::set("HERDR_SOCKET_PATH", &tui_sock);
+
+        let config_path = root.join("config.json");
+        let mut cfg = Config {
+            runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+            ..Default::default()
+        };
+        cfg.terminals
+            .tmux
+            .insert("tm1".to_owned(), tmux_sock.to_string_lossy().into_owned());
+        cfg.terminals.tmux_write_opt_in.insert("tm1".to_owned());
+        cfg.terminals
+            .rex
+            .insert("rx1".to_owned(), rex_sock.to_string_lossy().into_owned());
+        std::fs::write(&config_path, cfg.render()).unwrap();
+        let admitted = AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        );
+
+        // 1. project_terminal_providers_summary vs TERMINAL_VERB_DESCRIPTORS across all 5 providers.
+        let summary = project_terminal_providers_summary(
+            Some(&admitted),
+            crate::config::RuntimeBackend::HerdrCore,
+        );
+        let rows = summary.as_array().expect("provider summary array");
+        let find_kind = |kind: &str| {
+            rows.iter()
+                .find(|r| r["kind"] == json!(kind))
+                .unwrap_or_else(|| panic!("missing provider '{kind}' in {summary}"))
+        };
+        for kind in ["herdr-core", "tui", "tmux", "rex", "pty"] {
+            let row = find_kind(kind);
+            for verb in ["put", "exec"] {
+                assert_eq!(
+                    row["capabilities"][verb],
+                    json!("supported"),
+                    "{kind} capability mismatch for {verb}: {row}"
+                );
+            }
+            let identity_backed = kind == "tui";
+            assert_eq!(
+                row["capabilities"]["dispatch_agent"],
+                json!(if identity_backed {
+                    "supported"
+                } else {
+                    "unsupported"
+                }),
+                "{kind} dispatch_agent capability mismatch: {row}"
+            );
+            assert_eq!(
+                row["delivery_state_max"]["put"],
+                json!("delivered"),
+                "{row}"
+            );
+            assert_eq!(
+                row["delivery_state_max"]["exec"],
+                json!("accepted"),
+                "{row}"
+            );
+            if identity_backed {
+                assert_eq!(
+                    row["delivery_state_max"]["dispatch_agent"],
+                    json!("delivered"),
+                    "{kind} dispatch_agent delivery_state_max mismatch: {row}"
+                );
+            } else {
+                assert!(
+                    row["delivery_state_max"].get("dispatch_agent").is_none(),
+                    "{kind} unsupported dispatch_agent must carry no delivery grade: {row}"
+                );
+            }
+        }
+
+        // 2. progressive_skills::local_method_schemas projects put/exec/dispatch_agent + delivery_state_max.
+        for (method, expected_core, expected_tui, expected_tmux, expected_rex, expected_pty) in [
+            (
+                TERMINAL_PUT_METHOD,
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+                "delivered",
+            ),
+            (
+                TERMINAL_EXEC_METHOD,
+                "accepted",
+                "accepted",
+                "accepted",
+                "accepted",
+                "accepted",
+            ),
+            (TERMINAL_DISPATCH_AGENT_METHOD, "", "delivered", "", "", ""),
+        ] {
+            let schemas = crate::progressive_skills::local_method_schemas(method);
+            let schema = schemas
+                .iter()
+                .find(|s| s["method"] == json!(method))
+                .unwrap_or_else(|| panic!("missing schema for {method}"));
+            assert_eq!(schema["access"], json!("write"), "{schema}");
+            assert_eq!(
+                schema["delivery_state_max"]["tui"],
+                json!(expected_tui),
+                "{schema}"
+            );
+            for (provider, expected) in [
+                ("herdr-core", expected_core),
+                ("tmux", expected_tmux),
+                ("rex", expected_rex),
+                ("pty", expected_pty),
+            ] {
+                if expected.is_empty() {
+                    assert!(
+                        schema["delivery_state_max"].get(provider).is_none(),
+                        "unsupported provider must project no delivery grade: {schema}"
+                    );
+                } else {
+                    assert_eq!(
+                        schema["delivery_state_max"][provider],
+                        json!(expected),
+                        "{schema}"
+                    );
+                }
+            }
+        }
+        let run_schema = crate::progressive_skills::local_method_schemas(TERMINAL_RUN_METHOD)
+            .into_iter()
+            .find(|s| s["method"] == json!(TERMINAL_RUN_METHOD))
+            .expect("terminal.run schema");
+        assert!(
+            run_schema["params"]["properties"]
+                .get("managed_shell")
+                .is_some(),
+            "{run_schema}"
+        );
+        assert!(
+            run_schema["params"]["properties"]
+                .get("agent_kind")
+                .is_some(),
+            "{run_schema}"
+        );
+
+        // 3. Remote / Edge caller admission refuses put/exec/dispatch_agent before any backend contact.
+        for method in [
+            TERMINAL_PUT_METHOD,
+            TERMINAL_EXEC_METHOD,
+            TERMINAL_DISPATCH_AGENT_METHOD,
+        ] {
+            let refused = terminal_namespace_call_for_caller(
+                Some(&admitted),
+                method,
+                &json!({"terminal_ref": "core:t1", "prompt": "REMOTE_SHOULD_FAIL"}),
+                true,
+            );
+            assert_eq!(refused["ok"], json!(false), "{method}: {refused}");
+            assert_eq!(
+                refused["code"],
+                json!("local_loopback_required"),
+                "{method}: {refused}"
+            );
+            assert_eq!(
+                refused["delivery_state"],
+                json!("not_delivered"),
+                "{method}: {refused}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r16_caps2_namespace_capabilities_refusal_and_pty_get() {
+        // Item 1 (main path): empty-endpoint `terminal.list` projects top-level
+        // capabilities derived from TERMINAL_VERB_DESCRIPTORS.
+        let listed = terminal_readonly_list_for_cli(
+            &TerminalsConfig::default(),
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            &json!({}),
+            None,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            None,
+        );
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let expected_caps = json!({
+            "list": "supported",
+            "read": "supported",
+            "search": "supported",
+            "run": "supported",
+            "send": "supported",
+            "keys": "supported",
+            "kill": "supported",
+            "wait": "supported",
+            "events": "supported",
+            "label": "supported",
+            "rm": "supported",
+            "get": "supported",
+            "put": "supported",
+            "exec": "supported",
+            "dispatch_agent": "supported",
+            "send_keys": "unsupported",
+            "send_text": "unsupported",
+        });
+        assert_eq!(listed["capabilities"], expected_caps, "{listed}");
+
+        // Item 1 (failure path) & Item 2: `terminal_write_refusal` projects the
+        // exact same capabilities and matches descriptor write verbs per backend.
+        let refusal = terminal_write_refusal("herdr_mcp.terminal.write");
+        assert_eq!(refusal["ok"], json!(false), "{refusal}");
+        assert_eq!(refusal["code"], json!("write_refused"), "{refusal}");
+        assert_eq!(refusal["capabilities"], expected_caps, "{refusal}");
+        let msg = refusal["message"].as_str().expect("refusal message");
+        for expected_clause in [
+            "Core terminals (terminal.run/send/keys/kill/label/rm/put/exec)",
+            "Herdr TUI panes (terminal.run/send/keys/kill/put/exec/dispatch_agent)",
+            "Rex blocks (terminal.run/send/keys/kill/label/put/exec)",
+            "tmux panes (terminal.run/send/keys/kill/label/put/exec)",
+            "built-in PTY terminals (terminal.run/send/keys/kill/label/rm/put/exec)",
+        ] {
+            assert!(
+                msg.contains(expected_clause),
+                "missing '{expected_clause}' in refusal message: {msg}"
+            );
+        }
+
+        // Item 4 (PTY `terminal.get` main + failure path).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let _env_guard = crate::test_env::lock();
+            let root = crate::hm::tests::fake_core::temp_socket_dir("r16c2pty");
+            let state_dir = root.join("state");
+            let work_dir = root.join("work");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::create_dir_all(&work_dir).unwrap();
+            let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+            let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+
+            let config_path = root.join("config.json");
+            std::fs::write(&config_path, Config::default().render()).unwrap();
+            let admitted = AdmittedBackendConfig::from_parts(
+                config_path,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides::default(),
+            );
+
+            let created = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RUN_METHOD,
+                &json!({
+                    "backend_instance": "pty",
+                    "argv": ["/bin/sh", "-c", "sleep 30"],
+                    "cwd": work_dir.to_string_lossy(),
+                }),
+            );
+            assert_eq!(created["ok"], json!(true), "{created}");
+            let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+            let expected_pty_caps =
+                provider_capabilities_json(TerminalBackendKind::Pty, true, true);
+            let got_ns = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_GET_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(got_ns["ok"], json!(true), "{got_ns}");
+            assert_eq!(got_ns["capabilities"], expected_pty_caps, "{got_ns}");
+
+            let got_ro = terminal_readonly_call_with_config(
+                &TerminalsConfig::default(),
+                TERMINAL_GET_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(got_ro["ok"], json!(true), "{got_ro}");
+            assert_eq!(got_ro["capabilities"], expected_pty_caps, "{got_ro}");
+
+            let got_missing = terminal_readonly_call_with_config(
+                &TerminalsConfig::default(),
+                TERMINAL_GET_METHOD,
+                &json!({"target": "pty:nonexistent"}),
+            );
+            assert_eq!(got_missing["ok"], json!(false), "{got_missing}");
+            assert!(
+                got_missing.get("capabilities").is_none(),
+                "failed pty get must not project capabilities: {got_missing}"
+            );
+
+            {
+                let _ro = crate::test_env::readonly(true);
+                let got_readonly = terminal_namespace_call(
+                    Some(&admitted),
+                    TERMINAL_GET_METHOD,
+                    &json!({"terminal_ref": pty_ref}),
+                );
+                assert_eq!(got_readonly["ok"], json!(true), "{got_readonly}");
+                for desc in TERMINAL_VERB_DESCRIPTORS {
+                    if matches!(
+                        desc.support(TerminalBackendKind::Pty),
+                        VerbSupport::Write(_)
+                    ) {
+                        assert_ne!(
+                            got_readonly["capabilities"][desc.verb],
+                            json!("supported"),
+                            "readonly get must not report write verb '{}' supported: {got_readonly}",
+                            desc.verb
+                        );
+                        assert_eq!(
+                            got_readonly["capabilities"][desc.verb],
+                            json!("unavailable"),
+                            "{got_readonly}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    got_readonly["capabilities"]["read"],
+                    json!("supported"),
+                    "{got_readonly}"
+                );
+                assert_eq!(
+                    got_readonly["capabilities"]["dispatch_agent"],
+                    json!("unsupported"),
+                    "{got_readonly}"
+                );
+            }
+
+            let killed = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_KILL_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(killed["ok"], json!(true), "{killed}");
+            let removed = terminal_namespace_call(
+                Some(&admitted),
+                TERMINAL_RM_METHOD,
+                &json!({"terminal_ref": pty_ref}),
+            );
+            assert_eq!(removed["ok"], json!(true), "{removed}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
