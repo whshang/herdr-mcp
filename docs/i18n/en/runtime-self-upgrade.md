@@ -433,6 +433,7 @@ macOS migration commands (`crates/herdr-mcp/src/service_manager/macos/migrate.rs
 herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --execute --app
 herdr-mcp host migrate --restore-split
 ```
 
@@ -446,6 +447,7 @@ Command behavior:
 
 - `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`: read-only preflight inventory (`preflight_ok`, `preflight_issues`), LaunchAgent/TCC check, and migration journal summary; makes no service changes.
 - `herdr-mcp host migrate --execute`: journaled split-to-single-host cutover. Stages the target generation and single-host plist, backs up the split plists and forward archive, checks TCC authorization (pausing with `tcc_authorization_required` unless granted or overridden with `--force`), stops the old Link/server/supervisor with exit proof before starting the single host, and verifies health and single Link before committing. Any pre-commit failure automatically aborts and restores the split topology; once `cutover_committed=true`, it never auto-restores split.
+- `herdr-mcp host migrate --execute --app`: explicit opt-in switch on macOS (from `split_candidate_v1` or bare `single_host_v1`) to locally signed `~/Applications/Herdr MCP.app` (`single_host_app_v1`; requires `--execute` and cannot combine with `--dry-run`, `--force`, or `--restore-split`). Pauses on the first switch with `authorization_required` (exit code 2) for a one-time Full Disk Access grant via `herdr-mcp permissions grant`; re-running `herdr-mcp host migrate --execute --app` commits the switch, and subsequent updates keep the same local signing identity and TCC authorization.
 - `herdr-mcp host migrate --restore-split`: explicit post-commit reverse migration (cannot combine with `--dry-run`, `--execute`, or `--force`). Uses an independent reverse journal, the forward archive, and a single-host recovery backup to stop the single host, restore split plists, verify plist hashes, MCP, TCC, and single Link, and write non-secret evidence with a production drill checklist; a mid-way failure restores the exact single-host state. Crossing a TCC boundary may require re-authorizing protected-folder access. On Linux, `host migrate` is unsupported; `herdr-mcp service rollback --restore-split` performs the explicit Linux topology reversal.
 - Windows physical-machine migration constraint: commands invoked via `hc exec` / `hc run` run inside a Job Object that terminates descendant processes spawned by `install` when the command exits; live Windows `install` runs must detach from that job via `Win32_Process::Create` (for example `Invoke-CimMethod Win32_Process Create`).
 

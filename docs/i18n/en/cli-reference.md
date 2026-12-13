@@ -318,11 +318,12 @@ Production Link is owned by the Rust runtime and is service-managed through the 
 herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
+herdr-mcp host migrate --execute --app
 herdr-mcp host migrate --restore-split
 herdr-mcp service rollback --restore-split
 ```
 
-On macOS, `herdr-mcp host migrate` transitions the legacy split LaunchAgents into one protected host process (`herdr-mcp host run`): `--dry-run` (or bare `host migrate`) prints the preflight inventory without changing services, `--execute` performs the journaled cutover (`--force` overrides the TCC gate pause), and `--restore-split` explicitly reverses a committed single-host layout. On Linux, `host migrate` is unsupported and `herdr-mcp service rollback --restore-split` explicitly restores the split layout. Production migrations are owner-run from an independent terminal (refused inside `herdr_exec`); see [Runtime upgrades](runtime-self-upgrade.md).
+On macOS, `herdr-mcp host migrate` transitions the legacy split LaunchAgents into one protected host process (`herdr-mcp host run`): `--dry-run` (or bare `host migrate`) prints the preflight inventory without changing services, `--execute` performs the journaled cutover (`--force` overrides the TCC gate pause; `--app` switches a split or bare single-host install to locally signed `~/Applications/Herdr MCP.app` / `single_host_app_v1`, pausing with `authorization_required` for a one-time Full Disk Access grant via `herdr-mcp permissions grant` so subsequent updates keep TCC, and cannot combine with `--dry-run`, `--force`, or `--restore-split`), and `--restore-split` explicitly reverses a committed single-host layout. On Linux, `host migrate` is unsupported and `herdr-mcp service rollback --restore-split` explicitly restores the split layout. Production migrations are owner-run from an independent terminal (refused inside `herdr_exec`); see [Runtime upgrades](runtime-self-upgrade.md).
 
 ## Core `config.json` fields (1.5 standalone & terminal channels)
 
