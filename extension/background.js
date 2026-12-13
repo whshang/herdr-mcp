@@ -925,6 +925,12 @@ function reclaimClosedTabState(tabId, now = Date.now()) {
   reloadedTabs.delete(tabId);
   tabRecoveryAttemptAt.delete(tabId);
   browserTabScopes.delete(tabId);
+  if (typeof forgetBrowserTabRegistration === "function") forgetBrowserTabRegistration(tabId);
+  if (typeof browserSessionTargets !== "undefined") {
+    for (const [sessionRef, target] of browserSessionTargets) {
+      if (target?.tabId === tabId) browserSessionTargets.delete(sessionRef);
+    }
+  }
   // Keyed by conversation; the durable page-health record carries the cooldown,
   // so only reservations still inside the cooldown window are worth keeping.
   for (const [key, at] of pageHealthForceReloadAt) {
@@ -2474,11 +2480,19 @@ async function observeBrowserConversation({
   accountDisplayLabel = null,
   projects = [],
   reservationRef = null,
+  registrationToken = null,
 }) {
   if (!tabId || !pageInfo || !accountNativeIdentity) return null;
   if (typeof getProviderEntry(provider)?.parseConversation !== "function") return null;
-  const endpoint = browserEndpoint || await registerLocalBrowserEndpoint();
+  const activeToken = registrationToken || claimBrowserTabRegistration(tabId);
+  if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
+  const endpointWaitMs = typeof BROWSER_ENDPOINT_WAIT_TIMEOUT_MS === "number"
+    ? BROWSER_ENDPOINT_WAIT_TIMEOUT_MS
+    : 10000;
+  const endpoint = browserEndpoint
+    || await awaitBoundedBrowserWait(registerLocalBrowserEndpoint(), endpointWaitMs, null);
   if (!endpoint?.endpoint_ref) return null;
+  if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
   const profileSeed = await getOrCreateBrowserProfileSeed();
   const capabilities = browserProviderCapabilities(provider);
   const observationGeneration = await getBrowserObservationGeneration(provider, capabilities);
@@ -2507,6 +2521,7 @@ async function observeBrowserConversation({
     observation_generation: observationGeneration,
     observed_at: Date.now(),
   });
+  if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
   let parentRef = account.resource?.resource_ref || null;
   let spaceRef = null;
   const observedSpaces = new Map();
@@ -2515,6 +2530,7 @@ async function observeBrowserConversation({
       const projectId = typeof project?.id === "string" ? project.id.trim() : "";
       const projectName = typeof project?.name === "string" ? project.name.trim() : "";
       if (!/^g-p-[A-Za-z0-9_-]+$/.test(projectId) || !projectName || observedSpaces.has(projectId)) continue;
+      if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
       const observed = await postBrowserRegistry({
         operation: "resource.observe",
         profile_seed: profileSeed,
@@ -2528,6 +2544,7 @@ async function observeBrowserConversation({
         observation_generation: observationGeneration,
         observed_at: Date.now(),
       });
+      if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
       const ref = observed.resource?.resource_ref || null;
       if (ref) observedSpaces.set(projectId, ref);
     }
@@ -2553,9 +2570,12 @@ async function observeBrowserConversation({
     parentRef = spaceRef || parentRef;
   }
   if (!parentRef) return null;
+  if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
+  const nextAccountRef = account.resource?.resource_ref || null;
+  const previousScope = browserTabScopes.get(tabId) || null;
   browserTabScopes.set(tabId, {
     provider,
-    accountRef: account.resource?.resource_ref || null,
+    accountRef: nextAccountRef,
     spaceRef,
     projectId: pageInfo.project_id || null,
     projectName: pageInfo.project_name || null,
@@ -2564,12 +2584,16 @@ async function observeBrowserConversation({
     lastSeenAt: Date.now(),
   });
   if (!pageInfo.conversation_id) {
+    clearBrowserSessionTargetsForTab(tabId);
     return {
       sessionRef: null,
       observationGeneration,
-      accountRef: account.resource?.resource_ref || null,
+      accountRef: nextAccountRef,
       spaceRef,
     };
+  }
+  if (previousScope?.accountRef && nextAccountRef && previousScope.accountRef !== nextAccountRef) {
+    clearBrowserSessionTargetsForTab(tabId);
   }
   const session = await postBrowserRegistry({
     operation: "resource.observe",
@@ -2587,6 +2611,8 @@ async function observeBrowserConversation({
   });
   const sessionRef = session.resource?.resource_ref || null;
   if (!sessionRef) return null;
+  if (!isCurrentBrowserTabRegistration(tabId, activeToken)) return null;
+  clearBrowserSessionTargetsForTab(tabId, sessionRef);
   browserSessionTargets.set(sessionRef, {
     provider,
     tabId,
@@ -2594,7 +2620,7 @@ async function observeBrowserConversation({
     conversationId: pageInfo.conversation_id,
     projectId: pageInfo.project_id || null,
     observationGeneration,
-    accountRef: account.resource?.resource_ref || null,
+    accountRef: nextAccountRef,
     spaceRef,
     lastSeenAt: Date.now(),
   });
@@ -2602,9 +2628,195 @@ async function observeBrowserConversation({
     sessionRef,
     observationGeneration,
     pendingDispatch: session.pending_dispatch || null,
-    accountRef: account.resource?.resource_ref || null,
+    accountRef: nextAccountRef,
     spaceRef,
   };
+}
+
+const BROWSER_ENDPOINT_WAIT_TIMEOUT_MS = 10000;
+const BROWSER_REGISTRY_TAB_RECOVERY_TIMEOUT_MS = 10000;
+const MAX_RETIRED_REGISTRATION_OWNERS = 32;
+const browserTabRegistrationEpochs = new Map();
+let browserTabRegistrationCounter = 0;
+
+function awaitBoundedBrowserWait(promise, timeoutMs, fallback = null) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timer = null;
+        resolve(fallback);
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+}
+
+function clearBrowserSessionTargetsForTab(tabId, keepSessionRef = null) {
+  if (!tabId) return;
+  for (const [sessionRef, target] of browserSessionTargets) {
+    if (target?.tabId === tabId && sessionRef !== keepSessionRef) {
+      browserSessionTargets.delete(sessionRef);
+    }
+  }
+}
+
+function normalizeBrowserRegistrationOwner({
+  documentId = null,
+  frameId = null,
+  documentLifecycle = null,
+  instanceId = null,
+  attempt = null,
+} = {}) {
+  return {
+    documentId: typeof documentId === "string" && documentId.trim() ? documentId.trim() : null,
+    frameId: Number.isInteger(frameId) ? frameId : null,
+    documentLifecycle: typeof documentLifecycle === "string" && documentLifecycle.trim()
+      ? documentLifecycle.trim().toLowerCase()
+      : null,
+    instanceId: typeof instanceId === "string" && instanceId.trim() ? instanceId.trim() : null,
+    attempt: Number.isSafeInteger(attempt) && attempt > 0 ? attempt : null,
+  };
+}
+
+function isInvalidBrowserRegistrationOwner(owner) {
+  return (owner.frameId !== null && owner.frameId !== 0)
+    || Boolean(owner.documentLifecycle && owner.documentLifecycle !== "active");
+}
+
+function addBoundedRetiredOwner(set, value) {
+  if (!value) return;
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > MAX_RETIRED_REGISTRATION_OWNERS) {
+    set.delete(set.values().next().value);
+  }
+}
+
+function cloneRetiredRegistrationSets(existing, { retireExisting = false } = {}) {
+  const retiredDocumentIds = new Set(existing?.retiredDocumentIds || []);
+  const retiredInstanceIds = new Set(existing?.retiredInstanceIds || []);
+  if (retireExisting && existing) {
+    addBoundedRetiredOwner(retiredDocumentIds, existing.documentId);
+    addBoundedRetiredOwner(retiredInstanceIds, existing.instanceId);
+  }
+  return { retiredDocumentIds, retiredInstanceIds };
+}
+
+function isRetiredBrowserRegistrationOwner(existing, owner) {
+  if (!existing) return false;
+  if (owner.documentId && existing.retiredDocumentIds?.has(owner.documentId)) return true;
+  if (owner.instanceId && existing.retiredInstanceIds?.has(owner.instanceId)) return true;
+  return false;
+}
+
+function isSameBrowserRegistrationOwner(existing, owner) {
+  if (!existing) return false;
+  if (existing.documentId && owner.documentId && existing.documentId !== owner.documentId) return false;
+  if (existing.instanceId && owner.instanceId && existing.instanceId !== owner.instanceId) return false;
+  if (existing.frameId !== null && owner.frameId !== null && existing.frameId !== owner.frameId) return false;
+  if ((existing.documentId || existing.instanceId) && (owner.documentId || owner.instanceId)) {
+    return Boolean(
+      (existing.documentId && owner.documentId && existing.documentId === owner.documentId)
+      || (existing.instanceId && owner.instanceId && existing.instanceId === owner.instanceId),
+    );
+  }
+  return !(existing.documentId || existing.instanceId) && !(owner.documentId || owner.instanceId);
+}
+
+function claimBrowserTabRegistration(tabId, ownerInput = {}) {
+  if (!tabId) return null;
+  const owner = normalizeBrowserRegistrationOwner(ownerInput);
+  if (isInvalidBrowserRegistrationOwner(owner)) return null;
+  const existing = browserTabRegistrationEpochs.get(tabId);
+  if (existing && isRetiredBrowserRegistrationOwner(existing, owner)) return null;
+  const sameOwner = isSameBrowserRegistrationOwner(existing, owner);
+  if (sameOwner && owner.attempt !== null && existing.attempt !== null && owner.attempt < existing.attempt) {
+    return null;
+  }
+  const retired = cloneRetiredRegistrationSets(existing, { retireExisting: Boolean(existing && !sameOwner) });
+  browserTabRegistrationCounter += 1;
+  const token = {
+    seq: browserTabRegistrationCounter,
+    documentId: owner.documentId || (sameOwner ? existing.documentId : null),
+    frameId: owner.frameId !== null ? owner.frameId : (sameOwner ? existing.frameId : null),
+    instanceId: owner.instanceId || (sameOwner ? existing.instanceId : null),
+    attempt: owner.attempt !== null ? owner.attempt : (sameOwner ? existing.attempt : null),
+    ...retired,
+  };
+  browserTabRegistrationEpochs.set(tabId, token);
+  return token;
+}
+
+function activateBrowserTabDocument(tabId, ownerInput = {}) {
+  if (!tabId) return false;
+  const owner = normalizeBrowserRegistrationOwner(ownerInput);
+  if (isInvalidBrowserRegistrationOwner(owner)) return false;
+  if (!owner.documentId && !owner.instanceId) return false;
+  const existing = browserTabRegistrationEpochs.get(tabId);
+  if (existing && isRetiredBrowserRegistrationOwner(existing, owner)) return false;
+  if (existing && isSameBrowserRegistrationOwner(existing, owner)) {
+    if (!existing.documentId && owner.documentId) existing.documentId = owner.documentId;
+    if (existing.frameId === null && owner.frameId !== null) existing.frameId = owner.frameId;
+    if (!existing.instanceId && owner.instanceId) existing.instanceId = owner.instanceId;
+    return true;
+  }
+  const retired = cloneRetiredRegistrationSets(existing, { retireExisting: Boolean(existing) });
+  browserTabRegistrationCounter += 1;
+  browserTabRegistrationEpochs.set(tabId, {
+    seq: browserTabRegistrationCounter,
+    documentId: owner.documentId,
+    frameId: owner.frameId,
+    instanceId: owner.instanceId,
+    attempt: null,
+    ...retired,
+  });
+  if (existing) {
+    browserTabScopes.delete(tabId);
+    clearBrowserSessionTargetsForTab(tabId);
+  }
+  return true;
+}
+
+function isCurrentBrowserTabRegistration(tabId, token) {
+  if (!tabId || !token) return false;
+  return browserTabRegistrationEpochs.get(tabId)?.seq === token.seq;
+}
+
+function invalidateBrowserTabRegistration(tabId, ownerInput = {}) {
+  if (!tabId) return false;
+  const owner = normalizeBrowserRegistrationOwner(ownerInput);
+  if (isInvalidBrowserRegistrationOwner(owner)) return false;
+  const existing = browserTabRegistrationEpochs.get(tabId);
+  if (existing) {
+    if (isRetiredBrowserRegistrationOwner(existing, owner)) return false;
+    const sameOwner = isSameBrowserRegistrationOwner(existing, owner);
+    if (!sameOwner && (existing.documentId || existing.instanceId)) return false;
+    if (sameOwner && owner.attempt !== null && existing.attempt !== null && owner.attempt < existing.attempt) {
+      return false;
+    }
+  }
+  const retired = cloneRetiredRegistrationSets(existing);
+  browserTabRegistrationCounter += 1;
+  browserTabRegistrationEpochs.set(tabId, {
+    seq: browserTabRegistrationCounter,
+    documentId: owner.documentId || existing?.documentId || null,
+    frameId: owner.frameId !== null ? owner.frameId : (existing?.frameId ?? null),
+    instanceId: owner.instanceId || existing?.instanceId || null,
+    attempt: owner.attempt !== null ? owner.attempt : (existing?.attempt ?? null),
+    ...retired,
+  });
+  return true;
+}
+
+function forgetBrowserTabRegistration(tabId) {
+  if (!tabId) return;
+  browserTabRegistrationEpochs.delete(tabId);
 }
 
 function validBrowserProfileSeed(value) {
@@ -2674,6 +2886,9 @@ async function recoverOpenChatGptBrowserRegistry() {
   } catch (_) {
     return { observed: 0 };
   }
+  const tabTimeoutMs = typeof BROWSER_REGISTRY_TAB_RECOVERY_TIMEOUT_MS === "number"
+    ? BROWSER_REGISTRY_TAB_RECOVERY_TIMEOUT_MS
+    : 10000;
   let observed = 0;
   for (const tab of tabs) {
     if (!tab?.id) continue;
@@ -2686,7 +2901,27 @@ async function recoverOpenChatGptBrowserRegistry() {
       // provider/account/space/session facts through h2w_register. Background
       // never receives raw account identity on this handshake and does not
       // implement a second identity source.
-      const pageInfo = await conversationInfoForTab(tab.id, { refreshObservation: true });
+      let timedOut = false;
+      let timer = null;
+      const pageInfo = await Promise.race([
+        conversationInfoForTab(tab.id, { refreshObservation: true }),
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            timer = null;
+            timedOut = true;
+            resolve(null);
+          }, tabTimeoutMs);
+        }),
+      ]).finally(() => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      });
+      if (timedOut) {
+        callLog(`browser registry recovery timed out for tab ${tab.id}`);
+        continue;
+      }
       if (recoverySites.has(pageInfo?.site) && pageInfo?.convKey) observed += 1;
     } catch (error) {
       callLog("browser registry recovery failed:", error?.message || String(error));
@@ -2805,7 +3040,6 @@ async function registerLocalBrowserEndpointOnce() {
     if (response.ok && parsed?.ok === true && parsed.endpoint) {
       browserEndpoint = parsed.endpoint;
       await getBrowserObservationGeneration();
-      await recoverOpenChatGptBrowserRegistry();
       await refreshPushStreamAfterEndpointRegistration().catch((error) => {
         // The endpoint is registered; a failed stream replacement must keep the
         // pending demand for the next trigger, not fail the registration.
@@ -2813,6 +3047,12 @@ async function registerLocalBrowserEndpointOnce() {
           "push stream refresh after browser endpoint re-register failed:",
           error?.message || String(error),
         );
+      });
+      // Run open-tab recovery asynchronously after endpoint registration settles
+      // so h2w_register -> registerLocalBrowserEndpoint ->
+      // recoverOpenChatGptBrowserRegistry -> h2w_get_convkey cannot deadlock.
+      void recoverOpenChatGptBrowserRegistry().catch((error) => {
+        callLog("browser registry recovery failed:", error?.message || String(error));
       });
       return browserEndpoint;
     }
@@ -4404,6 +4644,7 @@ async function handleBrowserActuation(command) {
               "email_conflict",
               "account_changed", "project_changed", "identity_rate_limited",
               "provider_readback_unavailable",
+              "registering", "registration_timed_out", "identity_verification_timed_out",
               "background_unavailable", "registry_observed", "registry_unobserved",
             ].includes(status)) probeRegistrationStatus = status;
             const relation = response?.identityRelation;
@@ -11150,10 +11391,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ cleared: false, reason: "missing_sender_tab" });
       return false;
     }
-    browserTabScopes.delete(clearedTabId);
-    for (const [sessionRef, target] of browserSessionTargets) {
-      if (target?.tabId === clearedTabId) browserSessionTargets.delete(sessionRef);
+    const invalidated = invalidateBrowserTabRegistration(clearedTabId, {
+      documentId: sender.documentId,
+      frameId: sender.frameId,
+      documentLifecycle: sender.documentLifecycle,
+      instanceId: msg.registrationInstanceId,
+      attempt: msg.registrationAttempt,
+    });
+    if (!invalidated) {
+      sendResponse({ cleared: false, stale: true, reason: "stale_registration" });
+      return false;
     }
+    browserTabScopes.delete(clearedTabId);
+    clearBrowserSessionTargetsForTab(clearedTabId);
     sendResponse({ cleared: true });
     return false;
   }
@@ -11332,12 +11582,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg?.type === "h2w_hello") {
-    if (sender.tab?.id) tabVersions.set(sender.tab.id, msg.version || "");
+    if (sender.tab?.id) {
+      tabVersions.set(sender.tab.id, msg.version || "");
+      if (typeof activateBrowserTabDocument === "function") {
+        activateBrowserTabDocument(sender.tab.id, {
+          documentId: sender.documentId,
+          frameId: sender.frameId,
+          documentLifecycle: sender.documentLifecycle,
+          instanceId: msg.registrationInstanceId,
+        });
+      }
+    }
     return;
   }
   if (msg?.type === "h2w_register") {
+    const registeringTabId = sender.tab?.id || null;
+    const registrationToken = registeringTabId
+      ? claimBrowserTabRegistration(registeringTabId, {
+          documentId: sender.documentId,
+          frameId: sender.frameId,
+          documentLifecycle: sender.documentLifecycle,
+          instanceId: msg.registrationInstanceId,
+          attempt: msg.registrationAttempt,
+        })
+      : null;
+    if (registeringTabId && !registrationToken) {
+      sendResponse({ ok: false, stale: true, error: "stale_registration" });
+      return false;
+    }
     void (async () => {
       await configReady;
+      if (registeringTabId && !isCurrentBrowserTabRegistration(registeringTabId, registrationToken)) {
+        sendResponse({ ok: false, stale: true, error: "stale_registration" });
+        return;
+      }
       const rawRegisteringSite = String(msg.site || "").trim();
       const registeringSite = rawRegisteringSite === "claude.ai" ? "claude" : rawRegisteringSite;
       const registeringProvider = getProviderEntry(registeringSite);
@@ -11351,6 +11629,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       let bindings = await loadBindings();
+      if (registeringTabId && !isCurrentBrowserTabRegistration(registeringTabId, registrationToken)) {
+        sendResponse({ ok: false, stale: true, error: "stale_registration" });
+        return;
+      }
       const rawPageInfo = registeringSite === "chatgpt"
         ? conversationInfoFromSupportedUrl(msg.url || msg.convKey)
         : (browserConversationInfo(registeringSite, msg.url || msg.convKey)
@@ -11402,9 +11684,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       );
       if (registeringSite === "chatgpt" && sender.tab?.id && !accountNativeIdentity) {
         browserTabScopes.delete(sender.tab.id);
-        for (const [sessionRef, target] of browserSessionTargets) {
-          if (target?.tabId === sender.tab.id) browserSessionTargets.delete(sessionRef);
-        }
+        clearBrowserSessionTargetsForTab(sender.tab.id);
       }
       let browserObservation = null;
       if (browserPageInfo && sender.tab?.id && accountNativeIdentity) {
@@ -11417,6 +11697,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           accountDisplayLabel,
           projects: Array.isArray(msg.browserProjects) ? msg.browserProjects : [],
           reservationRef: String(msg.browserSessionReservationRef || "").trim() || null,
+          registrationToken,
         };
         try {
           browserObservation = await observeBrowserConversation(observationInput);
@@ -11441,6 +11722,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             callLog("browser observation failed:", code);
           }
         }
+      }
+      if (registeringTabId && !isCurrentBrowserTabRegistration(registeringTabId, registrationToken)) {
+        sendResponse({ ok: false, stale: true, error: "stale_registration" });
+        return;
       }
       // #786: this registration is the Runtime's confirmation that the exact
       // conversation's browser session exists. A first turn rejected before
@@ -11502,6 +11787,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             await forgetAutoBindWatch(watch.browser_session_ref, "auto-bound");
           }
         }
+      }
+      if (registeringTabId && !isCurrentBrowserTabRegistration(registeringTabId, registrationToken)) {
+        sendResponse({ ok: false, stale: true, error: "stale_registration" });
+        return;
       }
       if (matched.length) {
         if (pageInfo?.project_id && pageInfo?.conversation_id && sender.tab?.id) {
