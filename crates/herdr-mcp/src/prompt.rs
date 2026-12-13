@@ -1822,30 +1822,46 @@ impl PromptRegistry {
                 });
             }
         };
+        let mut skipped_gated = 0usize;
         let ids = tasks
             .iter()
             .filter(|task| {
-                task.is_terminal()
-                    && task.acknowledged_at_ms.is_none()
-                    && task.gate.is_none()
-                    && workspace_id.is_none_or(|workspace_id| {
-                        task.workspace_id.as_deref() == Some(workspace_id)
-                    })
+                // A gated receipt is still a terminal receipt; `is_terminal()`
+                // folds in the gate and would hide it from this count.
+                if !task.lifecycle.is_terminal() || task.acknowledged_at_ms.is_some() {
+                    return false;
+                }
+                let in_scope = workspace_id
+                    .is_none_or(|workspace_id| task.workspace_id.as_deref() == Some(workspace_id))
                     && target.is_none_or(|target| task_matches_target(task, target, None))
                     && before_ms.is_none_or(|before_ms| task.updated_at_ms <= before_ms)
                     && parent_session_ref.is_none_or(|parent_session_ref| {
                         task.parent_session_ref.as_deref() == Some(parent_session_ref)
-                    })
+                    });
+                if !in_scope {
+                    return false;
+                }
+                // A receipt with an open decision gate cannot be acked. Count
+                // it so callers can tell "still pending a decision" apart
+                // from "nothing left to ack" (#1023, PR #1018 item 3).
+                if task.gate.is_some() {
+                    skipped_gated += 1;
+                    return false;
+                }
+                true
             })
             .map(|task| task.task_id.clone())
             .collect::<Vec<_>>();
         if ids.is_empty() {
-            return json!({"ok": true, "acked": [], "not_found": []});
+            return json!({
+                "ok": true, "acked": [], "not_found": [], "skipped_gated": skipped_gated,
+            });
         }
         let borrowed = ids.iter().map(String::as_str).collect::<Vec<_>>();
         let mut result = self.task_ack_many(&borrowed, None);
         if result.get("ok").and_then(Value::as_bool) == Some(true) {
             result["scoped"] = json!(true);
+            result["skipped_gated"] = json!(skipped_gated);
         }
         result
     }
@@ -16627,6 +16643,94 @@ mod tests {
         );
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "invalid_params");
+
+        drop(registry);
+        remove_task_db(&db_path);
+    }
+
+    /// user orchestrator | Given one terminal receipt with an open decision
+    /// gate and two without | When agent.task.ack is called with a workspace
+    /// scope | Then the gated receipt is reported in skipped_gated and never
+    /// acked, while the two ungated receipts are acked.
+    #[test]
+    fn task_ack_scoped_reports_gated_receipts_as_skipped_gated() {
+        let (db_path, registry) = task_registry("ack-scope-gated");
+        for index in 0..2 {
+            registry
+                .save_task(
+                    &escalation_task(
+                        &format!("dispatch:prompt:open-{index}"),
+                        "child",
+                        PromptTaskLifecycle::Completed,
+                        100,
+                    ),
+                    None,
+                )
+                .unwrap();
+        }
+        // A gate can only be opened while the task is non-terminal; open it
+        // first, then settle the task into the terminal ledger.
+        registry
+            .save_task(
+                &escalation_task(
+                    "dispatch:prompt:gated",
+                    "child",
+                    PromptTaskLifecycle::Running,
+                    100,
+                ),
+                None,
+            )
+            .unwrap();
+        let gate = registry.gate_call(
+            decision_gates::CREATE,
+            &json!({
+                "task_id": "dispatch:prompt:gated",
+                "question": "continue?",
+                "options": ["yes", "no"],
+            }),
+            None,
+        );
+        assert_eq!(gate["ok"], true, "{gate}");
+        // Settle the receipt into the terminal ledger with a fresh record:
+        // `save_task` phases a task carrying a gate as active, while the open
+        // gate row stays keyed by task id and is reattached on every read.
+        let gated = escalation_task(
+            "dispatch:prompt:gated",
+            "child",
+            PromptTaskLifecycle::Completed,
+            100,
+        );
+        registry.save_task(&gated, None).unwrap();
+
+        let ack = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"workspace_id": "w1"}),
+            None,
+        );
+        assert_eq!(ack["ok"], true, "{ack}");
+        assert_eq!(ack["acked"].as_array().unwrap().len(), 2, "{ack}");
+        assert_eq!(ack["skipped_gated"], 1, "{ack}");
+        assert!(
+            !ack["acked"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "dispatch:prompt:gated"),
+            "gated receipt must not be acked: {ack}"
+        );
+
+        // The gated receipt stays pending: a second scoped ack still reports
+        // it as skipped, without re-acking the now-acknowledged receipts.
+        let again = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_ACK_METHOD,
+            &json!({"workspace_id": "w1"}),
+            None,
+        );
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["acked"].as_array().unwrap().len(), 0, "{again}");
+        assert_eq!(again["skipped_gated"], 1, "{again}");
 
         drop(registry);
         remove_task_db(&db_path);
