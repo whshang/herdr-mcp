@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.2 — 2026-12-14
+
+> 完整升级指引与已知问题见 [docs/releases/v1.5.2.md](docs/releases/v1.5.2.md)。本补丁基于 v1.5.1，业务库 schema、更新库 schema 与运行时契约 epoch 不变。
+
+- **修复 macOS 单宿主 `/mcp` 挂起：** 进程内只读 TCC 派发遇到受保护目录时会同线程反复进入路由推导并自等，运行数小时后占满阻塞线程。现在嵌套派发直接拒绝，同线程不再等待自身探测。
+- **兼容升级桥识别 v1.5.1 凭据助手：** `SHIPPED_HELPER_SHA256` 增至 19 项，新增摘要已对照 Sigstore 证明核验。
+
 ## v1.5.1 — 2026-12-12
 
 > 完整升级指引与已知问题见 [docs/releases/v1.5.1.md](docs/releases/v1.5.1.md)。本补丁替代 v1.5.0，业务库 schema、更新库 schema 与运行时契约 epoch 不变。
