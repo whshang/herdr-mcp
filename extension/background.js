@@ -241,20 +241,26 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
       try {
         const url = new URL(String(rawUrl || ""));
         if (url.origin !== "https://gemini.google.com") return null;
-        const appMatch = url.pathname.match(/^\/app\/([^/?#]+)\/?$/);
+        const appMatch = url.pathname.match(/^\/app\/([0-9a-f]{16})\/?$/);
+        if (appMatch) {
+          const conversationId = appMatch[1];
+          return {
+            site: "gemini",
+            conversation_id: conversationId,
+            project_id: null,
+            convKey: `${url.origin}/app/${conversationId}`,
+          };
+        }
         const sparkMatch = url.pathname.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)\/?$/);
-        const encodedId = appMatch?.[1] || sparkMatch?.[2] || null;
+        const encodedId = sparkMatch?.[2] || null;
         if (!encodedId) return null;
         const conversationId = decodeURIComponent(encodedId);
         if (!conversationId || conversationId.length > 512 || /[\u0000-\u001f\u007f]/.test(conversationId)) return null;
-        const convKey = appMatch
-          ? `${url.origin}/app/${encodeURIComponent(conversationId)}`
-          : `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`;
         return {
           site: "gemini",
           conversation_id: conversationId,
           project_id: null,
-          convKey,
+          convKey: `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`,
         };
       } catch (_) {
         return null;
@@ -484,6 +490,16 @@ function experimentalSiteEnabled(site) {
   return flag ? CFG[flag] === true : true;
 }
 
+function invalidateProviderBrowserTargets(site) {
+  if (typeof site !== "string" || !site) return;
+  for (const [sessionRef, target] of browserSessionTargets.entries()) {
+    if (target?.provider === site) browserSessionTargets.delete(sessionRef);
+  }
+  for (const [tabId, scope] of browserTabScopes.entries()) {
+    if (scope?.provider === site) browserTabScopes.delete(tabId);
+  }
+}
+
 async function activeH2WTabUrls() {
   const urls = [];
   for (const site of CORE_TAB_PROVIDER_ORDER) {
@@ -588,6 +604,9 @@ async function syncProviderContentScriptsForTier(tier, { logPrefix, retiredIds =
       ? (experimentalSiteEnabled(entry.site) && await hasHostPermission(entry.permPattern))
       : await hasHostPermission(entry.permPattern);
     if (!permitted) {
+      if (tier === "experimental") {
+        invalidateProviderBrowserTargets(entry.site);
+      }
       if (registered.has(registration.id)) {
         try { await chrome.scripting.unregisterContentScripts({ ids: [registration.id] }); } catch (_) {}
       }
@@ -964,8 +983,17 @@ function reclaimUnboundConversationState(oldBindings, newBindings) {
 
 if (chrome.storage?.onChanged?.addListener) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes?.herdrWakeBindings) return;
-    reclaimUnboundConversationState(changes.herdrWakeBindings.oldValue, changes.herdrWakeBindings.newValue);
+    if (areaName !== "local" || !changes) return;
+    if (changes.herdrWakeBindings) {
+      reclaimUnboundConversationState(changes.herdrWakeBindings.oldValue, changes.herdrWakeBindings.newValue);
+    }
+    for (const entry of PROVIDER_ENTRIES) {
+      if (entry.tier !== "experimental" || !entry.experimentalFlag) continue;
+      if (!Object.prototype.hasOwnProperty.call(changes, entry.experimentalFlag)) continue;
+      const enabled = changes[entry.experimentalFlag]?.newValue === true;
+      CFG[entry.experimentalFlag] = enabled;
+      if (!enabled) invalidateProviderBrowserTargets(entry.site);
+    }
   });
 }
 
@@ -4835,6 +4863,16 @@ async function handleBrowserActuation(command) {
     return;
   }
   const sessionRef = String(params.session_ref || "");
+  const requestedProvider = String(params.provider || "");
+  const requestedProviderEntry = requestedProvider ? getProviderEntry(requestedProvider) : null;
+  if (requestedProviderEntry?.tier === "experimental" && !experimentalSiteEnabled(requestedProviderEntry.site)) {
+    invalidateProviderBrowserTargets(requestedProviderEntry.site);
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "browser_provider_disabled"),
+    );
+    return;
+  }
   let actuationSessionRef = sessionRef;
   let temporaryArchiveStatusTabId = null;
   const closeTemporaryArchiveStatusTab = async () => {
@@ -5007,6 +5045,16 @@ async function handleBrowserActuation(command) {
   let tab = null;
   try { tab = await chrome.tabs.get(target.tabId); } catch (_) {}
   const targetProvider = target.provider || "chatgpt";
+  const targetProviderEntry = getProviderEntry(targetProvider);
+  if (targetProviderEntry?.tier === "experimental" && !experimentalSiteEnabled(targetProviderEntry.site)) {
+    invalidateProviderBrowserTargets(targetProviderEntry.site);
+    await closeTemporaryArchiveStatusTab();
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "browser_provider_disabled"),
+    );
+    return;
+  }
   const live = browserConversationInfo(targetProvider, tab?.url || "");
   if (!tab || live?.conversation_id !== target.conversationId || live?.convKey !== target.convKey) {
     browserSessionTargets.delete(sessionRef);
@@ -11688,6 +11736,98 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }).catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
+  if (msg?.type === "h2w_read_gemini_wiz_data") {
+    void (async () => {
+      await configReady;
+      const runtimeId = typeof chrome?.runtime?.id === "string" ? chrome.runtime.id : "";
+      const tabId = sender?.tab?.id;
+      const documentId = typeof sender?.documentId === "string" ? sender.documentId.trim() : "";
+      let senderUrlOrigin = "";
+      let tabUrlOrigin = "";
+      try { senderUrlOrigin = new URL(String(sender?.url || "")).origin; } catch (_) {}
+      try { tabUrlOrigin = new URL(String(sender?.tab?.url || "")).origin; } catch (_) {}
+      const senderOriginValid = sender?.origin === undefined || sender.origin === "https://gemini.google.com";
+      if (!runtimeId
+          || sender?.id !== runtimeId
+          || sender?.frameId !== 0
+          || !Number.isSafeInteger(tabId)
+          || tabId <= 0
+          || !documentId
+          || !senderOriginValid
+          || senderUrlOrigin !== "https://gemini.google.com"
+          || tabUrlOrigin !== "https://gemini.google.com"
+          || !experimentalSiteEnabled("gemini")) {
+        sendResponse({ ok: false, error: "gemini-wiz-unavailable" });
+        return;
+      }
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId, documentIds: [documentId] },
+          world: "MAIN",
+          func: () => {
+            try {
+              if (location?.origin !== "https://gemini.google.com") return null;
+              const wiz = window?.WIZ_global_data;
+              if (!wiz || typeof wiz !== "object") return null;
+              const rawEmail = wiz.oPEP7c;
+              const rawIndex = wiz.QrtxK;
+              let email = null;
+              if (typeof rawEmail === "string") {
+                const normalized = rawEmail.trim().toLowerCase();
+                if (normalized.length > 0
+                    && normalized.length <= 320
+                    && /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(normalized)) {
+                  const [local, domain] = normalized.split("@");
+                  const labels = domain.split(".");
+                  if (local.length <= 64
+                      && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
+                      && domain.length <= 255 && labels.length >= 2
+                      && labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && !lbl.startsWith("-") && !lbl.endsWith("-"))
+                      && /^[a-z]{2,}$/.test(labels[labels.length - 1])) {
+                    email = normalized;
+                  }
+                }
+              }
+              let userIndex = null;
+              if (typeof rawIndex === "string" || typeof rawIndex === "number") {
+                const normalizedIndex = String(rawIndex).trim();
+                if (/^(?:0|[1-9][0-9]?)$/.test(normalizedIndex)) {
+                  userIndex = normalizedIndex;
+                }
+              }
+              return { oPEP7c: email, QrtxK: userIndex };
+            } catch (_) {
+              return null;
+            }
+          },
+        });
+        const raw = res?.[0]?.result;
+        if (!raw || typeof raw !== "object") {
+          sendResponse({ ok: true, data: null });
+          return;
+        }
+        const isStrictEmail = (v) => {
+          if (typeof v !== "string" || v.length === 0 || v.length > 320) return false;
+          if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(v)) return false;
+          const [local, domain] = v.split("@");
+          const labels = domain.split(".");
+          return local.length <= 64
+            && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
+            && domain.length <= 255 && labels.length >= 2
+            && labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && !lbl.startsWith("-") && !lbl.endsWith("-"))
+            && /^[a-z]{2,}$/.test(labels[labels.length - 1]);
+        };
+        const email = isStrictEmail(raw.oPEP7c) ? raw.oPEP7c : null;
+        const userIndex = typeof raw.QrtxK === "string" && /^(?:0|[1-9][0-9]?)$/.test(raw.QrtxK)
+          ? raw.QrtxK
+          : null;
+        sendResponse({ ok: true, data: { oPEP7c: email, QrtxK: userIndex } });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
   if (msg?.type === "h2w_get_config") {
     sendResponse({ ...CFG, scriptVersion: H2W_SCRIPT_VERSION });
     return;
@@ -11980,6 +12120,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           "jevJudgeModel",
         ]);
       } catch (e) {}
+      for (const entry of PROVIDER_ENTRIES) {
+        if (entry.tier === "experimental" && !experimentalSiteEnabled(entry.site)) {
+          invalidateProviderBrowserTargets(entry.site);
+        }
+      }
       await syncDynamicContentScripts();
       void rebuildStreams();
       sendResponse({ ok: true });
@@ -12640,6 +12785,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const acceptedUserMessageRef = String(msg?.accepted_user_message_ref || "").trim();
       const assistantMessageRef = String(msg?.assistant_message_ref || "").trim();
       const assistantText = String(msg?.assistant_text || "").trim();
+      const providerEntry = getProviderEntry(provider);
+      if (providerEntry?.tier === "experimental") {
+        await configReady;
+        if (!experimentalSiteEnabled(providerEntry.site)) {
+          invalidateProviderBrowserTargets(providerEntry.site);
+          sendResponse({ ok: false, skipped: true, error: "experimental-site-disabled" });
+          return;
+        }
+      }
       if (!/^bd_[0-9a-f]{64}$/.test(dispatchId)
           || !provider
           || !sessionRef

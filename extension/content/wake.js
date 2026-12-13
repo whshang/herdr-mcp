@@ -900,6 +900,9 @@ function normalizeHerdrMentionAlias(value) {
       btn.getAttribute("type") || "",
     ].filter(Boolean).join(" ");
     if (/stop|interrupt|停止|中断|中斷|中止|generating|生成中|streaming|cancel|voice/i.test(blob)) return false;
+    if (typeof ADAPTER.isSendButton === "function") {
+      return Boolean(ADAPTER.isSendButton(btn));
+    }
     return /send|发送|傳送|發送|submit|提交|prompt/i.test(blob)
       || /send-button|chat-input-send|composer-send|chat-submit/i.test(blob);
   }
@@ -1482,6 +1485,19 @@ function normalizeHerdrMentionAlias(value) {
             noteUncertainSubmit(n);
             return { ...outcome, uncertain: true, committed: true, site: ADAPTER.name };
           }
+          return { ...outcome, committed: true, site: ADAPTER.name };
+        }
+        if (typeof ADAPTER.submitWake === "function") {
+          const outcome = await ADAPTER.submitWake({
+            text,
+            creatingSession: data.browserSessionCreate === true,
+            expectedConvKey: data.expectedConvKey ?? null,
+            findSendButton,
+            isSendButton,
+            wait,
+            waitForComposerIdle,
+          });
+          noteWakeResult(n, outcome?.ok === true);
           return { ...outcome, committed: true, site: ADAPTER.name };
         }
         const sent = await submit();
@@ -3070,7 +3086,8 @@ function normalizeHerdrMentionAlias(value) {
     }
     // A one-shot send may succeed after its immediate UI acknowledgement
     // expires. Use existing bounded exact-message readback without resubmitting.
-    const submitUnconfirmed = boundedChatGptSubmit && result?.uncertain === true;
+    const submitUnconfirmed = (boundedChatGptSubmit || typeof ADAPTER.submitWake === "function")
+      && result?.uncertain === true;
     if (!result?.ok && !submitUnconfirmed) {
       if (creatingSession) {
         try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
