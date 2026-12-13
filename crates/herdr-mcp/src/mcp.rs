@@ -3728,12 +3728,43 @@ fn chatgpt_conversation_url_ref(raw: &str) -> Option<(String, Option<String>)> {
 struct BrowserConversationUrlRef {
     provider: &'static str,
     /// The unified WebChat adapter that claims this conversation URL. Same
-    /// value as `provider` for the three registered adapters today; carried
+    /// value as `provider` for the registered adapters today; carried
     /// separately so grants/URL identity can move to adapter ids without
     /// touching the compatibility field.
     adapter_id: &'static str,
     conversation_id: String,
     project_id: Option<String>,
+    /// Canonical conversation URL with query strings (except declared project
+    /// query keys), fragments, trailing slashes, and any optional multi-account
+    /// slot prefix (`/u/<n>/`) stripped.
+    ///
+    /// Policy for `/u/<n>/`: slot indices drift when browser sign-in order
+    /// changes, while Gemini serves the same conversation under `/app/<id>` and
+    /// `/u/<n>/app/<id>`. Stripping `/u/<n>/` keeps conversation identity stable
+    /// across slot changes; account isolation must come strictly from the
+    /// observed email-hashed `account_ref`, never from `/u/N/`.
+    canonical_url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebChatConversationIdFormat {
+    Uuid,
+    Hex16,
+}
+
+impl WebChatConversationIdFormat {
+    fn normalize(self, value: &str) -> Option<String> {
+        match self {
+            Self::Uuid => browser_uuid(value).then(|| value.to_ascii_lowercase()),
+            Self::Hex16 => browser_lower_hex16(value).then(|| value.to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WebChatAccountPrefix {
+    segment: &'static str,
+    max_slot: u16,
 }
 
 /// One row of the WebChat adapter registry: the single place a provider's
@@ -3746,12 +3777,19 @@ struct WebChatAdapterRow {
     adapter_id: &'static str,
     /// Compatibility provider name (grants, session rows, error codes).
     provider: &'static str,
-    /// Hosts the adapter claims, lowercase.
+    /// Hosts the adapter claims, lowercase. `hosts[0]` is the canonical host
+    /// used when constructing `canonical_url`.
     hosts: &'static [&'static str],
     /// Path segment prefixes of a plain conversation URL, e.g. `&[&["c"], &["bot"]]`
     /// for grok.com/c/<uuid> and grok.com/bot/<uuid>. Empty for adapters whose
     /// richer dedicated parser owns the shape until phase 1 (chatgpt).
     conversation_paths: &'static [&'static [&'static str]],
+    /// Format enforced on conversation (and manifest project) path/query IDs.
+    conversation_id_format: WebChatConversationIdFormat,
+    /// Optional leading numeric multi-account slot prefix (e.g. `/u/<0..=99>/`)
+    /// stripped before matching `conversation_paths` and omitted from
+    /// `canonical_url`.
+    account_prefix: Option<WebChatAccountPrefix>,
     /// Optional project URL shape: path segments plus the query parameter
     /// carrying the conversation id (grok.com/project/<uuid>?chat=<uuid>).
     project: Option<(&'static [&'static str], &'static str)>,
@@ -3765,6 +3803,8 @@ const WEBCHAT_ADAPTER_REGISTRY: &[WebChatAdapterRow] = &[
         // Shape parsing stays with the dedicated ChatGPT parser (vanity
         // project suffixes) until phase 1 moves it into the manifest.
         conversation_paths: &[],
+        conversation_id_format: WebChatConversationIdFormat::Uuid,
+        account_prefix: None,
         project: None,
     },
     WebChatAdapterRow {
@@ -3772,6 +3812,8 @@ const WEBCHAT_ADAPTER_REGISTRY: &[WebChatAdapterRow] = &[
         provider: "claude",
         hosts: &["claude.ai"],
         conversation_paths: &[&["chat"]],
+        conversation_id_format: WebChatConversationIdFormat::Uuid,
+        account_prefix: None,
         project: None,
     },
     WebChatAdapterRow {
@@ -3779,7 +3821,26 @@ const WEBCHAT_ADAPTER_REGISTRY: &[WebChatAdapterRow] = &[
         provider: "grok",
         hosts: &["grok.com"],
         conversation_paths: &[&["c"], &["bot"]],
+        conversation_id_format: WebChatConversationIdFormat::Uuid,
+        account_prefix: None,
         project: Some((&["project"], "chat")),
+    },
+    WebChatAdapterRow {
+        adapter_id: "gemini",
+        provider: "gemini",
+        hosts: &["gemini.google.com"],
+        // Live recon verified `/app/<hex16>` and `/u/<n>/app/<hex16>`;
+        // `/gem/` and `/spark/` were not observed and stay unsupported.
+        conversation_paths: &[&["app"]],
+        conversation_id_format: WebChatConversationIdFormat::Hex16,
+        // `/u/<0..=99>/` is accepted on input and stripped from `canonical_url`
+        // so slot-index drift never splits conversation identity; account
+        // isolation comes strictly from the observed account resource.
+        account_prefix: Some(WebChatAccountPrefix {
+            segment: "u",
+            max_slot: 99,
+        }),
+        project: None,
     },
 ];
 
@@ -3818,6 +3879,35 @@ fn browser_uuid(value: &str) -> bool {
             .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
 }
 
+fn browser_lower_hex16(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn strip_webchat_account_prefix<'a>(
+    segments: &'a [&'a str],
+    prefix: Option<WebChatAccountPrefix>,
+) -> &'a [&'a str] {
+    let Some(prefix) = prefix else {
+        return segments;
+    };
+    if segments.len() >= 2 && segments[0] == prefix.segment {
+        let slot = segments[1];
+        if !slot.is_empty()
+            && slot.bytes().all(|byte| byte.is_ascii_digit())
+            && (slot.len() == 1 || !slot.starts_with('0'))
+            && slot
+                .parse::<u16>()
+                .is_ok_and(|value| value <= prefix.max_slot)
+        {
+            return &segments[2..];
+        }
+    }
+    segments
+}
+
 /// Resolve a WebChat conversation URL to its adapter-owned identity.
 ///
 /// * `Ok(Some(ref))` — a registered adapter claims the URL and its shape
@@ -3853,56 +3943,86 @@ fn browser_conversation_url_ref(
         Some(value) => value.filter(|segment| !segment.is_empty()).collect(),
         None => return Ok(None),
     };
-    let identity =
-        |conversation_id: String, project_id: Option<String>| BrowserConversationUrlRef {
+    let canonical_host = row.hosts[0];
+    let identity = |conversation_id: String, project_id: Option<String>, canonical_url: String| {
+        BrowserConversationUrlRef {
             provider: row.provider,
             adapter_id: row.adapter_id,
             conversation_id,
             project_id,
-        };
+            canonical_url,
+        }
+    };
     // ChatGPT keeps its dedicated shape parser until phase 1 moves the
     // vanity-suffix handling into the manifest; the host claim already came
     // from the registry above.
     if row.conversation_paths.is_empty() {
         return match chatgpt_conversation_url_ref(raw) {
-            Some((conversation_id, project_id)) => Ok(Some(identity(conversation_id, project_id))),
+            Some((conversation_id, project_id)) => {
+                let canonical_url = match project_id.as_deref() {
+                    Some(project_id) => {
+                        format!("https://{canonical_host}/g/{project_id}/c/{conversation_id}")
+                    }
+                    None => format!("https://{canonical_host}/c/{conversation_id}"),
+                };
+                Ok(Some(identity(conversation_id, project_id, canonical_url)))
+            }
             None => Ok(None),
         };
     }
-    // Plain conversation path shape: <conversation_path...>/<uuid>.
+    let segments = strip_webchat_account_prefix(&segments, row.account_prefix);
+    // Plain conversation path shape: <conversation_path...>/<id>.
     for conversation_path in row.conversation_paths {
         if segments.len() == conversation_path.len() + 1
             && segments[..conversation_path.len()] == **conversation_path
         {
-            let conversation_id = segments[conversation_path.len()];
-            if browser_uuid(conversation_id) {
-                return Ok(Some(identity(conversation_id.to_ascii_lowercase(), None)));
-            }
-            return Ok(None);
+            let Some(conversation_id) = row
+                .conversation_id_format
+                .normalize(segments[conversation_path.len()])
+            else {
+                return Ok(None);
+            };
+            let canonical_url = format!(
+                "https://{canonical_host}/{}/{}",
+                conversation_path.join("/"),
+                conversation_id
+            );
+            return Ok(Some(identity(conversation_id, None, canonical_url)));
         }
     }
-    // Optional project shape: <project_path...>/<uuid>?<query>=<uuid>.
+    // Optional project shape: <project_path...>/<id>?<query>=<id>.
     if let Some((project_path, query_key)) = row.project
         && segments.len() == project_path.len() + 1
         && segments[..project_path.len()] == *project_path
     {
-        let project_id = segments[project_path.len()];
-        if !browser_uuid(project_id) {
+        let Some(project_id) = row
+            .conversation_id_format
+            .normalize(segments[project_path.len()])
+        else {
             return Ok(None);
-        }
-        let conversation_id = match parsed
+        };
+        let raw_conversation_id = match parsed
             .query_pairs()
             .find_map(|(key, value)| (key == query_key).then_some(value.into_owned()))
         {
             Some(value) => value,
             None => return Ok(None),
         };
-        if !browser_uuid(&conversation_id) {
+        let Some(conversation_id) = row.conversation_id_format.normalize(&raw_conversation_id)
+        else {
             return Ok(None);
-        }
+        };
+        let canonical_url = format!(
+            "https://{canonical_host}/{}/{}?{}={}",
+            project_path.join("/"),
+            project_id,
+            query_key,
+            conversation_id
+        );
         return Ok(Some(identity(
-            conversation_id.to_ascii_lowercase(),
-            Some(project_id.to_ascii_lowercase()),
+            conversation_id,
+            Some(project_id),
+            canonical_url,
         )));
     }
     Ok(None)
@@ -5616,14 +5736,14 @@ fn continuity_call(
             let continuity_id = if let Some(value) = explicit_id {
                 value.to_owned()
             } else if let Some(raw_url) = conversation_url {
-                let Some((conversation_id, project_id)) = browser_conversation_url_ref(raw_url)
-                    .ok()
-                    .flatten()
-                    .map(|reference| (reference.conversation_id, reference.project_id))
-                else {
+                let Some(reference) = browser_conversation_url_ref(raw_url).ok().flatten() else {
                     return json!({"ok": false, "code": "continuity_resume_params_invalid", "message": "conversation_url must be a registered WebChat conversation URL"});
                 };
-                match resolve_identity(&conversation_id, project_id.as_deref(), Some(raw_url)) {
+                match resolve_identity(
+                    &reference.conversation_id,
+                    reference.project_id.as_deref(),
+                    Some(&reference.canonical_url),
+                ) {
                     Ok(Some(value)) => value,
                     Ok(None) => {
                         return json!({"ok": false, "code": "continuity_not_found", "conversation_url": raw_url});
@@ -25844,13 +25964,14 @@ mod tests {
 
     /// user binds dispatch parents for every registered adapter | Given the
     /// WebChat adapter registry | When parent-session provider qualification
-    /// is checked | Then chatgpt, claude, and grok all qualify while
+    /// is checked | Then chatgpt, claude, grok, and gemini all qualify while
     /// unregistered provider names stay refused.
     #[test]
     fn parent_session_provider_qualification_follows_adapter_registry() {
         assert!(webchat_adapter_binds_parent_session("chatgpt"));
         assert!(webchat_adapter_binds_parent_session("claude"));
         assert!(webchat_adapter_binds_parent_session("grok"));
+        assert!(webchat_adapter_binds_parent_session("gemini"));
         assert!(!webchat_adapter_binds_parent_session("z.ai"));
         assert!(!webchat_adapter_binds_parent_session(""));
     }
@@ -25906,6 +26027,10 @@ mod tests {
         .expect("chatgpt conversation URL must resolve");
         assert_eq!(chatgpt.adapter_id, "chatgpt");
         assert_eq!(chatgpt.provider, "chatgpt");
+        assert_eq!(
+            chatgpt.canonical_url,
+            format!("https://chatgpt.com/c/{}", TEST_CONVERSATION_UUID)
+        );
 
         let claude = browser_conversation_url_ref(&format!(
             "https://claude.ai/chat/{}",
@@ -25915,6 +26040,10 @@ mod tests {
         .expect("claude conversation URL must resolve");
         assert_eq!(claude.adapter_id, "claude");
         assert_eq!(claude.provider, "claude");
+        assert_eq!(
+            claude.canonical_url,
+            format!("https://claude.ai/chat/{}", TEST_CONVERSATION_UUID)
+        );
 
         let grok_project = browser_conversation_url_ref(&format!(
             "https://grok.com/project/{}?chat={}",
@@ -25927,6 +26056,13 @@ mod tests {
             grok_project.project_id,
             Some(TEST_CONVERSATION_UUID.to_owned())
         );
+        assert_eq!(
+            grok_project.canonical_url,
+            format!(
+                "https://grok.com/project/{}?chat={}",
+                TEST_CONVERSATION_UUID, TEST_CONVERSATION_UUID
+            )
+        );
 
         let grok_bot = browser_conversation_url_ref(&format!(
             "https://grok.com/bot/{}?rid=ignored",
@@ -25938,6 +26074,26 @@ mod tests {
         assert_eq!(grok_bot.provider, "grok");
         assert_eq!(grok_bot.conversation_id, TEST_CONVERSATION_UUID);
         assert_eq!(grok_bot.project_id, None);
+        assert_eq!(
+            grok_bot.canonical_url,
+            format!("https://grok.com/bot/{}", TEST_CONVERSATION_UUID)
+        );
+
+        // Account prefix `/u/<n>/` does not apply to adapters without one.
+        assert_eq!(
+            browser_conversation_url_ref(&format!(
+                "https://claude.ai/u/0/chat/{}",
+                TEST_CONVERSATION_UUID
+            )),
+            Ok(None)
+        );
+        assert_eq!(
+            browser_conversation_url_ref(&format!(
+                "https://grok.com/u/0/c/{}",
+                TEST_CONVERSATION_UUID
+            )),
+            Ok(None)
+        );
 
         // Malformed and non-https inputs stay Ok(None), never the typed error.
         assert_eq!(browser_conversation_url_ref("not a url"), Ok(None));
@@ -25945,6 +26101,370 @@ mod tests {
             browser_conversation_url_ref("http://grok.com/c/x"),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn conversation_url_ref_for_gemini_valid_and_invalid() {
+        const HEX16: &str = "0c86a1b2c3d4e5f6";
+        let canonical = format!("https://gemini.google.com/app/{HEX16}");
+
+        for url in [
+            format!("https://gemini.google.com/app/{HEX16}"),
+            format!("https://gemini.google.com/app/{HEX16}/?hl=en&pageId=none#frag"),
+            format!("https://gemini.google.com/u/0/app/{HEX16}"),
+            format!("https://gemini.google.com/u/99/app/{HEX16}?hl=zh-CN&pageId=123"),
+        ] {
+            let resolved = browser_conversation_url_ref(&url)
+                .expect("gemini host must not error")
+                .unwrap_or_else(|| panic!("expected valid gemini URL to resolve: {url}"));
+            assert_eq!(resolved.adapter_id, "gemini", "{url}");
+            assert_eq!(resolved.provider, "gemini", "{url}");
+            assert_eq!(resolved.conversation_id, HEX16, "{url}");
+            assert_eq!(resolved.project_id, None, "{url}");
+            assert_eq!(resolved.canonical_url, canonical, "{url}");
+        }
+
+        // Known-host non-conversation or malformed Gemini URLs return Ok(None).
+        for invalid in [
+            "https://gemini.google.com/",
+            "https://gemini.google.com/app",
+            "https://gemini.google.com/app/",
+            "https://gemini.google.com/u/0/app",
+            "https://gemini.google.com/app/0c86a1b2c3d4e5f",
+            "https://gemini.google.com/app/0c86a1b2c3d4e5f6a",
+            &format!("https://gemini.google.com/app/{TEST_CONVERSATION_UUID}"),
+            "https://gemini.google.com/app/0C86a1b2c3d4e5f6",
+            "https://gemini.google.com/u/0/app/0C86A1B2C3D4E5F6",
+            "https://gemini.google.com/app/0c86a1b2c3d4e5fg",
+            &format!("https://gemini.google.com/u/100/app/{HEX16}"),
+            &format!("https://gemini.google.com/u/01/app/{HEX16}"),
+            &format!("https://gemini.google.com/u/abc/app/{HEX16}"),
+            &format!("https://gemini.google.com/u/0/u/0/app/{HEX16}"),
+            &format!("https://gemini.google.com/gem/abc123/{HEX16}"),
+            &format!("https://gemini.google.com/gem/{HEX16}"),
+            &format!("https://gemini.google.com/spark/chat/{HEX16}"),
+            &format!("https://gemini.google.com/u/0/spark/chat/{HEX16}"),
+            &format!("https://gemini.google.com/app/{HEX16}/extra"),
+            &format!("http://gemini.google.com/app/{HEX16}"),
+        ] {
+            assert_eq!(
+                browser_conversation_url_ref(invalid),
+                Ok(None),
+                "expected Ok(None) for invalid gemini URL: {invalid}"
+            );
+        }
+
+        // Unregistered Google/lookalike hosts return Err("adapter_unsupported").
+        for other_host in [
+            format!("https://bard.google.com/app/{HEX16}"),
+            format!("https://aistudio.google.com/app/{HEX16}"),
+            format!("https://www.gemini.google.com/app/{HEX16}"),
+        ] {
+            assert_eq!(
+                browser_conversation_url_ref(&other_host),
+                Err("adapter_unsupported"),
+                "expected adapter_unsupported for {other_host}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_canonical_url_lookup_and_continuity_resume() {
+        use crate::state_store::{
+            BrowserEndpointRegistrationInput, BrowserProviderObservationInput,
+            BrowserResourceObservationInput, ContinuityTurnInput, WorkMemoryBindingInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        const HEX16: &str = "0c86a1b2c3d4e5f6";
+        let canonical_url = format!("https://gemini.google.com/app/{HEX16}");
+        let prefixed_url = format!("https://gemini.google.com/u/0/app/{HEX16}?hl=en&pageId=none");
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+
+        let register_gemini_session =
+            |guard: &mut StateStore, seed: &str, acct: &str, sess: &str, generation: i64| {
+                let endpoint = guard
+                    .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                        device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                        profile_seed: seed,
+                        browser_family: "chrome",
+                        extension_version: "0.1.91",
+                        observed_at: 100,
+                    })
+                    .unwrap();
+                guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "gemini",
+                    adapter_protocol_version: 1,
+                    observation_generation: generation,
+                    capabilities_json: r#"{"operations":["session.inspect","composer.submit"]}"#,
+                    observed_at: 100,
+                })
+                .unwrap();
+                let account = guard
+                    .observe_browser_resource(BrowserResourceObservationInput {
+                        endpoint_ref: &endpoint.endpoint_ref,
+                        provider: "gemini",
+                        kind: "account",
+                        parent_ref: None,
+                        native_identity: acct,
+                        display_label: None,
+                        observation_generation: generation,
+                        observed_at: 100,
+                    })
+                    .unwrap();
+                let session = guard
+                    .observe_browser_resource(BrowserResourceObservationInput {
+                        endpoint_ref: &endpoint.endpoint_ref,
+                        provider: "gemini",
+                        kind: "session",
+                        parent_ref: Some(&account.resource_ref),
+                        native_identity: sess,
+                        display_label: Some("Gemini test"),
+                        observation_generation: generation,
+                        observed_at: 100,
+                    })
+                    .unwrap();
+                guard
+                    .upsert_browser_resource_locator(
+                        &session.resource_ref,
+                        &canonical_url,
+                        generation,
+                        100,
+                    )
+                    .unwrap();
+                session.resource_ref
+            };
+
+        let first_session = {
+            let mut guard = store.lock().unwrap();
+            let session_ref = register_gemini_session(
+                &mut guard,
+                "gemini-profile-seed-1",
+                "gemini-acct-1",
+                "gemini-sess-1",
+                10,
+            );
+            assert_eq!(
+                guard
+                    .browser_session_ref_for_canonical_url_for_adapters(
+                        &canonical_url,
+                        &webchat_adapter_providers(),
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some(session_ref.as_str())
+            );
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:gemini",
+                    conversation_id: "gemini-other-conv",
+                    workspace_id: Some("w-gemini"),
+                    project_id: None,
+                    title: Some("Gemini continuity"),
+                    message_id: "msg-g",
+                    role: "user",
+                    text: "continue gemini work",
+                    fingerprint: None,
+                    observed_at: 110,
+                })
+                .unwrap();
+            guard
+                .bind_work_memory(WorkMemoryBindingInput {
+                    continuity_id: "hc:gemini",
+                    project_ref: "project:herdr-mcp",
+                    repo_id: "github.com/whshang/herdr-mcp",
+                    work_chain_id: "wc_cccccccccccccccccccccccccccccccc",
+                    provider: "gemini",
+                    account_ref: None,
+                    space_ref: None,
+                    session_ref: &session_ref,
+                    bound_at: 120,
+                })
+                .unwrap();
+            session_ref
+        };
+        assert!(!first_session.is_empty());
+
+        let resumed = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_url": prefixed_url}),
+        );
+        assert_eq!(resumed["ok"], true, "{resumed}");
+        assert_eq!(resumed["continuity_id"], "hc:gemini");
+
+        // Second distinct gemini session observing the same canonical URL fails closed.
+        {
+            let mut guard = store.lock().unwrap();
+            let _second = register_gemini_session(
+                &mut guard,
+                "gemini-profile-seed-2",
+                "gemini-acct-2",
+                "gemini-sess-2",
+                20,
+            );
+            assert_eq!(
+                guard
+                    .browser_session_ref_for_canonical_url_for_adapters(
+                        &canonical_url,
+                        &webchat_adapter_providers(),
+                    )
+                    .unwrap_err(),
+                "browser_canonical_url_ambiguous"
+            );
+        }
+        let ambiguous = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_url": prefixed_url}),
+        );
+        assert_eq!(ambiguous["ok"], false);
+        assert_eq!(ambiguous["code"], "continuity_ambiguous");
+    }
+
+    #[test]
+    fn gemini_session_create_open_archive_remain_unsupported() {
+        use crate::state_store::{
+            BrowserEndpointConsentInput, BrowserEndpointRegistrationInput,
+            BrowserProviderObservationInput, BrowserResourceObservationInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct NoopActuator;
+        impl BrowserActuator for NoopActuator {
+            fn actuate(
+                &self,
+                _operation: &str,
+                _params: &Value,
+                expected_generation: i64,
+                _dispatch_id: Option<&str>,
+            ) -> Result<BrowserPostconditionEvidence, String> {
+                Ok(BrowserPostconditionEvidence::resource_unavailable(
+                    expected_generation,
+                ))
+            }
+        }
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let (endpoint_ref, account_ref, session_ref, grants) = {
+            let mut guard = store.lock().unwrap();
+            let endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "gemini-unsupported-gates-seed",
+                    browser_family: "chrome",
+                    extension_version: "0.1.91",
+                    observed_at: 10,
+                })
+                .unwrap();
+            guard
+                .set_browser_endpoint_consent(BrowserEndpointConsentInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    expected_revision: 0,
+                    webchat_control_allowed: true,
+                    tool_bridge_allowed: false,
+                    tool_bridge_mutation_allowed: false,
+                    observed_at: 11,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "gemini",
+                    adapter_protocol_version: 1,
+                    observation_generation: 7,
+                    capabilities_json: r#"{"operations":["session.create","session.open","session.archive","session.inspect","composer.submit"]}"#,
+                    observed_at: 12,
+                })
+                .unwrap();
+            let account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "gemini",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "gemini-gate-account",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 13,
+                })
+                .unwrap();
+            let session = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "gemini",
+                    kind: "session",
+                    parent_ref: Some(&account.resource_ref),
+                    native_identity: "gemini-gate-session",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 14,
+                })
+                .unwrap();
+            let grants = vec![BrowserCallerGrant {
+                endpoint_ref: endpoint.endpoint_ref.clone(),
+                provider: "gemini".to_owned(),
+                account_ref: account.resource_ref.clone(),
+                device_id: None,
+            }];
+            (
+                endpoint.endpoint_ref,
+                account.resource_ref,
+                session.resource_ref,
+                grants,
+            )
+        };
+
+        let create_result = browser_operation_call_with_grants(
+            &store,
+            "herdr_mcp.browser_session.create",
+            &json!({
+                "endpoint_ref": endpoint_ref,
+                "provider": "gemini",
+                "account_ref": account_ref,
+                "display_label": "Gemini test",
+                "expected_generation": 7,
+                "message": "must stay unsupported",
+                "idempotency_key": "gemini-create-unsupported"
+            }),
+            &grants,
+            Some(&NoopActuator),
+            None,
+        );
+        assert_eq!(create_result["ok"], false, "{create_result}");
+        assert_eq!(create_result["code"], "unsupported", "{create_result}");
+
+        let open_result = browser_operation_call_with_grants(
+            &store,
+            "herdr_mcp.browser_session.open",
+            &json!({
+                "session_ref": session_ref,
+                "expected_generation": 7,
+                "idempotency_key": "gemini-open-unsupported"
+            }),
+            &grants,
+            Some(&NoopActuator),
+            None,
+        );
+        assert_eq!(open_result["ok"], false, "{open_result}");
+        assert_eq!(open_result["code"], "unsupported", "{open_result}");
+
+        let archive_result = browser_operation_call_with_grants(
+            &store,
+            "herdr_mcp.browser_session.archive",
+            &json!({
+                "session_ref": session_ref,
+                "expected_generation": 7,
+                "idempotency_key": "gemini-archive-unsupported"
+            }),
+            &grants,
+            Some(&NoopActuator),
+            None,
+        );
+        assert_eq!(archive_result["ok"], false, "{archive_result}");
+        assert_eq!(archive_result["code"], "unsupported", "{archive_result}");
     }
 
     #[test]
