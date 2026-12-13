@@ -276,10 +276,9 @@ fn run_dry_run() -> Result<ExitCode, String> {
         .config_dir
         .join("local-signing-identity.json")
         .exists()
-        || app_tx::first_grant::pending_first_app_bundle(&paths.config_dir, &paths.home)
+        || app_tx::first_grant::has_pending_first_app_record(&paths.config_dir)
             .ok()
-            .flatten()
-            .is_some()
+            .unwrap_or(false)
         || installed_service_layout(&paths.home, &paths.config_dir, &paths.instance)
             == Some(ServiceLayout::SingleHostAppV1);
     let tcc_next_step = tcc_next_step_for_target(target_is_app);
@@ -1124,11 +1123,11 @@ pub(super) fn tcc_next_step_for_target(target_is_app: bool) -> &'static str {
 
 fn pause_for_first_app_grant(explicit_app: bool) -> Result<ExitCode, String> {
     let resume_command = if explicit_app {
+        emit_progress("authorization_required", tcc_auth::TCC_GRANT_NEXT_STEP);
         "herdr-mcp host migrate --execute --app"
     } else {
         "herdr-mcp host migrate --execute"
     };
-    emit_progress("authorization_required", tcc_auth::TCC_GRANT_NEXT_STEP);
     print_json(&json!({
         "ok": false,
         "paused": true,
@@ -1217,74 +1216,56 @@ fn verify_migration_journal_allows_split_app(config_dir: &Path) -> Result<(), St
     }
 }
 
-fn verify_managed_single_host_generation(
-    paths: &ServicePaths,
-    existing: &ServiceDescriptor,
-) -> Result<String, String> {
-    let current_ptr = current_target(paths)?
-        .ok_or_else(|| "single-host runtime/current pointer is missing".to_owned())?;
-    if !is_owned_generation_target(&current_ptr) {
-        return Err("single-host runtime/current pointer is not managed".to_owned());
-    }
-    let generation = generation_id_from_target(&current_ptr)
-        .filter(|id| crate::single_host::is_valid_managed_generation(id))
-        .ok_or_else(|| "single-host migration requires a managed source generation".to_owned())?;
-    if existing
-        .env
-        .get("HERDR_MCP_RUNTIME_GENERATION")
-        .map(String::as_str)
-        != Some(generation)
-    {
-        return Err("service plist generation does not match runtime/current".to_owned());
-    }
-    let active_gen =
-        crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
-            crate::state_store::read_active_runtime_generation_in(tx)
-                .map(|maybe_rec| maybe_rec.map(|record| record.generation_id))
-        })?;
-    if active_gen.as_deref() != Some(generation) {
-        return Err("single-host generation ledger does not match runtime/current".to_owned());
-    }
-    Ok(generation.to_owned())
-}
-
 fn resolve_verified_installed_payload(
     paths: &ServicePaths,
-    generation: &str,
+    active: &crate::state_store::RuntimeGenerationRecord,
 ) -> Result<PathBuf, String> {
-    let gen_dir = paths.generations_dir.join(generation);
-    let canonical_gen_dir = fs::canonicalize(&gen_dir).map_err(|error| {
-        format!(
-            "installed generation directory {} is unreadable: {error}",
-            gen_dir.display()
-        )
-    })?;
-    let canonical_payload = fs::canonicalize(&paths.current_binary).map_err(|error| {
-        format!(
-            "installed runtime binary {} is unreadable: {error}",
-            paths.current_binary.display()
-        )
-    })?;
-    if !canonical_payload.starts_with(&canonical_gen_dir) {
+    let Some((installed_binary, installed_sha)) =
+        inspect_installed_generation_binary(paths, &active.generation_id)?
+    else {
         return Err(format!(
-            "installed runtime binary {} is outside managed generation {}",
-            canonical_payload.display(),
-            generation
+            "installed runtime binary for managed generation {} is missing",
+            active.generation_id
+        ));
+    };
+    if !installed_sha.eq_ignore_ascii_case(&active.sha256) {
+        return Err(format!(
+            "installed generation {} sha256 mismatch against ledger",
+            active.generation_id
         ));
     }
-    let meta = fs::metadata(&canonical_payload).map_err(|error| {
+    let meta = fs::symlink_metadata(&installed_binary).map_err(|error| {
         format!(
-            "cannot inspect installed runtime binary {}: {error}",
-            canonical_payload.display()
+            "cannot inspect installed generation binary {}: {error}",
+            installed_binary.display()
         )
     })?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(format!(
             "installed runtime binary {} is not an executable file",
-            canonical_payload.display()
+            installed_binary.display()
         ));
     }
-    Ok(canonical_payload)
+    Ok(installed_binary)
+}
+
+pub(super) fn resolve_split_app_source(
+    paths: &ServicePaths,
+    previous_generation: &str,
+) -> Result<PathBuf, String> {
+    verify_migration_journal_allows_split_app(&paths.config_dir)?;
+    let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?.ok_or_else(|| {
+        "host migrate --execute --app requires an existing owned Rust service plist".to_owned()
+    })?;
+    let existing = describe_service(Some(&existing_bytes), paths)?;
+    if existing.kind != ServiceKind::Rust {
+        return Err("host migrate --execute --app requires an owned Rust service plist".to_owned());
+    }
+    let (_, active) = verify_active_managed_generation(paths, &existing)?;
+    if active.generation_id != previous_generation {
+        return Err("preflight generation does not match active managed generation".to_owned());
+    }
+    resolve_verified_installed_payload(paths, &active)
 }
 
 pub(super) fn execute_app_single_host_branch_with(
@@ -1302,8 +1283,8 @@ pub(super) fn execute_app_single_host_branch_with(
     }
     match existing.layout {
         Some(ServiceLayout::SingleHostV1) => {
-            let current_gen = verify_managed_single_host_generation(paths, &existing)?;
-            let installed_payload = resolve_verified_installed_payload(paths, &current_gen)?;
+            let (_, active) = verify_active_managed_generation(paths, &existing)?;
+            let installed_payload = resolve_verified_installed_payload(paths, &active)?;
             verify_migration_journal_allows_single_host_app(&paths.config_dir)?;
             init_identity(paths)?;
             match app_tx::run_app_bundle_update(
@@ -1324,7 +1305,8 @@ pub(super) fn execute_app_single_host_branch_with(
             }
         }
         Some(ServiceLayout::SingleHostAppV1) => {
-            let current_gen = verify_managed_single_host_generation(paths, &existing)?;
+            let (_, active) = verify_active_managed_generation(paths, &existing)?;
+            let current_gen = active.generation_id;
             verify_migration_journal_allows_single_host_app(&paths.config_dir)?;
             let identity = ops.expected_identity(&paths.config_dir)?;
             let meta = app_tx::read_app_bundle_metadata(paths, &current_gen)?;
@@ -1420,10 +1402,13 @@ pub(super) fn execute_host_migration(
     if backup.supervisor_plist.is_some() && inventory.supervisor_plist.owned != Some(true) {
         return Err("existing supervisor plist is not owned by herdr-mcp".to_owned());
     }
-    if app {
-        verify_migration_journal_allows_split_app(&paths.config_dir)?;
+    let verified_split_payload = if app {
+        let payload = resolve_split_app_source(paths, &previous_generation)?;
         app_tx::first_grant::ensure_local_signing_identity(paths)?;
-    }
+        Some(payload)
+    } else {
+        None
+    };
     let use_app_bundle = paths
         .config_dir
         .join("local-signing-identity.json")
@@ -1436,7 +1421,9 @@ pub(super) fn execute_host_migration(
     let mut staged_app = if use_app_bundle {
         Some(app_tx::stage_app_bundle_update(
             paths,
-            &paths.source_binary,
+            verified_split_payload
+                .as_deref()
+                .unwrap_or(&paths.source_binary),
             env!("CARGO_PKG_VERSION"),
             &app_tx::RealAppTransactionOps,
         )?)
@@ -1760,8 +1747,7 @@ pub(super) fn execute_host_migration(
                 now_ms_u64(),
             )?;
             let _ = remove_regular_file(&staged_plist_path);
-            let next_step = tcc_next_step_for_target(use_app_bundle);
-            emit_progress("authorization_required", next_step);
+            emit_progress("authorization_required", TCC_REAUTH_NEXT_STEP);
             print_json(&json!({
                 "ok": false,
                 "mode": "execute",
@@ -1770,12 +1756,8 @@ pub(super) fn execute_host_migration(
                 "reason": "tcc_authorization_required",
                 "detail": pause_record.reason,
                 "authorization_state": tcc_snapshot.authorization_state,
-                "next_action": next_step,
-                "resume_command": if use_app_bundle {
-                    "herdr-mcp host migrate --execute --app"
-                } else {
-                    "herdr-mcp host migrate --execute [--force]"
-                },
+                "next_action": TCC_REAUTH_NEXT_STEP,
+                "resume_command": "herdr-mcp host migrate --execute [--force]",
             }))?;
             return Ok(ExitCode::from(2));
         }

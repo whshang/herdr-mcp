@@ -2198,6 +2198,104 @@ where
     Ok(result)
 }
 
+fn inspect_managed_dir(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(format!("{label} must not be a symlink: {}", path.display()))
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            Err(format!("{label} is not a directory: {}", path.display()))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot inspect {label} {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn inspect_installed_generation_binary(
+    paths: &ServicePaths,
+    generation_id: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    if !inspect_managed_dir(&paths.runtime_root, "runtime root")?
+        || !inspect_managed_dir(&paths.generations_dir, "runtime generations root")?
+    {
+        return Ok(None);
+    }
+
+    // Verify the generation directory itself is a real directory, not a
+    // symlink; a symlinked generation dir is an unsafe path and must fail
+    // closed. A missing generation dir falls through to repair like a
+    // missing binary.
+    let generation_dir = paths.generations_dir.join(generation_id);
+    if !inspect_managed_dir(&generation_dir, "installed generation directory")? {
+        return Ok(None);
+    }
+
+    // Verify the installed generation binary is a regular non-symlink file.
+    // Missing binaries fall through to repair; symlink/unsafe paths fail closed.
+    let installed_binary = generation_dir.join("herdr-mcp");
+    let installed_sha = match fs::symlink_metadata(&installed_binary) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "installed generation binary must not be a symlink: {}",
+                installed_binary.display()
+            ));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!(
+                "installed generation binary is not a regular file: {}",
+                installed_binary.display()
+            ));
+        }
+        Ok(_) => file_sha256(&installed_binary)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect installed generation binary {}: {}",
+                installed_binary.display(),
+                error
+            ));
+        }
+    };
+    Ok(Some((installed_binary, installed_sha)))
+}
+
+fn verify_active_managed_generation(
+    paths: &ServicePaths,
+    existing: &ServiceDescriptor,
+) -> Result<(PathBuf, RuntimeGenerationRecord), String> {
+    let previous_current = current_target(paths)?
+        .ok_or_else(|| "single-host runtime/current pointer is missing".to_owned())?;
+    if !is_owned_generation_target(&previous_current) {
+        return Err("single-host runtime/current pointer is not managed".to_owned());
+    }
+    let previous_generation = generation_id_from_target(&previous_current)
+        .filter(|id| crate::single_host::is_valid_managed_generation(id))
+        .ok_or_else(|| "single-host update requires a managed source generation".to_owned())?
+        .to_owned();
+    if existing
+        .env
+        .get("HERDR_MCP_RUNTIME_GENERATION")
+        .map(String::as_str)
+        != Some(previous_generation.as_str())
+    {
+        return Err("service plist generation does not match runtime/current".to_owned());
+    }
+    let active_gen =
+        crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+            crate::state_store::read_active_runtime_generation_in(tx)
+        })?;
+    let Some(record) = active_gen.filter(|rec| rec.generation_id == previous_generation) else {
+        return Err("single-host generation ledger does not match runtime/current".to_owned());
+    };
+    Ok((previous_current, record))
+}
+
 fn same_active_install_noop_with<Loaded, Healthy>(
     paths: &ServicePaths,
     existing: &ServiceDescriptor,
@@ -2233,65 +2331,9 @@ where
         return Ok(None);
     }
 
-    // Verify the generation directory itself is a real directory, not a
-    // symlink; a symlinked generation dir is an unsafe path and must fail
-    // closed. A missing generation dir falls through to repair like a
-    // missing binary.
-    let generation_dir = paths.generations_dir.join(&generation_id);
-    match fs::symlink_metadata(&generation_dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "installed generation directory must not be a symlink: {}",
-                generation_dir.display()
-            ));
-        }
-        Ok(metadata) if !metadata.is_dir() => {
-            return Err(format!(
-                "installed generation directory is not a directory: {}",
-                generation_dir.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect installed generation directory {}: {}",
-                generation_dir.display(),
-                error
-            ));
-        }
-    }
-
-    // Verify the installed generation binary is a regular non-symlink file
-    // whose full SHA equals the source SHA. Missing or hash-mismatched
-    // binaries fall through to repair; symlink/unsafe paths fail closed.
-    let installed_binary = generation_dir.join("herdr-mcp");
-    let installed_sha = match fs::symlink_metadata(&installed_binary) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "installed generation binary must not be a symlink: {}",
-                installed_binary.display()
-            ));
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!(
-                "installed generation binary is not a regular file: {}",
-                installed_binary.display()
-            ));
-        }
-        Ok(_) => file_sha256(&installed_binary)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect installed generation binary {}: {}",
-                installed_binary.display(),
-                error
-            ));
-        }
+    let Some((_, installed_sha)) = inspect_installed_generation_binary(paths, &generation_id)?
+    else {
+        return Ok(None);
     };
     if installed_sha != sha256 {
         return Ok(None);

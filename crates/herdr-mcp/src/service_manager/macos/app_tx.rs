@@ -3694,32 +3694,8 @@ pub(super) fn commit_staged_app_bundle_update(
             plist_bytes,
             was_loaded: hw_loaded,
         });
-        let previous_current = current_target(paths)?
-            .ok_or_else(|| "single-host runtime/current pointer is missing".to_owned())?;
-        let previous_generation = generation_id_from_target(&previous_current)
-            .filter(|id| crate::single_host::is_valid_managed_generation(id))
-            .ok_or_else(|| "single-host update requires a managed source generation".to_owned())?
-            .to_owned();
-        if existing
-            .env
-            .get("HERDR_MCP_RUNTIME_GENERATION")
-            .map(String::as_str)
-            != Some(previous_generation.as_str())
-        {
-            return Err("service plist generation does not match runtime/current".to_owned());
-        }
-        {
-            let active_gen =
-                crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
-                    crate::state_store::read_active_runtime_generation_in(tx)
-                        .map(|maybe_rec| maybe_rec.map(|record| record.generation_id))
-                })?;
-            if active_gen.as_deref() != Some(previous_generation.as_str()) {
-                return Err(
-                    "single-host generation ledger does not match runtime/current".to_owned(),
-                );
-            }
-        }
+        let (previous_current, active_gen) = verify_active_managed_generation(paths, &existing)?;
+        let previous_generation = active_gen.generation_id;
         let old_pid = ops
             .service_pid(&paths.service_label)
             .ok_or_else(|| "single-host update requires a running managed host".to_owned())?;
@@ -4200,6 +4176,7 @@ pub(super) fn commit_staged_app_bundle_update(
         );
     }
 
+    let rollback_ready = existing.layout == Some(ServiceLayout::SingleHostAppV1);
     let mut result = json!({
         "ok": true,
         "implementation": "rust",
@@ -4216,7 +4193,7 @@ pub(super) fn commit_staged_app_bundle_update(
         "plist": paths.plist,
         "host_pid": new_pid,
         "rollback_id": rollback_id,
-        "rollback_ready": true,
+        "rollback_ready": rollback_ready,
         "retired_health_watchdog": retire_health_watchdog.is_some(),
         "backup_bundle_gc_ok": cleanup_error.is_none(),
     });
@@ -5937,6 +5914,7 @@ mod tests {
         first_grant::confirm(&env.paths, &env.ops).unwrap();
         let result = update().unwrap();
         assert_eq!(result["ok"], true);
+        assert_eq!(result["rollback_ready"], false);
         assert_ne!(result["generation"], env.gen_a);
     }
 
@@ -6488,6 +6466,7 @@ mod tests {
         let updated =
             run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
         assert_eq!(updated["ok"], json!(true));
+        assert_eq!(updated["rollback_ready"], json!(true));
         assert_ne!(updated["generation"], env.gen_a);
         assert!(
             first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
@@ -6509,6 +6488,155 @@ mod tests {
         );
         assert!(env.ops.state.lock().unwrap().stop_calls.is_empty());
         assert_eq!(fs::read(&env.paths.plist).unwrap(), env.plist_a);
+    }
+
+    #[test]
+    fn missing_identity_json_with_pending_candidate_refuses_without_creating_cert_or_deleting_candidate()
+     {
+        let env = setup_bare_single_host_env("missing-id-pending", false);
+        let pause =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pause, Some(ExitCode::from(2)));
+
+        let id_path = env.paths.config_dir.join("local-signing-identity.json");
+        assert!(!id_path.exists());
+        let pending = first_grant::pending_first_app_bundle(&env.paths.config_dir, &env.paths.home)
+            .unwrap()
+            .unwrap();
+        assert!(pending.bundle.is_dir());
+        let candidate_before = snapshot_dir_bytes(&pending.bundle);
+        let grant_record_path = env.paths.config_dir.join("first-app-grant.json");
+        let grant_record_before = fs::read(&grant_record_path).unwrap();
+
+        let mut create_called = false;
+        let err = migrate::execute_app_single_host_branch_with(
+            &env.paths,
+            &env.lease,
+            &env.ops,
+            |paths| {
+                first_grant::ensure_local_signing_identity_with(
+                    paths,
+                    "local signing identity bootstrap requires the default slot",
+                    crate::local_signing_identity::macos::load_local_signing_config,
+                    |_, _| {
+                        create_called = true;
+                        Ok(fake_identity("CC"))
+                    },
+                    |_, _| Ok(()),
+                )
+                .map(|_| ())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("local signing identity is missing"));
+        assert!(err.contains("first-app-grant.json"));
+        assert!(!create_called);
+        assert!(!id_path.exists());
+        assert_eq!(snapshot_dir_bytes(&pending.bundle), candidate_before);
+        assert_eq!(fs::read(&grant_record_path).unwrap(), grant_record_before);
+
+        // Mismatched loaded identity also refuses without creating a new cert or deleting candidate.
+        let mismatch_err = first_grant::ensure_local_signing_identity_with(
+            &env.paths,
+            "local signing identity bootstrap requires the default slot",
+            |cfg| Ok(Some((cfg.join("login.keychain-db"), fake_identity("DD")))),
+            |_, _| {
+                create_called = true;
+                Ok(fake_identity("EE"))
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(mismatch_err.contains("does not match pending first-App grant record"));
+        assert!(!create_called);
+        assert_eq!(snapshot_dir_bytes(&pending.bundle), candidate_before);
+        assert_eq!(fs::read(&grant_record_path).unwrap(), grant_record_before);
+
+        // Mismatched identity during staging/require also preserves the pending candidate.
+        {
+            let mut state = env.ops.state.lock().unwrap();
+            state.expected_identity = fake_identity("EE");
+            state.signer_identity = state.expected_identity.clone();
+        }
+        assert!(
+            run_app_bundle_update(
+                &env.paths,
+                &env.lease,
+                &env.paths.source_binary,
+                "1.5.1",
+                &env.ops
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot_dir_bytes(&pending.bundle), candidate_before);
+        assert_eq!(fs::read(&grant_record_path).unwrap(), grant_record_before);
+    }
+
+    #[test]
+    fn symlinked_or_unverified_generation_source_is_refused_before_identity_creation() {
+        let env = setup_bare_single_host_env("unverified-gen-source", false);
+        let gen_dir = env.paths.generations_dir.join(&env.gen_a);
+        let gen_bin = gen_dir.join("herdr-mcp");
+        let external_dir = env.paths.config_dir.parent().unwrap().join("external-gen");
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::copy(&env.paths.source_binary, external_dir.join("herdr-mcp")).unwrap();
+        fs::set_permissions(
+            external_dir.join("herdr-mcp"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // 1. Symlinked generation directory must fail closed before identity creation.
+        fs::remove_dir_all(&gen_dir).unwrap();
+        symlink(&external_dir, &gen_dir).unwrap();
+        let mut init_called = false;
+        let dir_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(dir_err.contains("installed generation directory must not be a symlink"));
+        assert!(!init_called);
+        assert!(
+            migrate::resolve_split_app_source(&env.paths, &env.gen_a)
+                .unwrap_err()
+                .contains("installed generation directory must not be a symlink")
+        );
+
+        // 2. Symlinked generation binary must fail closed before identity creation.
+        fs::remove_file(&gen_dir).unwrap();
+        fs::create_dir_all(&gen_dir).unwrap();
+        symlink(external_dir.join("herdr-mcp"), &gen_bin).unwrap();
+        let bin_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(bin_err.contains("installed generation binary must not be a symlink"));
+        assert!(!init_called);
+
+        // 3. Ledger SHA-256 mismatch must fail closed before identity creation.
+        fs::remove_file(&gen_bin).unwrap();
+        fs::copy(&env.bin_b, &gen_bin).unwrap();
+        fs::set_permissions(&gen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let sha_err =
+            migrate::execute_app_single_host_branch_with(&env.paths, &env.lease, &env.ops, |_| {
+                init_called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(sha_err.contains("sha256 mismatch"));
+        assert!(!init_called);
+        assert!(
+            migrate::resolve_split_app_source(&env.paths, &env.gen_a)
+                .unwrap_err()
+                .contains("sha256 mismatch")
+        );
     }
 
     #[test]

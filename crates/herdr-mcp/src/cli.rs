@@ -3180,23 +3180,26 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
                     value => return Err(format!("unknown host migrate argument '{value}'")),
                 }
             }
-            if restore_split && (dry_run || execute || force_tcc || app) {
+            if restore_split && (dry_run || execute || force_tcc) {
                 return Err(
-                    "host migrate --restore-split cannot be combined with --dry-run, --execute, --force, or --app"
+                    "host migrate --restore-split cannot be combined with --dry-run, --execute, or --force"
                         .to_owned(),
                 );
             }
-            if dry_run && (execute || force_tcc || app) {
+            if dry_run && (execute || force_tcc) {
                 return Err(
-                    "host migrate --dry-run cannot be combined with --execute, --force, or --app"
+                    "host migrate --dry-run cannot be combined with --execute or --force"
                         .to_owned(),
                 );
-            }
-            if force_tcc && app {
-                return Err("host migrate --app cannot be combined with --force".to_owned());
             }
             if force_tcc && !execute {
                 return Err("host migrate --force requires --execute".to_owned());
+            }
+            if app && (restore_split || dry_run || force_tcc) {
+                return Err(
+                    "host migrate --app cannot be combined with --dry-run, --force, or --restore-split"
+                        .to_owned(),
+                );
             }
             if app && !execute {
                 return Err("host migrate --app requires --execute".to_owned());
@@ -7004,11 +7007,20 @@ mod tests {
                 app: false,
             })
         );
-        assert!(parse(args(&["host", "migrate", "--dry-run", "--execute"])).is_err());
+        assert_eq!(
+            parse(args(&["host", "migrate", "--dry-run", "--execute"])).unwrap_err(),
+            "host migrate --dry-run cannot be combined with --execute or --force"
+        );
         assert!(parse(args(&["host", "migrate", "--dry-run", "--app"])).is_err());
-        assert!(parse(args(&["host", "migrate", "--restore-split", "--execute"])).is_err());
+        assert_eq!(
+            parse(args(&["host", "migrate", "--restore-split", "--execute"])).unwrap_err(),
+            "host migrate --restore-split cannot be combined with --dry-run, --execute, or --force"
+        );
         assert!(parse(args(&["host", "migrate", "--restore-split", "--app"])).is_err());
-        assert!(parse(args(&["host", "migrate", "--force"])).is_err());
+        assert_eq!(
+            parse(args(&["host", "migrate", "--force"])).unwrap_err(),
+            "host migrate --force requires --execute"
+        );
         assert!(parse(args(&["host", "migrate", "--app"])).is_err());
         assert!(parse(args(&["host", "migrate", "--execute", "--force", "--app"])).is_err());
         assert!(parse(args(&["host", "migrate", "--unknown"])).is_err());

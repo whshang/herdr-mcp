@@ -48,6 +48,16 @@ pub(crate) struct FirstAppStatus {
     pub(crate) verified: bool,
 }
 
+pub(in crate::service_manager::macos) fn has_pending_first_app_record(
+    config: &Path,
+) -> Result<bool, String> {
+    let Some(record) = load(config)? else {
+        return Ok(false);
+    };
+    let target = fs::read_link(config.join("runtime/current")).map_err(|e| e.to_string())?;
+    Ok(generation_id_from_target(&target) == Some(&record.source))
+}
+
 pub(crate) fn pending_first_app_bundle(
     config: &Path,
     home: &Path,
@@ -103,9 +113,11 @@ pub(super) fn reuse(
     let Some(record) = load(&paths.config_dir)? else {
         return Ok(None);
     };
+    if record.requirement != identity.designated_requirement {
+        return Err("local signing identity does not match pending first App grant record".into());
+    }
     if record.payload_sha256 != payload
         || record.version != version
-        || record.requirement != identity.designated_requirement
         || current_target(paths)?
             .as_deref()
             .and_then(generation_id_from_target)
@@ -126,10 +138,13 @@ pub(in crate::service_manager::macos) fn require(
     ops: &dyn AppTransactionOps,
 ) -> Result<(), String> {
     if let Some(mut record) = load(&paths.config_dir)? {
-        if record.source == source
-            && record.manifest == staged.verified.manifest_sha256
-            && record.requirement == staged.verified.identity.designated_requirement
-        {
+        if record.requirement != staged.verified.identity.designated_requirement {
+            return Err(
+                "staged App signer does not match pending first App grant record; refusing to discard staged candidate"
+                    .into(),
+            );
+        }
+        if record.source == source && record.manifest == staged.verified.manifest_sha256 {
             if !record.verified {
                 return Err(REQUIRED.into());
             }
@@ -231,35 +246,216 @@ pub(in crate::service_manager::macos) fn require_local_interactive_owner() -> Re
     )
 }
 
-pub(in crate::service_manager::macos) fn ensure_local_signing_identity(
+fn path_exists_or_fail_closed(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot inspect {label} {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn find_existing_app_identity_artifact(paths: &ServicePaths) -> Result<Option<String>, String> {
+    if path_exists_or_fail_closed(&paths.config_dir.join(FILE), "first App grant record")? {
+        return Ok(Some(
+            "pending first-App grant record (first-app-grant.json)".into(),
+        ));
+    }
+    if path_exists_or_fail_closed(&app_layout_marker_path(paths), "app layout marker")? {
+        return Ok(Some("recorded App layout marker (app-layout.json)".into()));
+    }
+    if path_exists_or_fail_closed(&paths.stable_app_bundle, "Herdr MCP.app bundle")? {
+        return Ok(Some("existing Herdr MCP.app bundle".into()));
+    }
+
+    match fs::symlink_metadata(&paths.applications_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "applications directory {} must be a real non-symlink directory",
+                paths.applications_dir.display()
+            ));
+        }
+        Ok(_) => {
+            for entry in fs::read_dir(&paths.applications_dir).map_err(|e| {
+                format!(
+                    "cannot inspect applications directory {}: {e}",
+                    paths.applications_dir.display()
+                )
+            })? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("Herdr MCP Staging ") || name.starts_with(".Herdr MCP.app.") {
+                    return Ok(Some(format!("staged App candidate ({name})")));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect applications directory {}: {error}",
+                paths.applications_dir.display()
+            ));
+        }
+    }
+
+    match fs::symlink_metadata(&paths.generations_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "runtime generations root {} must be a real non-symlink directory",
+                paths.generations_dir.display()
+            ));
+        }
+        Ok(_) => {
+            for entry in fs::read_dir(&paths.generations_dir).map_err(|e| {
+                format!(
+                    "cannot inspect runtime generations root {}: {e}",
+                    paths.generations_dir.display()
+                )
+            })? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let entry_path = entry.path();
+                let entry_meta = fs::symlink_metadata(&entry_path).map_err(|e| e.to_string())?;
+                if entry_meta.is_dir()
+                    && path_exists_or_fail_closed(
+                        &entry_path.join(APP_BUNDLE_META_FILE),
+                        APP_BUNDLE_META_FILE,
+                    )?
+                {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    return Ok(Some(format!(
+                        "recorded App generation metadata ({name}/{APP_BUNDLE_META_FILE})"
+                    )));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect runtime generations root {}: {error}",
+                paths.generations_dir.display()
+            ));
+        }
+    }
+
+    let tx_dir = app_transactions_dir(paths);
+    match fs::symlink_metadata(&tx_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "app transactions directory {} must be a real non-symlink directory",
+                tx_dir.display()
+            ));
+        }
+        Ok(_) => {
+            if let Some(entry) = fs::read_dir(&tx_dir)
+                .map_err(|e| {
+                    format!(
+                        "cannot inspect app transactions directory {}: {e}",
+                        tx_dir.display()
+                    )
+                })?
+                .next()
+            {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                return Ok(Some(format!("prior App transaction record ({name})")));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect app transactions directory {}: {error}",
+                tx_dir.display()
+            ));
+        }
+    }
+
+    let resume = crate::migration_journal::inspect_resume_state(&paths.config_dir);
+    if resume
+        .journal
+        .as_ref()
+        .is_some_and(|persisted| persisted.app_bundle.is_some())
+    {
+        return Ok(Some(
+            "migration journal with prior App signing metadata".into(),
+        ));
+    }
+
+    Ok(None)
+}
+
+pub(in crate::service_manager::macos) fn ensure_local_signing_identity_with(
     paths: &ServicePaths,
+    default_slot_error: &str,
+    load_config: impl FnOnce(&Path) -> Result<Option<(PathBuf, SignedIdentity)>, String>,
+    create_new: impl FnOnce(&Path, &Path) -> Result<SignedIdentity, String>,
+    ensure_trusted: impl FnOnce(&Path, &SignedIdentity) -> Result<(), String>,
 ) -> Result<(PathBuf, SignedIdentity), String> {
-    require_local_interactive_owner()?;
-    use crate::local_signing_identity::macos::{
-        LocalSigner, create_identity, load_local_signing_config,
-    };
-    let (keychain, identity) = match load_local_signing_config(&paths.config_dir)? {
-        Some(configured) => configured,
+    let (keychain, identity) = match load_config(&paths.config_dir)? {
+        Some((keychain, identity)) => {
+            if let Some(record) = load(&paths.config_dir)?
+                && record.requirement != identity.designated_requirement
+            {
+                return Err(
+                    "local signing identity does not match pending first-App grant record; refusing to replace identity or discard staged candidate"
+                        .into(),
+                );
+            }
+            if let Some(marker) = read_app_layout_marker(paths)?
+                && (marker.designated_requirement != identity.designated_requirement
+                    || !marker
+                        .certificate_fingerprint
+                        .eq_ignore_ascii_case(&identity.certificate_fingerprint))
+            {
+                return Err(
+                    "local signing identity does not match recorded app-layout.json identity"
+                        .into(),
+                );
+            }
+            (keychain, identity)
+        }
         None => {
+            if let Some(artifact) = find_existing_app_identity_artifact(paths)? {
+                return Err(format!(
+                    "local signing identity is missing while {artifact} exists; refusing to create a new certificate or discard existing state"
+                ));
+            }
             if paths.instance.is_named() {
-                return Err("local signing identity bootstrap requires the default slot".into());
+                return Err(default_slot_error.to_owned());
             }
             let keychain = paths.home.join("Library/Keychains/login.keychain-db");
-            let identity = create_identity(
+            let identity = create_new(
                 &keychain,
                 &paths.config_dir.join("local-signing-identity.json"),
             )?;
             (keychain, identity)
         }
     };
-    let signer = LocalSigner {
-        keychain: &keychain,
-        identity: &identity,
-    };
+    ensure_trusted(&keychain, &identity)?;
+    Ok((keychain, identity))
+}
+
+fn ensure_trusted_local_signer(keychain: &Path, identity: &SignedIdentity) -> Result<(), String> {
+    let signer = crate::local_signing_identity::macos::LocalSigner { keychain, identity };
     if signer.find_identity().is_err() {
         signer.trust_for_code_signing()?;
     }
-    Ok((keychain, identity))
+    Ok(())
+}
+
+pub(in crate::service_manager::macos) fn ensure_local_signing_identity(
+    paths: &ServicePaths,
+) -> Result<(PathBuf, SignedIdentity), String> {
+    require_local_interactive_owner()?;
+    use crate::local_signing_identity::macos::{create_identity, load_local_signing_config};
+    ensure_local_signing_identity_with(
+        paths,
+        "local signing identity bootstrap requires the default slot",
+        load_local_signing_config,
+        create_identity,
+        ensure_trusted_local_signer,
+    )
 }
 
 pub(crate) fn grant_first_app() -> Result<ExitCode, String> {
@@ -269,7 +465,14 @@ pub(crate) fn grant_first_app() -> Result<ExitCode, String> {
     if load(&paths.config_dir)?.is_none()
         && crate::updater::is_confirmed_bridge_generation(&paths.config_dir)?
     {
-        ensure_local_signing_identity(&paths)?;
+        use crate::local_signing_identity::macos::{create_identity, load_local_signing_config};
+        ensure_local_signing_identity_with(
+            &paths,
+            "bridge signing bootstrap requires the default slot",
+            load_local_signing_config,
+            create_identity,
+            ensure_trusted_local_signer,
+        )?;
         let source = current_target(&paths)?.ok_or("missing active bridge generation")?;
         let generation = generation_id_from_target(&source).ok_or("invalid bridge generation")?;
         let staged = stage_app_bundle_update(
