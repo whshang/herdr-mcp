@@ -436,6 +436,15 @@ function callLog(...args) { console.log("[h2w]", ...args); }
 function warnLog(...args) { console.warn("[h2w]", ...args); }
 function runtimeAlive() { try { return !!chrome.runtime?.id; } catch { return false; } }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Deterministic-test seam for the bounded source-turn retry schedule. Production
+// keeps native timers and the exact production delays; a test may inject an
+// advanceable timer so the same schedule runs without wall-clock waits.
+let scheduleRetryTimer = (callback, delayMs) => setTimeout(callback, delayMs);
+export function setRetryTimerForTests(timer) {
+  scheduleRetryTimer = typeof timer === "function"
+    ? timer
+    : (callback, delayMs) => setTimeout(callback, delayMs);
+}
 
 // ---- Configuration (wait for storage before startup or stream rebuild) ----
 let CFG = {
@@ -12507,7 +12516,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // immediately and stays fail-closed.
           void (async () => {
             for (const delayMs of [1500, 3000]) {
-              await new Promise((resolve) => setTimeout(resolve, delayMs));
+              await new Promise((resolve) => scheduleRetryTimer(resolve, delayMs));
               try {
                 await observeSourceTurn();
                 dropHeldSourceTurn(holdTabId, convKey);
