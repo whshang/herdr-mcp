@@ -471,17 +471,22 @@ fn exec_wait_poll_delay(attempt: usize) -> Duration {
 }
 
 pub fn wait(registry: &ExecRegistry, args: &Value) -> Value {
-    wait_with_clock(registry, args, Instant::now, thread::sleep)
+    wait_with_clock(
+        args,
+        Instant::now,
+        thread::sleep,
+        |id, stream, offset, limit| registry.read(id, stream, offset, limit),
+    )
 }
 
-/// `wait` with clock and sleep primitives injectable so tests can observe the
-/// requested backoff cadence and deadline clamping without depending on
-/// wall-clock timing.
+/// `wait` with clock, sleep, and session-view primitives injectable so tests
+/// can observe the requested backoff cadence and deadline clamping without
+/// depending on wall-clock timing or real process startup latency.
 fn wait_with_clock(
-    registry: &ExecRegistry,
     args: &Value,
     mut now: impl FnMut() -> Instant,
     mut sleep: impl FnMut(Duration),
+    mut read: impl FnMut(&str, &str, usize, usize) -> Value,
 ) -> Value {
     let id = match required_str(args, "session_id") {
         Ok(value) => value,
@@ -508,7 +513,7 @@ fn wait_with_clock(
     let mut attempt = 0usize;
 
     loop {
-        let mut view = registry.read(id, stream, offset, limit);
+        let mut view = read(id, stream, offset, limit);
         if wait_view_ready(&view, offset) {
             annotate_wait(&mut view, now().saturating_duration_since(started), false);
             return view;
@@ -773,57 +778,45 @@ mod tests {
 
     #[test]
     fn exec_wait_requests_the_backoff_ladder_until_ready() {
-        // Isolate the operational root under its own temp directory: passing
-        // bare `/tmp` triggers `invalidate_git_status_cache_for_path("/tmp")`
-        // on startup, which prefix-matches and evicts every parallel test's
-        // fixture cache entry under `/tmp` / `std::env::temp_dir()`.
-        let root = std::env::temp_dir().join(format!(
-            "herdr-mcp-exec-wait-backoff-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let _root_guard = DirGuard(root.clone());
-
-        #[cfg(windows)]
-        let command = "Start-Sleep -Milliseconds 50; Write-Output done";
-        #[cfg(not(windows))]
-        let command = "sleep 0.05; printf done";
-
-        let registry = registry("wait-backoff");
-        let started = start(
-            &HerdrClient::new(PathBuf::from("/nonexistent-herdr.sock")),
-            &json!({"panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}], "agents": []}),
-            &registry,
-            &json!({"root": root, "command": command}),
-        );
-        assert_eq!(started["ok"], true, "{started}");
-        let session_id = started["session_id"].as_str().unwrap().to_owned();
-        let _kill_guard = KillSessionGuard(&registry, session_id.clone());
-
-        let started_wall = Instant::now();
-        let fake_now = Cell::new(started_wall);
-        let wall_bound = Duration::from_secs(20);
+        // Readiness comes from a fake session view: a real process start can
+        // take tens of seconds on a loaded Windows runner, which made the
+        // "wait until ready" assertion depend on an arbitrary wall-clock cap.
+        let fake_now = Cell::new(Instant::now());
         let mut requested = Vec::new();
+        let mut polls = 0usize;
         let view = super::wait_with_clock(
-            &registry,
-            &json!({"session_id": session_id, "timeout_ms": 10_000}),
+            &json!({"session_id": "fake-ready-session", "timeout_ms": 10_000}),
             || fake_now.get(),
             |delay| {
                 requested.push(delay);
-                // Real 1ms sleeps let the session progress while keeping the
-                // recorded sequence independent of wall-clock deadline jitter.
-                std::thread::sleep(Duration::from_millis(1));
-                if started_wall.elapsed() >= wall_bound {
-                    fake_now.set(started_wall + Duration::from_millis(10_000));
+                fake_now.set(fake_now.get() + delay);
+            },
+            |_id, _stream, _offset, _limit| {
+                polls += 1;
+                if polls >= 8 {
+                    json!({
+                        "ok": true,
+                        "running": false,
+                        "phase": "completed",
+                        "next_offset": 0,
+                        "text": "done",
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "running": true,
+                        "phase": "running",
+                        "next_offset": 0,
+                    })
                 }
             },
         );
         assert_eq!(view["ok"], true, "{view}");
         assert_eq!(view["wait_timed_out"], false, "{view}");
+        assert_eq!(view["waited_ms"], 780, "{view}");
         assert!(
             !requested.is_empty(),
-            "a ~50ms session must take at least one poll: {view}"
+            "a session that is not ready must take at least one poll: {view}"
         );
         let ramp: Vec<Duration> = [10, 20, 50, 100]
             .iter()
@@ -883,13 +876,13 @@ mod tests {
         let fake_now = Cell::new(Instant::now());
         let mut requested = Vec::new();
         let view = super::wait_with_clock(
-            &registry,
             &json!({"session_id": session_id, "timeout_ms": 450}),
             || fake_now.get(),
             |delay| {
                 requested.push(delay);
                 fake_now.set(fake_now.get() + delay);
             },
+            |id, stream, offset, limit| registry.read(id, stream, offset, limit),
         );
         assert_eq!(view["ok"], true, "{view}");
         assert_eq!(view["wait_timed_out"], true, "{view}");
