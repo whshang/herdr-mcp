@@ -788,7 +788,9 @@ pub(super) fn open_connection_until(
 
 /// Ensure the `meta` key/value table exists, then run pending migrations and
 /// bump `schema_version`. Version higher than our maximum fails closed.
-pub(super) fn migrate(conn: &mut Connection) -> Result<(), FirstOpenFailure> {
+/// The caller owns the write transaction: a first-open takes the write lock
+/// once for the whole chain instead of once per numbered migration.
+pub(super) fn migrate(conn: &Connection) -> Result<(), FirstOpenFailure> {
     migrate_to(conn, SCHEMA_VERSION, MIGRATIONS)
 }
 
@@ -924,7 +926,7 @@ pub(super) fn ensure_agent_tasks_auxiliary_schema(conn: &Connection) -> Result<(
 }
 
 pub(super) fn migrate_to(
-    conn: &mut Connection,
+    conn: &Connection,
     target: i64,
     migrations: &[&str],
 ) -> Result<(), FirstOpenFailure> {
@@ -947,39 +949,24 @@ pub(super) fn migrate_to(
         if current >= version {
             continue;
         }
-        // BEGIN IMMEDIATE takes the write lock at transaction start, so two
-        // concurrent first-opens of the same store serialize here instead of
-        // both applying the same migration (duplicate column). The version is
-        // re-read inside the lock: a peer that committed migrations while we
-        // waited makes this transaction a no-op, not a duplicate-column error.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| {
-                FirstOpenFailure::from_sqlite("cannot begin migration transaction", error)
-            })?;
-        let in_tx = i64_schema_version(&tx)?;
+        // The caller holds the write transaction for the whole chain, so a peer
+        // that committed migrations while we waited cannot interleave here. The
+        // version is re-read under that lock: an already-migrated store makes
+        // this step a no-op instead of a duplicate-column error.
+        let in_tx = i64_schema_version(conn)?;
         if in_tx >= version {
-            tx.commit().map_err(|error| {
-                FirstOpenFailure::from_sqlite(
-                    &format!("cannot finish migration v{version} check"),
-                    error,
-                )
-            })?;
             continue;
         }
-        tx.execute_batch(migration).map_err(|error| {
+        conn.execute_batch(migration).map_err(|error| {
             FirstOpenFailure::from_sqlite(&format!("migration v{version} failed"), error)
         })?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![META_SCHEMA_VERSION, version.to_string()],
         )
         .map_err(|error| {
             FirstOpenFailure::from_sqlite(&format!("cannot record schema version {version}"), error)
-        })?;
-        tx.commit().map_err(|error| {
-            FirstOpenFailure::from_sqlite(&format!("cannot commit migration v{version}"), error)
         })?;
     }
     Ok(())

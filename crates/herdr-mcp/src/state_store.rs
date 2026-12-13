@@ -980,11 +980,10 @@ pub(crate) fn open_temp_snapshot_for_vacuum(
 }
 
 /// Numbered migrations plus the additive auxiliary schema chain executed on
-/// every store open. `migrate` serializes its own write transactions; the
-/// auxiliary `ensure_*` steps are probe-then-ALTER, so they run inside one
-/// IMMEDIATE transaction here: concurrent first-opens of the same fresh store
-/// serialize at the write lock instead of racing the probe/ALTER window into
-/// duplicate-column errors.
+/// every store open. All of it runs in one IMMEDIATE transaction so concurrent
+/// first-opens of the same fresh store serialize at a single write lock and a
+/// single commit instead of reacquiring the lock once per migration and racing
+/// the probe/ALTER window into duplicate-column errors.
 ///
 /// A peer's whole bootstrap can outlast this connection's `busy_timeout`, so the
 /// chain is retried inside the open's single contention deadline instead of
@@ -1013,12 +1012,18 @@ fn run_first_open_schema_chain(
 }
 
 fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), FirstOpenFailure> {
-    migrate(conn)?;
+    // One IMMEDIATE transaction for the whole chain. Each numbered migration
+    // used to take and commit its own write transaction; on Windows every lock
+    // acquisition and commit can be slow, so a peer that kept reacquiring the
+    // write lock could outlast another opener's contention budget. Holding it
+    // once keeps the critical section to one commit and every step idempotent
+    // under the lock.
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| {
-            FirstOpenFailure::from_sqlite("cannot begin auxiliary schema transaction", error)
+            FirstOpenFailure::from_sqlite("cannot begin first-open schema transaction", error)
         })?;
+    migrate(&tx)?;
     // Every `ensure_*` step below is probe-then-ALTER on tables this transaction
     // already holds the write lock for, so it cannot lose a lock race here; any
     // error it reports is permanent and surfaces immediately.
@@ -1032,7 +1037,7 @@ fn run_first_open_schema_chain_once(conn: &mut Connection) -> Result<(), FirstOp
     // process serves any canonical-URL lookup.
     retire_stale_browser_session_locators_in(&tx)?;
     tx.commit().map_err(|error| {
-        FirstOpenFailure::from_sqlite("cannot commit auxiliary schema transaction", error)
+        FirstOpenFailure::from_sqlite("cannot commit first-open schema transaction", error)
     })?;
     Ok(())
 }
@@ -12572,8 +12577,8 @@ mod tests {
             let store = StateStore::open(&path).unwrap();
             assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         }
-        let mut schema_eight_connection = open_connection(Some(&path)).unwrap();
-        let error = migrate_to(&mut schema_eight_connection, 8, &MIGRATIONS[..8]).unwrap_err();
+        let schema_eight_connection = open_connection(Some(&path)).unwrap();
+        let error = migrate_to(&schema_eight_connection, 8, &MIGRATIONS[..8]).unwrap_err();
         let error = error.to_string();
         assert!(error.contains("newer than this binary supports (8)"));
         assert!(error.contains("schema-8 database backup"));
@@ -13877,8 +13882,8 @@ mod tests {
 
         // An old reader would ignore blocking gates. Rollback must fail closed
         // and use a pre-migration backup rather than silently bypass a gate.
-        let mut old_binary_conn = open_connection(Some(&path)).unwrap();
-        let error = migrate_to(&mut old_binary_conn, 15, &MIGRATIONS[..15]).unwrap_err();
+        let old_binary_conn = open_connection(Some(&path)).unwrap();
+        let error = migrate_to(&old_binary_conn, 15, &MIGRATIONS[..15]).unwrap_err();
         assert!(error.to_string().contains("newer"), "{error}");
         drop(old_binary_conn);
         std::fs::remove_file(&path).ok();
@@ -18464,8 +18469,8 @@ mod tests {
         // Pre-seed a v16 database with the original 11-column mutation_leases table (before lease_token_sha256)
         // to prove forward-additive ALTER TABLE migration works seamlessly.
         {
-            let mut pre_conn = open_connection(Some(&path)).unwrap();
-            migrate(&mut pre_conn).unwrap();
+            let pre_conn = open_connection(Some(&path)).unwrap();
+            migrate(&pre_conn).unwrap();
             pre_conn
                 .execute_batch(
                     "CREATE TABLE mutation_leases (
@@ -18845,8 +18850,8 @@ mod tests {
         drop(store);
 
         // 6. Rollback compatibility: a pinned v1.1.x schema-16 binary opens the same DB cleanly
-        let mut pinned_v1_1_conn = open_connection(Some(&path)).unwrap();
-        migrate_to(&mut pinned_v1_1_conn, 16, &MIGRATIONS[..16]).unwrap();
+        let pinned_v1_1_conn = open_connection(Some(&path)).unwrap();
+        migrate_to(&pinned_v1_1_conn, 16, &MIGRATIONS[..16]).unwrap();
         drop(pinned_v1_1_conn);
 
         std::fs::remove_file(&path).ok();
@@ -18858,8 +18863,8 @@ mod tests {
     fn agent_tasks_parent_session_device_id_migrates_losslessly_and_supports_v16_rollback() {
         let path = temp_db_path();
         {
-            let mut conn = open_connection(Some(&path)).unwrap();
-            migrate(&mut conn).unwrap();
+            let conn = open_connection(Some(&path)).unwrap();
+            migrate(&conn).unwrap();
             // Simulate a pre-existing agent_tasks table without parent_session_device_id
             conn.execute_batch(
                 "CREATE TABLE agent_tasks (
@@ -18995,8 +19000,8 @@ mod tests {
         drop(store);
 
         // Pinned v1.1.x schema-16 binary opens the DB cleanly after rollback
-        let mut pinned_v1_1_conn = open_connection(Some(&path)).unwrap();
-        migrate_to(&mut pinned_v1_1_conn, 16, &MIGRATIONS[..16]).unwrap();
+        let pinned_v1_1_conn = open_connection(Some(&path)).unwrap();
+        migrate_to(&pinned_v1_1_conn, 16, &MIGRATIONS[..16]).unwrap();
         drop(pinned_v1_1_conn);
 
         std::fs::remove_file(&path).ok();
