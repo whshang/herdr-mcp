@@ -3804,6 +3804,7 @@ const WEBCHAT_ADAPTER_REGISTRY: &[WebChatAdapterRow] = &[
         // Shape parsing stays with the dedicated ChatGPT parser (vanity
         // project suffixes) until phase 1 moves it into the manifest.
         conversation_paths: &[],
+        // Unused while the dedicated ChatGPT parser above owns the shape.
         conversation_id_format: WebChatConversationIdFormat::Uuid,
         account_prefix: None,
         project: None,
@@ -3961,13 +3962,17 @@ fn browser_conversation_url_ref(
     // vanity-suffix handling into the manifest; the host claim already came
     // from the registry above.
     if row.conversation_paths.is_empty() {
+        // The extension's ChatGPT parser keys `convKey` on `u.origin`, which
+        // keeps a non-default port and omits the default one; reproduce that
+        // origin exactly instead of rebuilding it from `host_str`.
+        let origin = parsed.origin().ascii_serialization();
         return match chatgpt_conversation_url_ref(raw) {
             Some((conversation_id, project_id)) => {
                 let canonical_url = match project_id.as_deref() {
                     Some(project_id) => {
-                        format!("https://{canonical_host}/g/{project_id}/c/{conversation_id}")
+                        format!("{origin}/g/{project_id}/c/{conversation_id}")
                     }
-                    None => format!("https://{canonical_host}/c/{conversation_id}"),
+                    None => format!("{origin}/c/{conversation_id}"),
                 };
                 Ok(Some(identity(conversation_id, project_id, canonical_url)))
             }
@@ -4005,12 +4010,15 @@ fn browser_conversation_url_ref(
         else {
             return Ok(None);
         };
-        let raw_conversation_id = match parsed
+        // The extension parser requires the project query key to appear
+        // exactly once (`chatValues.length === 1`); a duplicated key is
+        // ambiguous, so fail closed instead of taking the first value.
+        let mut query_values = parsed
             .query_pairs()
-            .find_map(|(key, value)| (key == query_key).then_some(value.into_owned()))
-        {
-            Some(value) => value,
-            None => return Ok(None),
+            .filter(|(key, _)| key.as_ref() == query_key)
+            .map(|(_, value)| value);
+        let (Some(raw_conversation_id), None) = (query_values.next(), query_values.next()) else {
+            return Ok(None);
         };
         let Some(conversation_id) = row.conversation_id_format.normalize(&raw_conversation_id)
         else {
@@ -25965,6 +25973,7 @@ mod tests {
     }
 
     const TEST_CONVERSATION_UUID: &str = "5d2a9c3e-1f4b-4a6d-8e2f-0b7c9d1e3a5b";
+    const TEST_OTHER_CONVERSATION_UUID: &str = "9b1d7f04-6c2e-4d81-a3b5-8f0c2e4a6b7d";
     const TEST_PROJECT_RESOURCE_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     /// user binds dispatch parents for every registered adapter | Given the
@@ -26051,6 +26060,29 @@ mod tests {
             format!("https://www.chatgpt.com/c/{}", TEST_CONVERSATION_UUID)
         );
 
+        // `URL.origin` in the extension keeps a non-default port and omits the
+        // default one; `canonical_url` must reproduce that exactly.
+        let chatgpt_port = browser_conversation_url_ref(&format!(
+            "https://chatgpt.com:8443/c/{}",
+            TEST_CONVERSATION_UUID
+        ))
+        .expect("port chatgpt must resolve")
+        .expect("port chatgpt conversation URL must resolve");
+        assert_eq!(
+            chatgpt_port.canonical_url,
+            format!("https://chatgpt.com:8443/c/{}", TEST_CONVERSATION_UUID)
+        );
+        let chatgpt_default_port = browser_conversation_url_ref(&format!(
+            "https://chatgpt.com:443/c/{}",
+            TEST_CONVERSATION_UUID
+        ))
+        .expect("default-port chatgpt must resolve")
+        .expect("default-port chatgpt conversation URL must resolve");
+        assert_eq!(
+            chatgpt_default_port.canonical_url,
+            format!("https://chatgpt.com/c/{}", TEST_CONVERSATION_UUID)
+        );
+
         // A vanity Project suffix still collapses to the stable resource id
         // (extension `stableProjectId`), while the origin stays intact.
         let chatgpt_project_www = browser_conversation_url_ref(&format!(
@@ -26101,6 +26133,16 @@ mod tests {
                 "https://grok.com/project/{}?chat={}",
                 TEST_CONVERSATION_UUID, TEST_CONVERSATION_UUID
             )
+        );
+
+        // A duplicated `chat` query key is ambiguous; the extension parser
+        // requires exactly one value and returns null, so Rust stays Ok(None).
+        assert_eq!(
+            browser_conversation_url_ref(&format!(
+                "https://grok.com/project/{0}?chat={1}&chat={2}",
+                TEST_CONVERSATION_UUID, TEST_CONVERSATION_UUID, TEST_OTHER_CONVERSATION_UUID
+            )),
+            Ok(None)
         );
 
         let grok_bot = browser_conversation_url_ref(&format!(
