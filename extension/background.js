@@ -92,19 +92,16 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
     tier: "core",
     origin: "https://chatgpt.com",
     tabPattern: "*://chatgpt.com/*",
-    permPattern: "https://chatgpt.com/*",
     experimentalFlag: null,
     scriptSpec: null,
     parseConversation: chatGptConversationInfo,
     isHome: null,
-    label: "ChatGPT",
   }),
   claude: Object.freeze({
     site: "claude",
     tier: "core",
     origin: "https://claude.ai",
     tabPattern: "*://claude.ai/*",
-    permPattern: "https://claude.ai/*",
     experimentalFlag: null,
     scriptSpec: null,
     parseConversation(rawUrl) {
@@ -125,7 +122,6 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
       }
     },
     isHome: isRootSiteHomeUrl,
-    label: "Claude",
   }),
   grok: Object.freeze({
     site: "grok",
@@ -178,7 +174,6 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
       }
     },
     isHome: isRootSiteHomeUrl,
-    label: "Grok",
   }),
   "z.ai": Object.freeze({
     site: "z.ai",
@@ -201,7 +196,6 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
     }),
     parseConversation: null,
     isHome: null,
-    label: "z.ai",
   }),
   deepseek: Object.freeze({
     site: "deepseek",
@@ -224,7 +218,6 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
     }),
     parseConversation: null,
     isHome: null,
-    label: "DeepSeek",
   }),
   gemini: Object.freeze({
     site: "gemini",
@@ -268,12 +261,27 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
       }
     },
     isHome: null,
-    label: "Gemini",
   }),
 }));
 const PROVIDER_ENTRIES = Object.freeze(Object.values(PROVIDER_REGISTRY));
 const PROVIDER_BY_ORIGIN = new Map(PROVIDER_ENTRIES.map((entry) => [entry.origin, entry]));
 const CORE_TAB_PROVIDER_ORDER = Object.freeze(["claude", "chatgpt"]);
+// The tab-pattern lookups used to be plain site-keyed tables. Keeping that shape
+// is what makes an untyped provider argument behave exactly as before: JavaScript
+// performs the property-key conversion itself (symbols stay symbols, a boxed
+// symbol converts to its symbol, an object may be converted once per lookup) and
+// a key that misses a table still falls through to Object.prototype. Both tables
+// are derived from the registry, so entries stay the single source of truth.
+const EXPERIMENTAL_TAB_PATTERNS = Object.freeze(Object.fromEntries(
+  PROVIDER_ENTRIES
+    .filter((entry) => entry.tier === "experimental")
+    .map((entry) => [entry.site, entry.tabPattern]),
+));
+const SUPPORTED_DYNAMIC_TAB_PATTERNS = Object.freeze(Object.fromEntries(
+  PROVIDER_ENTRIES
+    .filter((entry) => entry.tier === "supported_dynamic")
+    .map((entry) => [entry.site, entry.tabPattern]),
+));
 function getProviderEntry(site) {
   return typeof site === "string" && Object.hasOwn(PROVIDER_REGISTRY, site)
     ? PROVIDER_REGISTRY[site]
@@ -504,12 +512,16 @@ async function activeH2WTabUrls() {
 
 async function activeH2WTabUrlsForProvider(provider) {
   const urls = await activeH2WTabUrls();
-  if (typeof provider === "string"
-      && !Object.hasOwn(PROVIDER_REGISTRY, provider)
-      && provider in Object.prototype) {
-    return [];
-  }
-  const pattern = getProviderEntry(provider)?.tabPattern || null;
+  // The pre-refactor code matched the two core providers by strict string
+  // equality and only then read the remaining patterns off the plain tables, so
+  // an untyped provider was converted by that property read (and could throw)
+  // instead of being rejected. Reproduce both steps here, and only here:
+  // getProviderEntry keeps rejecting non-strings for every other caller.
+  const pattern = provider === "chatgpt"
+    ? getProviderEntry("chatgpt")?.tabPattern
+    : provider === "claude"
+      ? getProviderEntry("claude")?.tabPattern
+      : EXPERIMENTAL_TAB_PATTERNS[provider] || SUPPORTED_DYNAMIC_TAB_PATTERNS[provider] || null;
   if (!pattern) return urls;
   return urls.includes(pattern) ? [pattern] : [];
 }

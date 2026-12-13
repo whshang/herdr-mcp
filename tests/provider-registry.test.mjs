@@ -300,11 +300,9 @@ test(
       "tier",
       "origin",
       "tabPattern",
-      "permPattern",
       "scriptSpec",
       "parseConversation",
       "isHome",
-      "label",
     ];
     const validTiers = new Set(["core", "supported_dynamic", "experimental"]);
     const origins = new Set();
@@ -330,15 +328,11 @@ test(
       }
       assert.ok(typeof entry.origin === "string" && entry.origin.startsWith("https://"));
       assert.ok(typeof entry.tabPattern === "string" && entry.tabPattern.startsWith("*://"));
-      assert.ok(typeof entry.permPattern === "string" && entry.permPattern.startsWith("https://"));
-      assert.ok(typeof entry.label === "string" && entry.label.length > 0);
 
       assert.equal(origins.has(entry.origin), false, `duplicate origin ${entry.origin}`);
       assert.equal(tabPatterns.has(entry.tabPattern), false, `duplicate tabPattern ${entry.tabPattern}`);
-      assert.equal(permPatterns.has(entry.permPattern), false, `duplicate permPattern ${entry.permPattern}`);
       origins.add(entry.origin);
       tabPatterns.add(entry.tabPattern);
-      permPatterns.add(entry.permPattern);
 
       if (entry.tier === "core") {
         assert.equal(entry.scriptSpec, null);
@@ -346,6 +340,9 @@ test(
       } else {
         assert.ok(entry.scriptSpec && typeof entry.scriptSpec === "object");
         assert.equal(Object.isFrozen(entry.scriptSpec), true);
+        assert.ok(typeof entry.permPattern === "string" && entry.permPattern.startsWith("https://"));
+        assert.equal(permPatterns.has(entry.permPattern), false, `duplicate permPattern ${entry.permPattern}`);
+        permPatterns.add(entry.permPattern);
         assert.equal(entry.scriptSpec.matches[0], entry.permPattern);
         assert.equal(scriptIds.has(entry.scriptSpec.id), false, `duplicate script id ${entry.scriptSpec.id}`);
         scriptIds.add(entry.scriptSpec.id);
@@ -364,7 +361,7 @@ test(
 );
 
 test(
-  "user gets identical active tab URLs and hostile-key rejection | Given all 16 flag/permission states and mid-flight Gemini toggles | When activeH2WTabUrls and activeH2WTabUrlsForProvider run | Then current matches baseline order, timing, and prototype rejection",
+  "user gets identical active tab URLs and non-string coercion | Given all 16 flag/permission states and mid-flight Gemini toggles | When activeH2WTabUrls and activeH2WTabUrlsForProvider run | Then current matches baseline order, timing, coercion, and thrown errors",
   async () => {
     const providerQueries = [
       "chatgpt",
@@ -422,10 +419,37 @@ test(
               assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider(protoKey), []);
             }
 
-            // Non-string coercion hazards must not throw or match a real provider.
-            for (const nonString of [["gemini"], ["grok"], { toString: null }, Object.create(null), Symbol("gemini")]) {
-              const allActive = await curr.api.activeH2WTabUrls();
-              assert.deepEqual(await curr.api.activeH2WTabUrlsForProvider(nonString), allActive);
+            // Non-string providers must behave exactly as the baseline plain-object
+            // property reads did: a matching conversion selects that provider, a miss
+            // returns every active pattern, an object that cannot be primitivized still
+            // throws TypeError, a boxed symbol converts to its symbol, and an object is
+            // converted once per table read. Each side builds its own instance so a
+            // stateful conversion counts its own lookups.
+            for (const [name, make] of [
+              ["array gemini", () => ["gemini"]],
+              ["array grok", () => ["grok"]],
+              ["array __proto__", () => ["__proto__"]],
+              ["array chatgpt", () => ["chatgpt"]],
+              ["array claude", () => ["claude"]],
+              ["null toString", () => ({ toString: null })],
+              ["null prototype", () => Object.create(null)],
+              ["toString gemini", () => ({ toString() { return "gemini"; } })],
+              ["stateful toString", () => {
+                let reads = 0;
+                return { toString() { reads += 1; return reads === 1 ? "unknown" : "grok"; } };
+              }],
+              ["number", () => 1],
+              ["null", () => null],
+              ["undefined", () => undefined],
+              ["boolean", () => true],
+              ["symbol", () => Symbol("x")],
+              ["boxed symbol", () => Object(Symbol("x"))],
+            ]) {
+              assert.deepEqual(
+                await invokeCapturedAsync(() => curr.api.activeH2WTabUrlsForProvider(make())),
+                await invokeCapturedAsync(() => base.api.activeH2WTabUrlsForProvider(make())),
+                `activeH2WTabUrlsForProvider(${name}) non-string coercion mismatch for zai=${zai} deepseek=${deepseek} gemini=${gemini} grokPerm=${grokPerm}`,
+              );
             }
           }
         }
