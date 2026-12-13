@@ -149,6 +149,37 @@ pub(crate) fn in_process_readonly_enabled() -> bool {
     IN_PROCESS_READONLY_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+thread_local! {
+    static IN_PROCESS_BROKER_DISPATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Thread-local, `!Send` RAII guard marking the current thread as executing
+/// inside `dispatch_in_process_readonly`.
+pub(crate) struct InProcessBrokerDispatchGuard {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl InProcessBrokerDispatchGuard {
+    pub(crate) fn enter() -> Self {
+        IN_PROCESS_BROKER_DISPATCH_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for InProcessBrokerDispatchGuard {
+    fn drop(&mut self) {
+        IN_PROCESS_BROKER_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Whether the current thread is already inside an in-process read-only TCC
+/// dispatch, so nested routing must not re-enter the broker.
+pub(crate) fn is_in_process_broker_dispatch() -> bool {
+    IN_PROCESS_BROKER_DISPATCH_DEPTH.with(|depth| depth.get() > 0)
+}
+
 pub(crate) fn in_process_tcc_stats() -> (u64, u64) {
     (
         IN_PROCESS_REQUESTS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
@@ -1388,6 +1419,12 @@ pub fn dispatch_in_process_readonly(
             IN_PROCESS_READONLY_OPS.join(", ")
         )));
     }
+    if is_in_process_broker_dispatch() {
+        IN_PROCESS_REQUESTS_DENIED.fetch_add(1, Ordering::Relaxed);
+        return Err(BrokerError::NotStarted(format!(
+            "recursive in-process TCC dispatch refused for operation '{op}'"
+        )));
+    }
     let request = json!({
         "protocol": "herdr-tcc-broker",
         "version": PROTOCOL_VERSION,
@@ -1418,6 +1455,7 @@ pub fn dispatch_in_process_readonly(
             return Err(BrokerError::NotStarted(error));
         }
     };
+    let _dispatch_guard = InProcessBrokerDispatchGuard::enter();
     let response = dispatch(&parsed);
     let response_len = match serde_json::to_vec(&response) {
         Ok(bytes) => bytes.len(),
@@ -4140,5 +4178,26 @@ mod tests {
             *slot = None;
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dispatch_in_process_readonly_refuses_recursive_reentry() {
+        let _env_guard = crate::test_env::lock();
+        assert!(!is_in_process_broker_dispatch());
+        {
+            let _guard = InProcessBrokerDispatchGuard::enter();
+            assert!(is_in_process_broker_dispatch());
+            let err = dispatch_in_process_readonly("git", &json!({}), &json!({})).unwrap_err();
+            match err {
+                BrokerError::NotStarted(message) => {
+                    assert!(
+                        message.contains("recursive in-process TCC dispatch refused"),
+                        "unexpected message: {message}"
+                    );
+                }
+                other => panic!("expected BrokerError::NotStarted, got {other:?}"),
+            }
+        }
+        assert!(!is_in_process_broker_dispatch());
     }
 }
