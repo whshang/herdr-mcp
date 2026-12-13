@@ -564,7 +564,7 @@ fn call_in(
 /// checkout or development build is absent as well: it is not a shipped helper
 /// build and this mode must then refuse instead of spawning.
 #[cfg(target_os = "macos")]
-const SHIPPED_HELPER_SHA256: [&str; 18] = [
+const SHIPPED_HELPER_SHA256: [&str; 19] = [
     // v0.4.3
     "9d973285cc08504027f112fac1dfab5ba102fbbc7343e965f8e5b4a306a0924e",
     // v0.4.8
@@ -601,6 +601,8 @@ const SHIPPED_HELPER_SHA256: [&str; 18] = [
     "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
     // v1.5.0
     "d8212a0bd0b2b7c552f8fa1cac7ab4a6c4a1cbf4798c3aaae0900dc2ab9b6c9f",
+    // v1.5.1, herdr-mcp-1.5.1-aarch64-apple-darwin
+    "7479c3fcac2bfe3b754b7587ad5dd35c4297a2a5ab67e5ee2ff25898841964d7",
 ];
 
 /// Why the installed-only read mode could not return a secret.
@@ -1255,6 +1257,7 @@ mod tests {
             "5d6ee9605261768efd37905d851eee34d23ea7e9a5c8ef871f92ad6c35a020bb", // v1.4.1-rc.1
             "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c", // v1.4.1
             "d8212a0bd0b2b7c552f8fa1cac7ab4a6c4a1cbf4798c3aaae0900dc2ab9b6c9f", // v1.5.0
+            "7479c3fcac2bfe3b754b7587ad5dd35c4297a2a5ab67e5ee2ff25898841964d7", // v1.5.1
         ];
         expected.sort_unstable();
         let mut actual = SHIPPED_HELPER_SHA256.to_vec();
