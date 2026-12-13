@@ -893,6 +893,9 @@ function normalizeHerdrMentionAlias(value) {
 
   function isSendButton(btn) {
     if (!sendButtonReady(btn)) return false;
+    if (typeof ADAPTER.isSendButton === "function") {
+      return Boolean(ADAPTER.isSendButton(btn));
+    }
     const blob = [
       btn.getAttribute("data-testid") || "",
       btn.getAttribute("aria-label") || "",

@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { chatGptConversationInfo } from "../extension/continuity-core.js";
 
 const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 
@@ -161,6 +162,11 @@ test("user Auto mode still fails closed immediately | Given Auto is on and the p
 function memoryHarness() {
   const reclaimSource = slice("function reclaimClosedTabState(", "\n// ---- Toolbar badge", "tab-close and unbind reclamation");
   const nudgeSource = slice("const CONVERSATION_NUDGE_STATE_MAX", "\nconst LLM_JUDGE_TIMEOUT_MS", "conversation nudge state bounds");
+  // The storage.onChanged handler reclaims experimental-provider browser targets
+  // on a hot kill switch, so the harness needs the real registry and the real
+  // invalidation helper rather than a stubbed provider table.
+  const registrySource = slice("const UUID_RE =", "\nconst PROVIDER_BY_ORIGIN =", "provider registry");
+  const invalidateSource = slice("function invalidateProviderBrowserTargets(", "\nasync function activeH2WTabUrls(", "provider browser target invalidation");
   const cooldown = declaration(/const PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS = \d+;/, "page-health reload cooldown");
   const events = { tabRemoved: [], storageChanged: [] };
   const state = {
@@ -169,27 +175,38 @@ function memoryHarness() {
     tabRecoveryAttemptAt: new Map(),
     pageHealthForceReloadAt: new Map(),
     browserTabScopes: new Map(),
+    browserSessionTargets: new Map(),
     lastIdleNudgeAt: new Map(),
     lastJudgedAssistantFp: new Map(),
     lastIdleNudgeResult: new Map(),
     lastTurnEndedPayload: new Map(),
   };
+  const CFG = {};
   const chrome = {
     tabs: { onRemoved: { addListener: (fn) => events.tabRemoved.push(fn) } },
     storage: { onChanged: { addListener: (fn) => events.storageChanged.push(fn) } },
   };
   const api = new Function(
+    "chatGptConversationInfo",
     "chrome",
     "state",
+    "CFG",
     `
     const { tabVersions, reloadedTabs, tabRecoveryAttemptAt, pageHealthForceReloadAt, browserTabScopes,
-      lastIdleNudgeAt, lastJudgedAssistantFp, lastIdleNudgeResult, lastTurnEndedPayload } = state;
+      browserSessionTargets, lastIdleNudgeAt, lastJudgedAssistantFp, lastIdleNudgeResult,
+      lastTurnEndedPayload } = state;
     ${cooldown}
+    ${registrySource}
+    ${invalidateSource}
     ${reclaimSource}
     ${nudgeSource}
-    return { rememberConversationNudgeState, cap: CONVERSATION_NUDGE_STATE_MAX, cooldownMs: PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS };
+    return {
+      rememberConversationNudgeState,
+      cap: CONVERSATION_NUDGE_STATE_MAX,
+      cooldownMs: PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS,
+    };
     `,
-  )(chrome, state);
+  )(chatGptConversationInfo, chrome, state, CFG);
   assert.equal(events.tabRemoved.length, 1, "chrome.tabs.onRemoved must be registered");
   assert.equal(events.storageChanged.length, 1, "chrome.storage.onChanged must be registered");
   return {
