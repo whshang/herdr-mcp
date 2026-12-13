@@ -3419,7 +3419,7 @@ impl PromptRegistry {
                     Ok(_) => notification_state = "delivered".to_owned(),
                     Err(error) => {
                         notification_state = if definitely_not_delivered(&error) {
-                            "not_delivered".to_owned()
+                            "pending".to_owned()
                         } else {
                             "uncertain".to_owned()
                         };
@@ -3465,6 +3465,10 @@ impl PromptRegistry {
             });
             if let Some(error) = notification_error {
                 row["notification_error"] = json!(error);
+            } else if notification_state == "delivered"
+                && let Some(object) = row.as_object_mut()
+            {
+                object.remove("notification_error");
             }
             let _ = now;
         }
@@ -3480,12 +3484,15 @@ impl PromptRegistry {
         let Some(pane_id) = task.pane_id.as_deref() else {
             return "no_pane".to_owned();
         };
-        let Some(state) = agent_state_of_with_deadline(
+        let state = match probe_agent_state_with_deadline(
             client,
             pane_id,
             std::time::Instant::now() + STATE_PROBE_TIMEOUT,
-        ) else {
-            return "agent_gone".to_owned();
+        ) {
+            Ok(Some(state)) => state,
+            Ok(None) => return "agent_gone".to_owned(),
+            Err(error) if agent_gone_code(&error.code) => return "agent_gone".to_owned(),
+            Err(_) => return "probe_failed".to_owned(),
         };
         if state.agent_status.as_deref() != Some("working") {
             return "no_active_turn".to_owned();
@@ -3620,13 +3627,14 @@ impl PromptRegistry {
                 CoreParentReadiness::Busy | CoreParentReadiness::Unavailable(_) => return,
             },
             (None, Some(client)) => {
-                if !agent_state_of_with_deadline(
-                    client,
-                    parent_target,
-                    std::time::Instant::now() + STATE_PROBE_TIMEOUT,
-                )
-                .is_some_and(|state| matches!(state.agent_status.as_deref(), Some("idle" | "done")))
-                {
+                if !matches!(
+                    probe_agent_state_with_deadline(
+                        client,
+                        parent_target,
+                        std::time::Instant::now() + STATE_PROBE_TIMEOUT,
+                    ),
+                    Ok(Some(state)) if matches!(state.agent_status.as_deref(), Some("idle" | "done"))
+                ) {
                     return;
                 }
                 None
@@ -3707,22 +3715,35 @@ impl PromptRegistry {
                 return;
             };
             // The parent may have become busy while the batch was assembled.
-            if !agent_state_of_with_deadline(
+            match probe_agent_state_with_deadline(
                 client,
                 parent_target,
                 std::time::Instant::now() + STATE_PROBE_TIMEOUT,
-            )
-            .is_some_and(|state| matches!(state.agent_status.as_deref(), Some("idle" | "done")))
-            {
-                self.finalize_notification_claim(
-                    &claimed,
-                    claimed_at,
-                    claim_token,
-                    "pending",
-                    None,
-                    now_ms(),
-                );
-                return;
+            ) {
+                Ok(Some(state))
+                    if matches!(state.agent_status.as_deref(), Some("idle" | "done")) => {}
+                Ok(_) => {
+                    self.finalize_notification_claim(
+                        &claimed,
+                        claimed_at,
+                        claim_token,
+                        "pending",
+                        None,
+                        now_ms(),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.finalize_notification_claim(
+                        &claimed,
+                        claimed_at,
+                        claim_token,
+                        "pending",
+                        Some(truncate_chars(&error.message, 512)),
+                        now_ms(),
+                    );
+                    return;
+                }
             }
         }
 
@@ -11347,15 +11368,13 @@ fn agent_state_of(client: &HerdrClient, target: &str) -> Option<AgentState> {
     agent_state_from_value(&result)
 }
 
-fn agent_state_of_with_deadline(
+fn probe_agent_state_with_deadline(
     client: &HerdrClient,
     target: &str,
     deadline: std::time::Instant,
-) -> Option<AgentState> {
-    let result = client
-        .call_with_deadline("agent.get", json!({"target": target}), deadline)
-        .ok()?;
-    agent_state_from_value(&result)
+) -> Result<Option<AgentState>, HerdrError> {
+    let result = client.call_with_deadline("agent.get", json!({"target": target}), deadline)?;
+    Ok(agent_state_from_value(&result))
 }
 /// #332 B-2: one bounded `pane.process_info` observation that lets
 /// `agent.task.status` answer "what is holding the pane" instead of folding a
@@ -20888,6 +20907,162 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    #[test]
+    fn tui_budget_notification_before_write_failure_stays_pending_and_retries() {
+        let (path, mut registry, clock) = worker_registry("s5-tui-budget-retry");
+        let socket = temp_socket();
+        let _sock_guard_socket = crate::test_env::TempUnixSocketGuard::file(&socket);
+        Arc::get_mut(&mut registry.inner).unwrap().client = Some(HerdrClient::new(&socket));
+
+        let mut task = escalation_task(
+            "s5-tui-budget-retry-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task.parent_target = Some("w1:p1".to_owned());
+        task.max_runtime_ms = Some(60_000);
+        task.created_at_ms = clock.load(Ordering::SeqCst);
+        task.updated_at_ms = clock.load(Ordering::SeqCst);
+        registry.save_task(&task, None).unwrap();
+
+        clock.fetch_add(61_000, Ordering::SeqCst);
+        registry.sweep_task_budgets();
+        let stored = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(stored.budget_events.len(), 1);
+        assert_eq!(stored.budget_events[0]["notification_state"], "pending");
+        assert!(stored.budget_events[0]["notification_error"].is_string());
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = repeating_spawn_server(
+            UnixListener::bind(&socket).unwrap(),
+            stop.clone(),
+            vec![("agent.prompt", json!({"prompt": {"status": "submitted"}}))],
+            requests.clone(),
+        );
+        registry.sweep_task_budgets();
+        let retried = registry.load_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(retried.budget_events.len(), 1);
+        assert_eq!(retried.budget_events[0]["notification_state"], "delivered");
+        assert!(retried.budget_events[0].get("notification_error").is_none());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn budget_interrupt_probe_error_distinguishes_probe_failed_from_agent_gone() {
+        // 1. Missing socket -> probe_failed (must not misreport as agent_gone).
+        let (path1, mut registry1, clock1) = worker_registry("s5-int-probe-fail");
+        let missing_socket = temp_socket();
+        let _sock_guard_missing = crate::test_env::TempUnixSocketGuard::file(&missing_socket);
+        Arc::get_mut(&mut registry1.inner).unwrap().client =
+            Some(HerdrClient::new(&missing_socket));
+        let mut task1 = escalation_task(
+            "s5-int-probe-fail-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task1.parent_target = Some("w1:p1".to_owned());
+        task1.pane_id = Some("w1:p9".to_owned());
+        task1.turn_seq = Some(3);
+        task1.max_runtime_ms = Some(60_000);
+        task1.on_budget = Some("interrupt".to_owned());
+        task1.created_at_ms = clock1.load(Ordering::SeqCst);
+        task1.updated_at_ms = clock1.load(Ordering::SeqCst);
+        registry1.save_task(&task1, None).unwrap();
+        clock1.fetch_add(61_000, Ordering::SeqCst);
+        registry1.sweep_task_budgets();
+        let stored1 = registry1.load_task(&task1.task_id).unwrap().unwrap();
+        assert_eq!(stored1.budget_events.len(), 1);
+        assert_eq!(stored1.budget_events[0]["interrupt_state"], "probe_failed");
+        let _ = fs::remove_file(path1);
+
+        // 2. agent.get returns agent_not_found -> agent_gone.
+        let (path2, mut registry2, clock2) = worker_registry("s5-int-agent-gone-err");
+        let socket2 = temp_socket();
+        let _sock_guard2 = crate::test_env::TempUnixSocketGuard::file(&socket2);
+        let requests2 = Arc::new(Mutex::new(Vec::new()));
+        let stop2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server2 = repeating_spawn_server(
+            UnixListener::bind(&socket2).unwrap(),
+            stop2.clone(),
+            vec![
+                ("agent.prompt", json!({"prompt": {"status": "submitted"}})),
+                (
+                    "agent.get",
+                    json!({"error": {"code": "agent_not_found", "message": "gone"}}),
+                ),
+            ],
+            requests2,
+        );
+        Arc::get_mut(&mut registry2.inner).unwrap().client = Some(HerdrClient::new(&socket2));
+        let mut task2 = escalation_task(
+            "s5-int-agent-gone-err-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task2.parent_target = Some("w1:p1".to_owned());
+        task2.pane_id = Some("w1:p9".to_owned());
+        task2.turn_seq = Some(3);
+        task2.max_runtime_ms = Some(60_000);
+        task2.on_budget = Some("interrupt".to_owned());
+        task2.created_at_ms = clock2.load(Ordering::SeqCst);
+        task2.updated_at_ms = clock2.load(Ordering::SeqCst);
+        registry2.save_task(&task2, None).unwrap();
+        clock2.fetch_add(61_000, Ordering::SeqCst);
+        registry2.sweep_task_budgets();
+        let stored2 = registry2.load_task(&task2.task_id).unwrap().unwrap();
+        assert_eq!(stored2.budget_events.len(), 1);
+        assert_eq!(stored2.budget_events[0]["interrupt_state"], "agent_gone");
+        stop2.store(true, Ordering::SeqCst);
+        server2.join().unwrap();
+        let _ = fs::remove_file(path2);
+
+        // 3. agent.get returns {"agent": null} -> agent_gone.
+        let (path3, mut registry3, clock3) = worker_registry("s5-int-agent-gone-null");
+        let socket3 = temp_socket();
+        let _sock_guard3 = crate::test_env::TempUnixSocketGuard::file(&socket3);
+        let requests3 = Arc::new(Mutex::new(Vec::new()));
+        let stop3 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server3 = repeating_spawn_server(
+            UnixListener::bind(&socket3).unwrap(),
+            stop3.clone(),
+            vec![
+                ("agent.prompt", json!({"prompt": {"status": "submitted"}})),
+                ("agent.get", json!({"agent": null})),
+            ],
+            requests3,
+        );
+        Arc::get_mut(&mut registry3.inner).unwrap().client = Some(HerdrClient::new(&socket3));
+        let mut task3 = escalation_task(
+            "s5-int-agent-gone-null-task",
+            "w1:p9",
+            PromptTaskLifecycle::Running,
+            0,
+        );
+        task3.parent_target = Some("w1:p1".to_owned());
+        task3.pane_id = Some("w1:p9".to_owned());
+        task3.turn_seq = Some(3);
+        task3.max_runtime_ms = Some(60_000);
+        task3.on_budget = Some("interrupt".to_owned());
+        task3.created_at_ms = clock3.load(Ordering::SeqCst);
+        task3.updated_at_ms = clock3.load(Ordering::SeqCst);
+        registry3.save_task(&task3, None).unwrap();
+        clock3.fetch_add(61_000, Ordering::SeqCst);
+        registry3.sweep_task_budgets();
+        let stored3 = registry3.load_task(&task3.task_id).unwrap().unwrap();
+        assert_eq!(stored3.budget_events.len(), 1);
+        assert_eq!(stored3.budget_events[0]["interrupt_state"], "agent_gone");
+        stop3.store(true, Ordering::SeqCst);
+        server3.join().unwrap();
+        let _ = fs::remove_file(path3);
+    }
+
     /// user planner | Given invalid budget params | When dispatch parses them |
     /// Then invalid_params before any mutation.
     #[test]
@@ -25773,16 +25948,6 @@ exit 2
         let fresh = lock_split_test_registry(store, None, None);
         fresh.reconcile_active_tasks();
         assert!(fresh.task_activity_index_idle());
-    }
-
-    /// Round-3 Blocker 1 regression: bounded-deadline refusal on Windows
-    /// carries `HerdrSendPhase::BeforeWrite` so `definitely_not_delivered`
-    /// keeps parent notifications retryable (`pending`) instead of poisoning
-    /// them as `uncertain`.
-    #[test]
-    fn windows_deadline_unsupported_error_is_definitely_not_delivered() {
-        let err = HerdrClient::deadline_unsupported_error(Path::new("herdr-pipe"));
-        assert!(definitely_not_delivered(&err));
     }
 
     /// Round-3 Blocker 3 regression: send-phase classification uses the typed

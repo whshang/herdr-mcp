@@ -20,8 +20,8 @@ pub struct HerdrClient {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum HerdrSendPhase {
     /// Failed before any request byte could be written (detached client,
-    /// unsupported bounded deadline, connect failure/timeout, peer check
-    /// failure, request encoding failure, or deadline elapsed before write).
+    /// connect failure/timeout, peer check failure, request encoding failure,
+    /// or deadline elapsed before write).
     BeforeWrite,
     /// Failed once a write syscall started or after bytes may have reached
     /// the peer (write/read error or timeout, EOF, parse error, or daemon
@@ -134,21 +134,17 @@ impl HerdrClient {
         if self.detached {
             return Err(Self::detached_error());
         }
-        #[cfg(unix)]
-        {
-            let max_deadline = Instant::now() + MAX_RPC_TIMEOUT;
-            call_socket(
-                &self.socket_path,
-                deadline.min(max_deadline),
-                method,
-                params,
-            )
-        }
-        #[cfg(windows)]
-        {
-            let _ = (method, params, deadline);
-            Err(Self::deadline_unsupported_error(&self.socket_path))
-        }
+        // Unix bounds connect and every write/read step by `deadline`; Windows
+        // checks `deadline` before connect and before write/read steps, while
+        // unbounded named-pipe connect and blocking I/O remain a pre-existing
+        // limitation of `main`.
+        let max_deadline = Instant::now() + MAX_RPC_TIMEOUT;
+        call_socket(
+            &self.socket_path,
+            deadline.min(max_deadline),
+            method,
+            params,
+        )
     }
 
     /// Invokes a Herdr TUI JSON-RPC method while also reporting the connected
@@ -175,17 +171,6 @@ impl HerdrClient {
         HerdrError::before_write(
             "tui_client_detached",
             "Herdr TUI client is detached on a non-TUI runtime backend; refusing any TUI socket call",
-        )
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn deadline_unsupported_error(socket_path: &Path) -> HerdrError {
-        HerdrError::before_write(
-            "tui_deadline_unsupported",
-            format!(
-                "{}: bounded-deadline TUI local-socket calls are unsupported on Windows (interprocess named-pipe connect and I/O timeouts are unbounded); refusing unbounded call",
-                socket_path.display()
-            ),
         )
     }
 
@@ -218,12 +203,22 @@ impl DeadlineIo for std::os::unix::net::UnixStream {
 
 #[cfg(windows)]
 impl DeadlineIo for interprocess::local_socket::Stream {
-    fn arm_write_timeout(&self, _timeout: Duration) -> std::io::Result<()> {
-        Ok(())
+    fn arm_write_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        use interprocess::local_socket::traits::Stream as _;
+
+        match self.set_send_timeout(Some(timeout.max(Duration::from_micros(1)))) {
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+            other => other,
+        }
     }
 
-    fn arm_read_timeout(&self, _timeout: Duration) -> std::io::Result<()> {
-        Ok(())
+    fn arm_read_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        use interprocess::local_socket::traits::Stream as _;
+
+        match self.set_recv_timeout(Some(timeout.max(Duration::from_micros(1)))) {
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -412,6 +407,10 @@ fn call_socket(
     method: &str,
     params: Value,
 ) -> Result<Value, HerdrError> {
+    // Pre-existing limitation from `main`: `interprocess` named-pipe connect
+    // and blocking I/O do not support OS-level timeouts on Windows. We still
+    // enforce `deadline` before connect, after connect/before write, and
+    // around write/read steps in `call_stream` rather than failing closed.
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
         return Err(timeout_error(
             socket_path,
@@ -960,23 +959,14 @@ mod deadline_tests {
     }
 
     #[test]
-    fn windows_deadline_unsupported_error_reports_before_write() {
-        let err = HerdrClient::deadline_unsupported_error(Path::new("herdr-pipe"));
-        assert_eq!(err.code, "tui_deadline_unsupported");
-        assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn call_with_deadline_refuses_unbounded_windows_pipe_before_write() {
-        let err = HerdrClient::new("herdr-nonexistent-pipe")
-            .call_with_deadline(
-                "agent.prompt",
-                json!({}),
-                Instant::now() + Duration::from_secs(1),
-            )
+    fn call_with_deadline_rejects_expired_deadline_before_connect() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or_else(Instant::now);
+        let err = HerdrClient::new("herdr-nonexistent-socket")
+            .call_with_deadline("agent.prompt", json!({}), expired)
             .unwrap_err();
-        assert_eq!(err.code, "tui_deadline_unsupported");
+        assert_eq!(err.code, "timeout");
         assert_eq!(err.send_phase, HerdrSendPhase::BeforeWrite);
     }
 
