@@ -232,14 +232,15 @@ fn load_read_only_config(paths: &ServicePaths) -> Option<Config> {
         .map(|(config, _)| config)
 }
 
-fn capture_live_preflight_with_health(
+fn capture_live_preflight(
     paths: &ServicePaths,
     launchd: &LaunchdProbeSnapshot,
     config: Option<&Config>,
     tcc_snapshot: &crate::tcc_auth::RuntimeTccAuthSnapshot,
-    health: Option<&Value>,
 ) -> PreflightInventory {
-    let health_ok = health.and_then(|value| value.get("ok").and_then(Value::as_bool)) == Some(true);
+    let health_ok = fetch_health_payload(paths.port)
+        .and_then(|value| value.get("ok").and_then(Value::as_bool))
+        == Some(true);
     let probes = SingleHostLiveProbes {
         mcp_loaded: launchd.mcp_loaded,
         mcp_running: Some(health_ok),
@@ -260,16 +261,6 @@ fn capture_live_preflight_with_health(
         launchd.health_watchdog_loaded,
         now_ms_u64(),
     )
-}
-
-fn capture_live_preflight(
-    paths: &ServicePaths,
-    launchd: &LaunchdProbeSnapshot,
-    config: Option<&Config>,
-    tcc_snapshot: &crate::tcc_auth::RuntimeTccAuthSnapshot,
-) -> PreflightInventory {
-    let health = fetch_health_payload(paths.port);
-    capture_live_preflight_with_health(paths, launchd, config, tcc_snapshot, health.as_ref())
 }
 
 fn run_dry_run() -> Result<ExitCode, String> {
@@ -1231,74 +1222,6 @@ pub(super) struct VerifiedInstalledPayload {
     pub(super) sha256: String,
 }
 
-pub(super) fn resolve_staged_app_version(
-    paths: &ServicePaths,
-    payload_path: &Path,
-    preflight_health: Option<&Value>,
-    caller_version: &str,
-) -> String {
-    let is_self_payload = matches!(
-        (
-            fs::canonicalize(payload_path),
-            fs::canonicalize(&paths.orchestrator_binary),
-        ),
-        (Ok(source), Ok(orchestrator)) if source == orchestrator
-    );
-    if is_self_payload {
-        return caller_version.to_owned();
-    }
-    preflight_health
-        .and_then(version_from_health)
-        .unwrap_or_else(|| caller_version.to_owned())
-}
-
-pub(super) fn commit_migration_generation_transition(
-    config_dir: &Path,
-    previous_generation: &str,
-    target_generation: &str,
-    staged_app: Option<&app_tx::StagedHostAppUpdate>,
-    reused_installed_payload: bool,
-    health: &Value,
-    caller_commit: Option<&str>,
-) -> Result<GenerationTransitionRecord, String> {
-    let mut store = StateStore::open_in_dir(config_dir, "state")?;
-    let installed_ledger_commit = if reused_installed_payload {
-        store
-            .latest_generation_transition()
-            .ok()
-            .flatten()
-            .filter(|t| t.new_generation.as_deref() == Some(previous_generation))
-            .and_then(|t| t.new_source_commit)
-    } else {
-        None
-    };
-    let new_source_commit = match staged_app {
-        Some(app) => source_commit_from_health(health)
-            .or(installed_ledger_commit)
-            .or_else(|| {
-                app.is_self_payload
-                    .then(|| caller_commit.filter(|s| !s.is_empty()).map(str::to_owned))
-                    .flatten()
-            }),
-        None => caller_commit.filter(|s| !s.is_empty()).map(str::to_owned),
-    };
-    let transition = GenerationTransitionRecord {
-        timestamp_ms: now_ms_i64(),
-        previous_generation: Some(previous_generation.to_owned()),
-        new_generation: Some(target_generation.to_owned()),
-        previous_source_commit: None,
-        new_source_commit,
-        trigger: "host_migrate".to_owned(),
-    };
-    store.activate_runtime_generation_with_transition(
-        target_generation,
-        None,
-        transition.timestamp_ms,
-        &transition,
-    )?;
-    Ok(transition)
-}
-
 fn resolve_verified_installed_payload(
     paths: &ServicePaths,
     active: &crate::state_store::RuntimeGenerationRecord,
@@ -1327,6 +1250,14 @@ fn resolve_verified_installed_payload(
         return Err(format!(
             "installed runtime binary {} is not an executable file",
             installed_binary.display()
+        ));
+    }
+    if !app_tx::is_self_payload(paths, &installed_binary) {
+        return Err(format!(
+            "host migrate --execute --app must be run from the active installed herdr-mcp binary (caller {}, expected {}); run `{} host migrate --execute --app`",
+            paths.orchestrator_binary.display(),
+            installed_binary.display(),
+            paths.current_binary.display(),
         ));
     }
     Ok(VerifiedInstalledPayload {
@@ -1470,14 +1401,7 @@ pub(super) fn execute_host_migration(
     launchd.require_all_known()?;
     let config = load_read_only_config(paths);
     let tcc_snapshot = tcc_auth::collect_runtime_tcc_auth(&paths.config_dir, false);
-    let preflight_health = fetch_health_payload(paths.port);
-    let inventory = capture_live_preflight_with_health(
-        paths,
-        &launchd,
-        config.as_ref(),
-        &tcc_snapshot,
-        preflight_health.as_ref(),
-    );
+    let inventory = capture_live_preflight(paths, &launchd, config.as_ref(), &tcc_snapshot);
     if !inventory.preflight_ok {
         return Err(format!(
             "host migration preflight blocked: {}",
@@ -1517,17 +1441,11 @@ pub(super) fn execute_host_migration(
             Some(payload) => (payload.path.as_path(), Some(payload.sha256.as_str())),
             None => (paths.source_binary.as_path(), None),
         };
-        let staged_version = resolve_staged_app_version(
-            paths,
-            payload_path,
-            preflight_health.as_ref(),
-            env!("CARGO_PKG_VERSION"),
-        );
         Some(app_tx::stage_app_bundle_update_with_expected_sha256(
             paths,
             payload_path,
             expected_sha256,
-            &staged_version,
+            env!("CARGO_PKG_VERSION"),
             &app_tx::RealAppTransactionOps,
         )?)
     } else {
@@ -2182,14 +2100,20 @@ pub(super) fn execute_host_migration(
 
         check_injected_failure(inject, FailureCheckpoint::BeforeJournalCommit)?;
 
-        commit_migration_generation_transition(
-            &paths.config_dir,
-            &backup.previous_generation,
+        let mut store = StateStore::open_in_dir(&paths.config_dir, "state")?;
+        let transition = GenerationTransitionRecord {
+            timestamp_ms: now_ms_i64(),
+            previous_generation: Some(backup.previous_generation.clone()),
+            new_generation: Some(target_gen.generation_id.clone()),
+            previous_source_commit: None,
+            new_source_commit: crate::runtime_meta::compiled_source_commit().map(str::to_owned),
+            trigger: "host_migrate".to_owned(),
+        };
+        store.activate_runtime_generation_with_transition(
             &target_gen.generation_id,
-            staged_app.as_ref(),
-            verified_split_payload.is_some(),
-            &health,
-            crate::runtime_meta::compiled_source_commit(),
+            None,
+            transition.timestamp_ms,
+            &transition,
         )?;
         if let Some(state) = app_journal_state.as_mut() {
             state.new_owner_pid = Some(host_pid);

@@ -4244,7 +4244,8 @@ fn fetch_health_payload(port: u16) -> Option<Value> {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
 }
 
-pub(super) fn source_commit_from_health(health: &Value) -> Option<String> {
+fn running_source_commit(port: u16) -> Option<String> {
+    let health = fetch_health_payload(port)?;
     let build = health.get("build")?;
     build
         .get("source_commit")
@@ -4258,28 +4259,6 @@ pub(super) fn source_commit_from_health(health: &Value) -> Option<String> {
                 .filter(|value| !value.is_empty() && *value != "unknown")
                 .map(str::to_owned)
         })
-}
-
-pub(super) fn version_from_health(health: &Value) -> Option<String> {
-    let build = health.get("build");
-    build
-        .and_then(|b| b.get("package_version"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            build
-                .and_then(|b| b.get("server_version"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| health.get("version").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != "unknown")
-        .map(str::to_owned)
-}
-
-fn running_source_commit(port: u16) -> Option<String> {
-    fetch_health_payload(port)
-        .as_ref()
-        .and_then(source_commit_from_health)
 }
 
 fn health_once_for_generation(port: u16, expected_generation: Option<&str>) -> bool {
