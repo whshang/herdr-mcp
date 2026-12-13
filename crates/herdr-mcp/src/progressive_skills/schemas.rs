@@ -216,12 +216,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "method": AGENT_TASK_REPORT_METHOD,
             "source": "herdr_mcp_local",
             "access": "mutation",
-            "description": "Trusted local IPC only; never available to WebChat callers. Matching task_id and dispatch_id are required. worker_done is durable and accepted exactly once; a late report preserves settled lifecycle and never re-notifies the parent. Heartbeats only refresh timestamps of non-terminal tasks. Summary is capped at 2048 UTF-8 bytes after control characters are stripped.",
+            "description": "Trusted local IPC only; never available to WebChat callers. Matching task_id and dispatch_id are required. worker_done is durable and accepted exactly once. Late same-turn worker_done with matching turn_id recovers DeliveryUncertain(\"activity_start_timeout\") to Completed (status_source=\"worker_done\") when boot/history fences hold; post-recovery tasks also require matching turn_id to settle. Omitting turn_id returns worker_done_turn_required; a mismatched turn_id returns task_identity_mismatch. Other settled lifecycles (including boot mismatch, history gap, or other DeliveryUncertain reasons) preserve their settled lifecycle and never re-notify the parent. Heartbeats only refresh timestamps of non-terminal tasks. Summary is capped at 2048 UTF-8 bytes after control characters are stripped.",
             "params": {
                 "properties": {
                     "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "dispatch_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "kind": {"type": "string", "enum": ["heartbeat", "worker_done"]},
+                    "turn_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "summary": {"type": "string", "maxLength": 2048}
                 },
                 "required": ["task_id", "dispatch_id", "kind"],
@@ -1807,5 +1808,19 @@ mod tests {
             assert_eq!(schema["access"], json!("read_only"), "{schema}");
             assert_eq!(schema["source"], json!("herdr_mcp_local"), "{schema}");
         }
+    }
+
+    #[test]
+    fn agent_task_report_schema_advertises_turn_id_and_recovery_contract() {
+        let report = method_schema(AGENT_TASK_REPORT_METHOD);
+        let properties = &report["params"]["properties"];
+        assert_eq!(properties["turn_id"]["type"], json!("string"), "{report}");
+        assert_eq!(properties["turn_id"]["minLength"], json!(1), "{report}");
+        assert_eq!(properties["turn_id"]["maxLength"], json!(128), "{report}");
+        let required = report["params"]["required"].as_array().unwrap();
+        assert!(!required.iter().any(|item| item == "turn_id"), "{report}");
+        let desc = report["description"].as_str().unwrap();
+        assert!(desc.contains("activity_start_timeout"), "{report}");
+        assert!(desc.contains("worker_done_turn_required"), "{report}");
     }
 }
