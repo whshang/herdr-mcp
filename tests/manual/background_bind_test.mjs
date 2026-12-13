@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
+import { mock } from "node:test";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT = path.join(__dirname, "..", "..", "extension");
@@ -49,6 +50,12 @@ function ok(cond, label, detail = "") {
   else { failures++; console.error(`  ❌ ${label} ${detail}`); }
 }
 
+// setImmediate stays native: it is the settling macrotask used while the
+// source-turn retry section drives setTimeout/setInterval/Date through
+// node:test's mock.timers.
+const realSetImmediate = globalThis.setImmediate;
+const RETRY_STEP_MS = 10;
+
 async function waitForTest(predicate, timeoutMs = 5000, pollMs = 20) {
   const deadline = Date.now() + timeoutMs;
   do {
@@ -56,6 +63,37 @@ async function waitForTest(predicate, timeoutMs = 5000, pollMs = 20) {
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   } while (Date.now() < deadline);
   return Boolean(predicate());
+}
+
+// Advance virtual time in small fixed steps. A real setImmediate before and
+// after each tick lets nested timers register in native order and lets
+// setImmediate-delivered responses settle before the next tick, so a 5500ms
+// IPC timeout cannot overtake a delayed response. No jump-to-end.
+async function step(ms, chunkMs = RETRY_STEP_MS) {
+  let remaining = Math.max(0, Number(ms) || 0);
+  while (remaining > 0) {
+    await new Promise((resolve) => realSetImmediate(resolve));
+    const delta = Math.min(chunkMs, remaining);
+    mock.timers.tick(delta);
+    remaining -= delta;
+  }
+  await new Promise((resolve) => realSetImmediate(resolve));
+}
+
+// Step virtual time until the predicate holds. The wall-clock budget only
+// guards against a missing timer; correctness of timing comes from the steps.
+async function advanceUntil(predicate, label, { maxMs = 60000, chunkMs = RETRY_STEP_MS } = {}) {
+  const realStart = realDateNow();
+  let elapsed = 0;
+  while (!predicate()) {
+    if (realDateNow() - realStart > 15000) {
+      throw new Error(`advanceUntil exceeded real-time budget | ${label}`);
+    }
+    if (elapsed >= maxMs) return Boolean(predicate());
+    await step(chunkMs, chunkMs);
+    elapsed += chunkMs;
+  }
+  return true;
 }
 
 // ---- chrome mock ----
@@ -119,6 +157,9 @@ const mockContinuityByConversation = new Map();
 const continuityTurnRequests = [];
 const continuityResolveRequests = [];
 const browserRegistryRequests = [];
+// Virtual instant of each registry request. Kept off the request object because
+// several assertions compare its exact key set.
+const requestVirtualTimes = new WeakMap();
 const mockTaskInboxes = new Map(); // parent_session_ref -> { tasks: [...] }
 const mockTaskAcks = [];
 const mockTaskInboxQueries = []; // { parent_session_ref, workspace_id, include_running }
@@ -520,6 +561,7 @@ globalThis.chrome = {
       }
       if (message.path === "/extension/browser/registry") {
         const body = JSON.parse(message.body || "{}");
+        requestVirtualTimes.set(body, Date.now());
         browserRegistryRequests.push(body);
         if (body.operation === "endpoint.register" && failNextBrowserEndpointRegistration) {
           failNextBrowserEndpointRegistration = false;
@@ -4501,11 +4543,17 @@ console.log("\n[owned child task auto binding]");
   testClockOffsetMs -= 5000;
 }
 console.log("\n[Source-turn observe retry covers the fresh-conversation registration race]");
-{
+// The whole section runs on node:test's mock.timers: setTimeout/setInterval and
+// Date are virtual, setImmediate stays native as the settling macrotask.
+mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_700_000_000_000 });
+try {
+  const retryRounds = Math.max(1, Number(process.env.BIND_RETRY_LOOP || 1) || 1);
+  for (let retryRound = 0; retryRound < retryRounds; retryRound++) {
+  const roundTag = retryRounds > 1 ? `-loop-${retryRound}` : "";
   const observesFor = (conv) => browserRegistryRequests.filter(
     (request) => request.operation === "source_turn.observe" && request.canonical_url === conv,
   );
-  const retryConv = "https://chatgpt.com/c/source-turn-retry-race";
+  const retryConv = `https://chatgpt.com/c/source-turn-retry-race${roundTag}`;
   const startedAt = Date.now() - 10;
   pendingSourceTurnObserveFailures = [
     "browser_source_session_not_found",
@@ -4517,12 +4565,19 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
     userText: "  确认当前用户回合  ",
     startedAt,
   });
-  ok(await waitForTest(() => observesFor(retryConv).length >= 3, 12000),
+  ok(await advanceUntil(() => observesFor(retryConv).length >= 3, "retryConv three attempts"),
     "user retries a fresh-conversation source turn | Given the first source_turn.observe fails with browser_source_session_not_found | When the turn-started handler runs the bounded retry schedule | Then all attempts replay the exact trimmed turn evidence",
     JSON.stringify(observesFor(retryConv)));
   const attempts = observesFor(retryConv);
   ok(attempts.length === 3,
     "the retry schedule makes exactly one initial attempt plus two bounded retries");
+  const attemptTimes = attempts.map((request) => requestVirtualTimes.get(request));
+  const retryBase = attemptTimes[0];
+  ok(attemptTimes.length === 3
+      && Math.abs(attemptTimes[1] - retryBase - 1500) <= RETRY_STEP_MS
+      && Math.abs(attemptTimes[2] - retryBase - 4500) <= RETRY_STEP_MS,
+    "user retries on the bounded 1500/4500ms schedule | Given three failed source_turn.observe attempts | When virtual time advances in small steps | Then the retries land at 1.5s and 4.5s virtual time with no upper-bound slack",
+    JSON.stringify(attemptTimes));
   ok(attempts.every((attempt) => attempt.endpoint_ref === "bep_test"
       && attempt.profile_seed === storage.herdrBrowserProfileSeedV1),
     "user turn is reported from the observing endpoint | Given this browser profile already registered its endpoint | When source_turn.observe is posted | Then every attempt carries the registered endpoint_ref plus the stored profile seed so the Runtime resolves the conversation inside the observing endpoint (#734)",
@@ -4530,12 +4585,12 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
   ok(attempts.every((attempt) => attempt.user_text === "确认当前用户回合"
       && attempt.observed_at === startedAt),
     "every retry replays the same trimmed text and original submit time");
-  await new Promise((resolve) => setTimeout(resolve, 3500));
+  await step(60000);
   ok(observesFor(retryConv).length === 3,
     "the retry stops after the bounded schedule instead of polling",
-    JSON.stringify(observesFor(retryConv)));
+    JSON.stringify({ observes: observesFor(retryConv) }));
 
-  const settledConv = "https://chatgpt.com/c/source-turn-retry-settled";
+  const settledConv = `https://chatgpt.com/c/source-turn-retry-settled${roundTag}`;
   const settledAt = Date.now();
   pendingSourceTurnObserveFailures = ["browser_source_session_not_found"];
   await dispatchMessage({
@@ -4544,16 +4599,17 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
     userText: "第二个回合",
     startedAt: settledAt,
   });
-  ok(await waitForTest(() => observesFor(settledConv).length >= 2, 8000),
+  ok(await advanceUntil(() => observesFor(settledConv).length >= 2, "settledConv two attempts"),
     "user recovers a turn whose session registered late | Given the first observe fails once | When the first retry succeeds | Then the observe stops at two attempts",
     JSON.stringify(observesFor(settledConv)));
+  await step(60000);
   ok(observesFor(settledConv).length === 2
       && observesFor(settledConv).every((attempt) => attempt.observed_at === settledAt),
     "the recovered retry replays the original turn evidence exactly");
 
   // A registration miss followed by a different failure must not issue the
   // third attempt: only the registration code may continue the schedule.
-  const failClosedConv = "https://chatgpt.com/c/source-turn-retry-fail-closed";
+  const failClosedConv = `https://chatgpt.com/c/source-turn-retry-fail-closed${roundTag}`;
   const failClosedAt = Date.now();
   pendingSourceTurnObserveFailures = [
     "browser_source_session_not_found",
@@ -4565,17 +4621,17 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
     userText: "歧义后停止",
     startedAt: failClosedAt,
   });
-  ok(await waitForTest(() => observesFor(failClosedConv).length >= 2, 8000),
+  ok(await advanceUntil(() => observesFor(failClosedConv).length >= 2, "failClosedConv two attempts"),
     "user keeps an ambiguous observe fail-closed | Given the first observe misses registration and the retry reports an ambiguous canonical URL | When the retry schedule inspects the failure code | Then exactly two attempts are made",
     JSON.stringify(observesFor(failClosedConv)));
-  await new Promise((resolve) => setTimeout(resolve, 4000));
+  await step(60000);
   ok(observesFor(failClosedConv).length === 2,
     "a non-registration failure stops the retry schedule instead of issuing the third attempt",
-    JSON.stringify(observesFor(failClosedConv)));
+    JSON.stringify({ observes: observesFor(failClosedConv) }));
 
   // An ambiguous canonical URL is never retried, so the warning is the only
   // record that the turn was dropped. It must carry the typed code alone.
-  const warnedConv = "https://chatgpt.com/c/source-turn-warn-ambiguous";
+  const warnedConv = `https://chatgpt.com/c/source-turn-warn-ambiguous${roundTag}`;
   const warnedUserText = "歧义只告警一次";
   const warnings = [];
   const realWarn = console.warn;
@@ -4588,24 +4644,27 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
       userText: warnedUserText,
       startedAt: Date.now(),
     });
-    ok(await waitForTest(
+    ok(await advanceUntil(
       () => warnings.some((line) => line.includes("browser_canonical_url_ambiguous")),
-      4000,
+      "warnedConv typed warning",
     ),
       "user sees an ambiguous source turn | Given the canonical URL resolves to more than one current session | When source_turn.observe returns browser_canonical_url_ambiguous | Then the service worker warns the typed code once and does not retry",
       JSON.stringify(warnings));
   } finally {
     console.warn = realWarn;
   }
-  await new Promise((resolve) => setTimeout(resolve, 3500));
+  await step(60000);
   ok(observesFor(warnedConv).length === 1,
     "the warned failure is not replayed: an ambiguous source turn makes exactly one observe attempt",
-    JSON.stringify(observesFor(warnedConv)));
+    JSON.stringify({ observes: observesFor(warnedConv) }));
   ok(!warnings.some((line) => line.includes(warnedConv) || line.includes(warnedUserText)),
     "the warn line carries the typed code only, never the conversation URL or the captured user text",
     JSON.stringify(warnings));
 }
-
+if (retryRounds > 1) {
+  console.log(`\n=== BIND RETRY LOOP ${retryRounds}x: ${failures === 0 ? "ALL PASS" : failures + " FAILURES"} ===`);
+  process.exit(failures === 0 ? 0 : 1);
+}
 
 console.log("\n[Source-turn observe keeps the older Runtime working (N-1)]");
 {
@@ -4623,7 +4682,7 @@ console.log("\n[Source-turn observe keeps the older Runtime working (N-1)]");
       userText: `  ${legacyUserText}  `,
       startedAt: legacyStartedAt,
     });
-    ok(await waitForTest(() => observesFor(legacyConv).length >= 2, 8000),
+    ok(await advanceUntil(() => observesFor(legacyConv).length >= 2, "legacyConv two attempts"),
       "user keeps source-turn binding on an older Runtime | Given a Runtime whose registry allow-list predates endpoint scoping and rejects profile_seed/endpoint_ref as browser_registry_params_invalid | When the turn-started observe runs | Then one rejected provenance attempt is followed by one legacy four-field retry",
       JSON.stringify(observesFor(legacyConv)));
   } finally {
@@ -4654,7 +4713,7 @@ console.log("\n[Source-turn observe keeps the older Runtime working (N-1)]");
     userText: "旧 Runtime 第二个回合",
     startedAt: Date.now(),
   });
-  ok(await waitForTest(() => observesFor(laterConv).length >= 1, 8000),
+  ok(await advanceUntil(() => observesFor(laterConv).length >= 1, "laterConv first attempt"),
     "a later turn is reported on the older Runtime",
     JSON.stringify(observesFor(laterConv)));
   const laterAttempts = observesFor(laterConv);
@@ -4696,14 +4755,14 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "  新会话的第一条消息  ",
     startedAt: lateStartedAt,
   }, { tab: { id: lateTabId, url: lateConv } });
-  ok(await waitForTest(() => observesFor(lateConv).length >= 3, 12000),
+  ok(await advanceUntil(() => observesFor(lateConv).length >= 3, "lateConv three attempts"),
     "user's first turn survives a registration that lands after the retry window | Given the initial observe and both bounded retries miss the conversation session | When the bounded schedule is exhausted | Then the exact turn is held in memory instead of dropped",
     JSON.stringify(observesFor(lateConv)));
   const heldAttempts = observesFor(lateConv).length;
-  await sleep(3000);
+  await step(60000);
   ok(observesFor(lateConv).length === heldAttempts,
     "user does not pay for a held turn | Given a held, still-unregistered source turn | When the retry window has passed | Then the service worker issues no further observe and waits for the registration instead of polling",
-    JSON.stringify(observesFor(lateConv)));
+    JSON.stringify({ observes: observesFor(lateConv) }));
 
   const lateRegistered = await registerConversation(lateConv, lateTabId, "chatgpt-late-bind-account");
   ok(lateRegistered?.browser_session_ref === `brs_chatgpt_${lateConvId}`,
@@ -4725,10 +4784,10 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
       ].includes(key)),
     "user never gets a replayed provider action | Given the held turn replay | When the service worker builds the payload | Then it re-reports only the already-observed turn fields and nothing that could reach ChatGPT",
     JSON.stringify(replayedTurn));
-  await sleep(2500);
+  await step(60000);
   ok(observesFor(lateConv).length === heldAttempts + 1,
     "user gets no duplicate source turn | Given the held turn was replayed once | When the next registration poll repeats | Then the hold is already cleared and nothing is replayed again",
-    JSON.stringify(observesFor(lateConv)));
+    JSON.stringify({ observes: observesFor(lateConv) }));
   await registerConversation(lateConv, lateTabId, "chatgpt-late-bind-account");
   ok(observesFor(lateConv).length === heldAttempts + 1,
     "user gets no replay on a later registration of the same conversation",
@@ -4748,14 +4807,15 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "歧义不保留",
     startedAt: Date.now(),
   }, { tab: { id: fencedTabId, url: fencedConv } });
-  ok(await waitForTest(() => observesFor(fencedConv).length >= 2, 8000),
+  ok(await advanceUntil(() => observesFor(fencedConv).length >= 2, "fencedConv two attempts"),
     "user keeps an ambiguous turn fail-closed | Given the first observe misses registration and the retry reports an ambiguous canonical URL | When the retry schedule inspects the failure code | Then the turn is not held",
     JSON.stringify(observesFor(fencedConv)));
-  await sleep(500);
+  await step(60000);
   await registerConversation(fencedConv, fencedTabId, "chatgpt-late-bind-fenced");
+  await step(60000);
   ok(observesFor(fencedConv).length === 2,
     "user gets no replay after a non-registration failure | Given a turn whose observe failed with browser_canonical_url_ambiguous | When the conversation registers later | Then nothing is replayed because only the missing-session code is ever held",
-    JSON.stringify(observesFor(fencedConv)));
+    JSON.stringify({ observes: observesFor(fencedConv) }));
 
   // A held turn expires after the bounded window instead of replaying minutes
   // (or hours) later against a conversation the user has since left.
@@ -4772,20 +4832,18 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "过期的第一回合",
     startedAt: Date.now(),
   }, { tab: { id: expiredTabId, url: expiredConv } });
-  ok(await waitForTest(() => observesFor(expiredConv).length >= 3, 12000),
+  ok(await advanceUntil(() => observesFor(expiredConv).length >= 3, "expiredConv three attempts"),
     "user's held turn is bounded in time | Given a source turn held for a conversation that has not registered yet | When the bounded retry schedule is exhausted | Then the turn is held for the fixed window",
     JSON.stringify(observesFor(expiredConv)));
   const expiredHeldAttempts = observesFor(expiredConv).length;
-  const clockBeforeExpiry = testClockOffsetMs;
-  testClockOffsetMs += 5 * 60 * 1000 + 1000;
-  try {
-    await registerConversation(expiredConv, expiredTabId, "chatgpt-late-bind-expired");
-  } finally {
-    testClockOffsetMs = clockBeforeExpiry;
-  }
+  // The mocked Date drives the hold deadline: jump past the five-minute window
+  // so a shortened TTL would already have dropped the hold before this replay.
+  mock.timers.setTime(Date.now() + 5 * 60 * 1000 + 1000);
+  await registerConversation(expiredConv, expiredTabId, "chatgpt-late-bind-expired");
+  await step(60000);
   ok(observesFor(expiredConv).length === expiredHeldAttempts,
     "user loses no evidence to a stale replay | Given a held turn older than the bounded hold window | When its conversation registers afterwards | Then the expired hold is dropped and nothing is replayed",
-    JSON.stringify(observesFor(expiredConv)));
+    JSON.stringify({ observes: observesFor(expiredConv) }));
 
   // At most one pending turn per tab+conversation: a newer genuine submit
   // replaces the older held evidence instead of growing a queue.
@@ -4803,7 +4861,7 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "第一条",
     startedAt: newestStartedAt,
   }, { tab: { id: newestTabId, url: newestConv } });
-  ok(await waitForTest(() => observesFor(newestConv).length >= 3, 12000),
+  ok(await advanceUntil(() => observesFor(newestConv).length >= 3, "newestConv first turn held"),
     "user's first held turn is replaced by a newer submit at most once",
     JSON.stringify(observesFor(newestConv)));
   pendingSourceTurnObserveFailures = [
@@ -4817,14 +4875,16 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "第二条",
     startedAt: newestStartedAt + 1,
   }, { tab: { id: newestTabId, url: newestConv } });
-  ok(await waitForTest(() => observesFor(newestConv).length >= 6, 12000),
+  ok(await advanceUntil(() => observesFor(newestConv).length >= 6, "newestConv second turn held"),
     "user's newer turn is held too while the conversation stays unregistered",
     JSON.stringify(observesFor(newestConv)));
   const newestHeldAttempts = observesFor(newestConv).length;
+  await step(60000);
   await registerConversation(newestConv, newestTabId, "chatgpt-late-bind-newest");
+  await step(60000);
   ok(observesFor(newestConv).length === newestHeldAttempts + 1,
     "user gets exactly one replay for a conversation with two held turns | Given two held turns for the same tab+conversation | When the session registers | Then only one observe is replayed",
-    JSON.stringify(observesFor(newestConv)));
+    JSON.stringify({ observes: observesFor(newestConv) }));
   ok(observesFor(newestConv).at(-1).user_text === "第二条",
     "user's replay uses the newest held turn | Given the newest submit replaced the older evidence | When the session registers | Then the replay carries the newer text",
     JSON.stringify(observesFor(newestConv).at(-1)));
@@ -4876,10 +4936,11 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
       userText: `  ${legacyReplayUserText}  `,
       startedAt: legacyReplayStartedAt,
     }, { tab: { id: legacyReplayTabId, url: legacyReplayConv } });
-    ok(await waitForTest(() => observesFor(legacyReplayConv).length >= 3, 12000),
+    ok(await advanceUntil(() => observesFor(legacyReplayConv).length >= 3, "legacyReplayConv three attempts"),
       "user's first turn is held on a Runtime without endpoint provenance | Given the registration lags and the Runtime rejects the provenance keys | When the bounded observe attempts miss the session | Then the exact turn is held instead of dropped",
       JSON.stringify(observesFor(legacyReplayConv)));
     const attemptsBeforeReplay = observesFor(legacyReplayConv).length;
+    await step(60000);
     const registered = await dispatchMessage({
       type: "h2w_register",
       site: "chatgpt",
@@ -4890,7 +4951,7 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
     ok(registered?.browser_session_ref === `brs_chatgpt_${legacyReplayConvId}`,
       "user sees the late conversation register",
       JSON.stringify(registered));
-    ok(await waitForTest(() => observesFor(legacyReplayConv).length > attemptsBeforeReplay, 8000),
+    ok(await advanceUntil(() => observesFor(legacyReplayConv).length > attemptsBeforeReplay, "legacyReplayConv replay"),
       "user's held turn is replayed once the session registers",
       JSON.stringify(observesFor(legacyReplayConv)));
     const replayRequests = observesFor(legacyReplayConv).slice(attemptsBeforeReplay);
@@ -4910,7 +4971,10 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
     rejectSourceTurnProvenance = false;
     pendingSourceTurnObserveFailures = [];
   }
-  await sleep(50);
+  await step(60000);
+}
+} finally {
+  mock.timers.reset();
 }
 
 console.log("\n[#834 dispatch-bound conversations journal into the Runtime-owned chain]");
