@@ -82,7 +82,7 @@ Alpha 2 只实现支撑这两个场景的 Work Memory / compact Fleet checkpoint
 - ChatGPT / Grok / Claude 继续保留冻结的 provider/session/result/Continuity 语义，只下沉共享 tab/page lifecycle、observe/act/verify/finalize 基础，不改走 generic Adapter catalog；
 - Alpha 8 Page Assist 吸收到同一 Generic Web kernel；未知用户授权网站先拥有 open/claim/observe/click/fill/expect/screenshot/finalize 最小纵向，额外 typed primitive 由真实 reference Adapter 证明后再加；
 - `BrowserPage` 只是短生命周期、generation-fenced view handle；Browser Registry 继续独占 WebChat durable identity，不新增第二套持久 page catalog；
-- 提供 reviewed builtin + user-local Browser Adapter；Bilibili/X/Doubao 先以 builtin Adapter 验证签名、鉴权和长任务边界，再冻结 local `adapter.json`；
+- 提供 reviewed builtin + user-local Browser Adapter；Doubao 作为第二梯队 AI provider 保留 builtin Adapter（历史非 AI 站点内置读方法已于 #980 B5 退役，统一改用通用 `BrowserPage` 原语）；
 - 本地 Adapter 使用 version/digest、显式 origin/access、声明式 typed Browser operations，不要求 Rust Runtime 内嵌第二套 JavaScript 执行引擎；
 - Adapter authoring 采用 draft -> real try -> atomic activate，失败 trial 不覆盖当前 active Adapter；
 - Adapter 命令通过现有 Progressive SkillService 按需引导 search/describe/run，不把所有站点命令永久塞进 MCP schema，也不建立第二套 Skill registry；
@@ -90,25 +90,25 @@ Alpha 2 只实现支撑这两个场景的 Work Memory / compact Fleet checkpoint
 - Chrome 用户 tab 与 Herdr-created tab 明确区分 ownership；Service Worker restart 后通过 Extension session ownership + Runtime operation evidence 恢复/清理 Herdr-owned resources，finalize 不得误关用户 tab；
 - 正常 Store 扩展在安装/加载时一次申请 required `<all_urls>` host access，Generic Web 后续不再逐站弹出 Herdr 权限请求；每次 BrowserPage 访问前仍检查 Chrome 对目标 origin 的实时权限，用户在 Chrome 里限制站点后继续 fail closed。1.1 核心执行不增加 mandatory `debugger` 权限。
 
-首批真实参考场景：
+当前保留的真实参考场景：
 
-1. **Bilibili transcript**：reviewed builtin Adapter 处理已验证的视频/字幕 identity 与站点签名边界，返回结构化字幕/分段与来源 URL，再交给模型总结；
-2. **X search/read**：reviewed builtin Adapter 使用当前浏览器登录态与已验证的 page-origin request/UI strategy，返回结构化帖子与 canonical URLs，再由模型总结；
-3. **Doubao image generation**：reviewed builtin UI Adapter 只提交一次图片生成 mutation，立即保留稳定 operation/dispatch identity，后续通过 status/reconciliation 等待完成并返回 artifact evidence / deliverable tab；uncertain 时禁止重复提交。
+1. **Doubao image generation**：reviewed builtin UI Adapter 只提交一次图片生成 mutation，立即保留稳定 operation/dispatch identity，后续通过 status/reconciliation 等待完成并返回 artifact evidence / deliverable tab；uncertain 时禁止重复提交。
+
+> 历史非 AI 站点内置读取方法已于 `#980 B5`（2026-12-13）退役，此类站点读取统一通过通用 `BrowserPage` 原语（`herdr_mcp.browser_page.lifecycle` / `herdr_mcp.browser_page.action`）完成。
 
 1.1 的核心阶段顺序：
 
 ```text
 alpha.1  Provider plugin boundary + Browser ownership + Alpha 8 Page Assist absorption
 alpha.2  Generic Web typed BrowserPage + screenshot + optional Jev fast path + real-browser UAT
-alpha.3  Bilibili / X / Doubao reviewed builtin Adapter real-browser UAT
+alpha.3  Doubao（及历史参考站点）reviewed builtin Adapter real-browser UAT
 alpha.4  Project Skill Adapter model (normal project SKILL.md + existing Progressive SkillService)
 beta.1   Adapter draft / try / activate / repair / rollback + authoring Skill
 beta.2   ChatGPT / Grok / Claude convergence on shared Browser Kernel
 rc.1     packaging / permissions / compatibility / rollback / multi-device acceptance
 ```
 
-2026-10-03 当前 1.1 DEV 线已完成 alpha.1、alpha.2 和 alpha.3 的 C1/C2/C3 真实浏览器 UAT，Phase C PASS。C1 Bilibili 与 C2 X 结论保持不变。C3 Doubao image generation 的 `doubao.image.generate` + `doubao.image.status` 复用 exact Page Assist grant、`page_ref`、现有 generic `operations` ledger 和 Web Artifact cache；没有新增表、migration、依赖、CLI 或公共 MCP tool。真实 signed-in UAT 依次修正 composer `More` reveal、exact page focus、same-origin route drift、generated-image detection 和 extension-context artifact capture；这些修复都保持 submit-once/status-only/idempotency 语义不变。最终 durable operation 为 `complete / applied / retry_safe=false`，生成结果被捕获为 `image/png` artifact（`1,300,345` bytes，SHA-256 `375b8e01f045d4b61c3930285c7b5a78d62798977aa522be30b4b39edbbd5c08`），prompt 明文不进入 durable result。此前失败均为 proven `not_applied`，因此同一 idempotency identity 的安全重试没有产生重复生成。最终 owned BrowserPage `finalize` 返回 `tab_cleanup_verified=true`，诊断/reload tabs 和临时文件均清零。`3c6148d7` 上 targeted Doubao、Browser Actuation、extension smoke、全量 `npm test`、fmt 和 1299-test Rust suite 全部通过；air DEV 已同步到该 commit，MacBookPro prod 保持未变。下一步进入 alpha.4 / Phase D 的 Project Skill Adapter model，不再扩 C3 站点能力。
+2026-10-03 当前 1.1 DEV 线已完成 alpha.1、alpha.2 和 alpha.3 的真实浏览器 UAT，Phase C PASS（其中非 AI 站点专用读取方法已于 2026-12-13 `#980 B5` 退役，仅保留 Doubao 与通用 `BrowserPage` 原语）。C3 Doubao image generation 的 `doubao.image.generate` + `doubao.image.status` 复用 exact Page Assist grant、`page_ref`、现有 generic `operations` ledger 和 Web Artifact cache；没有新增表、migration、依赖、CLI 或公共 MCP tool。真实 signed-in UAT 依次修正 composer `More` reveal、exact page focus、same-origin route drift、generated-image detection 和 extension-context artifact capture；这些修复都保持 submit-once/status-only/idempotency 语义不变。最终 durable operation 为 `complete / applied / retry_safe=false`，生成结果被捕获为 `image/png` artifact（`1,300,345` bytes，SHA-256 `375b8e01f045d4b61c3930285c7b5a78d62798977aa522be30b4b39edbbd5c08`），prompt 明文不进入 durable result。此前失败均为 proven `not_applied`，因此同一 idempotency identity 的安全重试没有产生重复生成。最终 owned BrowserPage `finalize` 返回 `tab_cleanup_verified=true`，诊断/reload tabs 和临时文件均清零。`3c6148d7` 上 targeted Doubao、Browser Actuation、extension smoke、全量 `npm test`、fmt 和 1299-test Rust suite 全部通过；air DEV 已同步到该 commit，MacBookPro prod 保持未变。下一步进入 alpha.4 / Phase D 的 Project Skill Adapter model，不再扩 C3 站点能力。
 
 2026-10-10 (DEV): WebChat auto-dispatch Phase 1 (native `@herdr` App selection + automatic settlement) and Phase 2 (fanout of 2 then 3 Herdr-mounted sub-sessions in one work chain, bodies in Work Memory, extension reload mid-dispatch settled without replay) passed on the Air. Open items: late-acceptance reconcile for create `uncertain`, archive rejection reason, worker-tab reload/SPA recovery. See `docs/_wip/v1.1-browser-adapter-platform.md`.
 

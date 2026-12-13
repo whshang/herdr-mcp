@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **不兼容变更 — 退役非 AI 站点私有方法（X 与 Bilibili，保留 Doubao；#980 B5）：**
+  - 按 owner 2026-12-13 决策退役 `herdr_mcp.x.search.posts`、`herdr_mcp.x.thread.read` 与 `herdr_mcp.bilibili.video.transcript`：已从 Rust 运行时（`crates/herdr-mcp/src/mcp.rs`、`progressive_skills.rs`、`progressive_skills/schemas.rs`）、浏览器扩展（`extension/background.js`，扩展版本由 `0.1.257` 升至 `0.1.258`）、Cloudflare Edge（`edge/cloudflare/src/page-scoped-methods.ts`，`PAGE_SCOPED_LOCAL_METHODS` 由 8 项缩减为 5 项）、对应单测与现行文档中移除；`herdr_mcp.doubao.image.generate` 与 `herdr_mcp.doubao.image.status` 作为第二梯队 AI provider 保持不变。
+  - **兼容性与替代方式：** 不再新建站点替代 Skill；读取上述站点请改用通用 `BrowserPage` 原语（`herdr_mcp.browser_page.lifecycle` + `herdr_mcp.browser_page.action`）。旧客户端继续调用已退役方法时，新运行时将 fail-closed 返回 `unknown_local_method`（不会转发至 Herdr socket 或静默成功）；新 Edge 搭配旧运行时因不再转发 `page_assist_grants` 而 fail-closed 返回 `caller_grant_missing`；新扩展收到旧运行时派发时返回 `browser_session_target_unavailable`。Public Edge Contract（epoch 8 / 19 actions）、Workstation Runtime Execution Contract（epoch 6 / 18 tools）及 SQLite `state_schema`（16）不变。本次变更涉及 `edge/cloudflare/src/page-scoped-methods.ts`，合入 `main` 且 CI 通过后将按 `.github/workflows/cloudflare-edge.yml` 触发生产 Edge 部署。
+
 ## v1.5.1 — 2026-12-12
 
 > 完整升级指引与已知问题见 [docs/releases/v1.5.1.md](docs/releases/v1.5.1.md)。本补丁替代 v1.5.0，业务库 schema、更新库 schema 与运行时契约 epoch 不变。

@@ -2156,9 +2156,9 @@ function pageScopedGrantDeps() {
   });
 }
 
-test("user runs an X site command | Given Page Assist grants on two devices | When herdr_mcp.x.search.posts is routed to one device | Then only that device's Page Assist grant is forwarded and no WebChat control grant", async () => {
+test("user runs a page-scoped site command | Given Page Assist grants on two devices | When herdr_mcp.doubao.image.status is routed to one device | Then only that device's Page Assist grant is forwarded and no WebChat control grant", async () => {
   const { PAGE_SCOPED_LOCAL_METHODS } = await import("../dist/page-scoped-methods.js");
-  for (const method of ["herdr_mcp.x.search.posts", "herdr_mcp.bilibili.video.transcript", "herdr_mcp.doubao.image.status"]) {
+  for (const method of ["herdr_mcp.browser_page.lifecycle", "herdr_mcp.browser_page.action", "herdr_mcp.doubao.image.generate", "herdr_mcp.doubao.image.status"]) {
     assert.ok(PAGE_SCOPED_LOCAL_METHODS.includes(method), `${method} is page-scoped`);
   }
   const d = pageScopedGrantDeps();
@@ -2166,13 +2166,11 @@ test("user runs an X site command | Given Page Assist grants on two devices | Wh
     req(1, "tools/call", {
       name: "herdr_call",
       arguments: {
-        method: "herdr_mcp.x.search.posts",
+        method: "herdr_mcp.doubao.image.status",
         device: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
         params: JSON.stringify({
           endpoint_ref: "be_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-          page_ref: `bp_${"a".repeat(64)}`,
-          query: "from:OpenAI",
-          limit: 1,
+          op_id: "op_0000000000000000",
         }),
       },
     }),
@@ -2181,7 +2179,7 @@ test("user runs an X site command | Given Page Assist grants on two devices | Wh
   );
   assert.equal(res.body.result.isError, undefined);
   assert.equal(d.calls.length, 1);
-  assert.equal(d.calls[0].args.method, "herdr_mcp.x.search.posts");
+  assert.equal(d.calls[0].args.method, "herdr_mcp.doubao.image.status");
   assert.deepEqual(d.calls[0].trace?.page_assist_grants, [{
     endpoint_ref: "be_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
   }]);
@@ -2485,7 +2483,7 @@ test("user relies on page-scoped grant forwarding | Given the runtime dispatch t
   const mcp = readFileSync(new URL("mcp.rs", srcDir), "utf8");
   const consumers = [...mcp.matchAll(/method == ([A-Z0-9_]+_METHOD)\s*\{[^}]*?context\.caller_page_assist_grants/g)]
     .map((m) => constants.get(m[1]) ?? m[1]);
-  assert.ok(consumers.length >= 6, `found runtime Page Assist consumers: ${consumers.join(",")}`);
+  assert.ok(consumers.length >= 4, `found runtime Page Assist consumers: ${consumers.join(",")}`);
   for (const method of consumers) {
     assert.ok(PAGE_SCOPED_LOCAL_METHODS.includes(method), `${method} must be in PAGE_SCOPED_LOCAL_METHODS`);
   }
@@ -2540,7 +2538,7 @@ function pageScopedMethodParams() {
 
 test("user calls every page-scoped method | Given Page Assist grants on two enrolled devices | When the call is routed to one device | Then only that device's grant is forwarded and the other device's endpoint never is", async () => {
   const { PAGE_SCOPED_LOCAL_METHODS } = await import("../dist/page-scoped-methods.js");
-  assert.ok(PAGE_SCOPED_LOCAL_METHODS.length >= 8, "the page-scoped forwarding list is covered in full");
+  assert.ok(PAGE_SCOPED_LOCAL_METHODS.length >= 5, "the page-scoped forwarding list is covered in full");
 
   for (const method of PAGE_SCOPED_LOCAL_METHODS) {
     for (const [device, granted, other] of [
