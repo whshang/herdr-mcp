@@ -278,7 +278,11 @@ jobs:
           STOCK_SOURCE_SHA256 = {
               "aarch64-apple-darwin": "da3fb5017a0fd69b83838b36bc0a784add7932d1445d2d924f98c217132a198c",
           }
+          LEGACY_BRIDGE_VERSION_RE = r"1\.[56]\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+          is_legacy_bridge_version = bool(re.fullmatch(LEGACY_BRIDGE_VERSION_RE, source_version))
           if legacy_pairs is not None:
+              if not is_legacy_bridge_version:
+                  raise SystemExit(f"legacy_compatible_pairs is forbidden for non-bridge version: {source_version}")
               if not isinstance(legacy_pairs, list) or len(legacy_pairs) == 0:
                   raise SystemExit("legacy_compatible_pairs must be a non-empty list when present")
               if manifest.get("state_schema_migration") is not None:
@@ -329,9 +333,9 @@ jobs:
                       raise SystemExit(f"legacy qualification source_sha256 mismatch: {qual_name}")
                   if qual_obj.get("target_sha256") != pair["target_sha256"] or qual_obj.get("platform") != platform:
                       raise SystemExit(f"legacy qualification binding mismatch: {qual_name}")
-          if re.fullmatch(r"1\.5\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", source_version) and manifest.get("state_schema_migration") is None:
+          if is_legacy_bridge_version and manifest.get("state_schema_migration") is None:
               if "aarch64-apple-darwin" not in seen_legacy_platforms:
-                  raise SystemExit("1.5.x release manifest must declare aarch64-apple-darwin legacy_compatible_pairs")
+                  raise SystemExit("1.5.x/1.6.x release manifest must declare aarch64-apple-darwin legacy_compatible_pairs")
           actual = {p.name for p in root.iterdir() if p.is_file()}
           if actual != expected:
               missing = sorted(expected - actual)
@@ -351,7 +355,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$SOURCE_VERSION" =~ ^1\.5\.[0-9]+([+-].*)?$ ]] || jq -e '.state_schema_migration != null' release-assets/runtime-manifest.json >/dev/null 2>&1; then
+          LEGACY_BRIDGE_VERSION_RE='^1\.[56]\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$SOURCE_VERSION" =~ $LEGACY_BRIDGE_VERSION_RE ]] || jq -e '.state_schema_migration != null' release-assets/runtime-manifest.json >/dev/null 2>&1; then
             exit 0
           fi
           regen_root="$RUNNER_TEMP/legacy-qual-src-${SOURCE_DIGEST}"

@@ -724,7 +724,9 @@ pub(crate) fn attach_tcc_update_pause_to_status(
             }
             let runtime_in_progress =
                 object.get("runtime_outcome").and_then(Value::as_str) == Some("in_progress");
-            if !runtime_in_progress {
+            let stepping_stone_required = object.get("next_action").and_then(Value::as_str)
+                == Some(crate::updater::STOCK_1_4_1_STEPPING_STONE_NEXT_ACTION);
+            if !runtime_in_progress && !stepping_stone_required {
                 object.insert(
                     "next_action".to_owned(),
                     json!(record.one_command_guidance.clone()),
