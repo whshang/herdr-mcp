@@ -379,9 +379,15 @@ fn remove_windows_cmd_if_owned(home: &Path, current_binary: &Path) -> Result<boo
     let hm_payload = cmd_payload(&target, true);
 
     let mut removed_any = false;
-    for (entry, payload) in [(&path, &public_payload), (&hm_path, &hm_payload)] {
+    // An hm.cmd written before the dispatch marker carried the public payload;
+    // uninstall still owns it so an old install leaves no stray `hm`.
+    let owned_payloads: [(&PathBuf, &[&String]); 2] = [
+        (&path, &[&public_payload]),
+        (&hm_path, &[&hm_payload, &public_payload]),
+    ];
+    for (entry, payloads) in owned_payloads {
         let owned = match fs::read_to_string(entry) {
-            Ok(existing) => existing == *payload,
+            Ok(existing) => payloads.iter().any(|payload| existing == **payload),
             Err(_) => false,
         };
         if owned {
