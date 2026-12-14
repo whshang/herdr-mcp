@@ -532,6 +532,17 @@ globalThis.chrome = {
           });
           return;
         }
+        if (body.operation === "resource.observe" && body.kind === "account"
+            && body.native_identity === "acct-iso-B-fail") {
+          callback({
+            ok: true,
+            transport: "ipc",
+            status: 503,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ok: false, code: "registry_test_unavailable" }),
+          });
+          return;
+        }
         if (body.operation === "source_turn.observe" && pendingSourceTurnObserveFailures.length > 0) {
           const code = pendingSourceTurnObserveFailures.shift();
           callback({
@@ -998,7 +1009,7 @@ function installContentScript(
           && (!tab.contentRegistered || msg.refreshObservation === true);
         if (needsRegistration) {
           tab.contentRegistered = true;
-          void onMsg(
+          onMsg(
             {
               type: "h2w_register",
               convKey,
@@ -1011,8 +1022,17 @@ function installContentScript(
               browserSessionReservationRef: null,
             },
             { tab: { id: tabId, url } },
-            () => {},
+            () => {
+              sendResponse({
+                convKey,
+                url,
+                site,
+                browserProjectId,
+                browserCurrentProjectName: browserProjectName,
+              });
+            },
           );
+          return;
         }
         sendResponse({
           convKey,
@@ -5297,7 +5317,16 @@ console.log("\n[PR2 WebChat registration ownership, binding writes, and document
     JSON.stringify({ root: storage.herdrWakeBindings[`${rootIsoKey}::wRootIso`], migrated: storage.herdrWakeBindings[`${rootTargetConv}::wRootIso`] }));
 
   // Clean up and verify same-account A root migration works.
-  await dispatchMessage({ type: "h2w_unbind", convKey: rootIsoKey, workspace_id: "wRootIso" }, { tab: { id: rootTabB } });
+  const deniedRootUnbindB = await dispatchMessage(
+    { type: "h2w_unbind", convKey: rootIsoKey, workspace_id: "wRootIso" },
+    { tab: { id: rootTabB } },
+  );
+  ok(
+    deniedRootUnbindB?.ok === false,
+    "account-B actor must not unbind account-A root binding",
+    JSON.stringify(deniedRootUnbindB),
+  );
+  delete storage.herdrWakeBindings[`${rootIsoKey}::wRootIso`];
   installContentScript(rootTabA, `${rootIsoKey}/`, rootIsoKey, "chatgpt", null, null, "acct-iso-A");
   tabs.get(rootTabA).contentRegistered = true;
   await dispatchMessage({
@@ -5384,13 +5413,70 @@ console.log("\n[PR2 WebChat registration ownership, binding writes, and document
   for (const fn of listeners.onTabRemoved) fn(projTabA2, { windowId: 1, isWindowClosing: false });
   ok(tabs.has(projTabA1) || !tabs.has(999999), "onTabRemoved ran cleanly");
 
+  // 6) Note 2 E2E: sidebar h2w_state and h2w_unbind isolate account A's Project binding from account B's tab.
+  mockStateWorkspaces = [];
+  const stateFromB = await dispatchMessage({ type: "h2w_state", tabId: projTabB }, { url: "chrome-extension://test/control-center.html" });
+  ok(stateFromB?.binding == null && Array.isArray(stateFromB?.sessionBindings) && stateFromB.sessionBindings.length === 0,
+    "PR2 Note 2: h2w_state on account B's Project tab does not expose account A's binding",
+    JSON.stringify({ binding: stateFromB?.binding, sessionBindings: stateFromB?.sessionBindings }));
+  const unbindFromB = await dispatchMessage({
+    type: "h2w_unbind",
+    tabId: projTabB,
+    binding_key: isoProjectKey,
+    workspace_id: "wProjIso",
+  }, { url: "chrome-extension://test/control-center.html" });
+  ok(unbindFromB?.ok === false && Boolean(storage.herdrWakeBindings[projStoreKey]),
+    "PR2 Note 2: h2w_unbind on account B's Project tab cannot delete account A's binding",
+    JSON.stringify(unbindFromB));
+
+  // 7) Blocker 1 E2E: same-document switch from A to B with failed observation clears stale bra_A so h2w_bind does not inherit A's continuity_id.
+  const sameDocTab = 750;
+  const sameDocConvA = "https://chatgpt.com/c/pr2-samedoc-a";
+  const sameDocConvB = "https://chatgpt.com/c/pr2-samedoc-b";
+  installContentScript(sameDocTab, sameDocConvA, sameDocConvA, "chatgpt", null, null, "acct-iso-A");
+  tabs.get(sameDocTab).active = true;
+  tabs.get(sameDocTab).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: sameDocConvA,
+    url: sameDocConvA,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-samedoc-750",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: sameDocTab, url: sameDocConvA }, frameId: 0, documentId: "doc-samedoc-750", documentLifecycle: "active" });
+  // Simulate B switching on the same document with failing registry observation.
+  installContentScript(sameDocTab, sameDocConvB, sameDocConvB, "chatgpt", null, null, "acct-iso-B-fail");
+  tabs.get(sameDocTab).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: sameDocConvB,
+    url: sameDocConvB,
+    accountNativeIdentity: "acct-iso-B-fail",
+    registrationInstanceId: "inst-samedoc-750",
+    documentGeneration: 1,
+    registrationAttempt: 2,
+  }, { tab: { id: sameDocTab, url: sameDocConvB }, frameId: 0, documentId: "doc-samedoc-750", documentLifecycle: "active" });
+  // Verify B cannot bind with stale bra_A.
+  const bindAfterSwitch = await dispatchMessage({
+    type: "h2w_bind",
+    tabId: sameDocTab,
+    workspace_id: "wSameDocB",
+    workspace_label: "samedoc-b (wSameDocB)",
+  }, { tab: { id: sameDocTab, url: sameDocConvB } });
+  ok(bindAfterSwitch?.ok === true && storage.herdrWakeBindings[`${sameDocConvB}::wSameDocB`]?.browser_account_ref == null,
+    "PR2 Blocker 1 E2E: same-doc switch with failed B observation clears stale bra_A before h2w_bind",
+    JSON.stringify(storage.herdrWakeBindings[`${sameDocConvB}::wSameDocB`]));
+
   // Clean up PR2 test state.
   for (const [k, b] of Object.entries(storage.herdrWakeBindings)) {
-    if (["wIsoA", "wIsoB", "wIsoAnon", "wProjIso", "wRootIso", "wRootIsoA", "wWatchIso"].includes(b?.workspace_id)) {
+    if (["wIsoA", "wIsoB", "wIsoAnon", "wProjIso", "wRootIso", "wRootIsoA", "wWatchIso", "wSameDocB"].includes(b?.workspace_id)) {
       delete storage.herdrWakeBindings[k];
     }
   }
-  for (const id of [isoTabA, isoTabB, isoTabAnon, projTabA1, projTabA2, projTabB, rootTabB, rootTabA, watchTab]) {
+  for (const id of [isoTabA, isoTabB, isoTabAnon, projTabA1, projTabA2, projTabB, rootTabB, rootTabA, watchTab, sameDocTab]) {
     tabs.delete(id);
   }
   mockTaskInboxes.clear();

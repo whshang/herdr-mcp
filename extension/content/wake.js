@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.258";
+const H2W_CONTENT_VERSION = "0.1.259";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -4205,6 +4205,9 @@ function normalizeHerdrMentionAlias(value) {
   let registeredAccountNativeIdentity = null;
   let registeredAttempt = 0;
   let lastCommittedConvKey = null;
+  let lastPublishedAccountNativeIdentity = null;
+  let lastPublishedAttempt = 0;
+  let bfcacheLifecycleListenersInstalled = false;
 
   function invalidateLocalRegistration({ clearConvKey = true } = {}) {
     if (clearConvKey) registeredConvKey = null;
@@ -4303,6 +4306,10 @@ function normalizeHerdrMentionAlias(value) {
   // same clear h2w_register performs when no authenticated identity is present).
   // Fire-and-forget: a refused registration never blocks on this.
   function clearBrowserRegistrationScope(attempt = browserRegistrationAttempt, { staleOnly = false } = {}) {
+    if (typeof attempt === "number" && attempt >= lastPublishedAttempt) {
+      lastPublishedAccountNativeIdentity = null;
+      lastPublishedAttempt = 0;
+    }
     void sendBg({
       type: "h2w_clear_scope",
       registrationInstanceId,
@@ -4312,21 +4319,29 @@ function normalizeHerdrMentionAlias(value) {
     });
   }
 
-  function resetRegistrationOnAccountSwitch(accountNativeIdentity) {
-    const priorAttempt = registeredAttempt;
+  function resetRegistrationOnAccountSwitch(accountNativeIdentity, registrationAttempt = browserRegistrationAttempt) {
+    if (typeof registrationAttempt === "number" && registrationAttempt < browserRegistrationAttempt) {
+      return;
+    }
+    const priorAccount = registeredAccountNativeIdentity || lastPublishedAccountNativeIdentity;
+    const priorAttempt = registeredAttempt || lastPublishedAttempt;
     const accountChanged = Boolean(
-      registeredAccountNativeIdentity && accountNativeIdentity !== registeredAccountNativeIdentity,
+      priorAccount && accountNativeIdentity !== priorAccount,
     );
     const identityLost = Boolean(
-      !accountNativeIdentity && (registeredBrowserSessionRef || registeredBrowserGeneration),
+      !accountNativeIdentity && (registeredBrowserSessionRef || registeredBrowserGeneration || priorAccount),
     );
     if (!accountChanged && !identityLost) return;
     invalidateLocalRegistration({ clearConvKey: true });
+    lastPublishedAccountNativeIdentity = null;
+    lastPublishedAttempt = 0;
     if (!(ADAPTER.name === "chatgpt" && !accountNativeIdentity)) {
       // Immediately revoke the prior account's cached scope without waiting
       // for the pre-publish fence; stamp the prior attempt so a newer
       // in-flight registration on the same tab cannot be cleared out of order.
-      clearBrowserRegistrationScope(priorAttempt || Math.max(0, browserRegistrationAttempt - 1));
+      clearBrowserRegistrationScope(
+        priorAttempt || (typeof registrationAttempt === "number" ? Math.max(0, registrationAttempt - 1) : 0),
+      );
     }
   }
 
@@ -4355,11 +4370,14 @@ function normalizeHerdrMentionAlias(value) {
     lastBrowserContactProof = accountObservation?.emailProof || "not_observed";
     lastBrowserBearerRelation = accountObservation?.bearerRelation || "not_observed";
     lastBrowserIdentityShape = accountObservation?.idShape || lastBrowserIdentityShape;
-    resetRegistrationOnAccountSwitch(accountNativeIdentity);
+    resetRegistrationOnAccountSwitch(accountNativeIdentity, registrationAttempt);
     // Never attempt to associate a ChatGPT route when no authenticated
     // identity is available. A fresh tab can have conflicting login endpoints
     // during an account switch; report only a bounded diagnostic state.
     if (ADAPTER.name === "chatgpt" && !accountNativeIdentity) {
+      if (registrationAttempt < browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
+        return null;
+      }
       invalidateLocalRegistration({ clearConvKey: true });
       clearBrowserRegistrationScope(registrationAttempt);
       return null;
@@ -4401,7 +4419,14 @@ function normalizeHerdrMentionAlias(value) {
     // Verify this exact conversation is readable in the current signed-in
     // provider session before publishing any account/session association.
     if (ADAPTER.name === "chatgpt" && chatGptConversationId()) {
+      const isProofAttemptStale = () => (
+        (typeof registrationAttempt === "number"
+          && typeof browserRegistrationAttempt === "number"
+          && (registrationAttempt < browserRegistrationAttempt || registrationAttempt > browserRegistrationAttempt))
+        || (typeof ADAPTER.getConversationKey === "function" && ADAPTER.getConversationKey() !== convKey)
+      );
       const proof = await fetchChatGptConversationSnapshot().catch(() => ({ ok: false }));
+      if (isProofAttemptStale()) return null;
       // #623: an archived conversation exposes no user turn any more, so a
       // `userMessageId`-only proof rejects it and the session can never be
       // registered again. Accept a provider readback that proves the same
@@ -4412,10 +4437,12 @@ function normalizeHerdrMentionAlias(value) {
           conversationId: chatGptConversationId(),
           timeoutMs: 4000,
         }).catch(() => ({ ok: false }));
+        if (isProofAttemptStale()) return null;
         proofArchived = archivedProof?.ok === true && archivedProof?.body?.is_archived === true;
       }
       if ((!proof?.ok || typeof proof.userMessageId !== "string" || !proof.userMessageId.trim())
           && !proofArchived) {
+        if (isProofAttemptStale()) return null;
         lastBrowserRegistrationStatus = "provider_readback_unavailable";
         if (registeredConvKey === convKey) {
           registeredConvKey = null;
@@ -4425,7 +4452,8 @@ function normalizeHerdrMentionAlias(value) {
           registeredConversationBound = false;
           if (typeof registeredAccountNativeIdentity !== "undefined") registeredAccountNativeIdentity = null;
         }
-        clearBrowserRegistrationScope();
+        if (typeof registrationAttempt === "number") clearBrowserRegistrationScope(registrationAttempt);
+        else clearBrowserRegistrationScope();
         return null;
       }
     }
@@ -4500,6 +4528,8 @@ function normalizeHerdrMentionAlias(value) {
       lastCommittedConvKey = convKey;
       registeredAccountNativeIdentity = accountNativeIdentity || null;
       registeredAttempt = registrationAttempt;
+      lastPublishedAccountNativeIdentity = accountNativeIdentity || null;
+      lastPublishedAttempt = registrationAttempt;
       registeredBrowserSessionRef = typeof response?.browser_session_ref === "string"
         && response.browser_session_ref
         ? response.browser_session_ref
@@ -4607,6 +4637,35 @@ function normalizeHerdrMentionAlias(value) {
     return entry.promise;
   }
 
+  function installBfcacheLifecycleListeners() {
+    if (bfcacheLifecycleListenersInstalled) return;
+    try {
+      window.addEventListener("pageshow", (event) => {
+        if (!event?.persisted) return;
+        if (typeof registrationDocumentGeneration === "number") registrationDocumentGeneration += 1;
+        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
+        try {
+          if (typeof chrome !== "undefined" && chrome?.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({
+              type: "h2w_hello",
+              version: typeof H2W_CONTENT_VERSION === "string" ? H2W_CONTENT_VERSION : "",
+              registrationInstanceId: typeof registrationInstanceId === "string" ? registrationInstanceId : undefined,
+              documentGeneration: typeof registrationDocumentGeneration === "number" ? registrationDocumentGeneration : undefined,
+              restoredFromBfcache: true,
+            });
+          }
+        } catch (_) {}
+        void registerCurrentConversation("pageshow-bfcache");
+      });
+      window.addEventListener("pagehide", () => {
+        if (typeof browserRegistrationAttempt === "number") browserRegistrationAttempt += 1;
+        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
+        if (typeof clearBrowserRegistrationScope === "function") clearBrowserRegistrationScope(browserRegistrationAttempt);
+      });
+      bfcacheLifecycleListenersInstalled = true;
+    } catch (_) {}
+  }
+
   function startConversationRouteWatch() {
     let hiddenRouteRegistrationInFlight = false;
     let visibleRouteRegistrationKey = null;
@@ -4655,28 +4714,7 @@ function normalizeHerdrMentionAlias(value) {
     try {
       window.addEventListener("popstate", () => { void registerCurrentConversation("popstate"); });
       window.addEventListener("hashchange", () => { void registerCurrentConversation("hashchange"); });
-      window.addEventListener("pageshow", (event) => {
-        if (!event?.persisted) return;
-        if (typeof registrationDocumentGeneration === "number") registrationDocumentGeneration += 1;
-        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
-        try {
-          if (typeof chrome !== "undefined" && chrome?.runtime?.sendMessage) {
-            chrome.runtime.sendMessage({
-              type: "h2w_hello",
-              version: typeof H2W_CONTENT_VERSION === "string" ? H2W_CONTENT_VERSION : "",
-              registrationInstanceId: typeof registrationInstanceId === "string" ? registrationInstanceId : undefined,
-              documentGeneration: typeof registrationDocumentGeneration === "number" ? registrationDocumentGeneration : undefined,
-              restoredFromBfcache: true,
-            });
-          }
-        } catch (_) {}
-        void registerCurrentConversation("pageshow-bfcache");
-      });
-      window.addEventListener("pagehide", () => {
-        if (typeof browserRegistrationAttempt === "number") browserRegistrationAttempt += 1;
-        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
-        if (typeof clearBrowserRegistrationScope === "function") clearBrowserRegistrationScope(browserRegistrationAttempt);
-      });
+      installBfcacheLifecycleListeners();
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) return;
         void registerCurrentConversation("visible");
@@ -6589,6 +6627,7 @@ function normalizeHerdrMentionAlias(value) {
         documentGeneration: registrationDocumentGeneration,
       });
     } catch (e) {}
+    installBfcacheLifecycleListeners();
     await refreshAutomationState();
     await registerCurrentConversation("startup");
     await reconcileConversationHealthAfterLoad();

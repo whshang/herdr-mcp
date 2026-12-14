@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.258";
+const H2W_SCRIPT_VERSION = "0.1.259";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -1115,6 +1115,13 @@ async function conversationInfoForTab(tabId, { refreshObservation = false } = {}
   try {
     const live = await chrome.tabs.sendMessage(tabId, handshake);
     if (live?.convKey) {
+      if (typeof isRefusalRegistrationStatus === "function"
+          && isRefusalRegistrationStatus(live.registrationStatus)) {
+        if (typeof markTabIdentityStatus === "function") markTabIdentityStatus(tabId, "missing");
+        if (!live.browserSessionRef && typeof clearTabRegistrationScopeAndTargets === "function") {
+          clearTabRegistrationScopeAndTargets(tabId);
+        }
+      }
       const parsed = browserConversationInfoFromSupportedUrl(live.url || live.convKey);
       const info = parsed ? { ...live, ...parsed, convKey: parsed.convKey } : live;
       return enrichConversationInfoWithBrowserScope(tabId, info);
@@ -1782,6 +1789,10 @@ async function migrateZaiRootConversationState(bindings, targetConvKey, targetUr
   if (!rootBindings.length) return { migrated: false, bindings };
 
   const observedAccountRef = browserTabScopes.get(tabId)?.accountRef || null;
+  const tabIdentityState = typeof getTabIdentityStatus === "function"
+    ? getTabIdentityStatus(tabId)
+    : (observedAccountRef ? "verified" : "unobserved");
+  const confirmedMissing = tabIdentityState === "missing" || tabIdentityState === "switching";
   const now = Date.now();
   let migratedAny = false;
   let revokedAny = false;
@@ -1789,8 +1800,11 @@ async function migrateZaiRootConversationState(bindings, targetConvKey, targetUr
     const ws = entry.workspace_id || normalizeWorkspaceId(entry);
     if (!ws) continue;
     const oldKey = entry.storeKey || bindingStoreKey(rootKey, ws);
-    if (!evaluateBindingAccountOwnership(entry, observedAccountRef).allowed) {
-      if (bindings[oldKey] && Number(bindings[oldKey].tabId || 0) === Number(tabId)) {
+    const ownership = evaluateBindingAccountOwnership(entry, observedAccountRef, { confirmedMissing });
+    if (!ownership.allowed) {
+      if (ownership.confirmedConflict
+          && bindings[oldKey]
+          && Number(bindings[oldKey].tabId || 0) === Number(tabId)) {
         bindings[oldKey].tabId = null;
         bindings[oldKey].tabUrl = null;
         bindings[oldKey].execution_state = null;
@@ -1845,6 +1859,10 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
   if (!rootBindings.length) return { migrated: false, bindings };
 
   const observedAccountRef = browserTabScopes.get(tabId)?.accountRef || null;
+  const tabIdentityState = typeof getTabIdentityStatus === "function"
+    ? getTabIdentityStatus(tabId)
+    : (observedAccountRef ? "verified" : "unobserved");
+  const confirmedMissing = tabIdentityState === "missing" || tabIdentityState === "switching";
   const targetBindingKey = bindingKeyForConversationInfo(target, targetConvKey);
   const now = Date.now();
   let migratedAny = false;
@@ -1853,8 +1871,11 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
     const ws = entry.workspace_id || normalizeWorkspaceId(entry);
     if (!ws) continue;
     const oldKey = entry.storeKey || bindingStoreKey(rootKey, ws);
-    if (!evaluateBindingAccountOwnership(entry, observedAccountRef).allowed) {
-      if (bindings[oldKey] && Number(bindings[oldKey].tabId || 0) === Number(tabId)) {
+    const ownership = evaluateBindingAccountOwnership(entry, observedAccountRef, { confirmedMissing });
+    if (!ownership.allowed) {
+      if (ownership.confirmedConflict
+          && bindings[oldKey]
+          && Number(bindings[oldKey].tabId || 0) === Number(tabId)) {
         bindings[oldKey].tabId = null;
         bindings[oldKey].tabUrl = null;
         bindings[oldKey].execution_state = null;
@@ -1865,7 +1886,7 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
     const nextKey = bindingStoreKey(targetBindingKey, ws);
     const existing = bindings[nextKey];
     if (existing) {
-      const existingCompat = evaluateBindingAccountOwnership(existing, observedAccountRef).allowed
+      const existingCompat = evaluateBindingAccountOwnership(existing, observedAccountRef, { confirmedMissing }).allowed
         && (!bindingOwningAccountRef(entry)
           || !bindingOwningAccountRef(existing)
           || bindingOwningAccountRef(entry) === bindingOwningAccountRef(existing));
@@ -1925,6 +1946,12 @@ async function adoptProjectConversationTarget(
   const effectiveAccountRef = accountRef !== undefined
     ? (String(accountRef || "").trim() || null)
     : (browserTabScopes.get(tabId)?.accountRef || null);
+  const tabIdentityState = accountRef !== undefined
+    ? (effectiveAccountRef ? "verified" : "missing")
+    : (typeof getTabIdentityStatus === "function"
+      ? getTabIdentityStatus(tabId)
+      : (effectiveAccountRef ? "verified" : "unobserved"));
+  const confirmedMissing = tabIdentityState === "missing" || tabIdentityState === "switching";
   const epochBefore = registrationClaim ? null : currentTabRegistrationEpoch(tabId);
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch (_) {}
@@ -1935,14 +1962,15 @@ async function adoptProjectConversationTarget(
   }
 
   let changed = false;
-  const eligible = [];
+  const eligibleStoreKeys = [];
   for (const entry of session || []) {
     if (!isProjectScopedBinding(entry)) continue;
     const storeKey = entry.storeKey || bindingStoreKey(entry.convKey, entry.workspace_id || normalizeWorkspaceId(entry));
     const current = bindings[storeKey];
     if (!current) continue;
-    if (!evaluateBindingAccountOwnership(current, effectiveAccountRef).allowed) {
-      if (Number(current.tabId || 0) === Number(tabId)) {
+    const ownership = evaluateBindingAccountOwnership(current, effectiveAccountRef, { confirmedMissing });
+    if (!ownership.allowed) {
+      if (ownership.confirmedConflict && Number(current.tabId || 0) === Number(tabId)) {
         current.tabId = null;
         current.tabUrl = null;
         current.execution_state = null;
@@ -1959,10 +1987,10 @@ async function adoptProjectConversationTarget(
       || tab?.active === true
       || !current.active_conv_key
       || Number(current.tabId || 0) === Number(tabId);
-    if (shouldAdopt) eligible.push(current);
+    if (shouldAdopt) eligibleStoreKeys.push(storeKey);
   }
 
-  const executionState = eligible.length ? await protectBoundTab(tabId) : null;
+  const executionState = eligibleStoreKeys.length ? await protectBoundTab(tabId) : null;
   if (registrationClaim) {
     if (!isTabRegistrationClaimCurrent(registrationClaim)) return false;
   } else if (!isTabRegistrationEpochCurrent(tabId, epochBefore)) {
@@ -1972,18 +2000,36 @@ async function adoptProjectConversationTarget(
     return false;
   }
 
+  let targetBindings = bindings;
+  if (!registrationClaim && eligibleStoreKeys.length && typeof loadBindings === "function") {
+    const freshBindings = await loadBindings();
+    if (!isTabRegistrationEpochCurrent(tabId, epochBefore)) return false;
+    if (accountRef === undefined && (browserTabScopes.get(tabId)?.accountRef || null) !== effectiveAccountRef) {
+      return false;
+    }
+    if (freshBindings && typeof freshBindings === "object") {
+      targetBindings = freshBindings;
+    }
+  }
+
   const now = Date.now();
-  for (const current of eligible) {
-    if (!evaluateBindingAccountOwnership(current, effectiveAccountRef).allowed) continue;
+  let updatedAny = false;
+  for (const storeKey of eligibleStoreKeys) {
+    const current = targetBindings[storeKey];
+    if (!current) continue;
+    if (!evaluateBindingAccountOwnership(current, effectiveAccountRef, { confirmedMissing }).allowed) continue;
     current.active_conv_key = info.convKey;
     current.tabId = tabId;
     current.tabUrl = tabUrl || info.url || null;
     current.last_seen_at = now;
     current.execution_state = executionState;
     changed = true;
+    updatedAny = true;
   }
-  if (changed) await saveBindings(bindings);
-  return changed;
+  if (changed && (updatedAny || targetBindings === bindings)) {
+    await saveBindings(targetBindings);
+  }
+  return updatedAny;
 }
 
 let latestActivatedProjectSeq = 0;
@@ -1991,7 +2037,7 @@ try {
   chrome.tabs.onActivated?.addListener(({ tabId }) => {
     const activationSeq = ++latestActivatedProjectSeq;
     void (async () => {
-      const info = await conversationInfoForTab(tabId);
+      const info = await conversationInfoForTab(tabId, { refreshObservation: !browserTabScopes.has(tabId) });
       if (activationSeq !== latestActivatedProjectSeq) return;
       if (!info?.project_id || !info?.conversation_id) return;
       const bindings = await loadBindings();
@@ -2570,6 +2616,7 @@ function browserProviderCapabilities(provider) {
 
 // ---- WebChat registration ownership and document generation (begin) ----
 const tabRegistrationStates = new Map();
+const closedTabEpochs = new Map();
 let nextTabRegistrationEpoch = 0;
 
 function bindingOwningAccountRef(binding) {
@@ -2577,21 +2624,35 @@ function bindingOwningAccountRef(binding) {
   return ref || null;
 }
 
-function evaluateBindingAccountOwnership(binding, incomingAccountRef) {
+function evaluateBindingAccountOwnership(binding, incomingAccountRef, { confirmedMissing = false } = {}) {
   const ownerRef = bindingOwningAccountRef(binding);
   const actorRef = typeof incomingAccountRef === "string" && incomingAccountRef.trim()
     ? incomingAccountRef.trim()
     : null;
   if (!ownerRef) {
-    return { allowed: true, conflict: false, reason: null, ownerRef: null, actorRef };
+    return { allowed: true, conflict: false, confirmedConflict: false, reason: null, ownerRef: null, actorRef };
   }
-  if (!actorRef) {
-    return { allowed: false, conflict: true, reason: "identity_missing", ownerRef, actorRef: null };
+  if (actorRef && actorRef === ownerRef) {
+    return { allowed: true, conflict: false, confirmedConflict: false, reason: null, ownerRef, actorRef };
   }
-  if (actorRef !== ownerRef) {
-    return { allowed: false, conflict: true, reason: "account_mismatch", ownerRef, actorRef };
+  if (actorRef && actorRef !== ownerRef) {
+    return {
+      allowed: false,
+      conflict: true,
+      confirmedConflict: true,
+      reason: "account_mismatch",
+      ownerRef,
+      actorRef,
+    };
   }
-  return { allowed: true, conflict: false, reason: null, ownerRef, actorRef };
+  return {
+    allowed: false,
+    conflict: true,
+    confirmedConflict: Boolean(confirmedMissing),
+    reason: confirmedMissing ? "identity_missing" : "unobserved",
+    ownerRef,
+    actorRef: null,
+  };
 }
 
 function clearTabBrowserTargets(
@@ -2625,13 +2686,18 @@ function clearTabRegistrationScopeAndTargets(tabId) {
   }
 }
 
-function revokeBindingDeliveryEligibilityForTab(bindings, tabId, observedAccountRef = null) {
+function revokeBindingDeliveryEligibilityForTab(
+  bindings,
+  tabId,
+  observedAccountRef = null,
+  { confirmedMissing = false } = {},
+) {
   if (!Number.isInteger(tabId) || !bindings || typeof bindings !== "object") return false;
   let changed = false;
   for (const [storeKey, b] of Object.entries(bindings)) {
     if (!b || Number(b.tabId || 0) !== Number(tabId)) continue;
-    const ownership = evaluateBindingAccountOwnership(b, observedAccountRef);
-    if (!ownership.conflict) continue;
+    const ownership = evaluateBindingAccountOwnership(b, observedAccountRef, { confirmedMissing });
+    if (!ownership.confirmedConflict) continue;
     b.tabId = null;
     b.tabUrl = null;
     b.execution_state = null;
@@ -2684,15 +2750,79 @@ function ensureTabRegistrationState(tabId) {
       epoch: ++nextTabRegistrationEpoch,
       activeDocumentId: null,
       activeInstanceId: null,
+      activeAccountNativeIdentity: null,
+      identityStatus: "unobserved",
       activeDocGen: 0,
       lastAttempt: 0,
       clearedAttempt: 0,
       docWatermarks: new Map(),
+      seenInstanceIds: new Set(),
       closed: false,
     };
     tabRegistrationStates.set(tabId, state);
   }
   return state;
+}
+
+function recordSeenInstanceId(state, instanceId) {
+  if (!state || !instanceId) return;
+  state.seenInstanceIds.delete(instanceId);
+  state.seenInstanceIds.add(instanceId);
+  while (state.seenInstanceIds.size > 64) {
+    state.seenInstanceIds.delete(state.seenInstanceIds.values().next().value);
+  }
+}
+
+function markTabIdentityStatus(tabId, status, { accountNativeIdentity = undefined } = {}) {
+  if (!Number.isInteger(tabId)) return;
+  const state = ensureTabRegistrationState(tabId);
+  state.identityStatus = status;
+  if (accountNativeIdentity !== undefined) {
+    state.activeAccountNativeIdentity = accountNativeIdentity || null;
+  }
+}
+
+function getTabIdentityStatus(tabId) {
+  if (!Number.isInteger(tabId)) return "unobserved";
+  if (typeof browserTabScopes !== "undefined" && browserTabScopes.get(tabId)?.accountRef) {
+    return "verified";
+  }
+  return tabRegistrationStates.get(tabId)?.identityStatus || "unobserved";
+}
+
+function isRefusalRegistrationStatus(status) {
+  return [
+    "identity_unavailable",
+    "account_changed",
+    "project_changed",
+    "provider_readback_unavailable",
+    "id_conflict_matching_email",
+    "id_conflict_different_email",
+    "id_conflict_unverified_email",
+    "id_namespace_unconfirmed",
+    "email_conflict",
+    "identity_rate_limited",
+    "registry_unobserved",
+  ].includes(status);
+}
+
+function filterBindingsForTabActor(bindingsList, tabId, convInfo = null) {
+  const list = Array.isArray(bindingsList) ? bindingsList : [];
+  if (!Number.isInteger(tabId)) return list;
+  const actorAccountRef = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId)?.accountRef || null)
+    : null;
+  const identityState = getTabIdentityStatus(tabId);
+  return list.filter((b) => {
+    const ownerRef = bindingOwningAccountRef(b);
+    if (!ownerRef) return true;
+    if (actorAccountRef && ownerRef === actorAccountRef) return true;
+    if (identityState === "unobserved") {
+      if (Number(b?.tabId || 0) === Number(tabId)) return true;
+      if (convInfo?.browserSessionRef && b?.browser_session_ref === convInfo.browserSessionRef) return true;
+    }
+    return false;
+  });
 }
 
 function recordDocumentWatermark(state, docKey, info) {
@@ -2702,6 +2832,26 @@ function recordDocumentWatermark(state, docKey, info) {
   while (state.docWatermarks.size > 32) {
     state.docWatermarks.delete(state.docWatermarks.keys().next().value);
   }
+}
+
+function canReactivateRetiredDocument(state, prev, meta) {
+  if (!prev) return true;
+  if (meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen
+      && (!meta.instanceId || meta.instanceId === prev.instanceId)) {
+    return false;
+  }
+  if (meta.docGen !== null && meta.docGen > prev.docGen) return true;
+  if (meta.restoredFromBfcache === true && (!meta.documentLifecycle || meta.documentLifecycle === "active")) {
+    return true;
+  }
+  if (meta.documentLifecycle === "active"
+      && meta.instanceId
+      && prev.instanceId
+      && meta.instanceId !== prev.instanceId
+      && !state.seenInstanceIds.has(meta.instanceId)) {
+    return true;
+  }
+  return false;
 }
 
 function activateTabDocumentHello(msg, sender) {
@@ -2724,15 +2874,7 @@ function activateTabDocumentHello(msg, sender) {
     || (!meta.documentId && meta.instanceId && state.activeInstanceId === meta.instanceId)
   );
   if (!sameActiveDoc && prev) {
-    if (meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen
-        && (!meta.instanceId || meta.instanceId === prev.instanceId)) {
-      return { accepted: false, reason: "stale_document_generation" };
-    }
-    const canReactivate = meta.documentLifecycle === "active"
-      || meta.restoredFromBfcache
-      || (meta.docGen !== null && meta.docGen > prev.docGen)
-      || (meta.instanceId && prev.instanceId && meta.instanceId !== prev.instanceId);
-    if (!canReactivate) {
+    if (!canReactivateRetiredDocument(state, prev, meta)) {
       return { accepted: false, reason: "stale_document" };
     }
   } else if (sameActiveDoc && prev && meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen) {
@@ -2744,6 +2886,8 @@ function activateTabDocumentHello(msg, sender) {
     || (meta.docGen !== null && meta.docGen > state.activeDocGen);
   if (switchingDocOrGen && (state.activeDocumentId || state.activeInstanceId)) {
     clearTabRegistrationScopeAndTargets(meta.tabId);
+    state.activeAccountNativeIdentity = null;
+    state.identityStatus = "switching";
   }
   state.epoch = ++nextTabRegistrationEpoch;
   state.activeDocumentId = meta.documentId || state.activeDocumentId;
@@ -2753,6 +2897,7 @@ function activateTabDocumentHello(msg, sender) {
     state.lastAttempt = 0;
     state.clearedAttempt = 0;
   }
+  recordSeenInstanceId(state, meta.instanceId);
   recordDocumentWatermark(state, docKey, {
     epoch: state.epoch,
     instanceId: state.activeInstanceId,
@@ -2773,8 +2918,22 @@ function beginTabRegistrationClaim(msg, sender) {
   if (!meta.tabId) {
     return { ok: true, tracked: false };
   }
+  const incomingAccountId = typeof msg?.accountNativeIdentity === "string" && msg.accountNativeIdentity.trim()
+    ? msg.accountNativeIdentity.trim()
+    : null;
   const state = ensureTabRegistrationState(meta.tabId);
   if (!meta.documentId && !meta.instanceId) {
+    const accountChanged = Boolean(
+      (state.activeAccountNativeIdentity && incomingAccountId !== state.activeAccountNativeIdentity)
+      || (!incomingAccountId && typeof browserTabScopes !== "undefined" && browserTabScopes.has(meta.tabId)),
+    );
+    if (accountChanged) {
+      clearTabRegistrationScopeAndTargets(meta.tabId);
+      state.activeAccountNativeIdentity = incomingAccountId;
+      state.identityStatus = incomingAccountId ? "switching" : "missing";
+    } else if (incomingAccountId && !state.activeAccountNativeIdentity) {
+      state.activeAccountNativeIdentity = incomingAccountId;
+    }
     state.epoch = ++nextTabRegistrationEpoch;
     return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
   }
@@ -2800,8 +2959,21 @@ function beginTabRegistrationClaim(msg, sender) {
       }
       state.lastAttempt = meta.attempt;
     }
+    const accountChanged = Boolean(
+      (state.activeAccountNativeIdentity && incomingAccountId !== state.activeAccountNativeIdentity)
+      || (!incomingAccountId && typeof browserTabScopes !== "undefined" && browserTabScopes.has(meta.tabId)),
+    );
+    if (accountChanged) {
+      clearTabRegistrationScopeAndTargets(meta.tabId);
+      state.activeAccountNativeIdentity = incomingAccountId;
+      state.identityStatus = incomingAccountId ? "switching" : "missing";
+    } else if (incomingAccountId) {
+      state.activeAccountNativeIdentity = incomingAccountId;
+      if (state.identityStatus === "missing") state.identityStatus = "switching";
+    }
     state.epoch = ++nextTabRegistrationEpoch;
     if (meta.docGen !== null && state.activeDocGen === 0) state.activeDocGen = meta.docGen;
+    recordSeenInstanceId(state, meta.instanceId);
     recordDocumentWatermark(state, docKey, {
       epoch: state.epoch,
       instanceId: state.activeInstanceId,
@@ -2812,18 +2984,8 @@ function beginTabRegistrationClaim(msg, sender) {
   }
 
   const prev = docKey ? state.docWatermarks.get(docKey) : null;
-  if (prev) {
-    if (meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen) {
-      return { ok: false, stale: true, error: "stale_registration" };
-    }
-    const canReactivate = (meta.docGen !== null && meta.docGen > prev.docGen)
-      || (meta.documentLifecycle === "active"
-        && (meta.restoredFromBfcache
-          || (meta.instanceId && prev.instanceId && meta.instanceId !== prev.instanceId)
-          || (meta.attempt !== null && meta.attempt > prev.lastAttempt)));
-    if (!canReactivate) {
-      return { ok: false, stale: true, error: "stale_registration" };
-    }
+  if (prev && !canReactivateRetiredDocument(state, prev, meta)) {
+    return { ok: false, stale: true, error: "stale_registration" };
   }
 
   if (state.activeDocumentId || state.activeInstanceId) {
@@ -2832,9 +2994,12 @@ function beginTabRegistrationClaim(msg, sender) {
   state.epoch = ++nextTabRegistrationEpoch;
   state.activeDocumentId = meta.documentId;
   state.activeInstanceId = meta.instanceId;
+  state.activeAccountNativeIdentity = incomingAccountId;
+  state.identityStatus = incomingAccountId ? "switching" : "missing";
   state.activeDocGen = meta.docGen || 1;
   state.lastAttempt = meta.attempt || 0;
   state.clearedAttempt = 0;
+  recordSeenInstanceId(state, meta.instanceId);
   recordDocumentWatermark(state, docKey, {
     epoch: state.epoch,
     instanceId: state.activeInstanceId,
@@ -2852,15 +3017,20 @@ function isTabRegistrationClaimCurrent(claim) {
 
 function currentTabRegistrationEpoch(tabId) {
   if (!Number.isInteger(tabId)) return null;
-  const state = tabRegistrationStates.get(tabId);
-  return state ? { stateRef: state, epoch: state.epoch } : null;
+  const state = tabRegistrationStates.get(tabId) || null;
+  return {
+    stateRef: state,
+    epoch: state ? state.epoch : 0,
+    closedSeq: closedTabEpochs.get(tabId) || 0,
+  };
 }
 
 function isTabRegistrationEpochCurrent(tabId, snapshot) {
-  if (!Number.isInteger(tabId)) return false;
+  if (!Number.isInteger(tabId) || !snapshot) return false;
+  if ((closedTabEpochs.get(tabId) || 0) !== snapshot.closedSeq) return false;
   const live = tabRegistrationStates.get(tabId) || null;
   if (live?.closed) return false;
-  if (!snapshot) return true;
+  if (!snapshot.stateRef) return live === null;
   return Boolean(live && live === snapshot.stateRef && live.epoch === snapshot.epoch);
 }
 
@@ -2872,33 +3042,39 @@ function applyTabClearScope(msg, sender) {
   if (meta.frameId !== undefined && meta.frameId !== 0) {
     return { cleared: false, reason: "subframe_clear_rejected" };
   }
-  const state = tabRegistrationStates.get(meta.tabId);
-  if (state) {
-    if (state.activeDocumentId && meta.documentId && meta.documentId !== state.activeDocumentId) {
-      return { cleared: false, reason: "stale_document" };
-    }
-    if (state.activeInstanceId && meta.instanceId && meta.instanceId !== state.activeInstanceId) {
-      return { cleared: false, reason: "stale_instance" };
-    }
-    if (meta.docGen !== null && state.activeDocGen > 0 && meta.docGen < state.activeDocGen) {
-      return { cleared: false, reason: "stale_document_generation" };
-    }
-    if (meta.attempt !== null && state.lastAttempt > 0 && meta.attempt < state.lastAttempt) {
-      return { cleared: false, reason: "stale_attempt" };
-    }
-    if (msg?.staleOnly === true && meta.attempt !== null && meta.attempt !== state.lastAttempt) {
-      return { cleared: false, reason: "attempt_not_current" };
-    }
-    state.epoch = ++nextTabRegistrationEpoch;
-    if (meta.attempt !== null && meta.attempt > state.clearedAttempt) {
-      state.clearedAttempt = meta.attempt;
-    }
+  const state = ensureTabRegistrationState(meta.tabId);
+  if (state.activeDocumentId && meta.documentId && meta.documentId !== state.activeDocumentId) {
+    return { cleared: false, reason: "stale_document" };
+  }
+  if (state.activeInstanceId && meta.instanceId && meta.instanceId !== state.activeInstanceId) {
+    return { cleared: false, reason: "stale_instance" };
+  }
+  if (meta.docGen !== null && state.activeDocGen > 0 && meta.docGen < state.activeDocGen) {
+    return { cleared: false, reason: "stale_document_generation" };
+  }
+  if (meta.attempt !== null && state.lastAttempt > 0 && meta.attempt < state.lastAttempt) {
+    return { cleared: false, reason: "stale_attempt" };
+  }
+  if (msg?.staleOnly === true && meta.attempt !== null && meta.attempt !== state.lastAttempt) {
+    return { cleared: false, reason: "attempt_not_current" };
+  }
+  state.epoch = ++nextTabRegistrationEpoch;
+  state.activeAccountNativeIdentity = null;
+  state.identityStatus = "missing";
+  if (meta.attempt !== null && meta.attempt > state.clearedAttempt) {
+    state.clearedAttempt = meta.attempt;
   }
   clearTabRegistrationScopeAndTargets(meta.tabId);
-  return { cleared: true, tabId: meta.tabId };
+  return { cleared: true, tabId: meta.tabId, epochSnapshot: currentTabRegistrationEpoch(meta.tabId) };
 }
 
 function invalidateClosedTabRegistrationState(tabId) {
+  if (!Number.isInteger(tabId)) return;
+  closedTabEpochs.delete(tabId);
+  closedTabEpochs.set(tabId, ++nextTabRegistrationEpoch);
+  while (closedTabEpochs.size > 256) {
+    closedTabEpochs.delete(closedTabEpochs.keys().next().value);
+  }
   const state = tabRegistrationStates.get(tabId);
   if (state) {
     state.epoch = ++nextTabRegistrationEpoch;
@@ -3023,6 +3199,9 @@ async function observeBrowserConversation({
     observationGeneration,
     lastSeenAt: Date.now(),
   });
+  if (typeof markTabIdentityStatus === "function") {
+    markTabIdentityStatus(tabId, accountRef ? "verified" : "missing", { accountNativeIdentity });
+  }
   if (!pageInfo.conversation_id) {
     return {
       sessionRef: null,
@@ -6266,7 +6445,7 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
   if (watchAccountRef && scope?.accountRef !== watchAccountRef) return null;
   const bindings = await loadBindings();
   if (!isTabRegistrationEpochCurrent(watch.tabId, epochBefore)) return null;
-  const created = [];
+  const pendingRecords = [];
   for (const task of tasks) {
     const workspaceId = String(task?.workspace_id || "").trim();
     if (!workspaceId) continue;
@@ -6278,7 +6457,7 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
     const rowDeviceId = typeof row.device_id === "string" ? row.device_id.trim() : "";
     if (rowDeviceId && endpointDeviceId && rowDeviceId !== endpointDeviceId) continue;
     const storeKey = bindingStoreKey(watch.binding_key || watch.convKey, workspaceId);
-    if (bindings[storeKey]) continue;
+    if (bindings[storeKey] || pendingRecords.some((item) => item.storeKey === storeKey)) continue;
     const sibling = bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey)
       .filter((entry) => evaluateBindingAccountOwnership(entry, watchAccountRef || scope?.accountRef || null).allowed);
     const record = await buildWorkspaceBindingRecord({
@@ -6306,15 +6485,25 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
     if (watch.account_ref) record.browser_account_ref = watch.account_ref;
     if (watch.generation) record.browser_generation = watch.generation;
     record.revision = bindingRevision(record);
-    bindings[storeKey] = record;
-    created.push({ storeKey, workspace_id: workspaceId });
+    pendingRecords.push({ storeKey, workspace_id: workspaceId, record });
   }
-  if (!created.length) return { created: [], terminal };
+  if (!pendingRecords.length) return { created: [], terminal };
   if (!isTabRegistrationEpochCurrent(watch.tabId, epochBefore)) return null;
   if (watchAccountRef && browserTabScopes.get(watch.tabId)?.accountRef !== watchAccountRef) return null;
-  await saveBindings(bindings);
-  reconcileProgressTimers(bindings);
-  ensurePushStream(bindings);
+  const freshBindings = await loadBindings();
+  if (!isTabRegistrationEpochCurrent(watch.tabId, epochBefore)) return null;
+  if (watchAccountRef && browserTabScopes.get(watch.tabId)?.accountRef !== watchAccountRef) return null;
+  const created = [];
+  for (const item of pendingRecords) {
+    if (freshBindings[item.storeKey]) continue;
+    if (autoBindSuppressedFor(sessionRef, item.workspace_id, watch.generation)) continue;
+    freshBindings[item.storeKey] = item.record;
+    created.push({ storeKey: item.storeKey, workspace_id: item.workspace_id });
+  }
+  if (!created.length) return { created: [], terminal };
+  await saveBindings(freshBindings);
+  reconcileProgressTimers(freshBindings);
+  ensurePushStream(freshBindings);
   broadcastControlMessage({ type: "herdr_control_binding_changed" });
   callLog(`auto bound ${created.length} workspace(s) for ${watch.convKey} (${reason})`);
   return { created, terminal };
@@ -11659,8 +11848,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
     void (async () => {
+      if (!isTabRegistrationEpochCurrent(result.tabId, result.epochSnapshot)) {
+        sendResponse({ cleared: true });
+        return;
+      }
       const bindings = await loadBindings();
-      if (revokeBindingDeliveryEligibilityForTab(bindings, result.tabId, null)) {
+      if (!isTabRegistrationEpochCurrent(result.tabId, result.epochSnapshot)) {
+        sendResponse({ cleared: true });
+        return;
+      }
+      if (revokeBindingDeliveryEligibilityForTab(bindings, result.tabId, null, { confirmedMissing: true })) {
         await saveBindings(bindings);
         if (typeof restoreTabDiscardabilityIfUnbound === "function") {
           await restoreTabDiscardabilityIfUnbound(result.tabId, bindings);
@@ -11930,6 +12127,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if ((registeringSite === "chatgpt" || typeof registeringProvider?.parseConversation === "function")
           && sender.tab?.id && !accountNativeIdentity) {
         if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+        markTabIdentityStatus(sender.tab.id, "missing", { accountNativeIdentity: null });
         clearTabRegistrationScopeAndTargets(sender.tab.id);
       }
       let browserObservation = null;
@@ -11968,6 +12166,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             callLog("browser observation failed:", code);
           }
         }
+        if (!browserObservation?.accountRef && isTabRegistrationClaimCurrent(registrationClaim)) {
+          markTabIdentityStatus(sender.tab.id, "missing");
+          clearTabRegistrationScopeAndTargets(sender.tab.id);
+        }
       }
       if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       // #786: this registration is the Runtime's confirmation that the exact
@@ -11982,12 +12184,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       }
+      const freshAfterObserve = await loadBindings();
+      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+      if (freshAfterObserve && Object.keys(freshAfterObserve).length > 0) {
+        bindings = freshAfterObserve;
+      }
       const observedAccountRef = browserObservation?.accountRef || null;
       const allMatched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
-      let matched = allMatched.filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
+      let matched = allMatched.filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef, { confirmedMissing: true }).allowed);
       const hasConflictingMatch = allMatched.length > matched.length;
       if (sender.tab?.id) {
-        const revoked = revokeBindingDeliveryEligibilityForTab(bindings, sender.tab.id, observedAccountRef);
+        const revoked = revokeBindingDeliveryEligibilityForTab(bindings, sender.tab.id, observedAccountRef, { confirmedMissing: true });
         if (revoked) {
           if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           await saveBindings(bindings);
@@ -12008,7 +12215,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           if (migration.migrated) {
             matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey)
-              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
+              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef, { confirmedMissing: true }).allowed);
           }
         } else if (registeringSite === "chatgpt" || typeof registeringProvider?.parseConversation !== "function") {
           const migration = await migrateZaiRootConversationState(
@@ -12020,7 +12227,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           if (migration.migrated) {
             matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey)
-              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
+              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef, { confirmedMissing: true }).allowed);
           }
         }
       }
@@ -12049,7 +12256,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             bindings = await loadBindings();
             if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
             matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey)
-              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
+              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef, { confirmedMissing: true }).allowed);
             await forgetAutoBindWatch(watch.browser_session_ref, "auto-bound");
             if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           }
@@ -12069,6 +12276,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           );
           if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
         }
+        const existedInStoreBeforeFinalReload = matched.some((entry) => Boolean(bindings[entry.storeKey]));
         const needsNonProjectProtect = matched.some((entry) => {
           const b = bindings[entry.storeKey];
           return b && !isProjectScopedBinding(b);
@@ -12079,14 +12287,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
         const freshBindings = await loadBindings();
         if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
-        if (freshBindings && Object.keys(freshBindings).length > 0) {
-          bindings = freshBindings;
-          if (sender.tab?.id) revokeBindingDeliveryEligibilityForTab(bindings, sender.tab.id, observedAccountRef);
-        }
+        bindings = freshBindings && typeof freshBindings === "object" ? freshBindings : {};
+        const revokedAfterReload = sender.tab?.id
+          ? revokeBindingDeliveryEligibilityForTab(bindings, sender.tab.id, observedAccountRef, { confirmedMissing: true })
+          : false;
+        const liveMatched = [];
+        let updatedBindingsCount = 0;
         for (const entry of matched) {
           const b = bindings[entry.storeKey];
           if (!b) continue;
-          if (!evaluateBindingAccountOwnership(b, observedAccountRef).allowed) continue;
+          if (!evaluateBindingAccountOwnership(b, observedAccountRef, { confirmedMissing: true }).allowed) continue;
           if (browserObservation?.accountRef) b.browser_account_ref = browserObservation.accountRef;
           if (browserObservation?.spaceRef) b.browser_space_ref = browserObservation.spaceRef;
           if (browserObservation?.sessionRef) b.browser_session_ref = browserObservation.sessionRef;
@@ -12103,10 +12313,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             b.execution_state = executionState;
           }
           b.last_seen_at = Date.now();
+          liveMatched.push({ storeKey: entry.storeKey, ...b });
+          updatedBindingsCount += 1;
         }
-        ensurePushStream(bindings);
-        await saveBindings(bindings);
-        const first = matched[0];
+        if (existedInStoreBeforeFinalReload && liveMatched.length === 0) {
+          if (revokedAfterReload) await saveBindings(bindings);
+          sendResponse({
+            bound: false,
+            browser_session_ref: browserObservation?.sessionRef || null,
+            herdr_app_keyword: null,
+            browser_pending_dispatch: browserObservation?.pendingDispatch || null,
+            browser_generation: browserObservation?.observationGeneration || null,
+            browser_account_ref: browserObservation?.accountRef || null,
+            browser_space_ref: browserObservation?.spaceRef || null,
+          });
+          return;
+        }
+        if (updatedBindingsCount > 0 || revokedAfterReload) {
+          ensurePushStream(bindings);
+          await saveBindings(bindings);
+        }
+        const responseMatched = liveMatched.length ? liveMatched : matched;
+        const first = responseMatched[0];
         const firstBinding = bindings[first.storeKey] || first;
         sendResponse({
           bound: true,
@@ -12114,7 +12342,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           workspace_label: firstBinding.workspace_label || null,
           pane: firstBinding.pane,
           status: firstBinding.status || null,
-          bindings: matched.map((b) => bindingView(bindings[b.storeKey] || b)),
+          bindings: responseMatched.map((b) => bindingView(bindings[b.storeKey] || b)),
           browser_session_ref: browserObservation?.sessionRef || null,
           herdr_app_keyword: normalizeAppKeyword(firstBinding.herdr_app_keyword),
           browser_pending_dispatch: browserObservation?.pendingDispatch || null,
@@ -12647,7 +12875,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       let convInfo = null;
       let pageInfo = null;
       if (msg.tabId) {
-        convInfo = await conversationInfoForTab(msg.tabId);
+        convInfo = browserTabScopes.has(msg.tabId)
+          ? await conversationInfoForTab(msg.tabId)
+          : await conversationInfoForTab(msg.tabId, { refreshObservation: true });
+        bindings = await loadBindings();
         pageInfo = convInfo;
         if (!pageInfo) {
           try {
@@ -12657,7 +12888,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       const bindingKey = bindingKeyForConversationInfo(pageInfo);
-      const pageBindings = pageInfo ? bindingsForPageInfo(bindings, pageInfo, bindingKey) : [];
+      const rawPageBindings = pageInfo ? bindingsForPageInfo(bindings, pageInfo, bindingKey) : [];
+      const pageBindings = msg.tabId
+        ? filterBindingsForTabActor(rawPageBindings, msg.tabId, convInfo)
+        : rawPageBindings;
       const binding = pageBindings[0] || null;
       const sessionBindings = pageBindings.map((b) => bindingView(b));
       const bindingViewOne = binding ? bindingView(binding) : null;
@@ -12780,7 +13014,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void (async () => {
       const tabId = msg.tabId || sender.tab?.id;
       if (!tabId) { sendResponse({ ok: false, error: "tab-unavailable" }); return; }
-      const convInfo = await conversationInfoForTab(tabId);
+      const convInfo = await conversationInfoForTab(tabId, {
+        refreshObservation: !browserTabScopes.has(tabId),
+      });
       let tab = null;
       try { tab = await chrome.tabs.get(tabId); } catch (_) {}
       let bindings = await loadBindings();
@@ -12808,11 +13044,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const storeKey = bindingStoreKey(effectiveBindingKey, workspace_id);
       const browserScope = tabId ? browserTabScopes.get(tabId) : null;
       const actorAccountRef = browserScope?.accountRef || null;
+      const tabIdentityState = getTabIdentityStatus(tabId);
+      const confirmedMissing = tabIdentityState === "missing" || tabIdentityState === "switching";
+      const pageSiblings = bindingsForPageInfo(bindings, pageInfo, effectiveBindingKey);
+      let inferredActorAccountRef = null;
+      let inferredBrowserScope = browserScope;
+      if (!actorAccountRef && tabIdentityState === "unobserved") {
+        const sameTabOwned = pageSiblings.filter((x) => (
+          bindingOwningAccountRef(x)
+          && (Number(x.tabId || 0) === Number(tabId)
+            || (convInfo?.browserSessionRef && x.browser_session_ref === convInfo.browserSessionRef))
+        ));
+        const refs = [...new Set(sameTabOwned.map(bindingOwningAccountRef).filter(Boolean))];
+        if (refs.length === 1) {
+          inferredActorAccountRef = refs[0];
+          const template = sameTabOwned[0];
+          inferredBrowserScope = {
+            accountRef: inferredActorAccountRef,
+            spaceRef: template.browser_space_ref || null,
+            observationGeneration: template.browser_generation || null,
+          };
+        }
+      }
+      const effectiveActorAccountRef = actorAccountRef || inferredActorAccountRef;
       const epochBefore = currentTabRegistrationEpoch(tabId);
       if (bindings[storeKey]) {
         if (Number(bindings[storeKey].tabId || 0) === Number(tabId)
-            && evaluateBindingAccountOwnership(bindings[storeKey], actorAccountRef).conflict) {
-          if (revokeBindingDeliveryEligibilityForTab(bindings, tabId, actorAccountRef)) {
+            && evaluateBindingAccountOwnership(bindings[storeKey], effectiveActorAccountRef, { confirmedMissing }).confirmedConflict) {
+          if (revokeBindingDeliveryEligibilityForTab(bindings, tabId, effectiveActorAccountRef, { confirmedMissing })) {
             await saveBindings(bindings);
           }
         }
@@ -12827,8 +13086,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const workspace_label = msg.workspace_label
         || workspaceTitleWithId({ id: workspace_id, label: msg.workspace_label_raw, roots: msg.roots });
-      const continuity_id = bindingsForPageInfo(bindings, pageInfo, effectiveBindingKey)
-        .filter((x) => evaluateBindingAccountOwnership(x, actorAccountRef).allowed)
+      const continuity_id = pageSiblings
+        .filter((x) => evaluateBindingAccountOwnership(x, effectiveActorAccountRef, { confirmedMissing }).allowed)
         .map((x) => x.continuity_id).find(Boolean)
         || newContinuityId();
       // Device-aware binding: preserve immutable device identity where known.
@@ -12851,7 +13110,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         localProjectKey: msg.local_project_key || null,
         roots: msg.roots,
         deviceId: bindingDeviceId,
-        browserScope,
+        browserScope: inferredBrowserScope,
         tabId,
         tabUrl: pageInfo?.url || sender.tab?.url || null,
         continuityId: continuity_id,
@@ -12873,7 +13132,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      revokeBindingDeliveryEligibilityForTab(bindings, tabId, actorAccountRef);
+      revokeBindingDeliveryEligibilityForTab(bindings, tabId, effectiveActorAccountRef, { confirmedMissing });
       bindings[storeKey] = b;
       await saveBindings(bindings);
       invalidateHandoffDurabilityCache();
@@ -12897,13 +13156,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === "h2w_unbind") {
     void (async () => {
+      const actorTabId = Number.isInteger(msg.tabId)
+        ? msg.tabId
+        : (Number.isInteger(sender.tab?.id) ? sender.tab.id : null);
+      let convInfo = null;
+      if (actorTabId && !browserTabScopes.has(actorTabId)) {
+        convInfo = await conversationInfoForTab(actorTabId, { refreshObservation: true });
+      }
       const bindings = await loadBindings();
       const bindingKey = String(msg.binding_key || msg.convKey || "").trim();
       const wsId = msg.workspace_id || null;
       const pageInfo = browserPageContextInfoFromSupportedUrl(bindingKey);
-      const session = pageInfo
+      const rawSession = pageInfo
         ? bindingsForPageInfo(bindings, pageInfo, bindingKey)
         : bindingsForConv(bindings, bindingKey);
+      const session = actorTabId
+        ? filterBindingsForTabActor(rawSession, actorTabId, convInfo)
+        : rawSession;
+      if (actorTabId && rawSession.length > 0 && session.length === 0) {
+        sendResponse({ ok: false, error: "account-mismatch" });
+        return;
+      }
       const selected = wsId
         ? session.find((b) => (b.workspace_id || normalizeWorkspaceId(b)) === wsId)
         : null;
