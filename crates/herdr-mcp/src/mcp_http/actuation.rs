@@ -290,6 +290,12 @@ impl BrowserActuationBroker {
     pub(super) fn extension_live_for_endpoint(&self, endpoint_ref: &str) -> bool {
         self.endpoint_live(endpoint_ref).unwrap_or(false)
     }
+
+    pub(super) fn trigger_wake_for_test(&self) {
+        self.wake_tx.send_modify(|seq| {
+            *seq = seq.wrapping_add(1);
+        });
+    }
 }
 
 impl BrowserActuator for BrowserActuationBroker {
