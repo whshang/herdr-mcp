@@ -7,6 +7,122 @@ pub struct ManagedPath {
     pub root: PathBuf,
     pub resolved: PathBuf,
     pub real: PathBuf,
+    /// Root kind proven by the same pass that accepted `root`.
+    ///
+    /// A mutation decision reuses this instead of probing the root again: a
+    /// second probe that times out would otherwise read as "not an operational
+    /// root" and skip the fail-closed Git-dirty refusal. `None` when the
+    /// caller supplied the root itself (the in-root helpers).
+    pub(crate) root_kind: Option<RootKind>,
+}
+
+/// Outcome of one bounded real-path resolution.
+///
+/// The four states exist so a timeout can never be read as a proven result:
+/// [`ResolvedPath::NotFound`] is a proven absence, [`ResolvedPath::Denied`] a
+/// proven refusal, [`ResolvedPath::TimedOut`] means "unknown" (macOS is still
+/// showing a consent prompt), and only [`ResolvedPath::Verified`] carries the
+/// real directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedPath {
+    Verified(PathBuf),
+    NotFound,
+    Denied,
+    // Only the macOS consent-gated probe can time out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    TimedOut,
+}
+
+/// Resolve `path` to its real directory through the single consent-gated probe
+/// slot.
+///
+/// Every caller whose answer must survive a pending macOS consent prompt goes
+/// through here, and each decision point picks its own fail-closed answer for
+/// the uncertainty states instead of collapsing them into "missing".
+pub(crate) fn resolve_bounded(path: &Path) -> ResolvedPath {
+    #[cfg(test)]
+    if let Some(state) = injected_resolution(path) {
+        return state;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match crate::macos_permissions::bounded_real_path(path) {
+            crate::macos_permissions::BoundedRealPath::Resolved(real) => {
+                ResolvedPath::Verified(real)
+            }
+            crate::macos_permissions::BoundedRealPath::NotFound => ResolvedPath::NotFound,
+            crate::macos_permissions::BoundedRealPath::Failed => ResolvedPath::Denied,
+            crate::macos_permissions::BoundedRealPath::TimedOut => ResolvedPath::TimedOut,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // No other target gates path resolution behind a consent prompt, so an
+        // ordinary canonicalize already carries the same four states.
+        match std::fs::canonicalize(path) {
+            Ok(real) => ResolvedPath::Verified(real),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ResolvedPath::NotFound,
+            Err(_) => ResolvedPath::Denied,
+        }
+    }
+}
+
+/// Test-only resolution fault: after `remaining` ordinary resolutions of
+/// `path`, answer `state` instead.
+#[cfg(test)]
+struct ResolutionFault {
+    path: PathBuf,
+    remaining: usize,
+    state: ResolvedPath,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESOLUTION_FAULTS: std::cell::RefCell<Vec<ResolutionFault>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static RESOLUTION_LOG: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Answer an injected fault for `path`, or `None` to resolve for real.
+#[cfg(test)]
+fn injected_resolution(path: &Path) -> Option<ResolvedPath> {
+    RESOLUTION_LOG.with(|log| log.borrow_mut().push(path.to_path_buf()));
+    RESOLUTION_FAULTS.with(|faults| {
+        let mut faults = faults.borrow_mut();
+        let fault = faults.iter_mut().find(|fault| fault.path == path)?;
+        if fault.remaining > 0 {
+            fault.remaining -= 1;
+            return None;
+        }
+        Some(fault.state.clone())
+    })
+}
+
+/// Make `path` answer `state` once it has resolved normally `after_ok` times.
+#[cfg(test)]
+pub(crate) fn inject_resolution_fault(path: &Path, after_ok: usize, state: ResolvedPath) {
+    RESOLUTION_FAULTS.with(|faults| {
+        let mut faults = faults.borrow_mut();
+        faults.retain(|fault| fault.path != path);
+        faults.push(ResolutionFault {
+            path: path.to_path_buf(),
+            remaining: after_ok,
+            state,
+        });
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_resolution_faults() {
+    RESOLUTION_FAULTS.with(|faults| faults.borrow_mut().clear());
+    RESOLUTION_LOG.with(|log| log.borrow_mut().clear());
+}
+
+/// How often the calling test thread resolved `path` (through any state).
+#[cfg(test)]
+pub(crate) fn resolution_count(path: &Path) -> usize {
+    RESOLUTION_LOG.with(|log| log.borrow().iter().filter(|seen| *seen == path).count())
 }
 
 pub fn managed_roots(snapshot: &Value) -> Vec<PathBuf> {
@@ -21,12 +137,23 @@ pub fn managed_roots(snapshot: &Value) -> Vec<PathBuf> {
 /// [`managed_roots_from`] keeps the pre-existing Git-only meaning for every
 /// Git-oriented consumer, so Git semantics are unchanged.
 pub fn validated_roots_from(topology: &ProjectTopology) -> Vec<PathBuf> {
-    sorted_deepest_first(
+    validated_roots_with_kinds(topology)
+        .into_iter()
+        .map(|(root, _)| root)
+        .collect()
+}
+
+/// Validated roots paired with the kind proven by the same pass.
+///
+/// This is the single place a root kind is decided for a request: the read and
+/// mutation surfaces both consume this projection, so a mutation never re-probes
+/// the root it was just authorized against.
+fn validated_roots_with_kinds(topology: &ProjectTopology) -> Vec<(PathBuf, RootKind)> {
+    sorted_deepest_first_by_root(
         topology
             .projects
             .values()
             .filter_map(root_kind_of)
-            .map(|(root, _)| root)
             .collect(),
     )
 }
@@ -61,6 +188,19 @@ fn sorted_deepest_first(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     roots
 }
 
+/// Same deepest-first order for root/kind pairs, so lookup order is unchanged.
+fn sorted_deepest_first_by_root(mut entries: Vec<(PathBuf, RootKind)>) -> Vec<(PathBuf, RootKind)> {
+    entries.sort_by(|(left, _), (right, _)| {
+        right
+            .components()
+            .count()
+            .cmp(&left.components().count())
+            .then_with(|| left.cmp(right))
+    });
+    entries.dedup_by(|(left, _), (right, _)| left == right);
+    entries
+}
+
 /// Whether a root validated by the unified surface is vcs-less Operational.
 ///
 /// Operational roots are read/exec-only: mutations that rely on Git-dirty
@@ -75,18 +215,31 @@ pub fn is_operational_root(topology: &ProjectTopology, root: &Path) -> bool {
 /// Git-dirty confirmation. Returns the error value when `root` is an
 /// operational root, otherwise `None`.
 pub fn reject_operational_root_mutation(topology: &ProjectTopology, root: &Path) -> Option<Value> {
-    is_operational_root(topology, root).then(|| {
-        json!({
-            "ok": false,
-            "reason": "operational_root_mutation_unsupported",
-            "root": root.to_string_lossy(),
-            "hint": "this vcs-less operational root has no Git dirty state to confirm against; write inside a Git-backed project root, or restrict this change to reading it",
-        })
+    is_operational_root(topology, root).then(|| operational_root_mutation_error(root))
+}
+
+/// The same fail-closed refusal for a target whose root kind was decided by the
+/// validation pass that produced it.
+///
+/// No second probe happens here: re-resolving the root could time out and read
+/// as "not an operational root", which would silently skip the refusal a first,
+/// verified pass had already established.
+pub fn reject_operational_root_mutation_verified(target: &ManagedPath) -> Option<Value> {
+    (target.root_kind == Some(RootKind::Operational))
+        .then(|| operational_root_mutation_error(&target.root))
+}
+
+fn operational_root_mutation_error(root: &Path) -> Value {
+    json!({
+        "ok": false,
+        "reason": "operational_root_mutation_unsupported",
+        "root": root.to_string_lossy(),
+        "hint": "this vcs-less operational root has no Git dirty state to confirm against; write inside a Git-backed project root, or restrict this change to reading it",
     })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RootKind {
+pub(crate) enum RootKind {
     /// A Git-backed managed root (pre-existing behavior, unchanged).
     Git,
     /// A vcs-less canonical existing directory exactly proven by live
@@ -124,14 +277,24 @@ fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path
     };
     let guard = HomeGuard::new(home);
     let root = &project.root;
-    if !root.is_absolute() || guard.rejects(root) || denied_secret_path(root) {
+    if !root.is_absolute() || guard.rejects_lexically(root) || denied_secret_path(root) {
         return false;
+    }
+    // The identity layer keeps working whenever paths resolve. When it cannot
+    // (the delegated case: a protected parent the rotating runtime may not
+    // traverse), the broker's own verification is the proof — exactly as
+    // before — while every non-delegated root still fails closed.
+    match guard.identity_rejects(root) {
+        Some(true) => return false,
+        Some(false) => {}
+        None if !tcc_delegated_root(home, root) => return false,
+        None => {}
     }
     // "canonical existing directory": the live cwd must resolve to a real
     // directory, and that real directory must itself survive the HOME-ancestry
     // and secret-path guards, so a symlinked cwd cannot escape them.
-    let root_real = match std::fs::canonicalize(root) {
-        Ok(real) => {
+    let root_real = match resolve_bounded(root) {
+        ResolvedPath::Verified(real) => {
             if !real.is_dir() || guard.rejects(&real) || denied_secret_path(&real) {
                 return false;
             }
@@ -141,10 +304,11 @@ fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path
         // Documents/Desktop/Downloads existence, symlink resolution, and real
         // paths are verified by the stable broker (`herdr_fs_*`) or the
         // delegated utility pane (`herdr_exec`) instead — the same route the
-        // pre-existing protected-root command preflight already uses. Every
-        // other unresolvable path is refused.
-        Err(_) if tcc_delegated_root(home, root) => None,
-        Err(_) => return false,
+        // pre-existing protected-root command preflight already uses. That
+        // delegation proof is kept for every unresolvable state, so it survives
+        // a timeout; every other unresolvable path is refused.
+        _ if tcc_delegated_root(home, root) => None,
+        ResolvedPath::NotFound | ResolvedPath::Denied | ResolvedPath::TimedOut => return false,
     };
     // Exactly proven by live cwd: every cwd attached to this project resolves
     // to this root's real directory (or, when the real path is delegated to
@@ -153,8 +317,12 @@ fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path
     project
         .cwds
         .iter()
-        .all(|cwd| match (&root_real, std::fs::canonicalize(cwd)) {
-            (Some(root_real), Ok(cwd_real)) => &cwd_real == root_real,
+        .all(|cwd| match (&root_real, resolve_bounded(cwd)) {
+            (Some(root_real), ResolvedPath::Verified(cwd_real)) => &cwd_real == root_real,
+            // An unresolved cwd cannot borrow a verified root's authority just by
+            // spelling the same path. A proven absence or denial keeps the
+            // pre-existing exact-spelling comparison.
+            (Some(_), ResolvedPath::TimedOut) => false,
             _ => cwd == root,
         })
 }
@@ -180,11 +348,50 @@ struct FileIdentity {
     inode: u64,
 }
 
-/// Identity of `path`, following symlinks. `None` when the path cannot be
-/// stat'ed at all (missing, or TCC-blocked for the rotating runtime).
+/// Stable identity evidence for a path.
+///
+/// `Unknown` is not "different": the identity layer answers through the bounded
+/// slot, so a pending consent prompt or a denial means an alias of HOME cannot
+/// be ruled out and the guard rejects instead of guessing.
+// Non-Unix targets have no device+inode pair and only ever answer `Absent`.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedIdentity {
+    Verified(FileIdentity),
+    /// The path is proven not to exist, so it is no alias of HOME.
+    Absent,
+    /// Resolution or stat was denied or timed out; identity is unknowable.
+    Unknown,
+}
+
+/// Guard-level tests compare identities directly; a path that cannot be
+/// proven to exist has no identity to compare.
+#[cfg(all(test, unix))]
 fn path_identity(path: &Path) -> Option<FileIdentity> {
-    let metadata = std::fs::metadata(path).ok()?;
-    file_identity(&metadata)
+    match bounded_identity(path) {
+        BoundedIdentity::Verified(identity) => Some(identity),
+        BoundedIdentity::Absent | BoundedIdentity::Unknown => None,
+    }
+}
+
+/// Identity of `path`, following symlinks, resolved without parking the caller.
+#[cfg(unix)]
+fn bounded_identity(path: &Path) -> BoundedIdentity {
+    match resolve_bounded(path) {
+        ResolvedPath::Verified(real) => std::fs::metadata(&real)
+            .ok()
+            .and_then(|metadata| file_identity(&metadata))
+            .map_or(BoundedIdentity::Unknown, BoundedIdentity::Verified),
+        ResolvedPath::NotFound => BoundedIdentity::Absent,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => BoundedIdentity::Unknown,
+    }
+}
+
+#[cfg(not(unix))]
+fn bounded_identity(_path: &Path) -> BoundedIdentity {
+    // No portable device+inode pair here; the lexical and canonical-path layers
+    // decide exactly as before.
+    BoundedIdentity::Absent
 }
 
 #[cfg(unix)]
@@ -194,14 +401,6 @@ fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
-}
-
-#[cfg(not(unix))]
-fn file_identity(_metadata: &std::fs::Metadata) -> Option<FileIdentity> {
-    // No portable device+inode pair here; every caller also runs the lexical
-    // and canonical-path guards, and a non-Unix path that cannot be resolved
-    // is refused rather than allowed.
-    None
 }
 
 /// Rejects HOME itself, any ancestor of HOME, and any alternate spelling of
@@ -219,6 +418,10 @@ fn file_identity(_metadata: &std::fs::Metadata) -> Option<FileIdentity> {
 struct HomeGuard {
     spellings: Vec<PathBuf>,
     identities: std::collections::BTreeSet<FileIdentity>,
+    /// A HOME ancestor's identity could not be read, so an identified candidate
+    /// cannot be compared against it and must be rejected instead of treated as
+    /// a different directory.
+    incomplete_identity: bool,
 }
 
 impl HomeGuard {
@@ -231,31 +434,52 @@ impl HomeGuard {
         if let Some(primary) = firmlink_primary_spelling(home) {
             spellings.push(primary);
         }
-        let identities = home
-            .ancestors()
-            .filter_map(path_identity)
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut identities = std::collections::BTreeSet::new();
+        let mut incomplete_identity = false;
+        for ancestor in home.ancestors() {
+            match bounded_identity(ancestor) {
+                BoundedIdentity::Verified(identity) => {
+                    identities.insert(identity);
+                }
+                BoundedIdentity::Absent => {}
+                BoundedIdentity::Unknown => incomplete_identity = true,
+            }
+        }
         Self {
             spellings,
             identities,
+            incomplete_identity,
         }
     }
 
     fn rejects(&self, candidate: &Path) -> bool {
+        // Fail closed: an unknowable identity may be an alias of HOME.
+        self.rejects_lexically(candidate) || self.identity_rejects(candidate).unwrap_or(true)
+    }
+
+    /// Layer 1: HOME itself, its ancestors, and firmlink spellings.
+    fn rejects_lexically(&self, candidate: &Path) -> bool {
         let mut candidates = vec![candidate.to_path_buf()];
         if let Some(primary) = firmlink_primary_spelling(candidate) {
             candidates.push(primary);
         }
-        for candidate in &candidates {
-            if self
-                .spellings
+        candidates.iter().any(|candidate| {
+            self.spellings
                 .iter()
                 .any(|home| home == candidate || home.starts_with(candidate))
-            {
-                return true;
+        })
+    }
+
+    /// Layer 2: stable identity. `None` means the identity is unknowable, which
+    /// is not the same answer as "a different directory".
+    fn identity_rejects(&self, candidate: &Path) -> Option<bool> {
+        match bounded_identity(candidate) {
+            BoundedIdentity::Verified(identity) => {
+                Some(self.identities.contains(&identity) || self.incomplete_identity)
             }
+            BoundedIdentity::Unknown => None,
+            BoundedIdentity::Absent => Some(false),
         }
-        path_identity(candidate).is_some_and(|identity| self.identities.contains(&identity))
     }
 }
 
@@ -285,9 +509,17 @@ pub fn validate_existing(snapshot: &Value, input: &str) -> Result<ManagedPath, V
     validate_existing_scoped(
         snapshot,
         input,
-        &managed_roots(snapshot),
+        &git_root_kinds(&managed_roots(snapshot)),
         default_worktrees_root().as_deref(),
     )
+}
+
+/// Managed Git roots paired with their kind, for the shared scoped entry.
+fn git_root_kinds(roots: &[PathBuf]) -> Vec<(PathBuf, Option<RootKind>)> {
+    roots
+        .iter()
+        .map(|root| (root.clone(), Some(RootKind::Git)))
+        .collect()
 }
 
 /// Validate an existing path against managed Git roots from an already-derived
@@ -307,17 +539,33 @@ pub fn validate_existing_with_topology(
 fn validate_existing_scoped(
     snapshot: &Value,
     input: &str,
-    roots: &[PathBuf],
+    roots: &[(PathBuf, Option<RootKind>)],
     worktrees_root: Option<&Path>,
 ) -> Result<ManagedPath, Value> {
     if let Ok(resolved) = resolve_input(input)
-        && let Some(root) = worktrees_root.and_then(|worktrees_root| {
-            target_scoped_worktree_root_under(snapshot, &resolved, worktrees_root)
-        })
+        && let Some(worktrees_root) = worktrees_root
     {
-        return validate_existing_with_roots(&[root], input);
+        match target_scoped_worktree_root_under(snapshot, &resolved, worktrees_root) {
+            TargetScopedWorktree::Verified(root) => {
+                return validate_existing_with_kinds(&[(root, Some(RootKind::Git))], input);
+            }
+            // Reading the target as an ordinary path instead would let an
+            // undecided `.git` probe turn "unknown" into "not a worktree".
+            TargetScopedWorktree::Unknown => return Err(resolution_uncertain(&resolved)),
+            TargetScopedWorktree::NotAWorktree => {}
+        }
     }
-    validate_existing_with_roots(roots, input)
+    validate_existing_with_kinds(roots, input)
+}
+
+/// Fail-closed refusal for a target whose worktree status could not be decided.
+fn resolution_uncertain(path: &Path) -> Value {
+    json!({
+        "ok": false,
+        "reason": "path_resolution_uncertain",
+        "path": path.to_string_lossy(),
+        "message": "could not prove whether this path is a target-scoped Herdr worktree: the `.git` probe was denied or timed out (macOS consent prompt); retry once it is answered",
+    })
 }
 
 fn default_worktrees_root() -> Option<PathBuf> {
@@ -325,25 +573,51 @@ fn default_worktrees_root() -> Option<PathBuf> {
     Some(home.join(".herdr/worktrees"))
 }
 
+/// Whether a target-scoped path is its own linked worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetScopedWorktree {
+    /// The `.git` entry proving the root was found.
+    Verified(PathBuf),
+    /// The path is outside the worktrees root, or no `.git` entry exists.
+    NotAWorktree,
+    /// A `.git` probe was denied or timed out, so neither answer is proven.
+    Unknown,
+}
+
 fn target_scoped_worktree_root_under(
     snapshot: &Value,
     resolved: &Path,
     worktrees_root: &Path,
-) -> Option<PathBuf> {
+) -> TargetScopedWorktree {
     if !resolved.is_absolute() || !resolved.starts_with(worktrees_root) {
-        return None;
+        return TargetScopedWorktree::NotAWorktree;
     }
 
     let mut current = resolved.to_path_buf();
     let root = loop {
         if current == worktrees_root {
-            return None;
+            return TargetScopedWorktree::NotAWorktree;
         }
-        if current.join(".git").exists() {
-            break current;
+        // Only a resolved *directory* can hold a `.git` entry; probing below a
+        // file component would answer ENOTDIR, which is not an undecided probe.
+        let directory = match resolve_bounded(&current) {
+            ResolvedPath::Verified(real) if real.is_dir() => Some(real),
+            ResolvedPath::Verified(_) | ResolvedPath::NotFound => None,
+            ResolvedPath::Denied | ResolvedPath::TimedOut => {
+                return TargetScopedWorktree::Unknown;
+            }
+        };
+        if let Some(directory) = directory {
+            match resolve_bounded(&directory.join(".git")) {
+                ResolvedPath::Verified(_) => break current,
+                ResolvedPath::NotFound => {}
+                ResolvedPath::Denied | ResolvedPath::TimedOut => {
+                    return TargetScopedWorktree::Unknown;
+                }
+            }
         }
         if !current.pop() || !current.starts_with(worktrees_root) {
-            return None;
+            return TargetScopedWorktree::NotAWorktree;
         }
     };
 
@@ -376,7 +650,11 @@ fn target_scoped_worktree_root_under(
         .map(Path::new)
         .any(|checkout| checkout == root);
 
-    (live_cwd_declares_root || live_workspace_declares_root).then_some(root)
+    if live_cwd_declares_root || live_workspace_declares_root {
+        TargetScopedWorktree::Verified(root)
+    } else {
+        TargetScopedWorktree::NotAWorktree
+    }
 }
 
 /// Validate an existing path against the unified validated-root surface
@@ -393,9 +671,19 @@ fn validate_existing_validated_with_worktrees_root(
     validate_existing_scoped(
         snapshot,
         input,
-        &validated_roots_from(&projects::derive_routing(snapshot)),
+        &validated_roots_with_optional_kinds(&projects::derive_routing(snapshot)),
         worktrees_root.as_deref(),
     )
+}
+
+/// Validated roots paired with the kind their single verification pass proved.
+fn validated_roots_with_optional_kinds(
+    topology: &ProjectTopology,
+) -> Vec<(PathBuf, Option<RootKind>)> {
+    validated_roots_with_kinds(topology)
+        .into_iter()
+        .map(|(root, kind)| (root, Some(kind)))
+        .collect()
 }
 
 /// See [`validate_existing_validated`]. Reuses one routing topology per
@@ -404,7 +692,7 @@ pub fn validate_existing_validated_with_topology(
     topology: &ProjectTopology,
     input: &str,
 ) -> Result<ManagedPath, Value> {
-    validate_existing_with_roots(&validated_roots_from(topology), input)
+    validate_existing_with_kinds(&validated_roots_with_optional_kinds(topology), input)
 }
 
 /// Validate that `input` is exactly one root on the unified validated-root
@@ -456,6 +744,8 @@ fn validate_exact_root_with_roots(roots: &[PathBuf], input: &str) -> Result<Mana
         root: root.clone(),
         resolved: root.clone(),
         real: root,
+        // Metadata-only: this preflight never proves a root kind.
+        root_kind: None,
     })
 }
 
@@ -466,13 +756,28 @@ pub fn validate_existing_in_root(project_root: &Path, input: &str) -> Result<Man
 }
 
 fn validate_existing_with_roots(roots: &[PathBuf], input: &str) -> Result<ManagedPath, Value> {
+    let roots = roots
+        .iter()
+        .map(|root| (root.clone(), None))
+        .collect::<Vec<_>>();
+    validate_existing_with_kinds(&roots, input)
+}
+
+fn validate_existing_with_kinds(
+    roots: &[(PathBuf, Option<RootKind>)],
+    input: &str,
+) -> Result<ManagedPath, Value> {
     let resolved = resolve_input(input)?;
-    let Some(root) = containing_root(roots, &resolved).cloned() else {
+    let Some((root, root_kind)) = roots
+        .iter()
+        .find(|(root, _)| path_within(root, &resolved))
+        .cloned()
+    else {
         return Err(json!({
             "ok": false,
             "reason": "outside_managed_roots",
             "path": resolved.to_string_lossy(),
-            "managed_roots": roots.iter().map(|root| root.to_string_lossy()).collect::<Vec<_>>(),
+            "managed_roots": roots.iter().map(|(root, _)| root.to_string_lossy()).collect::<Vec<_>>(),
             "hint": outside_managed_roots_hint(),
         }));
     };
@@ -507,6 +812,7 @@ fn validate_existing_with_roots(roots: &[PathBuf], input: &str) -> Result<Manage
         root,
         resolved,
         real,
+        root_kind,
     })
 }
 
@@ -514,12 +820,13 @@ fn validate_existing_with_roots(roots: &[PathBuf], input: &str) -> Result<Manage
 ///
 /// Callers must still fail closed for operational roots when their safety
 /// depends on Git-dirty confirmation; see
-/// [`reject_operational_root_mutation`].
+/// [`reject_operational_root_mutation`] and the kind-carrying
+/// [`reject_operational_root_mutation_verified`].
 pub fn validate_target_validated_with_topology(
     topology: &ProjectTopology,
     input: &str,
 ) -> Result<ManagedPath, Value> {
-    validate_target_with_roots(&validated_roots_from(topology), input)
+    validate_target_with_kinds(&validated_roots_with_optional_kinds(topology), input)
 }
 
 /// Validate a writable target against one project root that was already
@@ -529,13 +836,28 @@ pub fn validate_target_in_root(project_root: &Path, input: &str) -> Result<Manag
 }
 
 fn validate_target_with_roots(roots: &[PathBuf], input: &str) -> Result<ManagedPath, Value> {
+    let roots = roots
+        .iter()
+        .map(|root| (root.clone(), None))
+        .collect::<Vec<_>>();
+    validate_target_with_kinds(&roots, input)
+}
+
+fn validate_target_with_kinds(
+    roots: &[(PathBuf, Option<RootKind>)],
+    input: &str,
+) -> Result<ManagedPath, Value> {
     let resolved = resolve_input(input)?;
-    let Some(root) = containing_root(roots, &resolved).cloned() else {
+    let Some((root, root_kind)) = roots
+        .iter()
+        .find(|(root, _)| path_within(root, &resolved))
+        .cloned()
+    else {
         return Err(json!({
             "ok": false,
             "reason": "outside_managed_roots",
             "path": resolved.to_string_lossy(),
-            "managed_roots": roots.iter().map(|root| root.to_string_lossy()).collect::<Vec<_>>(),
+            "managed_roots": roots.iter().map(|(root, _)| root.to_string_lossy()).collect::<Vec<_>>(),
             "hint": outside_managed_roots_hint(),
         }));
     };
@@ -594,6 +916,7 @@ fn validate_target_with_roots(roots: &[PathBuf], input: &str) -> Result<ManagedP
         root,
         resolved,
         real,
+        root_kind,
     })
 }
 
@@ -696,10 +1019,6 @@ pub(crate) fn denied_home_credential_path(path: &Path) -> bool {
 
 pub fn path_within(root: &Path, path: &Path) -> bool {
     path == root || path.starts_with(root)
-}
-
-fn containing_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
-    roots.iter().find(|root| path_within(root, path))
 }
 
 fn resolve_input(input: &str) -> Result<PathBuf, Value> {
@@ -1380,7 +1699,7 @@ mod tests {
         });
         assert_eq!(
             target_scoped_worktree_root_under(&live, &file, &worktrees_root),
-            Some(root.clone())
+            TargetScopedWorktree::Verified(root.clone())
         );
 
         let declared = json!({
@@ -1390,7 +1709,7 @@ mod tests {
         });
         assert_eq!(
             target_scoped_worktree_root_under(&declared, &file, &worktrees_root),
-            Some(root.clone())
+            TargetScopedWorktree::Verified(root.clone())
         );
 
         let unrelated = json!({
@@ -1399,7 +1718,7 @@ mod tests {
         });
         assert_eq!(
             target_scoped_worktree_root_under(&unrelated, &file, &worktrees_root),
-            None
+            TargetScopedWorktree::NotAWorktree
         );
         fs::remove_dir_all(worktrees_root).unwrap();
     }
@@ -1592,5 +1911,131 @@ mod tests {
 
         fs::remove_dir_all(outside).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A resolution fault is thread-local test state; every test clears it
+    /// before and after so a failing assertion cannot leak into the next one.
+    fn with_resolution_faults(assertions: impl FnOnce()) {
+        clear_resolution_faults();
+        assertions();
+        clear_resolution_faults();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_home_identity_timeout_refuses_an_operational_root() {
+        // Given a vcs-less project proven exactly by its live cwd, under an
+        // injected HOME, with every guard layer currently resolving.
+        let parent = plain_parent("identity", &["home", "project"]);
+        let home = parent.join("home");
+        let root = parent.join("project");
+        let project = vcs_less_project(&root);
+        assert!(
+            operational_root_eligible(&project, Some(&home)),
+            "the root is eligible while identity resolution works"
+        );
+
+        with_resolution_faults(|| {
+            // When the candidate's identity cannot be resolved, then the root
+            // is refused instead of being treated as a different directory.
+            inject_resolution_fault(&root, 0, ResolvedPath::TimedOut);
+            assert!(
+                !operational_root_eligible(&project, Some(&home)),
+                "an undecided candidate identity must not widen a root"
+            );
+        });
+
+        with_resolution_faults(|| {
+            // When a HOME ancestor's identity cannot be read, then an
+            // identified candidate cannot be compared and is refused.
+            inject_resolution_fault(&home, 0, ResolvedPath::TimedOut);
+            assert!(
+                !operational_root_eligible(&project, Some(&home)),
+                "an incomplete HOME identity set must fail closed"
+            );
+        });
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn user_worktree_git_probe_timeout_refuses_instead_of_parent_root() {
+        // Given a checked-out linked worktree under the target-scoped root with
+        // a live pane cwd proving it.
+        let worktrees_root = plain_parent("worktree-timeout", &[]);
+        let root = worktrees_root.join("repo").join("feature");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join(".git"),
+            "gitdir: /elsewhere/repo/.git/worktrees/feature\n",
+        )
+        .unwrap();
+        let file = root.join("src/lib.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let live = json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}],
+            "agents": []
+        });
+        let path = file.to_str().unwrap();
+        assert_eq!(
+            validate_existing_validated_with_worktrees_root(
+                &live,
+                path,
+                Some(worktrees_root.clone())
+            )
+            .expect("the worktree special case resolves while probes answer")
+            .root,
+            root
+        );
+
+        with_resolution_faults(|| {
+            // When the `.git` probe is denied or times out, then "worktree
+            // unknown" is not read as "not a worktree": the request is refused
+            // instead of falling back to ordinary root validation.
+            // Inject on both spellings: Windows probes the canonical
+            // (`\\?\`, long-name) form of the worktree directory.
+            inject_resolution_fault(&root.join(".git"), 0, ResolvedPath::TimedOut);
+            inject_resolution_fault(
+                &fs::canonicalize(&root).unwrap().join(".git"),
+                0,
+                ResolvedPath::TimedOut,
+            );
+            let refused = validate_existing_validated_with_worktrees_root(
+                &live,
+                path,
+                Some(worktrees_root.clone()),
+            )
+            .expect_err("an undecided worktree probe must fail closed");
+            assert_eq!(refused["reason"], "path_resolution_uncertain");
+        });
+        fs::remove_dir_all(worktrees_root).unwrap();
+    }
+
+    #[test]
+    fn user_operational_root_write_reuses_the_verified_kind() {
+        // Given an operational root proven by its exact live cwd.
+        let parent = plain_parent("write-kind", &["project"]);
+        let root = parent.join("project");
+        let snap = snapshot(&root);
+        let topology = projects::derive_routing(&snap);
+        let target = root.join("artifact.md");
+        let path = target.to_str().unwrap();
+
+        // When the target is validated, then the write path refuses with the
+        // operational-root reason without probing the root a second time.
+        clear_resolution_faults();
+        let validated = validate_target_validated_with_topology(&topology, path).unwrap();
+        assert_eq!(validated.root_kind, Some(RootKind::Operational));
+        let probes_for_validation = resolution_count(&root);
+
+        clear_resolution_faults();
+        let refused = crate::fs_mutation::write_bytes(&snap, path, b"content", true, true, true);
+        assert_eq!(refused["reason"], "operational_root_mutation_unsupported");
+        assert_eq!(
+            resolution_count(&root),
+            probes_for_validation,
+            "a write must reuse the verified root kind, not re-probe the root"
+        );
+        clear_resolution_faults();
+        fs::remove_dir_all(parent).unwrap();
     }
 }

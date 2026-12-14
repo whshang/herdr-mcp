@@ -92,10 +92,34 @@ fn fs_snapshot_from_ownership(
             "message": message,
         })
     })?;
-    let (cwds, agents) = proven_local_topology(&listed, &excluded, &gaps);
+    let (cwds, agents) = proven_local_topology(&listed, &excluded, &gaps)
+        .map_err(|_| busy_agent_scope_unproven_error("terminal.list"))?;
     Ok(projects::proven_cwd_broker_snapshot_with_agents(
         &cwds, &agents,
     ))
+}
+
+/// Fail-closed refusal when a working terminal's root scope could not be proven.
+///
+/// Busy-agent evidence is never dropped to keep the request going: the write
+/// path that observes it would otherwise treat an occupied root as idle.
+fn busy_agent_scope_unproven_error(operation: &str) -> Value {
+    let mut result = json!({
+        "ok": false,
+        "code": "core_topology_unproven",
+        "operation": operation,
+        "runtime_backend": "herdr-core",
+        "fallback_allowed": false,
+        "retryable": true,
+        "delivery_state": "not_delivered",
+        "message": "a working terminal's directory could not be resolved against the proven roots (macOS TCC resolution timed out or was denied); busy-agent evidence was not discarded and this request is refused until it can be verified",
+    });
+    if operation == "herdr_exec"
+        && let Some(object) = result.as_object_mut()
+    {
+        exec_evidence::insert_control_plane_rejection(object);
+    }
+    result
 }
 
 fn core_topology_unproven_exec_error(message: String) -> Value {
@@ -122,7 +146,8 @@ fn proven_workspace_snapshot(
     gaps: &[SpawnGap],
 ) -> Result<Value, Value> {
     let spaces = parse_workspace_layout(layout_doc)?;
-    let (cwds, agents) = proven_local_topology(list_result, excluded_addresses, gaps);
+    let (cwds, agents) = proven_local_topology(list_result, excluded_addresses, gaps)
+        .map_err(|_| busy_agent_scope_unproven_error("herdr_exec"))?;
     let terminals = list_result
         .get("terminals")
         .and_then(Value::as_array)
@@ -334,13 +359,25 @@ pub(crate) fn proven_local_cwds(
         .collect()
 }
 
+/// A working terminal whose directory could not be compared with the proven
+/// roots.
+///
+/// Its busy-agent row must not silently vanish: a write that needs
+/// `confirm_busy` would then proceed as if no agent were working. The snapshot
+/// is refused instead, and a later request answers once resolution works again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BusyAgentScopeUnproven;
+
+/// Proven pane cwd rows plus the busy-agent rows discovered alongside them.
+type ProvenLocalTopology = (Vec<(String, PathBuf)>, Vec<Value>);
+
 fn proven_local_topology(
     list_result: &Value,
     excluded_addresses: &BTreeSet<String>,
     gaps: &[SpawnGap],
-) -> (Vec<(String, PathBuf)>, Vec<Value>) {
+) -> Result<ProvenLocalTopology, BusyAgentScopeUnproven> {
     let Some(terminals) = list_result.get("terminals").and_then(Value::as_array) else {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let eligible = eligible_local_terminals(terminals, excluded_addresses, gaps);
     let mut eligible_addrs = BTreeSet::new();
@@ -356,13 +393,14 @@ fn proven_local_topology(
         }
     }
     if eligible.is_empty() {
-        return (cwds, agents);
+        return Ok((cwds, agents));
     }
     // A runtime-owned or spawn-gap terminal never contributes a new root, but
     // when it is actively working inside a root already proven by an eligible
     // terminal, surface it to `mutation::check_with_topology` so writes still
     // see the busy agent. Binding it to the eligible terminal's own cwd keeps
     // the derived root set byte-for-byte identical.
+    let mut unproven_busy_agent = false;
     for terminal in terminals {
         let Some(address) = local_live_address(terminal) else {
             continue;
@@ -384,17 +422,32 @@ fn proven_local_topology(
         else {
             continue;
         };
-        let Some((_, eligible_cwd, _, _)) = eligible
-            .iter()
-            .find(|(_, _, eligible_real, _)| same_root_scope(&real, eligible_real))
-        else {
+        let mut matched = None;
+        let mut comparison_unknown = false;
+        for (_, eligible_cwd, eligible_real, _) in &eligible {
+            match same_root_scope(&real, eligible_real) {
+                RootScope::Same => {
+                    matched = Some(eligible_cwd);
+                    break;
+                }
+                RootScope::Different => {}
+                RootScope::Unknown => comparison_unknown = true,
+            }
+        }
+        let Some(eligible_cwd) = matched else {
+            // An undecided comparison may hide "this agent works inside a
+            // proven root", so the evidence is refused, not dropped.
+            unproven_busy_agent |= comparison_unknown;
             continue;
         };
         let pane_id = format!("core:{address}");
         cwds.push((pane_id.clone(), eligible_cwd.clone()));
         agents.push(working_agent_row(&pane_id, terminal));
     }
-    (cwds, agents)
+    if unproven_busy_agent {
+        return Err(BusyAgentScopeUnproven);
+    }
+    Ok((cwds, agents))
 }
 
 fn eligible_local_terminals(
@@ -472,30 +525,61 @@ fn working_agent_row(pane_id: &str, terminal: &Value) -> Value {
     })
 }
 
-fn same_root_scope(worker_real: &Path, eligible_real: &Path) -> bool {
+fn same_root_scope(worker_real: &Path, eligible_real: &Path) -> RootScope {
     if worker_real == eligible_real {
-        return true;
+        return RootScope::Same;
     }
     match (
         unprotected_git_toplevel(worker_real),
         unprotected_git_toplevel(eligible_real),
     ) {
-        (Some(left), Some(right)) => left == right,
-        _ => false,
+        (GitToplevel::Repo(left), GitToplevel::Repo(right)) => {
+            if left == right {
+                RootScope::Same
+            } else {
+                RootScope::Different
+            }
+        }
+        // An undecided walk may still hide a shared toplevel, so it is never
+        // reported as "different".
+        (GitToplevel::Unknown, _) | (_, GitToplevel::Unknown) => RootScope::Unknown,
+        _ => RootScope::Different,
     }
 }
 
-fn unprotected_git_toplevel(dir: &Path) -> Option<PathBuf> {
+/// Whether two directories belong to the same proven root scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootScope {
+    Same,
+    Different,
+    /// A `.git` walk was denied or timed out, so neither answer is proven.
+    Unknown,
+}
+
+/// Outcome of walking ancestors for a `.git` entry.
+#[derive(Debug, Clone)]
+enum GitToplevel {
+    Repo(PathBuf),
+    /// The whole ancestor chain was inspected and holds no `.git`.
+    NoRepo,
+    /// A component could not be probed (protected, denied, or timed out).
+    Unknown,
+}
+
+fn unprotected_git_toplevel(dir: &Path) -> GitToplevel {
     let mut current = dir.to_path_buf();
     loop {
         if crate::macos_permissions::runtime_must_not_probe(&current) {
-            return None;
+            return GitToplevel::Unknown;
         }
-        if current.join(".git").exists() {
-            return Some(current);
+        match crate::fs_security::resolve_bounded(&current.join(".git")) {
+            crate::fs_security::ResolvedPath::Verified(_) => return GitToplevel::Repo(current),
+            crate::fs_security::ResolvedPath::NotFound => {}
+            crate::fs_security::ResolvedPath::Denied
+            | crate::fs_security::ResolvedPath::TimedOut => return GitToplevel::Unknown,
         }
         if !current.pop() {
-            return None;
+            return GitToplevel::NoRepo;
         }
     }
 }
@@ -560,8 +644,9 @@ fn local_process_exists(_pid: i32) -> bool {
 }
 
 /// Both cwds must resolve here to one real directory. A protected path is
-/// not probed by this process: without that proof the terminal contributes
-/// nothing, and the request does not fall back to the TUI snapshot.
+/// not probed by this process, and an undecided resolution is not proof of
+/// anything: without that proof the terminal contributes nothing, and the
+/// request does not fall back to the TUI snapshot.
 fn same_real_directory(left: &Path, right: &Path) -> Option<PathBuf> {
     if !left.is_absolute() || !right.is_absolute() {
         return None;
@@ -571,8 +656,16 @@ fn same_real_directory(left: &Path, right: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let left = std::fs::canonicalize(left).ok()?;
-    let right = std::fs::canonicalize(right).ok()?;
+    let crate::fs_security::ResolvedPath::Verified(left) =
+        crate::fs_security::resolve_bounded(left)
+    else {
+        return None;
+    };
+    let crate::fs_security::ResolvedPath::Verified(right) =
+        crate::fs_security::resolve_bounded(right)
+    else {
+        return None;
+    };
     if !left.is_dir() || !right.is_dir() {
         return None;
     }
@@ -600,17 +693,60 @@ fn same_directory_identity(left: &Path, right: &Path) -> bool {
     left == right
 }
 
+/// Whether a spawn gap covers this terminal's proven real directory.
+///
+/// The gap's own directory is resolved through the bounded slot: a gap that can
+/// no longer be proven (denied or timed out) keeps distrusting the terminal, so
+/// an unresolvable gap can never drop the exclusion and let the terminal
+/// contribute a root.
 fn gap_distrusts(gap: &SpawnGap, terminal: &Value, real: &Path) -> bool {
-    let Some(scope) = same_real_directory(&gap.cwd, &gap.cwd) else {
-        return false;
-    };
-    if real != scope && !real.starts_with(&scope) {
-        return false;
+    match gap_scope(&gap.cwd) {
+        GapScope::Verified(scope) => {
+            if real != scope && !real.starts_with(&scope) {
+                return false;
+            }
+            !created_before(&gap.since_ms, terminal)
+        }
+        // A directory that no longer exists covers no existing directory.
+        GapScope::Absent => false,
+        // The scope cannot be compared, so only a receipt proving the terminal
+        // predates the gap keeps it: dropping the exclusion here would let the
+        // unproven spawn contribute a root.
+        GapScope::Unknown => !created_before(&gap.since_ms, terminal),
     }
-    !matches!(
+}
+
+/// Whether the terminal's creation receipt proves it predates the spawn.
+fn created_before(since_ms: &u64, terminal: &Value) -> bool {
+    matches!(
         terminal.get("created_ms").and_then(Value::as_u64),
-        Some(created_ms) if created_ms < gap.since_ms
+        Some(created_ms) if created_ms < *since_ms
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GapScope {
+    Verified(PathBuf),
+    /// The gap directory is proven not to exist.
+    Absent,
+    /// The gap directory could not be probed (protected, denied, or timed out).
+    Unknown,
+}
+
+fn gap_scope(cwd: &Path) -> GapScope {
+    if !cwd.is_absolute() || crate::macos_permissions::runtime_must_not_probe(cwd) {
+        return GapScope::Unknown;
+    }
+    match crate::fs_security::resolve_bounded(cwd) {
+        crate::fs_security::ResolvedPath::Verified(scope) if scope.is_dir() => {
+            GapScope::Verified(scope)
+        }
+        crate::fs_security::ResolvedPath::Verified(_) => GapScope::Absent,
+        crate::fs_security::ResolvedPath::NotFound => GapScope::Absent,
+        crate::fs_security::ResolvedPath::Denied | crate::fs_security::ResolvedPath::TimedOut => {
+            GapScope::Unknown
+        }
+    }
 }
 
 #[cfg(test)]
@@ -630,6 +766,139 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A resolution fault is thread-local test state; every test clears it
+    /// before and after so a failing assertion cannot leak into the next one.
+    #[cfg(unix)]
+    fn with_resolution_faults(assertions: impl FnOnce()) {
+        crate::fs_security::clear_resolution_faults();
+        assertions();
+        crate::fs_security::clear_resolution_faults();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_symlink_timeout_keeps_the_spawn_gap_and_does_not_widen_a_root() {
+        // Given a spawn gap whose directory is a symlink into an unrelated
+        // directory, so the gap does not cover the live terminal.
+        let dir = unique_dir("gap");
+        let other = unique_dir("other");
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        let listed = json!({"terminals": [{
+            "address":"t1", "state":"live", "cwd":dir,
+            "foreground":{"pid":std::process::id(), "cwd":dir}
+        }]});
+        let gaps = [SpawnGap {
+            cwd: alias.clone(),
+            since_ms: 1,
+        }];
+        assert_eq!(
+            proven_local_cwds(&listed, &BTreeSet::new(), &gaps).len(),
+            1,
+            "a gap that covers another directory must not exclude this terminal"
+        );
+
+        with_resolution_faults(|| {
+            // When the gap's own directory cannot be resolved (a pending macOS
+            // consent prompt), only a receipt proving the terminal predates the
+            // spawn may keep it.
+            crate::fs_security::inject_resolution_fault(
+                &alias,
+                0,
+                crate::fs_security::ResolvedPath::TimedOut,
+            );
+            assert!(
+                proven_local_cwds(&listed, &BTreeSet::new(), &gaps).is_empty(),
+                "an unresolvable spawn gap must exclude, never contribute"
+            );
+
+            // Then an unverified directory identity cannot widen a root: the
+            // alias stays out of the validated root set.
+            let snapshot = json!({
+                "panes": [{"pane_id":"p1","cwd":dir},{"pane_id":"p2","cwd":alias}],
+                "agents": []
+            });
+            let topology = projects::derive_routing(&snapshot);
+            assert_eq!(
+                crate::fs_security::validated_roots_from(&topology),
+                vec![dir.clone()],
+                "a timed-out identity must not add the alias root"
+            );
+
+            // The very same snapshot does prove the alias once resolution
+            // works, so the assertion above is not vacuous.
+            crate::fs_security::clear_resolution_faults();
+            let proven = crate::fs_security::validated_roots_from(&topology);
+            assert!(
+                proven.contains(&alias),
+                "the alias is a proven operational root without the fault: {proven:?}"
+            );
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_busy_agent_scope_timeout_refuses_the_snapshot() {
+        // Given an eligible terminal at a root and a working runtime-owned
+        // terminal in a subdirectory of it.
+        let dir = unique_dir("busy-scope");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pid = std::process::id();
+        let listed = json!({"terminals": [
+            {
+                "address": "t1",
+                "state": "live",
+                "cwd": dir,
+                "foreground": {"pid": pid, "cwd": dir}
+            },
+            {
+                "address": "t4",
+                "state": "live",
+                "cwd": sub,
+                "foreground": {"pid": pid, "cwd": sub},
+                "status": {"state": "working", "app": "pi"}
+            }
+        ]});
+        let layout = json!({
+            "version": 7,
+            "value": {"spaces": [{
+                "id": "spA",
+                "tabs": [{"id": "tbA", "root": {
+                    "type": "block", "id": "p1", "content": {"terminal": "t1"}
+                }}]
+            }]}
+        });
+        let mut excluded = BTreeSet::new();
+        excluded.insert("t4".to_owned());
+
+        // The shared toplevel walk only happens for the excluded worker, so
+        // this snapshot is fine while `.git` probes answer.
+        assert!(
+            proven_workspace_snapshot(&listed, &layout, &excluded, &[]).is_ok(),
+            "an ordinary snapshot without a pending prompt still resolves"
+        );
+
+        with_resolution_faults(|| {
+            // When the `.git` walk is denied or times out, then the busy-agent
+            // evidence is refused instead of being silently discarded.
+            crate::fs_security::inject_resolution_fault(
+                &dir.join(".git"),
+                0,
+                crate::fs_security::ResolvedPath::TimedOut,
+            );
+            let refused = proven_workspace_snapshot(&listed, &layout, &excluded, &[])
+                .expect_err("unverifiable busy-agent evidence must not be dropped");
+            assert_eq!(refused["code"], "core_topology_unproven");
+            assert_eq!(refused["operation"], "herdr_exec");
+            assert_eq!(refused["delivery_state"], "not_delivered");
+            assert_eq!(refused["fallback_allowed"], false);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
