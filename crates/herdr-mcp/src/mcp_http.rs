@@ -10852,6 +10852,418 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_dispatch_result_route_blocks_wrong_account_and_settles_across_reload() {
+        use crate::state_store::{
+            BrowserDeliveryState, BrowserDispatchReservation, BrowserDispatchReserveInput,
+            BrowserDispatchUpdateInput, BrowserEndpointConsentInput,
+            BrowserEndpointRegistrationInput, BrowserProviderObservationInput,
+            BrowserResourceObservationInput, WorkMemoryBindingInput,
+        };
+        const WORK_CHAIN: &str = "wc_efefefefefefefefefefefefefefefef";
+        let root = test_root("browser-dispatch-result-acciso");
+        let mut extension_state = test_state(&root);
+        extension_state.trusted_extension_ipc = true;
+        let store = extension_state.state_store.clone();
+        let (
+            endpoint_ref,
+            account_a_ref,
+            account_b_ref,
+            space_a_ref,
+            session_a_ref,
+            session_b_ref,
+            foreign_account_ref,
+            dispatch_id,
+        ) = {
+            let mut guard = store.lock().unwrap();
+            let endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "dispatch-result-acciso-seed",
+                    browser_family: "chrome",
+                    extension_version: "0.1.262",
+                    observed_at: 10,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 7,
+                    capabilities_json: r#"{"operations":["composer.submit","generation.status"]}"#,
+                    observed_at: 11,
+                })
+                .unwrap();
+            let account_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acciso-account-a",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 12,
+                })
+                .unwrap();
+            let account_b = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acciso-account-b",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 12,
+                })
+                .unwrap();
+            let space_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "space",
+                    parent_ref: Some(&account_a.resource_ref),
+                    native_identity: "acciso-space-a",
+                    display_label: Some("Project A"),
+                    observation_generation: 7,
+                    observed_at: 13,
+                })
+                .unwrap();
+            let session_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&space_a.resource_ref),
+                    native_identity: "acciso-session-a",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 14,
+                })
+                .unwrap();
+            let session_b = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&account_b.resource_ref),
+                    native_identity: "acciso-session-b",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 14,
+                })
+                .unwrap();
+            let foreign_endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "dispatch-result-acciso-foreign-seed",
+                    browser_family: "chrome",
+                    extension_version: "0.1.262",
+                    observed_at: 10,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &foreign_endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 7,
+                    capabilities_json: r#"{"operations":["composer.submit","generation.status"]}"#,
+                    observed_at: 11,
+                })
+                .unwrap();
+            let foreign_account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &foreign_endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acciso-foreign-account",
+                    display_label: None,
+                    observation_generation: 7,
+                    observed_at: 12,
+                })
+                .unwrap();
+            guard
+                .set_browser_endpoint_consent(BrowserEndpointConsentInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    expected_revision: 0,
+                    webchat_control_allowed: true,
+                    tool_bridge_allowed: false,
+                    tool_bridge_mutation_allowed: false,
+                    observed_at: 15,
+                })
+                .unwrap();
+            guard
+                .bind_work_memory(WorkMemoryBindingInput {
+                    continuity_id: "wm:dispatch-result-acciso",
+                    project_ref: "project:dispatch-result-acciso",
+                    repo_id: "github.com/whshang/herdr-mcp",
+                    work_chain_id: WORK_CHAIN,
+                    provider: "chatgpt",
+                    account_ref: Some(&account_a.resource_ref),
+                    space_ref: Some(&space_a.resource_ref),
+                    session_ref: &session_a.resource_ref,
+                    bound_at: 16,
+                })
+                .unwrap();
+            let digest = |value: &str| format!("{:x}", Sha256::digest(value.as_bytes()));
+            let required_apps: [&str; 0] = [];
+            let BrowserDispatchReservation::Reserved(dispatch) = guard
+                .reserve_browser_dispatch(BrowserDispatchReserveInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    operation: "browser_dispatch.submit",
+                    target_session_ref: &session_a.resource_ref,
+                    request_digest: &digest("acciso-result-request"),
+                    message_digest: &digest("acciso-result-message"),
+                    message_canonical_digest: None,
+                    reasoning_effort: None,
+                    required_apps: &required_apps,
+                    expected_generation: 7,
+                    idempotency_key_digest: &digest("acciso-result-key"),
+                    parent_dispatch_id: None,
+                    authorization: None,
+                    work_chain_id: Some(WORK_CHAIN),
+                    lane_id: Some("lane-acciso"),
+                    created_at: 17,
+                })
+                .unwrap()
+            else {
+                panic!("expected a reserved dispatch");
+            };
+            guard
+                .update_browser_dispatch(BrowserDispatchUpdateInput {
+                    dispatch_id: &dispatch.dispatch_id,
+                    expected_generation: 7,
+                    delivery_state: BrowserDeliveryState::Applied,
+                    generation_owner: Some(7),
+                    accepted_user_message_ref: None,
+                    updated_at: 18,
+                })
+                .unwrap();
+            guard
+                .record_browser_dispatch_accepted_message(
+                    &dispatch.dispatch_id,
+                    7,
+                    "provider-user-a",
+                    19,
+                )
+                .unwrap();
+            (
+                endpoint.endpoint_ref,
+                account_a.resource_ref,
+                account_b.resource_ref,
+                space_a.resource_ref,
+                session_a.resource_ref,
+                session_b.resource_ref,
+                foreign_account.resource_ref,
+                dispatch.dispatch_id,
+            )
+        };
+
+        let db_path = root.join("state-test.db");
+        let settlement_counts = || -> (i64, i64, Option<i64>) {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let turns = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM continuity_turns WHERE continuity_id = 'wm:dispatch-result-acciso' AND role = 'assistant'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            let evidence = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM continuity_evidence WHERE continuity_id = 'wm:dispatch-result-acciso' AND kind = 'browser_result'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            let settled_at = store
+                .lock()
+                .unwrap()
+                .browser_dispatch(&dispatch_id)
+                .unwrap()
+                .unwrap()
+                .result_settled_at;
+            (turns, evidence, settled_at)
+        };
+
+        let app = candidate_router(extension_state);
+        let request = |payload: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/extension/browser/registry")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+
+        // 1. Wrong account session must fail closed with zero state updates.
+        let wrong_session = json!({
+            "operation": "dispatch.result",
+            "dispatch_id": dispatch_id,
+            "provider": "chatgpt",
+            "session_ref": session_b_ref,
+            "expected_generation": 7,
+            "accepted_user_message_ref": "provider-user-a",
+            "assistant_message_ref": "provider-assistant-wrong-session",
+            "assistant_text": "wrong account session answer",
+            "observed_at": 20
+        });
+        let response = app.clone().oneshot(request(wrong_session)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let err: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err["code"], "browser_dispatch_result_unmatched");
+        assert_eq!(settlement_counts(), (0, 0, None));
+
+        // 2. Re-scoped / foreign account lineage must fail closed with zero state updates.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE browser_resources SET parent_ref = ?2 WHERE resource_ref = ?1",
+                rusqlite::params![space_a_ref, foreign_account_ref],
+            )
+            .unwrap();
+        }
+        let valid_payload = json!({
+            "operation": "dispatch.result",
+            "dispatch_id": dispatch_id,
+            "provider": "chatgpt",
+            "session_ref": session_a_ref,
+            "expected_generation": 7,
+            "accepted_user_message_ref": "provider-user-a",
+            "assistant_message_ref": "provider-assistant-a",
+            "assistant_text": "account A worker answer",
+            "observed_at": 21
+        });
+        let response = app
+            .clone()
+            .oneshot(request(valid_payload.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let err: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err["code"], "browser_dispatch_result_account_mismatch");
+        assert_eq!(settlement_counts(), (0, 0, None));
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE browser_resources SET parent_ref = ?2 WHERE resource_ref = ?1",
+                rusqlite::params![space_a_ref, account_a_ref],
+            )
+            .unwrap();
+        }
+
+        // 3. Mismatched Work Memory binding account must fail closed with zero state updates.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE continuity_provider_bindings SET account_ref = ?1 WHERE continuity_id = 'wm:dispatch-result-acciso'",
+                rusqlite::params![account_b_ref],
+            )
+            .unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(request(valid_payload.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let err: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err["code"], "browser_dispatch_result_account_mismatch");
+        assert_eq!(settlement_counts(), (0, 0, None));
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE continuity_provider_bindings SET account_ref = ?1 WHERE continuity_id = 'wm:dispatch-result-acciso'",
+                rusqlite::params![account_a_ref],
+            )
+            .unwrap();
+        }
+
+        // 4. Cross-reload original generation settlement (re-observed at generation 8, dispatch was 7).
+        {
+            let mut guard = store.lock().unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 8,
+                    capabilities_json: r#"{"operations":["composer.submit","generation.status"]}"#,
+                    observed_at: 25,
+                })
+                .unwrap();
+            guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acciso-account-a",
+                    display_label: None,
+                    observation_generation: 8,
+                    observed_at: 26,
+                })
+                .unwrap();
+            guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "space",
+                    parent_ref: Some(&account_a_ref),
+                    native_identity: "acciso-space-a",
+                    display_label: Some("Project A"),
+                    observation_generation: 8,
+                    observed_at: 27,
+                })
+                .unwrap();
+            guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&space_a_ref),
+                    native_identity: "acciso-session-a",
+                    display_label: None,
+                    observation_generation: 8,
+                    observed_at: 28,
+                })
+                .unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(request(valid_payload.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let settled: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(settled["ok"], true);
+        assert_eq!(settled["result_settled"], true);
+        assert_eq!(settled["replayed"], false);
+        assert_eq!(settlement_counts(), (1, 1, Some(21)));
+
+        // 5. Idempotent replay after reload succeeds without duplicating turns or evidence.
+        let response = app.oneshot(request(valid_payload)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let replay: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(replay["ok"], true);
+        assert_eq!(replay["result_settled"], true);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["result_evidence_id"], settled["result_evidence_id"]);
+        assert_eq!(settlement_counts(), (1, 1, Some(21)));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn browser_actuation_result_is_trusted_ipc_only_and_correlated() {
         let root = test_root("browser-actuation-route");
         let request = |payload: Value| {

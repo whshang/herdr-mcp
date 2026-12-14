@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.262";
+const H2W_SCRIPT_VERSION = "0.1.263";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -3571,6 +3571,90 @@ function mainWorldActuationScopeError(msg, tabId) {
   }
   return null;
 }
+
+/**
+ * Verify that an inbound settlement report comes from a tab whose current
+ * Browser Registry scope still owns the reported session and account, while
+ * allowing an original dispatch generation to settle after a page reload.
+ */
+function browserResultScopeError({ provider, sessionRef, dispatchGeneration }, sender) {
+  const normalizedProvider = provider === "claude.ai" ? "claude" : String(provider || "").trim();
+  const providerEntry = typeof getProviderEntry === "function"
+    ? getProviderEntry(normalizedProvider)
+    : null;
+  if (providerEntry?.tier === "experimental"
+      && typeof experimentalSiteEnabled === "function"
+      && !experimentalSiteEnabled(normalizedProvider)) {
+    return "experimental_site_disabled";
+  }
+  const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+  if (tabId === null) return null;
+  if (sender?.frameId !== undefined && sender.frameId !== 0) {
+    return "browser_result_session_mismatch";
+  }
+  if (typeof sender?.documentLifecycle === "string"
+      && sender.documentLifecycle.trim().toLowerCase() !== "active") {
+    return "browser_result_session_mismatch";
+  }
+  if (normalizedProvider === "z.ai" || normalizedProvider === "deepseek") {
+    return null;
+  }
+  const regState = typeof tabRegistrationStates !== "undefined"
+    ? (tabRegistrationStates.get(tabId) || null)
+    : null;
+  if (regState?.identityStatus === "missing") {
+    return "browser_result_account_unavailable";
+  }
+  const scope = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  if (regState && (!scope || !scope.accountRef)) {
+    return "browser_result_account_unavailable";
+  }
+  if (scope) {
+    if (scope.provider && scope.provider !== normalizedProvider) {
+      return "browser_result_account_mismatch";
+    }
+    if (!scope.accountRef) {
+      return "browser_result_account_unavailable";
+    }
+    if (Number.isSafeInteger(dispatchGeneration)
+        && dispatchGeneration >= 1
+        && Number.isSafeInteger(scope.observationGeneration)
+        && scope.observationGeneration < dispatchGeneration) {
+      return "browser_result_session_mismatch";
+    }
+  }
+  if (typeof browserSessionTargets !== "undefined") {
+    const mapped = browserSessionTargets.get(sessionRef) || null;
+    if (scope && !mapped) {
+      return "browser_result_session_mismatch";
+    }
+    if (mapped) {
+      if (mapped.provider && mapped.provider !== normalizedProvider) {
+        return "browser_result_session_mismatch";
+      }
+      if (mapped.tabId !== tabId) {
+        return "browser_result_session_mismatch";
+      }
+      if (mapped.accountRef) {
+        if (!scope?.accountRef) {
+          return "browser_result_account_unavailable";
+        }
+        if (mapped.accountRef !== scope.accountRef) {
+          return "browser_result_account_mismatch";
+        }
+      }
+    }
+    for (const [otherRef, otherTarget] of browserSessionTargets.entries()) {
+      if (otherRef !== sessionRef && otherTarget?.tabId === tabId) {
+        return "browser_result_session_mismatch";
+      }
+    }
+  }
+  return null;
+}
+
 function buildMainWorldIdentityFence(msg, tabId) {
   const expectedSessionRef = typeof msg?.expectedSessionRef === "string"
     ? msg.expectedSessionRef.trim()
@@ -15530,6 +15614,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           || !assistantMessageRef
           || !assistantText) {
         sendResponse({ ok: false, skipped: true, error: "browser_result_fields_incomplete" });
+        return;
+      }
+      if (typeof configReady !== "undefined") await configReady;
+      const scopeError = typeof browserResultScopeError === "function"
+        ? browserResultScopeError({ provider, sessionRef, dispatchGeneration: generation }, sender)
+        : null;
+      if (scopeError) {
+        sendResponse({ ok: false, skipped: true, error: scopeError });
         return;
       }
       try {

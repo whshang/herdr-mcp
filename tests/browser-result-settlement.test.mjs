@@ -739,3 +739,574 @@ test("user dispatches to a hidden worker | Given a hidden worker tab on the crea
   assert.match(hidden, /registerCurrentConversation\("poll-hidden"\)/);
   assert.doesNotMatch(hidden, /ensureQueuedInsertButton|app-identity/);
 });
+
+test("user never reports a wrong-account settlement from direct report, snapshot turn, or backfill | Given an accepted ChatGPT dispatch registered to account A | When live account switches to account B or becomes unavailable before or during reportBrowserResultSettlement, h2w_snapshot_turn, or backfillCurrentChatGptContinuity | Then zero h2w_browser_result messages are sent, title reapply does not run, and stale registration is cleared", { timeout: 10000 }, async () => {
+  const snapshotStart = wakeSource.indexOf('      if (msg?.type === "h2w_snapshot_turn") {');
+  const snapshotEnd = wakeSource.indexOf('      if (msg?.type === "h2w_handoff_prompt") {', snapshotStart);
+  assert.ok(snapshotStart >= 0 && snapshotEnd > snapshotStart, "h2w_snapshot_turn handler must remain extractable");
+  const snapshotSource = wakeSource.slice(snapshotStart, snapshotEnd);
+
+  const backfillStart = wakeSource.indexOf("  async function backfillCurrentChatGptContinuity(");
+  const backfillEnd = wakeSource.indexOf("  async function browserAccountNativeIdentity()", backfillStart);
+  assert.ok(backfillStart >= 0 && backfillEnd > backfillStart, "backfillCurrentChatGptContinuity must remain extractable");
+  const backfillSource = wakeSource.slice(backfillStart, backfillEnd);
+
+  const buildAccountHarness = ({ liveAccountFn, initialAccount = "acct-A" } = {}) => {
+    const sent = [];
+    const resultPosts = [];
+    const reapplyCalls = [];
+    const resetCalls = [];
+    const assignments = new Map([[
+      "br_sess_A",
+      {
+        dispatchId: TEST_DISPATCH_ID,
+        generation: 7,
+        acceptedUserMessageRef: "user-msg-1",
+        reportedAssistantRef: null,
+      },
+    ]]);
+    const state = {
+      registeredBrowserSessionRef: "br_sess_A",
+      registeredBrowserGeneration: 7,
+      registeredConvKey: "https://chatgpt.com/c/conv-1",
+      registeredAccountNativeIdentity: initialAccount,
+    };
+    const sendBg = async (payload) => {
+      sent.push(payload);
+      if (payload?.type === "h2w_browser_result") resultPosts.push(payload);
+      if (payload?.type === "h2w_continuity_backfill") return { ok: true };
+      return { ok: true };
+    };
+    const adapter = {
+      name: "chatgpt",
+      getConversationKey: () => state.registeredConvKey || "https://chatgpt.com/c/conv-1",
+      getAccountObservation: () => liveAccountFn(),
+    };
+    const resetRegistrationOnAccountSwitch = (nextAccount) => {
+      resetCalls.push(nextAccount);
+      state.registeredBrowserSessionRef = null;
+      state.registeredBrowserGeneration = null;
+      state.registeredAccountNativeIdentity = null;
+      state.registeredConvKey = null;
+    };
+    const serverSnapshot = {
+      ok: true,
+      currentNodeRole: "assistant",
+      finished: true,
+      messageId: "assistant-msg-1",
+      userMessageId: "user-msg-1",
+      userText: "user prompt",
+      text: "  final worker answer  ",
+      transcript: [],
+    };
+    const factory = new Function(
+      "state",
+      "acceptedDispatchAssignments",
+      "sendBg",
+      "ADAPTER",
+      "outerResetRegistrationOnAccountSwitch",
+      "reapplyChatGptConversationTitleAfterSettlement",
+      "fetchChatGptConversationSnapshot",
+      "lastMessageByRole",
+      "isComposerGenerating",
+      "isTurnInProgress",
+      "updateContextPressure",
+      "CONTEXT_PRESSURE",
+      "visibleConversationLimitSignal",
+      "looksLikeSubstantiveReply",
+      "domConversationTranscript",
+      "chatGptConversationId",
+      "latestDomMessageSnapshot",
+      "normText",
+      "CONVERSATION_HEALTH",
+      "conversationHealth",
+      "wait",
+      `
+      let registeredBrowserSessionRef = state.registeredBrowserSessionRef;
+      let registeredBrowserGeneration = state.registeredBrowserGeneration;
+      let registeredConvKey = state.registeredConvKey;
+      let registeredAccountNativeIdentity = state.registeredAccountNativeIdentity;
+      const syncOut = () => {
+        state.registeredBrowserSessionRef = registeredBrowserSessionRef;
+        state.registeredBrowserGeneration = registeredBrowserGeneration;
+        state.registeredConvKey = registeredConvKey;
+        state.registeredAccountNativeIdentity = registeredAccountNativeIdentity;
+      };
+      const resetRegistrationOnAccountSwitch = (next) => {
+        outerResetRegistrationOnAccountSwitch(next);
+        registeredBrowserSessionRef = state.registeredBrowserSessionRef;
+        registeredBrowserGeneration = state.registeredBrowserGeneration;
+        registeredConvKey = state.registeredConvKey;
+        registeredAccountNativeIdentity = state.registeredAccountNativeIdentity;
+      };
+      ${settlementSource}
+      const continuityBackfillInFlight = new Set();
+      ${backfillSource}
+      const runSnapshotTurn = async () => {
+        const msg = { type: "h2w_snapshot_turn" };
+        let responseOut = null;
+        let resolvedDone;
+        const done = new Promise((r) => { resolvedDone = r; });
+        const sendResponse = (res) => { responseOut = res; resolvedDone(res); };
+        ${snapshotSource}
+        await done;
+        return responseOut;
+      };
+      return {
+        report: async (snap) => {
+          const ok = await reportBrowserResultSettlement(snap);
+          syncOut();
+          return ok;
+        },
+        runSnapshotTurn,
+        backfill: async () => {
+          const res = await backfillCurrentChatGptContinuity("https://chatgpt.com/c/conv-1", "test");
+          syncOut();
+          return res;
+        },
+      };
+      `,
+    );
+    const wrappedResetOuter = (next) => resetRegistrationOnAccountSwitch(next);
+    const api = factory(
+      state,
+      assignments,
+      sendBg,
+      adapter,
+      wrappedResetOuter,
+      async () => { reapplyCalls.push("reapply"); return null; },
+      async () => serverSnapshot,
+      () => "assistant",
+      () => false,
+      () => false,
+      async () => null,
+      null,
+      () => false,
+      () => true,
+      () => [],
+      () => "conv-1",
+      (role) => (role === "user"
+        ? { messageId: "user-msg-1", text: "user prompt", messageAt: 100 }
+        : { messageId: "assistant-msg-1", text: "final worker answer", messageAt: 200 }),
+      (v) => String(v || "").trim(),
+      null,
+      null,
+      async () => {},
+    );
+    return { ...api, state, assignments, sent, resultPosts, reapplyCalls, resetCalls };
+  };
+
+  const validSnapshot = {
+    ok: true,
+    currentNodeRole: "assistant",
+    finished: true,
+    messageId: "assistant-msg-1",
+    userMessageId: "user-msg-1",
+    text: "  final worker answer  ",
+  };
+
+  // 1. Direct report with switched account B
+  const switched = buildAccountHarness({ liveAccountFn: async () => ({ nativeIdentity: "acct-B" }) });
+  assert.equal(await switched.report(validSnapshot), false);
+  assert.equal(switched.resultPosts.length, 0);
+  assert.equal(switched.reapplyCalls.length, 0);
+  assert.deepEqual(switched.resetCalls, ["acct-B"]);
+  assert.equal(switched.state.registeredBrowserSessionRef, null);
+  assert.equal(switched.assignments.get("br_sess_A").reportedAssistantRef, null);
+
+  // 2. Direct report with unavailable account
+  const unavailable = buildAccountHarness({ liveAccountFn: async () => ({ nativeIdentity: null }) });
+  assert.equal(await unavailable.report(validSnapshot), false);
+  assert.equal(unavailable.resultPosts.length, 0);
+  assert.equal(unavailable.reapplyCalls.length, 0);
+  assert.deepEqual(unavailable.resetCalls, [null]);
+  assert.equal(unavailable.state.registeredBrowserSessionRef, null);
+
+  // 3. Account switches mid-flight while getAccountObservation is pending
+  let resolveObs;
+  const midSwitch = buildAccountHarness({
+    liveAccountFn: () => new Promise((resolve) => { resolveObs = resolve; }),
+  });
+  const pendingReport = midSwitch.report(validSnapshot);
+  resolveObs({ nativeIdentity: "acct-B" });
+  assert.equal(await pendingReport, false);
+  assert.equal(midSwitch.resultPosts.length, 0);
+
+  // 4. h2w_snapshot_turn direct settlement path under account B
+  const snapHarness = buildAccountHarness({ liveAccountFn: async () => ({ nativeIdentity: "acct-B" }) });
+  await snapHarness.runSnapshotTurn();
+  await new Promise(setImmediate);
+  assert.equal(snapHarness.resultPosts.length, 0);
+
+  // 5. backfillCurrentChatGptContinuity direct settlement path under account B
+  const backfillHarness = buildAccountHarness({ liveAccountFn: async () => ({ nativeIdentity: "acct-B" }) });
+  await backfillHarness.backfill();
+  await new Promise(setImmediate);
+  assert.equal(backfillHarness.resultPosts.length, 0);
+
+  // 6. Positive control: account A settles once and replays locally idempotently
+  const positive = buildAccountHarness({ liveAccountFn: async () => ({ nativeIdentity: "acct-A" }) });
+  assert.equal(await positive.report({
+    ok: true,
+    finished: true,
+    messageId: "assistant-msg-1",
+    userMessageId: "user-msg-1",
+    text: "  final worker answer  ",
+  }), true);
+  assert.equal(await positive.report({
+    ok: true,
+    finished: true,
+    messageId: "assistant-msg-1",
+    userMessageId: "user-msg-1",
+    text: "  final worker answer  ",
+  }), true);
+  assert.deepEqual(positive.resultPosts, [{
+    type: "h2w_browser_result",
+    dispatch_id: TEST_DISPATCH_ID,
+    provider: "chatgpt",
+    session_ref: "br_sess_A",
+    generation: 7,
+    accepted_user_message_ref: "user-msg-1",
+    assistant_message_ref: "assistant-msg-1",
+    assistant_text: "final worker answer",
+  }]);
+});
+
+test("user blocks wrong-account Grok settlement before DOM fallback | Given an accepted Grok dispatch registered to account A with a summary-mismatched DOM on account B | When observeBrowserResultSettlement runs | Then live account verification blocks account B before Grok getResultSettlementSnapshot runs and zero result is reported", { timeout: 10000 }, async () => {
+  let now = 10000;
+  let liveAccount = "acct-B";
+  let domFallbackCalls = 0;
+  const sent = [];
+  const route = "https://grok.com/c/123e4567-e89b-12d3-a456-426614174000";
+  const acceptedRef = "grok-dom-v1:123e4567-e89b-12d3-a456-426614174000:user:0:tdeadbeef";
+  const assignments = new Map([[
+    "br_grok_A",
+    {
+      dispatchId: TEST_DISPATCH_ID,
+      generation: 7,
+      acceptedUserMessageRef: acceptedRef,
+      reportedAssistantRef: null,
+      unmatchedGraceUntil: null,
+    },
+  ]]);
+  const observe = new Function(
+    "registeredBrowserSessionRef",
+    "registeredBrowserGeneration",
+    "registeredConvKey",
+    "registeredAccountNativeIdentity",
+    "acceptedDispatchAssignments",
+    "sendBg",
+    "ADAPTER",
+    "fetchChatGptConversationSnapshot",
+    "chatGptDomTurnSequence",
+    "isTurnInProgress",
+    "Date",
+    `${settlementSource}; return observeBrowserResultSettlement;`,
+  )(
+    "br_grok_A",
+    7,
+    route,
+    "acct-A",
+    assignments,
+    async (payload) => { sent.push(payload); return { ok: true }; },
+    {
+      name: "grok",
+      getConversationKey: () => route,
+      getAccountObservation: async () => ({ nativeIdentity: liveAccount }),
+      getResultSettlementSnapshot: () => {
+        domFallbackCalls += 1;
+        return {
+          ok: true,
+          currentNodeRole: "assistant",
+          finished: true,
+          messageId: "grok-dom-v1:123e4567-e89b-12d3-a456-426614174000:assistant:1",
+          userMessageId: acceptedRef,
+          text: "foreign account B answer on summary-mismatched DOM fallback",
+        };
+      },
+    },
+    async () => { throw new Error("Grok must not fetch ChatGPT snapshots"); },
+    () => [],
+    () => false,
+    { now: () => now },
+  );
+
+  assert.equal(await observe(), false);
+  assert.equal(domFallbackCalls, 0, "account B must be blocked before Grok DOM-order fallback runs");
+  assert.equal(sent.length, 0);
+
+  liveAccount = "acct-A";
+  now += 5000;
+  assert.equal(await observe(), false);
+  assert.equal(domFallbackCalls, 1);
+  now += 1000;
+  assert.equal(await observe(), true);
+  assert.equal(domFallbackCalls, 2);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].provider, "grok");
+  assert.equal(sent[0].session_ref, "br_grok_A");
+});
+
+function backgroundResultHarness({
+  scopes = new Map(),
+  sessionTargets = new Map(),
+  tabStates = new Map(),
+  experimentalEnabled = () => true,
+  postImpl = async () => ({ ok: true, result_settled: true, replayed: false }),
+} = {}) {
+  const scopeFnStart = backgroundSource.indexOf("function browserResultScopeError(");
+  const scopeFnEnd = backgroundSource.indexOf("function buildMainWorldIdentityFence(", scopeFnStart);
+  assert.ok(scopeFnStart >= 0 && scopeFnEnd > scopeFnStart, "browserResultScopeError must remain extractable");
+  const scopeFnSource = backgroundSource.slice(scopeFnStart, scopeFnEnd);
+
+  const handlerStart = backgroundSource.indexOf('  if (msg?.type === "h2w_browser_result") {');
+  const handlerEnd = backgroundSource.indexOf('  if (msg?.type === "h2w_turn_ended") {', handlerStart);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, "h2w_browser_result handler must remain extractable");
+  const handlerSource = backgroundSource.slice(handlerStart, handlerEnd);
+
+  const postCalls = [];
+  const wrappedPost = async (payload) => {
+    postCalls.push(payload);
+    return postImpl(payload);
+  };
+  const providerTier = (site) => (["z.ai", "deepseek", "gemini"].includes(site) ? "experimental" : "core");
+
+  const dispatch = new Function(
+    "browserTabScopes",
+    "browserSessionTargets",
+    "tabRegistrationStates",
+    "experimentalSiteEnabled",
+    "getProviderEntry",
+    "configReady",
+    "postBrowserDispatchResult",
+    `
+    ${scopeFnSource}
+    return async (msg, sender = { tab: { id: 10 }, frameId: 0, documentLifecycle: "active" }) => {
+      let response = null;
+      let doneResolve;
+      const done = new Promise((r) => { doneResolve = r; });
+      const sendResponse = (res) => { response = res; doneResolve(res); };
+      const dispatched = (() => {
+        ${handlerSource}
+      })();
+      if (!dispatched) return null;
+      await done;
+      return response;
+    };
+    `,
+  )(
+    scopes,
+    sessionTargets,
+    tabStates,
+    experimentalEnabled,
+    (site) => ({ tier: providerTier(site) }),
+    Promise.resolve(),
+    wrappedPost,
+  );
+  return { dispatch, postCalls };
+}
+
+test("user settles original dispatch generation across reload and replays idempotently | Given a dispatch created at generation 6 recovered after reload on registration generation 7 for account A | When account A settles and replays through wake and background | Then wake emits original generation 6, background accepts registration generation 7 for dispatch generation 6, and replay succeeds", { timeout: 10000 }, async () => {
+  const sent = [];
+  const assignments = new Map();
+  const wakeApi = new Function(
+    "registeredBrowserSessionRef",
+    "registeredBrowserGeneration",
+    "registeredConvKey",
+    "registeredAccountNativeIdentity",
+    "acceptedDispatchAssignments",
+    "sendBg",
+    "ADAPTER",
+    `${settlementSource}; return { restoreBrowserResultAssignment, reportBrowserResultSettlement };`,
+  )(
+    "br_sess_A",
+    7,
+    "https://chatgpt.com/c/conv-1",
+    "acct-A",
+    assignments,
+    async (payload) => { sent.push(payload); return { ok: true }; },
+    {
+      name: "chatgpt",
+      getConversationKey: () => "https://chatgpt.com/c/conv-1",
+      getAccountObservation: async () => ({ nativeIdentity: "acct-A" }),
+    },
+  );
+  wakeApi.restoreBrowserResultAssignment({
+    dispatch_id: TEST_DISPATCH_ID,
+    generation: 6,
+    accepted_user_message_ref: "user-1",
+  });
+  assert.equal(await wakeApi.reportBrowserResultSettlement({
+    ok: true,
+    finished: true,
+    messageId: "assistant-1",
+    userMessageId: "user-1",
+    text: "reloaded answer",
+  }), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].generation, 6);
+  assert.deepEqual(Object.keys(sent[0]).sort(), [
+    "accepted_user_message_ref",
+    "assistant_message_ref",
+    "assistant_text",
+    "dispatch_id",
+    "generation",
+    "provider",
+    "session_ref",
+    "type",
+  ]);
+
+  let replayCount = 0;
+  const bg = backgroundResultHarness({
+    scopes: new Map([[10, { provider: "chatgpt", accountRef: "br_acct_A", observationGeneration: 7 }]]),
+    sessionTargets: new Map([["br_sess_A", { provider: "chatgpt", tabId: 10, accountRef: "br_acct_A", observationGeneration: 7 }]]),
+    tabStates: new Map([[10, { identityStatus: "verified" }]]),
+    postImpl: async () => {
+      replayCount += 1;
+      return { ok: true, result_settled: true, replayed: replayCount > 1 };
+    },
+  });
+
+  const first = await bg.dispatch(sent[0]);
+  const second = await bg.dispatch(sent[0]);
+  assert.deepEqual(first, { ok: true, settled: true, replayed: false });
+  assert.deepEqual(second, { ok: true, settled: true, replayed: true });
+  assert.equal(bg.postCalls.length, 2);
+  assert.equal(bg.postCalls[0].expected_generation, 6);
+  assert.deepEqual(Object.keys(bg.postCalls[0]).sort(), [
+    "accepted_user_message_ref",
+    "assistant_message_ref",
+    "assistant_text",
+    "dispatch_id",
+    "expected_generation",
+    "provider",
+    "session_ref",
+  ]);
+});
+
+test("user never forwards wrong-account or disabled-site settlement in background while z.ai and deepseek need no account ref | Given background tab scopes, session targets, and site gates | When h2w_browser_result arrives from a mismatched account, missing identity, wrong session tab, or disabled experimental site | Then background rejects with zero runtime posts while enabled z.ai and deepseek settle without account_ref", { timeout: 10000 }, async () => {
+  const baseMsg = {
+    type: "h2w_browser_result",
+    dispatch_id: TEST_DISPATCH_ID,
+    provider: "chatgpt",
+    session_ref: "br_sess_A",
+    generation: 7,
+    accepted_user_message_ref: "user-1",
+    assistant_message_ref: "assistant-1",
+    assistant_text: "answer",
+  };
+
+  // 1. Tab scope switched to account B while session target belongs to account A
+  const acctMismatch = backgroundResultHarness({
+    scopes: new Map([[10, { provider: "chatgpt", accountRef: "br_acct_B", observationGeneration: 7 }]]),
+    sessionTargets: new Map([["br_sess_A", { provider: "chatgpt", tabId: 10, accountRef: "br_acct_A", observationGeneration: 7 }]]),
+    tabStates: new Map([[10, { identityStatus: "verified" }]]),
+  });
+  assert.deepEqual(await acctMismatch.dispatch(baseMsg), { ok: false, skipped: true, error: "browser_result_account_mismatch" });
+  assert.equal(acctMismatch.postCalls.length, 0);
+
+  // 2. Tab switched to account B and registered session br_sess_B
+  const sessionSwitched = backgroundResultHarness({
+    scopes: new Map([[10, { provider: "chatgpt", accountRef: "br_acct_B", observationGeneration: 7 }]]),
+    sessionTargets: new Map([["br_sess_B", { provider: "chatgpt", tabId: 10, accountRef: "br_acct_B", observationGeneration: 7 }]]),
+    tabStates: new Map([[10, { identityStatus: "verified" }]]),
+  });
+  assert.deepEqual(await sessionSwitched.dispatch(baseMsg), { ok: false, skipped: true, error: "browser_result_session_mismatch" });
+  assert.equal(sessionSwitched.postCalls.length, 0);
+
+  // 3. Tab navigated to account B root/project page (scope exists, target cleared)
+  const navigatedRoot = backgroundResultHarness({
+    scopes: new Map([[10, { provider: "chatgpt", accountRef: "br_acct_B", observationGeneration: 7 }]]),
+    sessionTargets: new Map(),
+    tabStates: new Map([[10, { identityStatus: "verified" }]]),
+  });
+  assert.deepEqual(await navigatedRoot.dispatch(baseMsg), { ok: false, skipped: true, error: "browser_result_session_mismatch" });
+  assert.equal(navigatedRoot.postCalls.length, 0);
+
+  // 4. Tab identity missing
+  const missingIdentity = backgroundResultHarness({
+    scopes: new Map(),
+    sessionTargets: new Map(),
+    tabStates: new Map([[10, { identityStatus: "missing" }]]),
+  });
+  assert.deepEqual(await missingIdentity.dispatch(baseMsg), { ok: false, skipped: true, error: "browser_result_account_unavailable" });
+  assert.equal(missingIdentity.postCalls.length, 0);
+
+  // 5. Tab sent h2w_hello (unobserved) with no scope
+  const helloOnly = backgroundResultHarness({
+    scopes: new Map(),
+    sessionTargets: new Map(),
+    tabStates: new Map([[10, { identityStatus: "unobserved" }]]),
+  });
+  assert.deepEqual(await helloOnly.dispatch(baseMsg), { ok: false, skipped: true, error: "browser_result_account_unavailable" });
+  assert.equal(helloOnly.postCalls.length, 0);
+
+  // 6. Disabled experimental sites (z.ai, deepseek, gemini)
+  for (const site of ["z.ai", "deepseek", "gemini"]) {
+    const disabledSite = backgroundResultHarness({ experimentalEnabled: () => false });
+    assert.deepEqual(
+      await disabledSite.dispatch({ ...baseMsg, provider: site }),
+      { ok: false, skipped: true, error: "experimental_site_disabled" },
+    );
+    assert.equal(disabledSite.postCalls.length, 0);
+  }
+
+  // 7. Enabled z.ai and deepseek settle cleanly without account_ref in both wake.js and background.js
+  for (const site of ["z.ai", "deepseek"]) {
+    const enabledBg = backgroundResultHarness({
+      scopes: new Map([[10, { provider: site, accountRef: null, observationGeneration: 7 }]]),
+      sessionTargets: new Map(),
+      tabStates: new Map([[10, { identityStatus: "unobserved" }]]),
+      experimentalEnabled: () => true,
+    });
+    const bgRes = await enabledBg.dispatch({ ...baseMsg, provider: site });
+    assert.deepEqual(bgRes, { ok: true, settled: true, replayed: false });
+    assert.equal(enabledBg.postCalls.length, 1);
+
+    const wakeSent = [];
+    const assignments = new Map([["br_sess_A", {
+      dispatchId: TEST_DISPATCH_ID,
+      generation: 7,
+      acceptedUserMessageRef: "user-1",
+      reportedAssistantRef: null,
+    }]]);
+    class BaseAdapter {
+      async getAccountNativeIdentity() { return null; }
+    }
+    class SiteAdapter extends BaseAdapter {
+      get name() { return site; }
+      getConversationKey() { return `https://${site === "z.ai" ? "chat.z.ai" : "chat.deepseek.com"}/c/1`; }
+    }
+    const report = new Function(
+      "registeredBrowserSessionRef",
+      "registeredBrowserGeneration",
+      "registeredAccountNativeIdentity",
+      "BaseAdapter",
+      "acceptedDispatchAssignments",
+      "sendBg",
+      "ADAPTER",
+      `${settlementSource}; return reportBrowserResultSettlement;`,
+    )(
+      "br_sess_A",
+      7,
+      null,
+      BaseAdapter,
+      assignments,
+      async (payload) => { wakeSent.push(payload); return { ok: true }; },
+      new SiteAdapter(),
+    );
+    assert.equal(await report({
+      ok: true,
+      finished: true,
+      messageId: "assistant-1",
+      userMessageId: "user-1",
+      text: "experimental answer",
+    }), true);
+    assert.equal(wakeSent.length, 1);
+  }
+
+  // 8. MV3 service-worker cold wake (empty maps) forwards chatgpt settlement to runtime
+  const coldWake = backgroundResultHarness();
+  assert.deepEqual(await coldWake.dispatch(baseMsg), { ok: true, settled: true, replayed: false });
+  assert.equal(coldWake.postCalls.length, 1);
+});

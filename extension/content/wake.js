@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.262";
+const H2W_CONTENT_VERSION = "0.1.263";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -4824,32 +4824,60 @@ function normalizeHerdrMentionAlias(value) {
   // and fails closed on anything unknown or unbound. No physical tab focus is
   // required: the identities come from the provider snapshot, not tab activity.
   async function reportBrowserResultSettlement(serverSnapshot, onRejected = () => {}) {
-    if (!registeredBrowserSessionRef || !Number.isSafeInteger(registeredBrowserGeneration)) {
+    const sessionRef = registeredBrowserSessionRef;
+    const registrationGeneration = registeredBrowserGeneration;
+    if (!sessionRef || !Number.isSafeInteger(registrationGeneration)) {
       return false;
     }
     if (!serverSnapshot?.ok || serverSnapshot.finished !== true || !serverSnapshot.messageId) {
       return false;
     }
+    const pending = acceptedDispatchAssignments.get(sessionRef);
     const acceptedUserMessageRef = (typeof serverSnapshot.userMessageId === "string" && serverSnapshot.userMessageId)
-      || acceptedDispatchAssignments.get(registeredBrowserSessionRef)?.acceptedUserMessageRef
+      || pending?.acceptedUserMessageRef
       || null;
     if (!acceptedUserMessageRef) return false;
-    const sessionRef = registeredBrowserSessionRef;
-    const accepted = acceptedDispatchAssignments.get(sessionRef);
-    const generation = accepted?.acceptedUserMessageRef === acceptedUserMessageRef
-      ? accepted.generation : registeredBrowserGeneration;
+    if (pending?.acceptedUserMessageRef && acceptedUserMessageRef !== pending.acceptedUserMessageRef) {
+      return false;
+    }
+    const generation = pending?.acceptedUserMessageRef === acceptedUserMessageRef
+      ? pending.generation : registrationGeneration;
     const assistantMessageRef = String(serverSnapshot.messageId);
     const assistantText = String(serverSnapshot.text || "").trim();
     if (!assistantText) return false;
-    const pending = acceptedDispatchAssignments.get(sessionRef);
     if (!/^bd_[0-9a-f]{64}$/.test(String(pending?.dispatchId || ""))) return false;
-    if (pending?.reportedAssistantRef === assistantMessageRef
-        && pending?.acceptedUserMessageRef === acceptedUserMessageRef) {
+
+    const expectedConvKey = typeof registeredConvKey !== "undefined" ? registeredConvKey : null;
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+      return false;
+    }
+    if (expectedConvKey && typeof ADAPTER?.getConversationKey === "function"
+        && ADAPTER.getConversationKey() !== expectedConvKey) {
+      return false;
+    }
+    if (settlementRequiresAccountIdentity()) {
+      const accountCheck = await verifyBrowserSettlementAccount({
+        sessionRef,
+        registrationGeneration,
+        convKey: expectedConvKey,
+      });
+      if (!accountCheck.ok) {
+        return false;
+      }
+    }
+    const livePending = acceptedDispatchAssignments.get(sessionRef);
+    if (!livePending
+        || livePending.dispatchId !== pending.dispatchId
+        || (livePending.acceptedUserMessageRef && livePending.acceptedUserMessageRef !== acceptedUserMessageRef)) {
+      return false;
+    }
+    if (livePending.reportedAssistantRef === assistantMessageRef
+        && livePending.acceptedUserMessageRef === acceptedUserMessageRef) {
       return true;
     }
     const response = await sendBg({
       type: "h2w_browser_result",
-      dispatch_id: pending.dispatchId,
+      dispatch_id: livePending.dispatchId,
       provider: ADAPTER.name,
       session_ref: sessionRef,
       generation,
@@ -4857,12 +4885,19 @@ function normalizeHerdrMentionAlias(value) {
       assistant_message_ref: assistantMessageRef,
       assistant_text: assistantText,
     });
+    const accountRejected = [
+      "browser_result_account_mismatch",
+      "browser_result_account_unavailable",
+      "browser_result_session_mismatch",
+      "browser_dispatch_result_account_mismatch",
+      "experimental_site_disabled",
+    ].includes(response?.error);
     // #624/#421: the provider auto-title lands with the first assistant reply,
     // so the projected title is re-applied once after that turn settled. This
     // is armed from the observed settlement itself, not from the ACK result:
     // an uncertain/rejected ACK must not leave the provider auto-title in
     // place. It stays off the ACK critical path.
-    if (typeof reapplyChatGptConversationTitleAfterSettlement === "function") {
+    if (!accountRejected && typeof reapplyChatGptConversationTitleAfterSettlement === "function") {
       void reapplyChatGptConversationTitleAfterSettlement().catch(() => {});
     }
     if (response?.ok === true) {
@@ -4872,7 +4907,7 @@ function normalizeHerdrMentionAlias(value) {
       if (!current || (current.generation === generation
           && current.acceptedUserMessageRef === acceptedUserMessageRef)) {
         acceptedDispatchAssignments.set(sessionRef, {
-          dispatchId: pending.dispatchId,
+          dispatchId: livePending.dispatchId,
           generation,
           acceptedUserMessageRef: String(acceptedUserMessageRef),
           reportedAssistantRef: assistantMessageRef,
@@ -4882,6 +4917,103 @@ function normalizeHerdrMentionAlias(value) {
     }
     onRejected(response?.error || null);
     return false;
+  }
+
+  function settlementRequiresAccountIdentity() {
+    const site = String(ADAPTER?.name || "").trim().toLowerCase();
+    if (site === "z.ai" || site === "deepseek") return false;
+    if (typeof ADAPTER?.getAccountObservation === "function") return true;
+    if (typeof ADAPTER?.getAccountNativeIdentity === "function"
+        && (typeof BaseAdapter === "undefined"
+          || ADAPTER.getAccountNativeIdentity !== BaseAdapter.prototype?.getAccountNativeIdentity)) {
+      return true;
+    }
+    return typeof registeredAccountNativeIdentity !== "undefined";
+  }
+
+  async function verifyBrowserSettlementAccount({
+    sessionRef,
+    registrationGeneration,
+    convKey = null,
+    timeoutMs = 1500,
+  } = {}) {
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+      return { ok: false, reason: "experimental_site_disabled" };
+    }
+    if (!sessionRef || registeredBrowserSessionRef !== sessionRef
+        || !Number.isSafeInteger(registrationGeneration)
+        || registeredBrowserGeneration !== registrationGeneration) {
+      return { ok: false, reason: "browser_result_session_mismatch" };
+    }
+    const expectedConvKey = convKey || (typeof registeredConvKey !== "undefined" ? registeredConvKey : null);
+    if (expectedConvKey && typeof ADAPTER?.getConversationKey === "function"
+        && ADAPTER.getConversationKey() !== expectedConvKey) {
+      return { ok: false, reason: "browser_result_identity_mismatch" };
+    }
+    if (!settlementRequiresAccountIdentity()) {
+      return { ok: true, nativeIdentity: null };
+    }
+    const hasRegisteredAccountTracking = typeof registeredAccountNativeIdentity !== "undefined";
+    const expectedAccount = hasRegisteredAccountTracking ? registeredAccountNativeIdentity : null;
+    if (hasRegisteredAccountTracking && !expectedAccount) {
+      return { ok: false, reason: "browser_result_account_unavailable" };
+    }
+    const hasObservationReader = typeof ADAPTER?.getAccountObservation === "function";
+    const hasIdentityReader = typeof ADAPTER?.getAccountNativeIdentity === "function";
+    if (!hasObservationReader && !hasIdentityReader) {
+      return { ok: false, reason: "browser_result_account_unavailable" };
+    }
+    const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
+    const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+    let timer = null;
+    let liveIdentity = null;
+    try {
+      const readTask = (async () => {
+        if (hasObservationReader) {
+          const observed = await ADAPTER.getAccountObservation(boundedMs);
+          return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
+            ? observed.nativeIdentity.trim()
+            : null;
+        }
+        const value = await ADAPTER.getAccountNativeIdentity(boundedMs);
+        return typeof value === "string" && value.trim() ? value.trim() : null;
+      })().catch(() => null);
+      liveIdentity = hasTimers
+        ? await Promise.race([
+            readTask,
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(null), boundedMs);
+            }),
+          ])
+        : await readTask;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+      return { ok: false, reason: "experimental_site_disabled" };
+    }
+    if (!liveIdentity) {
+      if (typeof resetRegistrationOnAccountSwitch === "function") {
+        resetRegistrationOnAccountSwitch(null);
+      }
+      return { ok: false, reason: "browser_result_account_unavailable" };
+    }
+    if ((expectedAccount && liveIdentity !== expectedAccount)
+        || (hasRegisteredAccountTracking && registeredAccountNativeIdentity !== liveIdentity)) {
+      if (typeof resetRegistrationOnAccountSwitch === "function") {
+        resetRegistrationOnAccountSwitch(liveIdentity);
+      }
+      return { ok: false, reason: "browser_result_account_mismatch" };
+    }
+    if (registeredBrowserSessionRef !== sessionRef
+        || registeredBrowserGeneration !== registrationGeneration) {
+      return { ok: false, reason: "browser_result_session_mismatch" };
+    }
+    if (expectedConvKey && typeof ADAPTER?.getConversationKey === "function"
+        && ADAPTER.getConversationKey() !== expectedConvKey) {
+      return { ok: false, reason: "browser_result_identity_mismatch" };
+    }
+    return { ok: true, nativeIdentity: liveIdentity };
   }
 
   // Recover only an existing proven assignment, including its original
@@ -5003,12 +5135,26 @@ function normalizeHerdrMentionAlias(value) {
     probe.inFlight = true;
     probe.nextAt = Date.now() + probe.retryMs;
     try {
+      const preCheck = await verifyBrowserSettlementAccount({
+        sessionRef,
+        registrationGeneration,
+        convKey,
+      });
+      if (!preCheck.ok || acceptedDispatchAssignments.get(sessionRef) !== pending) return false;
       const server = usesChatGptSnapshot ? await fetchChatGptConversationSnapshot() : null;
       if (ADAPTER.getConversationKey() !== convKey || registeredConvKey !== convKey
           || registeredBrowserSessionRef !== sessionRef || registeredBrowserGeneration !== registrationGeneration
           || acceptedDispatchAssignments.get(sessionRef) !== pending) return false;
       let settledSnapshot = server;
       if (!usesChatGptSnapshot || !server?.ok) {
+        if (usesChatGptSnapshot) {
+          const fallbackCheck = await verifyBrowserSettlementAccount({
+            sessionRef,
+            registrationGeneration,
+            convKey,
+          });
+          if (!fallbackCheck.ok || acceptedDispatchAssignments.get(sessionRef) !== pending) return false;
+        }
         const domCandidate = providerDomResultCandidate(pending);
         if (!domCandidate) {
           probe.domCandidate = null;
