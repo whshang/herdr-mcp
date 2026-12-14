@@ -127,6 +127,11 @@ pub(crate) fn enter_neutral_helper_cwd(neutral: &Path) -> Result<PathBuf, String
     Ok(neutral.to_path_buf())
 }
 
+fn runtime_may_probe_protected_paths() -> bool {
+    crate::tcc_broker::is_broker_child_process()
+        || crate::tcc_auth::managed_host_protected_roots_ready_cached()
+}
+
 /// Whether the rotating runtime must treat `path` as off-limits for direct
 /// filesystem probing.
 ///
@@ -136,9 +141,24 @@ pub(crate) fn enter_neutral_helper_cwd(neutral: &Path) -> Result<PathBuf, String
 /// delegate), because avoidance is what keeps a pending consent prompt from
 /// parking the control path.
 pub(crate) fn runtime_must_not_probe(path: &Path) -> bool {
-    is_protected_user_path_lexical(path)
-        && !crate::tcc_broker::is_broker_child_process()
-        && !crate::tcc_auth::managed_host_protected_roots_ready_cached()
+    is_protected_user_path_lexical(path) && !runtime_may_probe_protected_paths()
+}
+
+/// Whether an already-resolved real path must still not be probed by the
+/// rotating runtime.
+pub(crate) fn resolved_path_must_not_probe(real: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if runtime_may_probe_protected_paths() {
+            return false;
+        }
+        !matches!(check_resolved_user_path(real), ProtectedPathCheck::Ordinary)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = real;
+        false
+    }
 }
 
 /// Outcome of a bounded real-path resolution.

@@ -1,3 +1,5 @@
+use crate::fs_security::normalize_lexical;
+use crate::macos_permissions::resolved_path_must_not_probe;
 use crate::semantic::{SemanticChatMessage, SemanticChatOptions, SemanticService};
 use crate::state_cache::EventCache;
 use crate::state_store::StateStore;
@@ -161,38 +163,6 @@ fn effective_context_budget() -> Duration {
 /// other command stays on `WORK_GIT_COMMAND_TIMEOUT`.
 const WORK_GIT_FILTER_TIMEOUT: Duration = Duration::from_secs(5);
 const WORK_GIT_OUTPUT_LIMIT: usize = 256 * 1024;
-
-pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(component.as_os_str()),
-        }
-    }
-    normalized
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn resolved_path_must_not_probe(real: &Path) -> bool {
-    if crate::tcc_broker::is_broker_child_process()
-        || crate::tcc_auth::managed_host_protected_roots_ready_cached()
-    {
-        return false;
-    }
-    !matches!(
-        crate::macos_permissions::check_resolved_user_path(real),
-        crate::macos_permissions::ProtectedPathCheck::Ordinary
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn resolved_path_must_not_probe(_real: &Path) -> bool {
-    false
-}
 
 pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
     use crate::fs_security::ResolvedPath;
@@ -2240,6 +2210,13 @@ fn write_handoff_verified(
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectRootDecision {
+    Allowed,
+    Disallowed,
+    Indeterminate,
+}
+
 /// Scope guard: the relay only ever writes project-local files
 /// (HANDOFF.md / AGENTS.md / CLAUDE.md directly inside a project root). A
 /// root is refused when it is the filesystem root, `$HOME` itself or one of
@@ -2247,21 +2224,30 @@ fn write_handoff_verified(
 /// global agent config homes `~/.agents`, `~/.claude`, `~/.codex`,
 /// `~/.config`, ... — even when they are Git checkouts).
 pub(crate) fn is_allowed_project_root(path: &Path) -> bool {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    is_allowed_project_root_with_home(path, home.as_deref())
+    check_allowed_project_root(path) == ProjectRootDecision::Allowed
 }
 
+pub(crate) fn check_allowed_project_root(path: &Path) -> ProjectRootDecision {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_allowed_project_root_with_home(path, home.as_deref())
+}
+
+#[cfg(test)]
 fn is_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> bool {
+    check_allowed_project_root_with_home(path, home) == ProjectRootDecision::Allowed
+}
+
+fn check_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> ProjectRootDecision {
     use crate::fs_security::ResolvedPath;
 
     let lexical_root = normalize_lexical(path);
     if lexical_root.parent().is_none() {
-        return false;
+        return ProjectRootDecision::Disallowed;
     }
     if let Some(home) = home {
         let lexical_home = normalize_lexical(home);
         if lexical_home.starts_with(&lexical_root) {
-            return false;
+            return ProjectRootDecision::Disallowed;
         }
         if let Ok(relative) = lexical_root.strip_prefix(&lexical_home)
             && relative
@@ -2270,40 +2256,48 @@ fn is_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> bool {
                 .and_then(|first| first.as_os_str().to_str())
                 .is_some_and(|name| name.starts_with('.'))
         {
-            return false;
+            return ProjectRootDecision::Disallowed;
         }
     }
     if crate::macos_permissions::runtime_must_not_probe(&lexical_root) {
-        return true;
+        return ProjectRootDecision::Allowed;
     }
 
     let root = match crate::fs_security::resolve_bounded(path) {
         ResolvedPath::Verified(real) => real,
         ResolvedPath::NotFound => lexical_root,
-        ResolvedPath::Denied | ResolvedPath::TimedOut => return false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            return ProjectRootDecision::Indeterminate;
+        }
     };
     if root.parent().is_none() {
-        return false;
+        return ProjectRootDecision::Disallowed;
     }
     let Some(home) = home else {
-        return true;
+        return ProjectRootDecision::Allowed;
     };
     let real_home = match crate::fs_security::resolve_bounded(home) {
         ResolvedPath::Verified(real) => real,
         ResolvedPath::NotFound => normalize_lexical(home),
-        ResolvedPath::Denied | ResolvedPath::TimedOut => return false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            return ProjectRootDecision::Indeterminate;
+        }
     };
     if real_home.starts_with(&root) {
         // $HOME itself or an ancestor of it (/home, /Users, ...).
-        return false;
+        return ProjectRootDecision::Disallowed;
     }
     match root.strip_prefix(&real_home) {
-        Ok(relative) => !relative
-            .components()
-            .next()
-            .and_then(|first| first.as_os_str().to_str())
-            .is_some_and(|name| name.starts_with('.')),
-        Err(_) => true,
+        Ok(relative)
+            if relative
+                .components()
+                .next()
+                .and_then(|first| first.as_os_str().to_str())
+                .is_some_and(|name| name.starts_with('.')) =>
+        {
+            ProjectRootDecision::Disallowed
+        }
+        Ok(_) | Err(_) => ProjectRootDecision::Allowed,
     }
 }
 
