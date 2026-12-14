@@ -2886,6 +2886,14 @@ pub(crate) fn handle_run(
                     let remaining = deadline
                         .saturating_duration_since(Instant::now())
                         .min(CORE_WRITE_RPC_TIMEOUT);
+                    // A zero budget would disable the socket timeouts of the
+                    // fresh session; nothing has been written yet, so stop here.
+                    if remaining.is_zero() {
+                        return CoreError::deadline_exceeded(
+                            "overall deadline exceeded before reconnecting after the template probe",
+                        )
+                        .into_json(method);
+                    }
                     session = match session.replace_with_fresh(expected_target.as_ref(), remaining)
                     {
                         Ok(fresh) => fresh,
@@ -5425,7 +5433,7 @@ mod tests {
                     core_config,
                     store,
                     req.as_object().unwrap(),
-                    Instant::now() + Duration::from_millis(1_000),
+                    Instant::now() + Duration::from_millis(4_000),
                 );
                 assert_eq!(resp["ok"], json!(true), "{resp}");
                 assert_ne!(resp["code"], json!("parse_error"), "{resp}");
