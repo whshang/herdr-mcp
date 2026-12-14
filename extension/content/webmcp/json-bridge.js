@@ -12,8 +12,12 @@
   }
 
   const experimentalFlag = ADAPTER.policy?.experimentalStorageFlag || null;
-  let experimentalEnabled = true;
+  let experimentalEnabled = !experimentalFlag;
   let experimentalEpoch = experimentalFlag ? 1 : 0;
+  let sawExperimentalStorageChange = false;
+  let bridgeInitialized = false;
+  let bridgeStarted = false;
+  let observer = null;
   let resumeTimer = null;
   let hookTimer = null;
 
@@ -25,22 +29,6 @@
     if (!experimentalFlag) return true;
     if (experimentalEnabled !== true) return false;
     return expectedEpoch == null ? true : experimentalEpoch === expectedEpoch;
-  }
-
-  if (experimentalFlag) {
-    try {
-      const cfg = await chrome.storage.local.get([experimentalFlag]);
-      if (cfg?.[experimentalFlag] !== true) {
-        console.log(`[h2w-json] ${ADAPTER.name} integration is experimental and disabled`);
-        try { ADAPTER.setSiteControlEnabled?.(false); } catch (_) {}
-        window.__H2W_JSON_BRIDGE__ = null;
-        return;
-      }
-      try { ADAPTER.setSiteControlEnabled?.(true); } catch (_) {}
-    } catch (_) {
-      window.__H2W_JSON_BRIDGE__ = null;
-      return;
-    }
   }
 
   const ROUND_YIELD_INTERVAL = 12;
@@ -82,9 +70,18 @@
         resumeTimer = null;
       }
       try { ADAPTER.cancelPendingSends?.(); } catch (_) {}
+      if (window.__H2W_JSON_BRIDGE__) {
+        window.__H2W_JSON_BRIDGE__.enabled = false;
+      }
+      return;
     }
-    if (window.__H2W_JSON_BRIDGE__) {
-      window.__H2W_JSON_BRIDGE__.enabled = enabled;
+    if (!bridgeInitialized) return;
+    if (!bridgeStarted) {
+      startBridgeRuntime();
+    } else {
+      bridgeApi.enabled = true;
+      window.__H2W_JSON_BRIDGE__ = bridgeApi;
+      hookInput();
     }
   }
 
@@ -104,6 +101,7 @@
       chrome.storage?.onChanged?.addListener((changes, areaName) => {
         if (areaName !== "local" || !changes) return;
         if (!Object.prototype.hasOwnProperty.call(changes, experimentalFlag)) return;
+        sawExperimentalStorageChange = true;
         applyExperimentalState(changes[experimentalFlag]?.newValue === true);
       });
     } catch (_) {}
@@ -111,12 +109,28 @@
       chrome.runtime?.onMessage?.addListener((msg) => {
         if (msg?.type !== "h2w_automation_changed") return;
         if (msg?.experimentalSites && Object.prototype.hasOwnProperty.call(msg.experimentalSites, ADAPTER.name)) {
+          sawExperimentalStorageChange = true;
           applyExperimentalState(msg.experimentalSites[ADAPTER.name] === true);
         } else {
           void syncExperimentalStateFromStorage();
         }
       });
     } catch (_) {}
+    let initialEnabled = false;
+    try {
+      const cfg = await chrome.storage.local.get([experimentalFlag]);
+      initialEnabled = cfg?.[experimentalFlag] === true;
+    } catch (_) {
+      initialEnabled = false;
+    }
+    if (!sawExperimentalStorageChange) {
+      experimentalEnabled = initialEnabled;
+      try { ADAPTER.setSiteControlEnabled?.(experimentalEnabled); } catch (_) {}
+      if (!experimentalEnabled) {
+        console.log(`[h2w-json] ${ADAPTER.name} integration is experimental and disabled`);
+        window.__H2W_JSON_BRIDGE__ = null;
+      }
+    }
   }
 
   function runtimeAlive() {
@@ -635,34 +649,51 @@
     console.log(`[h2w-json] hooked ${ADAPTER.name} composer`);
   }
 
-  const observer = new MutationObserver(() => {
-    if (!isBridgeEnabled()) return;
-    hookInput();
-    scheduleFold();
-    schedulePendingResume();
-  });
-  try { observer.observe(document.body, { childList: true, subtree: true }); } catch (_) {}
-  hookInput();
-  hookTimer = setInterval(() => {
-    if (!runtimeAlive()) {
-      clearInterval(hookTimer);
-      try { observer.disconnect(); } catch (_) {}
-      return;
-    }
-    if (!isBridgeEnabled()) return;
-    hookInput();
-    schedulePendingResume();
-  }, 1500);
-  void ensureCatalog();
-  scheduleFold();
-  schedulePendingResume();
-
-  window.__H2W_JSON_BRIDGE__ = {
-    enabled: isBridgeEnabled(),
+  const bridgeApi = {
+    enabled: false,
     site: ADAPTER.name,
     submitTask,
     sendRaw,
     refreshCatalog: () => (isBridgeEnabled() ? ensureCatalog(true) : Promise.resolve(null)),
     isRunning: () => running,
   };
+
+  function startBridgeRuntime() {
+    if (!isBridgeEnabled() || !runtimeAlive()) return;
+    bridgeApi.enabled = true;
+    window.__H2W_JSON_BRIDGE__ = bridgeApi;
+    if (bridgeStarted) {
+      hookInput();
+      return;
+    }
+    bridgeStarted = true;
+    observer = new MutationObserver(() => {
+      if (!isBridgeEnabled()) return;
+      hookInput();
+      scheduleFold();
+      schedulePendingResume();
+    });
+    try { observer.observe(document.body, { childList: true, subtree: true }); } catch (_) {}
+    hookInput();
+    hookTimer = setInterval(() => {
+      if (!runtimeAlive()) {
+        clearInterval(hookTimer);
+        try { observer?.disconnect(); } catch (_) {}
+        return;
+      }
+      if (!isBridgeEnabled()) return;
+      hookInput();
+      schedulePendingResume();
+    }, 1500);
+    void ensureCatalog();
+    scheduleFold();
+    schedulePendingResume();
+  }
+
+  bridgeInitialized = true;
+  if (isBridgeEnabled()) {
+    startBridgeRuntime();
+  } else {
+    window.__H2W_JSON_BRIDGE__ = null;
+  }
 })();

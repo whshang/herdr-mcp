@@ -640,6 +640,9 @@ function createContentBridgeAndBaseHarness(options = {}) {
           code: event.code,
           valueAtSend: textarea.value,
         });
+        if (event.type === "keypress" && event.key === "Enter") {
+          textarea.value = "";
+        }
       }
       return true;
     },
@@ -649,6 +652,7 @@ function createContentBridgeAndBaseHarness(options = {}) {
     addEventListener() {},
     requestSubmit() {
       formSubmitCalls.push(textarea.value);
+      textarea.value = "";
     },
   };
 
@@ -838,7 +842,10 @@ function createWakeContentHarness(options = {}) {
     focus() {},
     dispatchEvent(ev) {
       if (ev.type === "keydown" || ev.type === "keypress") {
-        enterEvents.push({ type: ev.type, key: ev.key });
+        enterEvents.push({ type: ev.type, key: ev.key, valueAtSend: inputEl.value });
+        if (site !== "gemini" && ev.type === "keypress" && ev.key === "Enter") {
+          inputEl.value = "";
+        }
       }
       return true;
     },
@@ -1032,19 +1039,22 @@ function createWakeContentHarness(options = {}) {
   vm.runInContext(wakeSource, context, { filename: "wake.js" });
 
   async function dispatchContentMessage(msg) {
+    if (!runtimeMessageListeners.length) {
+      return { ok: false, error: "no-listener" };
+    }
     return await new Promise((resolve) => {
       let settled = false;
       const sendResponse = (resp) => {
         if (!settled) { settled = true; resolve(resp); }
       };
+      let asyncHandled = false;
       for (const fn of runtimeMessageListeners) {
         const asyncRet = fn(msg, {}, sendResponse);
-        if (asyncRet !== true && !settled) {
-          // listener might have called sendResponse synchronously or ignored it
-        }
+        if (asyncRet === true) asyncHandled = true;
       }
-      if (!settled && msg?.type !== "h2w_wake" && msg?.type !== "h2w_get_convkey" && msg?.type !== "h2w_automation_changed") {
-        // leave pending until handler resolves
+      if (!settled && !asyncHandled) {
+        settled = true;
+        resolve({ ok: false, error: "unhandled" });
       }
     });
   }
@@ -1569,5 +1579,146 @@ test(
       bg.sentTabMessages.filter((m) => m.tabId === 501 && m.message?.type === "h2w_wake").length,
       1,
     );
+  },
+);
+
+test(
+  "user can register Gemini tab after enabling experimental site that started disabled | Given Gemini wake.js loaded while experimentalGeminiEnabled is false | When enabled later via storage change or broadcast | Then startup registration runs once and h2w_get_convkey returns the registered session",
+  { timeout: 10000 },
+  async () => {
+    for (const mode of ["storage", "broadcast"]) {
+      const wake = createWakeContentHarness({
+        site: "gemini",
+        initialEnabled: false,
+      });
+      await flushMicrotasks(12);
+
+      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_hello").length, 0);
+      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
+      const disabledInfo = await wake.dispatchContentMessage({ type: "h2w_get_convkey" });
+      assert.equal(disabledInfo.browserSessionRef ?? null, null);
+      assert.notEqual(disabledInfo.error, "no-listener");
+
+      if (mode === "storage") {
+        await wake.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: false });
+        // Duplicate enable must not re-run startup hello/register.
+        await wake.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: true });
+      } else {
+        await wake.setExperimentalEnabled(true, { viaStorage: false, viaBroadcast: true });
+        await wake.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: true });
+      }
+      await flushMicrotasks(12);
+
+      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_hello").length, 1);
+      assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+      const enabledInfo = await wake.dispatchContentMessage({ type: "h2w_get_convkey" });
+      assert.equal(enabledInfo.browserSessionRef, "br_sess_1");
+      assert.equal(enabledInfo.browserGeneration, 1);
+    }
+  },
+);
+
+test(
+  "user can activate Z.ai JSON bridge after enabling experimental site that started disabled | Given Z.ai json-bridge.js loaded while experimentalZAiEnabled is false | When enabled later via storage change or broadcast | Then the bridge initializes once and submits tasks",
+  { timeout: 10000 },
+  async () => {
+    for (const mode of ["storage", "broadcast"]) {
+      const jb = createContentBridgeAndBaseHarness({
+        site: "z.ai",
+        initialEnabled: false,
+      });
+      await jb.ready;
+      await flushMicrotasks(8);
+
+      assert.equal(jb.context.__H2W_JSON_BRIDGE__, null);
+      assert.equal(jb.sendBgCalls.filter((m) => m.type === "h2w_json_bridge_catalog").length, 0);
+
+      if (mode === "storage") {
+        await jb.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: false });
+        await jb.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: true });
+      } else {
+        await jb.setExperimentalEnabled(true, { viaStorage: false, viaBroadcast: true });
+        await jb.setExperimentalEnabled(true, { viaStorage: true, viaBroadcast: true });
+      }
+      await flushMicrotasks(12);
+
+      assert.ok(jb.context.__H2W_JSON_BRIDGE__, "bridge must be attached after enable");
+      assert.equal(jb.context.__H2W_JSON_BRIDGE__.enabled, true);
+      assert.equal(jb.sendBgCalls.filter((m) => m.type === "h2w_json_bridge_catalog").length, 1);
+
+      const submitPromise = jb.context.__H2W_JSON_BRIDGE__.submitTask("check status");
+      await flushMicrotasks(8);
+      await jb.timers.advanceBy(1200);
+      const submitRes = await submitPromise;
+      assert.equal(submitRes.ok, true);
+      assert.ok(jb.formSubmitCalls.length >= 1 || jb.dispatchedEvents.length >= 2);
+    }
+  },
+);
+
+test(
+  "user never gets a cancelled in-flight send replayed after re-enable while a fresh send succeeds | Given DeepSeek wake.js and json-bridge.js with in-flight sends cancelled by hot-disable | When re-enabled before delays finish and a fresh send runs afterwards | Then only the fresh send dispatches Enter",
+  { timeout: 10000 },
+  async () => {
+    // 1. wake.js textarea h2w_wake paused in 420ms pre-submit wait
+    const wake = createWakeContentHarness({
+      site: "deepseek",
+      initialEnabled: true,
+      automationStateEnabled: true,
+    });
+    await flushMicrotasks(12);
+
+    const cancelledWake = wake.dispatchContentMessage({
+      type: "h2w_wake",
+      data: { template: "stale wake prompt", manual: true },
+    });
+    await flushMicrotasks(12);
+    assert.equal(wake.fillInputCalls.length, 1);
+
+    await wake.timers.advanceBy(100);
+    await wake.setExperimentalEnabled(false);
+    await wake.setExperimentalEnabled(true);
+    await wake.timers.advanceBy(10000);
+    const cancelledRes = await cancelledWake;
+    assert.equal(cancelledRes.ok, false);
+    assert.equal(wake.enterEvents.length, 0);
+
+    // Fresh post-reenable wake on a clean composer succeeds
+    wake.inputEl.value = "";
+    const freshWake = wake.dispatchContentMessage({
+      type: "h2w_wake",
+      data: { template: "fresh wake prompt", manual: true },
+    });
+    await flushMicrotasks(12);
+    await wake.timers.advanceBy(2000);
+    const freshRes = await freshWake;
+    assert.equal(freshRes.ok, true);
+    assert.ok(wake.enterEvents.length >= 2);
+    assert.equal(wake.enterEvents[0].valueAtSend, "fresh wake prompt");
+
+    // 2. json-bridge.js sendRaw paused in 420ms delay, cancelled by disable, stays dead after re-enable; fresh submit works
+    const jb = createContentBridgeAndBaseHarness({
+      site: "deepseek",
+      initialEnabled: true,
+    });
+    await jb.ready;
+    await flushMicrotasks(8);
+
+    const staleRaw = jb.context.__H2W_JSON_BRIDGE__.sendRaw("stale raw");
+    await flushMicrotasks(4);
+    await jb.timers.advanceBy(100);
+    await jb.setExperimentalEnabled(false);
+    await jb.setExperimentalEnabled(true);
+    await jb.timers.advanceBy(1000);
+    assert.equal(await staleRaw, false);
+    assert.equal(jb.dispatchedEvents.length, 0);
+
+    jb.textarea.value = "";
+    const freshSubmit = jb.context.__H2W_JSON_BRIDGE__.submitTask("fresh bridge task");
+    await flushMicrotasks(8);
+    await jb.timers.advanceBy(1200);
+    const freshSubmitRes = await freshSubmit;
+    assert.equal(freshSubmitRes.ok, true);
+    assert.ok(jb.dispatchedEvents.length >= 2);
   },
 );

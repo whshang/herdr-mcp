@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.259";
+const H2W_CONTENT_VERSION = "0.1.260";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -59,9 +59,13 @@ function normalizeHerdrMentionAlias(value) {
   const CORE = window.HerdrChatGptArtifactCore;
   if (!ADAPTER) { console.warn("[h2w] no adapter; skipping"); return; }
   const experimentalFlag = ADAPTER.policy?.experimentalStorageFlag || null;
-  let experimentalSiteActive = true;
+  let experimentalSiteActive = !experimentalFlag;
   let experimentalSiteEpoch = experimentalFlag ? 1 : 0;
   let activeWakeSiteEpoch = null;
+  let wakeBodyInitialized = false;
+  let wakeStartupStarted = false;
+  let wakeWatchersMounted = false;
+  let sawExperimentalStorageChange = false;
 
   function isExperimentalSiteActive() {
     return !experimentalFlag || experimentalSiteActive === true;
@@ -82,10 +86,10 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   function applyExperimentalSiteState(nextEnabled) {
-    if (!experimentalFlag) return;
+    if (!experimentalFlag) return false;
     const enabled = nextEnabled === true;
     try { ADAPTER.setSiteControlEnabled?.(enabled); } catch (_) {}
-    if (enabled === experimentalSiteActive) return;
+    if (enabled === experimentalSiteActive) return false;
     experimentalSiteActive = enabled;
     experimentalSiteEpoch += 1;
     if (!enabled) {
@@ -102,7 +106,15 @@ function normalizeHerdrMentionAlias(value) {
       try { acceptedDispatchAssignments.clear(); } catch (_) {}
       try { permissionStop(); } catch (_) {}
       try { if (usesOperationalHud()) clearUnreadyPageHud(); } catch (_) {}
+      return false;
     }
+    if (!wakeBodyInitialized) return false;
+    if (!wakeStartupStarted) {
+      void runDeferredExperimentalWakeStartup(experimentalSiteEpoch);
+      return true;
+    }
+    if (!wakeWatchersMounted) ensureWakeWatchersMounted();
+    return false;
   }
 
   async function syncExperimentalSiteStateFromStorage() {
@@ -118,22 +130,27 @@ function normalizeHerdrMentionAlias(value) {
 
   if (experimentalFlag) {
     try {
-      const cfg = await chrome.storage.local.get([experimentalFlag]);
-      if (cfg?.[experimentalFlag] !== true) {
-        console.log(`[h2w] ${ADAPTER.name} integration is experimental and disabled`);
-        return;
-      }
-      applyExperimentalSiteState(true);
-    } catch (_) {
-      return;
-    }
-    try {
       chrome.storage?.onChanged?.addListener((changes, areaName) => {
         if (areaName !== "local" || !changes) return;
         if (!Object.prototype.hasOwnProperty.call(changes, experimentalFlag)) return;
+        sawExperimentalStorageChange = true;
         applyExperimentalSiteState(changes[experimentalFlag]?.newValue === true);
       });
     } catch (_) {}
+    let initialEnabled = false;
+    try {
+      const cfg = await chrome.storage.local.get([experimentalFlag]);
+      initialEnabled = cfg?.[experimentalFlag] === true;
+    } catch (_) {
+      initialEnabled = false;
+    }
+    if (!sawExperimentalStorageChange) {
+      experimentalSiteActive = initialEnabled;
+      try { ADAPTER.setSiteControlEnabled?.(experimentalSiteActive); } catch (_) {}
+      if (!experimentalSiteActive) {
+        console.log(`[h2w] ${ADAPTER.name} integration is experimental and disabled`);
+      }
+    }
   }
   const SPEAKS = window.__H2W_SPEAKS_JSON__ || null;
   const CONTEXT_PRESSURE = globalThis.H2W_CONTEXT_PRESSURE || null;
@@ -171,7 +188,9 @@ function normalizeHerdrMentionAlias(value) {
   const HEALTH_STORAGE_KEY = "h2wConversationHealthByConv";
   const CONTEXT_PRESSURE_STORAGE_KEY = "h2wContextPressureByConv";
 
-  try { document.documentElement?.setAttribute(QUEUED_INSERT_OWNER_ATTR, queuedInsertOwnerId); } catch (_) {}
+  if (ADAPTER.name === "chatgpt" || isExperimentalSiteActive()) {
+    try { document.documentElement?.setAttribute(QUEUED_INSERT_OWNER_ATTR, queuedInsertOwnerId); } catch (_) {}
+  }
 
   function ownsQueuedInsertSurface() {
     try { return document.documentElement?.getAttribute(QUEUED_INSERT_OWNER_ATTR) === queuedInsertOwnerId; }
@@ -4129,14 +4148,21 @@ function normalizeHerdrMentionAlias(value) {
       if (msg?.type === "h2w_automation_changed") {
         if (experimentalFlag) {
           if (msg?.experimentalSites && Object.prototype.hasOwnProperty.call(msg.experimentalSites, ADAPTER.name)) {
-            applyExperimentalSiteState(msg.experimentalSites[ADAPTER.name] === true);
+            const startedDeferredStartup = applyExperimentalSiteState(
+              msg.experimentalSites[ADAPTER.name] === true,
+            );
             if (!isExperimentalSiteActive()) {
               sendResponse({ ok: true, disabled: true });
               return;
             }
+            if (startedDeferredStartup) {
+              sendResponse({ ok: true });
+              return;
+            }
           } else {
+            const wasStarted = wakeStartupStarted;
             void syncExperimentalSiteStateFromStorage().then((active) => {
-              if (!active) return;
+              if (!active || (!wasStarted && wakeStartupStarted)) return;
               void refreshAutomationState().then(() => {
                 syncAutomationPermissionWatch();
                 if (usesOperationalHud()) void refreshPageHud();
@@ -4148,7 +4174,7 @@ function normalizeHerdrMentionAlias(value) {
         }
         void refreshAutomationState().then(() => {
           syncAutomationPermissionWatch();
-          if (ADAPTER.name === "chatgpt") void refreshPageHud();
+          if (ADAPTER.name === "chatgpt" || (experimentalFlag && usesOperationalHud())) void refreshPageHud();
         });
         sendResponse({ ok: true });
         return;
@@ -6912,8 +6938,23 @@ function normalizeHerdrMentionAlias(value) {
     }, 5000);
   }
 
-  (async () => {
-    if (!runtimeAlive()) return;
+  function ensureWakeWatchersMounted() {
+    if (wakeWatchersMounted) return;
+    wakeWatchersMounted = true;
+    startConversationRouteWatch();
+    // ChatGPT Connector permission cards can appear outside wake-up, so watch continuously.
+    syncAutomationPermissionWatch();
+    // The operational HUD is shared by ChatGPT and the JSON-bridge sites.
+    // ChatGPT-only idle/recovery watchers remain scoped to ChatGPT below.
+    if (usesOperationalHud()) {
+      startPageHud();
+    }
+  }
+
+  async function runDeferredExperimentalWakeStartup(siteEpoch) {
+    if (!runtimeAlive() || wakeStartupStarted || !isExperimentalSiteEpochCurrent(siteEpoch)) return;
+    wakeStartupStarted = true;
+    try { document.documentElement?.setAttribute(QUEUED_INSERT_OWNER_ATTR, queuedInsertOwnerId); } catch (_) {}
     try {
       chrome.runtime.sendMessage({
         type: "h2w_hello",
@@ -6924,8 +6965,42 @@ function normalizeHerdrMentionAlias(value) {
     } catch (e) {}
     installBfcacheLifecycleListeners();
     await refreshAutomationState();
+    if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
     await registerCurrentConversation("startup");
+    if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
     await reconcileConversationHealthAfterLoad();
+    if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
+    ensureWakeWatchersMounted();
+  }
+
+  wakeBodyInitialized = true;
+
+  (async () => {
+    if (!runtimeAlive()) return;
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
+    if (typeof wakeStartupStarted !== "undefined") {
+      if (wakeStartupStarted) return;
+      wakeStartupStarted = true;
+    }
+    const startupEpoch = typeof currentExperimentalSiteEpoch === "function"
+      ? currentExperimentalSiteEpoch()
+      : null;
+    try {
+      chrome.runtime.sendMessage({
+        type: "h2w_hello",
+        version: H2W_CONTENT_VERSION,
+        registrationInstanceId,
+        documentGeneration: registrationDocumentGeneration,
+      });
+    } catch (e) {}
+    installBfcacheLifecycleListeners();
+    await refreshAutomationState();
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
+    await registerCurrentConversation("startup");
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
+    await reconcileConversationHealthAfterLoad();
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
+    if (typeof wakeWatchersMounted !== "undefined") wakeWatchersMounted = true;
     startConversationRouteWatch();
     // ChatGPT Connector permission cards can appear outside wake-up, so watch continuously.
     syncAutomationPermissionWatch();
