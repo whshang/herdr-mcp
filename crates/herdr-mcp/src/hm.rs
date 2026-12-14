@@ -4506,6 +4506,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "submit_key_authorization_required"
         | "interrupt_key_authorization_required"
         | "core_protected_root_exec_unsupported"
+        | "core_template_argv_unsupported"
         | "none_protected_root_exec_unsupported"
         | "protected_root_authorization_required"
         | "macos_tcc_authorization_required"
@@ -4546,6 +4547,7 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "herdr_core_socket_error"
         | "herdr_core_transport_error"
         | "herdr_core_eof"
+        | "core_template_probe_failed"
         | "connection_lost"
         | "response_lost"
         | "stream_interrupted"
@@ -4701,6 +4703,12 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         }
         "core_protected_root_exec_unsupported" => {
             "Protected (macOS TCC) root execution is refused under herdr-core; run in an unprotected workspace root instead.".to_owned()
+        }
+        "core_template_argv_unsupported" => {
+            "'hm run' starts programs, not herdr-core templates; launch the template with 'hm agent dispatch --spawn-kind core:<template>'.".to_owned()
+        }
+        "core_template_probe_failed" => {
+            "herdr-core did not answer 'templates.list', so template mode could not be ruled out and nothing was sent; verify the local Core session and retry.".to_owned()
         }
         "protected_root_authorization_required" => {
             crate::tcc_auth::TCC_GRANT_NEXT_STEP.to_owned()
@@ -9940,6 +9948,8 @@ pub(crate) mod tests {
             pub recorded_kills: Vec<Value>,
             pub put_omit_bytes: bool,
             pub put_wrong_bytes: Option<u64>,
+            /// Reply body for `templates.list`; empty means "no templates".
+            pub templates: Vec<Value>,
         }
 
         pub struct FakeCoreServer {
@@ -10080,6 +10090,13 @@ pub(crate) mod tests {
                                     break;
                                 }
                                 match method {
+                                    "templates.list" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "templates": write_bg.lock().unwrap().templates.clone(),
+                                        }
+                                    }),
                                     "server.status" => json!({
                                         "jsonrpc": "2.0",
                                         "id": id,

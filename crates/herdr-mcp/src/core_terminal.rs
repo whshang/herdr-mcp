@@ -86,6 +86,9 @@ const CORE_KEYS_MAX_ITEMS: usize = 64;
 const CORE_KEYS_MAX_TOKEN_BYTES: usize = 32;
 const CORE_RPC_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Authoritative herdr-core template-name source (`crate::runtime_adapter` uses
+/// the same method for `--spawn-kind core:<template>`).
+const CORE_TEMPLATES_LIST_METHOD: &str = "templates.list";
 
 /// Built-in Core endpoint resolution state supplied to `terminal_router`.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2497,6 +2500,28 @@ fn map_core_write_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant)
 // Core write handlers (`terminal.run`, `terminal.send`, `terminal.keys`)
 // ---------------------------------------------------------------------------
 
+/// Whether `argv[0]` names a template in a `templates.list` reply
+/// (`{"templates":[{"name":...}]}`, the same match `crate::runtime_adapter`
+/// uses for `--spawn-kind core:<template>`).
+///
+/// herdr-core switches `terminal.run` to *template mode* when `argv[0]` names a
+/// template, and then holds the reply until the agent it launched is ready — up
+/// to 60s (`hc schema` terminal.run; `hc --skill`: "Template launches allow up
+/// to 60 seconds for readiness"). That is past this call's write budget, so
+/// template argv must be refused before anything is transmitted instead of
+/// timing out into `delivery_state:"unknown"` plus an unclaimable orphan
+/// terminal for a launch that actually succeeded.
+fn core_run_argv0_names_template(templates_raw: &Value, argv0: &str) -> bool {
+    templates_raw
+        .get("templates")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("name").and_then(Value::as_str) == Some(argv0))
+        })
+}
+
 /// Handles `herdr_mcp.terminal.run` on the built-in local Core endpoint.
 pub(crate) fn handle_run(
     core_config: &CoreEndpointConfig,
@@ -2781,6 +2806,51 @@ pub(crate) fn handle_run(
             };
         if let Err(err) = session.require_method("terminal.run") {
             return err.into_json(method);
+        }
+
+        // Template-mode guard. `argv[0]` naming a herdr-core template makes the
+        // peer start the template's command and answer only after agent
+        // readiness (up to 60s), which is far beyond `CORE_WRITE_RPC_TIMEOUT`
+        // and the routed call's overall deadline. Timing out here would record
+        // `delivery_state:"unknown"` and a pending spawn gap, leaving the live
+        // terminal unclaimable for a launch that succeeded. `templates.list` is
+        // the authoritative name source (feature-detected: a peer that does not
+        // advertise it cannot have template mode), so refuse a template name
+        // before reserving anything. Program argv keeps the ordinary path.
+        if managed_spec.is_none() && session.methods.contains(CORE_TEMPLATES_LIST_METHOD) {
+            let probe_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(CORE_WRITE_RPC_TIMEOUT);
+            match session.rpc_call_raw(CORE_TEMPLATES_LIST_METHOD, json!({}), probe_timeout) {
+                Ok(templates_raw) => {
+                    if core_run_argv0_names_template(&templates_raw, &argv[0]) {
+                        return CoreError::new(
+                            "core_template_argv_unsupported",
+                            format!(
+                                "'{}' names a herdr-core template, not a program: herdr-core starts template mode and may hold the reply for up to 60s of agent readiness, beyond this runtime's {}s write budget, which would leave an unclaimable orphan terminal; launch templates with `agent dispatch --spawn-kind core:<template>` (spawn.kind \"core:<template>\") instead",
+                                argv[0],
+                                CORE_WRITE_RPC_TIMEOUT.as_secs(),
+                            ),
+                        )
+                        .into_json(method);
+                    }
+                }
+                Err(err) => {
+                    // Fail closed before any mutation: without `templates.list`
+                    // template mode cannot be ruled out, and `terminal.run` was
+                    // never sent, so the caller may safely retry.
+                    return CoreError {
+                        code: "core_template_probe_failed".to_owned(),
+                        message: format!(
+                            "cannot confirm that argv[0] '{}' is a program rather than a herdr-core template (templates.list failed: {}: {}); herdr_mcp.terminal.run sent nothing",
+                            argv[0], err.code, err.message,
+                        ),
+                        retryable: true,
+                        delivery_state: "not_delivered",
+                    }
+                    .into_json(method);
+                }
+            }
         }
 
         let op_id = generate_run_op_id();
@@ -5045,5 +5115,233 @@ mod tests {
         }
 
         drop(fake);
+    }
+
+    /// Deterministic fixture for the `terminal.run` template-mode guard: a
+    /// private state/write-root tree, one `StateStore`, and one fake herdr-core
+    /// that can advertise `templates.list` and answer it.
+    #[cfg(unix)]
+    fn with_core_run_fixture<F>(
+        tag: &str,
+        methods: Vec<String>,
+        templates: Vec<Value>,
+        drop_on_method: Option<String>,
+        body: F,
+    ) where
+        F: FnOnce(
+            &CoreEndpointConfig,
+            &mut StateStore,
+            &crate::hm::tests::fake_core::FakeCoreServer,
+            &Path,
+        ),
+    {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, FakeCoreWriteExt, temp_socket_dir,
+        };
+
+        struct EnvFixtureGuard {
+            root: PathBuf,
+            prev_state: Option<std::ffi::OsString>,
+            prev_roots: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvFixtureGuard {
+            fn drop(&mut self) {
+                match &self.prev_state {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_STATE_DIR", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_STATE_DIR") },
+                }
+                match &self.prev_roots {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_WRITE_ROOTS", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_WRITE_ROOTS") },
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = temp_socket_dir(tag);
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let prev_state = std::env::var_os("HERDR_MCP_STATE_DIR");
+        let prev_roots = std::env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            std::env::set_var("HERDR_MCP_STATE_DIR", &state_dir);
+            std::env::set_var("HERDR_MCP_WRITE_ROOTS", &root);
+        }
+        let _fixture_guard = EnvFixtureGuard {
+            root: root.clone(),
+            prev_state,
+            prev_roots,
+        };
+
+        let fake = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods,
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+            FakeCoreWriteExt {
+                templates,
+                drop_on_method,
+                ..FakeCoreWriteExt::default()
+            },
+        );
+
+        let core_config = CoreEndpointConfig::Configured(core_sock.clone());
+        let mut store = StateStore::open(":memory:").unwrap();
+        body(&core_config, &mut store, &fake, &work_dir);
+        drop(fake);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_template_argv_given_core_template_name_when_terminal_run_then_refused_without_spawning()
+    {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplrefuse",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            None,
+            |core_config, store, fake, work_dir| {
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["reviewer", "please review the diff"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_secs(15),
+                );
+                assert_eq!(resp["ok"], json!(false), "{resp}");
+                assert_eq!(
+                    resp["code"],
+                    json!("core_template_argv_unsupported"),
+                    "{resp}"
+                );
+                assert_eq!(resp["delivery_state"], json!("not_delivered"), "{resp}");
+                assert_eq!(resp["retryable"], json!(false), "{resp}");
+                assert_eq!(resp["fallback_allowed"], json!(false), "{resp}");
+                assert!(
+                    resp["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("agent dispatch --spawn-kind core:<template>"),
+                    "refusal must point at the supported template path: {resp}"
+                );
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    0,
+                    "template argv must never reach terminal.run"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a refusal must not reserve a spawn gap: {gaps:?}"
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_program_argv_given_core_advertising_templates_when_terminal_run_then_spawns() {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplprogram",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            None,
+            |core_config, store, fake, work_dir| {
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["/bin/cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_secs(15),
+                );
+                assert_eq!(resp["ok"], json!(true), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("delivered"), "{resp}");
+                assert_eq!(resp["receipt_recorded"], json!(true), "{resp}");
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    1,
+                    "ordinary program argv keeps the terminal.run path"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a delivered run clears its spawn gap: {gaps:?}"
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_run_given_templates_list_failure_when_terminal_run_then_refused_before_spawning() {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplprobe",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            Some(CORE_TEMPLATES_LIST_METHOD.to_owned()),
+            |core_config, store, fake, work_dir| {
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["/bin/cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_secs(15),
+                );
+                assert_eq!(resp["ok"], json!(false), "{resp}");
+                assert_eq!(resp["code"], json!("core_template_probe_failed"), "{resp}");
+                assert_eq!(
+                    resp["delivery_state"],
+                    json!("not_delivered"),
+                    "an unsent terminal.run must never be reported as uncertain: {resp}"
+                );
+                assert_eq!(resp["retryable"], json!(true), "{resp}");
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    0,
+                    "an unverifiable argv must not reach terminal.run"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a refusal must not reserve a spawn gap: {gaps:?}"
+                );
+            },
+        );
     }
 }
