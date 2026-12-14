@@ -39993,6 +39993,13 @@ mod mp3b_legacy_core_acceptance_tests {
                 String::from_utf8_lossy(&started.stdout),
                 String::from_utf8_lossy(&started.stderr)
             );
+            crate::test_env::ensure_herdr_core_watchdog(
+                &server.hc,
+                &server.root.join("state"),
+                &server.session,
+                &server.socket(),
+            )
+            .expect("arm isolated mp3b herdr-core watchdog");
             server
         }
 

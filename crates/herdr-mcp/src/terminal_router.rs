@@ -9080,7 +9080,18 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
+            server.arm_watchdog();
             server
+        }
+
+        fn arm_watchdog(&self) {
+            crate::test_env::ensure_herdr_core_watchdog(
+                &self.hc_bin,
+                &self.state_dir,
+                &self.session,
+                &self.socket_path(),
+            )
+            .expect("arm isolated herdr-core watchdog");
         }
 
         fn socket_path(&self) -> std::path::PathBuf {
@@ -9093,6 +9104,7 @@ mod tests {
         fn cmd(&self, args: &[&str]) -> std::process::Output {
             std::process::Command::new(&self.hc_bin)
                 .env_remove("HC_SOCKET")
+                .env_remove("XDG_RUNTIME_DIR")
                 .env("XDG_STATE_HOME", &self.state_dir)
                 .env("HC_SESSION", &self.session)
                 .args(args)
@@ -9106,12 +9118,258 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::process::Command::new(&self.hc_bin)
                 .env_remove("HC_SOCKET")
+                .env_remove("XDG_RUNTIME_DIR")
                 .env("XDG_STATE_HOME", &self.state_dir)
                 .env("HC_SESSION", &self.session)
                 .args(["server", "stop"])
                 .output();
             let _ = std::fs::remove_dir_all(&self.state_dir);
         }
+    }
+
+    #[cfg(unix)]
+    fn core_pid_alive(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(unix)]
+    fn core_wait_until(seconds: u64, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        cond()
+    }
+
+    #[cfg(unix)]
+    fn core_socket_refuses(socket: &std::path::Path) -> bool {
+        matches!(
+            std::os::unix::net::UnixStream::connect(socket),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+        )
+    }
+
+    #[cfg(unix)]
+    fn spawn_core_watchdog_owner() -> std::process::Child {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn owner process")
+    }
+
+    #[cfg(unix)]
+    fn parse_hc_status(hc: &IsolatedHcServer) -> (String, u32, Vec<u32>) {
+        let out = hc.cmd(&["server", "status", "--json"]);
+        assert!(
+            out.status.success(),
+            "isolated hc server status failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status: Value = serde_json::from_slice(&out.stdout).expect("hc server status json");
+        let core_id = status["core"]["id"]
+            .as_str()
+            .expect("server status core.id")
+            .to_owned();
+        let core_pid = status["pid"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .expect("server status core pid");
+        let holder_pids: Vec<u32> = status["holders"]
+            .as_array()
+            .expect("server status holders")
+            .iter()
+            .filter_map(|holder| holder["pid"].as_u64().and_then(|v| u32::try_from(v).ok()))
+            .collect();
+        (core_id, core_pid, holder_pids)
+    }
+
+    /// user developer | Given a live isolated herdr-core fixture running a kept
+    /// terminal (`exec cat`) whose detached watchdog is armed for a separate
+    /// owning process | When that owning process is killed with SIGKILL without
+    /// running `Drop` or `server stop` | Then the watchdog stops the core
+    /// daemon, its `herdr-core hold` holder, and the child shell within a
+    /// bounded deadline and removes the socket.
+    #[cfg(unix)]
+    #[test]
+    fn user_isolated_herdr_core_dies_when_owning_process_disappears() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let hc = IsolatedHcServer::start(hc_bin, "wdog");
+        let run_out = hc.cmd(&[
+            "run", "--bg", "--keep", "--json", "--", "sh", "-c", "exec cat",
+        ]);
+        assert!(
+            run_out.status.success(),
+            "isolated hc run failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let created: Value = serde_json::from_slice(&run_out.stdout).expect("hc run json");
+        let address = created["address"]
+            .as_str()
+            .expect("hc run terminal address")
+            .to_owned();
+
+        let (_core_id, core_pid, holder_pids) = parse_hc_status(&hc);
+        assert!(
+            !holder_pids.is_empty(),
+            "isolated hc server must report at least one holder pid"
+        );
+
+        let mut fg_pid: Option<u32> = None;
+        core_wait_until(5, || {
+            let get_out = hc.cmd(&["get", &address, "--json"]);
+            if !get_out.status.success() {
+                return false;
+            }
+            let Ok(got) = serde_json::from_slice::<Value>(&get_out.stdout) else {
+                return false;
+            };
+            let terminal = got.get("terminal").unwrap_or(&got);
+            fg_pid = terminal["foreground"]["pid"]
+                .as_u64()
+                .or_else(|| terminal["pid"].as_u64())
+                .and_then(|v| u32::try_from(v).ok());
+            fg_pid.is_some()
+        });
+
+        let mut owner = spawn_core_watchdog_owner();
+        crate::test_env::ensure_herdr_core_watchdog_for_pid(
+            &hc.hc_bin,
+            &hc.state_dir,
+            &hc.session,
+            &hc.socket_path(),
+            owner.id(),
+        )
+        .expect("arm herdr-core watchdog for simulated owner");
+
+        let socket = hc.socket_path();
+        assert!(
+            core_pid_alive(core_pid),
+            "core pid {core_pid} must be alive"
+        );
+        for &holder_pid in &holder_pids {
+            assert!(
+                core_pid_alive(holder_pid),
+                "holder pid {holder_pid} must be alive"
+            );
+        }
+        assert!(
+            !core_socket_refuses(&socket),
+            "isolated core socket must accept connections before owner death"
+        );
+
+        let _ = owner.kill();
+        let _ = owner.wait();
+
+        let stopped = core_wait_until(15, || {
+            !core_pid_alive(core_pid)
+                && holder_pids.iter().all(|&pid| !core_pid_alive(pid))
+                && fg_pid.is_none_or(|pid| !core_pid_alive(pid))
+                && core_socket_refuses(&socket)
+        });
+        assert!(
+            stopped,
+            "isolated herdr-core must stop after owner dies: core_pid={core_pid}(alive={}), holders={:?}, fg_pid={fg_pid:?}(alive={:?}), socket_refuses={}",
+            core_pid_alive(core_pid),
+            holder_pids
+                .iter()
+                .map(|&pid| (pid, core_pid_alive(pid)))
+                .collect::<Vec<_>>(),
+            fg_pid.map(core_pid_alive),
+            core_socket_refuses(&socket),
+        );
+    }
+
+    /// user developer | Given a detached watchdog armed for an earlier
+    /// `core.id` on a fixture socket path and a freshly recreated isolated
+    /// herdr-core with a new `core.id` on that same path | When the earlier
+    /// owner process dies | Then the stale watchdog finishes its identity check
+    /// without stopping the recreated core.
+    #[cfg(unix)]
+    #[test]
+    fn user_isolated_herdr_core_given_stale_watchdog_core_id_when_owner_dies_then_survives() {
+        let Some(hc_bin) = resolve_hc_binary_for_test() else {
+            eprintln!("SKIPPED: hc binary not installed");
+            return;
+        };
+        let hc = IsolatedHcServer::start(hc_bin, "wdstale");
+        let (core_id_a, _core_pid_a, _) = parse_hc_status(&hc);
+
+        let stop_out = hc.cmd(&["server", "stop", "--json"]);
+        assert!(
+            stop_out.status.success(),
+            "isolated hc server stop failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&stop_out.stdout),
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let core_json = hc
+            .state_dir
+            .join("herdr-core")
+            .join(&hc.session)
+            .join("core.json");
+        let _ = std::fs::remove_file(&core_json);
+
+        let start_out = hc.cmd(&["server", "start", "--json"]);
+        assert!(
+            start_out.status.success(),
+            "isolated hc server restart failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&start_out.stdout),
+            String::from_utf8_lossy(&start_out.stderr)
+        );
+        let (core_id_b, core_pid_b, _) = parse_hc_status(&hc);
+        assert_ne!(
+            core_id_a, core_id_b,
+            "wiping core.json must produce a distinct core.id"
+        );
+
+        let mut owner = spawn_core_watchdog_owner();
+        let socket = hc.socket_path();
+        let marker = hc.state_dir.join("stale-watchdog-finished");
+        let script = crate::test_env::build_herdr_core_watchdog_script(
+            &hc.hc_bin,
+            &hc.state_dir,
+            &hc.session,
+            &socket,
+            &core_id_a,
+            owner.id(),
+        );
+        let marked_script = format!(
+            "( {script} ); : > '{}'",
+            marker.to_string_lossy().replace('\'', "'\\''")
+        );
+        crate::test_env::spawn_detached_herdr_core_watchdog_script(&marked_script)
+            .expect("spawn stale watchdog script");
+
+        let _ = owner.kill();
+        let _ = owner.wait();
+
+        assert!(
+            core_wait_until(10, || marker.exists()),
+            "the stale watchdog must finish its core.id check"
+        );
+        assert!(
+            core_pid_alive(core_pid_b) && !core_socket_refuses(&socket),
+            "a watchdog armed for core.id '{core_id_a}' must not stop recreated core pid={core_pid_b} ('{core_id_b}')"
+        );
     }
 
     /// Main-path acceptance on a real isolated `hc` instance (never the user's
@@ -16081,6 +16339,13 @@ mod tests {
                 "private hc socket path must be a Unix socket: {}",
                 env.socket_path.display()
             );
+            crate::test_env::ensure_herdr_core_watchdog(
+                &env.hc_bin,
+                &env.xdg_state,
+                &env.session,
+                &env.socket_path,
+            )
+            .expect("arm isolated mp3a herdr-core watchdog");
             env
         }
 
