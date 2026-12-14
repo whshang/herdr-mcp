@@ -96,16 +96,26 @@ enum CwdHint {
     EncodedName(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ScopeMatch<'a> {
+    Matched(&'a Scope),
+    Unmatched,
+    Indeterminate,
+}
+
 impl CwdHint {
-    fn matching<'a>(&self, scopes: &'a [Scope]) -> Option<&'a Scope> {
+    fn matching<'a>(&self, scopes: &'a [Scope]) -> ScopeMatch<'a> {
         match self {
             Self::Path(cwd) => matching_scope(cwd, scopes),
             // `scopes` is sorted deepest-first, so the deepest managed root
             // wins. A session in a subdirectory encodes as `<root>-<sub>`.
-            Self::EncodedName(name) => scopes.iter().find(|scope| {
+            Self::EncodedName(name) => match scopes.iter().find(|scope| {
                 let root = cursor_project_name(&scope.match_root);
                 *name == root || name.starts_with(&format!("{root}-"))
-            }),
+            }) {
+                Some(scope) => ScopeMatch::Matched(scope),
+                None => ScopeMatch::Unmatched,
+            },
         }
     }
 }
@@ -155,7 +165,9 @@ type ScopeKey = (String, String);
 struct Scope {
     project_ref: String,
     worktree: String,
+    lexical_root: PathBuf,
     match_root: PathBuf,
+    lexical_only: bool,
 }
 
 #[derive(Debug)]
@@ -308,6 +320,8 @@ fn ingest_from_dirs_with_refs(
 }
 
 fn scopes(roots: &[PathBuf], project_refs: &BTreeMap<PathBuf, String>) -> Vec<Scope> {
+    use crate::fs_security::ResolvedPath;
+
     let mut result = Vec::new();
     // Scope guard: never tail into $HOME itself or global agent-config dirs.
     for root in roots
@@ -318,41 +332,83 @@ fn scopes(roots: &[PathBuf], project_refs: &BTreeMap<PathBuf, String>) -> Vec<Sc
         if result.iter().any(|scope: &Scope| scope.worktree == display) {
             continue;
         }
+        let lexical_root = crate::work_compactor::normalize_lexical(root);
+        // A pane root under macOS Documents/Desktop/Downloads is never
+        // resolved in-process: a pending consent prompt would park this
+        // tailer behind the prompt. The lexical root is enough for scope
+        // matching, and the stable broker remains the only TCC client.
+        let (match_root, lexical_only) =
+            if crate::macos_permissions::runtime_must_not_probe(&lexical_root) {
+                (lexical_root.clone(), true)
+            } else {
+                match crate::fs_security::resolve_bounded(root) {
+                    ResolvedPath::Verified(real) => (real, false),
+                    ResolvedPath::NotFound => (lexical_root.clone(), false),
+                    ResolvedPath::Denied | ResolvedPath::TimedOut => continue,
+                }
+            };
         result.push(Scope {
             project_ref: project_refs
                 .get(root)
                 .cloned()
                 .unwrap_or_else(|| display.clone()),
             worktree: display,
-            // A pane root under macOS Documents/Desktop/Downloads is never
-            // resolved in-process: a pending consent prompt would park this
-            // tailer behind the prompt. The lexical root is enough for scope
-            // matching, and the stable broker remains the only TCC client.
-            match_root: if crate::macos_permissions::runtime_must_not_probe(root) {
-                root.clone()
-            } else {
-                fs::canonicalize(root).unwrap_or_else(|_| root.clone())
-            },
+            lexical_root,
+            match_root,
+            lexical_only,
         });
     }
     result.sort_by_key(|scope| std::cmp::Reverse(scope.match_root.components().count()));
     result
 }
 
+fn verify_log_root(root: &Path) -> Option<PathBuf> {
+    use crate::fs_security::ResolvedPath;
+
+    let lexical = crate::work_compactor::normalize_lexical(root);
+    if crate::macos_permissions::runtime_must_not_probe(&lexical) {
+        eprintln!(
+            "work log discovery skipped protected root {}",
+            root.display()
+        );
+        return None;
+    }
+    match crate::fs_security::resolve_bounded(root) {
+        ResolvedPath::Verified(real) => {
+            if crate::work_compactor::resolved_path_must_not_probe(&real) {
+                eprintln!(
+                    "work log discovery skipped protected root {}",
+                    root.display()
+                );
+                return None;
+            }
+            Some(real)
+        }
+        ResolvedPath::NotFound => None,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            eprintln!(
+                "work log discovery skipped unverified root {}",
+                root.display()
+            );
+            None
+        }
+    }
+}
+
 fn discover_logs(dirs: &LogDirs) -> Vec<LogFile> {
     let mut logs = Vec::new();
-    if let Some(root) = &dirs.codex_sessions {
-        collect_jsonl(root, MAX_DEPTH, Provider::Codex, |_| true, &mut logs);
+    if let Some(root) = dirs.codex_sessions.as_deref().and_then(verify_log_root) {
+        collect_jsonl(&root, MAX_DEPTH, Provider::Codex, |_| true, &mut logs);
     }
-    if let Some(root) = &dirs.claude_projects {
-        collect_jsonl(root, 1, Provider::Claude, |_| true, &mut logs);
+    if let Some(root) = dirs.claude_projects.as_deref().and_then(verify_log_root) {
+        collect_jsonl(&root, 1, Provider::Claude, |_| true, &mut logs);
     }
-    if let Some(root) = &dirs.pi_sessions {
-        collect_jsonl(root, MAX_DEPTH, Provider::Pi, |_| true, &mut logs);
+    if let Some(root) = dirs.pi_sessions.as_deref().and_then(verify_log_root) {
+        collect_jsonl(&root, MAX_DEPTH, Provider::Pi, |_| true, &mut logs);
     }
-    if let Some(root) = &dirs.omp_home {
+    if let Some(root) = dirs.omp_home.as_deref().and_then(verify_log_root) {
         collect_jsonl(
-            root,
+            &root,
             MAX_DEPTH,
             Provider::Omp,
             |relative| {
@@ -363,19 +419,19 @@ fn discover_logs(dirs: &LogDirs) -> Vec<LogFile> {
             &mut logs,
         );
     }
-    if let Some(root) = &dirs.droid_sessions {
+    if let Some(root) = dirs.droid_sessions.as_deref().and_then(verify_log_root) {
         // Sessions live exactly one directory deep: sessions/<cwd>/<uuid>.jsonl.
         collect_jsonl(
-            root,
+            &root,
             1,
             Provider::Droid,
             |relative| relative.components().count() == 2,
             &mut logs,
         );
     }
-    if let Some(root) = &dirs.grok_sessions {
+    if let Some(root) = dirs.grok_sessions.as_deref().and_then(verify_log_root) {
         collect_jsonl(
-            root,
+            &root,
             2,
             Provider::Grok,
             |relative| {
@@ -391,7 +447,7 @@ fn discover_logs(dirs: &LogDirs) -> Vec<LogFile> {
         {
             if let Some(encoded) = log
                 .path
-                .strip_prefix(root)
+                .strip_prefix(&root)
                 .ok()
                 .and_then(|relative| relative.components().next())
                 .and_then(|part| percent_decode(&part.as_os_str().to_string_lossy()))
@@ -400,10 +456,10 @@ fn discover_logs(dirs: &LogDirs) -> Vec<LogFile> {
             }
         }
     }
-    if let Some(root) = &dirs.cursor_projects {
+    if let Some(root) = dirs.cursor_projects.as_deref().and_then(verify_log_root) {
         // Only transcripts: projects/<p>/agent-transcripts/[<uuid>/]<uuid>.jsonl.
         collect_jsonl(
-            root,
+            &root,
             3,
             Provider::CursorAgent,
             |relative| {
@@ -421,7 +477,7 @@ fn discover_logs(dirs: &LogDirs) -> Vec<LogFile> {
         {
             if let Some(name) = log
                 .path
-                .strip_prefix(root)
+                .strip_prefix(&root)
                 .ok()
                 .and_then(|relative| relative.components().next())
             {
@@ -528,7 +584,35 @@ fn ingest_file(
         );
         FileOutcome::Unreadable
     };
-    let mut file = match File::open(&log.path) {
+    if crate::macos_permissions::runtime_must_not_probe(&crate::work_compactor::normalize_lexical(
+        &log.path,
+    )) {
+        return Ok(unreadable(
+            "log path sits under a protected folder".to_owned(),
+        ));
+    }
+    match fs::symlink_metadata(&log.path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Ok(unreadable(
+                "log path is a symlink or non-regular file".to_owned(),
+            ));
+        }
+        Err(error) => return Ok(unreadable(format!("cannot stat log: {error}"))),
+    }
+    let real_log_path = match crate::fs_security::resolve_bounded(&log.path) {
+        crate::fs_security::ResolvedPath::Verified(real)
+            if !crate::work_compactor::resolved_path_must_not_probe(&real) =>
+        {
+            real
+        }
+        _ => {
+            return Ok(unreadable(
+                "cannot verify log path within bounded probe".to_owned(),
+            ));
+        }
+    };
+    let mut file = match File::open(&real_log_path) {
         Ok(file) => file,
         Err(error) => return Ok(unreadable(format!("cannot open log: {error}"))),
     };
@@ -602,10 +686,17 @@ fn ingest_file(
             && log.cwd_hint.is_none()
             && let Some(cwd) = record_cwd(&value)
         {
-            scope_key = matching_scope(&cwd, scopes)
-                .map(|scope| (scope.project_ref.clone(), scope.worktree.clone()));
-            if scope_key.is_none() {
-                return Ok(FileOutcome::Unmanaged);
+            match matching_scope(&cwd, scopes) {
+                ScopeMatch::Matched(scope) => {
+                    scope_key = Some((scope.project_ref.clone(), scope.worktree.clone()));
+                }
+                ScopeMatch::Unmatched => return Ok(FileOutcome::Unmanaged),
+                ScopeMatch::Indeterminate => {
+                    return Ok(unreadable(format!(
+                        "cannot verify session cwd {} within bounded probe",
+                        cwd.display()
+                    )));
+                }
             }
         }
         if reset
@@ -614,10 +705,19 @@ fn ingest_file(
         {
             // Providers whose logs carry no in-band cwd: resolve the path-
             // derived hint instead. A hint that matches no managed root
-            // leaves the file unmanaged once the scan completes.
-            scope_key = hint
-                .matching(scopes)
-                .map(|scope| (scope.project_ref.clone(), scope.worktree.clone()));
+            // leaves the file unmanaged once the scan completes; a timeout
+            // keeps the previous cursor for retry instead of dropping it.
+            match hint.matching(scopes) {
+                ScopeMatch::Matched(scope) => {
+                    scope_key = Some((scope.project_ref.clone(), scope.worktree.clone()));
+                }
+                ScopeMatch::Unmatched => {}
+                ScopeMatch::Indeterminate => {
+                    return Ok(unreadable(
+                        "cannot verify session cwd hint within bounded probe".to_owned(),
+                    ));
+                }
+            }
         }
         let Some((project_ref, worktree)) = scope_key.as_ref() else {
             continue;
@@ -754,11 +854,70 @@ fn read_complete_line(reader: &mut impl BufRead) -> Result<Option<(Vec<u8>, u64)
     }
 }
 
-fn matching_scope<'a>(cwd: &Path, scopes: &'a [Scope]) -> Option<&'a Scope> {
-    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+fn lexical_candidate_scope<'a>(lexical_cwd: &Path, scopes: &'a [Scope]) -> Option<&'a Scope> {
+    let matches_scope = |candidate: &Path, scope: &Scope| {
+        candidate.starts_with(&scope.lexical_root) || candidate.starts_with(&scope.match_root)
+    };
+    #[cfg(target_os = "macos")]
+    let private_stripped = lexical_cwd.strip_prefix("/private").ok().map(|rest| {
+        let mut p = PathBuf::from("/");
+        p.push(rest);
+        p
+    });
     scopes
         .iter()
-        .find(|scope| cwd.starts_with(&scope.match_root))
+        .filter(|scope| !scope.lexical_only)
+        .find(|scope| {
+            matches_scope(lexical_cwd, scope) || {
+                #[cfg(target_os = "macos")]
+                {
+                    private_stripped
+                        .as_deref()
+                        .is_some_and(|stripped| matches_scope(stripped, scope))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            }
+        })
+}
+
+fn matching_scope<'a>(cwd: &Path, scopes: &'a [Scope]) -> ScopeMatch<'a> {
+    use crate::fs_security::ResolvedPath;
+
+    let lexical_cwd = crate::work_compactor::normalize_lexical(cwd);
+    if crate::macos_permissions::runtime_must_not_probe(&lexical_cwd) {
+        return match scopes
+            .iter()
+            .find(|scope| scope.lexical_only && lexical_cwd.starts_with(&scope.match_root))
+        {
+            Some(scope) => ScopeMatch::Matched(scope),
+            None => ScopeMatch::Unmatched,
+        };
+    }
+
+    // Filter candidates first so a foreign cwd never triggers filesystem probes.
+    let Some(lexical_candidate) = lexical_candidate_scope(&lexical_cwd, scopes) else {
+        return ScopeMatch::Unmatched;
+    };
+
+    match crate::fs_security::resolve_bounded(cwd) {
+        ResolvedPath::Verified(real_cwd) => {
+            if crate::work_compactor::resolved_path_must_not_probe(&real_cwd) {
+                return ScopeMatch::Indeterminate;
+            }
+            match scopes
+                .iter()
+                .find(|scope| !scope.lexical_only && real_cwd.starts_with(&scope.match_root))
+            {
+                Some(scope) => ScopeMatch::Matched(scope),
+                None => ScopeMatch::Unmatched,
+            }
+        }
+        ResolvedPath::NotFound => ScopeMatch::Matched(lexical_candidate),
+        ResolvedPath::Denied | ResolvedPath::TimedOut => ScopeMatch::Indeterminate,
+    }
 }
 
 fn record_cwd(value: &Value) -> Option<PathBuf> {
@@ -1954,6 +2113,245 @@ mod tests {
             Some("worker [REDACTED]"),
             "{rows:?}"
         );
+    }
+
+    struct TailerResolutionFaultGuard;
+
+    impl TailerResolutionFaultGuard {
+        fn new() -> Self {
+            crate::fs_security::clear_resolution_faults();
+            Self
+        }
+    }
+
+    impl Drop for TailerResolutionFaultGuard {
+        fn drop(&mut self) {
+            crate::fs_security::clear_resolution_faults();
+        }
+    }
+
+    /// user log scope timeout skips without misattribution or cursor advance |
+    /// Given an ordinary project and a guarded project with native logs | When
+    /// matching the guarded log's cwd times out both before first cursor write
+    /// and after a file rewrite | Then the guarded log emits zero events, keeps
+    /// its stored cursor unchanged, does not misattribute symlinks, and the
+    /// ordinary project continues ingesting.
+    #[test]
+    fn user_log_scope_timeout_skips_file_without_misattribution_or_cursor_advance() {
+        let _fault_guard = TailerResolutionFaultGuard::new();
+        let fixture = Fixture::new();
+        let ordinary = fs::canonicalize(&fixture.project).unwrap();
+        let guarded = fixture.base.join("guarded");
+        fs::create_dir_all(&guarded).unwrap();
+        let guarded = fs::canonicalize(&guarded).unwrap();
+        let guarded_sub = guarded.join("sub");
+        fs::create_dir_all(&guarded_sub).unwrap();
+
+        let ordinary_cwd = ordinary.to_string_lossy().into_owned();
+        let guarded_sub_cwd = guarded_sub.to_string_lossy().into_owned();
+
+        fixture.write(
+            "pi/sessions/p/ordinary.jsonl",
+            &[
+                serde_json::json!({"type":"session","cwd":ordinary_cwd}),
+                serde_json::json!({"type":"message","message":{"role":"user","content":"ordinary event 1"}}),
+            ],
+        );
+        let guarded_log = fixture.write(
+            "pi/sessions/p/guarded.jsonl",
+            &[
+                serde_json::json!({"type":"session","cwd":guarded_sub_cwd}),
+                serde_json::json!({"type":"message","message":{"role":"user","content":"guarded event 1"}}),
+            ],
+        );
+
+        let store = StateStore::open(":memory:").unwrap();
+        let roots = vec![ordinary.clone(), guarded.clone()];
+
+        // Failure path A: timeout on guarded_sub during initial ingestion.
+        crate::fs_security::inject_resolution_fault(
+            &guarded_sub,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert_eq!(
+            ingest_from_dirs(&store, &roots, 1, &fixture.dirs).unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .latest_work_events(&ordinary_cwd, &ordinary_cwd, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let guarded_display = guarded.to_string_lossy().into_owned();
+        assert!(
+            store
+                .latest_work_events(&guarded_display, &guarded_display, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .work_state(&guarded_display, &guarded_display)
+                .unwrap()
+                .is_none(),
+            "no cursor may be written when scope matching timed out"
+        );
+
+        // Main path: clear fault so guarded_log ingests and stores its cursor.
+        crate::fs_security::clear_resolution_faults();
+        assert_eq!(
+            ingest_from_dirs(&store, &roots, 2, &fixture.dirs).unwrap(),
+            1
+        );
+        let state_before = store
+            .work_state(&guarded_display, &guarded_display)
+            .unwrap()
+            .expect("cursor recorded after ordinary ingestion");
+        let log_key = fs::canonicalize(&guarded_log)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cursor_before = decode_cursors(&state_before.log_cursors_json)
+            .get(&log_key)
+            .copied()
+            .expect("guarded log cursor stored");
+
+        // Failure path B: rewrite file (forcing reset) while guarded_sub times out.
+        let rewritten = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session","cwd":guarded_sub_cwd,"re":2}),
+            serde_json::json!({"type":"message","message":{"role":"user","content":"guarded event 2"}}),
+        );
+        fs::write(&guarded_log, rewritten).unwrap();
+        crate::fs_security::inject_resolution_fault(
+            &guarded_sub,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert_eq!(
+            ingest_from_dirs(&store, &roots, 3, &fixture.dirs).unwrap(),
+            0
+        );
+        let state_after = store
+            .work_state(&guarded_display, &guarded_display)
+            .unwrap()
+            .expect("cursor preserved on timeout");
+        let cursor_after = decode_cursors(&state_after.log_cursors_json)
+            .get(&log_key)
+            .copied()
+            .expect("guarded log cursor must neither advance nor be deleted");
+        assert_eq!(cursor_after, cursor_before);
+        assert_eq!(
+            store
+                .latest_work_events(&guarded_display, &guarded_display, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Recovery: clearing the fault lets the rewritten event ingest cleanly.
+        crate::fs_security::clear_resolution_faults();
+        assert_eq!(
+            ingest_from_dirs(&store, &roots, 4, &fixture.dirs).unwrap(),
+            1
+        );
+
+        // Failure path C: symlink inside guarded root pointing outside must not misattribute.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = fixture.base.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let escape = guarded.join("escape");
+            symlink(&outside, &escape).unwrap();
+            fixture.write(
+                "pi/sessions/p/escape.jsonl",
+                &[
+                    serde_json::json!({"type":"session","cwd":escape}),
+                    serde_json::json!({"type":"message","message":{"role":"user","content":"escaped event"}}),
+                ],
+            );
+            assert_eq!(
+                ingest_from_dirs(&store, &roots, 5, &fixture.dirs).unwrap(),
+                0
+            );
+            let rows = store
+                .latest_work_events(&guarded_display, &guarded_display, 10)
+                .unwrap();
+            assert!(
+                rows.iter()
+                    .all(|row| !row.summary.contains("escaped event"))
+            );
+        }
+    }
+
+    /// user unverified or protected log root is skipped | Given one provider
+    /// log root that times out (and on macOS one under HOME/Documents) plus an
+    /// ordinary provider log root | When ingest_from_dirs runs | Then the
+    /// unverified/protected roots are skipped cleanly while the ordinary log root
+    /// still ingests.
+    #[test]
+    fn user_unverified_or_protected_log_root_is_skipped_while_ordinary_log_roots_ingest() {
+        let _env_guard = crate::test_env::lock();
+        let _fault_guard = TailerResolutionFaultGuard::new();
+        let fixture = Fixture::new();
+        let ordinary = fs::canonicalize(&fixture.project).unwrap();
+        let cwd = ordinary.to_string_lossy().into_owned();
+
+        let timed_out_root = fixture.dirs.codex_sessions.as_ref().unwrap().clone();
+        fs::create_dir_all(&timed_out_root).unwrap();
+        fixture.write(
+            "codex/sessions/2026/a.jsonl",
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"timed out root event"}]}}),
+            ],
+        );
+        fixture.write(
+            "pi/sessions/p/ok.jsonl",
+            &[
+                serde_json::json!({"type":"session","cwd":cwd}),
+                serde_json::json!({"type":"message","message":{"role":"user","content":"ordinary root event"}}),
+            ],
+        );
+
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut dirs = fixture.dirs.clone();
+        #[cfg(target_os = "macos")]
+        let _home_restore = {
+            let prev = env::var_os("HOME");
+            let fake_home = fixture.base.join("home");
+            fs::create_dir_all(fake_home.join("Documents/.claude/projects")).unwrap();
+            unsafe {
+                env::set_var("HOME", &fake_home);
+            }
+            dirs.claude_projects = Some(fake_home.join("Documents/.claude/projects"));
+            struct RestoreHome(Option<std::ffi::OsString>);
+            impl Drop for RestoreHome {
+                fn drop(&mut self) {
+                    match self.0.take() {
+                        Some(v) => unsafe { env::set_var("HOME", v) },
+                        None => unsafe { env::remove_var("HOME") },
+                    }
+                }
+            }
+            RestoreHome(prev)
+        };
+
+        crate::fs_security::inject_resolution_fault(
+            &timed_out_root,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+
+        let store = StateStore::open(":memory:").unwrap();
+        assert_eq!(ingest_from_dirs(&store, &[ordinary], 1, &dirs).unwrap(), 1);
+        let rows = store.latest_work_events(&cwd, &cwd, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].summary, "ordinary root event");
     }
 }
 

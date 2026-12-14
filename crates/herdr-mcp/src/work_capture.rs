@@ -297,37 +297,98 @@ fn string_array(value: Option<&Value>) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+fn is_project_validated(project: &projects::ProjectInfo) -> bool {
+    let mut single_projects = std::collections::BTreeMap::new();
+    single_projects.insert(project.root.clone(), project.clone());
+    let single = projects::ProjectTopology {
+        projects: single_projects,
+        pane_to_workspace: std::collections::HashMap::new(),
+    };
+    !crate::fs_security::validated_roots_from(&single).is_empty()
+        && crate::work_compactor::is_allowed_project_root(&project.root)
+}
+
+fn candidate_within_root(candidate: &Path, root: &Path) -> bool {
+    use crate::fs_security::ResolvedPath;
+
+    let lexical_candidate = crate::work_compactor::normalize_lexical(candidate);
+    let lexical_root = crate::work_compactor::normalize_lexical(root);
+    if !lexical_candidate.starts_with(&lexical_root) {
+        return false;
+    }
+    if crate::macos_permissions::runtime_must_not_probe(&lexical_root)
+        || crate::macos_permissions::runtime_must_not_probe(&lexical_candidate)
+    {
+        return true;
+    }
+    let real_root = match crate::fs_security::resolve_bounded(root) {
+        ResolvedPath::Verified(real) => real,
+        ResolvedPath::NotFound => return true,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => return false,
+    };
+    let mut probe = candidate;
+    loop {
+        match crate::fs_security::resolve_bounded(probe) {
+            ResolvedPath::Verified(real_probe) => return real_probe.starts_with(&real_root),
+            ResolvedPath::Denied | ResolvedPath::TimedOut => return false,
+            ResolvedPath::NotFound => {
+                if crate::work_compactor::normalize_lexical(probe) == lexical_root {
+                    return true;
+                }
+                let Some(parent) = probe.parent() else {
+                    return false;
+                };
+                probe = parent;
+            }
+        }
+    }
+}
+
 fn resolve_scope(arguments: &Value, snapshot: &Value) -> Option<WorkScope> {
     let topology = projects::derive_routing(snapshot);
-    // Tool_call capture scopes to the unified validated-root surface: managed
-    // Git roots plus vcs-less operational roots proven by the live topology
-    // (same surface the tailers tail). Project key = the git root when any,
-    // else the operational folder itself.
-    let validated = crate::fs_security::validated_roots_from(&topology);
     let mut candidates = BTreeSet::new();
     collect_path_candidates(arguments, &mut candidates);
 
-    // Scope guard: $HOME (or an ancestor) and global agent-config folders are
-    // never a relay project, so nothing is journaled or exported for them.
-    let is_validated = |root: &Path| {
-        validated.iter().any(|valid| valid == root)
-            && crate::work_compactor::is_allowed_project_root(root)
-    };
-    let project = candidates
+    // Filter candidates first so unrelated topology roots are never probed,
+    // then boundedly verify only the matching project and candidate path.
+    let mut matched_pairs = candidates
         .iter()
         .flat_map(|candidate| {
-            let candidate = Path::new(candidate);
-            topology.projects.values().filter(|project| {
-                is_validated(&project.root) && candidate.starts_with(&project.root)
+            let candidate_path = Path::new(candidate);
+            let lexical_candidate = crate::work_compactor::normalize_lexical(candidate_path);
+            topology.projects.values().filter_map(move |project| {
+                let lexical_root = crate::work_compactor::normalize_lexical(&project.root);
+                lexical_candidate
+                    .starts_with(&lexical_root)
+                    .then_some((candidate_path, project))
             })
         })
-        .max_by_key(|project| project.root.components().count())
+        .collect::<Vec<_>>();
+    matched_pairs.sort_by(|(_, left), (_, right)| {
+        right
+            .root
+            .components()
+            .count()
+            .cmp(&left.root.components().count())
+            .then_with(|| left.root.cmp(&right.root))
+    });
+    let had_lexical_match = !matched_pairs.is_empty();
+
+    let project = matched_pairs
+        .into_iter()
+        .find(|(candidate_path, project)| {
+            is_project_validated(project) && candidate_within_root(candidate_path, &project.root)
+        })
+        .map(|(_, project)| project)
         .or_else(|| {
+            if had_lexical_match {
+                return None;
+            }
             workspace_argument(arguments, snapshot, &topology)
                 .and_then(|workspace| {
                     projects::projects_for_workspace(&topology, &workspace)
                         .into_iter()
-                        .find(|project| is_validated(&project.root))
+                        .find(is_project_validated)
                 })
                 .and_then(|project| topology.projects.get(&project.root))
         })?;
@@ -1074,5 +1135,125 @@ mod strip_handoff_tests {
         if let Some(event) = event {
             assert!(!event.summary.contains("Handoff context"));
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct CaptureResolutionFaultGuard;
+
+    impl CaptureResolutionFaultGuard {
+        fn new() -> Self {
+            crate::fs_security::clear_resolution_faults();
+            Self
+        }
+    }
+
+    impl Drop for CaptureResolutionFaultGuard {
+        fn drop(&mut self) {
+            crate::fs_security::clear_resolution_faults();
+        }
+    }
+
+    /// user tool call capture rejects escape and timeout while capturing
+    /// ordinary projects | Given an ordinary operational root and an unrelated
+    /// root whose resolution times out | When tool calls target an ordinary
+    /// path, a parent traversal, a symlink escape, or a timed-out candidate |
+    /// Then the ordinary project still captures, unrelated timed-out roots do
+    /// not interfere, and traversal/symlink/timeout candidates return None.
+    #[test]
+    fn user_tool_call_capture_rejects_escape_and_timeout_while_capturing_ordinary_projects() {
+        let _fault_guard = CaptureResolutionFaultGuard::new();
+        let base =
+            std::env::temp_dir().join(format!("herdr-capture-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ordinary = base.join("ordinary");
+        let other_root = base.join("other_root");
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let ordinary = std::fs::canonicalize(&ordinary).unwrap();
+        let other_root = std::fs::canonicalize(&other_root).unwrap();
+
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": ordinary.to_string_lossy()},
+                {"pane_id": "w2:p1", "workspace_id": "w2", "cwd": other_root.to_string_lossy()}
+            ],
+            "agents": []
+        });
+
+        // Unrelated root times out: ordinary project must still capture cleanly.
+        crate::fs_security::inject_resolution_fault(
+            &other_root,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        let ok_child = ordinary.join("notes.md");
+        let captured = event_for_tool_call(
+            "herdr_fs_write",
+            &json!({"path": ok_child.to_string_lossy()}),
+            &snapshot,
+        )
+        .expect("ordinary project capture must succeed despite unrelated root timeout");
+        assert_eq!(captured.worktree, ordinary.to_string_lossy());
+
+        // `..` traversal outside the ordinary root is rejected lexically.
+        let dotdot = ordinary.join("../outside/secret.txt");
+        assert!(
+            event_for_tool_call(
+                "herdr_fs_write",
+                &json!({"path": dotdot.to_string_lossy()}),
+                &snapshot,
+            )
+            .is_none()
+        );
+
+        // Symlink escape (both direct target and non-existent child) is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = std::fs::canonicalize(base.join("outside")).unwrap();
+            let escape_dir = ordinary.join("escape");
+            symlink(&outside, &escape_dir).unwrap();
+            assert!(
+                event_for_tool_call(
+                    "herdr_fs_write",
+                    &json!({"path": escape_dir.to_string_lossy()}),
+                    &snapshot,
+                )
+                .is_none()
+            );
+            assert!(
+                event_for_tool_call(
+                    "herdr_fs_write",
+                    &json!({"path": escape_dir.join("new.txt").to_string_lossy()}),
+                    &snapshot,
+                )
+                .is_none()
+            );
+        }
+
+        // Resolution timeout on the candidate itself fails closed without workspace fallback.
+        let timed_child = ordinary.join("gated.txt");
+        crate::fs_security::inject_resolution_fault(
+            &timed_child,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert!(
+            event_for_tool_call(
+                "herdr_fs_write",
+                &json!({"workspace": "w1", "path": timed_child.to_string_lossy()}),
+                &snapshot,
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
