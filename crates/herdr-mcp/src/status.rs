@@ -1309,9 +1309,12 @@ pub fn print_doctor(
             None::<crate::user_cli::UserCliDiagnosis>
         }
     };
-    for line in user_cli_shadow_warning_lines(user_cli_diagnosis.as_ref()) {
-        println!("{line}");
+    if let Some(diagnosis) = user_cli_diagnosis.as_ref() {
+        for warning in &diagnosis.warnings {
+            println!("{}", warning.doctor_line());
+        }
     }
+
     let single_host = crate::single_host::collect_doctor_inventory(
         paths,
         config,
@@ -2545,23 +2548,6 @@ fn format_service_layer() -> String {
         }
         Err(error) => format!("error detail={}", compact_detail(&error)),
     }
-}
-
-/// Doctor lines for a legacy user CLI entry that shadows the managed shim.
-/// Read-only: doctor reports exactly what an install/upgrade would repair and
-/// what the operator must do themselves for anything outside our directory.
-fn user_cli_shadow_warning_lines(
-    diagnosis: Option<&crate::user_cli::UserCliDiagnosis>,
-) -> Vec<String> {
-    diagnosis
-        .map(|diagnosis| {
-            diagnosis
-                .warnings
-                .iter()
-                .map(crate::user_cli::ShadowWarning::doctor_line)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Concise `doctor` hint for one shadow warning. An empty repair command means
@@ -4892,9 +4878,8 @@ mod tests {
     }
 
     /// user can explain a stale `herdr-mcp --version` | Given the Windows doctor
-    /// diagnosis of a shadowing legacy copy | When the warning lines render |
-    /// Then the path, the reason and the exact repair command stay on one line,
-    /// and hosts without a user CLI diagnosis contribute nothing.
+    /// diagnosis of a shadowing legacy copy | When the warning line renders |
+    /// Then the path, the reason and the exact repair command stay on one line.
     #[test]
     fn user_doctor_given_shadowing_legacy_cli_when_rendered_then_command_visible() {
         use crate::user_cli::{ShadowWarning, ShadowWarningCode, UserCliDiagnosis};
@@ -4910,15 +4895,16 @@ mod tests {
             }],
         };
 
-        let lines = user_cli_shadow_warning_lines(Some(&diagnosis));
+        let lines = diagnosis
+            .warnings
+            .iter()
+            .map(ShadowWarning::doctor_line)
+            .collect::<Vec<_>>();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("WARN user_cli_shadow code=unproven_managed_entry"));
         assert!(lines[0].contains(r"path=C:\Users\example\.local\bin\herdr-mcp.exe"));
         assert!(lines[0].contains("detail=sha256=ab ownership is unproven"));
         assert!(lines[0].contains("Rename-Item -LiteralPath"));
-
-        // Hosts without a user CLI diagnosis contribute nothing.
-        assert!(user_cli_shadow_warning_lines(None).is_empty());
     }
 
     /// user gets an actionable shadow hint | Given scan_failed and kept-entry

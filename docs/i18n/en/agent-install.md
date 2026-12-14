@@ -27,7 +27,8 @@ Resolve this in order without repeatedly questioning the user:
 
 Do not stop the installation just because `herdr` is missing or its Server is not running. Download the **Latest stable** herdr-mcp platform binary from <https://github.com/whshang/herdr-mcp/releases>, place it on the user `PATH` (normally `~/.local/bin/herdr-mcp`), then run:
 
-> **Windows:** Run the downloaded `herdr-mcp.exe` from a temporary directory outside `PATH` (for example `%TEMP%\herdr-mcp-install\`) and run `herdr-mcp install` from there. Do not put the `.exe` on `PATH` or into `%USERPROFILE%\.local\bin`: that directory is reserved for the managed `herdr-mcp.cmd` / `hm.cmd` forwarding shims, and a copy in an earlier `PATH` directory still shadows the managed entry. An `.exe` there wins PATHEXT resolution and keeps answering with the old version after an upgrade. `service install` checks copies in the managed directory against installed generations and renames proven copies aside; it never deletes files.
+> **Windows:** Run the downloaded `herdr-mcp.exe` from a temporary directory outside `PATH` (for example `%TEMP%\herdr-mcp-install\`) and run `.\herdr-mcp.exe install` from there. Do not put the `.exe` on `PATH` or into `%USERPROFILE%\.local\bin`: that directory is reserved for the managed `herdr-mcp.cmd` / `hm.cmd` forwarding shims, and a copy in an earlier `PATH` directory still shadows the managed entry. An `.exe` there wins PATHEXT resolution and keeps answering with the old version after an upgrade. `service install` checks copies in the managed directory against installed generations and renames proven copies aside; it never deletes files.
+
 
 ```bash
 herdr-mcp --version
