@@ -3486,30 +3486,29 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
           };
           const userIdOf = (facts) => (facts?.userId || (facts?.topLevelId && facts.topLevelId !== facts.accountId ? facts.topLevelId : "") || "");
           const meRes = await readJson("/backend-api/me");
-          if (meRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
+          if (meRes.status === 429 || !meRes.ok) return { ok: false, error: "account-identity-unavailable" };
           const sessionRes = await readJson("/api/auth/session");
-          if (sessionRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
-          const meFacts = meRes.ok ? readFacts(meRes.body) : null;
-          const sessionFacts = sessionRes.ok ? readFacts(sessionRes.body) : null;
+          if (sessionRes.status === 429 || !sessionRes.ok) return { ok: false, error: "account-identity-unavailable" };
+          const meFacts = readFacts(meRes.body);
+          const sessionFacts = readFacts(sessionRes.body);
+          if (!meFacts || !sessionFacts) return { ok: false, error: "account-identity-unavailable" };
           const meUserId = userIdOf(meFacts);
           const sessionUserId = userIdOf(sessionFacts);
-          const emailConflict = Boolean(meFacts?.email && sessionFacts?.email && meFacts.email !== sessionFacts.email);
+          const emailConflict = Boolean(meFacts.email && sessionFacts.email && meFacts.email !== sessionFacts.email);
           if (emailConflict) return { ok: false, error: "account-identity-unavailable" };
           if (meUserId && sessionUserId) {
             if (meUserId === sessionUserId) {
               liveAcct = meUserId;
             } else {
               const token = typeof sessionRes.body?.accessToken === "string" ? sessionRes.body.accessToken.trim() : "";
-              if (token && sessionFacts?.email && (!meFacts?.email || meFacts.email === sessionFacts.email)) {
+              if (token && sessionFacts.email && (!meFacts.email || meFacts.email === sessionFacts.email)) {
                 const bearerRes = await readJson("/backend-api/me", { accept: "application/json", authorization: `Bearer ${token}` });
                 const bearerUserId = bearerRes.ok ? userIdOf(readFacts(bearerRes.body)) : "";
                 if (bearerUserId && bearerUserId === sessionUserId) liveAcct = sessionUserId;
               }
             }
           } else if (meUserId || sessionUserId) {
-            const other = meUserId ? sessionFacts : meFacts;
-            if (!other) liveAcct = sessionUserId || meUserId;
-            else if (meFacts?.accountId && sessionFacts?.accountId && meFacts.accountId === sessionFacts.accountId) {
+            if (meFacts.accountId && sessionFacts.accountId && meFacts.accountId === sessionFacts.accountId) {
               liveAcct = meUserId || sessionUserId;
             }
           }
@@ -11779,30 +11778,29 @@ async function h2wMainWorldInsertText(text, selector, append) {
           };
           const userIdOf = (facts) => (facts?.userId || (facts?.topLevelId && facts.topLevelId !== facts.accountId ? facts.topLevelId : "") || "");
           const meRes = await readJson("/backend-api/me");
-          if (meRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
+          if (meRes.status === 429 || !meRes.ok) return { ok: false, error: "account-identity-unavailable" };
           const sessionRes = await readJson("/api/auth/session");
-          if (sessionRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
-          const meFacts = meRes.ok ? readFacts(meRes.body) : null;
-          const sessionFacts = sessionRes.ok ? readFacts(sessionRes.body) : null;
+          if (sessionRes.status === 429 || !sessionRes.ok) return { ok: false, error: "account-identity-unavailable" };
+          const meFacts = readFacts(meRes.body);
+          const sessionFacts = readFacts(sessionRes.body);
+          if (!meFacts || !sessionFacts) return { ok: false, error: "account-identity-unavailable" };
           const meUserId = userIdOf(meFacts);
           const sessionUserId = userIdOf(sessionFacts);
-          const emailConflict = Boolean(meFacts?.email && sessionFacts?.email && meFacts.email !== sessionFacts.email);
+          const emailConflict = Boolean(meFacts.email && sessionFacts.email && meFacts.email !== sessionFacts.email);
           if (emailConflict) return { ok: false, error: "account-identity-unavailable" };
           if (meUserId && sessionUserId) {
             if (meUserId === sessionUserId) {
               liveAcct = meUserId;
             } else {
               const token = typeof sessionRes.body?.accessToken === "string" ? sessionRes.body.accessToken.trim() : "";
-              if (token && sessionFacts?.email && (!meFacts?.email || meFacts.email === sessionFacts.email)) {
+              if (token && sessionFacts.email && (!meFacts.email || meFacts.email === sessionFacts.email)) {
                 const bearerRes = await readJson("/backend-api/me", { accept: "application/json", authorization: `Bearer ${token}` });
                 const bearerUserId = bearerRes.ok ? userIdOf(readFacts(bearerRes.body)) : "";
                 if (bearerUserId && bearerUserId === sessionUserId) liveAcct = sessionUserId;
               }
             }
           } else if (meUserId || sessionUserId) {
-            const other = meUserId ? sessionFacts : meFacts;
-            if (!other) liveAcct = sessionUserId || meUserId;
-            else if (meFacts?.accountId && sessionFacts?.accountId && meFacts.accountId === sessionFacts.accountId) {
+            if (meFacts.accountId && sessionFacts.accountId && meFacts.accountId === sessionFacts.accountId) {
               liveAcct = meUserId || sessionUserId;
             }
           }
@@ -13500,15 +13498,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const identityFence = typeof buildMainWorldIdentityFence === "function"
       ? buildMainWorldIdentityFence(msg, tabId)
       : null;
-    const recheckScope = async (verifyLive = false) => {
+    const recheckScope = async (verifyLive = true) => {
       const currentScopeError = typeof mainWorldActuationScopeError === "function"
         ? mainWorldActuationScopeError(msg, tabId)
         : null;
       if (currentScopeError) return { ok: false, error: currentScopeError };
-      if (verifyLive
-          && identityFence
-          && typeof chrome?.scripting?.executeScript === "function"
-          && typeof h2wMainWorldVerifyOrSubmit === "function") {
+      if (verifyLive && identityFence) {
+        if (typeof chrome?.scripting?.executeScript !== "function"
+            || typeof h2wMainWorldVerifyOrSubmit !== "function") {
+          if (identityFence.requireAccountIdentity) {
+            return { ok: false, error: "account-identity-unavailable" };
+          }
+          return { ok: true };
+        }
         const verifyRes = await chrome.scripting.executeScript({
           target: { tabId },
           world: "MAIN",
@@ -13543,16 +13545,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         await chrome.debugger.attach(target, "1.3");
         attached = true;
-        const attachCheck = await recheckScope(true);
-        if (!attachCheck.ok) return attachCheck;
         if (msg.mode === "clear") {
-          const selectAllCheck = await recheckScope(false);
+          const selectAllCheck = await recheckScope(true);
           if (!selectAllCheck.ok) return selectAllCheck;
           // Remove only the automation-typed search text: select all, delete.
           const selectAll = { key: "a", code: "KeyA", modifiers: 4 };
           await send("Input.dispatchKeyEvent", { type: "keyDown", commands: ["selectAll"], ...selectAll });
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...selectAll });
-          const delCheck = await recheckScope(false);
+          const delCheck = await recheckScope(true);
           if (!delCheck.ok) return delCheck;
           const del = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 };
           await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...del });
@@ -13560,7 +13560,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return { ok: true };
         }
         for (const ch of `@${keyword}`) {
-          const keyCheck = await recheckScope(false);
+          const keyCheck = await recheckScope(true);
           if (!keyCheck.ok) return keyCheck;
           await typeChar(ch);
           await sleep(40);

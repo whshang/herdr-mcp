@@ -8204,6 +8204,7 @@ function mainWorldPageExecutionHarness({
   pageState = {},
   onBeforeExecute = null,
   onDebuggerAttach = null,
+  onDebuggerSendCommand = null,
   onSleep = null,
 } = {}) {
   const tabMap = new Map(tabs.map((t) => [t.id, { status: "complete", windowId: 1, active: false, ...t }]));
@@ -8355,6 +8356,9 @@ function mainWorldPageExecutionHarness({
         debuggerCalls.push({ op: "sendCommand", target, method, params });
         if (method === "Input.dispatchKeyEvent" && params?.type === "keyDown") {
           sentDebuggerKeys.push(params);
+        }
+        if (typeof onDebuggerSendCommand === "function") {
+          await onDebuggerSendCommand(target, method, params, page, browserTabScopes);
         }
       },
       async detach(target) {
@@ -9235,4 +9239,143 @@ test("user blocks archive click on pre-click account switch and keeps post-click
   assert.equal(sameRes.command_accepted, true);
   assert.equal(sameRes.resource_available, true);
   assert.equal(sameRes.lifecycle_observed, true);
+});
+
+test("user fails closed on MAIN-world insert and submit when ChatGPT session read fails after me returns A | Given /backend-api/me returns account A and /api/auth/session fails with 401 or /backend-api/me fails with 500 | When h2w_insert_main or h2w_submit_main runs | Then both return account-identity-unavailable with zero DOM writes or Send clicks", { timeout: 10000 }, async () => {
+  const convKey = "https://chatgpt.com";
+  const cases = [
+    {
+      name: "me-A-then-session-401",
+      authPayloads: {
+        "/backend-api/me": { ok: true, status: 200, body: { id: "user-chatA1111111", email: "a@example.com" } },
+        "/api/auth/session": { ok: false, status: 401, body: { detail: "unauthorized" } },
+      },
+    },
+    {
+      name: "me-500-then-session-A",
+      authPayloads: {
+        "/backend-api/me": { ok: false, status: 500, body: {} },
+        "/api/auth/session": { ok: true, status: 200, body: { user: { id: "user-chatA1111111", email: "a@example.com" } } },
+      },
+    },
+  ];
+
+  for (const spec of cases) {
+    const h = mainWorldPageExecutionHarness({
+      tabs: [{ id: 830, url: convKey }],
+      tabScopes: [[830, { provider: "chatgpt", accountRef: "bra_A", spaceRef: null, observationGeneration: 17 }]],
+      tabRegStates: [[830, { activeAccountNativeIdentity: "user-chatA1111111", identityStatus: "verified" }]],
+      pageState: {
+        locationUrl: convKey,
+        composerText: "existing",
+        authPayloads: spec.authPayloads,
+      },
+    });
+
+    const insertResp = await h.dispatch(
+      {
+        type: "h2w_insert_main",
+        site: "chatgpt",
+        convKey,
+        text: "secret prompt",
+        selector: "#prompt-textarea",
+        expectedSessionRef: "br_A",
+        expectedAccountRef: "bra_A",
+        expectedGeneration: 17,
+      },
+      { tab: { id: 830, url: convKey } },
+    );
+    const submitResp = await h.dispatch(
+      {
+        type: "h2w_submit_main",
+        site: "chatgpt",
+        convKey,
+        selector: "#prompt-textarea",
+        expectedSessionRef: "br_A",
+        expectedAccountRef: "bra_A",
+        expectedGeneration: 17,
+      },
+      { tab: { id: 830, url: convKey } },
+    );
+
+    assert.equal(insertResp.ok, false, `${spec.name} h2w_insert_main must fail closed when one endpoint fails`);
+    assert.equal(insertResp.error, "account-identity-unavailable", `${spec.name} insert must report account-identity-unavailable`);
+    assert.equal(submitResp.ok, false, `${spec.name} h2w_submit_main must fail closed when one endpoint fails`);
+    assert.equal(submitResp.error, "account-identity-unavailable", `${spec.name} submit must report account-identity-unavailable`);
+    assert.equal(h.focusCalls.length, 0);
+    assert.equal(h.execCommandCalls.length, 0);
+    assert.equal(h.sendClickCalls.length, 0);
+  }
+});
+
+test("user blocks further trusted mention keys when live page switches between keys | Given background scope cache still shows account A during h2w_type_trusted_mention | When the live page switches to account B between two typed characters or before Backspace | Then no further key is dispatched and the debugger detaches", { timeout: 10000 }, async () => {
+  const convKey = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+  const chatGptAuthA = {
+    "/backend-api/me": { body: { id: "user-chatA1111111", email: "a@example.com" } },
+    "/api/auth/session": { body: { user: { id: "user-chatA1111111", email: "a@example.com" } } },
+  };
+  const chatGptAuthB = {
+    "/backend-api/me": { body: { id: "user-chatB2222222", email: "b@example.com" } },
+    "/api/auth/session": { body: { user: { id: "user-chatB2222222", email: "b@example.com" } } },
+  };
+
+  // 1. Switch on live page between `@` and `h` while background browserTabScopes stays stale on A.
+  const betweenChars = mainWorldPageExecutionHarness({
+    tabs: [{ id: 840, url: convKey }],
+    tabScopes: [[840, { provider: "chatgpt", accountRef: "bra_A", spaceRef: null, observationGeneration: 17 }]],
+    tabRegStates: [[840, { activeAccountNativeIdentity: "user-chatA1111111", identityStatus: "verified" }]],
+    pageState: { locationUrl: convKey, authPayloads: chatGptAuthA },
+    onSleep: async (_ms, page) => {
+      page.authPayloads = chatGptAuthB;
+    },
+  });
+  const charResp = await betweenChars.dispatch(
+    {
+      type: "h2w_type_trusted_mention",
+      site: "chatgpt",
+      convKey,
+      keyword: "herdr",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 840, url: convKey } },
+  );
+  assert.equal(charResp.ok, false, "must abort when live page switches between trusted keys");
+  assert.equal(betweenChars.sentDebuggerKeys.length, 1, "must not send second character after live switch");
+  assert.equal(betweenChars.getDetachCalls(), 1);
+  assert.equal(betweenChars.isDebuggerAttached(), false);
+
+  // 2. Switch on live page after selectAll and before Backspace in clear mode while browserTabScopes stays stale on A.
+  const beforeBackspace = mainWorldPageExecutionHarness({
+    tabs: [{ id: 841, url: convKey }],
+    tabScopes: [[841, { provider: "chatgpt", accountRef: "bra_A", spaceRef: null, observationGeneration: 17 }]],
+    tabRegStates: [[841, { activeAccountNativeIdentity: "user-chatA1111111", identityStatus: "verified" }]],
+    pageState: { locationUrl: convKey, authPayloads: chatGptAuthA },
+    onDebuggerSendCommand: async (_target, _method, params, page) => {
+      if (params?.key === "a" && params?.type === "keyUp") {
+        page.authPayloads = chatGptAuthB;
+      }
+    },
+  });
+  const clearResp = await beforeBackspace.dispatch(
+    {
+      type: "h2w_type_trusted_mention",
+      site: "chatgpt",
+      convKey,
+      keyword: "herdr",
+      mode: "clear",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 841, url: convKey } },
+  );
+  const backspaceCalls = beforeBackspace.debuggerCalls.filter(
+    (c) => c.op === "sendCommand" && c.params?.key === "Backspace",
+  );
+  assert.equal(clearResp.ok, false, "must abort before Backspace when live page switched after selectAll");
+  assert.equal(backspaceCalls.length, 0, "must never dispatch Backspace into switched account B");
+  assert.equal(beforeBackspace.getDetachCalls(), 1);
+  assert.equal(beforeBackspace.isDebuggerAttached(), false);
 });
