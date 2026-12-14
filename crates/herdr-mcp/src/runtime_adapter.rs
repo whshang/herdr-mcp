@@ -3634,34 +3634,12 @@ const CORE_SHELL_PROGRAMS: &[&str] = &[
     "powershell",
 ];
 
-/// Agent CLI program names. Used only to decide whether a missing OSC 7501
-/// `status.app` is launch evidence: a template whose command is not an agent may
-/// legitimately never report a status.
-const CORE_AGENT_PROGRAMS: &[&str] = &[
-    "agy",
-    "claude",
-    "codex",
-    "devin",
-    "droid",
-    "grok",
-    "kilo",
-    "mastracode",
-    "omp",
-    "opencode",
-    "pi",
-    "qwen",
-];
-
 /// Lowercased basename of a program name or command string, with a login-shell
 /// argv[0] leading `-` removed (`-zsh` -> `zsh`, `/usr/bin/fish -l` -> `fish`).
 fn core_program_basename(name: &str) -> String {
     let first = name.split_whitespace().next().unwrap_or("");
     let base = first.rsplit('/').next().unwrap_or(first);
     base.trim_start_matches('-').to_ascii_lowercase()
-}
-
-fn core_template_is_agent_template(command: &str) -> bool {
-    CORE_AGENT_PROGRAMS.contains(&core_program_basename(command).as_str())
 }
 
 fn core_foreground_is_shell(name: &str) -> bool {
@@ -3675,7 +3653,7 @@ fn core_foreground_is_shell(name: &str) -> bool {
 /// template reported ready; the program itself can have exited at once and left
 /// a shell behind. Returns the evidence object when the record does not prove a
 /// live agent.
-fn core_launch_agent_evidence(record: &Value, agent_template: bool) -> Option<Value> {
+fn core_launch_agent_evidence(record: &Value) -> Option<Value> {
     let foreground = record.get("foreground").filter(|value| value.is_object());
     let foreground_name = foreground
         .and_then(|value| value.get("name"))
@@ -3710,12 +3688,9 @@ fn core_launch_agent_evidence(record: &Value, agent_template: bool) -> Option<Va
         evidence["foreground_name"] = json!(name);
         return Some(evidence);
     }
-    if agent_template {
-        evidence["code"] = json!("core_launch_status_app_missing");
-        evidence["detail"] = json!("the agent template launched without an OSC 7501 status report");
-        evidence["foreground_name"] = json!(name);
-        return Some(evidence);
-    }
+    // A live non-shell foreground is the template program itself; its first
+    // OSC 7501 report may legitimately arrive later (wrappers can delay it), so a
+    // missing `status.app` alone is not evidence of a failed launch.
     None
 }
 
@@ -3918,14 +3893,6 @@ pub fn herdr_core_spawn_template_terminal(
                 }
                 Some(_) => {}
             }
-            // A template whose command is a known agent CLI must prove an agent
-            // is running; a plain command template may legitimately never send
-            // an OSC 7501 report.
-            let agent_template = matched_template
-                .and_then(|entry| entry.get("command"))
-                .and_then(Value::as_str)
-                .is_some_and(core_template_is_agent_template);
-
             // 2. Enforce concurrent live managed terminal cap before spawning.
             let list_raw = rpc_call_line(
                 stream,
@@ -4047,11 +4014,11 @@ pub fn herdr_core_spawn_template_terminal(
             // typed the task after the template reported ready. The program can
             // still have exited at once, leaving a shell behind. Judge the
             // RunResult already in hand and allow exactly one bounded
-            // `terminal.get` reread for a `status.app` that arrives just after
-            // the message; never sleep, never poll, never re-send.
+            // `terminal.get` reread before refusing; never sleep, never poll,
+            // never re-send.
             let mut accepted_snapshot = raw.clone();
             if first_sent {
-                let mut evidence = core_launch_agent_evidence(&accepted_snapshot, agent_template);
+                let mut evidence = core_launch_agent_evidence(&accepted_snapshot);
                 if evidence.is_some()
                     && let Ok(fresh) = rpc_call_line(
                         stream,
@@ -4068,7 +4035,7 @@ pub fn herdr_core_spawn_template_terminal(
                     if let Some(object) = accepted_snapshot.as_object_mut() {
                         object.insert("first_message".to_owned(), first_message.clone());
                     }
-                    evidence = core_launch_agent_evidence(&accepted_snapshot, agent_template);
+                    evidence = core_launch_agent_evidence(&accepted_snapshot);
                 }
                 if let Some(evidence) = evidence {
                     let evidence_code = evidence
@@ -5227,6 +5194,27 @@ fn map_hc_io_error(error: std::io::Error, socket_path: &Path) -> HerdrCoreError 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// user keeps a healthy agent whose first status report is late | Given a
+    /// launch whose foreground is the agent's wrapper process and no OSC 7501
+    /// status yet | When launch evidence is judged | Then it is accepted, while
+    /// a shell foreground or no foreground is still refused.
+    #[test]
+    fn user_core_launch_given_late_status_report_when_judged_then_not_refused() {
+        let late =
+            json!({"foreground": {"name": "Python", "pid": 7}, "status": null, "reported": false});
+        assert!(core_launch_agent_evidence(&late).is_none());
+        let shell = json!({"foreground": {"name": "-zsh", "pid": 7}, "status": null});
+        assert_eq!(
+            core_launch_agent_evidence(&shell).unwrap()["code"],
+            "core_launch_shell_foreground"
+        );
+        let gone = json!({"foreground": null, "status": null});
+        assert_eq!(
+            core_launch_agent_evidence(&gone).unwrap()["code"],
+            "core_launch_foreground_missing"
+        );
+    }
 
     fn admitted_cache_fixture(name: &str) -> (PathBuf, AdmittedBackendConfig) {
         let unique = std::time::SystemTime::now()
