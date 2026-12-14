@@ -52,6 +52,12 @@ pub const CORE_TASK_ID_LABEL_KEY: &str = "herdr_mcp_task_id";
 pub const CORE_MAX_MANAGED_LIVE_TERMINALS_DEFAULT: usize = 4;
 pub const CORE_MAX_MANAGED_LIVE_TERMINALS_CAP: usize = 32;
 const HC_TEMPLATE_RUN_TIMEOUT_SECS: u64 = 75;
+/// Bounded budget for the single launch-acceptance `terminal.get` reread.
+const CORE_LAUNCH_REREAD_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded budget, line count, and byte cap for the refusal tail.
+const CORE_LAUNCH_TAIL_TIMEOUT: Duration = Duration::from_secs(2);
+const CORE_LAUNCH_TAIL_LINES: usize = 20;
+const CORE_LAUNCH_TAIL_MAX_BYTES: usize = 8 * 1024;
 
 static NEXT_HC_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -3609,6 +3615,120 @@ pub fn validate_core_spawn_cwd(raw_cwd: &str) -> Result<PathBuf, Value> {
     Ok(canonical)
 }
 
+/// Shell program names. A template launch that leaves one of these in the
+/// foreground never produced an agent.
+const CORE_SHELL_PROGRAMS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "csh",
+    "tcsh",
+    "nu",
+    "xonsh",
+    "pwsh",
+    "powershell",
+];
+
+/// Lowercased basename of a program name or command string, with a login-shell
+/// argv[0] leading `-` removed (`-zsh` -> `zsh`, `/usr/bin/fish -l` -> `fish`).
+fn core_program_basename(name: &str) -> String {
+    let first = name.split_whitespace().next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    base.trim_start_matches('-').to_ascii_lowercase()
+}
+
+fn core_foreground_is_shell(name: &str) -> bool {
+    CORE_SHELL_PROGRAMS.contains(&core_program_basename(name).as_str())
+}
+
+/// Launch acceptance for a template spawn, judged from the `RunResult` (or the
+/// refreshed `Terminal`) already in hand.
+///
+/// `first_message.sent=true` only proves `herdr-core` typed the task after the
+/// template reported ready; the program itself can have exited at once and left
+/// a shell behind. Returns the evidence object when the record does not prove a
+/// live agent.
+fn core_launch_agent_evidence(record: &Value) -> Option<Value> {
+    let foreground = record.get("foreground").filter(|value| value.is_object());
+    let foreground_name = foreground
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    let status_app = record
+        .pointer("/status/app")
+        .and_then(Value::as_str)
+        .filter(|app| !app.is_empty());
+    // A program that named itself through OSC 7501 is a running agent: herdr-core
+    // nulls the status once the program exits, so a live app name is positive
+    // evidence even when a wrapper shell owns the foreground process group.
+    if status_app.is_some() {
+        return None;
+    }
+    let mut evidence = json!({
+        "foreground": foreground.cloned().unwrap_or(Value::Null),
+        "status_app": Value::Null,
+        "reported": record.get("reported").and_then(Value::as_bool) == Some(true),
+    });
+    let Some(name) = foreground_name else {
+        evidence["code"] = json!("core_launch_foreground_missing");
+        evidence["detail"] =
+            json!("herdr-core reports no foreground process for the spawned terminal");
+        return Some(evidence);
+    };
+    if core_foreground_is_shell(name) {
+        evidence["code"] = json!("core_launch_shell_foreground");
+        evidence["detail"] = json!(format!(
+            "the template program is gone; the foreground process is the shell '{name}'"
+        ));
+        evidence["foreground_name"] = json!(name);
+        return Some(evidence);
+    }
+    // A live non-shell foreground is the template program itself; its first
+    // OSC 7501 report may legitimately arrive later (wrappers can delay it), so a
+    // missing `status.app` alone is not evidence of a failed launch.
+    None
+}
+
+/// Bounded, redacted `terminal.read` tail for a `core_launch_not_an_agent`
+/// refusal. ANSI/control stripping plus credential redaction; never raw secrets.
+fn core_launch_terminal_tail(
+    stream: &mut HcSocketStream,
+    socket_path: &Path,
+    address: &str,
+) -> Option<String> {
+    let raw = rpc_call_line(
+        stream,
+        socket_path,
+        "terminal.read",
+        json!({ "terminal": address, "lines": CORE_LAUNCH_TAIL_LINES }),
+        CORE_LAUNCH_TAIL_TIMEOUT,
+    )
+    .ok()?;
+    let text = raw.get("text").and_then(Value::as_str)?;
+    let stripped = crate::prompt::strip_ansi_and_control(text);
+    let redacted = crate::work_capture::redact(&stripped);
+    let tail = redacted
+        .lines()
+        .rev()
+        .take(CORE_LAUNCH_TAIL_LINES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut start = tail.len().saturating_sub(CORE_LAUNCH_TAIL_MAX_BYTES);
+    while start < tail.len() && !tail.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &tail[start..];
+    (!tail.trim().is_empty()).then(|| tail.to_owned())
+}
+
 /// Spawn a managed `herdr-core` terminal from an existing template with its
 /// initial task message (#1108 slice 2). Shared by local `agent dispatch` and
 /// remote/Edge `herdr_call` so both surfaces enforce the exact same guardrails.
@@ -3773,7 +3893,6 @@ pub fn herdr_core_spawn_template_terminal(
                 }
                 Some(_) => {}
             }
-
             // 2. Enforce concurrent live managed terminal cap before spawning.
             let list_raw = rpc_call_line(
                 stream,
@@ -3891,6 +4010,71 @@ pub fn herdr_core_spawn_template_terminal(
                 "target_ref": target_ref,
             });
             let keep_value = raw.get("keep").cloned().unwrap_or(Value::Null);
+            // Launch acceptance: `first_message.sent=true` only proves herdr-core
+            // typed the task after the template reported ready. The program can
+            // still have exited at once, leaving a shell behind. Judge the
+            // RunResult already in hand and allow exactly one bounded
+            // `terminal.get` reread before refusing; never sleep, never poll,
+            // never re-send.
+            let mut accepted_snapshot = raw.clone();
+            if first_sent {
+                let mut evidence = core_launch_agent_evidence(&accepted_snapshot);
+                if evidence.is_some()
+                    && let Ok(fresh) = rpc_call_line(
+                        stream,
+                        &client.socket_path,
+                        "terminal.get",
+                        json!({ "terminal": address }),
+                        CORE_LAUNCH_REREAD_TIMEOUT,
+                    )
+                {
+                    accepted_snapshot = fresh;
+                    // A reread `Terminal` keeps `first_message` only when it was
+                    // not sent; carry the run's own record so the delivery and
+                    // start evidence stay readable downstream.
+                    if let Some(object) = accepted_snapshot.as_object_mut() {
+                        object.insert("first_message".to_owned(), first_message.clone());
+                    }
+                    evidence = core_launch_agent_evidence(&accepted_snapshot);
+                }
+                if let Some(evidence) = evidence {
+                    let evidence_code = evidence
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("core_launch_not_an_agent")
+                        .to_owned();
+                    let mut refusal = json!({
+                        "ok": false,
+                        "code": "core_launch_not_an_agent",
+                        "message": format!(
+                            "managed terminal '{address}' was spawned from template '{}' and first_message was sent, but no agent is running (evidence: {evidence_code}); do not re-send, reclaim this terminal",
+                            input.template
+                        ),
+                        "runtime": "herdr-core",
+                        "runtime_backend": "herdr-core",
+                        "terminal_ownership": "herdr_mcp_managed",
+                        "fallback_allowed": false,
+                        "retryable": false,
+                        "spawned": true,
+                        "delivery_state": "not_delivered",
+                        "terminal": address,
+                        "template": input.template,
+                        "cwd": canonical_cwd.to_string_lossy(),
+                        "keep": keep_value,
+                        "first_message": first_message,
+                        "launch_evidence": evidence,
+                        "terminal_snapshot": accepted_snapshot,
+                        "core": core_info,
+                    });
+                    if let Some(tail) =
+                        core_launch_terminal_tail(stream, &client.socket_path, address)
+                    {
+                        refusal["terminal_tail"] = json!(tail);
+                        refusal["terminal_tail_redacted"] = json!(true);
+                    }
+                    return Ok(refusal);
+                }
+            }
             if !first_sent {
                 let reason = first_message
                     .get("reason")
@@ -3939,7 +4123,7 @@ pub fn herdr_core_spawn_template_terminal(
                 "cwd": canonical_cwd.to_string_lossy(),
                 "keep": keep_value,
                 "first_message": first_message,
-                "terminal_snapshot": raw,
+                "terminal_snapshot": accepted_snapshot,
                 "core": core_info,
             }))
         },
@@ -5010,6 +5194,27 @@ fn map_hc_io_error(error: std::io::Error, socket_path: &Path) -> HerdrCoreError 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// user keeps a healthy agent whose first status report is late | Given a
+    /// launch whose foreground is the agent's wrapper process and no OSC 7501
+    /// status yet | When launch evidence is judged | Then it is accepted, while
+    /// a shell foreground or no foreground is still refused.
+    #[test]
+    fn user_core_launch_given_late_status_report_when_judged_then_not_refused() {
+        let late =
+            json!({"foreground": {"name": "Python", "pid": 7}, "status": null, "reported": false});
+        assert!(core_launch_agent_evidence(&late).is_none());
+        let shell = json!({"foreground": {"name": "-zsh", "pid": 7}, "status": null});
+        assert_eq!(
+            core_launch_agent_evidence(&shell).unwrap()["code"],
+            "core_launch_shell_foreground"
+        );
+        let gone = json!({"foreground": null, "status": null});
+        assert_eq!(
+            core_launch_agent_evidence(&gone).unwrap()["code"],
+            "core_launch_foreground_missing"
+        );
+    }
 
     fn admitted_cache_fixture(name: &str) -> (PathBuf, AdmittedBackendConfig) {
         let unique = std::time::SystemTime::now()

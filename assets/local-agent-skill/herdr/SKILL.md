@@ -37,6 +37,23 @@ When you start a child agent — `hc run --bg ...` in Herdr app, or `herdr agent
 
 Flags change between agent versions; confirm with `<agent> --help` when a start fails. `pi --approve` answers project trust only (Pi has no per-tool approval prompt). `agy` still asks folder trust for a directory it has not seen: add the working directory to `trustedWorkspaces` in its settings before starting it.
 
+### How each agent takes its first task
+
+Permission flags are orthogonal to how the task itself is delivered. Start the agent **without** a task, wait for readiness, then send it:
+
+```bash
+hc run --bg --name <name> <agent> <flags>   # no task in argv
+hc wait <name>                          # readiness handshake
+hc send <name> "<task>"
+```
+
+This works for every agent and needs no per-agent argument knowledge.
+
+- `hc run <template> "<task>"` (template mode) is the only form that delivers the task atomically with the launch: `herdr-core` turns the second argv element into a first message typed after readiness, so no positional argument reaches the agent.
+- `claude`, `codex`, `pi`, `grok`, and `omp` accept a positional prompt, so `<agent> <flags> "<task>"` also works for them.
+- `agy` accepts **no** positional prompt. Give its task as `-i "<task>"`; never `-p`, `--print`, or `--prompt`, which switch it to one-shot print mode and it exits.
+- `herdr-app do tab.new --task ...` appends the task to the agent's argv, so it breaks `agy`, and it is fire-and-forget: it returns at tab creation and reports a failed launch only as a human toast. Create the tab, then send the task after `hc wait`.
+
 Yolo mode removes only the agent's own permission prompts. It never relaxes the task brief or the project rules (no production service/update/install/release actions, pushes, or secrets access unless the brief explicitly allows them). A dialog that still appears is unexpected: inspect the blocked UI and ask the user before answering it.
 
 ## Herdr app + `hc` (`HC_TERMINAL_ID` set)
@@ -48,7 +65,8 @@ Herdr app splits responsibilities across two CLIs whose installed binaries are t
 
 Key rules:
 - `$HC_TERMINAL_ID` is your terminal address (e.g. `t16`), **not** a pane ID. Look up your exact `space`, `tab`, and `pane` IDs via `herdr-app ls` (matching `terminal == "$HC_TERMINAL_ID"`) or `hc get "$HC_TERMINAL_ID"`.
-- Always pass `--bg` when starting interactive agents with `hc run` (never one-shot print modes like `pi -p`), and put the first task in `run` or wait for readiness with `hc wait <name>` before `hc send`.
+- Always pass `--bg` when starting interactive agents with `hc run` (never one-shot print modes like `pi -p`), then either put the first task in `run` as a template that names the agent, or wait for readiness with `hc wait <name>` before `hc send`. `agy` takes the task only through `-i` (see above).
+- A terminal reporting `state: "live"` is **not** launch success. An agent that exits leaves a live terminal behind a shell, so judge the launch by `hc get <t>`: `status.app` present, `foreground.name` not a shell (`zsh`, `-zsh`, `bash`, `fish`, `sh`), `reported: true`, or `hc read <t>` showing the agent. A null `status`/`app` with a shell foreground means the launch failed; do not re-send into it.
 - Always pass explicit IDs (`--space`, `--pane`, `--terminal`) to `herdr-app do ...` instead of relying on implicit focus; pass `--focus false` when creating spaces/tabs the user did not ask to switch to immediately.
 - To move another tab's terminal into the current tab as a split pane without killing it: `herdr-app do terminal.park --terminal <id>`, focus the destination tab/pane, then `herdr-app do terminal.keep --terminal <id> --place right` (or `down`).
 - Child terminals started by `hc run` exit when your terminal exits unless started with `--no-parent --outlive-parent`. Never stop or restart the user's `herdr-core` server unless explicitly asked.
@@ -297,6 +315,7 @@ herdr-mcp agent report --task-id <id> --dispatch-id <id> --kind worker_done --su
   - Passing `--parent core:<t>` delivers completion and budget notifications only when the parent's 7501 state is `idle`/`done` or `reported=false`; while the parent is busy, notifications stay `pending` and are retried by the sweep exactly once when idle.
 - **Controlled `core:<template>` spawn, OSC 7577 `keep`, & managed reclaim**:
   - `--spawn-kind core:<template>` (or MCP `spawn.kind: "core:<template>"`) is **templates-only**: it validates `<template>` via `templates.list`, enforces an absolute `--spawn-cwd` inside `HERDR_MCP_WRITE_ROOTS` (default: `$HOME`), enforces a live managed terminal cap (`HERDR_MCP_CORE_MAX_MANAGED_TERMINALS`, default 4), forbids arbitrary `argv`/`env`/`line`/`on`, hard-locks `wait=false`, sets `no_parent`/`outlive_parent` and `herdr_mcp_managed=true` + `herdr_mcp_task_id` labels, and delivers the first task atomically with `terminal.run` (if `first_message.sent=false`, records `not_delivered`/`unknown` and never re-sends; same `idempotency_key` never spawns a second terminal).
+  - A sent first message alone does not prove an agent is running: when the `terminal.run` result shows no foreground process or a shell foreground (after one bounded reread), the spawn refuses with `core_launch_not_an_agent`, `spawned: true`, `delivery_state: not_delivered`, `retryable: false`, and a bounded redacted `terminal_tail`. Never re-send into that terminal; reclaim it.
   - Optional `--spawn-keep` / `spawn.keep: true` (OSC 7577 resume/keep) probes `herdr-core` `hello` / `rpc.discover` capability before spawning; unsupported servers fail closed with `runtime_capability_unsupported` instead of silently dropping `keep`. Supported spawns expose `keep` in both the dispatch result and `core_status.keep`.
   - `herdr-mcp agent reclaim <task-id>` (or `herdr_mcp.agent.task.reclaim`) reclaims ONLY terminal tasks whose `herdr-core` terminal was spawned by this runtime and still carries matching `herdr_mcp_managed=true` + `herdr_mcp_task_id` labels; unmanaged user terminals are unconditionally refused. Generic `terminal.kill` is not exposed.
 - **Unified receipt chain**: `dispatch`, `status`, `inbox`, `ack`, and `report` share one durable ledger and state machine across both runtimes:
