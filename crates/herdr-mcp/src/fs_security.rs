@@ -303,7 +303,7 @@ fn root_kind_of(project: &projects::ProjectInfo) -> Option<(PathBuf, RootKind)> 
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path>) -> bool {
     matches!(
         operational_root_status(project, home),
@@ -342,7 +342,11 @@ fn operational_root_status(
         HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
         HomeGuardCheck::Allowed => {}
         HomeGuardCheck::Indeterminate if !tcc_delegated_root(home, root) => {
-            return ProjectRootValidation::Indeterminate;
+            return if cfg!(target_os = "macos") {
+                ProjectRootValidation::Indeterminate
+            } else {
+                ProjectRootValidation::Unvalidated
+            };
         }
         HomeGuardCheck::Indeterminate => {}
     }
@@ -357,7 +361,13 @@ fn operational_root_status(
             match guard.identity_check(&real) {
                 HomeGuardCheck::Allowed => Some(real),
                 HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
-                HomeGuardCheck::Indeterminate => return ProjectRootValidation::Indeterminate,
+                HomeGuardCheck::Indeterminate => {
+                    return if cfg!(target_os = "macos") {
+                        ProjectRootValidation::Indeterminate
+                    } else {
+                        ProjectRootValidation::Unvalidated
+                    };
+                }
             }
         }
         // The rotating runtime is deliberately not the macOS TCC client, so
@@ -368,6 +378,9 @@ fn operational_root_status(
         // delegation proof is kept for every unresolvable state, so it survives
         // a timeout; every other unresolvable path is refused.
         _ if tcc_delegated_root(home, root) => None,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+            return ProjectRootValidation::Unvalidated;
+        }
         ResolvedPath::NotFound => return ProjectRootValidation::Unvalidated,
         ResolvedPath::Denied | ResolvedPath::TimedOut => {
             return ProjectRootValidation::Indeterminate;
@@ -589,10 +602,8 @@ impl HomeGuard {
     fn identity_check(&self, candidate: &Path) -> HomeGuardCheck {
         match bounded_identity(candidate) {
             BoundedIdentity::Verified(identity) => {
-                if self.identities.contains(&identity) {
+                if self.identities.contains(&identity) || self.incomplete_identity {
                     HomeGuardCheck::Rejected
-                } else if self.incomplete_identity {
-                    HomeGuardCheck::Indeterminate
                 } else {
                     HomeGuardCheck::Allowed
                 }
@@ -2079,6 +2090,11 @@ mod tests {
             assert!(
                 !operational_root_eligible(&project, Some(&home)),
                 "an incomplete HOME identity set must fail closed"
+            );
+            assert_eq!(
+                operational_root_status(&project, Some(&home)),
+                ProjectRootValidation::Unvalidated,
+                "incomplete HOME identity set with a verified candidate maps to Rejected/Unvalidated, not Indeterminate"
             );
         });
         fs::remove_dir_all(parent).unwrap();

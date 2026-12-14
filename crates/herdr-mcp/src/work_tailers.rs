@@ -379,6 +379,9 @@ fn scopes(roots: &[PathBuf], project_refs: &BTreeMap<PathBuf, String>) -> Vec<Sc
                 {
                     (real, ScopeStatus::Resolved)
                 }
+                ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+                    (lexical_root.clone(), ScopeStatus::Resolved)
+                }
                 ResolvedPath::NotFound => (lexical_root.clone(), ScopeStatus::Resolved),
                 ResolvedPath::Verified(_) | ResolvedPath::Denied | ResolvedPath::TimedOut => {
                     (lexical_root.clone(), ScopeStatus::Indeterminate)
@@ -432,6 +435,7 @@ fn verify_log_root(root: &Path) -> Option<PathBuf> {
             }
             Some(real)
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => Some(root.to_path_buf()),
         ResolvedPath::NotFound => None,
         ResolvedPath::Denied | ResolvedPath::TimedOut => {
             eprintln!(
@@ -705,6 +709,9 @@ fn ingest_file(
             if !crate::macos_permissions::resolved_path_must_not_probe(&real) =>
         {
             real
+        }
+        crate::fs_security::ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+            log.open_path.clone()
         }
         _ => {
             return Ok(unreadable(
@@ -1081,6 +1088,9 @@ fn matching_scope<'a>(cwd: &Path, scopes: &'a [Scope]) -> ScopeMatch<'a> {
                 Some((_, scope)) => ScopeMatch::Matched(scope),
                 None => ScopeMatch::Unmatched,
             }
+        }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+            ScopeMatch::Matched(lexical_candidate)
         }
         ResolvedPath::NotFound => ScopeMatch::Matched(lexical_candidate),
         ResolvedPath::Denied | ResolvedPath::TimedOut => ScopeMatch::Indeterminate,
@@ -2789,6 +2799,35 @@ mod tests {
                 .unwrap()
                 .len(),
             expected_child_events * 2
+        );
+
+        // Non-macOS keeps origin/main lexical fallback when canonicalize returns Denied,
+        // while macOS keeps it Indeterminate.
+        let mut child_file = fs::OpenOptions::new()
+            .append(true)
+            .open(&child_log)
+            .unwrap();
+        writeln!(
+            child_file,
+            "{}",
+            serde_json::json!({"type":"message","message":{"role":"user","content":"child denied fallback"}})
+        )
+        .unwrap();
+        child_file.flush().unwrap();
+        crate::fs_security::inject_resolution_fault(
+            &child,
+            0,
+            crate::fs_security::ResolvedPath::Denied,
+        );
+        let denied_ingested = ingest_from_dirs(&store, &roots, 5, &fixture.dirs).unwrap();
+        let expected_denied = if cfg!(target_os = "macos") { 0 } else { 1 };
+        assert_eq!(denied_ingested, expected_denied);
+        assert_eq!(
+            store
+                .latest_work_events(&child_display, &child_display, 10)
+                .unwrap()
+                .len(),
+            expected_child_events * 2 + expected_denied
         );
     }
 }

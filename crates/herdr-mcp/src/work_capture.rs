@@ -353,6 +353,7 @@ fn candidate_within_root(candidate: &Path, root: &Path) -> CandidateWithinRoot {
             }
             real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => return CandidateWithinRoot::Within,
         ResolvedPath::NotFound => return CandidateWithinRoot::Within,
         ResolvedPath::Denied | ResolvedPath::TimedOut => {
             return CandidateWithinRoot::Indeterminate;
@@ -370,6 +371,9 @@ fn candidate_within_root(candidate: &Path, root: &Path) -> CandidateWithinRoot {
                 } else {
                     CandidateWithinRoot::Outside
                 };
+            }
+            ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+                return CandidateWithinRoot::Within;
             }
             ResolvedPath::Denied | ResolvedPath::TimedOut => {
                 return CandidateWithinRoot::Indeterminate;

@@ -178,6 +178,7 @@ pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
             }
             real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => worktree.to_path_buf(),
         ResolvedPath::NotFound => return false,
         ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
     };
@@ -189,6 +190,7 @@ pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
             }
             real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => dot_git.clone(),
         ResolvedPath::NotFound => return false,
         ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
     };
@@ -220,6 +222,7 @@ pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
             }
             real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => git_dir.clone(),
         ResolvedPath::NotFound => return false,
         ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
     };
@@ -237,6 +240,7 @@ pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
             }
             real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => commondir_path.clone(),
         ResolvedPath::NotFound => return false,
         ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
     };
@@ -258,6 +262,7 @@ pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
     }
     match crate::fs_security::resolve_bounded(&common_dir) {
         ResolvedPath::Verified(real) => resolved_path_must_not_probe(&real),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => false,
         ResolvedPath::NotFound => false,
         ResolvedPath::Denied | ResolvedPath::TimedOut => true,
     }
@@ -2019,6 +2024,9 @@ fn verify_worktree_for_disk(worktree: &Path) -> WorktreeDiskAccess {
         ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) && real.is_dir() => {
             WorktreeDiskAccess::Verified(real)
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") && worktree.is_dir() => {
+            WorktreeDiskAccess::Verified(worktree.to_path_buf())
+        }
         _ => WorktreeDiskAccess::Skipped,
     }
 }
@@ -2045,6 +2053,14 @@ fn read_handoff_file_checked(target: &Path) -> HandoffFile {
         Ok(_) => match crate::fs_security::resolve_bounded(target) {
             ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => {
                 match fs::read_to_string(&real) {
+                    Ok(content) => HandoffFile::Content(content),
+                    Err(error) => {
+                        HandoffFile::Unavailable(Some(format!("cannot read HANDOFF.md: {error}")))
+                    }
+                }
+            }
+            ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+                match fs::read_to_string(target) {
                     Ok(content) => HandoffFile::Content(content),
                     Err(error) => {
                         HandoffFile::Unavailable(Some(format!("cannot read HANDOFF.md: {error}")))
@@ -2265,6 +2281,7 @@ fn check_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> Pro
 
     let root = match crate::fs_security::resolve_bounded(path) {
         ResolvedPath::Verified(real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => lexical_root,
         ResolvedPath::NotFound => lexical_root,
         ResolvedPath::Denied | ResolvedPath::TimedOut => {
             return ProjectRootDecision::Indeterminate;
@@ -2278,6 +2295,7 @@ fn check_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> Pro
     };
     let real_home = match crate::fs_security::resolve_bounded(home) {
         ResolvedPath::Verified(real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => normalize_lexical(home),
         ResolvedPath::NotFound => normalize_lexical(home),
         ResolvedPath::Denied | ResolvedPath::TimedOut => {
             return ProjectRootDecision::Indeterminate;
@@ -2408,6 +2426,10 @@ fn ensure_handoff_block(path: &Path) -> Result<bool, String> {
             match crate::fs_security::resolve_bounded(path) {
                 ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => Some(
                     fs::read_to_string(&real)
+                        .map_err(|error| format!("cannot read agent doc: {error}"))?,
+                ),
+                ResolvedPath::Denied if !cfg!(target_os = "macos") => Some(
+                    fs::read_to_string(path)
                         .map_err(|error| format!("cannot read agent doc: {error}"))?,
                 ),
                 ResolvedPath::NotFound => None,
@@ -2761,11 +2783,13 @@ fn resolve_git_dir(worktree: &Path) -> Result<Option<PathBuf>, String> {
     }
     let real_worktree = match crate::fs_security::resolve_bounded(worktree) {
         ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => worktree.to_path_buf(),
         _ => return Ok(None),
     };
     let dot_git = real_worktree.join(".git");
     let real_dot_git = match crate::fs_security::resolve_bounded(&dot_git) {
         ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => dot_git,
         _ => return Ok(None),
     };
     let Ok(metadata) = fs::symlink_metadata(&real_dot_git) else {
@@ -2793,6 +2817,7 @@ fn resolve_git_dir(worktree: &Path) -> Result<Option<PathBuf>, String> {
     }
     match crate::fs_security::resolve_bounded(&resolved) {
         ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => Ok(Some(real)),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => Ok(Some(resolved)),
         _ => Ok(None),
     }
 }
@@ -2825,6 +2850,7 @@ fn resolve_git_common_dir(worktree: &Path) -> Result<Option<PathBuf>, String> {
             }
             real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => commondir_path,
         ResolvedPath::NotFound => return Ok(Some(git_dir)),
         ResolvedPath::Denied | ResolvedPath::TimedOut => return Ok(None),
     };
@@ -2845,6 +2871,7 @@ fn resolve_git_common_dir(worktree: &Path) -> Result<Option<PathBuf>, String> {
     }
     match crate::fs_security::resolve_bounded(&resolved) {
         ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => Ok(Some(real)),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => Ok(Some(resolved)),
         _ => Ok(None),
     }
 }
@@ -6377,6 +6404,21 @@ mod tests {
             crate::fs_security::ResolvedPath::TimedOut,
         );
         assert!(!is_allowed_project_root_with_home(&proj, Some(&home)));
+
+        crate::fs_security::inject_resolution_fault(
+            &proj,
+            0,
+            crate::fs_security::ResolvedPath::Denied,
+        );
+        let expected_denied = if cfg!(target_os = "macos") {
+            ProjectRootDecision::Indeterminate
+        } else {
+            ProjectRootDecision::Allowed
+        };
+        assert_eq!(
+            check_allowed_project_root_with_home(&proj, Some(&home)),
+            expected_denied
+        );
 
         crate::fs_security::clear_resolution_faults();
         assert!(is_allowed_project_root_with_home(&proj, Some(&home)));
