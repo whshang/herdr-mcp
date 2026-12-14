@@ -6098,6 +6098,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&run_user_root);
     }
 
+    /// Create a Unix socket **file** at `path` that nothing is listening on.
+    ///
+    /// `UnixListener::bind` also calls `listen()`, and macOS does not retire a
+    /// closed listening `AF_UNIX` socket synchronously. A `connect()` issued in
+    /// the same scheduling window can still be handed to the dying listener and
+    /// then observe `EOF`, `EPIPE`, or an unverifiable peer instead of
+    /// `ECONNREFUSED`, which is exactly the stale-socket flake this fixture used
+    /// to produce under `-j8`. Binding a stream socket *without* `listen()`
+    /// leaves the socket inode behind with no listener at all, which is the
+    /// kernel state a crashed Core leaves, so the path can no longer answer.
+    #[cfg(unix)]
+    fn bind_stale_socket_file(path: &Path) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        assert!(
+            !bytes.is_empty()
+                && !bytes.contains(&0)
+                && bytes.len() < std::mem::size_of_val(&addr.sun_path),
+            "stale socket path is not a valid sockaddr_un: {}",
+            path.display()
+        );
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        // SAFETY: the length is asserted to fit above and `addr` is zeroed, so
+        // the copy stays inside `sun_path` and leaves a NUL terminator.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let addr_len = (path_offset + bytes.len() + 1) as libc::socklen_t;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            addr.sun_len = addr_len as u8;
+        }
+
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(
+            raw_fd >= 0,
+            "stale socket fixture could not create a socket: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `raw_fd` was just returned by `socket(2)` and has no other owner.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let rc = unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "binding the stale socket file {} failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // Dropping `fd` closes the socket; it was never put into `listen()`.
+    }
+
     #[cfg(unix)]
     #[test]
     fn core_session_failure_reports_phase_detail_and_socket_in_status_and_refusal() {
@@ -6155,12 +6228,10 @@ mod tests {
         assert_eq!(missing_inspect["detail"], json!("socket_missing"));
         assert_eq!(missing_inspect["socket_path"], json!(missing_str));
 
-        // 2. connect_failed: stale socket file on disk with no listener -> ConnectionRefused.
+        // 2. connect_failed: stale socket file on disk with no listening socket -> ConnectionRefused.
         let stale_sock = root.join("stale.sock");
         let stale_str = stale_sock.to_string_lossy().into_owned();
-        {
-            let _bound = UnixListener::bind(&stale_sock).unwrap();
-        }
+        bind_stale_socket_file(&stale_sock);
         let stale_sel = RuntimeBackendSelection {
             backend: RuntimeBackend::HerdrCore,
             source: "config",
