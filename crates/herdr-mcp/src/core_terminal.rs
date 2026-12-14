@@ -86,6 +86,12 @@ const CORE_KEYS_MAX_ITEMS: usize = 64;
 const CORE_KEYS_MAX_TOKEN_BYTES: usize = 32;
 const CORE_RPC_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Authoritative herdr-core template-name source (`crate::runtime_adapter` uses
+/// the same method for `--spawn-kind core:<template>`).
+const CORE_TEMPLATES_LIST_METHOD: &str = "templates.list";
+/// Hard cap on the read-only template-name probe; it may never consume more than
+/// a quarter of the remaining budget either, so `terminal.run` keeps its own.
+const CORE_TEMPLATE_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Built-in Core endpoint resolution state supplied to `terminal_router`.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1791,6 +1797,12 @@ struct CoreUnixSession {
     info: CoreEndpointInfo,
     methods: HashSet<String>,
     next_id: u64,
+    /// True when the last `rpc_call_raw` consumed a whole reply line whose `id`
+    /// matched, i.e. the stream is still at a message boundary. Timeout, IO,
+    /// EOF, oversize and parse failures leave it false: the reply is half-read
+    /// and its consumed bytes are gone, so the connection can never answer in a
+    /// well-ordered way again.
+    last_reply_complete: bool,
 }
 
 #[cfg(unix)]
@@ -1864,6 +1876,7 @@ impl CoreUnixSession {
             },
             methods: HashSet::new(),
             next_id: 1,
+            last_reply_complete: false,
         };
 
         let hello_raw = session
@@ -1919,6 +1932,27 @@ impl CoreUnixSession {
         Ok(session)
     }
 
+    /// Closes `self` and dials a brand-new admitted session.
+    ///
+    /// Only used when a previous reply was left half-read on this stream: those
+    /// bytes are already lost, so any later request here would read the
+    /// remainder first and answer `parse_error`. Closing first also releases a
+    /// listener that serves one connection at a time. A failed reconnect keeps
+    /// the ordinary connect-failure result (`herdr_core_unreachable` /
+    /// `stale_generation`, `delivery_state:"not_delivered"`).
+    fn replace_with_fresh(
+        self,
+        expected_target: Option<&ParsedExpectedUnixTarget>,
+        timeout: Duration,
+    ) -> Result<Self, CoreError> {
+        let socket_path = self.socket_path.clone();
+        drop(self);
+        let fresh = Self::connect(&socket_path, expected_target, timeout)?;
+        // Same admission the run path performs right after connecting.
+        fresh.require_method("terminal.run")?;
+        Ok(fresh)
+    }
+
     fn require_method(&self, method: &str) -> Result<(), CoreError> {
         if self.methods.contains(method) {
             Ok(())
@@ -1944,6 +1978,7 @@ impl CoreUnixSession {
 
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        self.last_reply_complete = false;
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -2033,6 +2068,9 @@ impl CoreUnixSession {
             if envelope.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
+            // A whole line for this request arrived, so the stream is back at a
+            // message boundary whatever the payload says.
+            self.last_reply_complete = true;
             if let Some(error) = envelope.get("error") {
                 let kind = error.pointer("/data/kind").and_then(Value::as_str);
                 let message = sanitize_socket_from_message(
@@ -2497,6 +2535,28 @@ fn map_core_write_rpc_error(resp: &Value, socket_path: &Path, deadline: Instant)
 // Core write handlers (`terminal.run`, `terminal.send`, `terminal.keys`)
 // ---------------------------------------------------------------------------
 
+/// Whether `argv[0]` names a template in a `templates.list` reply
+/// (`{"templates":[{"name":...}]}`, the same match `crate::runtime_adapter`
+/// uses for `--spawn-kind core:<template>`).
+///
+/// herdr-core switches `terminal.run` to *template mode* when `argv[0]` names a
+/// template, and then holds the reply until the agent it launched is ready — up
+/// to 60s (`hc schema` terminal.run; `hc --skill`: "Template launches allow up
+/// to 60 seconds for readiness"). That is past this call's write budget, so
+/// template argv must be refused before anything is transmitted instead of
+/// timing out into `delivery_state:"unknown"` plus an unclaimable orphan
+/// terminal for a launch that actually succeeded.
+fn core_run_argv0_names_template(templates_raw: &Value, argv0: &str) -> bool {
+    templates_raw
+        .get("templates")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("name").and_then(Value::as_str) == Some(argv0))
+        })
+}
+
 /// Handles `herdr_mcp.terminal.run` on the built-in local Core endpoint.
 pub(crate) fn handle_run(
     core_config: &CoreEndpointConfig,
@@ -2781,6 +2841,66 @@ pub(crate) fn handle_run(
             };
         if let Err(err) = session.require_method("terminal.run") {
             return err.into_json(method);
+        }
+
+        // Template-mode guard. `argv[0]` naming a herdr-core template makes the
+        // peer start the template's command and answer only after agent
+        // readiness (up to 60s), which is far beyond `CORE_WRITE_RPC_TIMEOUT`
+        // and the routed call's overall deadline. Timing out here would record
+        // `delivery_state:"unknown"` and a pending spawn gap, leaving the live
+        // terminal unclaimable for a launch that succeeded. `templates.list` is
+        // the authoritative name source (feature-detected: a peer that does not
+        // advertise it cannot have template mode), so refuse a template name
+        // before reserving anything. Program argv keeps the ordinary path.
+        //
+        // The probe is read-only and bounded to a small slice of the remaining
+        // budget, and its failure is NOT a refusal: launching programs is this
+        // verb's main job, so a flaky `templates.list` falls back to the
+        // pre-guard behavior (`terminal.run` with nearly its full budget). Only a
+        // failure that left the reply half-read costs the session: those bytes
+        // are gone, so the run request would read the remainder first and answer
+        // `parse_error` with `delivery_state:"unknown"`, which is exactly the
+        // orphan this guard exists to prevent. In that case dial a fresh admitted
+        // session inside the remaining budget before transmitting anything.
+        if managed_spec.is_none() && session.methods.contains(CORE_TEMPLATES_LIST_METHOD) {
+            let probe_timeout = (deadline.saturating_duration_since(Instant::now()) / 4)
+                .min(CORE_TEMPLATE_PROBE_MAX_TIMEOUT);
+            match session.rpc_call_raw(CORE_TEMPLATES_LIST_METHOD, json!({}), probe_timeout) {
+                Ok(templates_raw) => {
+                    if core_run_argv0_names_template(&templates_raw, &argv[0]) {
+                        let template = &argv[0];
+                        return CoreError::new(
+                            "core_template_argv_unsupported",
+                            format!(
+                                "'{template}' is a herdr-core template name, not a program: herdr-core starts template mode for it and may hold the reply for up to 60s of agent readiness, beyond this runtime's {}s write budget, which would leave an unclaimable orphan terminal; launch the template with `agent dispatch --spawn-kind core:{template}` (spawn.kind \"core:{template}\"), and to run a program that happens to share that name, pass its absolute path instead (for example \"/usr/bin/{template}\")",
+                                CORE_WRITE_RPC_TIMEOUT.as_secs(),
+                            ),
+                        )
+                        .into_json(method);
+                    }
+                }
+                // A complete JSON-RPC error reply answered the probe, so the
+                // stream is still at a message boundary and stays reusable.
+                Err(_) if session.last_reply_complete => {}
+                Err(_) => {
+                    let remaining = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(CORE_WRITE_RPC_TIMEOUT);
+                    // A zero budget would disable the socket timeouts of the
+                    // fresh session; nothing has been written yet, so stop here.
+                    if remaining.is_zero() {
+                        return CoreError::deadline_exceeded(
+                            "overall deadline exceeded before reconnecting after the template probe",
+                        )
+                        .into_json(method);
+                    }
+                    session = match session.replace_with_fresh(expected_target.as_ref(), remaining)
+                    {
+                        Ok(fresh) => fresh,
+                        Err(err) => return err.into_json(method),
+                    };
+                }
+            }
         }
 
         let op_id = generate_run_op_id();
@@ -5045,5 +5165,291 @@ mod tests {
         }
 
         drop(fake);
+    }
+
+    /// Deterministic fixture for the `terminal.run` template-mode guard: a
+    /// private state/write-root tree, one `StateStore`, and one fake herdr-core
+    /// that can advertise `templates.list`, answer it, or fail it.
+    #[cfg(unix)]
+    fn with_core_run_fixture<F>(
+        tag: &str,
+        methods: Vec<String>,
+        templates: Vec<Value>,
+        templates_error: Option<String>,
+        body: F,
+    ) where
+        F: FnOnce(
+            &CoreEndpointConfig,
+            &mut StateStore,
+            &crate::hm::tests::fake_core::FakeCoreServer,
+            &Path,
+        ),
+    {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, FakeCoreWriteExt, temp_socket_dir,
+        };
+
+        struct EnvFixtureGuard {
+            root: PathBuf,
+            prev_state: Option<std::ffi::OsString>,
+            prev_roots: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvFixtureGuard {
+            fn drop(&mut self) {
+                match &self.prev_state {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_STATE_DIR", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_STATE_DIR") },
+                }
+                match &self.prev_roots {
+                    Some(v) => unsafe { std::env::set_var("HERDR_MCP_WRITE_ROOTS", v) },
+                    None => unsafe { std::env::remove_var("HERDR_MCP_WRITE_ROOTS") },
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = temp_socket_dir(tag);
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let prev_state = std::env::var_os("HERDR_MCP_STATE_DIR");
+        let prev_roots = std::env::var_os("HERDR_MCP_WRITE_ROOTS");
+        unsafe {
+            std::env::set_var("HERDR_MCP_STATE_DIR", &state_dir);
+            std::env::set_var("HERDR_MCP_WRITE_ROOTS", &root);
+        }
+        let _fixture_guard = EnvFixtureGuard {
+            root: root.clone(),
+            prev_state,
+            prev_roots,
+        };
+
+        let fake = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods,
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+            FakeCoreWriteExt {
+                templates,
+                templates_error,
+                ..FakeCoreWriteExt::default()
+            },
+        );
+
+        let core_config = CoreEndpointConfig::Configured(core_sock.clone());
+        let mut store = StateStore::open(":memory:").unwrap();
+        body(&core_config, &mut store, &fake, &work_dir);
+        drop(fake);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_template_argv_given_core_template_name_when_terminal_run_then_refused_without_spawning()
+    {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplrefuse",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            None,
+            |core_config, store, fake, work_dir| {
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["reviewer", "please review the diff"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_secs(15),
+                );
+                assert_eq!(resp["ok"], json!(false), "{resp}");
+                assert_eq!(
+                    resp["code"],
+                    json!("core_template_argv_unsupported"),
+                    "{resp}"
+                );
+                assert_eq!(resp["delivery_state"], json!("not_delivered"), "{resp}");
+                assert_eq!(resp["retryable"], json!(false), "{resp}");
+                assert_eq!(resp["fallback_allowed"], json!(false), "{resp}");
+                assert!(
+                    resp["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("agent dispatch --spawn-kind core:reviewer"),
+                    "refusal must name the actual template and its supported path: {resp}"
+                );
+                assert!(
+                    resp["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("absolute path"),
+                    "refusal must tell same-named program users to pass an absolute path: {resp}"
+                );
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    0,
+                    "template argv must never reach terminal.run"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a refusal must not reserve a spawn gap: {gaps:?}"
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_program_argv_given_core_advertising_templates_when_terminal_run_then_spawns() {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplprogram",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            None,
+            |core_config, store, fake, work_dir| {
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["/bin/cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_secs(15),
+                );
+                assert_eq!(resp["ok"], json!(true), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("delivered"), "{resp}");
+                assert_eq!(resp["receipt_recorded"], json!(true), "{resp}");
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    1,
+                    "ordinary program argv keeps the terminal.run path"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a delivered run clears its spawn gap: {gaps:?}"
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_run_given_templates_list_failure_when_terminal_run_then_still_spawns() {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplprobe",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            Some("templates directory is unreadable".to_owned()),
+            |core_config, store, fake, work_dir| {
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["/bin/cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_secs(15),
+                );
+                // A read-only probe failure must never add a refusal to the main
+                // path: the run proceeds exactly as before the template guard.
+                assert_eq!(resp["ok"], json!(true), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("delivered"), "{resp}");
+                assert_eq!(resp["receipt_recorded"], json!(true), "{resp}");
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    1,
+                    "a failed template probe must still reach terminal.run"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a delivered run clears its spawn gap: {gaps:?}"
+                );
+            },
+        );
+    }
+
+    /// A probe that stalls half-way through its own reply line leaves bytes that
+    /// can never be re-synchronized. Sharing that connection would make
+    /// `terminal.run` read the fragment first and settle as `parse_error` plus
+    /// `delivery_state:"unknown"` — the unclaimable orphan this guard exists to
+    /// prevent. The run must therefore go out over a freshly admitted session.
+    #[cfg(unix)]
+    #[test]
+    fn user_run_given_templates_list_reply_stalled_past_probe_deadline_when_terminal_run_then_spawns_on_fresh_session()
+     {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplstall",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            None,
+            |core_config, store, fake, work_dir| {
+                // The fixture writes the first fragment of its `templates.list`
+                // reply and holds the rest until a later request arrives on the
+                // same connection, so the probe's bounded read deadline expires
+                // half-way through the reply.
+                fake.write.lock().unwrap().templates_hold_partial = true;
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["/bin/cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_millis(4_000),
+                );
+                assert_eq!(resp["ok"], json!(true), "{resp}");
+                assert_ne!(resp["code"], json!("parse_error"), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("delivered"), "{resp}");
+                assert_eq!(resp["receipt_recorded"], json!(true), "{resp}");
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    1,
+                    "the run still reaches terminal.run exactly once"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a delivered run must not leave a pending spawn gap: {gaps:?}"
+                );
+            },
+        );
     }
 }
