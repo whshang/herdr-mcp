@@ -489,3 +489,266 @@ test("user prevents account B from consuming account A queued inserts on turn en
   const statusAfterDeliver = await h.bg.dispatchMessage({ type: "h2w_queue_status", convKey: CONV }, sender);
   assert.equal(statusAfterDeliver.status.count, 0);
 });
+
+test("user ignores forged tabId in queue handlers so account B cannot read or flush account A queue | Given account A queues an insert on tab A while account B is active on tab B | When account B sends h2w_queue_status, h2w_queue_flush, h2w_queue_insert, h2w_queue_clear, or h2w_turn_ended with msg.tabId set to tab A | Then account B gets zero count, zero delivery to tab A or tab B, and account A queue remains intact", { timeout: 5000 }, async () => {
+  const h = createQueuedInsertHarness();
+  const tabA = 610;
+  const tabB = 620;
+  const senderA = { tab: { id: tabA, url: CONV } };
+  const senderB = { tab: { id: tabB, url: CONV } };
+
+  h.bg.browserTabScopes.set(tabA, { provider: "chatgpt", accountRef: "ba_acct_a", observationGeneration: 1 });
+  h.bg.markTabIdentityStatus(tabA, "verified", { accountNativeIdentity: "acct-a" });
+  h.bg.browserTabScopes.set(tabB, { provider: "chatgpt", accountRef: "ba_acct_b", observationGeneration: 1 });
+  h.bg.markTabIdentityStatus(tabB, "verified", { accountNativeIdentity: "acct-b" });
+
+  const enqA = await h.bg.dispatchMessage({ type: "h2w_queue_insert", convKey: CONV, text: "secret A message" }, senderA);
+  assert.equal(enqA.ok, true);
+  assert.equal(enqA.status.count, 1);
+
+  // Account B forges msg.tabId = tabA across every queue handler and h2w_turn_ended.
+  const forgedStatus = await h.bg.dispatchMessage({ type: "h2w_queue_status", convKey: CONV, tabId: tabA }, senderB);
+  assert.equal(forgedStatus.ok, true);
+  assert.equal(forgedStatus.status.count, 0, "forged tabId must not expose A's queue count to B");
+
+  const forgedFlush = await h.bg.dispatchMessage({ type: "h2w_queue_flush", convKey: CONV, tabId: tabA, reason: "manual" }, senderB);
+  assert.equal(forgedFlush.delivered, false);
+  assert.equal(h.deliveries.length, 0, "forged tabId must not deliver to A's or B's tab");
+
+  const forgedClear = await h.bg.dispatchMessage({ type: "h2w_queue_clear", convKey: CONV, tabId: tabA }, senderB);
+  assert.equal(forgedClear.ok, true);
+  assert.equal(forgedClear.status.count, 0);
+
+  const forgedInsert = await h.bg.dispatchMessage({ type: "h2w_queue_insert", convKey: CONV, tabId: tabA, text: "B forged insert" }, senderB);
+  assert.equal(forgedInsert.ok, true);
+  assert.equal(forgedInsert.status.count, 1);
+
+  await h.bg.dispatchMessage({ type: "h2w_turn_ended", convKey: CONV, tabId: tabA, assistantText: "done" }, senderB);
+  assert.equal(h.deliveries.filter((d) => d.tabId === tabA).length, 0, "forged tabId in turn_ended must never deliver to tab A");
+  assert.equal(h.deliveries.filter((d) => d.tabId === tabB).length, 1, "turn_ended delivers only B's own queued item to sender tab B");
+  assert.equal(h.deliveries[0].msg.text, "B forged insert");
+
+  // Missing sender.tab.id with forged msg.tabId must fail closed and never touch tab A.
+  const noSenderStatus = await h.bg.dispatchMessage({ type: "h2w_queue_status", convKey: CONV, tabId: tabA }, {});
+  assert.equal(noSenderStatus.status.count, 0);
+  const noSenderFlush = await h.bg.dispatchMessage({ type: "h2w_queue_flush", convKey: CONV, tabId: tabA, reason: "manual" }, {});
+  assert.equal(noSenderFlush.ok, false);
+  assert.equal(noSenderFlush.error, "tab-unavailable");
+  assert.equal(h.deliveries.filter((d) => d.tabId === tabA).length, 0);
+
+  // Account A's queued message is still intact and owned by A.
+  const statusA = await h.bg.dispatchMessage({ type: "h2w_queue_status", convKey: CONV }, senderA);
+  assert.equal(statusA.status.count, 1);
+  const flushA = await h.bg.dispatchMessage({ type: "h2w_queue_flush", convKey: CONV, reason: "manual" }, senderA);
+  assert.equal(flushA.ok, true);
+  assert.equal(flushA.delivered, true);
+  assert.equal(h.deliveries.at(-1).tabId, tabA);
+  assert.equal(h.deliveries.at(-1).msg.text, "secret A message");
+});
+
+test("user refuses handoff binding rebind and queued insert move onto another account tab | Given account A owns a bound conversation and a queued insert on source URL while target URL is open on account B tab | When commitHandoffTransfer or moveQueuedInsertForHandoff runs targeting account B tab | Then handoff refuses with target_account_mismatch, account A binding stays on source without rebinding to account B tab, and account A queued items stay on source while same-account A and legacy unscoped handoffs still succeed", { timeout: 5000 }, async () => {
+  const backgroundSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const ownershipSource = sliceSource(
+    backgroundSource,
+    "// ---- WebChat registration ownership and document generation (begin) ----",
+    "// ---- WebChat registration ownership and document generation (end) ----",
+    "ownership helpers",
+  );
+  const queuedHelpersSource = sliceSource(
+    backgroundSource,
+    "let queuedInsertMutationTail = Promise.resolve();",
+    "\nasync function migrateZaiRootConversationState(",
+    "queued insert helpers",
+  );
+  const commitHandoffSource = sliceSource(
+    backgroundSource,
+    "async function commitHandoffTransfer(",
+    "\nfunction handoffSeedFailureIsDeliveryUncertain(",
+    "commitHandoffTransfer",
+  );
+
+  const SOURCE_CONV = "https://chatgpt.com/c/source-handoff-1";
+  const TARGET_CONV = "https://chatgpt.com/c/target-handoff-2";
+  const LEGACY_SOURCE = "https://chatgpt.com/c/legacy-source-1";
+  const LEGACY_TARGET = "https://chatgpt.com/c/legacy-target-2";
+
+  const storageData = {
+    herdrWakeBindings: {
+      [`${SOURCE_CONV}::ws1`]: {
+        convKey: SOURCE_CONV,
+        workspace_id: "ws1",
+        site: "chatgpt",
+        tabId: 710,
+        tabUrl: SOURCE_CONV,
+        continuity_id: "cont_a",
+        browser_account_ref: "ba_acct_a",
+        revision: 1,
+      },
+      [`${LEGACY_SOURCE}::ws_legacy`]: {
+        convKey: LEGACY_SOURCE,
+        workspace_id: "ws_legacy",
+        site: "chatgpt",
+        tabId: 740,
+        tabUrl: LEGACY_SOURCE,
+        continuity_id: "cont_legacy",
+        revision: 1,
+      },
+    },
+    herdrConversationTransfers: {
+      t_acct_a: {
+        id: "t_acct_a",
+        site: "chatgpt",
+        status: "seed_submitting",
+        source_conv_key: SOURCE_CONV,
+        source_tab_id: 710,
+        source_account_ref: "ba_acct_a",
+        continuity_id: "cont_a",
+        project_id: "g-p-proj1",
+        source_bindings: [{ workspace_id: "ws1", revision: 1 }],
+      },
+      t_legacy: {
+        id: "t_legacy",
+        site: "chatgpt",
+        status: "seed_submitting",
+        source_conv_key: LEGACY_SOURCE,
+        source_tab_id: 740,
+        continuity_id: "cont_legacy",
+        project_id: "g-p-proj-legacy",
+        source_bindings: [{ workspace_id: "ws_legacy", revision: 1 }],
+      },
+    },
+    [QUEUED_INSERT_STORAGE_KEY]: {
+      version: 1,
+      conversations: {
+        [SOURCE_CONV]: [{ id: "qi_a1", text: "queued by A", created_at: BASE + 1, account_ref: "ba_acct_a" }],
+        [LEGACY_SOURCE]: [{ id: "qi_leg1", text: "legacy queued", created_at: BASE + 2 }],
+      },
+    },
+  };
+
+  const notifications = [];
+  const chrome = {
+    storage: {
+      local: {
+        async get(key) {
+          if (typeof key === "string") return { [key]: structuredClone(storageData[key]) };
+          return structuredClone(storageData);
+        },
+        async set(patch) {
+          for (const [k, v] of Object.entries(patch || {})) {
+            storageData[k] = structuredClone(v);
+          }
+        },
+      },
+    },
+    tabs: {
+      async sendMessage(tabId, msg) {
+        notifications.push({ tabId, msg });
+        return { ok: true };
+      },
+    },
+  };
+
+  const api = new Function(
+    "chrome",
+    "core",
+    `
+    const {
+      QUEUED_INSERT_STORAGE_KEY,
+      ackQueuedInsertBatch,
+      clearQueuedInserts,
+      enqueueQueuedInsert,
+      moveQueuedInserts,
+      normalizeQueuedInsertState,
+      queuedInsertBatch,
+      queuedInsertStatus,
+    } = core;
+    const browserTabScopes = new Map();
+    const browserSessionTargets = new Map();
+    const callLog = () => {};
+    const loadBindings = async () => structuredClone((await chrome.storage.local.get("herdrWakeBindings")).herdrWakeBindings || {});
+    const loadHandoffTransfers = async () => structuredClone((await chrome.storage.local.get("herdrConversationTransfers")).herdrConversationTransfers || {});
+    const markTransfer = async (id, patch) => {
+      const transfers = await loadHandoffTransfers();
+      transfers[id] = { ...(transfers[id] || {}), ...patch };
+      await chrome.storage.local.set({ herdrConversationTransfers: transfers });
+      return transfers[id];
+    };
+    const handoffTargetInfoForTransfer = (transfer, targetConvKey, targetUrl) => ({
+      ok: true,
+      info: { convKey: targetConvKey, url: targetUrl || targetConvKey, project_id: transfer.project_id },
+    });
+    const handoffView = (row) => row;
+    const sameWorkspaceSet = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+    const bindingsForTransferSource = (bindings, transfer) => Object.entries(bindings || {}).filter(([, b]) => b?.convKey === transfer?.source_conv_key).map(([storeKey, b]) => ({ storeKey, ...b }));
+    const bindingsForConv = (bindings, convKey) => Object.entries(bindings || {}).filter(([, b]) => b?.convKey === convKey).map(([storeKey, b]) => ({ storeKey, ...b }));
+    const isProjectScopedBinding = () => false;
+    const bindingRevision = (b) => b?.revision || 1;
+    const bindingStoreKey = (convKey, ws) => convKey + "::" + ws;
+    const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+    const clearProgressTimer = () => {};
+    const inheritedAutomationStorageForTransfer = () => ({ updates: {} });
+    const ensurePushStream = () => {};
+    const reconcileProgressTimers = () => {};
+    const notifyAutomationChanged = async () => {};
+    const bestEffortDiscardRetiredSourceTab = async () => {};
+    const protectBoundTab = async () => null;
+    const conversationInfoForTab = async () => null;
+    ${ownershipSource}
+    ${queuedHelpersSource}
+    ${commitHandoffSource}
+    return {
+      browserTabScopes,
+      commitHandoffTransfer,
+      moveQueuedInsertForHandoff,
+      queuedInsertStateForConversation,
+    };
+    `,
+  )(chrome, {
+    QUEUED_INSERT_STORAGE_KEY,
+    ackQueuedInsertBatch,
+    clearQueuedInserts,
+    enqueueQueuedInsert,
+    moveQueuedInserts,
+    normalizeQueuedInsertState,
+    queuedInsertBatch,
+    queuedInsertStatus,
+  });
+
+  // Case A: Account B has target URL open on tab 720. Handoff for Account A must fail closed.
+  api.browserTabScopes.set(720, { provider: "chatgpt", accountRef: "ba_acct_b", observationGeneration: 1 });
+  const crossAcctCommit = await api.commitHandoffTransfer("t_acct_a", TARGET_CONV, 720, TARGET_CONV);
+  assert.equal(crossAcctCommit.ok, false);
+  assert.equal(crossAcctCommit.error, "target_account_mismatch");
+  assert.equal(storageData.herdrWakeBindings[`${SOURCE_CONV}::ws1`]?.tabId, 710, "A binding must stay on source tab 710");
+  assert.equal(storageData.herdrWakeBindings[`${TARGET_CONV}::ws1`], undefined, "A binding must never rebind onto B target");
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[SOURCE_CONV]?.length, 1, "A queued item must stay on source");
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[TARGET_CONV], undefined, "A queued item must not move to B target");
+
+  // Case B: Direct moveQueuedInsertForHandoff onto Account B tab 720 or unobserved tab 725 also refuses.
+  const directCrossMove = await api.moveQueuedInsertForHandoff(SOURCE_CONV, TARGET_CONV, 720, { sourceAccountRef: "ba_acct_a" });
+  assert.equal(directCrossMove.ok, false);
+  assert.equal(directCrossMove.moved_count, 0);
+  const directUnobsMove = await api.moveQueuedInsertForHandoff(SOURCE_CONV, TARGET_CONV, 725, { sourceAccountRef: "ba_acct_a" });
+  assert.equal(directUnobsMove.ok, false);
+  assert.equal(directUnobsMove.moved_count, 0);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[SOURCE_CONV]?.length, 1);
+
+  // Case C: Same-account A target tab 730 succeeds cleanly and moves A's binding + queued item.
+  storageData.herdrConversationTransfers.t_acct_a.status = "seed_submitting";
+  storageData.herdrConversationTransfers.t_acct_a.error = null;
+  api.browserTabScopes.set(730, { provider: "chatgpt", accountRef: "ba_acct_a", observationGeneration: 1 });
+  const sameAcctCommit = await api.commitHandoffTransfer("t_acct_a", TARGET_CONV, 730, TARGET_CONV);
+  assert.equal(sameAcctCommit.ok, true);
+  assert.equal(storageData.herdrWakeBindings[`${TARGET_CONV}::ws1`]?.tabId, 730);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[SOURCE_CONV], undefined);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[TARGET_CONV]?.length, 1);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[TARGET_CONV]?.[0]?.account_ref, "ba_acct_a");
+
+  // Case D: Legacy unscoped source + unscoped target tab 740 stays legal.
+  const legacyCommit = await api.commitHandoffTransfer("t_legacy", LEGACY_TARGET, 740, LEGACY_TARGET);
+  assert.equal(legacyCommit.ok, true);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[LEGACY_SOURCE], undefined);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[LEGACY_TARGET]?.length, 1);
+  assert.equal(storageData[QUEUED_INSERT_STORAGE_KEY].conversations[LEGACY_TARGET]?.[0]?.text, "legacy queued");
+});

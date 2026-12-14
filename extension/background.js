@@ -1922,17 +1922,37 @@ async function clearQueuedInsertForConversation(convKey, options = {}) {
 }
 
 async function moveQueuedInsertForHandoff(sourceConvKey, targetConvKey, targetTabId = null, options = {}) {
-  const actorAccountRef = options?.accountRef
-    ?? (Number.isInteger(targetTabId) ? queuedInsertActorAccountRef(targetTabId).accountRef : null);
+  const rawSourceAccountRef = options?.sourceAccountRef ?? options?.accountRef ?? null;
+  const expectedSourceAccountRef = typeof rawSourceAccountRef === "string" && rawSourceAccountRef.trim()
+    ? rawSourceAccountRef.trim()
+    : null;
+  const targetActor = Number.isInteger(targetTabId) && targetTabId > 0
+    ? queuedInsertActorAccountRef(targetTabId)
+    : { accountRef: null, identityStatus: "unobserved" };
+  if (expectedSourceAccountRef) {
+    if (!targetActor.accountRef || targetActor.accountRef !== expectedSourceAccountRef) {
+      const error = targetActor.accountRef
+        ? "target-account-mismatch"
+        : (targetActor.identityStatus === "missing" || targetActor.identityStatus === "switching"
+          ? "target-account-unavailable"
+          : "target-account-unobserved");
+      callLog(`queued insert handoff migration refused ${sourceConvKey} -> ${targetConvKey}: ${error}`);
+      return { ok: false, error, moved_count: 0 };
+    }
+  } else if (targetActor.accountRef) {
+    callLog(`queued insert handoff migration refused ${sourceConvKey} -> ${targetConvKey}: target-account-mismatch`);
+    return { ok: false, error: "target-account-mismatch", moved_count: 0 };
+  }
+  const authorizedAccountRef = targetActor.accountRef || null;
   const result = await mutateQueuedInsertState((state) => moveQueuedInserts(state, sourceConvKey, targetConvKey, {
-    accountRef: actorAccountRef,
+    accountRef: authorizedAccountRef,
   }));
   if (!result.ok) {
     callLog(`queued insert handoff migration skipped ${sourceConvKey} -> ${targetConvKey}: ${result.error}`);
     return result;
   }
   if (result.moved_count > 0) {
-    const status = queuedInsertStatus(result.state, targetConvKey, { accountRef: actorAccountRef });
+    const status = queuedInsertStatus(result.state, targetConvKey, { accountRef: authorizedAccountRef });
     notifyQueuedInsertState(targetTabId, targetConvKey, status, { migrated: result.moved_count });
     callLog(`moved ${result.moved_count} queued insert(s) to handoff target ${targetConvKey}`);
   }
@@ -9695,6 +9715,54 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
   const source = bindingsForTransferSource(bindings, transfer);
   const target = bindingsForConv(bindings, targetInfo.convKey);
 
+  const sourceOwnerRefs = [...new Set(source.map(bindingOwningAccountRef).filter(Boolean))];
+  const targetOwnerRefs = [...new Set(target.map(bindingOwningAccountRef).filter(Boolean))];
+  if (sourceOwnerRefs.length > 1) {
+    await markTransfer(transferId, { status: "failed", error: "source_account_conflict" });
+    return { ok: false, error: "source_account_conflict" };
+  }
+  const sourceAccountRef = sourceOwnerRefs[0]
+    || (!source.length ? targetOwnerRefs[0] : null)
+    || (typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+      ? transfer.source_account_ref.trim()
+      : null)
+    || (Number.isInteger(transfer?.source_tab_id) ? queuedInsertActorAccountRef(transfer.source_tab_id).accountRef : null)
+    || null;
+  if (sourceAccountRef && targetOwnerRefs.some((ref) => ref !== sourceAccountRef)) {
+    await markTransfer(transferId, { status: "failed", error: "target_account_mismatch" });
+    return { ok: false, error: "target_account_mismatch" };
+  }
+  const effectiveTargetTabId = Number.isInteger(targetTabId) && targetTabId > 0
+    ? targetTabId
+    : (Number.isInteger(transfer.target_tab_id) && transfer.target_tab_id > 0 ? transfer.target_tab_id : null);
+  let targetActor = effectiveTargetTabId
+    ? queuedInsertActorAccountRef(effectiveTargetTabId)
+    : { accountRef: null, identityStatus: "unobserved" };
+  if (sourceAccountRef && !targetActor.accountRef && effectiveTargetTabId
+      && targetActor.identityStatus === "unobserved"
+      && typeof conversationInfoForTab === "function") {
+    await conversationInfoForTab(effectiveTargetTabId, {
+      refreshObservation: true,
+      allowReload: false,
+      failOnTimeout: true,
+    }).catch(() => null);
+    targetActor = queuedInsertActorAccountRef(effectiveTargetTabId);
+  }
+  if (sourceAccountRef) {
+    if (!targetActor.accountRef || targetActor.accountRef !== sourceAccountRef) {
+      const errorCode = targetActor.accountRef
+        ? "target_account_mismatch"
+        : (targetActor.identityStatus === "missing" || targetActor.identityStatus === "switching"
+          ? "target_account_unavailable"
+          : "target_account_unobserved");
+      await markTransfer(transferId, { status: "failed", error: errorCode });
+      return { ok: false, error: errorCode };
+    }
+  } else if (targetActor.accountRef) {
+    await markTransfer(transferId, { status: "failed", error: "target_account_mismatch" });
+    return { ok: false, error: "target_account_mismatch" };
+  }
+
   // Idempotent recovery: binding storage may have committed before the transfer
   // record was updated. In that case, only finalize metadata.
   if (!source.length
@@ -9711,13 +9779,8 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
     await moveQueuedInsertForHandoff(
       transfer.source_conv_key,
       targetInfo.convKey,
-      targetTabId || transfer.target_tab_id || null,
-      {
-        accountRef: source.map(bindingOwningAccountRef).find(Boolean)
-          || target.map(bindingOwningAccountRef).find(Boolean)
-          || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
-          || null,
-      },
+      effectiveTargetTabId,
+      { sourceAccountRef },
     );
     void bestEffortDiscardRetiredSourceTab(transfer, targetTabId || transfer.target_tab_id || null);
     return { ok: true, recovered: true, transfer: handoffView(done) };
@@ -9788,13 +9851,8 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
     await moveQueuedInsertForHandoff(
       transfer.source_conv_key,
       targetInfo.convKey,
-      targetTabId || transfer.target_tab_id || null,
-      {
-        accountRef: source.map(bindingOwningAccountRef).find(Boolean)
-          || target.map(bindingOwningAccountRef).find(Boolean)
-          || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
-          || null,
-      },
+      effectiveTargetTabId,
+      { sourceAccountRef },
     );
     try {
       if (transfer.source_tab_id) chrome.tabs.sendMessage(transfer.source_tab_id, { type: "h2w_handoff_moved", transferId, targetConvKey: targetInfo.convKey });
@@ -9877,13 +9935,8 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
     await moveQueuedInsertForHandoff(
       transfer.source_conv_key,
       targetInfo.convKey,
-      targetTabId || transfer.target_tab_id || null,
-      {
-        accountRef: source.map(bindingOwningAccountRef).find(Boolean)
-          || target.map(bindingOwningAccountRef).find(Boolean)
-          || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
-          || null,
-      },
+      effectiveTargetTabId,
+      { sourceAccountRef },
     );
     try {
       if (transfer.source_tab_id) chrome.tabs.sendMessage(transfer.source_tab_id, { type: "h2w_handoff_moved", transferId, targetConvKey: targetInfo.convKey });
@@ -9965,13 +10018,8 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
   await moveQueuedInsertForHandoff(
     transfer.source_conv_key,
     targetInfo.convKey,
-    targetTabId || transfer.target_tab_id || null,
-    {
-      accountRef: source.map(bindingOwningAccountRef).find(Boolean)
-        || target.map(bindingOwningAccountRef).find(Boolean)
-        || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
-        || null,
-    },
+    effectiveTargetTabId,
+    { sourceAccountRef },
   );
   try {
     if (transfer.source_tab_id) chrome.tabs.sendMessage(transfer.source_tab_id, { type: "h2w_handoff_moved", transferId, targetConvKey: targetInfo.convKey });
@@ -10667,6 +10715,9 @@ async function startHandoffForTab(tabId, trigger = "manual") {
     status: durableAvailable ? "summary_ready" : "summary_requested",
     source_conv_key: convInfo.convKey,
     source_tab_id: tabId,
+    source_account_ref: session.map(bindingOwningAccountRef).find(Boolean)
+      || queuedInsertActorAccountRef(tabId).accountRef
+      || null,
     source_url: liveInfo?.url || null,
     project_id: convInfo.project_id,
     project_key: convInfo.project_key,
@@ -15208,7 +15259,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "conversation-required", status: { count: 0, chars: 0, oldest_at: null } });
         return;
       }
-      const actor = queuedInsertActorAccountRef(msg.tabId || sender.tab?.id);
+      const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const actor = queuedInsertActorAccountRef(tabId);
       sendResponse({
         ok: true,
         status: await queuedInsertStateForConversationStrict(convKey, { accountRef: actor.accountRef }),
@@ -15227,7 +15279,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "conversation-required" });
         return;
       }
-      const actor = queuedInsertActorAccountRef(sender.tab?.id);
+      const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const actor = queuedInsertActorAccountRef(tabId);
       if (actor.identityStatus === "missing" || actor.identityStatus === "switching") {
         sendResponse({ ok: false, error: "account-identity-unavailable" });
         return;
@@ -15238,7 +15291,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const status = result.status || queuedInsertStatus(result.state, convKey, {
         accountRef: actor.accountRef,
       });
-      notifyQueuedInsertState(sender.tab?.id, convKey, status);
+      notifyQueuedInsertState(tabId, convKey, status);
       sendResponse({ ok: result.ok === true, error: result.error || null, status });
     })().catch((error) => {
       callLog("queued insert enqueue failed:", error?.message || String(error));
@@ -15250,7 +15303,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void (async () => {
       const convKey = String(msg.convKey || "").trim();
       const info = chatGptConversationInfo(convKey);
-      const tabId = msg.tabId || sender.tab?.id;
+      const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
       if (!convKey || !info?.conversation_id) {
         sendResponse({ ok: false, error: "conversation-required" });
         return;
@@ -15270,10 +15323,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "conversation-required" });
         return;
       }
-      const actor = queuedInsertActorAccountRef(sender.tab?.id);
+      const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const actor = queuedInsertActorAccountRef(tabId);
       await clearQueuedInsertForConversation(convKey, { accountRef: actor.accountRef });
       const status = await queuedInsertStateForConversation(convKey, { accountRef: actor.accountRef });
-      notifyQueuedInsertState(sender.tab?.id, convKey, status, { cleared: true });
+      notifyQueuedInsertState(tabId, convKey, status, { cleared: true });
       sendResponse({ ok: true, status });
     })().catch((error) => {
       callLog("queued insert clear failed:", error?.message || String(error));
@@ -15554,7 +15608,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         startedAt: msg?.startedAt || null,
         nowRaw: msg?.endedAt || Date.now(),
       });
-      const turnEndActor = queuedInsertActorAccountRef(sender.tab?.id);
+      const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const turnEndActor = queuedInsertActorAccountRef(senderTabId);
       let queued;
       try {
         queued = await queuedInsertStateForConversationStrict(msg.convKey || "", {
@@ -15572,7 +15627,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (queued.count > 0) {
         try {
-          const delivery = await flushQueuedInsert(msg.convKey || "", sender.tab?.id, "turn-ended");
+          const delivery = await flushQueuedInsert(msg.convKey || "", senderTabId, "turn-ended");
           sendResponse({ ...delivery, queued_insert: true });
         } catch (error) {
           callLog("queued insert turn-end flush failed:", error?.message || String(error));
@@ -15585,7 +15640,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         return;
       }
-      const r = await maybeIdleNudge({ ...msg, _senderTabId: sender.tab?.id });
+      const r = await maybeIdleNudge({ ...msg, _senderTabId: senderTabId });
       sendResponse(r);
     })();
     return true;
