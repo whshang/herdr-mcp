@@ -44,6 +44,15 @@ function createCurrentHarness(options = {}) {
     normalizeAppKeyword = (k) => k || null,
     bindingKeyForConversationInfo = (p, c) => p?.convKey || c || null,
     replayHeldSourceTurn = async () => {},
+    postBrowserRegistry: customPostBrowserRegistry = null,
+    browserEndpoint: customBrowserEndpoint = null,
+    browserTabScopes: customBrowserTabScopes = null,
+    browserSessionTargets: customBrowserSessionTargets = null,
+    configReady: customConfigReady = null,
+    restoreTabDiscardabilityIfUnbound = async () => {},
+    clearProgressTimer = () => {},
+    forgetAutoBindWatchesForTab = () => {},
+    tabVersions: customTabVersions = null,
   } = options;
 
   const registrySource = slice(
@@ -75,6 +84,28 @@ function createCurrentHarness(options = {}) {
     "function browserConversationInfo(",
     "\nasync function getBrowserObservationGeneration(",
     "browserConversationInfo",
+  );
+  const ownershipStart = backgroundSource.indexOf("// ---- WebChat registration ownership and document generation (begin) ----");
+  const ownershipEnd = ownershipStart >= 0
+    ? backgroundSource.indexOf("// ---- WebChat registration ownership and document generation (end) ----", ownershipStart)
+    : -1;
+  const ownershipSource = ownershipStart >= 0 && ownershipEnd > ownershipStart
+    ? backgroundSource.slice(ownershipStart, ownershipEnd)
+    : "";
+  const reclaimSource = slice(
+    "function reclaimClosedTabState(",
+    "\nfunction bindingConversationKeys(",
+    "reclaimClosedTabState",
+  );
+  const clearScopeSource = slice(
+    '  if (msg?.type === "h2w_clear_scope") {',
+    '\n  if (msg?.type === "h2w_extension_owner_status") {',
+    "h2w_clear_scope",
+  );
+  const helloSource = slice(
+    '  if (msg?.type === "h2w_hello") {',
+    '\n  if (msg?.type === "h2w_register") {',
+    "h2w_hello",
   );
   const observeSource = slice(
     "async function observeBrowserConversation(",
@@ -120,11 +151,16 @@ function createCurrentHarness(options = {}) {
   const getOrCreateBrowserProfileSeed = async () => "0".repeat(64);
   const browserProviderCapabilities = () => ({});
   const getBrowserObservationGeneration = async () => 1;
-  const postBrowserRegistry = async () => ({});
-  const browserEndpoint = null;
-  const browserTabScopes = new Map();
-  const browserSessionTargets = new Map();
-  const configReady = Promise.resolve();
+  const postBrowserRegistry = customPostBrowserRegistry || (async () => ({}));
+  const browserEndpoint = customBrowserEndpoint;
+  const browserTabScopes = customBrowserTabScopes || new Map();
+  const browserSessionTargets = customBrowserSessionTargets || new Map();
+  const configReady = customConfigReady || Promise.resolve();
+  const tabVersions = customTabVersions || new Map();
+  const reloadedTabs = new Set();
+  const tabRecoveryAttemptAt = new Map();
+  const pageHealthForceReloadAt = new Map();
+  const PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS = 180000;
 
   const api = new Function(
     "chatGptConversationInfo",
@@ -163,6 +199,14 @@ function createCurrentHarness(options = {}) {
     "normalizeAppKeyword",
     "bindingKeyForConversationInfo",
     "replayHeldSourceTurn",
+    "restoreTabDiscardabilityIfUnbound",
+    "clearProgressTimer",
+    "forgetAutoBindWatchesForTab",
+    "tabVersions",
+    "reloadedTabs",
+    "tabRecoveryAttemptAt",
+    "pageHealthForceReloadAt",
+    "PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS",
     `
     ${registrySource}
     ${retiredSource}
@@ -170,11 +214,27 @@ function createCurrentHarness(options = {}) {
     ${syncSource}
     ${urlParsersSource}
     ${browserConvSource}
+    ${ownershipSource}
+    ${reclaimSource}
     ${observeSource}
     ${recoverySource}
+    function dispatchHello(msg, sender = { tab: { id: 1 } }) {
+      ${helloSource}
+    }
+    async function dispatchClearScope(msg, sender = { tab: { id: 1 } }) {
+      return await new Promise((sendResponse) => {
+        const handled = (() => {
+          ${clearScopeSource}
+        })();
+        if (handled === false) return;
+      });
+    }
     async function dispatchRegister(msg, sender = { tab: { id: 1 } }) {
       return await new Promise((sendResponse) => {
-        ${registerSource}
+        const handled = (() => {
+          ${registerSource}
+        })();
+        if (handled === false) return;
       });
     }
     return {
@@ -196,7 +256,12 @@ function createCurrentHarness(options = {}) {
       browserConversationInfo,
       observeBrowserConversation,
       recoverOpenChatGptBrowserRegistry,
+      dispatchHello,
+      dispatchClearScope,
       dispatchRegister,
+      reclaimClosedTabState,
+      browserTabScopes,
+      browserSessionTargets,
     };
     `,
   )(
@@ -236,9 +301,17 @@ function createCurrentHarness(options = {}) {
     normalizeAppKeyword,
     bindingKeyForConversationInfo,
     replayHeldSourceTurn,
+    restoreTabDiscardabilityIfUnbound,
+    clearProgressTimer,
+    forgetAutoBindWatchesForTab,
+    tabVersions,
+    reloadedTabs,
+    tabRecoveryAttemptAt,
+    pageHealthForceReloadAt,
+    PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS,
   );
 
-  return { api, CFG, queryCalls, reloadCalls };
+  return { api, CFG, queryCalls, reloadCalls, browserTabScopes, browserSessionTargets, tabVersions };
 }
 
 function invokeCaptured(fn) {
@@ -950,5 +1023,511 @@ test(
     assert.deepEqual(curr.queryCalls, base.queryCalls);
     assert.deepEqual(currResult, baseResult);
     assert.deepEqual(currResult, { observed: 3 });
+  },
+);
+
+function createOwnershipHarness(options = {}) {
+  const CONV_URL = options.convUrl || "https://chatgpt.com/c/11111111-1111-4111-8111-111111111111";
+  let bindingsStore = structuredClone(options.initialBindings || {});
+  const saves = [];
+  const registryOps = [];
+  const bindingKey = (b) => `${b.convKey}::${b.workspace_id}`;
+  const isProject = (b) => Boolean(b?.binding_scope === "project" && b?.project_id);
+  const forPageInfo = (bindings, info, fallback) => {
+    const key = info?.convKey || fallback;
+    return Object.entries(bindings || {})
+      .filter(([, b]) => b?.convKey === key || (isProject(b) && b?.active_conv_key === info?.convKey))
+      .map(([storeKey, b]) => ({ storeKey, ...b }));
+  };
+  const h = createCurrentHarness({
+    browserEndpoint: { endpoint_ref: "bep_test" },
+    configReady: options.configReady || Promise.resolve(),
+    loadBindings: options.loadBindings || (async () => structuredClone(bindingsStore)),
+    saveBindings: async (next) => {
+      bindingsStore = structuredClone(next);
+      saves.push(structuredClone(next));
+    },
+    bindingsForPageInfo: options.bindingsForPageInfo || forPageInfo,
+    isProjectScopedBinding: isProject,
+    protectBoundTab: options.protectBoundTab || (async (tabId) => ({ state: "foreground", tab_id: tabId })),
+    postBrowserRegistry: options.postBrowserRegistry || (async (body) => {
+      registryOps.push(body);
+      if (body.operation === "resource.observe") {
+        if (body.kind === "account") {
+          return { resource: { resource_ref: `bra_${body.native_identity}` } };
+        }
+        if (body.kind === "space") {
+          return { resource: { resource_ref: `brsp_${body.parent_ref}_${body.native_identity}` } };
+        }
+        if (body.kind === "session") {
+          return { resource: { resource_ref: `brs_${body.parent_ref}_${body.native_identity}` } };
+        }
+      }
+      return { ok: true };
+    }),
+    ...options,
+  });
+  return {
+    ...h,
+    CONV_URL,
+    bindingKey,
+    getBindings: () => bindingsStore,
+    saves,
+    registryOps,
+  };
+}
+
+test(
+  "user keeps normal same-account registration compatibility | Given an active main-frame ChatGPT tab bound to account A | When account A re-registers on the same conversation | Then scope, session target, and binding stay updated",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/c/11111111-1111-4111-8111-111111111111";
+    const h = createOwnershipHarness({
+      initialBindings: {
+        [`${conv}::wA`]: {
+          convKey: conv,
+          workspace_id: "wA",
+          persistence: "explicit",
+          continuity_id: "hc:acct-a",
+          browser_account_ref: "bra_acctA",
+          browser_session_ref: "brs_old",
+          tabId: 10,
+          tabUrl: conv,
+        },
+      },
+    });
+    const res = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-a-1",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 10, url: conv }, frameId: 0, documentId: "doc-a", documentLifecycle: "active" });
+    assert.equal(res?.bound, true);
+    assert.equal(res?.browser_account_ref, "bra_acctA");
+    assert.equal(h.getBindings()[`${conv}::wA`]?.continuity_id, "hc:acct-a");
+    assert.equal(h.getBindings()[`${conv}::wA`]?.tabId, 10);
+    assert.equal(h.browserTabScopes.get(10)?.accountRef, "bra_acctA");
+    assert.equal(h.browserSessionTargets.get(res.browser_session_ref)?.tabId, 10);
+  },
+);
+
+test(
+  "user prevents account B and identity-missing registration from overwriting account A binding | Given account A explicitly bound to a conversation on tab 10 | When account B registers on tab 20 and then on tab 10, or identity-missing registers on tab 10 | Then account A keeps its explicit config and continuity_id while wrong delivery tabId is revoked",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/c/22222222-2222-4222-8222-222222222222";
+    const storeKey = `${conv}::wA`;
+    const h = createOwnershipHarness({
+      initialBindings: {
+        [storeKey]: {
+          convKey: conv,
+          workspace_id: "wA",
+          workspace_label: "alpha (wA)",
+          pane: "wA:p1",
+          persistence: "explicit",
+          continuity_id: "hc:owner-A",
+          browser_account_ref: "bra_acctA",
+          browser_session_ref: "brs_bra_acctA_2222",
+          tabId: 10,
+          tabUrl: conv,
+        },
+      },
+    });
+
+    // B on a separate tab 20 keeps its own legal browser registration without touching A's binding.
+    const resBTab20 = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctB",
+      registrationInstanceId: "inst-b-20",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 20, url: conv }, frameId: 0, documentId: "doc-b20", documentLifecycle: "active" });
+    assert.equal(resBTab20?.bound, false, "B must not inherit or overwrite A's binding");
+    assert.equal(resBTab20?.browser_account_ref, "bra_acctB", "B's independent browser registration stays legal");
+    assert.ok(resBTab20?.browser_session_ref, "B receives its own session ref");
+    assert.equal(h.getBindings()[storeKey]?.browser_account_ref, "bra_acctA");
+    assert.equal(h.getBindings()[storeKey]?.continuity_id, "hc:owner-A");
+    assert.equal(h.getBindings()[storeKey]?.tabId, 10, "B on another tab must not overwrite A's tabId");
+
+    // B on tab 10 (same-URL switch) keeps A's config/continuity_id and revokes wrong tabId 10.
+    const resBTab10 = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctB",
+      registrationInstanceId: "inst-b-10",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 10, url: conv }, frameId: 0, documentId: "doc-b10", documentLifecycle: "active" });
+    assert.equal(resBTab10?.bound, false, "B on tab 10 must not claim A's binding");
+    assert.equal(resBTab10?.browser_account_ref, "bra_acctB");
+    assert.equal(h.getBindings()[storeKey]?.browser_account_ref, "bra_acctA");
+    assert.equal(h.getBindings()[storeKey]?.continuity_id, "hc:owner-A");
+    assert.equal(h.getBindings()[storeKey]?.pane, "wA:p1");
+    assert.equal(h.getBindings()[storeKey]?.tabId, null, "A's wrong delivery tabId on tab 10 must be revoked");
+
+    // Re-attach A to tab 30, then verify identity-missing on tab 30 cannot overwrite or keep delivery on tab 30.
+    await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-a-30",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 30, url: conv }, frameId: 0, documentId: "doc-a30", documentLifecycle: "active" });
+    assert.equal(h.getBindings()[storeKey]?.tabId, 30);
+
+    const resMissing = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      registrationInstanceId: "inst-anon-30",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 30, url: conv }, frameId: 0, documentId: "doc-anon30", documentLifecycle: "active" });
+    assert.equal(resMissing?.bound, false, "identity-missing registration must not bind A");
+    assert.equal(h.getBindings()[storeKey]?.browser_account_ref, "bra_acctA");
+    assert.equal(h.getBindings()[storeKey]?.continuity_id, "hc:owner-A");
+    assert.equal(h.getBindings()[storeKey]?.tabId, null, "identity-missing on A's tab must revoke wrong tabId");
+  },
+);
+
+test(
+  "user rejects stale document registration paused before loadBindings or protectBoundTab | Given an older document A paused at loadBindings and another paused at protectBoundTab while document B registers | When document A resumes and sends h2w_clear_scope | Then document B scope, target, and binding stay intact",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/c/33333333-3333-4333-8333-333333333333";
+    const storeKey = `${conv}::wA`;
+    let pauseNextLoad = true;
+    let releaseDocALoad;
+    let pauseNextProtect = false;
+    let releaseDocAProtect;
+    const store = {
+      [storeKey]: {
+        convKey: conv,
+        workspace_id: "wA",
+        persistence: "explicit",
+        continuity_id: "hc:doc-owner",
+        browser_account_ref: "bra_acctB",
+        tabId: 11,
+        tabUrl: conv,
+      },
+    };
+    const h2 = createOwnershipHarness({
+      initialBindings: store,
+      loadBindings: async () => {
+        if (pauseNextLoad) {
+          pauseNextLoad = false;
+          await new Promise((r) => { releaseDocALoad = r; });
+        }
+        return structuredClone(h2.getBindings());
+      },
+      protectBoundTab: async (tabId) => {
+        if (pauseNextProtect) {
+          pauseNextProtect = false;
+          await new Promise((r) => { releaseDocAProtect = r; });
+        }
+        return { state: "foreground", tab_id: tabId };
+      },
+    });
+
+    // Case 1: old document A pauses at loadBindings while newer document B completes.
+    const docAPending = h2.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-old-1",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 11, url: conv }, frameId: 0, documentId: "doc-old-1", documentLifecycle: "active" });
+    for (let i = 0; i < 30 && !releaseDocALoad; i += 1) await Promise.resolve();
+    assert.ok(releaseDocALoad, "doc A must reach loadBindings");
+    const docBRes = await h2.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctB",
+      registrationInstanceId: "inst-new-2",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 11, url: conv }, frameId: 0, documentId: "doc-new-2", documentLifecycle: "active" });
+    assert.equal(docBRes?.bound, true);
+    assert.equal(h2.browserTabScopes.get(11)?.accountRef, "bra_acctB");
+
+    releaseDocALoad();
+    const docARes = await docAPending;
+    assert.equal(docARes?.stale, true, "old document paused at loadBindings must be rejected as stale");
+    assert.equal(h2.browserTabScopes.get(11)?.accountRef, "bra_acctB", "old document must not overwrite B's scope");
+    assert.equal(h2.browserSessionTargets.get(docBRes.browser_session_ref)?.accountRef, "bra_acctB");
+
+    // Stale clear_scope from old document A must not clear B's scope or targets.
+    const clearRes = await h2.api.dispatchClearScope({
+      type: "h2w_clear_scope",
+      registrationInstanceId: "inst-old-1",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 11, url: conv }, frameId: 0, documentId: "doc-old-1", documentLifecycle: "active" });
+    assert.equal(clearRes?.cleared, false, "stale document must not clear newer document scope");
+    assert.equal(h2.browserTabScopes.get(11)?.accountRef, "bra_acctB");
+
+    // Case 2: old attempt paused at protectBoundTab while newer attempt finishes.
+    pauseNextProtect = true;
+    const attempt1 = h2.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctB",
+      registrationInstanceId: "inst-new-2",
+      documentGeneration: 1,
+      registrationAttempt: 2,
+    }, { tab: { id: 11, url: conv }, frameId: 0, documentId: "doc-new-2", documentLifecycle: "active" });
+    // Flush until protectBoundTab pauses.
+    for (let i = 0; i < 30 && !releaseDocAProtect; i += 1) await Promise.resolve();
+    assert.ok(releaseDocAProtect, "attempt 1 must reach protectBoundTab");
+
+    const attempt2 = await h2.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-new-3",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 11, url: conv }, frameId: 0, documentId: "doc-new-3", documentLifecycle: "active" });
+    assert.equal(attempt2?.browser_account_ref, "bra_acctA");
+    assert.equal(h2.browserTabScopes.get(11)?.accountRef, "bra_acctA");
+
+    releaseDocAProtect();
+    const attempt1Res = await attempt1;
+    assert.equal(attempt1Res?.stale, true, "superseded attempt paused at protectBoundTab must not commit");
+    assert.equal(h2.browserTabScopes.get(11)?.accountRef, "bra_acctA");
+  },
+);
+
+test(
+  "user prevents BFCache stale documents from overwriting while allowing active BFCache restoration | Given document A registered then superseded by document B | When a frozen/stale document A tries to register vs active BFCache-restored document A reactivates via h2w_hello | Then stale A is rejected and active BFCache-restored A succeeds",
+  { timeout: 10_000 },
+  async () => {
+    const convA = "https://chatgpt.com/c/44444444-4444-4444-8444-444444444444";
+    const convB = "https://chatgpt.com/c/55555555-5555-4555-8555-555555555555";
+    const h = createOwnershipHarness();
+
+    const regA = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: convA,
+      url: convA,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-a",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 12, url: convA }, frameId: 0, documentId: "doc-A", documentLifecycle: "active" });
+    assert.equal(regA?.browser_account_ref, "bra_acctA");
+
+    const regB = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: convB,
+      url: convB,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-b",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 12, url: convB }, frameId: 0, documentId: "doc-B", documentLifecycle: "active" });
+    assert.equal(regB?.browser_account_ref, "bra_acctA");
+
+    // Non-active (prerender/bfcache-frozen) document A must be rejected.
+    const frozenA = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: convA,
+      url: convA,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-a",
+      documentGeneration: 1,
+      registrationAttempt: 2,
+    }, { tab: { id: 12, url: convA }, frameId: 0, documentId: "doc-A", documentLifecycle: "cached" });
+    assert.equal(frozenA?.ok, false, "cached/non-active BFCache document must be rejected");
+    assert.equal(h.browserSessionTargets.get(regB.browser_session_ref)?.convKey, convB);
+
+    // Active BFCache restoration (same documentId, bumped documentGeneration + hello) must succeed (no R2-4 false reject).
+    h.api.dispatchHello({
+      type: "h2w_hello",
+      version: "0.1.258",
+      registrationInstanceId: "inst-a",
+      documentGeneration: 2,
+      restoredFromBfcache: true,
+    }, { tab: { id: 12, url: convA }, frameId: 0, documentId: "doc-A", documentLifecycle: "active" });
+
+    const restoredA = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: convA,
+      url: convA,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-a",
+      documentGeneration: 2,
+      registrationAttempt: 2,
+      restoredFromBfcache: true,
+    }, { tab: { id: 12, url: convA }, frameId: 0, documentId: "doc-A", documentLifecycle: "active" });
+    assert.ok(restoredA?.browser_session_ref, "active BFCache-restored document must re-register cleanly");
+    assert.equal(h.browserSessionTargets.get(restoredA.browser_session_ref)?.convKey, convA);
+    assert.equal(h.browserSessionTargets.has(regB.browser_session_ref), false, "superseded doc-B target must be evicted on tab 12");
+  },
+);
+
+test(
+  "user clears only the closed tab entries and blocks cache resurrection from in-flight registration | Given two registered tabs 13 and 14 with an in-flight registration on tab 13 | When tab 13 closes while paused at provider.observe | Then tab 13 scope/targets are cleared, tab 14 remains intact, and tab 13 does not issue account.observe or resurrect cache",
+  { timeout: 10_000 },
+  async () => {
+    const conv13 = "https://chatgpt.com/c/66666666-6666-4666-8666-666666666666";
+    const conv14 = "https://chatgpt.com/c/77777777-7777-4777-8777-777777777777";
+    let pauseTab13ProviderObserve = false;
+    let releaseProviderObserve;
+    const ops13 = [];
+    const h = createOwnershipHarness({
+      postBrowserRegistry: async (body) => {
+        if (body.operation === "provider.observe" && pauseTab13ProviderObserve && !releaseProviderObserve) {
+          ops13.push(body.operation);
+          await new Promise((r) => { releaseProviderObserve = r; });
+          return { ok: true };
+        }
+        ops13.push(`${body.operation}:${body.kind || ""}`);
+        if (body.operation === "resource.observe") {
+          if (body.kind === "account") return { resource: { resource_ref: `bra_${body.native_identity}` } };
+          return { resource: { resource_ref: `brs_${body.parent_ref}_${body.native_identity}` } };
+        }
+        return { ok: true };
+      },
+    });
+
+    // Tab 14 registers normally first.
+    const reg14 = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv14,
+      url: conv14,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-14",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 14, url: conv14 }, frameId: 0, documentId: "doc-14", documentLifecycle: "active" });
+    assert.ok(reg14?.browser_session_ref);
+    // Pre-seed a stale target for tab 13 so we verify onRemoved cleans tab 13 without touching tab 14.
+    h.browserTabScopes.set(13, { provider: "chatgpt", accountRef: "bra_old" });
+    h.browserSessionTargets.set("brs_stale_13", { provider: "chatgpt", tabId: 13, convKey: conv13, accountRef: "bra_old" });
+
+    ops13.length = 0;
+    pauseTab13ProviderObserve = true;
+    const reg13Promise = h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv13,
+      url: conv13,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-13",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 13, url: conv13 }, frameId: 0, documentId: "doc-13", documentLifecycle: "active" });
+    for (let i = 0; i < 30 && !releaseProviderObserve; i += 1) await Promise.resolve();
+    assert.ok(releaseProviderObserve, "tab 13 must pause at provider.observe");
+
+    // Close tab 13 before provider.observe resolves.
+    h.api.reclaimClosedTabState(13);
+    assert.equal(h.browserTabScopes.has(13), false, "closed tab 13 scope must be deleted");
+    assert.equal(h.browserSessionTargets.has("brs_stale_13"), false, "closed tab 13 target must be deleted");
+    assert.equal(h.browserTabScopes.get(14)?.accountRef, "bra_acctA", "tab 14 scope must stay intact");
+    assert.equal(h.browserSessionTargets.get(reg14.browser_session_ref)?.tabId, 14, "tab 14 target must stay intact");
+
+    releaseProviderObserve();
+    const reg13Res = await reg13Promise;
+    assert.equal(reg13Res?.stale, true, "closed tab in-flight registration must be rejected as stale");
+    assert.equal(ops13.some((op) => op === "resource.observe:account"), false, "closed tab must not call account.observe after closing");
+    assert.equal(h.browserTabScopes.has(13), false, "closed tab scope must not resurrect");
+    assert.equal([...h.browserSessionTargets.values()].some((t) => t.tabId === 13), false, "closed tab targets must not resurrect");
+  },
+);
+
+test(
+  "user drops late A->B->A registration reply in background by attempt generation | Given attempt 1 for A paused in account.observe while attempt 2 for B and attempt 3 for A run | When attempt 1 resolves last | Then attempt 3 stays authoritative in scope and session targets",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/c/88888888-8888-4888-8888-888888888888";
+    let releaseAttempt1;
+    let accountObserveCount = 0;
+    const h = createOwnershipHarness({
+      postBrowserRegistry: async (body) => {
+        if (body.operation === "resource.observe" && body.kind === "account") {
+          accountObserveCount += 1;
+          if (accountObserveCount === 1) {
+            await new Promise((r) => { releaseAttempt1 = r; });
+          }
+          return { resource: { resource_ref: `bra_${body.native_identity}_${accountObserveCount}` } };
+        }
+        if (body.operation === "resource.observe" && body.kind === "session") {
+          return { resource: { resource_ref: `brs_${body.parent_ref}_${body.native_identity}` } };
+        }
+        return { ok: true };
+      },
+    });
+
+    const p1 = h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-same-doc",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 15, url: conv }, frameId: 0, documentId: "doc-15", documentLifecycle: "active" });
+    for (let i = 0; i < 30 && !releaseAttempt1; i += 1) await Promise.resolve();
+    assert.ok(releaseAttempt1, "attempt 1 must pause in account.observe");
+
+    const r2 = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctB",
+      registrationInstanceId: "inst-same-doc",
+      documentGeneration: 1,
+      registrationAttempt: 2,
+    }, { tab: { id: 15, url: conv }, frameId: 0, documentId: "doc-15", documentLifecycle: "active" });
+    assert.equal(r2?.browser_account_ref, "bra_acctB_2");
+
+    const r3 = await h.api.dispatchRegister({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: conv,
+      url: conv,
+      accountNativeIdentity: "acctA",
+      registrationInstanceId: "inst-same-doc",
+      documentGeneration: 1,
+      registrationAttempt: 3,
+    }, { tab: { id: 15, url: conv }, frameId: 0, documentId: "doc-15", documentLifecycle: "active" });
+    assert.equal(r3?.browser_account_ref, "bra_acctA_3");
+
+    releaseAttempt1();
+    const r1 = await p1;
+    assert.equal(r1?.stale, true, "late attempt 1 reply must be rejected as stale");
+    assert.equal(h.browserTabScopes.get(15)?.accountRef, "bra_acctA_3");
+    assert.equal(h.browserSessionTargets.get(r3.browser_session_ref)?.accountRef, "bra_acctA_3");
   },
 );

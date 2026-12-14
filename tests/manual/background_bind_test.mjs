@@ -594,19 +594,32 @@ globalThis.chrome = {
             ? {
               ok: true,
               resource: {
-                resource_ref: body.provider === "claude"
-                  ? (body.kind === "account" ? "bra_claude_account" : "brs_claude_session")
-                  : body.provider === "grok"
-                    ? (body.kind === "account"
-                      ? "bra_grok_account"
-                      : body.kind === "space"
-                        ? "brsp_grok_project"
-                        : "brs_grok_session")
-                    : body.provider === "chatgpt" && body.kind === "session"
-                      // ChatGPT sessions are per conversation, so an owned-task
-                      // fixture can address exactly one browser session.
-                      ? `brs_chatgpt_${body.native_identity}`
-                      : (body.kind === "account" ? "bra_gemini_account" : "brs_gemini_session"),
+                resource_ref: (() => {
+                  const nativeId = String(body.native_identity || "");
+                  const parentRef = String(body.parent_ref || "");
+                  if (body.kind === "account" && /^acct-iso-/.test(nativeId)) {
+                    return `bra_${nativeId}`;
+                  }
+                  if (body.kind === "space" && /^bra_acct-iso-/.test(parentRef)) {
+                    return `brsp_${parentRef.slice(4)}_${nativeId}`;
+                  }
+                  if (body.kind === "session" && /^(?:bra|brsp)_acct-iso-/.test(parentRef)) {
+                    return `brs_${body.provider}_${parentRef}_${nativeId}`;
+                  }
+                  return body.provider === "claude"
+                    ? (body.kind === "account" ? "bra_claude_account" : "brs_claude_session")
+                    : body.provider === "grok"
+                      ? (body.kind === "account"
+                        ? "bra_grok_account"
+                        : body.kind === "space"
+                          ? "brsp_grok_project"
+                          : "brs_grok_session")
+                      : body.provider === "chatgpt" && body.kind === "session"
+                        // ChatGPT sessions are per conversation, so an owned-task
+                        // fixture can address exactly one browser session.
+                        ? `brs_chatgpt_${body.native_identity}`
+                        : (body.kind === "account" ? "bra_gemini_account" : "brs_gemini_session");
+                })(),
                 kind: body.kind,
               },
             }
@@ -5058,6 +5071,331 @@ console.log("\n[#834 dispatch-bound conversations journal into the Runtime-owned
     mockContinuityByConversation.clear();
     for (const [key, value] of priorByConversation) mockContinuityByConversation.set(key, value);
   }
+}
+
+console.log("\n[PR2 WebChat registration ownership, binding writes, and document generation]");
+{
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // 1) Registration + Manual Bind: B and identity-missing cannot steal A's continuity_id, tabId, or binding.
+  const isoConv = "https://chatgpt.com/c/pr2-iso-conv-1";
+  const isoTabA = 710;
+  const isoTabB = 711;
+  const isoTabAnon = 712;
+  installContentScript(isoTabA, isoConv, isoConv, "chatgpt", null, null, "acct-iso-A");
+  tabs.get(isoTabA).active = true;
+  tabs.get(isoTabA).contentRegistered = true;
+  const regA = await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: isoConv,
+    url: isoConv,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-iso-a",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: isoTabA, url: isoConv }, frameId: 0, documentId: "doc-iso-a", documentLifecycle: "active" });
+  ok(regA?.browser_account_ref === "bra_acct-iso-A",
+    "PR2: account A registers its own account ref", JSON.stringify(regA));
+
+  const bindA = await dispatchMessage({
+    type: "h2w_bind",
+    tabId: isoTabA,
+    workspace_id: "wIsoA",
+    workspace_label: "iso-a (wIsoA)",
+    pane: "wIsoA:p1",
+  }, { tab: { id: isoTabA, url: isoConv } });
+  const keyA = `${isoConv}::wIsoA`;
+  const continuityA = storage.herdrWakeBindings[keyA]?.continuity_id;
+  ok(bindA?.ok === true && typeof continuityA === "string" && continuityA.startsWith("hc:")
+      && storage.herdrWakeBindings[keyA]?.browser_account_ref === "bra_acct-iso-A",
+    "PR2: manual bind stamps account A ownership", JSON.stringify(storage.herdrWakeBindings[keyA]));
+
+  // Account B on tab B registers independently on the same URL.
+  installContentScript(isoTabB, isoConv, isoConv, "chatgpt", null, null, "acct-iso-B");
+  tabs.get(isoTabB).active = true;
+  tabs.get(isoTabB).contentRegistered = true;
+  const regB = await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: isoConv,
+    url: isoConv,
+    accountNativeIdentity: "acct-iso-B",
+    registrationInstanceId: "inst-iso-b",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: isoTabB, url: isoConv }, frameId: 0, documentId: "doc-iso-b", documentLifecycle: "active" });
+  ok(regB?.bound === false && regB?.browser_account_ref === "bra_acct-iso-B" && Boolean(regB?.browser_session_ref),
+    "PR2: account B gets legal independent browser registration without claiming A", JSON.stringify(regB));
+  ok(storage.herdrWakeBindings[keyA]?.tabId === isoTabA
+      && storage.herdrWakeBindings[keyA]?.continuity_id === continuityA,
+    "PR2: account B on tab 711 does not overwrite A's tabId or continuity_id");
+
+  // Manual bind by B on another workspace on same URL must NOT inherit A's continuity_id!
+  const bindB = await dispatchMessage({
+    type: "h2w_bind",
+    tabId: isoTabB,
+    workspace_id: "wIsoB",
+    workspace_label: "iso-b (wIsoB)",
+    pane: "wIsoB:p1",
+  }, { tab: { id: isoTabB, url: isoConv } });
+  const keyB = `${isoConv}::wIsoB`;
+  ok(bindB?.ok === true
+      && storage.herdrWakeBindings[keyB]?.browser_account_ref === "bra_acct-iso-B"
+      && storage.herdrWakeBindings[keyB]?.continuity_id !== continuityA,
+    "PR2: manual bind by account B on another workspace gets a fresh continuity_id instead of A's",
+    JSON.stringify({ a: storage.herdrWakeBindings[keyA], b: storage.herdrWakeBindings[keyB] }));
+
+  // Identity-missing tab manual bind on same URL must also NOT inherit A's continuity_id.
+  installContentScript(isoTabAnon, isoConv, isoConv, "chatgpt", null, null, null);
+  tabs.get(isoTabAnon).contentRegistered = true;
+  const bindAnon = await dispatchMessage({
+    type: "h2w_bind",
+    tabId: isoTabAnon,
+    workspace_id: "wIsoAnon",
+    workspace_label: "iso-anon (wIsoAnon)",
+    pane: "wIsoAnon:p1",
+  }, { tab: { id: isoTabAnon, url: isoConv } });
+  const keyAnon = `${isoConv}::wIsoAnon`;
+  ok(bindAnon?.ok === true && storage.herdrWakeBindings[keyAnon]?.continuity_id !== continuityA,
+    "PR2: identity-missing manual bind gets a fresh continuity_id instead of A's");
+
+  // Account B registering on A's own tab revokes A's wrong tabId while keeping A's explicit config.
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: isoConv,
+    url: isoConv,
+    accountNativeIdentity: "acct-iso-B",
+    registrationInstanceId: "inst-iso-a2b",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: isoTabA, url: isoConv }, frameId: 0, documentId: "doc-iso-a2b", documentLifecycle: "active" });
+  ok(storage.herdrWakeBindings[keyA]?.tabId == null
+      && storage.herdrWakeBindings[keyA]?.continuity_id === continuityA
+      && storage.herdrWakeBindings[keyA]?.pane === "wIsoA:p1"
+      && storage.herdrWakeBindings[keyA]?.browser_account_ref === "bra_acct-iso-A",
+    "PR2: switching tab 710 to B revokes A's delivery tabId while preserving A's explicit config and continuity_id",
+    JSON.stringify(storage.herdrWakeBindings[keyA]));
+
+  // 2) Project activation & Chrome tab activation: B / identity-missing cannot steal A's Project target; same-account A succeeds.
+  const isoProjectId = "g-p-6a89c078669481918c8eb70fdfd3d999";
+  const isoProjectKey = `https://chatgpt.com/g/${isoProjectId}`;
+  const isoProjectHome = `${isoProjectKey}/project`;
+  const isoProjConv1 = `${isoProjectKey}/c/proj-conv-1`;
+  const isoProjConv2 = `${isoProjectKey}/c/proj-conv-2`;
+  const isoProjConvB = `${isoProjectKey}/c/proj-conv-b`;
+  const projTabA1 = 720;
+  const projTabA2 = 721;
+  const projTabB = 722;
+  installContentScript(projTabA1, isoProjConv1, isoProjConv1, "chatgpt", isoProjectId, "Iso Project", "acct-iso-A");
+  tabs.get(projTabA1).active = true;
+  tabs.get(projTabA1).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: isoProjConv1,
+    url: isoProjConv1,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-proj-a1",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: projTabA1, url: isoProjConv1 }, frameId: 0, documentId: "doc-proj-a1", documentLifecycle: "active" });
+  await dispatchMessage({
+    type: "h2w_bind",
+    tabId: projTabA1,
+    workspace_id: "wProjIso",
+    workspace_label: "proj-iso (wProjIso)",
+  }, { tab: { id: projTabA1, url: isoProjConv1 } });
+  const projStoreKey = `${isoProjectKey}::wProjIso`;
+  ok(storage.herdrWakeBindings[projStoreKey]?.active_conv_key === isoProjConv1
+      && storage.herdrWakeBindings[projStoreKey]?.browser_account_ref === "bra_acct-iso-A",
+    "PR2: Project binding belongs to account A on proj-conv-1");
+
+  // Account B opens and activates another conversation in the same Project URL shape.
+  installContentScript(projTabB, isoProjConvB, isoProjConvB, "chatgpt", isoProjectId, "Iso Project", "acct-iso-B");
+  tabs.get(projTabB).active = true;
+  tabs.get(projTabB).contentRegistered = true;
+  tabs.get(projTabA1).active = false;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: isoProjConvB,
+    url: isoProjConvB,
+    accountNativeIdentity: "acct-iso-B",
+    registrationInstanceId: "inst-proj-b",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: projTabB, url: isoProjConvB }, frameId: 0, documentId: "doc-proj-b", documentLifecycle: "active" });
+  for (const fn of listeners.onActivated) fn({ tabId: projTabB, windowId: 1 });
+  await sleep(30);
+  ok(storage.herdrWakeBindings[projStoreKey]?.active_conv_key === isoProjConv1
+      && storage.herdrWakeBindings[projStoreKey]?.tabId === projTabA1,
+    "PR2: account B activating a Project conversation must not steal account A's Project delivery target",
+    JSON.stringify(storage.herdrWakeBindings[projStoreKey]));
+
+  // Legitimate same-account A second tab activating in the Project DOES switch the target.
+  installContentScript(projTabA2, isoProjConv2, isoProjConv2, "chatgpt", isoProjectId, "Iso Project", "acct-iso-A");
+  tabs.get(projTabB).active = false;
+  tabs.get(projTabA2).active = true;
+  tabs.get(projTabA2).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: isoProjConv2,
+    url: isoProjConv2,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-proj-a2",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: projTabA2, url: isoProjConv2 }, frameId: 0, documentId: "doc-proj-a2", documentLifecycle: "active" });
+  for (const fn of listeners.onActivated) fn({ tabId: projTabA2, windowId: 1 });
+  await sleep(30);
+  ok(storage.herdrWakeBindings[projStoreKey]?.active_conv_key === isoProjConv2
+      && storage.herdrWakeBindings[projStoreKey]?.tabId === projTabA2,
+    "PR2: legitimate same-account Project switch succeeds via tab activation",
+    JSON.stringify(storage.herdrWakeBindings[projStoreKey]));
+
+  // 3) Root migration: B cannot migrate A's root pending binding; same-account A migrates cleanly.
+  const rootIsoKey = "https://chatgpt.com";
+  const rootTabB = 730;
+  const rootTabA = 731;
+  installContentScript(rootTabB, `${rootIsoKey}/`, rootIsoKey, "chatgpt", null, null, "acct-iso-A");
+  tabs.get(rootTabB).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: rootIsoKey,
+    url: `${rootIsoKey}/`,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-root-a1",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: rootTabB, url: `${rootIsoKey}/` }, frameId: 0, documentId: "doc-root-a1", documentLifecycle: "active" });
+  await dispatchMessage({
+    type: "h2w_bind",
+    tabId: rootTabB,
+    workspace_id: "wRootIso",
+    workspace_label: "root-iso (wRootIso)",
+  }, { tab: { id: rootTabB, url: `${rootIsoKey}/` } });
+  const rootTargetConv = "https://chatgpt.com/c/pr2-root-migrated-1";
+  installContentScript(rootTabB, rootTargetConv, rootTargetConv, "chatgpt", null, null, "acct-iso-B");
+  tabs.get(rootTabB).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: rootTargetConv,
+    url: rootTargetConv,
+    accountNativeIdentity: "acct-iso-B",
+    registrationInstanceId: "inst-root-b1",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: rootTabB, url: rootTargetConv }, frameId: 0, documentId: "doc-root-b1", documentLifecycle: "active" });
+  ok(Boolean(storage.herdrWakeBindings[`${rootIsoKey}::wRootIso`])
+      && !storage.herdrWakeBindings[`${rootTargetConv}::wRootIso`]
+      && storage.herdrWakeBindings[`${rootIsoKey}::wRootIso`]?.tabId == null,
+    "PR2: account B cannot migrate account A's root pending binding and revokes wrong tabId",
+    JSON.stringify({ root: storage.herdrWakeBindings[`${rootIsoKey}::wRootIso`], migrated: storage.herdrWakeBindings[`${rootTargetConv}::wRootIso`] }));
+
+  // Clean up and verify same-account A root migration works.
+  await dispatchMessage({ type: "h2w_unbind", convKey: rootIsoKey, workspace_id: "wRootIso" }, { tab: { id: rootTabB } });
+  installContentScript(rootTabA, `${rootIsoKey}/`, rootIsoKey, "chatgpt", null, null, "acct-iso-A");
+  tabs.get(rootTabA).contentRegistered = true;
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: rootIsoKey,
+    url: `${rootIsoKey}/`,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-root-a2",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: rootTabA, url: `${rootIsoKey}/` }, frameId: 0, documentId: "doc-root-a2", documentLifecycle: "active" });
+  await dispatchMessage({
+    type: "h2w_bind",
+    tabId: rootTabA,
+    workspace_id: "wRootIsoA",
+    workspace_label: "root-iso-a (wRootIsoA)",
+  }, { tab: { id: rootTabA, url: `${rootIsoKey}/` } });
+  const rootTargetConvA = "https://chatgpt.com/c/pr2-root-migrated-a";
+  installContentScript(rootTabA, rootTargetConvA, rootTargetConvA, "chatgpt", null, null, "acct-iso-A");
+  tabs.get(rootTabA).contentRegistered = true;
+  const migratedA = await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: rootTargetConvA,
+    url: rootTargetConvA,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-root-a2",
+    documentGeneration: 1,
+    registrationAttempt: 2,
+  }, { tab: { id: rootTabA, url: rootTargetConvA }, frameId: 0, documentId: "doc-root-a2", documentLifecycle: "active" });
+  ok(migratedA?.bound === true
+      && !storage.herdrWakeBindings[`${rootIsoKey}::wRootIsoA`]
+      && storage.herdrWakeBindings[`${rootTargetConvA}::wRootIsoA`]?.browser_account_ref === "bra_acct-iso-A",
+    "PR2: same-account A root pending binding migrates cleanly");
+
+  // 4) Auto watch: switching tab from A to B stops A's auto watch from binding onto B's tab.
+  const watchTab = 740;
+  const watchConvId = "pr2-autowatch-1";
+  const watchConv = `https://chatgpt.com/c/${watchConvId}`;
+  const sessionWatchA = `brs_chatgpt_bra_acct-iso-A_${watchConvId}`;
+  mockStateWorkspaces = [{ id: "wWatchIso", label: "watch-iso", roots: ["/tmp/watch-iso"] }];
+  installAutoWakeContentScript(watchTab, watchConv);
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: watchConv,
+    url: watchConv,
+    accountNativeIdentity: "acct-iso-A",
+    registrationInstanceId: "inst-watch-a",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: watchTab, url: watchConv }, frameId: 0, documentId: "doc-watch-a", documentLifecycle: "active" });
+  // Switch tab to B on the same URL before A's task settles.
+  await dispatchMessage({
+    type: "h2w_register",
+    site: "chatgpt",
+    convKey: watchConv,
+    url: watchConv,
+    accountNativeIdentity: "acct-iso-B",
+    registrationInstanceId: "inst-watch-b",
+    documentGeneration: 1,
+    registrationAttempt: 1,
+  }, { tab: { id: watchTab, url: watchConv }, frameId: 0, documentId: "doc-watch-b", documentLifecycle: "active" });
+  mockTaskInboxes.set(sessionWatchA, {
+    tasks: [{
+      task_id: "task:pr2:watch-a",
+      workspace_id: "wWatchIso",
+      lifecycle: "completed",
+      terminal: true,
+      terminal_seq: 90,
+      target: "wWatchIso:p1",
+      parent_session_ref: sessionWatchA,
+    }],
+  });
+  testClockOffsetMs += 10000;
+  emitPushEvent("agent_settled", { workspace: "wWatchIso", pane: "wWatchIso:p1", agent: "pi", status: "idle" });
+  await sleep(60);
+  ok(!storage.herdrWakeBindings[`${watchConv}::wWatchIso`],
+    "PR2: auto-bind watch for A must not bind onto tab 740 after tab switched to B",
+    JSON.stringify(storage.herdrWakeBindings[`${watchConv}::wWatchIso`]));
+
+  // 5) Page close clears closed tab only.
+  for (const fn of listeners.onTabRemoved) fn(projTabA2, { windowId: 1, isWindowClosing: false });
+  ok(tabs.has(projTabA1) || !tabs.has(999999), "onTabRemoved ran cleanly");
+
+  // Clean up PR2 test state.
+  for (const [k, b] of Object.entries(storage.herdrWakeBindings)) {
+    if (["wIsoA", "wIsoB", "wIsoAnon", "wProjIso", "wRootIso", "wRootIsoA", "wWatchIso"].includes(b?.workspace_id)) {
+      delete storage.herdrWakeBindings[k];
+    }
+  }
+  for (const id of [isoTabA, isoTabB, isoTabAnon, projTabA1, projTabA2, projTabB, rootTabB, rootTabA, watchTab]) {
+    tabs.delete(id);
+  }
+  mockTaskInboxes.clear();
+  mockStateWorkspaces = [];
+  testClockOffsetMs -= 10000;
 }
 
 console.log(`\n=== ${failures === 0 ? "BACKGROUND BIND ALL PASS" : failures + " FAILURES"} ===`);

@@ -4198,6 +4198,23 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   const registrationInFlight = new Map();
+  const registrationInstanceId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    ? crypto.randomUUID()
+    : `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  let registrationDocumentGeneration = 1;
+  let registeredAccountNativeIdentity = null;
+  let registeredAttempt = 0;
+  let lastCommittedConvKey = null;
+
+  function invalidateLocalRegistration({ clearConvKey = true } = {}) {
+    if (clearConvKey) registeredConvKey = null;
+    registeredBrowserSessionRef = null;
+    registeredBrowserGeneration = null;
+    registeredHerdrAppKeyword = null;
+    registeredConversationBound = false;
+    registeredAccountNativeIdentity = null;
+    registeredAttempt = 0;
+  }
   // Privacy-preserving registration diagnostics: finite states only, never IDs.
   let lastBrowserRegistrationStatus = "not_observed";
   let lastBrowserIdentityRelation = "not_observed";
@@ -4285,8 +4302,32 @@ function normalizeHerdrMentionAlias(value) {
   // tab, so the content script asks the background to drop it explicitly (the
   // same clear h2w_register performs when no authenticated identity is present).
   // Fire-and-forget: a refused registration never blocks on this.
-  function clearBrowserRegistrationScope() {
-    void sendBg({ type: "h2w_clear_scope" });
+  function clearBrowserRegistrationScope(attempt = browserRegistrationAttempt, { staleOnly = false } = {}) {
+    void sendBg({
+      type: "h2w_clear_scope",
+      registrationInstanceId,
+      documentGeneration: registrationDocumentGeneration,
+      registrationAttempt: attempt,
+      ...(staleOnly ? { staleOnly: true } : {}),
+    });
+  }
+
+  function resetRegistrationOnAccountSwitch(accountNativeIdentity) {
+    const priorAttempt = registeredAttempt;
+    const accountChanged = Boolean(
+      registeredAccountNativeIdentity && accountNativeIdentity !== registeredAccountNativeIdentity,
+    );
+    const identityLost = Boolean(
+      !accountNativeIdentity && (registeredBrowserSessionRef || registeredBrowserGeneration),
+    );
+    if (!accountChanged && !identityLost) return;
+    invalidateLocalRegistration({ clearConvKey: true });
+    if (!(ADAPTER.name === "chatgpt" && !accountNativeIdentity)) {
+      // Immediately revoke the prior account's cached scope without waiting
+      // for the pre-publish fence; stamp the prior attempt so a newer
+      // in-flight registration on the same tab cannot be cleared out of order.
+      clearBrowserRegistrationScope(priorAttempt || Math.max(0, browserRegistrationAttempt - 1));
+    }
   }
 
   async function runConversationRegistration(reason, convKey, registrationAttempt) {
@@ -4314,11 +4355,13 @@ function normalizeHerdrMentionAlias(value) {
     lastBrowserContactProof = accountObservation?.emailProof || "not_observed";
     lastBrowserBearerRelation = accountObservation?.bearerRelation || "not_observed";
     lastBrowserIdentityShape = accountObservation?.idShape || lastBrowserIdentityShape;
+    resetRegistrationOnAccountSwitch(accountNativeIdentity);
     // Never attempt to associate a ChatGPT route when no authenticated
     // identity is available. A fresh tab can have conflicting login endpoints
     // during an account switch; report only a bounded diagnostic state.
     if (ADAPTER.name === "chatgpt" && !accountNativeIdentity) {
-      clearBrowserRegistrationScope();
+      invalidateLocalRegistration({ clearConvKey: true });
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     let chatGptProjectRoute = false;
@@ -4336,13 +4379,8 @@ function normalizeHerdrMentionAlias(value) {
         ? currentChatGptProjectFromCatalog(browserProjects)
         : adapterProject);
     if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
-      if (registeredConvKey === convKey) {
-        if (ADAPTER.getConversationKey() !== convKey) {
-          registeredBrowserSessionRef = null;
-          registeredBrowserGeneration = null;
-          registeredHerdrAppKeyword = null;
-          registeredConversationBound = false;
-        }
+      if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
+        invalidateLocalRegistration({ clearConvKey: false });
       }
       return null;
     }
@@ -4353,8 +4391,8 @@ function normalizeHerdrMentionAlias(value) {
       // A tab that already materialized a session and then moved (SPA) to a
       // different conversation must not carry that create reservation onto the
       // new conversation (live: G1's tab on E1 never rebound to E1).
-      if (browserSessionReservationRef && registeredBrowserSessionRef
-          && registeredConvKey !== null && registeredConvKey !== convKey) {
+      if (browserSessionReservationRef && (registeredBrowserSessionRef || lastCommittedConvKey)
+          && lastCommittedConvKey !== null && lastCommittedConvKey !== convKey) {
         sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY);
         browserSessionReservationRef = null;
       }
@@ -4385,6 +4423,7 @@ function normalizeHerdrMentionAlias(value) {
           registeredBrowserGeneration = null;
           registeredHerdrAppKeyword = null;
           registeredConversationBound = false;
+          if (typeof registeredAccountNativeIdentity !== "undefined") registeredAccountNativeIdentity = null;
         }
         clearBrowserRegistrationScope();
         return null;
@@ -4412,21 +4451,20 @@ function normalizeHerdrMentionAlias(value) {
     if (registrationAttempt !== browserRegistrationAttempt
         || ADAPTER.getConversationKey() !== convKey) {
       if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
-        registeredBrowserSessionRef = null;
-        registeredBrowserGeneration = null;
-        registeredHerdrAppKeyword = null;
-        registeredConversationBound = false;
+        invalidateLocalRegistration({ clearConvKey: false });
       }
       return null;
     }
     if (currentAccount.nativeIdentity !== accountNativeIdentity) {
       lastBrowserRegistrationStatus = "account_changed";
-      clearBrowserRegistrationScope();
+      invalidateLocalRegistration({ clearConvKey: true });
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     if ((currentProject?.id || null) !== (browserCurrentProject?.id || null)) {
       lastBrowserRegistrationStatus = "project_changed";
-      clearBrowserRegistrationScope();
+      invalidateLocalRegistration({ clearConvKey: true });
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     const response = await sendBg({
@@ -4441,25 +4479,27 @@ function normalizeHerdrMentionAlias(value) {
       browserCurrentProjectId: browserCurrentProject?.id || null,
       browserCurrentProjectName: browserCurrentProject?.name || null,
       browserSessionReservationRef,
+      registrationInstanceId,
+      documentGeneration: registrationDocumentGeneration,
+      registrationAttempt,
     });
+    if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey
+        || response?.stale === true) {
+      if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
+        invalidateLocalRegistration({ clearConvKey: true });
+      }
+      return null;
+    }
     lastBrowserRegistrationStatus = response === null ? "background_unavailable"
       : Number.isSafeInteger(response?.browser_generation) && response.browser_generation > 0
         && typeof response?.browser_account_ref === "string" && response.browser_account_ref
         ? "registry_observed" : "registry_unobserved";
     if (response !== null) {
-      if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
-        if (registeredConvKey === convKey) {
-          if (ADAPTER.getConversationKey() !== convKey) {
-            registeredBrowserSessionRef = null;
-            registeredBrowserGeneration = null;
-            registeredHerdrAppKeyword = null;
-            registeredConversationBound = false;
-          }
-        }
-        return null;
-      }
-      const changed = registeredConvKey !== null && registeredConvKey !== convKey;
+      const changed = lastCommittedConvKey !== null && lastCommittedConvKey !== convKey;
       registeredConvKey = convKey;
+      lastCommittedConvKey = convKey;
+      registeredAccountNativeIdentity = accountNativeIdentity || null;
+      registeredAttempt = registrationAttempt;
       registeredBrowserSessionRef = typeof response?.browser_session_ref === "string"
         && response.browser_session_ref
         ? response.browser_session_ref
@@ -4524,11 +4564,9 @@ function normalizeHerdrMentionAlias(value) {
     if (!convKey) return null;
     if (registeredConvKey !== null && registeredConvKey !== convKey) {
       // Never let a route change advertise the previous conversation's stable
-      // Browser Registry target while the new route is still registering.
-      registeredBrowserSessionRef = null;
-      registeredBrowserGeneration = null;
-      registeredHerdrAppKeyword = null;
-      registeredConversationBound = false;
+      // Browser Registry target while the new route is still registering, and
+      // clear registeredConvKey so a rapid B->A->B bounce re-registers B.
+      invalidateLocalRegistration({ clearConvKey: true });
     }
     // One registration in flight per conversation key: later callers for the
     // same conversation share it instead of cancelling it, so repeated
@@ -4544,9 +4582,11 @@ function normalizeHerdrMentionAlias(value) {
           // the route moved on while the current run was in flight, skip
           // the refresh instead of registering a redundant new key.
           inFlight.refreshQueued = true;
-          const chainedRefresh = () => (ADAPTER.getConversationKey() === convKey
-            ? registerCurrentConversation(reason)
-            : null);
+          const chainedRefresh = () => (
+            ADAPTER.getConversationKey() === convKey && inFlight.attempt === browserRegistrationAttempt
+              ? registerCurrentConversation(reason)
+              : null
+          );
           inFlight.refreshChain = inFlight.promise.then(chainedRefresh, chainedRefresh);
         }
         return inFlight.refreshChain;
@@ -4615,6 +4655,28 @@ function normalizeHerdrMentionAlias(value) {
     try {
       window.addEventListener("popstate", () => { void registerCurrentConversation("popstate"); });
       window.addEventListener("hashchange", () => { void registerCurrentConversation("hashchange"); });
+      window.addEventListener("pageshow", (event) => {
+        if (!event?.persisted) return;
+        if (typeof registrationDocumentGeneration === "number") registrationDocumentGeneration += 1;
+        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
+        try {
+          if (typeof chrome !== "undefined" && chrome?.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({
+              type: "h2w_hello",
+              version: typeof H2W_CONTENT_VERSION === "string" ? H2W_CONTENT_VERSION : "",
+              registrationInstanceId: typeof registrationInstanceId === "string" ? registrationInstanceId : undefined,
+              documentGeneration: typeof registrationDocumentGeneration === "number" ? registrationDocumentGeneration : undefined,
+              restoredFromBfcache: true,
+            });
+          }
+        } catch (_) {}
+        void registerCurrentConversation("pageshow-bfcache");
+      });
+      window.addEventListener("pagehide", () => {
+        if (typeof browserRegistrationAttempt === "number") browserRegistrationAttempt += 1;
+        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
+        if (typeof clearBrowserRegistrationScope === "function") clearBrowserRegistrationScope(browserRegistrationAttempt);
+      });
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) return;
         void registerCurrentConversation("visible");
@@ -6519,7 +6581,14 @@ function normalizeHerdrMentionAlias(value) {
 
   (async () => {
     if (!runtimeAlive()) return;
-    try { chrome.runtime.sendMessage({ type: "h2w_hello", version: H2W_CONTENT_VERSION }); } catch (e) {}
+    try {
+      chrome.runtime.sendMessage({
+        type: "h2w_hello",
+        version: H2W_CONTENT_VERSION,
+        registrationInstanceId,
+        documentGeneration: registrationDocumentGeneration,
+      });
+    } catch (e) {}
     await refreshAutomationState();
     await registerCurrentConversation("startup");
     await reconcileConversationHealthAfterLoad();

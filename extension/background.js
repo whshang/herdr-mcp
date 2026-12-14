@@ -925,6 +925,17 @@ function reclaimClosedTabState(tabId, now = Date.now()) {
   reloadedTabs.delete(tabId);
   tabRecoveryAttemptAt.delete(tabId);
   browserTabScopes.delete(tabId);
+  if (typeof browserSessionTargets !== "undefined") {
+    for (const [sessionRef, target] of browserSessionTargets) {
+      if (target?.tabId === tabId) browserSessionTargets.delete(sessionRef);
+    }
+  }
+  if (typeof invalidateClosedTabRegistrationState === "function") {
+    invalidateClosedTabRegistrationState(tabId);
+  }
+  if (typeof forgetAutoBindWatchesForTab === "function") {
+    forgetAutoBindWatchesForTab(tabId);
+  }
   // Keyed by conversation; the durable page-health record carries the cooldown,
   // so only reservations still inside the cooldown window are worth keeping.
   for (const [key, at] of pageHealthForceReloadAt) {
@@ -1770,11 +1781,23 @@ async function migrateZaiRootConversationState(bindings, targetConvKey, targetUr
   ));
   if (!rootBindings.length) return { migrated: false, bindings };
 
+  const observedAccountRef = browserTabScopes.get(tabId)?.accountRef || null;
   const now = Date.now();
+  let migratedAny = false;
+  let revokedAny = false;
   for (const entry of rootBindings) {
     const ws = entry.workspace_id || normalizeWorkspaceId(entry);
     if (!ws) continue;
     const oldKey = entry.storeKey || bindingStoreKey(rootKey, ws);
+    if (!evaluateBindingAccountOwnership(entry, observedAccountRef).allowed) {
+      if (bindings[oldKey] && Number(bindings[oldKey].tabId || 0) === Number(tabId)) {
+        bindings[oldKey].tabId = null;
+        bindings[oldKey].tabUrl = null;
+        bindings[oldKey].execution_state = null;
+        revokedAny = true;
+      }
+      continue;
+    }
     const next = {
       ...entry,
       convKey: target.convKey,
@@ -1790,6 +1813,12 @@ async function migrateZaiRootConversationState(bindings, targetConvKey, targetUr
     delete bindings[oldKey];
     clearProgressTimer(oldKey);
     if (automationEnabledForBinding(next)) armProgressTimer(nextKey, next);
+    migratedAny = true;
+  }
+
+  if (!migratedAny) {
+    if (revokedAny) await chrome.storage.local.set({ herdrWakeBindings: bindings });
+    return { migrated: false, bindings };
   }
 
   if (CONVERSATION_AUTOMATION[rootKey] === true
@@ -1815,15 +1844,32 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
   ));
   if (!rootBindings.length) return { migrated: false, bindings };
 
+  const observedAccountRef = browserTabScopes.get(tabId)?.accountRef || null;
   const targetBindingKey = bindingKeyForConversationInfo(target, targetConvKey);
   const now = Date.now();
+  let migratedAny = false;
+  let revokedAny = false;
   for (const entry of rootBindings) {
     const ws = entry.workspace_id || normalizeWorkspaceId(entry);
     if (!ws) continue;
     const oldKey = entry.storeKey || bindingStoreKey(rootKey, ws);
+    if (!evaluateBindingAccountOwnership(entry, observedAccountRef).allowed) {
+      if (bindings[oldKey] && Number(bindings[oldKey].tabId || 0) === Number(tabId)) {
+        bindings[oldKey].tabId = null;
+        bindings[oldKey].tabUrl = null;
+        bindings[oldKey].execution_state = null;
+        revokedAny = true;
+      }
+      continue;
+    }
     const nextKey = bindingStoreKey(targetBindingKey, ws);
     const existing = bindings[nextKey];
     if (existing) {
+      const existingCompat = evaluateBindingAccountOwnership(existing, observedAccountRef).allowed
+        && (!bindingOwningAccountRef(entry)
+          || !bindingOwningAccountRef(existing)
+          || bindingOwningAccountRef(entry) === bindingOwningAccountRef(existing));
+      if (!existingCompat) continue;
       if (target.project_id && target.conversation_id && !existing.active_conv_key) {
         existing.active_conv_key = target.convKey;
         existing.tabId = tabId;
@@ -1832,6 +1878,7 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
       }
       delete bindings[oldKey];
       clearProgressTimer(oldKey);
+      migratedAny = true;
       continue;
     }
     const projectScoped = Boolean(target.project_id);
@@ -1842,6 +1889,7 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
       binding_scope: projectScoped ? "project" : "conversation",
       project_id: target.project_id || null,
       project_key: target.project_key || null,
+      browser_account_ref: entry.browser_account_ref || observedAccountRef || null,
       active_conv_key: projectScoped && target.conversation_id ? target.convKey : null,
       tabId: projectScoped && !target.conversation_id ? null : tabId,
       tabUrl: projectScoped && !target.conversation_id ? null : (targetUrl || target.url),
@@ -1853,46 +1901,101 @@ async function migrateChatGptRootBindingState(bindings, targetConvKey, targetUrl
     delete bindings[oldKey];
     clearProgressTimer(oldKey);
     if (automationEnabledForBinding(next) && bindingDeliveryConvKey(next)) armProgressTimer(nextKey, next);
+    migratedAny = true;
   }
 
-  await chrome.storage.local.set({ herdrWakeBindings: bindings });
-  callLog(`migrated ChatGPT root binding to ${targetBindingKey}`);
-  return { migrated: true, bindings };
+  if (migratedAny || revokedAny) {
+    await chrome.storage.local.set({ herdrWakeBindings: bindings });
+  }
+  if (migratedAny) callLog(`migrated ChatGPT root binding to ${targetBindingKey}`);
+  return { migrated: migratedAny, bindings };
 }
 
-async function adoptProjectConversationTarget(bindings, session, info, tabId, tabUrl, force = false) {
+async function adoptProjectConversationTarget(
+  bindings,
+  session,
+  info,
+  tabId,
+  tabUrl,
+  force = false,
+  accountRef = undefined,
+  registrationClaim = null,
+) {
   if (!info?.project_id || !info?.conversation_id || !tabId) return false;
+  const effectiveAccountRef = accountRef !== undefined
+    ? (String(accountRef || "").trim() || null)
+    : (browserTabScopes.get(tabId)?.accountRef || null);
+  const epochBefore = registrationClaim ? null : currentTabRegistrationEpoch(tabId);
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch (_) {}
+  if (registrationClaim) {
+    if (!isTabRegistrationClaimCurrent(registrationClaim)) return false;
+  } else if (!isTabRegistrationEpochCurrent(tabId, epochBefore)) {
+    return false;
+  }
+
   let changed = false;
-  const now = Date.now();
+  const eligible = [];
   for (const entry of session || []) {
     if (!isProjectScopedBinding(entry)) continue;
     const storeKey = entry.storeKey || bindingStoreKey(entry.convKey, entry.workspace_id || normalizeWorkspaceId(entry));
     const current = bindings[storeKey];
     if (!current) continue;
+    if (!evaluateBindingAccountOwnership(current, effectiveAccountRef).allowed) {
+      if (Number(current.tabId || 0) === Number(tabId)) {
+        current.tabId = null;
+        current.tabUrl = null;
+        current.execution_state = null;
+        current.active_conv_key = null;
+        if (typeof clearProgressTimer === "function" && typeof bindingDeliveryConvKey === "function"
+            && !bindingDeliveryConvKey(current)) {
+          clearProgressTimer(storeKey);
+        }
+        changed = true;
+      }
+      continue;
+    }
     const shouldAdopt = force
       || tab?.active === true
       || !current.active_conv_key
       || Number(current.tabId || 0) === Number(tabId);
-    if (!shouldAdopt) continue;
+    if (shouldAdopt) eligible.push(current);
+  }
+
+  const executionState = eligible.length ? await protectBoundTab(tabId) : null;
+  if (registrationClaim) {
+    if (!isTabRegistrationClaimCurrent(registrationClaim)) return false;
+  } else if (!isTabRegistrationEpochCurrent(tabId, epochBefore)) {
+    return false;
+  }
+  if (accountRef === undefined && (browserTabScopes.get(tabId)?.accountRef || null) !== effectiveAccountRef) {
+    return false;
+  }
+
+  const now = Date.now();
+  for (const current of eligible) {
+    if (!evaluateBindingAccountOwnership(current, effectiveAccountRef).allowed) continue;
     current.active_conv_key = info.convKey;
     current.tabId = tabId;
     current.tabUrl = tabUrl || info.url || null;
     current.last_seen_at = now;
-    current.execution_state = await protectBoundTab(tabId);
+    current.execution_state = executionState;
     changed = true;
   }
   if (changed) await saveBindings(bindings);
   return changed;
 }
 
+let latestActivatedProjectSeq = 0;
 try {
   chrome.tabs.onActivated?.addListener(({ tabId }) => {
+    const activationSeq = ++latestActivatedProjectSeq;
     void (async () => {
       const info = await conversationInfoForTab(tabId);
+      if (activationSeq !== latestActivatedProjectSeq) return;
       if (!info?.project_id || !info?.conversation_id) return;
       const bindings = await loadBindings();
+      if (activationSeq !== latestActivatedProjectSeq) return;
       const session = bindingsForConv(bindings, info.convKey);
       if (!session.some((b) => isProjectScopedBinding(b))) return;
       await adoptProjectConversationTarget(bindings, session, info, tabId, info.url || null, true);
@@ -2465,6 +2568,346 @@ function browserProviderCapabilities(provider) {
   };
 }
 
+// ---- WebChat registration ownership and document generation (begin) ----
+const tabRegistrationStates = new Map();
+let nextTabRegistrationEpoch = 0;
+
+function bindingOwningAccountRef(binding) {
+  const ref = typeof binding?.browser_account_ref === "string" ? binding.browser_account_ref.trim() : "";
+  return ref || null;
+}
+
+function evaluateBindingAccountOwnership(binding, incomingAccountRef) {
+  const ownerRef = bindingOwningAccountRef(binding);
+  const actorRef = typeof incomingAccountRef === "string" && incomingAccountRef.trim()
+    ? incomingAccountRef.trim()
+    : null;
+  if (!ownerRef) {
+    return { allowed: true, conflict: false, reason: null, ownerRef: null, actorRef };
+  }
+  if (!actorRef) {
+    return { allowed: false, conflict: true, reason: "identity_missing", ownerRef, actorRef: null };
+  }
+  if (actorRef !== ownerRef) {
+    return { allowed: false, conflict: true, reason: "account_mismatch", ownerRef, actorRef };
+  }
+  return { allowed: true, conflict: false, reason: null, ownerRef, actorRef };
+}
+
+function clearTabBrowserTargets(
+  tabId,
+  {
+    keepSessionRef = null,
+    onlyMismatchedAccountRef = null,
+    onlyMismatchedConversationId = null,
+  } = {},
+) {
+  if (!Number.isInteger(tabId) || typeof browserSessionTargets === "undefined") return;
+  for (const [sessionRef, target] of browserSessionTargets) {
+    if (!target || target.tabId !== tabId) continue;
+    if (keepSessionRef !== null && sessionRef === keepSessionRef) continue;
+    if (onlyMismatchedAccountRef !== null || onlyMismatchedConversationId !== null) {
+      const accountMismatch = onlyMismatchedAccountRef !== null && target.accountRef !== onlyMismatchedAccountRef;
+      const conversationMismatch = onlyMismatchedConversationId !== null
+        && target.conversationId !== onlyMismatchedConversationId;
+      if (!accountMismatch && !conversationMismatch) continue;
+    }
+    browserSessionTargets.delete(sessionRef);
+  }
+}
+
+function clearTabRegistrationScopeAndTargets(tabId) {
+  if (!Number.isInteger(tabId)) return;
+  if (typeof browserTabScopes !== "undefined") browserTabScopes.delete(tabId);
+  clearTabBrowserTargets(tabId);
+  if (typeof forgetAutoBindWatchesForTab === "function") {
+    forgetAutoBindWatchesForTab(tabId);
+  }
+}
+
+function revokeBindingDeliveryEligibilityForTab(bindings, tabId, observedAccountRef = null) {
+  if (!Number.isInteger(tabId) || !bindings || typeof bindings !== "object") return false;
+  let changed = false;
+  for (const [storeKey, b] of Object.entries(bindings)) {
+    if (!b || Number(b.tabId || 0) !== Number(tabId)) continue;
+    const ownership = evaluateBindingAccountOwnership(b, observedAccountRef);
+    if (!ownership.conflict) continue;
+    b.tabId = null;
+    b.tabUrl = null;
+    b.execution_state = null;
+    if (typeof isProjectScopedBinding === "function" && isProjectScopedBinding(b)) {
+      b.active_conv_key = null;
+    }
+    if (typeof clearProgressTimer === "function"
+        && typeof bindingDeliveryConvKey === "function"
+        && !bindingDeliveryConvKey(b)) {
+      clearProgressTimer(storeKey);
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+function extractSenderRegistrationMeta(msg, sender) {
+  const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+  const frameId = sender?.frameId !== undefined ? sender.frameId : undefined;
+  const documentLifecycle = typeof sender?.documentLifecycle === "string" && sender.documentLifecycle.trim()
+    ? sender.documentLifecycle.trim().toLowerCase()
+    : null;
+  const documentId = typeof sender?.documentId === "string" && sender.documentId.trim()
+    ? sender.documentId.trim()
+    : null;
+  const instanceId = typeof msg?.registrationInstanceId === "string" && msg.registrationInstanceId.trim()
+    ? msg.registrationInstanceId.trim()
+    : null;
+  const rawDocGen = Number(msg?.documentGeneration);
+  const docGen = Number.isSafeInteger(rawDocGen) && rawDocGen > 0 ? rawDocGen : null;
+  const rawAttempt = Number(msg?.registrationAttempt);
+  const attempt = Number.isSafeInteger(rawAttempt) && rawAttempt >= 0 ? rawAttempt : null;
+  const restoredFromBfcache = msg?.restoredFromBfcache === true;
+  return {
+    tabId,
+    frameId,
+    documentLifecycle,
+    documentId,
+    instanceId,
+    docGen,
+    attempt,
+    restoredFromBfcache,
+  };
+}
+
+function ensureTabRegistrationState(tabId) {
+  let state = tabRegistrationStates.get(tabId);
+  if (!state) {
+    state = {
+      epoch: ++nextTabRegistrationEpoch,
+      activeDocumentId: null,
+      activeInstanceId: null,
+      activeDocGen: 0,
+      lastAttempt: 0,
+      clearedAttempt: 0,
+      docWatermarks: new Map(),
+      closed: false,
+    };
+    tabRegistrationStates.set(tabId, state);
+  }
+  return state;
+}
+
+function recordDocumentWatermark(state, docKey, info) {
+  if (!docKey || !state) return;
+  state.docWatermarks.delete(docKey);
+  state.docWatermarks.set(docKey, info);
+  while (state.docWatermarks.size > 32) {
+    state.docWatermarks.delete(state.docWatermarks.keys().next().value);
+  }
+}
+
+function activateTabDocumentHello(msg, sender) {
+  const meta = extractSenderRegistrationMeta(msg, sender);
+  if (meta.frameId !== undefined && meta.frameId !== 0) {
+    return { accepted: false, reason: "subframe" };
+  }
+  if (meta.documentLifecycle && meta.documentLifecycle !== "active") {
+    return { accepted: false, reason: "inactive_document" };
+  }
+  if (!meta.tabId || (!meta.documentId && !meta.instanceId)) {
+    return { accepted: true, tracked: false };
+  }
+  const state = ensureTabRegistrationState(meta.tabId);
+  const docKey = meta.documentId || meta.instanceId;
+  const prev = state.docWatermarks.get(docKey) || null;
+  const sameActiveDoc = (
+    (meta.documentId && state.activeDocumentId === meta.documentId
+      && (!meta.instanceId || !state.activeInstanceId || meta.instanceId === state.activeInstanceId))
+    || (!meta.documentId && meta.instanceId && state.activeInstanceId === meta.instanceId)
+  );
+  if (!sameActiveDoc && prev) {
+    if (meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen
+        && (!meta.instanceId || meta.instanceId === prev.instanceId)) {
+      return { accepted: false, reason: "stale_document_generation" };
+    }
+    const canReactivate = meta.documentLifecycle === "active"
+      || meta.restoredFromBfcache
+      || (meta.docGen !== null && meta.docGen > prev.docGen)
+      || (meta.instanceId && prev.instanceId && meta.instanceId !== prev.instanceId);
+    if (!canReactivate) {
+      return { accepted: false, reason: "stale_document" };
+    }
+  } else if (sameActiveDoc && prev && meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen) {
+    return { accepted: false, reason: "stale_document_generation" };
+  }
+
+  const switchingDocOrGen = !sameActiveDoc
+    || meta.restoredFromBfcache
+    || (meta.docGen !== null && meta.docGen > state.activeDocGen);
+  if (switchingDocOrGen && (state.activeDocumentId || state.activeInstanceId)) {
+    clearTabRegistrationScopeAndTargets(meta.tabId);
+  }
+  state.epoch = ++nextTabRegistrationEpoch;
+  state.activeDocumentId = meta.documentId || state.activeDocumentId;
+  state.activeInstanceId = meta.instanceId || state.activeInstanceId;
+  state.activeDocGen = meta.docGen !== null ? meta.docGen : Math.max(1, state.activeDocGen);
+  if (switchingDocOrGen) {
+    state.lastAttempt = 0;
+    state.clearedAttempt = 0;
+  }
+  recordDocumentWatermark(state, docKey, {
+    epoch: state.epoch,
+    instanceId: state.activeInstanceId,
+    docGen: state.activeDocGen,
+    lastAttempt: state.lastAttempt,
+  });
+  return { accepted: true, tracked: true, epoch: state.epoch };
+}
+
+function beginTabRegistrationClaim(msg, sender) {
+  const meta = extractSenderRegistrationMeta(msg, sender);
+  if (meta.frameId !== undefined && meta.frameId !== 0) {
+    return { ok: false, error: "subframe_registration_rejected" };
+  }
+  if (meta.documentLifecycle && meta.documentLifecycle !== "active") {
+    return { ok: false, error: "inactive_document_registration_rejected" };
+  }
+  if (!meta.tabId) {
+    return { ok: true, tracked: false };
+  }
+  const state = ensureTabRegistrationState(meta.tabId);
+  if (!meta.documentId && !meta.instanceId) {
+    state.epoch = ++nextTabRegistrationEpoch;
+    return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
+  }
+
+  const docKey = meta.documentId || meta.instanceId;
+  const sameActiveDoc = (
+    (meta.documentId && state.activeDocumentId === meta.documentId
+      && (!meta.instanceId || !state.activeInstanceId || meta.instanceId === state.activeInstanceId))
+    || (!meta.documentId && meta.instanceId && state.activeInstanceId === meta.instanceId)
+  );
+  if (sameActiveDoc) {
+    if (meta.docGen !== null && state.activeDocGen > 0 && meta.docGen < state.activeDocGen) {
+      return { ok: false, stale: true, error: "stale_registration" };
+    }
+    if (meta.docGen !== null && meta.docGen > state.activeDocGen) {
+      state.activeDocGen = meta.docGen;
+      state.lastAttempt = 0;
+      state.clearedAttempt = 0;
+    }
+    if (meta.attempt !== null) {
+      if (meta.attempt <= state.clearedAttempt || (state.lastAttempt > 0 && meta.attempt <= state.lastAttempt)) {
+        return { ok: false, stale: true, error: "stale_registration" };
+      }
+      state.lastAttempt = meta.attempt;
+    }
+    state.epoch = ++nextTabRegistrationEpoch;
+    if (meta.docGen !== null && state.activeDocGen === 0) state.activeDocGen = meta.docGen;
+    recordDocumentWatermark(state, docKey, {
+      epoch: state.epoch,
+      instanceId: state.activeInstanceId,
+      docGen: state.activeDocGen,
+      lastAttempt: state.lastAttempt,
+    });
+    return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
+  }
+
+  const prev = docKey ? state.docWatermarks.get(docKey) : null;
+  if (prev) {
+    if (meta.docGen !== null && prev.docGen > 0 && meta.docGen < prev.docGen) {
+      return { ok: false, stale: true, error: "stale_registration" };
+    }
+    const canReactivate = (meta.docGen !== null && meta.docGen > prev.docGen)
+      || (meta.documentLifecycle === "active"
+        && (meta.restoredFromBfcache
+          || (meta.instanceId && prev.instanceId && meta.instanceId !== prev.instanceId)
+          || (meta.attempt !== null && meta.attempt > prev.lastAttempt)));
+    if (!canReactivate) {
+      return { ok: false, stale: true, error: "stale_registration" };
+    }
+  }
+
+  if (state.activeDocumentId || state.activeInstanceId) {
+    clearTabRegistrationScopeAndTargets(meta.tabId);
+  }
+  state.epoch = ++nextTabRegistrationEpoch;
+  state.activeDocumentId = meta.documentId;
+  state.activeInstanceId = meta.instanceId;
+  state.activeDocGen = meta.docGen || 1;
+  state.lastAttempt = meta.attempt || 0;
+  state.clearedAttempt = 0;
+  recordDocumentWatermark(state, docKey, {
+    epoch: state.epoch,
+    instanceId: state.activeInstanceId,
+    docGen: state.activeDocGen,
+    lastAttempt: state.lastAttempt,
+  });
+  return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
+}
+
+function isTabRegistrationClaimCurrent(claim) {
+  if (!claim || claim.tracked !== true) return true;
+  const live = tabRegistrationStates.get(claim.tabId);
+  return Boolean(live && live === claim.stateRef && !live.closed && live.epoch === claim.epoch);
+}
+
+function currentTabRegistrationEpoch(tabId) {
+  if (!Number.isInteger(tabId)) return null;
+  const state = tabRegistrationStates.get(tabId);
+  return state ? { stateRef: state, epoch: state.epoch } : null;
+}
+
+function isTabRegistrationEpochCurrent(tabId, snapshot) {
+  if (!Number.isInteger(tabId)) return false;
+  const live = tabRegistrationStates.get(tabId) || null;
+  if (live?.closed) return false;
+  if (!snapshot) return true;
+  return Boolean(live && live === snapshot.stateRef && live.epoch === snapshot.epoch);
+}
+
+function applyTabClearScope(msg, sender) {
+  const meta = extractSenderRegistrationMeta(msg, sender);
+  if (!meta.tabId) {
+    return { cleared: false, reason: "missing_sender_tab" };
+  }
+  if (meta.frameId !== undefined && meta.frameId !== 0) {
+    return { cleared: false, reason: "subframe_clear_rejected" };
+  }
+  const state = tabRegistrationStates.get(meta.tabId);
+  if (state) {
+    if (state.activeDocumentId && meta.documentId && meta.documentId !== state.activeDocumentId) {
+      return { cleared: false, reason: "stale_document" };
+    }
+    if (state.activeInstanceId && meta.instanceId && meta.instanceId !== state.activeInstanceId) {
+      return { cleared: false, reason: "stale_instance" };
+    }
+    if (meta.docGen !== null && state.activeDocGen > 0 && meta.docGen < state.activeDocGen) {
+      return { cleared: false, reason: "stale_document_generation" };
+    }
+    if (meta.attempt !== null && state.lastAttempt > 0 && meta.attempt < state.lastAttempt) {
+      return { cleared: false, reason: "stale_attempt" };
+    }
+    if (msg?.staleOnly === true && meta.attempt !== null && meta.attempt !== state.lastAttempt) {
+      return { cleared: false, reason: "attempt_not_current" };
+    }
+    state.epoch = ++nextTabRegistrationEpoch;
+    if (meta.attempt !== null && meta.attempt > state.clearedAttempt) {
+      state.clearedAttempt = meta.attempt;
+    }
+  }
+  clearTabRegistrationScopeAndTargets(meta.tabId);
+  return { cleared: true, tabId: meta.tabId };
+}
+
+function invalidateClosedTabRegistrationState(tabId) {
+  const state = tabRegistrationStates.get(tabId);
+  if (state) {
+    state.epoch = ++nextTabRegistrationEpoch;
+    state.closed = true;
+    tabRegistrationStates.delete(tabId);
+  }
+}
+// ---- WebChat registration ownership and document generation (end) ----
+
 async function observeBrowserConversation({
   provider,
   tabId,
@@ -2474,14 +2917,20 @@ async function observeBrowserConversation({
   accountDisplayLabel = null,
   projects = [],
   reservationRef = null,
+  registrationClaim = null,
 }) {
   if (!tabId || !pageInfo || !accountNativeIdentity) return null;
   if (typeof getProviderEntry(provider)?.parseConversation !== "function") return null;
+  const isClaimCurrent = () => !registrationClaim
+    || (typeof isTabRegistrationClaimCurrent === "function" ? isTabRegistrationClaimCurrent(registrationClaim) : true);
+  if (!isClaimCurrent()) return null;
   const endpoint = browserEndpoint || await registerLocalBrowserEndpoint();
-  if (!endpoint?.endpoint_ref) return null;
+  if (!isClaimCurrent() || !endpoint?.endpoint_ref) return null;
   const profileSeed = await getOrCreateBrowserProfileSeed();
+  if (!isClaimCurrent()) return null;
   const capabilities = browserProviderCapabilities(provider);
   const observationGeneration = await getBrowserObservationGeneration(provider, capabilities);
+  if (!isClaimCurrent()) return null;
   await postBrowserRegistry({
     operation: "provider.observe",
     profile_seed: profileSeed,
@@ -2492,6 +2941,7 @@ async function observeBrowserConversation({
     capabilities,
     observed_at: Date.now(),
   });
+  if (!isClaimCurrent()) return null;
   let accountLaunchUrl = null;
   try { accountLaunchUrl = new URL(String(convKey || pageInfo.convKey || "")).origin; } catch (_) {}
   const account = await postBrowserRegistry({
@@ -2507,11 +2957,14 @@ async function observeBrowserConversation({
     observation_generation: observationGeneration,
     observed_at: Date.now(),
   });
-  let parentRef = account.resource?.resource_ref || null;
+  if (!isClaimCurrent()) return null;
+  const accountRef = account.resource?.resource_ref || null;
+  let parentRef = accountRef;
   let spaceRef = null;
   const observedSpaces = new Map();
   if (provider === "chatgpt" && parentRef) {
     for (const project of Array.isArray(projects) ? projects.slice(0, 100) : []) {
+      if (!isClaimCurrent()) return null;
       const projectId = typeof project?.id === "string" ? project.id.trim() : "";
       const projectName = typeof project?.name === "string" ? project.name.trim() : "";
       if (!/^g-p-[A-Za-z0-9_-]+$/.test(projectId) || !projectName || observedSpaces.has(projectId)) continue;
@@ -2528,6 +2981,7 @@ async function observeBrowserConversation({
         observation_generation: observationGeneration,
         observed_at: Date.now(),
       });
+      if (!isClaimCurrent()) return null;
       const ref = observed.resource?.resource_ref || null;
       if (ref) observedSpaces.set(projectId, ref);
     }
@@ -2548,14 +3002,20 @@ async function observeBrowserConversation({
         observation_generation: observationGeneration,
         observed_at: Date.now(),
       });
+      if (!isClaimCurrent()) return null;
       spaceRef = space.resource?.resource_ref || null;
     }
     parentRef = spaceRef || parentRef;
   }
-  if (!parentRef) return null;
+  if (!parentRef || !isClaimCurrent()) return null;
+  if (typeof clearTabBrowserTargets === "function") {
+    clearTabBrowserTargets(tabId, pageInfo.conversation_id
+      ? { onlyMismatchedAccountRef: accountRef, onlyMismatchedConversationId: pageInfo.conversation_id }
+      : {});
+  }
   browserTabScopes.set(tabId, {
     provider,
-    accountRef: account.resource?.resource_ref || null,
+    accountRef,
     spaceRef,
     projectId: pageInfo.project_id || null,
     projectName: pageInfo.project_name || null,
@@ -2567,7 +3027,7 @@ async function observeBrowserConversation({
     return {
       sessionRef: null,
       observationGeneration,
-      accountRef: account.resource?.resource_ref || null,
+      accountRef,
       spaceRef,
     };
   }
@@ -2585,8 +3045,12 @@ async function observeBrowserConversation({
     observation_generation: observationGeneration,
     observed_at: Date.now(),
   });
+  if (!isClaimCurrent()) return null;
   const sessionRef = session.resource?.resource_ref || null;
   if (!sessionRef) return null;
+  if (typeof clearTabBrowserTargets === "function") {
+    clearTabBrowserTargets(tabId, { keepSessionRef: sessionRef });
+  }
   browserSessionTargets.set(sessionRef, {
     provider,
     tabId,
@@ -2594,7 +3058,7 @@ async function observeBrowserConversation({
     conversationId: pageInfo.conversation_id,
     projectId: pageInfo.project_id || null,
     observationGeneration,
-    accountRef: account.resource?.resource_ref || null,
+    accountRef,
     spaceRef,
     lastSeenAt: Date.now(),
   });
@@ -2602,7 +3066,7 @@ async function observeBrowserConversation({
     sessionRef,
     observationGeneration,
     pendingDispatch: session.pending_dispatch || null,
-    accountRef: account.resource?.resource_ref || null,
+    accountRef,
     spaceRef,
   };
 }
@@ -5738,6 +6202,19 @@ async function forgetAutoBindWatch(sessionRef, reason = null) {
   return true;
 }
 
+function forgetAutoBindWatchesForTab(tabId) {
+  const id = Number(tabId);
+  if (!Number.isSafeInteger(id) || id <= 0) return false;
+  let removed = false;
+  for (const [sessionRef, watch] of [...autoBindWatches.entries()]) {
+    if (Number(watch?.tabId) !== id) continue;
+    autoBindWatches.delete(sessionRef);
+    removed = true;
+  }
+  if (removed) void persistAutoBindState().catch(() => {});
+  return removed;
+}
+
 /**
  * Bind the workspaces of this session's inbox tasks and report whether the
  * session holds terminal work. Fail-closed: no tab identity, no live workspace
@@ -5753,6 +6230,25 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
     await forgetAutoBindWatch(sessionRef, "conversation-changed");
     return null;
   }
+  const watchAccountRef = typeof watch?.account_ref === "string" && watch.account_ref.trim()
+    ? watch.account_ref.trim()
+    : null;
+  const scopeBefore = browserTabScopes.get(watch.tabId) || null;
+  const targetBefore = browserSessionTargets.get(sessionRef) || null;
+  if (watchAccountRef) {
+    if (scopeBefore?.accountRef && scopeBefore.accountRef !== watchAccountRef) {
+      await forgetAutoBindWatch(sessionRef, "account-changed");
+      return null;
+    }
+    if (!scopeBefore || scopeBefore.accountRef !== watchAccountRef) return null;
+  }
+  if (targetBefore && (
+    Number(targetBefore.tabId) !== Number(watch.tabId)
+    || (watchAccountRef && targetBefore.accountRef && targetBefore.accountRef !== watchAccountRef)
+  )) {
+    return null;
+  }
+  const epochBefore = currentTabRegistrationEpoch(watch.tabId);
   watch.tabUrl = tab.url;
   watch.seen_at = Date.now();
   watch.last_check_at = watch.seen_at;
@@ -5765,8 +6261,11 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
   const catalog = Array.isArray(state?.workspaces) ? state.workspaces : [];
   if (!catalog.length) return { created: [], terminal };
   const endpointDeviceId = typeof browserEndpoint?.device_id === "string" ? browserEndpoint.device_id.trim() : "";
+  if (!isTabRegistrationEpochCurrent(watch.tabId, epochBefore)) return null;
   const scope = browserTabScopes.get(watch.tabId) || null;
+  if (watchAccountRef && scope?.accountRef !== watchAccountRef) return null;
   const bindings = await loadBindings();
+  if (!isTabRegistrationEpochCurrent(watch.tabId, epochBefore)) return null;
   const created = [];
   for (const task of tasks) {
     const workspaceId = String(task?.workspace_id || "").trim();
@@ -5780,7 +6279,8 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
     if (rowDeviceId && endpointDeviceId && rowDeviceId !== endpointDeviceId) continue;
     const storeKey = bindingStoreKey(watch.binding_key || watch.convKey, workspaceId);
     if (bindings[storeKey]) continue;
-    const sibling = bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey);
+    const sibling = bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey)
+      .filter((entry) => evaluateBindingAccountOwnership(entry, watchAccountRef || scope?.accountRef || null).allowed);
     const record = await buildWorkspaceBindingRecord({
       pageInfo: watch.pageInfo,
       bindingKey: watch.binding_key || watch.convKey,
@@ -5810,6 +6310,8 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
     created.push({ storeKey, workspace_id: workspaceId });
   }
   if (!created.length) return { created: [], terminal };
+  if (!isTabRegistrationEpochCurrent(watch.tabId, epochBefore)) return null;
+  if (watchAccountRef && browserTabScopes.get(watch.tabId)?.accountRef !== watchAccountRef) return null;
   await saveBindings(bindings);
   reconcileProgressTimers(bindings);
   ensurePushStream(bindings);
@@ -5838,7 +6340,8 @@ async function refreshAutoBindWatches(reason = "push", { force = false } = {}) {
       if (bound?.terminal) {
         const bindings = await loadBindings();
         for (const entry of bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey)) {
-          if (!entry?.browser_session_ref) continue;
+          if (!entry?.browser_session_ref || entry.browser_session_ref !== sessionRef) continue;
+          if (!evaluateBindingAccountOwnership(entry, watch.account_ref || null).allowed) continue;
           const wake = await routeAgentTaskInboxWake(entry, { wakeKind: "round" });
           if (wake?.wake) callLog(`own task wake: conv=${watch.convKey} ws=${normalizeWorkspaceId(entry)}`);
         }
@@ -11150,17 +11653,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // tab's Browser Registry scope and session targets. The tab is no longer
     // proven to be the account/project the association was created for, so a
     // later create or dispatch must not bind to it.
-    const clearedTabId = sender.tab?.id;
-    if (!clearedTabId) {
-      sendResponse({ cleared: false, reason: "missing_sender_tab" });
+    const result = applyTabClearScope(msg, sender);
+    if (!result.cleared) {
+      sendResponse({ cleared: false, reason: result.reason });
       return false;
     }
-    browserTabScopes.delete(clearedTabId);
-    for (const [sessionRef, target] of browserSessionTargets) {
-      if (target?.tabId === clearedTabId) browserSessionTargets.delete(sessionRef);
-    }
-    sendResponse({ cleared: true });
-    return false;
+    void (async () => {
+      const bindings = await loadBindings();
+      if (revokeBindingDeliveryEligibilityForTab(bindings, result.tabId, null)) {
+        await saveBindings(bindings);
+        if (typeof restoreTabDiscardabilityIfUnbound === "function") {
+          await restoreTabDiscardabilityIfUnbound(result.tabId, bindings);
+        }
+      }
+      sendResponse({ cleared: true });
+    })();
+    return true;
   }
 
   if (msg?.type === "h2w_extension_owner_status") {
@@ -11337,12 +11845,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg?.type === "h2w_hello") {
-    if (sender.tab?.id) tabVersions.set(sender.tab.id, msg.version || "");
+    const activation = activateTabDocumentHello(msg, sender);
+    if (activation.accepted !== false && sender.tab?.id) {
+      tabVersions.set(sender.tab.id, msg.version || "");
+    }
     return;
   }
   if (msg?.type === "h2w_register") {
+    const registrationClaim = beginTabRegistrationClaim(msg, sender);
+    if (!registrationClaim.ok) {
+      sendResponse(registrationClaim);
+      return false;
+    }
     void (async () => {
+      const rejectStale = () => {
+        sendResponse({ ok: false, stale: true, error: "stale_registration" });
+      };
       await configReady;
+      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       const rawRegisteringSite = String(msg.site || "").trim();
       const registeringSite = rawRegisteringSite === "claude.ai" ? "claude" : rawRegisteringSite;
       const registeringProvider = getProviderEntry(registeringSite);
@@ -11355,7 +11875,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "site-access-disabled" });
         return;
       }
+      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       let bindings = await loadBindings();
+      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       const rawPageInfo = registeringSite === "chatgpt"
         ? conversationInfoFromSupportedUrl(msg.url || msg.convKey)
         : (browserConversationInfo(registeringSite, msg.url || msg.convKey)
@@ -11405,11 +11927,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         registeringSite,
         String(msg.accountDisplayEmail || ""),
       );
-      if (registeringSite === "chatgpt" && sender.tab?.id && !accountNativeIdentity) {
-        browserTabScopes.delete(sender.tab.id);
-        for (const [sessionRef, target] of browserSessionTargets) {
-          if (target?.tabId === sender.tab.id) browserSessionTargets.delete(sessionRef);
-        }
+      if ((registeringSite === "chatgpt" || typeof registeringProvider?.parseConversation === "function")
+          && sender.tab?.id && !accountNativeIdentity) {
+        if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+        clearTabRegistrationScopeAndTargets(sender.tab.id);
       }
       let browserObservation = null;
       if (browserPageInfo && sender.tab?.id && accountNativeIdentity) {
@@ -11422,6 +11943,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           accountDisplayLabel,
           projects: Array.isArray(msg.browserProjects) ? msg.browserProjects : [],
           reservationRef: String(msg.browserSessionReservationRef || "").trim() || null,
+          registrationClaim,
         };
         try {
           browserObservation = await observeBrowserConversation(observationInput);
@@ -11433,7 +11955,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             "browser_session_reservation_expired",
             "stale_capability_generation",
           ].includes(code);
-          if (terminalReservationError) {
+          if (terminalReservationError && isTabRegistrationClaimCurrent(registrationClaim)) {
             try {
               browserObservation = await observeBrowserConversation({
                 ...observationInput,
@@ -11447,6 +11969,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
         }
       }
+      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       // #786: this registration is the Runtime's confirmation that the exact
       // conversation's browser session exists. A first turn rejected before
       // that session existed is replayed here, once, with its original evidence
@@ -11457,9 +11980,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           tabId: sender.tab.id,
           convKey: browserPageInfo?.convKey || pageInfo?.convKey || String(msg.convKey || ""),
         });
+        if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       }
-      let matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
-      if (!matched.length && sender.tab?.id) {
+      const observedAccountRef = browserObservation?.accountRef || null;
+      const allMatched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
+      let matched = allMatched.filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
+      const hasConflictingMatch = allMatched.length > matched.length;
+      if (sender.tab?.id) {
+        const revoked = revokeBindingDeliveryEligibilityForTab(bindings, sender.tab.id, observedAccountRef);
+        if (revoked) {
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+          await saveBindings(bindings);
+          if (typeof restoreTabDiscardabilityIfUnbound === "function") {
+            await restoreTabDiscardabilityIfUnbound(sender.tab.id, bindings);
+          }
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+        }
+      }
+      if (!matched.length && !hasConflictingMatch && sender.tab?.id) {
         if (pageInfo?.site === "chatgpt") {
           const migration = await migrateChatGptRootBindingState(
             bindings,
@@ -11467,8 +12005,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             msg.url || sender.tab?.url || null,
             sender.tab.id,
           );
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           if (migration.migrated) {
-            matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
+            matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey)
+              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
           }
         } else if (registeringSite === "chatgpt" || typeof registeringProvider?.parseConversation !== "function") {
           const migration = await migrateZaiRootConversationState(
@@ -11477,8 +12017,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             msg.url || sender.tab?.url || null,
             sender.tab.id,
           );
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           if (migration.migrated) {
-            matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
+            matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey)
+              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
           }
         }
       }
@@ -11499,12 +12041,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           accountRef: browserObservation.accountRef,
           site: pageInfo?.site || registeringSite,
         });
+        if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
         if (watch) {
           const autoBound = await autoBindWatchedSession(watch, "register");
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           if (autoBound?.created?.length) {
             bindings = await loadBindings();
-            matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey);
+            if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+            matched = bindingsForPageInfo(bindings, pageInfo, msg.convKey)
+              .filter((entry) => evaluateBindingAccountOwnership(entry, observedAccountRef).allowed);
             await forgetAutoBindWatch(watch.browser_session_ref, "auto-bound");
+            if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           }
         }
       }
@@ -11516,11 +12063,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             pageInfo,
             sender.tab.id,
             msg.url || sender.tab?.url || null,
+            false,
+            observedAccountRef,
+            registrationClaim,
           );
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+        }
+        const needsNonProjectProtect = matched.some((entry) => {
+          const b = bindings[entry.storeKey];
+          return b && !isProjectScopedBinding(b);
+        });
+        const executionState = needsNonProjectProtect && sender.tab?.id
+          ? await protectBoundTab(sender.tab.id)
+          : null;
+        if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+        const freshBindings = await loadBindings();
+        if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
+        if (freshBindings && Object.keys(freshBindings).length > 0) {
+          bindings = freshBindings;
+          if (sender.tab?.id) revokeBindingDeliveryEligibilityForTab(bindings, sender.tab.id, observedAccountRef);
         }
         for (const entry of matched) {
           const b = bindings[entry.storeKey];
           if (!b) continue;
+          if (!evaluateBindingAccountOwnership(b, observedAccountRef).allowed) continue;
           if (browserObservation?.accountRef) b.browser_account_ref = browserObservation.accountRef;
           if (browserObservation?.spaceRef) b.browser_space_ref = browserObservation.spaceRef;
           if (browserObservation?.sessionRef) b.browser_session_ref = browserObservation.sessionRef;
@@ -11534,7 +12100,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!isProjectScopedBinding(b)) {
             b.tabId = sender.tab?.id;
             b.tabUrl = msg.url || sender.tab?.url;
-            b.execution_state = await protectBoundTab(b.tabId);
+            b.execution_state = executionState;
           }
           b.last_seen_at = Date.now();
         }
@@ -12212,12 +12778,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === "h2w_bind") {
     void (async () => {
-      let bindings = await loadBindings();
       const tabId = msg.tabId || sender.tab?.id;
       if (!tabId) { sendResponse({ ok: false, error: "tab-unavailable" }); return; }
       const convInfo = await conversationInfoForTab(tabId);
       let tab = null;
       try { tab = await chrome.tabs.get(tabId); } catch (_) {}
+      let bindings = await loadBindings();
       const requestedBindingKey = String(msg.binding_key || msg.convKey || "").trim();
       const requestedInfo = requestedBindingKey
         ? browserPageContextInfoFromSupportedUrl(requestedBindingKey)
@@ -12240,7 +12806,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         || (typeof msg.pane === "string" && msg.pane.includes(":") ? msg.pane.split(":")[0] : null);
       if (!workspace_id) { sendResponse({ ok: false, error: "workspace_required" }); return; }
       const storeKey = bindingStoreKey(effectiveBindingKey, workspace_id);
+      const browserScope = tabId ? browserTabScopes.get(tabId) : null;
+      const actorAccountRef = browserScope?.accountRef || null;
+      const epochBefore = currentTabRegistrationEpoch(tabId);
       if (bindings[storeKey]) {
+        if (Number(bindings[storeKey].tabId || 0) === Number(tabId)
+            && evaluateBindingAccountOwnership(bindings[storeKey], actorAccountRef).conflict) {
+          if (revokeBindingDeliveryEligibilityForTab(bindings, tabId, actorAccountRef)) {
+            await saveBindings(bindings);
+          }
+        }
         sendResponse({
           ok: false,
           error: "already-bound",
@@ -12253,9 +12828,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const workspace_label = msg.workspace_label
         || workspaceTitleWithId({ id: workspace_id, label: msg.workspace_label_raw, roots: msg.roots });
       const continuity_id = bindingsForPageInfo(bindings, pageInfo, effectiveBindingKey)
+        .filter((x) => evaluateBindingAccountOwnership(x, actorAccountRef).allowed)
         .map((x) => x.continuity_id).find(Boolean)
         || newContinuityId();
-      const browserScope = tabId ? browserTabScopes.get(tabId) : null;
       // Device-aware binding: preserve immutable device identity where known.
       // The local workspace catalog may advertise device_id; otherwise use
       // explicit msg.device_id (from control center) or leave absent for
@@ -12282,6 +12857,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         continuityId: continuity_id,
         persistence: "explicit",
       });
+      if (!isTabRegistrationEpochCurrent(tabId, epochBefore)
+          || (browserTabScopes.get(tabId)?.accountRef || null) !== actorAccountRef) {
+        sendResponse({ ok: false, error: "tab-registration-changed" });
+        return;
+      }
+      bindings = await loadBindings();
+      if (bindings[storeKey]) {
+        sendResponse({
+          ok: false,
+          error: "already-bound",
+          convKey: effectiveBindingKey,
+          binding_key: effectiveBindingKey,
+          workspace_id,
+        });
+        return;
+      }
+      revokeBindingDeliveryEligibilityForTab(bindings, tabId, actorAccountRef);
       bindings[storeKey] = b;
       await saveBindings(bindings);
       invalidateHandoffDurabilityCache();
