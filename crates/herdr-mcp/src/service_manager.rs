@@ -1072,7 +1072,24 @@ mod mutation_lease_tests {
         drop(lease_b);
         drop(lease_a);
 
-        let reacquired = ServiceMutationLease::acquire(&dir_a).unwrap();
+        // On macOS flock state follows the open file description across fork(2).
+        // Parallel tests can inherit this unique fixture lock for the short
+        // fork-to-exec window even after the parent File has been dropped.
+        // Wait only for that bounded CLOEXEC handoff; a persistent lock leak
+        // must still fail this test.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let reacquired = loop {
+            match ServiceMutationLease::acquire(&dir_a) {
+                Ok(lock) => break lock,
+                Err(error)
+                    if error.starts_with("another service mutation is in progress:")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("service mutation lock was not released: {error}"),
+            }
+        };
         drop(reacquired);
         let _ = std::fs::remove_dir_all(&root);
     }
