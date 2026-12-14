@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { webcrypto } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { chatGptConversationInfo } from "../extension/continuity-core.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -7149,4 +7150,1048 @@ test("user generates a Doubao image in the new skill-bar and AI-creation UI | Gi
   assert.match(fnBody, /isImageModeActive/);
   assert.match(fnBody, /firePressClick/);
   assert.match(fnBody, /new ClipboardEvent\("paste"/);
+});
+
+function backgroundActuationIsolationHarness({
+  tabs = [],
+  tabScopes = [],
+  sessionTargets = [],
+  tabRegStates = [],
+  liveByTab = {},
+  executeScriptResult = [{ result: { ok: true } }],
+} = {}) {
+  const tabMap = new Map(tabs.map((t) => [t.id, { status: "complete", windowId: 1, active: false, ...t }]));
+  const browserTabScopes = new Map(tabScopes);
+  const browserSessionTargets = new Map(sessionTargets);
+  const tabRegistrationStates = new Map(tabRegStates);
+  const postedEvidence = [];
+  const sentActuations = [];
+  const executeScriptCalls = [];
+  const createdTabs = [];
+
+  const chrome = {
+    tabs: {
+      async get(tabId) {
+        const tab = tabMap.get(tabId);
+        if (!tab) throw new Error(`missing tab ${tabId}`);
+        return { ...tab };
+      },
+      async query(spec = {}) {
+        const patterns = Array.isArray(spec.url) ? spec.url : (spec.url ? [spec.url] : []);
+        return [...tabMap.values()]
+          .filter((tab) => !patterns.length || patterns.some((p) => String(tab.url || "").startsWith(String(p).replace(/\*$/, ""))))
+          .map((tab) => ({ ...tab }));
+      },
+      async update(tabId, info = {}) {
+        const tab = tabMap.get(tabId);
+        if (!tab) throw new Error(`missing tab ${tabId}`);
+        Object.assign(tab, info);
+        return { ...tab };
+      },
+      async remove(tabId) { tabMap.delete(tabId); },
+      async create(info = {}) {
+        const id = Math.max(200, ...tabMap.keys(), 0) + 1;
+        const tab = { id, windowId: info.windowId || 1, url: info.url, status: "complete", active: Boolean(info.active) };
+        tabMap.set(id, tab);
+        createdTabs.push({ ...tab });
+        return { ...tab };
+      },
+      async sendMessage(tabId, message) {
+        if (message?.type === "h2w_get_convkey") {
+          return typeof liveByTab[tabId] === "function" ? liveByTab[tabId]() : (liveByTab[tabId] || null);
+        }
+        return null;
+      },
+    },
+    scripting: {
+      async executeScript(details) {
+        executeScriptCalls.push(details);
+        return executeScriptResult;
+      },
+    },
+  };
+
+  const activeH2WTabUrlsForProvider = async (provider) => {
+    if (provider === "claude") return ["https://claude.ai/*"];
+    if (provider === "grok") return ["https://grok.com/*"];
+    if (provider === "gemini") return ["https://gemini.google.com/*"];
+    return ["https://chatgpt.com/*"];
+  };
+  const browserConversationInfo = (provider, rawUrl) => {
+    if (provider === "chatgpt") return chatGptConversationInfo(rawUrl);
+    if (provider === "claude") {
+      const m = String(rawUrl || "").match(/^https:\/\/claude\.ai\/chat\/([0-9a-f-]{36})\/?$/i);
+      return m ? { site: "claude", conversation_id: m[1].toLowerCase(), project_id: null, convKey: `https://claude.ai/chat/${m[1].toLowerCase()}` } : null;
+    }
+    return null;
+  };
+  const browserConversationInfoFromSupportedUrl = (rawUrl) => (
+    browserConversationInfo("chatgpt", rawUrl) || browserConversationInfo("claude", rawUrl)
+  );
+  const hostPermissionPatternForUrl = (rawUrl) => {
+    try { return new URL(rawUrl).origin + "/*"; } catch { return null; }
+  };
+  const sendTabMessageWithTimeout = async (tabId, message) => chrome.tabs.sendMessage(tabId, message);
+  const postBrowserActuationEvidence = async (actuationId, evidence) => {
+    postedEvidence.push({ actuationId, evidence });
+  };
+  const mainWorldScopeStart = backgroundSource.indexOf("function mainWorldActuationScopeError(");
+  const mainWorldScopeEnd = backgroundSource.indexOf("// ---- WebChat registration ownership and document generation (end) ----", mainWorldScopeStart);
+  assert.ok(mainWorldScopeStart >= 0 && mainWorldScopeEnd > mainWorldScopeStart);
+  const unavailableStart = backgroundSource.indexOf("function unavailableBrowserActuationEvidence(");
+  const unavailableEnd = backgroundSource.indexOf("\nfunction shouldCloseArchivedChatGptTab", unavailableStart);
+  const contentReasonStart = backgroundSource.indexOf("function contentActuationEvidenceWithReason(");
+  const handlerStart = backgroundSource.indexOf("async function handleBrowserActuation(");
+  const handlerEnd = backgroundSource.indexOf("\nasync function handlePushBlock", handlerStart);
+  const insertStart = backgroundSource.indexOf('  if (msg?.type === "h2w_insert_main") {');
+  const insertEnd = backgroundSource.indexOf('\n  if (msg?.type === "h2w_get_config") {', insertStart);
+
+  const api = new Function("deps", `
+    with (deps) {
+      ${backgroundSource.slice(mainWorldScopeStart, mainWorldScopeEnd)}
+      ${backgroundSource.slice(contentReasonStart, unavailableStart)}
+      ${backgroundSource.slice(unavailableStart, unavailableEnd)}
+      ${canonicalRecoverySource}
+      ${recoverySource}
+      ${backgroundSource.slice(handlerStart, handlerEnd)}
+      async function dispatchMainWorldMsg(msg, sender) {
+        return await new Promise((resolve) => {
+          const sendResponse = (resp) => resolve(resp);
+          ${backgroundSource.slice(insertStart, insertEnd)}
+          resolve({ ok: false, error: "unhandled" });
+        });
+      }
+      return {
+        findBrowserSessionTargetByCanonicalIdentity,
+        recoverBrowserSessionTarget,
+        handleBrowserActuation,
+        dispatchMainWorldMsg,
+      };
+    }
+  `)({
+    chrome,
+    browserTabScopes,
+    browserSessionTargets,
+    tabRegistrationStates,
+    activeH2WTabUrlsForProvider,
+    browserConversationInfo,
+    browserConversationInfoFromSupportedUrl,
+    hostPermissionPatternForUrl,
+    sendTabMessageWithTimeout,
+    postBrowserActuationEvidence,
+    sendBrowserActuationTabMessage: async (tabId, message) => {
+      sentActuations.push({ tabId, message });
+      return { ok: true, evidence: { observed_generation: 17, command_accepted: true, resource_available: true } };
+    },
+    sendChatGptTabMessage: async (tabId, message) => {
+      sentActuations.push({ tabId, message });
+      return {
+        ok: true,
+        evidence: {
+          observed_generation: 17,
+          command_accepted: true,
+          resource_available: true,
+          stable_resource_ref_observed: true,
+          lifecycle_observed: true,
+          canonical_url_observed: true,
+        },
+      };
+    },
+    protectBoundTab: async () => {},
+    loadBindings: async () => ({}),
+    learnedBindingRequiredApps: () => [],
+    bindingsForConv: () => [],
+    shouldCloseArchivedChatGptTab: () => false,
+    closeArchivedChatGptTabAfterProjectHome: async () => {},
+    snapshotExperimentalSiteEpochs: () => ({}),
+    isExperimentalSiteSnapshotCurrent: () => true,
+    captureExperimentalSiteToken: () => null,
+    isExperimentalSiteTokenCurrent: () => true,
+    experimentalSiteForRequest: () => null,
+    configReady: Promise.resolve(),
+    h2wMainWorldInsertText: () => ({ ok: true }),
+    BROWSER_CREATE_SCOPE_HANDSHAKE_TIMEOUT_MS: 1000,
+    BROWSER_CREATE_CONTENT_TIMEOUT_MS: 1000,
+    BROWSER_IDENTITY_SHAPE_CODES: {},
+    BROWSER_IDENTITY_SHAPE_EVIDENCE_KEYS: {},
+    chatGptConversationInfo,
+  });
+
+  return {
+    ...api,
+    browserTabScopes,
+    browserSessionTargets,
+    tabRegistrationStates,
+    postedEvidence,
+    sentActuations,
+    executeScriptCalls,
+    createdTabs,
+  };
+}
+
+test("user isolates cached target and URL recovery from foreign account tabs | Given account A session_ref with cached or cleared target and account B holding the same canonical URL | When submit, stop, reconcile, and open run | Then account B's tab is never targeted or cached while same-account recovery preserves accountRef", { timeout: 10000 }, async () => {
+  const canonicalUrl = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+  const sessionA = "br_" + "a".repeat(64);
+  const sessionB = "br_" + "b".repeat(64);
+  const accountA = "bra_" + "a".repeat(64);
+  const accountB = "bra_" + "b".repeat(64);
+
+  // 1. Stale cached target whose tab scope drifted to account B: must be evicted and URL recovery must reject tab 71.
+  const cachedDrift = backgroundActuationIsolationHarness({
+    tabs: [{ id: 71, url: canonicalUrl }],
+    tabScopes: [[71, { provider: "chatgpt", accountRef: accountB, spaceRef: null, observationGeneration: 17 }]],
+    sessionTargets: [[sessionA, {
+      provider: "chatgpt",
+      tabId: 71,
+      convKey: canonicalUrl,
+      conversationId: "11111111-2222-4333-8444-555555555555",
+      projectId: null,
+      observationGeneration: 17,
+      accountRef: accountA,
+    }]],
+    liveByTab: {
+      71: {
+        convKey: canonicalUrl,
+        url: canonicalUrl,
+        site: "chatgpt",
+        browserSessionRef: sessionB,
+        browserGeneration: 17,
+      },
+    },
+  });
+
+  await cachedDrift.handleBrowserActuation({
+    protocol: "herdr-browser-actuation/v1",
+    actuation_id: "ba_" + "1".repeat(16),
+    dispatch_id: "bd_" + "1".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: {
+      provider: "chatgpt",
+      session_ref: sessionA,
+      canonical_url: canonicalUrl,
+      message: "for account A only",
+    },
+  });
+  assert.equal(cachedDrift.sentActuations.length, 0, "must never send actuation to account B tab");
+  assert.equal(cachedDrift.browserSessionTargets.has(sessionA), false, "account B tab must never be cached under account A session_ref");
+  assert.equal(cachedDrift.postedEvidence[0]?.evidence?.resource_available, false);
+
+  // 2. Empty cache (SW restart) with account B open on canonical URL across submit, stop, reconcile, and open.
+  for (const op of [
+    "herdr_mcp.browser_dispatch.submit",
+    "herdr_mcp.browser_dispatch.stop",
+    "herdr_mcp.browser_dispatch.reconcile",
+    "herdr_mcp.browser_session.open",
+  ]) {
+    const swRestart = backgroundActuationIsolationHarness({
+      tabs: [{ id: 81, url: canonicalUrl }],
+      tabScopes: [[81, { provider: "chatgpt", accountRef: accountB, spaceRef: null, observationGeneration: 17 }]],
+      liveByTab: {
+        81: {
+          convKey: canonicalUrl,
+          url: canonicalUrl,
+          site: "chatgpt",
+          browserSessionRef: sessionB,
+          browserGeneration: 17,
+        },
+      },
+    });
+    await swRestart.handleBrowserActuation({
+      protocol: "herdr-browser-actuation/v1",
+      actuation_id: "ba_" + "2".repeat(16),
+      dispatch_id: "bd_" + "2".repeat(64),
+      operation: op,
+      expected_generation: 17,
+      params: {
+        provider: "chatgpt",
+        session_ref: sessionA,
+        canonical_url: canonicalUrl,
+        message: "for account A only",
+      },
+    });
+    assert.equal(swRestart.sentActuations.length, 0, `${op} must not hit account B tab`);
+    assert.equal(swRestart.createdTabs.length, 0, `${op} must not open a new tab for foreign account mismatch`);
+    assert.equal(swRestart.browserSessionTargets.has(sessionA), false, `${op} must not cache account B tab`);
+    assert.equal(swRestart.postedEvidence[0]?.evidence?.resource_available, false, `${op} must report unavailable`);
+  }
+
+  // 3. Same-account recovery preserves accountRef and spaceRef and succeeds normally.
+  const spaceA = "brs_" + "a".repeat(64);
+  const sameAccount = backgroundActuationIsolationHarness({
+    tabs: [{ id: 91, url: canonicalUrl }],
+    tabScopes: [[91, { provider: "chatgpt", accountRef: accountA, spaceRef: spaceA, observationGeneration: 17 }]],
+    liveByTab: {
+      91: {
+        convKey: canonicalUrl,
+        url: canonicalUrl,
+        site: "chatgpt",
+        browserSessionRef: sessionA,
+        browserGeneration: 17,
+      },
+    },
+  });
+  const recovered = await sameAccount.recoverBrowserSessionTarget(sessionA, 17, "chatgpt");
+  assert.equal(recovered.target?.tabId, 91);
+  assert.equal(recovered.target?.accountRef, accountA);
+  assert.equal(recovered.target?.spaceRef, spaceA);
+});
+
+test("user blocks MAIN-world insert and submit when tab scope switched accounts | Given a tab whose scope drifted to account B | When h2w_insert_main or h2w_submit_main carries account A expectation | Then executeScript is never invoked", { timeout: 10000 }, async () => {
+  const canonicalUrl = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+  const h = backgroundActuationIsolationHarness({
+    tabs: [{ id: 75, url: canonicalUrl }],
+    tabScopes: [[75, { provider: "chatgpt", accountRef: "bra_B", spaceRef: null, observationGeneration: 17 }]],
+    sessionTargets: [["br_B", {
+      provider: "chatgpt",
+      tabId: 75,
+      convKey: canonicalUrl,
+      conversationId: "11111111-2222-4333-8444-555555555555",
+      observationGeneration: 17,
+      accountRef: "bra_B",
+    }]],
+  });
+
+  const insertResp = await h.dispatchMainWorldMsg(
+    {
+      type: "h2w_insert_main",
+      site: "chatgpt",
+      convKey: canonicalUrl,
+      text: "secret prompt",
+      selector: "#prompt-textarea",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 75, url: canonicalUrl } },
+  );
+  const submitResp = await h.dispatchMainWorldMsg(
+    {
+      type: "h2w_submit_main",
+      site: "chatgpt",
+      convKey: canonicalUrl,
+      selector: "#prompt-textarea",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 75, url: canonicalUrl } },
+  );
+
+  assert.equal(insertResp.ok, false);
+  assert.equal(submitResp.ok, false);
+  assert.equal(h.executeScriptCalls.length, 0, "mismatched tab scope must never execute MAIN-world scripts");
+});
+
+test("user bounds Claude and Grok identity reads on hanging network | Given /api/auth hangs without resolving | When getAccountObservation runs with a bounded timeout | Then it aborts the fetch and returns a bounded result without hanging", { timeout: 10000 }, async () => {
+  for (const spec of [
+    {
+      file: "../extension/content/injector/claude.js",
+      url: "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000",
+    },
+    {
+      file: "../extension/content/injector/grok.js",
+      url: "https://grok.com/c/123e4567-e89b-12d3-a456-426614174000",
+    },
+  ]) {
+    const adapterSource = readFileSync(new URL(spec.file, import.meta.url), "utf8");
+    const scheduled = [];
+    let clearedCount = 0;
+    let aborted = false;
+    let sawSignal = false;
+    class FakeAbortController {
+      constructor() {
+        this.signal = {
+          aborted: false,
+          listeners: [],
+          addEventListener(type, fn) {
+            if (type === "abort") this.listeners.push(fn);
+          },
+        };
+      }
+      abort() {
+        aborted = true;
+        this.signal.aborted = true;
+        for (const fn of this.signal.listeners) fn();
+      }
+    }
+    class BaseAdapter {
+      elementVisible() { return true; }
+    }
+    const window = {};
+    const ctx = vm.createContext({
+      BaseAdapter,
+      registerH2WAdapter: (adapter) => { window.__H2W_ADAPTER__ = adapter; return adapter; },
+      URL,
+      TextEncoder,
+      Uint8Array,
+      crypto: webcrypto,
+      globalThis: null,
+      AbortController: FakeAbortController,
+      document: { querySelector: () => null, querySelectorAll: () => [] },
+      location: new URL(spec.url),
+      localStorage: { getItem: () => null },
+      window,
+      setTimeout: (fn, ms) => {
+        const token = scheduled.length + 1;
+        scheduled.push({ token, fn, ms, cleared: false });
+        return token;
+      },
+      clearTimeout: (token) => {
+        const entry = scheduled.find((item) => item.token === token);
+        if (entry && !entry.cleared) {
+          entry.cleared = true;
+          clearedCount += 1;
+        }
+      },
+      fetch: (_input, init = {}) => {
+        sawSignal = Boolean(init.signal);
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("Aborted")));
+        });
+      },
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext(adapterSource, ctx, { filename: spec.file });
+
+    const pending = window.__H2W_ADAPTER__.getAccountObservation(50);
+    await Promise.resolve();
+    assert.equal(sawSignal, true, `${spec.file} must pass AbortController signal to fetch`);
+    assert.equal(scheduled.length, 1, `${spec.file} must schedule a bounded timeout`);
+    assert.equal(scheduled[0].ms, 50);
+    scheduled[0].fn();
+
+    const observed = await pending;
+    assert.equal(aborted, true, `${spec.file} must abort hanging fetch on timeout`);
+    assert.equal(clearedCount, 1, `${spec.file} must clear timeout timer in finally`);
+    assert.deepEqual(JSON.parse(JSON.stringify(observed)), { nativeIdentity: null, email: null });
+  }
+});
+
+function actuationRevalidationHarness(ctx = {}) {
+  const evidenceStart = wakeSource.indexOf("  function browserActuationEvidence(");
+  const evidenceEnd = wakeSource.indexOf("  function providerMessageSnapshot(", evidenceStart);
+  const commandStart = wakeSource.indexOf("  async function performBrowserActuationCommand(");
+  const commandEnd = wakeSource.indexOf("  async function reportBrowserResultSettlement(", commandStart);
+  const helperStart = wakeSource.indexOf("  // The exact Unicode White_Space set Rust");
+  const helperEnd = wakeSource.indexOf("\n  function providerCanonicalConversationObserved()", helperStart);
+  const baselineHelperStart = wakeSource.indexOf("  function chatGptDispatchBaselineRejectionReason(");
+  const wakeSubmitStart = wakeSource.indexOf("  function captureSubmitAckBaseline(");
+  const wakeSubmitEnd = wakeSource.indexOf("  // ---- Delivery confirmation on SpeaksJSON sites ----", wakeSubmitStart);
+  assert.ok(evidenceStart >= 0 && evidenceEnd > evidenceStart);
+  assert.ok(commandStart >= 0 && commandEnd > commandStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart);
+  assert.ok(baselineHelperStart >= 0 && baselineHelperStart < commandStart);
+  assert.ok(wakeSubmitStart >= 0 && wakeSubmitEnd > wakeSubmitStart);
+
+  const state = {
+    now: 1_000,
+    clicks: 0,
+    stopClicks: 0,
+    enterSubmits: 0,
+    mainWorldSubmits: 0,
+    clearComposerCalls: 0,
+    clearDraftCalls: 0,
+    registerCalls: 0,
+    titleProjectionCalls: 0,
+    observeSettlementCalls: 0,
+    adapterName: "chatgpt",
+    currentConvKey: "https://chatgpt.com/c/current",
+    registeredSessionRef: "br_" + "a".repeat(64),
+    registeredGeneration: 17,
+    registeredConvKey: "https://chatgpt.com/c/current",
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-A",
+    canonicalObserved: true,
+    inputHasContent: false,
+    composerText: "",
+    stopVisible: false,
+    turnInProgress: false,
+    snapshots: [{ ok: true, userMessageId: "user-1", userText: "prior" }],
+    domBefore: { messageId: "user-1", exactMessageId: true, text: "prior", count: 1 },
+    domAfter: { messageId: "user-1", exactMessageId: true, text: "prior", count: 1 },
+    assistantSnapshot: { messageId: "asst-1", text: "prior reply", count: 1 },
+    reservationWrites: [],
+    reservationRemovals: 0,
+    ...ctx,
+  };
+  if (!state.stopButton) {
+    state.stopButton = {
+      disabled: false,
+      getAttribute: () => null,
+      click() {
+        state.stopClicks += 1;
+        state.stopVisible = false;
+        if (typeof state.onStopClick === "function") state.onStopClick(state);
+      },
+    };
+  }
+  state.input = state.input || { innerText: state.composerText || "" };
+  state.sendButton = state.sendButton || {
+    disabled: false,
+    click() {
+      state.clicks += 1;
+      if (typeof state.onSendClick === "function") state.onSendClick(state);
+    },
+  };
+
+  state.crypto = webcrypto;
+  const api = new Function("ctx", `
+    const crypto = ctx.crypto;
+    const MutationObserver = class { observe() {} disconnect() {} };
+    const BROWSER_PERFORMANCE = null;
+    const window = {
+      __H2W_PERMISSION__: {
+        createPermissionClicker: () => ({ tryClick: () => ({ handled: false }) }),
+      },
+    };
+    const document = { hidden: false };
+    const Date = { now: () => ctx.now };
+    const scheduledTimers = [];
+    const setTimeout = (fn, ms) => {
+      const id = scheduledTimers.length + 1;
+      scheduledTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    };
+    const clearTimeout = (id) => {
+      const entry = scheduledTimers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    };
+    const wait = async (ms = 0) => {
+      ctx.now += Math.max(1, ms || 1);
+      if (typeof ctx.onWait === "function") await ctx.onWait(ms, ctx);
+    };
+    const runtimeAlive = () => true;
+    let siteActive = true;
+    let siteEpoch = 1;
+    const currentExperimentalSiteEpoch = () => siteEpoch;
+    const isExperimentalSiteEpochCurrent = (epoch) => siteActive && epoch === siteEpoch;
+    const isWakeSiteRequestCurrent = () => siteActive;
+    const normText = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+    const composerNorm = () => normText(ctx.composerText || "");
+    const composerHasSameWake = () => ctx.composerHasSameWake === true;
+    const isExtensionStaleComposer = () => false;
+    const normalizeHerdrMentionAlias = (value) => String(value || "").toLowerCase();
+    const currentHerdrRequiredApps = () => ctx.herdrApps || [];
+    const ADAPTER = {
+      name: ctx.adapterName,
+      capabilities: {
+        browserActuation: true,
+        stopGeneration: true,
+        sessionCreate: ctx.adapterName === "chatgpt",
+        sessionOpen: ctx.adapterName === "chatgpt",
+        chatModeGuard: ctx.adapterName === "chatgpt",
+        titleProjection: ctx.adapterName === "chatgpt",
+      },
+      policy: { submitAckTimeoutMs: 4000 },
+      needsMainWorldInsert: ctx.needsMainWorldInsert !== false,
+      prepareBrowserActuation: async () => {
+        if (typeof ctx.onPrepareActuation === "function") return ctx.onPrepareActuation(ctx);
+        return { ok: true, switched: false };
+      },
+      getConversationKey: () => (typeof ctx.getConvKey === "function" ? ctx.getConvKey(ctx) : ctx.currentConvKey),
+      getCanonicalConversationUrl: () => (ctx.canonicalObserved === false ? "" : ctx.currentConvKey),
+      getInputEl: () => ctx.input,
+      inputHasContent: () => (typeof ctx.getInputHasContent === "function" ? ctx.getInputHasContent(ctx) : ctx.inputHasContent === true),
+      getComposerTextWithoutAppPills: () => ctx.composerText || "",
+      getSelectedComposerApps: () => [],
+      getWatchMainWorldSelector: () => "#prompt-textarea",
+      composerHasOnlyAppPills: () => false,
+      getStopButtonCandidates: () => (ctx.stopVisible ? [ctx.stopButton] : []),
+      elementVisible: () => true,
+      getAcceptedUserAppIdentity: () => [],
+      getAccountObservation: ctx.hangIdentity
+        ? () => new Promise(() => {})
+        : (typeof ctx.getAccountObservation === "function"
+          ? () => ctx.getAccountObservation(ctx)
+          : async () => ({
+              nativeIdentity: typeof ctx.getLiveAccount === "function"
+                ? ctx.getLiveAccount(ctx)
+                : ctx.liveAccountNativeIdentity,
+              email: null,
+            })),
+      getAccountNativeIdentity: async () => (typeof ctx.getLiveAccount === "function"
+        ? ctx.getLiveAccount(ctx)
+        : ctx.liveAccountNativeIdentity),
+    };
+    const chatGptConversationId = () => {
+      const m = String(ADAPTER.getConversationKey() || "").match(/\\/c\\/([^/?#]+)/);
+      return m ? m[1] : null;
+    };
+    const sessionStorage = {
+      setItem: (k, v) => ctx.reservationWrites.push([k, v]),
+      removeItem: () => { ctx.reservationRemovals += 1; },
+    };
+    const BROWSER_SESSION_RESERVATION_STORAGE_KEY = "herdrBrowserSessionReservationV1";
+    const BROWSER_SESSION_CREATE_RESULT_UNMATCHED_GRACE_MS = 30000;
+    let registeredBrowserSessionRef = ctx.registeredSessionRef;
+    let registeredBrowserGeneration = ctx.registeredGeneration;
+    let registeredConvKey = ctx.registeredConvKey;
+    let registeredAccountNativeIdentity = ctx.registeredAccountNativeIdentity;
+    let lastPublishedAccountNativeIdentity = ctx.registeredAccountNativeIdentity;
+    const acceptedDispatchAssignments = new Map();
+    const providerCanonicalConversationObserved = () => ctx.canonicalObserved !== false;
+    const isTurnInProgress = () => (typeof ctx.isTurnInProgressFn === "function" ? ctx.isTurnInProgressFn(ctx) : ctx.turnInProgress === true);
+    const isComposerGenerating = () => isTurnInProgress();
+    const composerBusyReason = () => null;
+    const findSendButton = () => ctx.sendButton;
+    const isSendButton = (btn) => Boolean(btn) && btn.disabled !== true;
+    const dispatchEnterSubmit = () => {
+      ctx.enterSubmits += 1;
+      if (typeof ctx.onEnterSubmit === "function") ctx.onEnterSubmit(ctx);
+    };
+    const submitMainWorld = async () => { ctx.mainWorldSubmits += 1; return { ok: true }; };
+    const ensureRequiredComposerApps = async () => ({ ok: true, apps: [] });
+    const ensureTextAfterComposerAppSelection = async () => true;
+    const ensureCommitted = async (text) => {
+      ctx.composerText = text;
+      ctx.inputHasContent = true;
+      if (typeof ctx.onEnsureCommitted === "function") await ctx.onEnsureCommitted(ctx);
+      return true;
+    };
+    const clearComposer = async () => {
+      ctx.clearComposerCalls += 1;
+      ctx.composerText = "";
+      ctx.inputHasContent = false;
+    };
+    const clearAutomationDraft = async () => {
+      ctx.clearDraftCalls += 1;
+      return "cleared";
+    };
+    const waitForComposerIdle = async () => true;
+    const latestTurnForRole = (role) => {
+      if (role !== "user") return null;
+      return typeof ctx.latestUserTurn === "function" ? ctx.latestUserTurn(ctx) : null;
+    };
+    const resetRegistrationOnAccountSwitch = (nextId) => {
+      ctx.resetAccountSwitchCalls = (ctx.resetAccountSwitchCalls || 0) + 1;
+      if (registeredAccountNativeIdentity && nextId !== registeredAccountNativeIdentity) {
+        registeredBrowserSessionRef = null;
+        registeredBrowserGeneration = null;
+        registeredConvKey = null;
+        registeredAccountNativeIdentity = null;
+      } else if (!nextId && (registeredBrowserSessionRef || registeredAccountNativeIdentity)) {
+        registeredBrowserSessionRef = null;
+        registeredBrowserGeneration = null;
+        registeredConvKey = null;
+        registeredAccountNativeIdentity = null;
+      }
+    };
+    const registerCurrentConversation = async (reason) => {
+      ctx.registerCalls += 1;
+      ctx.registerReasons = ctx.registerReasons || [];
+      ctx.registerReasons.push(reason);
+      if (typeof ctx.onRegister === "function") {
+        const res = await ctx.onRegister(reason, ctx);
+        if (res) {
+          registeredConvKey = res.convKey ?? ADAPTER.getConversationKey();
+          registeredBrowserSessionRef = res.sessionRef ?? null;
+          registeredBrowserGeneration = res.generation ?? 17;
+          registeredAccountNativeIdentity = res.accountNativeIdentity ?? null;
+        }
+        return res;
+      }
+      return null;
+    };
+    const observeBrowserResultSettlement = async () => {
+      ctx.observeSettlementCalls += 1;
+      if (typeof ctx.onObserveSettlement === "function") return ctx.onObserveSettlement(ctx);
+      return true;
+    };
+    let snapshotIndex = 0;
+    const fetchChatGptConversationSnapshot = async () => {
+      if (typeof ctx.onSnapshot === "function") return ctx.onSnapshot(ctx);
+      const val = ctx.snapshots[Math.min(snapshotIndex, ctx.snapshots.length - 1)] || { ok: false };
+      snapshotIndex += 1;
+      return val;
+    };
+    let userSnapshotCalls = 0;
+    const providerMessageSnapshot = (role) => {
+      if (role === "assistant") return ctx.assistantSnapshot;
+      const first = userSnapshotCalls === 0;
+      userSnapshotCalls += 1;
+      return first ? ctx.domBefore : ctx.domAfter;
+    };
+    const projectChatGptConversationTitle = async () => {
+      ctx.titleProjectionCalls += 1;
+      return { status: "applied", changed: true, provider: "chatgpt", readback_verified: true };
+    };
+    ${wakeSource.slice(evidenceStart, evidenceEnd)}
+    ${wakeSource.slice(helperStart, helperEnd)}
+    ${wakeSource.slice(wakeSubmitStart, wakeSubmitEnd)}
+    ${wakeSource.slice(baselineHelperStart, commandEnd)}
+    return {
+      performBrowserActuationCommand,
+      acceptedDispatchAssignments,
+      getRegistrationState: () => ({
+        registeredBrowserSessionRef,
+        registeredBrowserGeneration,
+        registeredConvKey,
+        registeredAccountNativeIdentity,
+      }),
+      flushTimers: () => {
+        for (const t of scheduledTimers) {
+          if (!t.cleared) t.fn();
+        }
+      },
+    };
+  `)(state);
+
+  return { ...api, ctx: state };
+}
+
+test("user prevents Stop success when account switches before or during Stop wait | Given ChatGPT, Claude, or Grok with a visible Stop control | When account switches before click or while waiting for Stop to settle | Then before-click refuses with zero clicks and mid-wait stays uncertain without reporting stopped", { timeout: 10000 }, async () => {
+  for (const adapterName of ["chatgpt", "claude", "grok"]) {
+    // 1. Account switched before Stop click -> zero clicks, resource_available: false.
+    const beforeClick = actuationRevalidationHarness({
+      adapterName,
+      currentConvKey: adapterName === "chatgpt"
+        ? "https://chatgpt.com/c/current"
+        : (adapterName === "claude"
+          ? "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000"
+          : "https://grok.com/c/123e4567-e89b-12d3-a456-426614174000"),
+      registeredConvKey: adapterName === "chatgpt"
+        ? "https://chatgpt.com/c/current"
+        : (adapterName === "claude"
+          ? "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000"
+          : "https://grok.com/c/123e4567-e89b-12d3-a456-426614174000"),
+      stopVisible: true,
+      registeredAccountNativeIdentity: "acct-A",
+      liveAccountNativeIdentity: "acct-B",
+    });
+    const beforeEvidence = await beforeClick.performBrowserActuationCommand({
+      operation: "herdr_mcp.browser_dispatch.stop",
+      expected_generation: 17,
+      params: { session_ref: "br_" + "a".repeat(64), provider: adapterName },
+    });
+    assert.equal(beforeClick.ctx.stopClicks, 0, `${adapterName} must not click Stop after account switch`);
+    assert.equal(beforeEvidence.command_accepted, false);
+    assert.equal(beforeEvidence.resource_available, false);
+    assert.equal(beforeEvidence.result?.error, "browser_stop_account_mismatch");
+
+    // 2. Account switched after Stop click while waiting for stop control disappearance -> uncertain, NOT generation_stopped.
+    const convKey = adapterName === "chatgpt"
+      ? "https://chatgpt.com/c/current"
+      : (adapterName === "claude"
+        ? "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000"
+        : "https://grok.com/c/123e4567-e89b-12d3-a456-426614174000");
+    const duringWait = actuationRevalidationHarness({
+      adapterName,
+      currentConvKey: convKey,
+      registeredConvKey: convKey,
+      stopVisible: true,
+      registeredAccountNativeIdentity: "acct-A",
+      liveAccountNativeIdentity: "acct-A",
+      onStopClick: (s) => { s.liveAccountNativeIdentity = "acct-B"; },
+    });
+    const midEvidence = await duringWait.performBrowserActuationCommand({
+      operation: "herdr_mcp.browser_dispatch.stop",
+      expected_generation: 17,
+      params: { session_ref: "br_" + "a".repeat(64), provider: adapterName },
+    });
+    assert.equal(duringWait.ctx.stopClicks, 1);
+    assert.equal(midEvidence.command_accepted, true);
+    assert.equal(midEvidence.resource_available, true);
+    assert.equal(midEvidence.rejected, false);
+    assert.equal(midEvidence.generation_stopped, false, `${adapterName} must not treat disappeared Stop on account B as stopped`);
+    assert.equal(midEvidence.generation_status_observed, false);
+    assert.equal(midEvidence.generation_owner, null);
+    assert.equal(midEvidence.result?.error, "browser_stop_account_mismatch");
+  }
+});
+
+test("user blocks draft clear and submit before mutation and keeps post-submit switch uncertain | Given recoverable draft or mid-dispatch account switch | When dispatch.submit runs | Then switch before clear or before Enter refuses with zero mutation and switch after Enter stays uncertain", { timeout: 10000 }, async () => {
+  // 1. Account switched before recoverable draft cleanup -> clearComposer never called.
+  const prompt = "my prompt";
+  const promptSha = Buffer.from(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode(prompt))).toString("hex");
+  const beforeClear = actuationRevalidationHarness({
+    inputHasContent: true,
+    composerText: prompt,
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-B",
+  });
+  const beforeClearRes = await beforeClear.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: {
+      session_ref: "br_" + "a".repeat(64),
+      message: prompt,
+      required_apps: [],
+      recoverable_automation_draft_sha256s: [promptSha],
+    },
+  });
+  assert.equal(beforeClear.ctx.clearComposerCalls, 0, "must not clear composer after account switch");
+  assert.equal(beforeClear.ctx.enterSubmits, 0);
+  assert.equal(beforeClearRes.command_accepted, false);
+  assert.equal(beforeClearRes.resource_available, false);
+  assert.equal(beforeClearRes.result?.error, "browser_dispatch_account_mismatch");
+
+  // 2. Account switched right after MAIN-world insert and before Enter -> zero Enter submits, zero draft clear.
+  const beforeEnter = actuationRevalidationHarness({
+    snapshots: [{ ok: true, userMessageId: "user-1", userText: "prior" }],
+    onEnsureCommitted: (s) => { s.liveAccountNativeIdentity = "acct-B"; },
+  });
+  const beforeEnterRes = await beforeEnter.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: { session_ref: "br_" + "a".repeat(64), message: prompt, required_apps: [] },
+  });
+  assert.equal(beforeEnter.ctx.enterSubmits, 0, "must not press Enter after account switch");
+  assert.equal(beforeEnter.ctx.clearDraftCalls, 0, "must not mutate account B composer with draft cleanup");
+  assert.equal(beforeEnterRes.command_accepted, false);
+  assert.equal(beforeEnterRes.resource_available, false);
+  assert.equal(beforeEnterRes.result?.error, "browser_dispatch_account_mismatch");
+
+  // 3. Account switched after Enter -> stays uncertain, does not write acceptedDispatchAssignments.
+  let snapshotCall = 0;
+  const afterEnter = actuationRevalidationHarness({
+    onEnterSubmit: (s) => { s.liveAccountNativeIdentity = "acct-B"; },
+    onSnapshot: () => {
+      snapshotCall += 1;
+      return snapshotCall === 1
+        ? { ok: true, userMessageId: "user-1", userText: "prior" }
+        : { ok: true, userMessageId: "user-2", userText: prompt, messageId: "asst-2" };
+    },
+  });
+  const afterEnterRes = await afterEnter.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "f".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: { session_ref: "br_" + "a".repeat(64), message: prompt, required_apps: [] },
+  });
+  assert.equal(afterEnter.ctx.enterSubmits, 1);
+  assert.equal(afterEnterRes.command_accepted, true);
+  assert.equal(afterEnterRes.resource_available, true);
+  assert.equal(afterEnterRes.rejected, false);
+  assert.equal(afterEnterRes.accepted_message_observed, false);
+  assert.equal(afterEnterRes.message_baseline_advanced, false);
+  assert.equal(afterEnterRes.generation_owner, null);
+  assert.equal(afterEnterRes.result?.error, "browser_dispatch_account_mismatch");
+  assert.equal(afterEnter.acceptedDispatchAssignments.size, 0);
+});
+
+test("user handles reload registration safely at actuation points | Given a freshly reloaded tab without local registration state | When actuation re-checks identity | Then same-account succeeds, switched account refuses with zero mutation, and unavailable identity fails closed", { timeout: 10000 }, async () => {
+  const sessionA = "br_" + "a".repeat(64);
+  const sessionB = "br_" + "b".repeat(64);
+
+  // 1. Reloaded tab still under account A: registers once and succeeds.
+  let snapA = 0;
+  const sameAfterReload = actuationRevalidationHarness({
+    registeredSessionRef: null,
+    registeredGeneration: null,
+    registeredConvKey: null,
+    registeredAccountNativeIdentity: null,
+    liveAccountNativeIdentity: "acct-A",
+    onRegister: async (_reason, s) => ({
+      sessionRef: sessionA,
+      generation: 17,
+      convKey: "https://chatgpt.com/c/current",
+      accountNativeIdentity: s.liveAccountNativeIdentity,
+    }),
+    onSnapshot: () => {
+      snapA += 1;
+      return snapA === 1
+        ? { ok: true, userMessageId: "u1", userText: "prior" }
+        : { ok: true, userMessageId: "u2", userText: "hello", messageId: "a2" };
+    },
+    latestUserTurn: (s) => (s.enterSubmits >= 1 ? { innerText: "hello" } : null),
+    isTurnInProgressFn: (s) => s.enterSubmits >= 1,
+  });
+  const okRes = await sameAfterReload.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "3".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: { session_ref: sessionA, message: "hello", required_apps: [] },
+  });
+  assert.equal(sameAfterReload.ctx.registerCalls, 1);
+  assert.equal(okRes.accepted_message_observed, true);
+  assert.equal(okRes.result?.accepted_user_message_ref, "u2");
+
+  // 2. Reloaded tab now under account B -> refuses before any submit with zero mutation.
+  const switchedAfterReload = actuationRevalidationHarness({
+    registeredSessionRef: null,
+    registeredGeneration: null,
+    registeredConvKey: null,
+    registeredAccountNativeIdentity: null,
+    liveAccountNativeIdentity: "acct-B",
+    onRegister: async (_reason, s) => ({
+      sessionRef: sessionB,
+      generation: 17,
+      convKey: "https://chatgpt.com/c/current",
+      accountNativeIdentity: s.liveAccountNativeIdentity,
+    }),
+  });
+  const switchedRes = await switchedAfterReload.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "4".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: { session_ref: sessionA, message: "hello", required_apps: [] },
+  });
+  assert.equal(switchedAfterReload.ctx.enterSubmits, 0);
+  assert.equal(switchedRes.command_accepted, false);
+  assert.equal(switchedRes.resource_available, false);
+  assert.equal(switchedRes.result?.error, "browser_dispatch_account_mismatch");
+
+  // 3. Reloaded tab with unreadable/unavailable identity -> fails closed with zero mutation.
+  const unavailableAfterReload = actuationRevalidationHarness({
+    registeredSessionRef: null,
+    registeredGeneration: null,
+    registeredConvKey: null,
+    registeredAccountNativeIdentity: null,
+    liveAccountNativeIdentity: null,
+  });
+  const unavailRes = await unavailableAfterReload.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "5".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.submit",
+    expected_generation: 17,
+    params: { session_ref: sessionA, message: "hello", required_apps: [] },
+  });
+  assert.equal(unavailableAfterReload.ctx.enterSubmits, 0);
+  assert.equal(unavailRes.command_accepted, false);
+  assert.equal(unavailRes.resource_available, false);
+  assert.equal(unavailRes.result?.error, "browser_dispatch_account_unavailable");
+});
+
+test("user allows normal create route replacement while blocking account switch during create | Given session.create on launcher | When navigating to the new conversation under the same account vs after switching to account B | Then same-account create succeeds and switched-account create stays uncertain without registering or projecting title", { timeout: 10000 }, async () => {
+  const newConv = "https://chatgpt.com/c/new-conv-1";
+  const newSessionRef = "br_" + "9".repeat(64);
+  const reservationRef = "bsr_" + "8".repeat(64);
+
+  // 1. Normal replacement route under same account (even if route watcher transiently cleared registeredAccountNativeIdentity).
+  let navigated = false;
+  const normalCreate = actuationRevalidationHarness({
+    currentConvKey: "https://chatgpt.com",
+    registeredConvKey: "https://chatgpt.com",
+    registeredSessionRef: null,
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-A",
+    getConvKey: (s) => s.currentConvKey,
+    onEnterSubmit: (s) => {
+      navigated = true;
+      s.currentConvKey = newConv;
+      // Simulate route change clearing local registration state transiently before browser-session-create registers.
+    },
+    onSnapshot: () => (navigated
+      ? { ok: true, userMessageId: "user-new-1", userText: "first turn", messageId: "asst-new-1" }
+      : { ok: false }),
+    latestUserTurn: () => (navigated ? { innerText: "first turn" } : null),
+    onRegister: async () => ({
+      sessionRef: newSessionRef,
+      generation: 17,
+      convKey: newConv,
+      accountNativeIdentity: "acct-A",
+    }),
+  });
+  const normalRes = await normalCreate.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "6".repeat(64),
+    operation: "herdr_mcp.browser_session.create",
+    expected_generation: 17,
+    params: { reservation_ref: reservationRef, message: "first turn", required_apps: [], display_label: "Worker" },
+  });
+  assert.equal(normalRes.command_accepted, true);
+  assert.equal(normalRes.accepted_message_observed, true);
+  assert.equal(normalRes.stable_resource_ref_observed, true);
+  assert.equal(normalRes.lifecycle_observed, true);
+  assert.equal(normalRes.canonical_url_observed, true);
+  assert.equal(normalCreate.ctx.titleProjectionCalls, 1);
+
+  // 2. Account switch to B during post-submit replacement route -> uncertain, no register, no title projection, clears reservation.
+  let switchedNav = false;
+  const switchedCreate = actuationRevalidationHarness({
+    currentConvKey: "https://chatgpt.com",
+    registeredConvKey: "https://chatgpt.com",
+    registeredSessionRef: null,
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-A",
+    getConvKey: (s) => s.currentConvKey,
+    onEnterSubmit: (s) => {
+      switchedNav = true;
+      s.currentConvKey = newConv;
+      s.liveAccountNativeIdentity = "acct-B";
+    },
+    onSnapshot: () => (switchedNav
+      ? { ok: true, userMessageId: "user-foreign", userText: "first turn", messageId: "asst-foreign" }
+      : { ok: false }),
+    latestUserTurn: () => (switchedNav ? { innerText: "first turn" } : null),
+  });
+  const switchedRes = await switchedCreate.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "7".repeat(64),
+    operation: "herdr_mcp.browser_session.create",
+    expected_generation: 17,
+    params: { reservation_ref: reservationRef, message: "first turn", required_apps: [], display_label: "Worker" },
+  });
+  assert.equal(switchedRes.command_accepted, true);
+  assert.equal(switchedRes.resource_available, true);
+  assert.equal(switchedRes.rejected, false);
+  assert.equal(switchedRes.accepted_message_observed, false);
+  assert.equal(switchedRes.stable_resource_ref_observed, false);
+  assert.equal(switchedRes.result?.error, "browser_create_account_mismatch");
+  assert.equal(switchedCreate.ctx.registerCalls, 0);
+  assert.equal(switchedCreate.ctx.titleProjectionCalls, 0);
+  assert.equal(switchedCreate.ctx.reservationRemovals, 1);
+});
+
+test("user blocks reconcile when account switches before or mid-reconcile | Given dispatch.reconcile for session A | When account switches before reconcile, during snapshot read, or during settle_result wait | Then no acceptance or settlement state is recorded", { timeout: 10000 }, async () => {
+  const sessionA = "br_" + "a".repeat(64);
+  const prompt = "reconciled prompt";
+  const promptSha = Buffer.from(await webcrypto.subtle.digest("SHA-256", new TextEncoder().encode(prompt))).toString("hex");
+
+  // 1. Account switched before reconcile -> refused, zero writes.
+  const beforeReconcile = actuationRevalidationHarness({
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-B",
+    snapshots: [{ ok: true, userMessageId: "u-9", userText: prompt }],
+  });
+  const beforeRes = await beforeReconcile.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "a".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.reconcile",
+    expected_generation: 17,
+    params: { session_ref: sessionA, message_sha256: promptSha, message_canonical_sha256: promptSha },
+  });
+  assert.equal(beforeRes.command_accepted, false);
+  assert.equal(beforeRes.resource_available, false);
+  assert.equal(beforeRes.accepted_message_observed, false);
+  assert.equal(beforeRes.result?.error, "browser_reconcile_account_mismatch");
+  assert.equal(beforeReconcile.acceptedDispatchAssignments.size, 0);
+
+  // 2. Account switched during fetchChatGptConversationSnapshot inside digest-reconcile -> refused, zero acceptance/assignment.
+  const midDigest = actuationRevalidationHarness({
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-A",
+    onSnapshot: (s) => {
+      s.liveAccountNativeIdentity = "acct-B";
+      return { ok: true, userMessageId: "u-10", userText: prompt, messageId: "a-10" };
+    },
+  });
+  const midDigestRes = await midDigest.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "b".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.reconcile",
+    expected_generation: 17,
+    params: { session_ref: sessionA, message_sha256: promptSha, message_canonical_sha256: promptSha },
+  });
+  assert.equal(midDigestRes.resource_available, false);
+  assert.equal(midDigestRes.accepted_message_observed, false);
+  assert.equal(midDigestRes.result?.error, "browser_reconcile_account_mismatch");
+  assert.equal(midDigest.acceptedDispatchAssignments.size, 0);
+
+  // 3. Account switched during wait(1050) inside settle_result: true -> skips second settlement observe.
+  const midSettle = actuationRevalidationHarness({
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-A",
+    onObserveSettlement: async () => false,
+    onWait: async (_ms, s) => { s.liveAccountNativeIdentity = "acct-B"; },
+  });
+  const midSettleRes = await midSettle.performBrowserActuationCommand({
+    dispatch_id: "bd_" + "c".repeat(64),
+    operation: "herdr_mcp.browser_dispatch.reconcile",
+    expected_generation: 17,
+    params: {
+      session_ref: sessionA,
+      settle_result: true,
+      accepted_user_message_ref: "u-11",
+    },
+  });
+  assert.equal(midSettle.ctx.observeSettlementCalls, 1, "must not run second settlement observe after account switch");
+  assert.equal(midSettleRes.resource_available, false);
+  assert.equal(midSettleRes.result?.error, "browser_reconcile_account_mismatch");
 });

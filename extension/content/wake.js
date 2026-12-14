@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.260";
+const H2W_CONTENT_VERSION = "0.1.261";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -548,11 +548,45 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   // ---- MAIN-world insertion for contenteditable sites ----
-  function insertMainWorld(text, selector, append = false) {
-    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
-      return Promise.resolve({ ok: false, error: "experimental-site-disabled" });
+  function activeActuationGuard() {
+    return typeof globalThis !== "undefined"
+      ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null)
+      : null;
+  }
+  async function verifyActiveActuationGuard(options = null) {
+    const guard = activeActuationGuard();
+    if (!guard) return { ok: true, guard: null };
+    if (guard.identityInvalidated) {
+      return {
+        ok: false,
+        guard,
+        kind: guard.failureKind || "mismatch",
+        reason: guard.failureReason || "browser_dispatch_account_mismatch",
+      };
     }
-    return new Promise((resolve) => {
+    if (typeof guard.verify === "function") {
+      const check = await guard.verify(options);
+      if (!check?.ok) return { ...check, guard };
+    }
+    return { ok: true, guard };
+  }
+  function activeActuationScopePayload(guard) {
+    if (!guard) return {};
+    return {
+      ...(guard.expectedSessionRef ? { expectedSessionRef: guard.expectedSessionRef } : {}),
+      ...(guard.expectedAccountRef ? { expectedAccountRef: guard.expectedAccountRef } : {}),
+      ...(guard.expectedGeneration ? { expectedGeneration: guard.expectedGeneration } : {}),
+    };
+  }
+  async function insertMainWorld(text, selector, append = false) {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+      return { ok: false, error: "experimental-site-disabled" };
+    }
+    const guardCheck = await verifyActiveActuationGuard();
+    if (!guardCheck.ok) {
+      return { ok: false, error: guardCheck.reason || "account-identity-mismatch" };
+    }
+    return await new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage({
           type: "h2w_insert_main",
@@ -561,6 +595,7 @@ function normalizeHerdrMentionAlias(value) {
           text,
           selector,
           append,
+          ...activeActuationScopePayload(guardCheck.guard),
         }, (resp) => {
           if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: "no-response" });
           else resolve(resp);
@@ -568,17 +603,22 @@ function normalizeHerdrMentionAlias(value) {
       } catch (e) { resolve({ ok: false, error: String(e) }); }
     });
   }
-  function submitMainWorld(selector) {
+  async function submitMainWorld(selector) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
-      return Promise.resolve({ ok: false, error: "experimental-site-disabled" });
+      return { ok: false, error: "experimental-site-disabled" };
     }
-    return new Promise((resolve) => {
+    const guardCheck = await verifyActiveActuationGuard();
+    if (!guardCheck.ok) {
+      return { ok: false, error: guardCheck.reason || "account-identity-mismatch" };
+    }
+    return await new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage({
           type: "h2w_submit_main",
           site: ADAPTER.name,
           convKey: typeof ADAPTER.getConversationKey === "function" ? ADAPTER.getConversationKey() : null,
           selector,
+          ...activeActuationScopePayload(guardCheck.guard),
         }, (resp) => {
           if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: "no-response" });
           else resolve(resp);
@@ -597,16 +637,19 @@ function normalizeHerdrMentionAlias(value) {
   async function ensureCommitted(text, maxAttempts = 3) {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifyActiveActuationGuard()).ok) return false;
       if (mainWorldCommitted(text)) return true;
       if (attempt > 0) console.warn(`[h2w] insertion attempt ${attempt + 1}: "${text.slice(0, 30)}..."`);
       const selector = ADAPTER.getWatchMainWorldSelector();
       if (!selector) return false;
       const r = await insertMainWorld(text, selector);
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifyActiveActuationGuard()).ok) return false;
       if (!r.ok) return false;
       for (let i = 0; i < 10; i++) {
         await wait(200);
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+        if (!(await verifyActiveActuationGuard()).ok) return false;
         if (mainWorldCommitted(text)) return true;
       }
     }
@@ -615,15 +658,18 @@ function normalizeHerdrMentionAlias(value) {
 
   async function ensureAppendedCommitted(text) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifyActiveActuationGuard()).ok) return false;
     if (mainWorldCommitted(text)) return true;
     const selector = ADAPTER.getWatchMainWorldSelector();
     if (!selector) return false;
     const result = await insertMainWorld(text, selector, true);
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifyActiveActuationGuard()).ok) return false;
     if (!result.ok) return false;
     for (let i = 0; i < 10; i += 1) {
       await wait(100);
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifyActiveActuationGuard()).ok) return false;
       if (mainWorldCommitted(text)) return true;
     }
     return mainWorldCommitted(text);
@@ -631,16 +677,19 @@ function normalizeHerdrMentionAlias(value) {
 
   async function ensureTextAfterComposerAppSelection(text) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifyActiveActuationGuard()).ok) return false;
     const selector = ADAPTER.getWatchMainWorldSelector();
     if (!selector) return false;
     // Keep the provider-owned app pill. Replacing the composer value after
     // selection removes the pill, so append through the editor path.
     const result = await insertMainWorld(` ${text}`, selector, true);
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifyActiveActuationGuard()).ok) return false;
     if (!result.ok) return false;
     for (let i = 0; i < 10; i += 1) {
       await wait(100);
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifyActiveActuationGuard()).ok) return false;
       if (mainWorldCommitted(text)) return true;
     }
     return mainWorldCommitted(text);
@@ -705,6 +754,7 @@ function normalizeHerdrMentionAlias(value) {
   }
   async function clearComposer() {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return;
+    if (!(await verifyActiveActuationGuard()).ok) return;
     if (ADAPTER.needsMainWorldInsert) {
       const selector = ADAPTER.getWatchMainWorldSelector();
       if (selector) await insertMainWorld("", selector);
@@ -1065,6 +1115,12 @@ function normalizeHerdrMentionAlias(value) {
   // Remove only the `@<app>` search text this automation typed, and wait until
   // the editor model is empty so ChatGPT does not persist it as a Project draft.
   async function clearAutomationSearch(app) {
+    const guard = typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null;
+    if (guard?.identityInvalidated) return;
+    if (guard && typeof guard.verify === "function") {
+      const check = await guard.verify();
+      if (!check?.ok) return;
+    }
     // The composer was verified empty before typing, so `@<app>` (search) or
     // `<app>` (a consumed suggestion without a recognised pill) is ours.
     const ours = () => {
@@ -1074,16 +1130,27 @@ function normalizeHerdrMentionAlias(value) {
     if (ours()) {
       await new Promise((resolve) => {
         try {
-          chrome.runtime.sendMessage({ type: 'h2w_type_trusted_mention', keyword: app, mode: 'clear' }, () => {
+          chrome.runtime.sendMessage({
+            type: 'h2w_type_trusted_mention',
+            keyword: app,
+            mode: 'clear',
+            ...(guard?.expectedSessionRef ? { expectedSessionRef: guard.expectedSessionRef } : {}),
+            ...(guard?.expectedAccountRef ? { expectedAccountRef: guard.expectedAccountRef } : {}),
+            ...(guard?.expectedGeneration ? { expectedGeneration: guard.expectedGeneration } : {}),
+          }, () => {
             void chrome.runtime.lastError;
             resolve();
           });
         } catch (_) { resolve(); }
       });
     }
+    if (guard && typeof guard.verify === "function" && !(await guard.verify())?.ok) return;
     if (ADAPTER.getComposerTextWithoutAppPills() !== '' && ours()) await clearComposer();
     const deadline = Date.now() + 1500;
-    while (ADAPTER.getComposerTextWithoutAppPills() !== '' && Date.now() < deadline) await wait(100);
+    while (ADAPTER.getComposerTextWithoutAppPills() !== '' && Date.now() < deadline) {
+      await wait(100);
+      if (guard && typeof guard.verify === "function" && !(await guard.verify())?.ok) return;
+    }
     // Give the provider a moment to persist the cleared draft before teardown.
     await wait(300);
   }
@@ -1093,6 +1160,12 @@ function normalizeHerdrMentionAlias(value) {
   // ignored), so ChatGPT does not persist it as a Project new-chat draft.
   // A user-authored or different draft is never touched.
   async function clearAutomationDraft(message) {
+    const guard = typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null;
+    if (guard?.identityInvalidated) return "identity_invalidated";
+    if (guard && typeof guard.verify === "function") {
+      const check = await guard.verify();
+      if (!check?.ok) return "identity_invalidated";
+    }
     const canonical = canonicalAcceptanceText;
     const expected = canonical(message);
     const currentText = () => typeof ADAPTER.getComposerTextWithoutAppPills === "function"
@@ -1102,7 +1175,12 @@ function normalizeHerdrMentionAlias(value) {
     if (!ours()) return currentText() === "" ? "empty" : "not_ours";
     await clearComposer();
     const deadline = Date.now() + 1500;
-    while (currentText() !== "" && Date.now() < deadline) await wait(100);
+    while (currentText() !== "" && Date.now() < deadline) {
+      await wait(100);
+      if (guard && typeof guard.verify === "function" && !(await guard.verify())?.ok) {
+        return "identity_invalidated";
+      }
+    }
     await wait(300);
     return currentText() === "" ? "cleared" : "clear_failed";
   }
@@ -1120,7 +1198,22 @@ function normalizeHerdrMentionAlias(value) {
         || !ADAPTER.needsMainWorldInsert) {
       return { ok: false, error: 'required-apps-unsupported' };
     }
+    const guard = typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null;
+    const verifyAppGuard = async () => {
+      if (!guard) return { ok: true };
+      if (guard.identityInvalidated) {
+        return { ok: false, reason: guard.failureReason || 'browser_dispatch_account_mismatch' };
+      }
+      return typeof guard.verify === "function" ? guard.verify() : { ok: true };
+    };
+    const scopePayload = guard ? {
+      ...(guard.expectedSessionRef ? { expectedSessionRef: guard.expectedSessionRef } : {}),
+      ...(guard.expectedAccountRef ? { expectedAccountRef: guard.expectedAccountRef } : {}),
+      ...(guard.expectedGeneration ? { expectedGeneration: guard.expectedGeneration } : {}),
+    } : {};
     for (const app of requested) {
+      const preAppCheck = await verifyAppGuard();
+      if (!preAppCheck.ok) return { ok: false, error: preAppCheck.reason || 'browser_dispatch_account_mismatch' };
       if (ADAPTER.getSelectedComposerApps().includes(app)) continue;
       // The provider's native @ mention autocomplete is the sole App picker.
       // Preserve existing pills but never overwrite a real composer draft.
@@ -1135,14 +1228,22 @@ function normalizeHerdrMentionAlias(value) {
       if (typeof document.hasFocus === 'function' && !document.hasFocus()) {
         await new Promise((resolve) => {
           try {
-            chrome.runtime.sendMessage({ type: 'h2w_focus_own_tab' }, () => {
+            chrome.runtime.sendMessage({ type: 'h2w_focus_own_tab', ...scopePayload }, () => {
               void chrome.runtime.lastError;
               resolve();
             });
           } catch (_) { resolve(); }
         });
         const focusDeadline = Date.now() + 1500;
-        while (!document.hasFocus() && Date.now() < focusDeadline) await wait(100);
+        while (!document.hasFocus() && Date.now() < focusDeadline) {
+          await wait(100);
+          const focusCheck = await verifyAppGuard();
+          if (!focusCheck.ok) return { ok: false, error: focusCheck.reason || 'browser_dispatch_account_mismatch' };
+        }
+      }
+      const beforeInputFocusCheck = await verifyAppGuard();
+      if (!beforeInputFocusCheck.ok) {
+        return { ok: false, error: beforeInputFocusCheck.reason || 'browser_dispatch_account_mismatch' };
       }
       try { ADAPTER.getInputEl()?.focus(); } catch (_) {}
       const selector = ADAPTER.getWatchMainWorldSelector();
@@ -1158,25 +1259,45 @@ function normalizeHerdrMentionAlias(value) {
       const trusted = selector && ADAPTER.getSelectedComposerApps().length === 0
         ? await new Promise((resolve) => {
           try {
-            chrome.runtime.sendMessage({ type: 'h2w_type_trusted_mention', keyword: app }, (resp) => {
+            chrome.runtime.sendMessage({ type: 'h2w_type_trusted_mention', keyword: app, ...scopePayload }, (resp) => {
               if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: 'no-response' });
               else resolve(resp);
             });
           } catch (_) { resolve({ ok: false, error: 'no-response' }); }
         })
         : { ok: false, error: 'trusted-input-skipped' };
+      const afterTrustedCheck = await verifyAppGuard();
+      if (!afterTrustedCheck.ok) {
+        return { ok: false, error: afterTrustedCheck.reason || 'browser_dispatch_account_mismatch' };
+      }
       if (trusted.ok) {
         searchInserted = true;
       } else {
         if (ADAPTER.getComposerTextWithoutAppPills() !== '') {
           // A failed trusted attempt may have typed part of the search text.
           await clearComposer();
+          const afterClearCheck = await verifyAppGuard();
+          if (!afterClearCheck.ok) {
+            return { ok: false, error: afterClearCheck.reason || 'browser_dispatch_account_mismatch' };
+          }
         }
         const prefix = selector ? await insertMainWorld('@', selector, ADAPTER.getSelectedComposerApps().length > 0) : null;
+        const afterPrefixCheck = await verifyAppGuard();
+        if (!afterPrefixCheck.ok) {
+          return { ok: false, error: afterPrefixCheck.reason || 'browser_dispatch_account_mismatch' };
+        }
         if (!prefix?.ok) return { ok: false, error: 'required-app-not-found' };
         searchInserted = true;
         await wait(100);
+        const beforeSearchCheck = await verifyAppGuard();
+        if (!beforeSearchCheck.ok) {
+          return { ok: false, error: beforeSearchCheck.reason || 'browser_dispatch_account_mismatch' };
+        }
         const search = await insertMainWorld(app, selector, true);
+        const afterSearchCheck = await verifyAppGuard();
+        if (!afterSearchCheck.ok) {
+          return { ok: false, error: afterSearchCheck.reason || 'browser_dispatch_account_mismatch' };
+        }
         if (!search?.ok) {
           await clearComposer();
           return { ok: false, error: 'required-app-not-found' };
@@ -1186,6 +1307,10 @@ function normalizeHerdrMentionAlias(value) {
       const searchDeadline = Date.now() + 3000;
       do {
         await wait(100);
+        const waitCandidateCheck = await verifyAppGuard();
+        if (!waitCandidateCheck.ok) {
+          return { ok: false, error: waitCandidateCheck.reason || 'browser_dispatch_account_mismatch' };
+        }
         candidates = ADAPTER.getComposerAppCandidates(app);
         if (!candidates.length && typeof ADAPTER.getComposerAppSuggestionButtons === 'function') {
           candidates = ADAPTER.getComposerAppSuggestionButtons(app)
@@ -1211,6 +1336,10 @@ function normalizeHerdrMentionAlias(value) {
           } : probe,
         };
       }
+      const beforeSelectClickCheck = await verifyAppGuard();
+      if (!beforeSelectClickCheck.ok) {
+        return { ok: false, error: beforeSelectClickCheck.reason || 'browser_dispatch_account_mismatch' };
+      }
       {
         // Suggestion rows may act on mousedown (to keep editor focus), so emit
         // the full pointer sequence on the single verified candidate.
@@ -1228,6 +1357,10 @@ function normalizeHerdrMentionAlias(value) {
       while (Date.now() < selectedDeadline) {
         if (ADAPTER.getSelectedComposerApps().includes(app)) break;
         await wait(100);
+        const waitSelectedCheck = await verifyAppGuard();
+        if (!waitSelectedCheck.ok) {
+          return { ok: false, error: waitSelectedCheck.reason || 'browser_dispatch_account_mismatch' };
+        }
       }
       if (!ADAPTER.getSelectedComposerApps().includes(app)
           || ADAPTER.getComposerTextWithoutAppPills() !== '') {
@@ -1235,6 +1368,10 @@ function normalizeHerdrMentionAlias(value) {
         if (searchInserted) await clearAutomationSearch(app);
         return { ok: false, error: 'required-app-selection-not-observed', app_selection_probe: probe };
       }
+    }
+    const finalAppCheck = await verifyAppGuard();
+    if (!finalAppCheck.ok) {
+      return { ok: false, error: finalAppCheck.reason || 'browser_dispatch_account_mismatch' };
     }
     const selected = ADAPTER.getSelectedComposerApps();
     return { ok: requested.every((app) => selected.includes(app)), apps: selected };
@@ -1304,6 +1441,31 @@ function normalizeHerdrMentionAlias(value) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
       return { ok: false, attempted: false, error: "experimental-site-disabled" };
     }
+    const actuationGuard = options?.actuationGuard
+      || (typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null);
+    const verifyOnceGuard = async (verifyOpts = null) => {
+      if (!actuationGuard) return { ok: true };
+      if (actuationGuard.identityInvalidated) {
+        return {
+          ok: false,
+          kind: actuationGuard.failureKind || "mismatch",
+          reason: actuationGuard.failureReason || "browser_dispatch_account_mismatch",
+        };
+      }
+      if (typeof actuationGuard.verify === "function") {
+        return actuationGuard.verify(verifyOpts);
+      }
+      return { ok: true };
+    };
+    const initialCheck = await verifyOnceGuard();
+    if (!initialCheck.ok) {
+      return {
+        ok: false,
+        attempted: false,
+        identityInvalidated: true,
+        error: initialCheck.reason || "browser_dispatch_account_mismatch",
+      };
+    }
     if (isComposerGenerating()) {
       return { ok: false, attempted: false, error: "composer-busy" };
     }
@@ -1315,11 +1477,29 @@ function normalizeHerdrMentionAlias(value) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
       return { ok: false, attempted: false, error: "experimental-site-disabled" };
     }
+    const afterWaitCheck = await verifyOnceGuard();
+    if (!afterWaitCheck.ok) {
+      return {
+        ok: false,
+        attempted: false,
+        identityInvalidated: true,
+        error: afterWaitCheck.reason || "browser_dispatch_account_mismatch",
+      };
+    }
     const buttonDeadline = Date.now() + 1200;
     let btn = null;
     do {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
         return { ok: false, attempted: false, error: "experimental-site-disabled" };
+      }
+      const loopCheck = await verifyOnceGuard();
+      if (!loopCheck.ok) {
+        return {
+          ok: false,
+          attempted: false,
+          identityInvalidated: true,
+          error: loopCheck.reason || "browser_dispatch_account_mismatch",
+        };
       }
       btn = findSendButton();
       if (isSendButton(btn)) break;
@@ -1327,6 +1507,15 @@ function normalizeHerdrMentionAlias(value) {
     } while (Date.now() < buttonDeadline);
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
       return { ok: false, attempted: false, error: "experimental-site-disabled" };
+    }
+    const preEnterCheck = await verifyOnceGuard();
+    if (!preEnterCheck.ok) {
+      return {
+        ok: false,
+        attempted: false,
+        identityInvalidated: true,
+        error: preEnterCheck.reason || "browser_dispatch_account_mismatch",
+      };
     }
     if (!isSendButton(btn)) {
       return { ok: false, attempted: false, error: "submit-unavailable" };
@@ -1337,11 +1526,23 @@ function normalizeHerdrMentionAlias(value) {
       return { ok: false, attempted: false, error: "submit-input-unavailable" };
     }
     try {
+      actuationGuard?.noteAttempted?.();
       dispatchEnterSubmit(input);
     } catch (_) {
       return { ok: false, attempted: false, error: "submit-enter-failed" };
     }
-    if (await waitForSubmitAck(baseline, 5000)) {
+    const acked = await waitForSubmitAck(baseline, 5000);
+    const postEnterCheck = await verifyOnceGuard({ allowRouteChange: options.creatingSession === true });
+    if (!postEnterCheck.ok) {
+      return {
+        ok: false,
+        attempted: true,
+        uncertain: true,
+        identityInvalidated: true,
+        error: postEnterCheck.reason || "browser_dispatch_account_mismatch",
+      };
+    }
+    if (acked) {
       return { ok: true, attempted: true };
     }
     return {
@@ -1373,18 +1574,38 @@ function normalizeHerdrMentionAlias(value) {
   // below is the only dispatch; there is deliberately no Enter fallback, because a
   // second submit primitive after an unproven acknowledgement can create a
   // duplicate provider user message. An unconfirmed click stays unconfirmed.
+  function resolveActiveSubmitGuard() {
+    return typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null;
+  }
+  async function verifySubmitGuard(guard) {
+    if (!guard) return true;
+    if (guard.identityInvalidated) return false;
+    if (typeof guard.verify === "function") {
+      const check = await guard.verify();
+      return Boolean(check?.ok);
+    }
+    return true;
+  }
   async function submitAfterPermissionClick() {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    const actuationGuard = resolveActiveSubmitGuard();
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     if (!lastPermClickAt || Date.now() - lastPermClickAt > 6000) return false;
     await wait(1200);
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     await waitForComposerIdle(4000);
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     const btn = findSendButton();
     if (isSendButton(btn)) {
       const baseline = captureSubmitAckBaseline(btn);
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
+      actuationGuard?.noteAttempted?.();
       btn.click();
-      if (await waitForSubmitAck(baseline, ADAPTER.policy?.submitAckTimeoutMs ?? 4000)) return true;
+      const acked = await waitForSubmitAck(baseline, ADAPTER.policy?.submitAckTimeoutMs ?? 4000);
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
+      if (acked) return true;
     }
     return false;
   }
@@ -1392,29 +1613,43 @@ function normalizeHerdrMentionAlias(value) {
   async function submitTextarea() {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (ADAPTER.name === "chatgpt") return (await submitChatGptOnce()).ok === true;
+    const actuationGuard = resolveActiveSubmitGuard();
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     await waitForComposerIdle();
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     await wait(420);
     for (let attempt = 0; attempt < 3; attempt++) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
       const btn = findSendButton();
       if (isSendButton(btn)) {
         const baseline = captureSubmitAckBaseline(btn);
+        if (!(await verifySubmitGuard(actuationGuard))) return false;
+        actuationGuard?.noteAttempted?.();
         btn.click();
-        if (await waitForSubmitAck(baseline, ADAPTER.policy?.submitAckTimeoutMs ?? 4000)) return true;
+        const acked = await waitForSubmitAck(baseline, ADAPTER.policy?.submitAckTimeoutMs ?? 4000);
+        if (!(await verifySubmitGuard(actuationGuard))) return false;
+        if (acked) return true;
       }
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
       const enterBaseline = captureSubmitAckBaseline(findSendButton());
+      actuationGuard?.noteAttempted?.();
       dispatchEnterSubmit(ADAPTER.getInputEl());
-      if (await waitForSubmitAck(enterBaseline, 3000)) return true;
+      const enterAcked = await waitForSubmitAck(enterBaseline, 3000);
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
+      if (enterAcked) return true;
       if (attempt < 2) {
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
         console.warn(`[h2w] textarea submit attempt ${attempt + 1} failed; retrying`);
         await wait(800);
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+        if (!(await verifySubmitGuard(actuationGuard))) return false;
         await waitForComposerIdle(4000);
       }
     }
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     return submitAfterPermissionClick();
   }
 
@@ -1422,45 +1657,66 @@ function normalizeHerdrMentionAlias(value) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     // ChatGPT is single-shot: exactly one dispatch primitive per invocation.
     if (ADAPTER.name === "chatgpt") return (await submitChatGptOnce()).ok === true;
+    const actuationGuard = resolveActiveSubmitGuard();
+    if (!(await verifySubmitGuard(actuationGuard))) return false;
     if (ADAPTER.needsMainWorldInsert) {
       await waitForComposerIdle(2500);
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
       const postInsertMs = Math.min(1200, 350 + Math.floor((ADAPTER.getInputEl()?.innerText?.length || 0) / 40) * 50);
       await wait(postInsertMs);
       for (let attempt = 0; attempt < 2; attempt++) {
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+        if (!(await verifySubmitGuard(actuationGuard))) return false;
         for (let i = 0; i < 16; i++) {
           if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+          if (!(await verifySubmitGuard(actuationGuard))) return false;
           const btn = findSendButton();
           if (isSendButton(btn)) {
             if (ADAPTER.name === "chatgpt" && ADAPTER.inputHasContent()) {
               const selector = ADAPTER.getWatchMainWorldSelector();
               const mainBaseline = captureSubmitAckBaseline(btn);
+              actuationGuard?.noteAttempted?.();
               const mainSubmit = selector ? await submitMainWorld(selector) : null;
-              if (mainSubmit?.ok && await waitForSubmitAck(mainBaseline, 4000)) return true;
+              if (mainSubmit?.ok && await waitForSubmitAck(mainBaseline, 4000)) {
+                if (!(await verifySubmitGuard(actuationGuard))) break;
+                return true;
+              }
+              if (actuationGuard?.identityInvalidated) break;
             }
             const baseline = captureSubmitAckBaseline(btn);
             if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+            if (!(await verifySubmitGuard(actuationGuard))) return false;
+            actuationGuard?.noteAttempted?.();
             btn.click();
-            if (await waitForSubmitAck(baseline, 4000)) return true;
+            const btnAcked = await waitForSubmitAck(baseline, 4000);
+            if (!(await verifySubmitGuard(actuationGuard))) return false;
+            if (btnAcked) return true;
             console.warn("[h2w] composer still has content after Send click; retrying");
             break;
           }
           await wait(150);
         }
+        if (actuationGuard?.identityInvalidated) return false;
         if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+        if (!(await verifySubmitGuard(actuationGuard))) return false;
         const el = ADAPTER.getInputEl();
         const enterBaseline = captureSubmitAckBaseline(findSendButton());
+        actuationGuard?.noteAttempted?.();
         dispatchEnterSubmit(el);
-        if (await waitForSubmitAck(enterBaseline, 3000)) return true;
+        const enterAcked = await waitForSubmitAck(enterBaseline, 3000);
+        if (!(await verifySubmitGuard(actuationGuard))) return false;
+        if (enterAcked) return true;
         if (attempt < 1) {
           if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
           console.warn(`[h2w] submit attempt ${attempt + 1} failed; retrying`);
           await wait(800);
           if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
+          if (!(await verifySubmitGuard(actuationGuard))) return false;
           await waitForComposerIdle(2000);
         }
       }
+      if (!(await verifySubmitGuard(actuationGuard))) return false;
       const afterPerm = await submitAfterPermissionClick();
       if (afterPerm) return true;
       return false;
@@ -1580,6 +1836,32 @@ function normalizeHerdrMentionAlias(value) {
     if (!text) return { ok: false, error: "empty-template" };
     const n = normText(text);
     const boundedBrowserActuation = data.browserActuation === true && ADAPTER.name === "chatgpt";
+    const actuationGuard = data?.actuationGuard
+      || (typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null);
+    const verifyWakeGuard = async (verifyOpts = null) => {
+      if (!actuationGuard) return { ok: true };
+      if (actuationGuard.identityInvalidated) {
+        return {
+          ok: false,
+          kind: actuationGuard.failureKind || "mismatch",
+          reason: actuationGuard.failureReason || "browser_dispatch_account_mismatch",
+        };
+      }
+      if (typeof actuationGuard.verify === "function") {
+        return actuationGuard.verify(verifyOpts);
+      }
+      return { ok: true };
+    };
+    const wakePreCheck = await verifyWakeGuard();
+    if (!wakePreCheck.ok) {
+      return {
+        ok: false,
+        attempted: false,
+        identityInvalidated: true,
+        site: ADAPTER.name,
+        error: wakePreCheck.reason || "browser_dispatch_account_mismatch",
+      };
+    }
     const observedComposerApps = ADAPTER.name === "chatgpt"
       && typeof ADAPTER.getSelectedComposerApps === "function"
       ? ADAPTER.getSelectedComposerApps()
@@ -1626,8 +1908,21 @@ function normalizeHerdrMentionAlias(value) {
     }
     wakeInFlight = true;
     if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = siteEpoch;
+    const hadGlobalGuard = typeof globalThis !== "undefined" && Boolean(data?.actuationGuard);
+    const previousGlobalGuard = hadGlobalGuard ? globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ : undefined;
+    if (hadGlobalGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = actuationGuard;
     try {
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+      const insideTryCheck = await verifyWakeGuard();
+      if (!insideTryCheck.ok) {
+        return {
+          ok: false,
+          attempted: false,
+          identityInvalidated: true,
+          site: ADAPTER.name,
+          error: insideTryCheck.reason || "browser_dispatch_account_mismatch",
+        };
+      }
       // Permission-card acceptance is an independent safety-bounded capability.
       // `autoAllow:false` controls wake/continuation automation only; it must never
       // leave a Herdr tool invocation waiting for a manual Allow click.
@@ -1643,12 +1938,28 @@ function normalizeHerdrMentionAlias(value) {
         if (!isWakeCurrent()) {
           return { ok: false, committed: false, site: ADAPTER.name, error: "experimental-site-disabled" };
         }
+        const preSubmitCheck = await verifyWakeGuard();
+        if (!preSubmitCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            committed: true,
+            site: ADAPTER.name,
+            error: preSubmitCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
         if (ADAPTER.name === "chatgpt") {
           const outcome = await submitChatGptOnce({
             creatingSession: data.browserSessionCreate === true,
             expectedConvKey: data.expectedConvKey ?? null,
             requiredApps,
+            actuationGuard,
           });
+          if (outcome.identityInvalidated === true) {
+            if (outcome.attempted === true) noteUncertainSubmit(n);
+            return { ...outcome, committed: true, site: ADAPTER.name };
+          }
           noteWakeResult(n, outcome.ok);
           if (outcome.ok) {
             clearUncertainSubmit(n);
@@ -1664,6 +1975,35 @@ function normalizeHerdrMentionAlias(value) {
         if (!isWakeCurrent()) {
           return { ok: false, committed: false, site: ADAPTER.name, error: "experimental-site-disabled" };
         }
+        if (actuationGuard?.identityInvalidated) {
+          const attempted = actuationGuard.attempted === true;
+          if (attempted) noteUncertainSubmit(n);
+          return {
+            ok: false,
+            attempted,
+            ...(attempted ? { uncertain: true } : {}),
+            identityInvalidated: true,
+            committed: true,
+            site: ADAPTER.name,
+            error: actuationGuard.failureReason || "browser_dispatch_account_mismatch",
+          };
+        }
+        if (sent) {
+          const postSubmitCheck = await verifyWakeGuard();
+          if (!postSubmitCheck.ok) {
+            const attempted = actuationGuard?.attempted === true;
+            if (attempted) noteUncertainSubmit(n);
+            return {
+              ok: false,
+              attempted,
+              ...(attempted ? { uncertain: true } : {}),
+              identityInvalidated: true,
+              committed: true,
+              site: ADAPTER.name,
+              error: postSubmitCheck.reason || "browser_dispatch_account_mismatch",
+            };
+          }
+        }
         noteWakeResult(n, sent);
         return { ok: sent, committed: true, site: ADAPTER.name, error: sent ? undefined : "submit-failed" };
       };
@@ -1675,6 +2015,16 @@ function normalizeHerdrMentionAlias(value) {
       const jsonBridge = globalThis.__H2W_JSON_BRIDGE__ || null;
       if (data.handoff === true && typeof jsonBridge?.sendRaw === "function") {
         if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+        const preBridgeCheck = await verifyWakeGuard();
+        if (!preBridgeCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: preBridgeCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
         const sent = await jsonBridge.sendRaw(text);
         if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         noteWakeResult(n, sent);
@@ -1684,8 +2034,28 @@ function normalizeHerdrMentionAlias(value) {
       if (resumeOnly) {
         if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         if (requiredApps.length > 0) {
+          const preResumeAppCheck = await verifyWakeGuard();
+          if (!preResumeAppCheck.ok) {
+            return {
+              ok: false,
+              attempted: false,
+              identityInvalidated: true,
+              site: ADAPTER.name,
+              error: preResumeAppCheck.reason || "browser_dispatch_account_mismatch",
+            };
+          }
           const appSelection = await ensureRequiredComposerApps(requiredApps);
           if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+          const postResumeAppCheck = await verifyWakeGuard();
+          if (!postResumeAppCheck.ok) {
+            return {
+              ok: false,
+              attempted: false,
+              identityInvalidated: true,
+              site: ADAPTER.name,
+              error: postResumeAppCheck.reason || "browser_dispatch_account_mismatch",
+            };
+          }
           if (!appSelection.ok) {
             return {
               ok: false,
@@ -1707,6 +2077,16 @@ function normalizeHerdrMentionAlias(value) {
           data.manual === true ? 1200 : (boundedBrowserActuation ? 1500 : 15000),
         );
         if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+        const postIdleCheck = await verifyWakeGuard();
+        if (!postIdleCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: postIdleCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
         if (!idle) {
           return {
             ok: false,
@@ -1719,19 +2099,59 @@ function normalizeHerdrMentionAlias(value) {
 
       let appSelection = { ok: true, apps: [] };
       if (requiredApps.length > 0) {
+        const preAppCheck = await verifyWakeGuard();
+        if (!preAppCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: preAppCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
         appSelection = await ensureRequiredComposerApps(requiredApps);
         if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+        const postAppCheck = await verifyWakeGuard();
+        if (!postAppCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: postAppCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
         if (!appSelection.ok) {
           return { ok: false, error: appSelection.error || "required-app-selection-unavailable" };
         }
       }
       let committedOk = false;
       if (ADAPTER.needsMainWorldInsert) {
+        const preInsertCheck = await verifyWakeGuard();
+        if (!preInsertCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: preInsertCheck.reason || "browser_dispatch_account_mismatch",
+          };
+        }
         committedOk = requiredApps.length > 0
           ? await ensureTextAfterComposerAppSelection(text)
           : await ensureCommitted(text, boundedBrowserActuation ? 1 : 3);
         if (!isWakeCurrent()) {
           return { ok: false, error: "experimental-site-disabled" };
+        }
+        const postInsertCheck = await verifyWakeGuard();
+        if (!postInsertCheck.ok) {
+          return {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: postInsertCheck.reason || "browser_dispatch_account_mismatch",
+          };
         }
         if (!committedOk) {
           if (requiredApps.length === 0) {
@@ -1752,6 +2172,16 @@ function normalizeHerdrMentionAlias(value) {
       }
 
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
+      const preFillCheck = await verifyWakeGuard();
+      if (!preFillCheck.ok) {
+        return {
+          ok: false,
+          attempted: false,
+          identityInvalidated: true,
+          site: ADAPTER.name,
+          error: preFillCheck.reason || "browser_dispatch_account_mismatch",
+        };
+      }
       const el = ADAPTER.getInputEl();
       if (!el) return { ok: false, error: "no-input" };
       const oldOpacity = el.style.opacity;
@@ -1762,6 +2192,17 @@ function normalizeHerdrMentionAlias(value) {
         try { el.style.opacity = oldOpacity ?? ""; } catch (_) {}
         return { ok: false, error: "experimental-site-disabled" };
       }
+      const postFillCheck = await verifyWakeGuard();
+      if (!postFillCheck.ok) {
+        try { el.style.opacity = oldOpacity ?? ""; } catch (_) {}
+        return {
+          ok: false,
+          attempted: false,
+          identityInvalidated: true,
+          site: ADAPTER.name,
+          error: postFillCheck.reason || "browser_dispatch_account_mismatch",
+        };
+      }
       const submission = await submitWakeText();
       if (!isWakeCurrent()) {
         try { el.style.opacity = oldOpacity ?? ""; } catch (_) {}
@@ -1770,6 +2211,7 @@ function normalizeHerdrMentionAlias(value) {
       setTimeout(() => { if (el) el.style.opacity = oldOpacity ?? ""; }, 600);
       return submission;
     } finally {
+      if (hadGlobalGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = previousGlobalGuard;
       if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = null;
       wakeInFlight = false;
     }
@@ -2875,6 +3317,7 @@ function normalizeHerdrMentionAlias(value) {
     const expectedGeneration = Number(command?.expected_generation || 0);
     const evidence = browserActuationEvidence(expectedGeneration);
     const creatingSession = command?.operation === "herdr_mcp.browser_session.create";
+    const operation = String(command?.operation || "");
     const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
     const isActuationCurrent = () => (
       typeof isExperimentalSiteEpochCurrent === "function"
@@ -2892,11 +3335,291 @@ function normalizeHerdrMentionAlias(value) {
     if (command?.expectedConvKey && command.expectedConvKey !== ADAPTER.getConversationKey()) {
       return browserUnavailableEvidence(evidence, "browser_session_identity_mismatch");
     }
+
+    const commandParams = command?.params && typeof command.params === "object" ? command.params : {};
+    const expectedSessionRef = typeof command?.expectedSessionRef === "string" && command.expectedSessionRef
+      ? command.expectedSessionRef
+      : (typeof commandParams.session_ref === "string" ? commandParams.session_ref : "");
+    const expectedAccountRef = typeof command?.expectedAccountRef === "string"
+      ? command.expectedAccountRef
+      : "";
+    const reasonPrefix = operation === "herdr_mcp.browser_session.open"
+      ? "browser_open"
+      : (operation === "herdr_mcp.browser_dispatch.stop"
+        ? "browser_stop"
+        : (operation === "herdr_mcp.browser_dispatch.reconcile"
+          ? "browser_reconcile"
+          : (creatingSession ? "browser_create" : "browser_dispatch")));
+    const adapterHasAccountIdentity = typeof ADAPTER.getAccountObservation === "function"
+      || typeof ADAPTER.getAccountNativeIdentity === "function";
+    const hasRegisteredAccountTracking = typeof registeredAccountNativeIdentity !== "undefined";
+    let baselineAccountNativeIdentity = null;
+    const expectedRouteConvKey = command?.expectedConvKey || ADAPTER.getConversationKey() || null;
+
+    const readLiveAccountIdentity = async (timeoutMs = 1500) => {
+      if (!adapterHasAccountIdentity) return { supported: false, nativeIdentity: null, timedOut: false };
+      const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
+      const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+      let timer = null;
+      let timedOut = false;
+      const readTask = (async () => {
+        if (typeof ADAPTER.getAccountObservation === "function") {
+          const observed = await ADAPTER.getAccountObservation(boundedMs);
+          return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
+            ? observed.nativeIdentity.trim()
+            : null;
+        }
+        const value = await ADAPTER.getAccountNativeIdentity(boundedMs);
+        return typeof value === "string" && value.trim() ? value.trim() : null;
+      })().catch(() => null);
+      try {
+        const nativeIdentity = hasTimers
+          ? await Promise.race([
+              readTask,
+              new Promise((resolve) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  resolve(null);
+                }, boundedMs);
+              }),
+            ])
+          : await readTask;
+        return { supported: true, nativeIdentity, timedOut };
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    };
+
+    const raceBoundedPromise = async (promise, timeoutMs = 4000) => {
+      const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+      let timer = null;
+      try {
+        return hasTimers
+          ? await Promise.race([
+              promise,
+              new Promise((resolve) => {
+                timer = setTimeout(() => resolve(null), timeoutMs);
+              }),
+            ])
+          : await promise;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    };
+    const runBoundedActuationRegister = async (reason = "actuation-identity-check", timeoutMs = 4000) => {
+      if (typeof registerCurrentConversation !== "function") return null;
+      return raceBoundedPromise(registerCurrentConversation(reason).catch(() => null), timeoutMs);
+    };
+
+    const makeUncertainIdentityEvidence = (reason) => {
+      const safeReason = typeof reason === "string" && /^[a-z][a-z0-9_]{0,95}$/.test(reason)
+        ? reason
+        : `${reasonPrefix}_account_mismatch`;
+      return {
+        ...evidence,
+        command_accepted: true,
+        resource_available: true,
+        rejected: false,
+        accepted_message_observed: false,
+        message_baseline_advanced: false,
+        generation_status_observed: false,
+        generation_stopped: false,
+        generation_owner: null,
+        ...(creatingSession ? { stable_resource_ref_observed: false, lifecycle_observed: false } : {}),
+        result: { error: safeReason },
+      };
+    };
+
+    const ensureInitialActuationIdentity = async () => {
+      if (!isActuationCurrent()) {
+        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
+      }
+      if (command?.expectedConvKey && command.expectedConvKey !== ADAPTER.getConversationKey()) {
+        return { ok: false, kind: "mismatch", reason: "browser_session_identity_mismatch" };
+      }
+      if (!adapterHasAccountIdentity) {
+        return { ok: true, nativeIdentity: null };
+      }
+      const currentRouteConvKey = ADAPTER.getConversationKey();
+      const missingAccount = hasRegisteredAccountTracking && !registeredAccountNativeIdentity;
+      const missingSession = !creatingSession && Boolean(expectedSessionRef) && !registeredBrowserSessionRef;
+      const missingGeneration = !registeredBrowserGeneration;
+      const missingRouteMatch = !creatingSession && Boolean(currentRouteConvKey) && registeredConvKey !== currentRouteConvKey;
+      const wrongSessionRegistered = !creatingSession
+        && Boolean(expectedSessionRef)
+        && Boolean(registeredBrowserSessionRef)
+        && registeredBrowserSessionRef !== expectedSessionRef;
+
+      if (wrongSessionRegistered) {
+        const probe = await readLiveAccountIdentity(1500);
+        if (!isActuationCurrent()) {
+          return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
+        }
+        if (!probe.nativeIdentity) {
+          if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+          return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+        }
+        if (hasRegisteredAccountTracking
+            && registeredAccountNativeIdentity
+            && probe.nativeIdentity === registeredAccountNativeIdentity) {
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        }
+        if (typeof resetRegistrationOnAccountSwitch === "function") {
+          resetRegistrationOnAccountSwitch(probe.nativeIdentity);
+        }
+        if (currentRouteConvKey) {
+          await runBoundedActuationRegister("actuation-identity-check");
+        }
+      } else if (missingAccount || missingSession || missingGeneration || missingRouteMatch) {
+        if (currentRouteConvKey) {
+          await runBoundedActuationRegister("actuation-identity-check");
+        }
+      }
+
+      if (!isActuationCurrent()) {
+        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
+      }
+      const postRouteConvKey = ADAPTER.getConversationKey();
+      if (expectedRouteConvKey && postRouteConvKey !== expectedRouteConvKey) {
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
+      }
+      if (!creatingSession && expectedSessionRef) {
+        if (!registeredBrowserSessionRef) {
+          const liveFallback = await readLiveAccountIdentity(1500);
+          return liveFallback.nativeIdentity
+            ? { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` }
+            : { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+        }
+        if (registeredBrowserSessionRef !== expectedSessionRef) {
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        }
+      }
+      if (registeredBrowserGeneration == null) {
+        return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+      }
+      if (registeredBrowserGeneration !== expectedGeneration) {
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_generation_mismatch` };
+      }
+      if (!creatingSession && postRouteConvKey && registeredConvKey && registeredConvKey !== postRouteConvKey) {
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
+      }
+
+      const live = await readLiveAccountIdentity(1500);
+      if (!isActuationCurrent()) {
+        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
+      }
+      if (expectedRouteConvKey && ADAPTER.getConversationKey() !== expectedRouteConvKey) {
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
+      }
+      if (!live.nativeIdentity) {
+        if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+        return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+      }
+      if (hasRegisteredAccountTracking) {
+        if (!registeredAccountNativeIdentity) {
+          return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+        }
+        if (registeredAccountNativeIdentity !== live.nativeIdentity) {
+          if (typeof resetRegistrationOnAccountSwitch === "function") {
+            resetRegistrationOnAccountSwitch(live.nativeIdentity);
+          }
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        }
+      }
+      baselineAccountNativeIdentity = live.nativeIdentity;
+      return { ok: true, nativeIdentity: live.nativeIdentity };
+    };
+
+    const recheckActuationIdentity = async ({ allowRouteChange = false } = {}) => {
+      if (!isActuationCurrent()) {
+        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
+      }
+      if (!allowRouteChange) {
+        if (expectedRouteConvKey && ADAPTER.getConversationKey() !== expectedRouteConvKey) {
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
+        }
+        if (!creatingSession && expectedSessionRef && registeredBrowserSessionRef
+            && registeredBrowserSessionRef !== expectedSessionRef) {
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        }
+        if (typeof registeredBrowserGeneration === "number"
+            && registeredBrowserGeneration !== null
+            && registeredBrowserGeneration !== expectedGeneration) {
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_generation_mismatch` };
+        }
+      }
+      if (!adapterHasAccountIdentity) {
+        return { ok: true, nativeIdentity: null };
+      }
+      const live = await readLiveAccountIdentity(1500);
+      if (!isActuationCurrent()) {
+        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
+      }
+      if (!allowRouteChange && expectedRouteConvKey && ADAPTER.getConversationKey() !== expectedRouteConvKey) {
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
+      }
+      if (!live.nativeIdentity) {
+        if (!allowRouteChange && typeof resetRegistrationOnAccountSwitch === "function") {
+          resetRegistrationOnAccountSwitch(null);
+        }
+        return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+      }
+      if (baselineAccountNativeIdentity && live.nativeIdentity !== baselineAccountNativeIdentity) {
+        if (typeof resetRegistrationOnAccountSwitch === "function") {
+          resetRegistrationOnAccountSwitch(live.nativeIdentity);
+        }
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+      }
+      if (!allowRouteChange
+          && hasRegisteredAccountTracking
+          && registeredAccountNativeIdentity
+          && registeredAccountNativeIdentity !== live.nativeIdentity) {
+        if (typeof resetRegistrationOnAccountSwitch === "function") {
+          resetRegistrationOnAccountSwitch(live.nativeIdentity);
+        }
+        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+      }
+      return { ok: true, nativeIdentity: live.nativeIdentity };
+    };
+
+    const actuationGuard = {
+      expectedSessionRef,
+      expectedAccountRef,
+      expectedGeneration,
+      attempted: false,
+      identityInvalidated: false,
+      failureKind: null,
+      failureReason: null,
+      noteAttempted() { this.attempted = true; },
+      noteFailure(check) {
+        this.identityInvalidated = true;
+        this.failureKind = check?.kind || "mismatch";
+        this.failureReason = check?.reason || `${reasonPrefix}_account_mismatch`;
+      },
+      async verify(verifyOpts = null) {
+        if (this.identityInvalidated) {
+          return {
+            ok: false,
+            kind: this.failureKind || "mismatch",
+            reason: this.failureReason || `${reasonPrefix}_account_mismatch`,
+          };
+        }
+        const check = await recheckActuationIdentity(verifyOpts || {});
+        if (!check.ok) this.noteFailure(check);
+        return check;
+      },
+    };
+
     if (creatingSession) {
-      const params = command?.params && typeof command.params === "object" ? command.params : {};
-      const reservationRef = typeof params.reservation_ref === "string" ? params.reservation_ref : "";
+      const reservationRef = typeof commandParams.reservation_ref === "string"
+        ? commandParams.reservation_ref
+        : "";
       if (!adapterSupports("sessionCreate") || !/^bsr_[0-9a-f]{64}$/.test(reservationRef)) {
         return browserUnavailableEvidence(evidence, "browser_create_reservation_invalid");
+      }
+      const initialCreateCheck = await ensureInitialActuationIdentity();
+      if (!initialCreateCheck.ok) {
+        return browserUnavailableEvidence(evidence, initialCreateCheck.reason);
       }
       try {
         sessionStorage.setItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY, reservationRef);
@@ -2911,7 +3634,7 @@ function normalizeHerdrMentionAlias(value) {
       if (!adapterSupports("sessionOpen")) {
         return browserUnavailableEvidence(evidence, "browser_open_provider_unavailable");
       }
-      const params = command?.params && typeof command.params === "object" ? command.params : {};
+      const params = commandParams;
       const sessionRef = typeof params.session_ref === "string" ? params.session_ref : "";
       if (!sessionRef || sessionRef !== registeredBrowserSessionRef) {
         return browserUnavailableEvidence(evidence, "browser_open_session_unavailable");
@@ -2928,6 +3651,10 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (document.hidden) {
         return browserUnavailableEvidence(evidence, "browser_open_page_hidden");
+      }
+      const openCheck = await ensureInitialActuationIdentity();
+      if (!openCheck.ok) {
+        return browserUnavailableEvidence(evidence, openCheck.reason);
       }
       evidence.command_accepted = true;
       evidence.resource_available = true;
@@ -2947,6 +3674,10 @@ function normalizeHerdrMentionAlias(value) {
       if (!adapterSupports("stopGeneration")) {
         return browserRejectedEvidence(evidence, "browser_stop_control_unavailable");
       }
+      const stopPreCheck = await ensureInitialActuationIdentity();
+      if (!stopPreCheck.ok) {
+        return browserUnavailableEvidence(evidence, stopPreCheck.reason);
+      }
       const candidates = typeof ADAPTER.getStopButtonCandidates === "function"
         ? ADAPTER.getStopButtonCandidates()
         : [];
@@ -2957,8 +3688,9 @@ function normalizeHerdrMentionAlias(value) {
       if (!stopButton) {
         return browserRejectedEvidence(evidence, "browser_stop_control_unavailable");
       }
-      if (!isActuationCurrent()) {
-        return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+      const stopClickCheck = await recheckActuationIdentity();
+      if (!stopClickCheck.ok) {
+        return browserUnavailableEvidence(evidence, stopClickCheck.reason);
       }
       stopButton.click();
       evidence.command_accepted = true;
@@ -2969,16 +3701,28 @@ function normalizeHerdrMentionAlias(value) {
           ? ADAPTER.getStopButtonCandidates().some((button) => ADAPTER.elementVisible(button))
           : false;
         if (!remaining && !isTurnInProgress()) {
+          const stopSettleCheck = await recheckActuationIdentity();
+          if (!stopSettleCheck.ok) {
+            return makeUncertainIdentityEvidence(stopSettleCheck.reason);
+          }
           evidence.generation_status_observed = true;
           evidence.generation_stopped = true;
           return evidence;
         }
         await wait(200);
+        const stopWaitCheck = await recheckActuationIdentity();
+        if (!stopWaitCheck.ok) {
+          return makeUncertainIdentityEvidence(stopWaitCheck.reason);
+        }
       } while (Date.now() < deadline);
       return evidence;
     }
     if (command?.operation === "herdr_mcp.browser_dispatch.reconcile") {
-      const params = command?.params && typeof command.params === "object" ? command.params : {};
+      const reconcileInitialCheck = await ensureInitialActuationIdentity();
+      if (!reconcileInitialCheck.ok) {
+        return browserUnavailableEvidence(evidence, reconcileInitialCheck.reason);
+      }
+      const params = commandParams;
       const sessionRef = typeof params.session_ref === "string" ? params.session_ref : "";
       if (!sessionRef || sessionRef !== registeredBrowserSessionRef) {
         return browserUnavailableEvidence(evidence, "browser_reconcile_session_unavailable");
@@ -2997,12 +3741,16 @@ function normalizeHerdrMentionAlias(value) {
         && params.dispatch_generation >= 1
         ? params.dispatch_generation
         : expectedGeneration;
-      evidence.command_accepted = true;
-      evidence.resource_available = true;
-      evidence.stable_resource_ref_observed = true;
-      evidence.lifecycle_observed = true;
-      evidence.canonical_url_observed = true;
       if (params.settle_result === true) {
+        const settlePreCheck = await recheckActuationIdentity();
+        if (!settlePreCheck.ok) {
+          return browserUnavailableEvidence(evidence, settlePreCheck.reason);
+        }
+        evidence.command_accepted = true;
+        evidence.resource_available = true;
+        evidence.stable_resource_ref_observed = true;
+        evidence.lifecycle_observed = true;
+        evidence.canonical_url_observed = true;
         const acceptedRef = typeof params.accepted_user_message_ref === "string"
           ? params.accepted_user_message_ref
           : "";
@@ -3025,6 +3773,10 @@ function normalizeHerdrMentionAlias(value) {
           if (registeredBrowserSessionRef
               && !acceptedDispatchAssignments.get(registeredBrowserSessionRef)?.reportedAssistantRef) {
             await wait(1050);
+            const postWaitSettleCheck = await recheckActuationIdentity();
+            if (!postWaitSettleCheck.ok) {
+              return browserUnavailableEvidence(evidence, postWaitSettleCheck.reason);
+            }
             await observeBrowserResultSettlement({ immediate: true }).catch(() => false);
           }
         }
@@ -3038,6 +3790,10 @@ function normalizeHerdrMentionAlias(value) {
       const afterServer = ADAPTER.name === "chatgpt"
         ? await fetchChatGptConversationSnapshot(3000).catch(() => ({ ok: false }))
         : { ok: false };
+      const postSnapshotReconcileCheck = await recheckActuationIdentity();
+      if (!postSnapshotReconcileCheck.ok) {
+        return browserUnavailableEvidence(evidence, postSnapshotReconcileCheck.reason);
+      }
       const afterDom = providerMessageSnapshot("user");
       const afterAssistant = providerMessageSnapshot("assistant");
       const serverRef = afterServer?.ok
@@ -3050,6 +3806,10 @@ function normalizeHerdrMentionAlias(value) {
       const candidateText = serverRef ? afterServer.userText : (domRef ? afterDom.text : "");
       if (candidateRef && typeof candidateText === "string" && candidateText.trim()) {
         const digests = await providerAcceptanceDigests(candidateText, requiredApps);
+        const postDigestReconcileCheck = await recheckActuationIdentity();
+        if (!postDigestReconcileCheck.ok) {
+          return browserUnavailableEvidence(evidence, postDigestReconcileCheck.reason);
+        }
         const rawMatches = Boolean(wantRawSha && digests.accepted_user_text_sha256 === wantRawSha);
         const canonicalMatches = Boolean(
           wantCanonicalSha && digests.accepted_user_text_canonical_sha256 === wantCanonicalSha,
@@ -3096,12 +3856,17 @@ function normalizeHerdrMentionAlias(value) {
           }
         }
       }
+      evidence.command_accepted = true;
+      evidence.resource_available = true;
+      evidence.stable_resource_ref_observed = true;
+      evidence.lifecycle_observed = true;
+      evidence.canonical_url_observed = true;
       return evidence;
     }
     if (!creatingSession && command?.operation !== "herdr_mcp.browser_dispatch.submit") {
       return browserRejectedEvidence(evidence, "browser_operation_unavailable");
     }
-    const params = command?.params && typeof command.params === "object" ? command.params : {};
+    const params = commandParams;
     const message = typeof params.message === "string" ? params.message.trim() : "";
     const reasoning = params.reasoning_effort;
     const requestedApps = Array.isArray(params.required_apps) ? params.required_apps : [];
@@ -3118,8 +3883,28 @@ function normalizeHerdrMentionAlias(value) {
         creatingSession ? "browser_create_params_invalid" : "browser_dispatch_params_invalid",
       );
     }
+    if (!creatingSession) {
+      const dispatchInitialCheck = await ensureInitialActuationIdentity();
+      if (!dispatchInitialCheck.ok) {
+        return browserUnavailableEvidence(evidence, dispatchInitialCheck.reason);
+      }
+    }
     if (adapterSupports("chatModeGuard")) {
+      const beforeModeCheck = await recheckActuationIdentity();
+      if (!beforeModeCheck.ok) {
+        if (creatingSession) {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        return browserUnavailableEvidence(evidence, beforeModeCheck.reason);
+      }
       const ready = await ADAPTER.prepareBrowserActuation();
+      const afterModeCheck = await recheckActuationIdentity();
+      if (!afterModeCheck.ok) {
+        if (creatingSession) {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        return browserUnavailableEvidence(evidence, afterModeCheck.reason);
+      }
       if (!ready?.ok) {
         if (creatingSession) {
           try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
@@ -3155,6 +3940,16 @@ function normalizeHerdrMentionAlias(value) {
           };
         }
         await wait(200);
+        const createWaitCheck = await recheckActuationIdentity();
+        if (!createWaitCheck.ok) {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+          return browserUnavailableEvidence(evidence, createWaitCheck.reason);
+        }
+      }
+      const postReadyCheck = await recheckActuationIdentity();
+      if (!postReadyCheck.ok) {
+        try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        return browserUnavailableEvidence(evidence, postReadyCheck.reason);
       }
       if (!ADAPTER.getInputEl()) {
         try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
@@ -3176,6 +3971,10 @@ function normalizeHerdrMentionAlias(value) {
           : String(ADAPTER.getInputEl()?.innerText || ADAPTER.getInputEl()?.textContent || ""))).trim();
       if (rawDraft) {
         const draftDigests = await providerAcceptanceDigests(rawDraft, requiredApps);
+        const beforeDraftClearCheck = await recheckActuationIdentity();
+        if (!beforeDraftClearCheck.ok) {
+          return browserUnavailableEvidence(evidence, beforeDraftClearCheck.reason);
+        }
         const recoverableRaw = new Set(
           Array.isArray(params.recoverable_automation_draft_sha256s)
             ? params.recoverable_automation_draft_sha256s
@@ -3195,12 +3994,19 @@ function normalizeHerdrMentionAlias(value) {
         } catch (_) {}
         if (recoverableRaw.has(draftDigests.accepted_user_text_sha256)
             || recoverableCanonical.has(draftDigests.accepted_user_text_canonical_sha256)) {
-          if (!isActuationCurrent()) {
-            return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+          const clearCheck = await recheckActuationIdentity();
+          if (!clearCheck.ok) {
+            return browserUnavailableEvidence(evidence, clearCheck.reason);
           }
           try { await clearComposer(); } catch (_) {}
           const clearDeadline = Date.now() + 1500;
-          while (ADAPTER.inputHasContent() && Date.now() < clearDeadline) await wait(100);
+          while (ADAPTER.inputHasContent() && Date.now() < clearDeadline) {
+            await wait(100);
+            const clearWaitCheck = await recheckActuationIdentity();
+            if (!clearWaitCheck.ok) {
+              return browserUnavailableEvidence(evidence, clearWaitCheck.reason);
+            }
+          }
           if (!ADAPTER.inputHasContent()) {
             globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
           }
@@ -3219,116 +4025,176 @@ function normalizeHerdrMentionAlias(value) {
       return busy;
     }
 
-    if (requiredApps.length > 0) {
-      const appSelection = await ensureRequiredComposerApps(requiredApps);
-      if (!appSelection.ok) {
+    const hadActuationGuard = typeof globalThis !== "undefined";
+    const previousActuationGuard = hadActuationGuard
+      ? globalThis.__H2W_ACTIVE_ACTUATION_GUARD__
+      : undefined;
+    if (hadActuationGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = actuationGuard;
+    let result;
+    let beforeServer;
+    let beforeDom;
+    let beforeAssistant;
+    let entryConvKey;
+    let exactChatGptDispatchIdentity;
+    let boundedChatGptSubmit;
+    let snapshotTimeoutMs;
+    try {
+      if (requiredApps.length > 0) {
+        const beforeAppsCheck = await actuationGuard.verify();
+        if (!beforeAppsCheck.ok) {
+          if (creatingSession) {
+            try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+          }
+          return browserUnavailableEvidence(evidence, beforeAppsCheck.reason);
+        }
+        const appSelection = await ensureRequiredComposerApps(requiredApps);
+        const afterAppsCheck = await actuationGuard.verify();
+        if (!afterAppsCheck.ok) {
+          if (creatingSession) {
+            try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+          }
+          return browserUnavailableEvidence(evidence, afterAppsCheck.reason);
+        }
+        if (!appSelection.ok) {
+          if (creatingSession) {
+            try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+          }
+          return {
+            ...evidence,
+            rejected: true,
+            result: { error: appSelection.error, app_selection_probe: appSelection.app_selection_probe || null },
+          };
+        }
+        // The selected-composer readback is intentionally not reported as
+        // delivery evidence: the App identity that satisfies the runtime must come
+        // from the accepted provider user message below, not from a pre-submit
+        // composer pill that may never have landed in the turn.
+      }
+
+      exactChatGptDispatchIdentity = ADAPTER.name === "chatgpt"
+        && !creatingSession
+        && command?.operation === "herdr_mcp.browser_dispatch.submit";
+      boundedChatGptSubmit = exactChatGptDispatchIdentity || (
+        ADAPTER.name === "chatgpt" && creatingSession
+      );
+      snapshotTimeoutMs = 6000;
+      if (creatingSession) snapshotTimeoutMs = 1200;
+      if (exactChatGptDispatchIdentity) snapshotTimeoutMs = 3000;
+      beforeServer = ADAPTER.name === "chatgpt"
+        ? await fetchChatGptConversationSnapshot(snapshotTimeoutMs).catch(() => ({ ok: false }))
+        : { ok: false };
+      const afterBeforeServerCheck = await actuationGuard.verify();
+      if (!afterBeforeServerCheck.ok) {
         if (creatingSession) {
           try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
         }
-        return {
-          ...evidence,
-          rejected: true,
-          result: { error: appSelection.error, app_selection_probe: appSelection.app_selection_probe || null },
+        return browserUnavailableEvidence(evidence, afterBeforeServerCheck.reason);
+      }
+      beforeDom = providerMessageSnapshot("user");
+      beforeAssistant = providerMessageSnapshot("assistant");
+      // Dispatch needs a provider-owned pre-submit user ID to prove advancement.
+      // Refuse before touching the composer when that baseline is unavailable.
+      if (exactChatGptDispatchIdentity && (!beforeServer?.ok || !beforeServer.userMessageId)) {
+        return browserRejectedEvidence(evidence, chatGptDispatchBaselineRejectionReason(beforeServer));
+      }
+      entryConvKey = ADAPTER.name === "chatgpt" ? ADAPTER.getConversationKey() : null;
+      if (!creatingSession) {
+        try {
+          const outgoingDigests = await providerAcceptanceDigests(message, requiredApps);
+          const afterOutgoingDigestCheck = await actuationGuard.verify();
+          if (!afterOutgoingDigestCheck.ok) {
+            return browserUnavailableEvidence(evidence, afterOutgoingDigestCheck.reason);
+          }
+          globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = {
+            convKey: ADAPTER.getConversationKey(),
+            raw_sha256: outgoingDigests.accepted_user_text_sha256,
+            canonical_sha256: outgoingDigests.accepted_user_text_canonical_sha256,
+          };
+        } catch (_) {}
+      }
+      const beforeWakeCheck = await actuationGuard.verify();
+      if (!beforeWakeCheck.ok) {
+        if (creatingSession) {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        return browserUnavailableEvidence(evidence, beforeWakeCheck.reason);
+      }
+      result = await performWake({
+        template: message,
+        autoAllow: false,
+        browserActuation: boundedChatGptSubmit,
+        browserSessionCreate: creatingSession,
+        expectedConvKey: command?.expectedConvKey ?? null,
+        requiredApps,
+        _siteEpoch: siteEpoch,
+        actuationGuard,
+      });
+      if (!isActuationCurrent()) {
+        return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+      }
+      if (result?.identityInvalidated === true) {
+        if (result?.attempted !== true) {
+          if (creatingSession) {
+            try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+          }
+          return browserUnavailableEvidence(evidence, result.error || `${reasonPrefix}_account_mismatch`);
+        }
+        if (creatingSession && actuationGuard.failureKind === "mismatch") {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        return makeUncertainIdentityEvidence(result.error || `${reasonPrefix}_account_mismatch`);
+      }
+      // A previously latched uncertain submit cannot be attributed to this
+      // dispatch. Preserve uncertainty without attempting another provider send.
+      if (boundedChatGptSubmit && result?.blocked === "submit-uncertain") {
+        evidence.command_accepted = true;
+        evidence.resource_available = true;
+        evidence.canonical_url_observed = providerCanonicalConversationObserved();
+        return evidence;
+      }
+      // A one-shot send may succeed after its immediate UI acknowledgement
+      // expires. Use existing bounded exact-message readback without resubmitting.
+      const submitUnconfirmed = boundedChatGptSubmit && result?.uncertain === true;
+      if (!result?.ok && !submitUnconfirmed) {
+        if (creatingSession) {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        let draftCleanup = null;
+        const draftCheck = await actuationGuard.verify({ allowRouteChange: creatingSession });
+        if (draftCheck.ok && typeof clearAutomationDraft === "function") {
+          try { draftCleanup = await clearAutomationDraft(message); } catch (_) { draftCleanup = "clear_failed"; }
+        }
+        if (draftCleanup === "cleared" || draftCleanup === "empty") {
+          globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
+        }
+        const submitStage = typeof result?.error === "string"
+          ? result.error
+          : (typeof result?.blocked === "string" ? result.blocked : "submit-unconfirmed");
+        const rejectedEvidence = browserRejectedEvidence(
+          evidence,
+          creatingSession ? "browser_create_submit_failed" : "browser_dispatch_submit_failed",
+        );
+        if (draftCleanup) rejectedEvidence.result.automation_draft_cleanup = draftCleanup;
+        rejectedEvidence.result.submit_diagnostics = {
+          submission_surface: creatingSession ? "create_with_message" : "existing_session_send",
+          submit_stage: submitStage,
+          submit_attempted: result?.attempted === true,
+          baseline_server_ok: beforeServer?.ok === true,
+          baseline_user_count: Math.min(
+            Number.isSafeInteger(beforeDom?.count) && beforeDom.count >= 0 ? beforeDom.count : 0,
+            500,
+          ),
+          send_button_visible: typeof findSendButton === "function" ? Boolean(findSendButton()) : false,
+          composer_busy: typeof isComposerGenerating === "function"
+            ? Boolean(isComposerGenerating())
+            : (typeof isTurnInProgress === "function" ? Boolean(isTurnInProgress()) : false),
+          document_hidden: Boolean(typeof document !== "undefined" && document?.hidden),
+          has_bare_http_url: /https?:\/\/\S+/i.test(String(message || "")),
         };
+        return rejectedEvidence;
       }
-      // The selected-composer readback is intentionally not reported as
-      // delivery evidence: the App identity that satisfies the runtime must come
-      // from the accepted provider user message below, not from a pre-submit
-      // composer pill that may never have landed in the turn.
-    }
-
-    const exactChatGptDispatchIdentity = ADAPTER.name === "chatgpt"
-      && !creatingSession
-      && command?.operation === "herdr_mcp.browser_dispatch.submit";
-    const boundedChatGptSubmit = exactChatGptDispatchIdentity || (
-      ADAPTER.name === "chatgpt" && creatingSession
-    );
-    let snapshotTimeoutMs = 6000;
-    if (creatingSession) snapshotTimeoutMs = 1200;
-    if (exactChatGptDispatchIdentity) snapshotTimeoutMs = 3000;
-    const beforeServer = ADAPTER.name === "chatgpt"
-      ? await fetchChatGptConversationSnapshot(snapshotTimeoutMs).catch(() => ({ ok: false }))
-      : { ok: false };
-    const beforeDom = providerMessageSnapshot("user");
-    const beforeAssistant = providerMessageSnapshot("assistant");
-    // Dispatch needs a provider-owned pre-submit user ID to prove advancement.
-    // Refuse before touching the composer when that baseline is unavailable.
-    if (exactChatGptDispatchIdentity && (!beforeServer?.ok || !beforeServer.userMessageId)) {
-      return browserRejectedEvidence(evidence, chatGptDispatchBaselineRejectionReason(beforeServer));
-    }
-    const entryConvKey = ADAPTER.name === "chatgpt" ? ADAPTER.getConversationKey() : null;
-    if (!creatingSession) {
-      try {
-        const outgoingDigests = await providerAcceptanceDigests(message, requiredApps);
-        globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = {
-          convKey: ADAPTER.getConversationKey(),
-          raw_sha256: outgoingDigests.accepted_user_text_sha256,
-          canonical_sha256: outgoingDigests.accepted_user_text_canonical_sha256,
-        };
-      } catch (_) {}
-    }
-    if (!isActuationCurrent()) {
-      return browserUnavailableEvidence(evidence, "experimental_site_disabled");
-    }
-    const result = await performWake({
-      template: message,
-      autoAllow: false,
-      browserActuation: boundedChatGptSubmit,
-      browserSessionCreate: creatingSession,
-      expectedConvKey: command?.expectedConvKey ?? null,
-      requiredApps,
-      _siteEpoch: siteEpoch,
-    });
-    if (!isActuationCurrent()) {
-      return browserUnavailableEvidence(evidence, "experimental_site_disabled");
-    }
-    // A previously latched uncertain submit cannot be attributed to this
-    // dispatch. Preserve uncertainty without attempting another provider send.
-    if (boundedChatGptSubmit && result?.blocked === "submit-uncertain") {
-      evidence.command_accepted = true;
-      evidence.resource_available = true;
-      evidence.canonical_url_observed = providerCanonicalConversationObserved();
-      return evidence;
-    }
-    // A one-shot send may succeed after its immediate UI acknowledgement
-    // expires. Use existing bounded exact-message readback without resubmitting.
-    const submitUnconfirmed = boundedChatGptSubmit && result?.uncertain === true;
-    if (!result?.ok && !submitUnconfirmed) {
-      if (creatingSession) {
-        try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
-      }
-      let draftCleanup = null;
-      if (isActuationCurrent() && typeof clearAutomationDraft === "function") {
-        try { draftCleanup = await clearAutomationDraft(message); } catch (_) { draftCleanup = "clear_failed"; }
-      }
-      if (draftCleanup === "cleared" || draftCleanup === "empty") {
-        globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
-      }
-      const submitStage = typeof result?.error === "string"
-        ? result.error
-        : (typeof result?.blocked === "string" ? result.blocked : "submit-unconfirmed");
-      const rejectedEvidence = browserRejectedEvidence(
-        evidence,
-        creatingSession ? "browser_create_submit_failed" : "browser_dispatch_submit_failed",
-      );
-      if (draftCleanup) rejectedEvidence.result.automation_draft_cleanup = draftCleanup;
-      rejectedEvidence.result.submit_diagnostics = {
-        submission_surface: creatingSession ? "create_with_message" : "existing_session_send",
-        submit_stage: submitStage,
-        submit_attempted: result?.attempted === true,
-        baseline_server_ok: beforeServer?.ok === true,
-        baseline_user_count: Math.min(
-          Number.isSafeInteger(beforeDom?.count) && beforeDom.count >= 0 ? beforeDom.count : 0,
-          500,
-        ),
-        send_button_visible: typeof findSendButton === "function" ? Boolean(findSendButton()) : false,
-        composer_busy: typeof isComposerGenerating === "function"
-          ? Boolean(isComposerGenerating())
-          : (typeof isTurnInProgress === "function" ? Boolean(isTurnInProgress()) : false),
-        document_hidden: Boolean(typeof document !== "undefined" && document?.hidden),
-        has_bare_http_url: /https?:\/\/\S+/i.test(String(message || "")),
-      };
-      return rejectedEvidence;
+    } finally {
+      if (hadActuationGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = previousActuationGuard;
     }
     evidence.command_accepted = true;
 
@@ -3342,6 +4208,13 @@ function normalizeHerdrMentionAlias(value) {
       const afterServer = ADAPTER.name === "chatgpt"
         ? await fetchChatGptConversationSnapshot(snapshotTimeoutMs).catch(() => ({ ok: false }))
         : { ok: false };
+      const postSnapshotCheck = await recheckActuationIdentity({ allowRouteChange: creatingSession });
+      if (!postSnapshotCheck.ok) {
+        if (creatingSession && postSnapshotCheck.kind === "mismatch") {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        return makeUncertainIdentityEvidence(postSnapshotCheck.reason);
+      }
       const afterDom = providerMessageSnapshot("user");
       const afterAssistant = providerMessageSnapshot("assistant");
       const currentConvKey = ADAPTER.getConversationKey();
@@ -3397,6 +4270,22 @@ function normalizeHerdrMentionAlias(value) {
           ? afterServer.userMessageId
           : (exactDomUserMessageRef || afterDom?.messageId || null));
       if (typeof acceptedUserMessageRef === "string" && acceptedUserMessageRef) {
+        const acceptanceDigests = await providerAcceptanceDigests(
+          typeof normalizeBareUrlsAgainstSubmitted === "function"
+            ? normalizeBareUrlsAgainstSubmitted(
+                serverAdvanced ? afterServer.userText : afterDom.text,
+                message,
+              )
+            : (serverAdvanced ? afterServer.userText : afterDom.text),
+          requiredApps,
+        );
+        const postDigestCheck = await recheckActuationIdentity({ allowRouteChange: creatingSession });
+        if (!postDigestCheck.ok) {
+          if (creatingSession && postDigestCheck.kind === "mismatch") {
+            try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+          }
+          return makeUncertainIdentityEvidence(postDigestCheck.reason);
+        }
         globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
         // The existing actuation evidence.result object carries the exact
         // provider user-message identity, the App identity of that same
@@ -3414,15 +4303,7 @@ function normalizeHerdrMentionAlias(value) {
         evidence.result = {
           accepted_user_message_ref: acceptedUserMessageRef,
           ...(acceptedApps.length ? { accepted_user_apps: acceptedApps } : {}),
-          ...(await providerAcceptanceDigests(
-            typeof normalizeBareUrlsAgainstSubmitted === "function"
-              ? normalizeBareUrlsAgainstSubmitted(
-                  serverAdvanced ? afterServer.userText : afterDom.text,
-                  message,
-                )
-              : (serverAdvanced ? afterServer.userText : afterDom.text),
-            requiredApps,
-          )),
+          ...acceptanceDigests,
         };
       }
       // Register the new conversation only once the accepted turn is exactly
@@ -3430,12 +4311,32 @@ function normalizeHerdrMentionAlias(value) {
       // conversation would materialize it as the new session.
       if (creatingSession && evidence.canonical_url_observed && evidence.accepted_message_observed) {
         if (currentConvKey && (registeredConvKey !== currentConvKey || !registeredBrowserSessionRef)) {
-          await registerCurrentConversation("browser-session-create").catch(() => null);
+          await raceBoundedPromise(
+            registerCurrentConversation("browser-session-create").catch(() => null),
+            4000,
+          );
+          const postCreateRegCheck = await recheckActuationIdentity({ allowRouteChange: true });
+          if (!postCreateRegCheck.ok
+              || (hasRegisteredAccountTracking
+                && baselineAccountNativeIdentity
+                && registeredAccountNativeIdentity
+                && registeredAccountNativeIdentity !== baselineAccountNativeIdentity)) {
+            if (postCreateRegCheck.kind === "mismatch"
+                || (hasRegisteredAccountTracking && registeredAccountNativeIdentity !== baselineAccountNativeIdentity)) {
+              try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+            }
+            return makeUncertainIdentityEvidence(
+              postCreateRegCheck.ok ? `${reasonPrefix}_account_mismatch` : postCreateRegCheck.reason,
+            );
+          }
         }
         evidence.stable_resource_ref_observed = Boolean(
           registeredBrowserSessionRef
           && registeredConvKey === ADAPTER.getConversationKey()
-          && registeredBrowserGeneration === expectedGeneration,
+          && registeredBrowserGeneration === expectedGeneration
+          && (!hasRegisteredAccountTracking
+            || !baselineAccountNativeIdentity
+            || registeredAccountNativeIdentity === baselineAccountNativeIdentity),
         );
         evidence.lifecycle_observed = evidence.stable_resource_ref_observed;
       }
@@ -3519,6 +4420,13 @@ function normalizeHerdrMentionAlias(value) {
         return evidence;
       }
       await wait(200);
+      const postLoopWaitCheck = await recheckActuationIdentity({ allowRouteChange: creatingSession });
+      if (!postLoopWaitCheck.ok) {
+        if (creatingSession && postLoopWaitCheck.kind === "mismatch") {
+          try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
+        }
+        return makeUncertainIdentityEvidence(postLoopWaitCheck.reason);
+      }
     } while (Date.now() < deadline);
     return evidence;
   }

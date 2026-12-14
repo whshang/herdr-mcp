@@ -325,16 +325,35 @@ class GrokAdapter extends BaseAdapter {
       .some((element) => this.elementVisible(element));
   }
 
-  async getAccountObservation() {
+  async getAccountObservation(timeoutMs = 1500) {
+    const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+    let timer = null;
     try {
-      const response = await fetch("/api/auth/session", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        headers: { accept: "application/json" },
-      });
-      if (!response.ok) return { nativeIdentity: null, email: null };
-      const payload = await response.json();
+      const fetchTask = (async () => {
+        const response = await fetch("/api/auth/session", {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+          headers: { accept: "application/json" },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!response?.ok) return null;
+        return await response.json();
+      })().catch(() => null);
+      const payload = hasTimers
+        ? await Promise.race([
+            fetchTask,
+            new Promise((resolve) => {
+              timer = setTimeout(() => {
+                try { controller?.abort(); } catch (_) {}
+                resolve(null);
+              }, boundedTimeoutMs);
+            }),
+          ])
+        : await fetchTask;
+      if (!payload) return { nativeIdentity: null, email: null };
       const rawUserId = payload?.session?.userId || payload?.userId || null;
       const userId = typeof rawUserId === "string" ? rawUserId.trim().toLowerCase() : "";
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(userId)
@@ -354,11 +373,13 @@ class GrokAdapter extends BaseAdapter {
       };
     } catch (_) {
       return { nativeIdentity: null, email: null };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
-  async getAccountNativeIdentity() {
-    return (await this.getAccountObservation()).nativeIdentity;
+  async getAccountNativeIdentity(timeoutMs = 1500) {
+    return (await this.getAccountObservation(timeoutMs)).nativeIdentity;
   }
 }
 
