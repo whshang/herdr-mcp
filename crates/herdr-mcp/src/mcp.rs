@@ -3551,31 +3551,56 @@ fn admitted_tool_output(
                         } {
                             refusal
                         } else {
-                            let core_snapshot =
-                                match crate::core_topology::exec_snapshot(client, context.prompt) {
-                                    Ok(core_snapshot) => core_snapshot,
-                                    Err(error) => {
-                                        return Ok(AdmittedToolResult::Raw {
-                                            output: error,
-                                            is_error: true,
-                                        });
-                                    }
-                                };
-                            if let Some(conflict) = check_mutating_tool_root_lease_with_snapshot(
-                                context,
-                                "herdr_exec",
-                                &arguments,
-                                None,
-                                Some(&core_snapshot),
+                            let target_workspace =
+                                matches!(clean.get("project_root"), None | Some(Value::Null))
+                                    .then(|| {
+                                        clean
+                                            .get("workspace")
+                                            .and_then(Value::as_str)
+                                            .filter(|workspace| !workspace.is_empty())
+                                    })
+                                    .flatten();
+                            let command = clean
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            match crate::core_topology::exec_snapshot_for_workspace(
+                                client,
+                                context.prompt,
+                                target_workspace,
+                                command,
                             ) {
-                                conflict
-                            } else {
-                                utility_exec::run_durable_for_core(
-                                    &core_snapshot,
-                                    context.exec,
-                                    context.state_store,
-                                    &clean,
-                                )
+                                crate::core_topology::ExecSnapshotOutcome::Snapshot(
+                                    core_snapshot,
+                                ) => {
+                                    if let Some(conflict) =
+                                        check_mutating_tool_root_lease_with_snapshot(
+                                            context,
+                                            "herdr_exec",
+                                            &arguments,
+                                            None,
+                                            Some(&core_snapshot),
+                                        )
+                                    {
+                                        conflict
+                                    } else {
+                                        utility_exec::run_durable_for_core(
+                                            &core_snapshot,
+                                            context.exec,
+                                            context.state_store,
+                                            &clean,
+                                        )
+                                    }
+                                }
+                                crate::core_topology::ExecSnapshotOutcome::Refused(refusal) => {
+                                    refusal
+                                }
+                                crate::core_topology::ExecSnapshotOutcome::TopologyError(error) => {
+                                    return Ok(AdmittedToolResult::Raw {
+                                        output: error,
+                                        is_error: true,
+                                    });
+                                }
                             }
                         }
                     }
@@ -19287,6 +19312,539 @@ mod tests {
                 .terminal_list_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
+        );
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&home_root);
+    }
+
+    #[cfg(target_os = "macos")]
+    struct CoreWorkspaceTccFixture {
+        temp_root: std::path::PathBuf,
+        config_dir: std::path::PathBuf,
+        core_sock: std::path::PathBuf,
+        exec: ExecRegistry,
+        state_store: std::sync::Arc<std::sync::Mutex<StateStore>>,
+        terminal_list_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        doc_get_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server_thread: Option<std::thread::JoinHandle<()>>,
+        prev_home: Option<std::ffi::OsString>,
+        prev_broker: Option<std::ffi::OsString>,
+        prev_config_dir: Option<std::ffi::OsString>,
+        _socket_guard: crate::test_env::TempUnixSocketGuard,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl CoreWorkspaceTccFixture {
+        fn spawn_mock_core_with_layout(
+            label: &str,
+            terminals: Value,
+            layout_spaces: Value,
+            home: &std::path::Path,
+        ) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let base = if std::path::Path::new("/private/tmp").is_dir() {
+                std::path::PathBuf::from("/private/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let temp_root = base.join(format!("htcc6-{label}-{}-{nanos}", std::process::id()));
+            let config_dir = temp_root.join("config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let temp_root = std::fs::canonicalize(&temp_root).unwrap();
+            let config_dir = std::fs::canonicalize(&config_dir).unwrap();
+            let core_sock = temp_root.join("core.sock");
+            let listener = UnixListener::bind(&core_sock).unwrap();
+            let socket_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+
+            let config_path = config_dir.join("config.json");
+            let config = crate::config::Config {
+                runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            std::fs::write(&config_path, config.render()).unwrap();
+            let exec = ExecRegistry::new(temp_root.join("exec")).unwrap();
+            let state_store = Arc::new(std::sync::Mutex::new(
+                StateStore::open(config_dir.join("state.sqlite")).unwrap(),
+            ));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let terminal_list_calls = Arc::new(AtomicUsize::new(0));
+            let list_calls_c = terminal_list_calls.clone();
+            let doc_get_calls = Arc::new(AtomicUsize::new(0));
+            let doc_calls_c = doc_get_calls.clone();
+            let server_thread = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                    break;
+                                };
+                                let id = req["id"].clone();
+                                let reply = match req["method"].as_str().unwrap_or_default() {
+                                    "hello" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "generation": 1,
+                                            "version": "0.1.25-mock",
+                                            "core": {"id": "abcdef0123456789abcdef0123456789", "name": "mock-core"},
+                                            "framed": false,
+                                            "methods": ["hello", "terminal.list", "doc.get"],
+                                            "features": []
+                                        }
+                                    }),
+                                    "terminal.list" => {
+                                        list_calls_c.fetch_add(1, Ordering::SeqCst);
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "terminals": terminals.clone(),
+                                                "hidden_finished": 0,
+                                                "machines": []
+                                            }
+                                        })
+                                    }
+                                    "doc.get" => {
+                                        doc_calls_c.fetch_add(1, Ordering::SeqCst);
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "version": 7,
+                                                "value": { "spaces": layout_spaces.clone() }
+                                            }
+                                        })
+                                    }
+                                    _ => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {"code": -32601, "message": "method not found"}
+                                    }),
+                                };
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                }
+            });
+
+            let prev_home = std::env::var_os("HOME");
+            let prev_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+            let prev_config_dir = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+            unsafe {
+                std::env::set_var("HOME", home);
+                std::env::remove_var("HERDR_MCP_TCC_BROKER");
+            }
+            Self {
+                temp_root,
+                config_dir,
+                core_sock,
+                exec,
+                state_store,
+                terminal_list_calls,
+                doc_get_calls,
+                stop,
+                server_thread: Some(server_thread),
+                prev_home,
+                prev_broker,
+                prev_config_dir,
+                _socket_guard: socket_guard,
+            }
+        }
+
+        fn call_tool(&self, name: &str, arguments: Value) -> Value {
+            let config_path = self.config_dir.join("config.json");
+            let client = HerdrClient::detached();
+            let cache = EventCache::detached();
+            let prompt = PromptRegistry::with_store_only(self.state_store.clone());
+            let skill = SkillService::default();
+            let backend = crate::runtime_adapter::RuntimeBackendSelection {
+                backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                source: "test",
+                herdr_core_socket: Some(self.core_sock.clone()),
+            };
+            let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+                config_path,
+                crate::instance::InstanceId::default_instance(),
+                crate::runtime_adapter::EnvOverrides::default(),
+            );
+            let ctx = RuntimeContext {
+                client: &client,
+                cache: &cache,
+                exec: &self.exec,
+                prompt: &prompt,
+                skill: &skill,
+                state_store: &self.state_store,
+                caller_webchat_control_grants: &[],
+                caller_webchat_authorization: None,
+                caller_browser_session: None,
+                caller_page_assist_grants: &[],
+                caller_browser_on_other_device: false,
+                caller_relayed_source_turn: None,
+                caller_lease_holder_id: None,
+                caller_lease_epoch: None,
+                caller_lease_token: None,
+                local_device_id: Some("ws-tcc6-test"),
+                caller_tailnet_device_id: None,
+                browser_actuator: None,
+                browser_mutation_gate: None,
+                browser_mutation_admission: None,
+                runtime_backend: &backend,
+                admitted_config: Some(&admitted),
+                trusted_local_ipc: true,
+                caller_transport_is_relay: false,
+                wire_request_id: None,
+                request_cancellation: None,
+            };
+            handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1902,
+                    "method": "tools/call",
+                    "params": {
+                        "name": name,
+                        "arguments": arguments,
+                    }
+                }),
+                &ctx,
+            )
+            .unwrap()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for CoreWorkspaceTccFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&self.core_sock);
+            if let Some(handle) = self.server_thread.take() {
+                let _ = handle.join();
+            }
+            unsafe {
+                match self.prev_home.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match self.prev_broker.take() {
+                    Some(v) => std::env::set_var("HERDR_MCP_TCC_BROKER", v),
+                    None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+                }
+                match self.prev_config_dir.take() {
+                    Some(v) => std::env::set_var("HERDR_MCP_CONFIG_DIR", v),
+                    None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.temp_root);
+        }
+    }
+
+    /// user runs Core exec across ordinary, protected, and mixed workspaces |
+    /// Given a single-host Core fixture with ordinary (`spOrdinary`), single
+    /// protected (`spProtected`), and mixed (`spMixed`) workspaces and an
+    /// active `HostTccController` | When `herdr_exec` runs on `spOrdinary`,
+    /// explicit-ordinary `spMixed`, expired `spProtected`, expired ambiguous
+    /// `spMixed`, and `Denied` `spProtected` / `spMixed`, plus `herdr_exec_start`
+    /// on ordinary and protected roots | Then other workspaces incur zero
+    /// renewals, a single expired root recovers reusing the same listing and
+    /// layout, mixed roots keep `project_root_required`, and every refusal
+    /// yields zero spawns.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_core_exec_renews_only_requested_workspace_and_keeps_mixed_ambiguity_and_zero_spawns() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home_root = base.join(format!("htcc6-home-{}-{nanos}", std::process::id()));
+        let home = home_root.join("home");
+        let ord_dir = home.join("work/exec-ordinary");
+        let prot_dir = home.join("Documents/exec-only");
+        let mix_ord = home.join("work/exec-mix-ord");
+        let mix_prot = home.join("Documents/exec-mix-prot");
+        for dir in [&ord_dir, &prot_dir, &mix_ord, &mix_prot] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let home = std::fs::canonicalize(&home).unwrap();
+        let ord_dir = std::fs::canonicalize(&ord_dir).unwrap();
+        let prot_dir = std::fs::canonicalize(&prot_dir).unwrap();
+        let mix_ord = std::fs::canonicalize(&mix_ord).unwrap();
+        let mix_prot = std::fs::canonicalize(&mix_prot).unwrap();
+
+        let pid = std::process::id();
+        let terminals = json!([
+            {"address": "t_ord", "state": "live", "cwd": ord_dir, "foreground": {"pid": pid, "cwd": ord_dir}},
+            {"address": "t_prot", "state": "live", "cwd": prot_dir, "foreground": {"pid": pid, "cwd": prot_dir}},
+            {"address": "t_mix_o", "state": "live", "cwd": mix_ord, "foreground": {"pid": pid, "cwd": mix_ord}},
+            {"address": "t_mix_p", "state": "live", "cwd": mix_prot, "foreground": {"pid": pid, "cwd": mix_prot}},
+        ]);
+        let layout_spaces = json!([
+            {
+                "id": "spOrdinary",
+                "tabs": [{"id": "tbO", "root": {"type": "block", "id": "po", "content": {"terminal": "t_ord"}}}]
+            },
+            {
+                "id": "spProtected",
+                "tabs": [{"id": "tbP", "root": {"type": "block", "id": "pp", "content": {"terminal": "t_prot"}}}]
+            },
+            {
+                "id": "spMixed",
+                "tabs": [{"id": "tbM", "root": {"type": "row", "children": [
+                    {"type": "block", "id": "pmo", "content": {"terminal": "t_mix_o"}},
+                    {"type": "block", "id": "pmp", "content": {"terminal": "t_mix_p"}}
+                ]}}]
+            }
+        ]);
+
+        let fixture = CoreWorkspaceTccFixture::spawn_mock_core_with_layout(
+            "ws",
+            terminals,
+            layout_spaces,
+            &home,
+        );
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let allow_probe = Arc::new(AtomicBool::new(true));
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let probes_c = probes.clone();
+        let allow_c = allow_probe.clone();
+        let now_c = now_ms.clone();
+        let identity = crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            true,
+            fixture.config_dir.clone(),
+            None,
+            Some(crate::tcc_auth::managed_host_bundle_path(&home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            5_000,
+            Arc::new(move || {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                if allow_c.load(Ordering::SeqCst) {
+                    crate::tcc_auth::BoundedProbeOutcome::Granted
+                } else {
+                    crate::tcc_auth::BoundedProbeOutcome::Denied
+                }
+            }),
+            Arc::new(move || now_c.load(Ordering::Relaxed)),
+        ));
+        let _host_guard = crate::tcc_auth::HostTccActiveGuard::activate(controller);
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+
+        let parse_body = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Ordinary workspace and explicit-ordinary project_root in mixed workspace get zero renewals.
+        let ord_body = parse_body(&fixture.call_tool(
+            "herdr_exec",
+            json!({"workspace": "spOrdinary", "command": "pwd"}),
+        ));
+        assert_eq!(ord_body["ok"], true, "{ord_body}");
+        assert!(
+            ord_body["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exec-ordinary"),
+            "{ord_body}"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.doc_get_calls.load(Ordering::SeqCst), 1);
+
+        let mix_explicit = parse_body(&fixture.call_tool(
+            "herdr_exec",
+            json!({
+                "workspace": "spMixed",
+                "project_root": mix_ord,
+                "command": "pwd"
+            }),
+        ));
+        assert_eq!(mix_explicit["ok"], true, "{mix_explicit}");
+        assert!(
+            mix_explicit["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exec-mix-ord"),
+            "{mix_explicit}"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.doc_get_calls.load(Ordering::SeqCst), 2);
+
+        // 2. Single expired protected root recovers reusing the same listing + layout.
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        let prot_body = parse_body(&fixture.call_tool(
+            "herdr_exec",
+            json!({"workspace": "spProtected", "command": "pwd"}),
+        ));
+        assert_eq!(prot_body["ok"], true, "{prot_body}");
+        assert!(
+            prot_body["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exec-only"),
+            "{prot_body}"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fixture.doc_get_calls.load(Ordering::SeqCst), 3);
+
+        // 3. Re-expired mixed workspace keeps ambiguity refusal with zero spawns.
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        let mix_marker = home_root.join("mix-ambiguity-should-not-spawn");
+        let mix_ambig = parse_body(&fixture.call_tool(
+            "herdr_exec",
+            json!({
+                "workspace": "spMixed",
+                "command": format!("touch '{}'", mix_marker.display()),
+            }),
+        ));
+        assert_eq!(mix_ambig["ok"], false, "{mix_ambig}");
+        assert_eq!(mix_ambig["reason"], "project_root_required", "{mix_ambig}");
+        assert_eq!(mix_ambig["delivery_state"], "not_delivered", "{mix_ambig}");
+        assert_eq!(mix_ambig["execution"]["started"], false, "{mix_ambig}");
+        assert_eq!(
+            mix_ambig["candidates"].as_array().map(Vec::len),
+            Some(2),
+            "{mix_ambig}"
+        );
+        assert!(!mix_marker.exists(), "ambiguity refusal must not spawn");
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.doc_get_calls.load(Ordering::SeqCst), 4);
+
+        // 4. On Denied refusal, both single protected and mixed workspaces do 1 probe and zero spawns.
+        allow_probe.store(false, Ordering::SeqCst);
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let prot_marker = home_root.join("prot-denied-should-not-spawn");
+        let denied_prot = parse_body(&fixture.call_tool(
+            "herdr_exec",
+            json!({
+                "workspace": "spProtected",
+                "command": format!("touch '{}'", prot_marker.display()),
+            }),
+        ));
+        assert_eq!(
+            denied_prot["code"],
+            crate::tcc_auth::PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE
+        );
+        assert_eq!(denied_prot["delivery_state"], "not_delivered");
+        assert_eq!(denied_prot["execution"]["started"], false);
+        assert!(!prot_marker.exists());
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(fixture.doc_get_calls.load(Ordering::SeqCst), 5);
+
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let mix_denied_marker = home_root.join("mix-denied-should-not-spawn");
+        let denied_mix = parse_body(&fixture.call_tool(
+            "herdr_exec",
+            json!({
+                "workspace": "spMixed",
+                "command": format!("touch '{}'", mix_denied_marker.display()),
+            }),
+        ));
+        assert_eq!(
+            denied_mix["code"],
+            crate::tcc_auth::PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE
+        );
+        assert_eq!(denied_mix["delivery_state"], "not_delivered");
+        assert_eq!(denied_mix["execution"]["started"], false);
+        assert!(!mix_denied_marker.exists());
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(fixture.doc_get_calls.load(Ordering::SeqCst), 6);
+
+        // 5. herdr_exec_start on Core: ordinary root 0 probes, expired protected recovers, Denied refuses pre-snapshot.
+        allow_probe.store(true, Ordering::SeqCst);
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let start_ord = parse_body(&fixture.call_tool(
+            "herdr_exec_start",
+            json!({"root": ord_dir, "program": "pwd"}),
+        ));
+        assert_eq!(start_ord["ok"], true, "{start_ord}");
+        if let Some(sid) = start_ord["session_id"].as_str() {
+            let _ = fixture.exec.kill(sid);
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 7);
+
+        let start_prot = parse_body(&fixture.call_tool(
+            "herdr_exec_start",
+            json!({"root": prot_dir, "program": "pwd"}),
+        ));
+        assert_eq!(start_prot["ok"], true, "{start_prot}");
+        if let Some(sid) = start_prot["session_id"].as_str() {
+            let _ = fixture.exec.kill(sid);
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 5);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 8);
+
+        allow_probe.store(false, Ordering::SeqCst);
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let start_denied_marker = home_root.join("start-denied-should-not-spawn");
+        let start_denied = parse_body(&fixture.call_tool(
+            "herdr_exec_start",
+            json!({
+                "root": prot_dir,
+                "command": format!("touch '{}'", start_denied_marker.display()),
+            }),
+        ));
+        assert_eq!(
+            start_denied["code"],
+            crate::tcc_auth::PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE
+        );
+        assert_eq!(start_denied["delivery_state"], "not_delivered");
+        assert_eq!(start_denied["execution"]["started"], false);
+        assert!(!start_denied_marker.exists());
+        assert_eq!(probes.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            fixture.terminal_list_calls.load(Ordering::SeqCst),
+            8,
+            "Denied herdr_exec_start must refuse before Core terminal.list"
         );
 
         drop(fixture);

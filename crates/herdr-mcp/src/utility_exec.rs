@@ -47,6 +47,7 @@ static UTILITY_PANE_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::ne
 struct WorkspaceRecord {
     id: String,
     protected_member_present: bool,
+    unresolved_protected_member_present: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -795,7 +796,15 @@ fn run_durable_inner(
         .iter()
         .map(|project| project.root.clone())
         .collect::<Vec<_>>();
-    let effective_root = match select_project_root(project_root, &roots) {
+    let unresolved_protected_ambiguity = project_root.is_none()
+        && client.is_none()
+        && !roots.is_empty()
+        && workspace.unresolved_protected_member_present;
+    let effective_root = match if unresolved_protected_ambiguity {
+        Ok(None)
+    } else {
+        select_project_root(project_root, &roots)
+    } {
         Ok(Some(root)) => root,
         Ok(None) if roots.is_empty() && client.is_none() && workspace.protected_member_present => {
             if managed_host_tcc {
@@ -1991,9 +2000,14 @@ fn resolve_workspace(snapshot: &Value, target: &str) -> Option<WorkspaceRecord> 
                 .get("protected_member_present")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let unresolved_protected_member_present = workspace
+                .get("unresolved_protected_member_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             (id == target || label == Some(target)).then(|| WorkspaceRecord {
                 id: id.to_owned(),
                 protected_member_present,
+                unresolved_protected_member_present,
             })
         })
 }
@@ -2055,6 +2069,16 @@ fn paths_equivalent(left: &Path, right: &Path) -> bool {
     )
 }
 
+fn resolve_equivalence_path(path: &Path) -> Option<PathBuf> {
+    match crate::fs_security::resolve_bounded(path) {
+        crate::fs_security::ResolvedPath::Verified(real) => Some(real),
+        crate::fs_security::ResolvedPath::NotFound => Some(path.to_path_buf()),
+        crate::fs_security::ResolvedPath::Denied | crate::fs_security::ResolvedPath::TimedOut => {
+            None
+        }
+    }
+}
+
 /// Testable seam: `protected` is the already-decided protection verdict, so the
 /// no-canonicalize branch can be exercised on any platform.
 fn paths_equivalent_with_protection(left: &Path, right: &Path, protected: bool) -> bool {
@@ -2064,8 +2088,12 @@ fn paths_equivalent_with_protection(left: &Path, right: &Path, protected: bool) 
         // runtime merely to compare two project-root identities.
         return left == right;
     }
-    let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
-    let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    let Some(left) = resolve_equivalence_path(left) else {
+        return false;
+    };
+    let Some(right) = resolve_equivalence_path(right) else {
+        return false;
+    };
     left == right
 }
 
@@ -4502,5 +4530,128 @@ mod tests {
         drop(runner_guard);
         drop(registry);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// user runs Core herdr_exec in a mixed workspace with an unresolved
+    /// protected member | Given a Core snapshot containing one ordinary root
+    /// and `unresolved_protected_member_present: true` | When `run_durable_for_core`
+    /// runs without `project_root` and then with the explicit ordinary
+    /// `project_root` | Then omitting `project_root` keeps the ambiguity
+    /// refusal (`project_root_required`) with zero spawns while passing the
+    /// explicit ordinary `project_root` succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn user_core_exec_refuses_mixed_workspace_with_unresolved_protected_member_and_zero_spawns() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-exec-mixed-unres-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ordinary_root = base.join("ordinary");
+        fs::create_dir_all(&ordinary_root).unwrap();
+        let ordinary_root = fs::canonicalize(&ordinary_root).unwrap();
+        let marker = base.join("should-not-exist");
+
+        let registry = ExecRegistry::new(base.join("exec")).unwrap();
+        let store = Arc::new(Mutex::new(
+            StateStore::open(base.join("state.sqlite")).unwrap(),
+        ));
+        let snapshot = json!({
+            "panes": [{
+                "pane_id": "core:t1",
+                "workspace_id": "spMixed",
+                "cwd": ordinary_root,
+            }],
+            "agents": [],
+            "workspaces": [{
+                "workspace_id": "spMixed",
+                "protected_member_present": true,
+                "unresolved_protected_member_present": true,
+            }],
+        });
+
+        let refused = run_durable_for_core(
+            &snapshot,
+            &registry,
+            &store,
+            &json!({
+                "workspace": "spMixed",
+                "command": format!("touch '{}'", marker.display()),
+            }),
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["reason"], "project_root_required", "{refused}");
+        assert_eq!(refused["delivery_state"], "not_delivered", "{refused}");
+        assert_eq!(refused["execution"]["started"], false, "{refused}");
+        assert!(
+            !marker.exists(),
+            "ambiguity refusal must never spawn the command"
+        );
+
+        let allowed = run_durable_for_core(
+            &snapshot,
+            &registry,
+            &store,
+            &json!({
+                "workspace": "spMixed",
+                "project_root": ordinary_root,
+                "command": "pwd",
+            }),
+        );
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert!(
+            allowed["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ordinary"),
+            "{allowed}"
+        );
+
+        drop(registry);
+        drop(store);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// user matches exec project_root aliases under bounded path resolution |
+    /// Given a symlink pointing to an ordinary root and an injected
+    /// `ResolvedPath::TimedOut` fault | When `paths_equivalent_with_protection`
+    /// runs under the fault and after clearing it | Then the timeout fails
+    /// closed (`false`) without blocking and recovers (`true`) once cleared.
+    #[cfg(unix)]
+    #[test]
+    fn user_paths_equivalent_fails_closed_when_bounded_resolution_times_out() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-equiv-timeout-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = base.join("target");
+        let link = base.join("link");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        crate::fs_security::clear_resolution_faults();
+        crate::fs_security::inject_resolution_fault(
+            &link,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert!(
+            !paths_equivalent_with_protection(&link, &target, false),
+            "bounded timeout must fail closed instead of equating paths"
+        );
+        crate::fs_security::clear_resolution_faults();
+        assert!(
+            paths_equivalent_with_protection(&link, &target, false),
+            "cleared resolution must equate the symlink and target"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

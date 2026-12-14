@@ -37,18 +37,57 @@ pub fn fs_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<
     fs_snapshot_from_ownership(client, prompt.runtime_core_terminal_ownership())
 }
 
+/// Result of building a workspace-scoped Core snapshot for `herdr_exec`.
+pub(crate) enum ExecSnapshotOutcome {
+    Snapshot(Value),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Refused(Value),
+    TopologyError(Value),
+}
+
 /// Snapshot for Core `herdr_exec` with layout-verified workspace membership.
 ///
 /// Reads `terminal.list` and `doc.get { name: "herdr-app" }` on one negotiated
 /// session to the single admitted Core endpoint, then intersects local layout
 /// space members with C0-eligible local terminals. Terminal labels, space
 /// names, folders, focus, and recent lists never decide membership.
+#[cfg(test)]
 pub fn exec_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<Value, Value> {
     let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
     let (excluded, gaps) = prompt
         .runtime_core_terminal_ownership()
         .map_err(core_topology_unproven_exec_error)?;
     proven_workspace_snapshot(&listed, &layout_doc, &excluded, &gaps)
+}
+
+/// Workspace-scoped variant of `exec_snapshot`: reads `terminal.list` and
+/// `doc.get { name: "herdr-app" }` once, renews managed-host TCC only if the
+/// named `target_workspace` itself has a live protected member, and reuses the
+/// same listing and layout evidence to build the snapshot.
+pub(crate) fn exec_snapshot_for_workspace(
+    client: &HerdrCoreClient,
+    prompt: &PromptRegistry,
+    target_workspace: Option<&str>,
+    command: &str,
+) -> ExecSnapshotOutcome {
+    let (listed, layout_doc) = match client.list_terminals_and_workspace_layout() {
+        Ok(pair) => pair,
+        Err(error) => return ExecSnapshotOutcome::TopologyError(error),
+    };
+    let (excluded, gaps) = match prompt.runtime_core_terminal_ownership() {
+        Ok(pair) => pair,
+        Err(message) => {
+            return ExecSnapshotOutcome::TopologyError(core_topology_unproven_exec_error(message));
+        }
+    };
+    proven_workspace_snapshot_for_workspace(
+        &listed,
+        &layout_doc,
+        &excluded,
+        &gaps,
+        target_workspace,
+        command,
+    )
 }
 
 /// Read-only `StateStore` variant of `exec_snapshot` for short-lived CLI
@@ -145,14 +184,87 @@ fn proven_workspace_snapshot(
     excluded_addresses: &BTreeSet<String>,
     gaps: &[SpawnGap],
 ) -> Result<Value, Value> {
-    let spaces = parse_workspace_layout(layout_doc)?;
-    let (cwds, agents) = proven_local_topology(list_result, excluded_addresses, gaps)
-        .map_err(|_| busy_agent_scope_unproven_error("herdr_exec"))?;
+    match proven_workspace_snapshot_for_workspace(
+        list_result,
+        layout_doc,
+        excluded_addresses,
+        gaps,
+        None,
+        "",
+    ) {
+        ExecSnapshotOutcome::Snapshot(snapshot) => Ok(snapshot),
+        ExecSnapshotOutcome::Refused(error) | ExecSnapshotOutcome::TopologyError(error) => {
+            Err(error)
+        }
+    }
+}
+
+fn proven_workspace_snapshot_for_workspace(
+    list_result: &Value,
+    layout_doc: &Value,
+    excluded_addresses: &BTreeSet<String>,
+    gaps: &[SpawnGap],
+    target_workspace: Option<&str>,
+    command: &str,
+) -> ExecSnapshotOutcome {
+    let spaces = match parse_workspace_layout(layout_doc) {
+        Ok(spaces) => spaces,
+        Err(error) => return ExecSnapshotOutcome::TopologyError(error),
+    };
     let terminals = list_result
         .get("terminals")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+
+    // Identify lexically protected live terminals before topology resolution so
+    // an expired macOS TCC cache can be renewed solely when the requested
+    // workspace owns a protected member—never because another workspace does.
+    let protected_live_addrs: BTreeSet<&str> = terminals
+        .iter()
+        .filter_map(|terminal| {
+            let addr = local_live_address(terminal)?;
+            if excluded_addresses.contains(addr) {
+                return None;
+            }
+            if terminal
+                .get("parent")
+                .and_then(Value::as_str)
+                .is_some_and(|parent| excluded_addresses.contains(parent))
+            {
+                return None;
+            }
+            if !foreground_pid_is_local(terminal) {
+                return None;
+            }
+            let terminal_cwd = terminal.get("cwd").and_then(Value::as_str);
+            let foreground_cwd = terminal.pointer("/foreground/cwd").and_then(Value::as_str);
+            let protected = terminal_cwd.is_some_and(|path| {
+                crate::macos_permissions::is_protected_user_path_lexical(Path::new(path))
+            }) || foreground_cwd.is_some_and(|path| {
+                crate::macos_permissions::is_protected_user_path_lexical(Path::new(path))
+            });
+            protected.then_some(addr)
+        })
+        .collect();
+
+    if let Some(refusal) = maybe_renew_workspace_protected_tcc(
+        &spaces,
+        &protected_live_addrs,
+        target_workspace,
+        command,
+    ) {
+        return ExecSnapshotOutcome::Refused(refusal);
+    }
+
+    let (cwds, agents) = match proven_local_topology(list_result, excluded_addresses, gaps) {
+        Ok(pair) => pair,
+        Err(_) => {
+            return ExecSnapshotOutcome::TopologyError(busy_agent_scope_unproven_error(
+                "herdr_exec",
+            ));
+        }
+    };
 
     // Map each layout terminal address to its unique local space ID. If a
     // corrupt layout places one address in two spaces, leave it unbound
@@ -183,34 +295,6 @@ fn proven_workspace_snapshot(
             })
             .collect();
 
-    let protected_live_addrs: BTreeSet<&str> = terminals
-        .iter()
-        .filter_map(|terminal| {
-            let addr = local_live_address(terminal)?;
-            if excluded_addresses.contains(addr) {
-                return None;
-            }
-            if terminal
-                .get("parent")
-                .and_then(Value::as_str)
-                .is_some_and(|parent| excluded_addresses.contains(parent))
-            {
-                return None;
-            }
-            if !foreground_pid_is_local(terminal) {
-                return None;
-            }
-            let terminal_cwd = terminal.get("cwd").and_then(Value::as_str);
-            let foreground_cwd = terminal.pointer("/foreground/cwd").and_then(Value::as_str);
-            let protected = terminal_cwd.is_some_and(|path| {
-                crate::macos_permissions::is_protected_user_path_lexical(Path::new(path))
-            }) || foreground_cwd.is_some_and(|path| {
-                crate::macos_permissions::is_protected_user_path_lexical(Path::new(path))
-            });
-            protected.then_some(addr)
-        })
-        .collect();
-
     let panes: Vec<(String, Option<String>, PathBuf)> = cwds
         .into_iter()
         .map(|(pane_id, cwd)| {
@@ -229,18 +313,65 @@ fn proven_workspace_snapshot(
             let protected_member_present = members
                 .iter()
                 .any(|addr| protected_live_addrs.contains(addr.as_str()));
+            let unresolved_protected_member_present = members.iter().any(|addr| {
+                protected_live_addrs.contains(addr.as_str())
+                    && !eligible_addrs.contains(addr.as_str())
+            });
             json!({
                 "workspace_id": space_id,
                 "protected_member_present": protected_member_present,
+                "unresolved_protected_member_present": unresolved_protected_member_present,
             })
         })
         .collect();
 
-    Ok(projects::proven_cwd_broker_snapshot_with_workspaces(
+    ExecSnapshotOutcome::Snapshot(projects::proven_cwd_broker_snapshot_with_workspaces(
         &panes,
         &agents,
         &workspaces,
     ))
+}
+
+#[cfg(target_os = "macos")]
+fn maybe_renew_workspace_protected_tcc(
+    spaces: &[(String, BTreeSet<String>)],
+    protected_live_addrs: &BTreeSet<&str>,
+    target_workspace: Option<&str>,
+    command: &str,
+) -> Option<Value> {
+    let target = target_workspace?;
+    if crate::tcc_broker::is_broker_child_process()
+        || !crate::tcc_auth::is_managed_host_tcc_active()
+    {
+        return None;
+    }
+    let target_has_protected_member = spaces.iter().any(|(space_id, members)| {
+        space_id == target
+            && members
+                .iter()
+                .any(|addr| protected_live_addrs.contains(addr.as_str()))
+    });
+    if !target_has_protected_member {
+        return None;
+    }
+    crate::tcc_auth::verify_managed_host_protected_root_exec(
+        "herdr_exec",
+        Some(target),
+        Path::new(""),
+        command,
+    )
+    .err()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn maybe_renew_workspace_protected_tcc(
+    spaces: &[(String, BTreeSet<String>)],
+    protected_live_addrs: &BTreeSet<&str>,
+    target_workspace: Option<&str>,
+    command: &str,
+) -> Option<Value> {
+    let _ = (spaces, protected_live_addrs, target_workspace, command);
+    None
 }
 
 fn parse_workspace_layout(layout_doc: &Value) -> Result<Vec<(String, BTreeSet<String>)>, Value> {
@@ -1173,5 +1304,236 @@ mod tests {
         shutdown.store(true, Ordering::SeqCst);
         let _ = handle.join();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// user builds workspace-scoped Core exec snapshots across TCC expiry |
+    /// Given ordinary, protected, and mixed workspaces in one Core layout and
+    /// an active `HostTccController` | When `proven_workspace_snapshot_for_workspace`
+    /// runs for `spOrdinary`, then for expired `spProtected` (`Granted`), then
+    /// for expired `spMixed` (`Granted`), and finally for expired `spProtected`
+    /// (`Denied`) | Then ordinary workspaces trigger zero probes while other
+    /// workspaces remain marked `unresolved_protected_member_present`, expired
+    /// protected and mixed workspaces recover in one probe reusing the same
+    /// listing and layout evidence, and `Denied` refuses before topology
+    /// resolution.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_workspace_snapshot_renews_only_for_target_workspace_and_reuses_listing() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let root = std::fs::canonicalize(unique_dir("ws-renew")).unwrap();
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        let ord_dir = home.join("work/ord");
+        let prot_dir = home.join("Documents/prot");
+        let mix_ord = home.join("work/mix-ord");
+        let mix_prot = home.join("Documents/mix-prot");
+        for dir in [&config_dir, &ord_dir, &prot_dir, &mix_ord, &mix_prot] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let prev_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let allow_probe = Arc::new(AtomicBool::new(true));
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let probes_c = probes.clone();
+        let allow_c = allow_probe.clone();
+        let now_c = now_ms.clone();
+        let identity = crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            Some(crate::tcc_auth::managed_host_bundle_path(&home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            5_000,
+            Arc::new(move || {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                if allow_c.load(Ordering::SeqCst) {
+                    crate::tcc_auth::BoundedProbeOutcome::Granted
+                } else {
+                    crate::tcc_auth::BoundedProbeOutcome::Denied
+                }
+            }),
+            Arc::new(move || now_c.load(Ordering::Relaxed)),
+        ));
+        let _host_guard = crate::tcc_auth::HostTccActiveGuard::activate(controller);
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+
+        let pid = std::process::id();
+        let listed = json!({
+            "terminals": [
+                {"address": "t_ord", "state": "live", "cwd": ord_dir, "foreground": {"pid": pid, "cwd": ord_dir}},
+                {"address": "t_prot", "state": "live", "cwd": prot_dir, "foreground": {"pid": pid, "cwd": prot_dir}},
+                {"address": "t_mix_o", "state": "live", "cwd": mix_ord, "foreground": {"pid": pid, "cwd": mix_ord}},
+                {"address": "t_mix_p", "state": "live", "cwd": mix_prot, "foreground": {"pid": pid, "cwd": mix_prot}},
+            ]
+        });
+        let layout = json!({
+            "version": 7,
+            "value": {
+                "spaces": [
+                    {
+                        "id": "spOrdinary",
+                        "tabs": [{"id": "tbO", "root": {"type": "block", "id": "po", "content": {"terminal": "t_ord"}}}]
+                    },
+                    {
+                        "id": "spProtected",
+                        "tabs": [{"id": "tbP", "root": {"type": "block", "id": "pp", "content": {"terminal": "t_prot"}}}]
+                    },
+                    {
+                        "id": "spMixed",
+                        "tabs": [{"id": "tbM", "root": {"type": "row", "children": [
+                            {"type": "block", "id": "pmo", "content": {"terminal": "t_mix_o"}},
+                            {"type": "block", "id": "pmp", "content": {"terminal": "t_mix_p"}}
+                        ]}}]
+                    }
+                ]
+            }
+        });
+        let excluded = BTreeSet::new();
+
+        // 1. Ordinary workspace: zero probes, even though spProtected/spMixed have protected members.
+        let ExecSnapshotOutcome::Snapshot(ord_snap) = proven_workspace_snapshot_for_workspace(
+            &listed,
+            &layout,
+            &excluded,
+            &[],
+            Some("spOrdinary"),
+            "pwd",
+        ) else {
+            panic!("expected ordinary workspace snapshot");
+        };
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        let ord_topo = projects::derive_routing(&ord_snap);
+        assert_eq!(
+            projects::projects_for_workspace(&ord_topo, "spOrdinary")
+                .into_iter()
+                .map(|p| p.root)
+                .collect::<Vec<_>>(),
+            vec![std::fs::canonicalize(&ord_dir).unwrap()]
+        );
+        let ws_rows = ord_snap["workspaces"].as_array().unwrap();
+        let ws_flag = |id: &str, field: &str| {
+            ws_rows
+                .iter()
+                .find(|row| row["workspace_id"] == id)
+                .unwrap()[field]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!ws_flag("spOrdinary", "protected_member_present"));
+        assert!(!ws_flag(
+            "spOrdinary",
+            "unresolved_protected_member_present"
+        ));
+        assert!(ws_flag("spProtected", "protected_member_present"));
+        assert!(ws_flag(
+            "spProtected",
+            "unresolved_protected_member_present"
+        ));
+        assert!(ws_flag("spMixed", "protected_member_present"));
+        assert!(ws_flag("spMixed", "unresolved_protected_member_present"));
+
+        // 2. Single expired protected root recovers in one probe reusing the same listing & layout.
+        let ExecSnapshotOutcome::Snapshot(prot_snap) = proven_workspace_snapshot_for_workspace(
+            &listed,
+            &layout,
+            &excluded,
+            &[],
+            Some("spProtected"),
+            "pwd",
+        ) else {
+            panic!("expected protected workspace snapshot after renewal");
+        };
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        let prot_topo = projects::derive_routing(&prot_snap);
+        assert_eq!(
+            projects::projects_for_workspace(&prot_topo, "spProtected")
+                .into_iter()
+                .map(|p| p.root)
+                .collect::<Vec<_>>(),
+            vec![std::fs::canonicalize(&prot_dir).unwrap()]
+        );
+        assert!(
+            !prot_snap["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["workspace_id"] == "spProtected")
+                .unwrap()["unresolved_protected_member_present"]
+                .as_bool()
+                .unwrap()
+        );
+
+        // 3. Re-expired mixed workspace renews and resolves both ordinary and protected roots.
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        let ExecSnapshotOutcome::Snapshot(mix_snap) = proven_workspace_snapshot_for_workspace(
+            &listed,
+            &layout,
+            &excluded,
+            &[],
+            Some("spMixed"),
+            "pwd",
+        ) else {
+            panic!("expected mixed workspace snapshot after renewal");
+        };
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        let mix_topo = projects::derive_routing(&mix_snap);
+        let mix_roots = projects::projects_for_workspace(&mix_topo, "spMixed")
+            .into_iter()
+            .map(|p| p.root)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            mix_roots,
+            BTreeSet::from([
+                std::fs::canonicalize(&mix_ord).unwrap(),
+                std::fs::canonicalize(&mix_prot).unwrap(),
+            ])
+        );
+
+        // 4. Re-expired protected workspace with Denied probe refuses immediately.
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        allow_probe.store(false, Ordering::SeqCst);
+        let ExecSnapshotOutcome::Refused(refusal) = proven_workspace_snapshot_for_workspace(
+            &listed,
+            &layout,
+            &excluded,
+            &[],
+            Some("spProtected"),
+            "pwd",
+        ) else {
+            panic!("expected Denied refusal for spProtected");
+        };
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            refusal["code"],
+            crate::tcc_auth::PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE
+        );
+        assert_eq!(refusal["delivery_state"], "not_delivered");
+        assert_eq!(refusal["execution"]["started"], false);
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 }

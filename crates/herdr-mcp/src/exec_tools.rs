@@ -5,7 +5,6 @@ use crate::mutation;
 use crate::projects;
 use crate::utility_exec;
 use serde_json::{Value, json};
-use std::fs;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -271,7 +270,24 @@ fn start_with_mode_and_topology(
         if !managed.real.is_dir() {
             return json!({"ok": false, "reason": "not_a_directory", "root": managed.resolved.to_string_lossy()});
         }
-        let expected = fs::canonicalize(&managed.root).unwrap_or_else(|_| managed.root.clone());
+        let expected = match fs_security::resolve_bounded(&managed.root) {
+            fs_security::ResolvedPath::Verified(real) => real,
+            fs_security::ResolvedPath::NotFound
+            | fs_security::ResolvedPath::Denied
+            | fs_security::ResolvedPath::TimedOut => {
+                let mut refusal = json!({
+                    "ok": false,
+                    "reason": "root_not_project_root",
+                    "root": managed.resolved.to_string_lossy(),
+                    "project_root": managed.root.to_string_lossy(),
+                    "delivery_state": "not_delivered",
+                });
+                if let Some(object) = refusal.as_object_mut() {
+                    crate::exec_evidence::insert_control_plane_rejection(object);
+                }
+                return refusal;
+            }
+        };
         if managed.real != expected {
             return json!({
                 "ok": false,
@@ -918,5 +934,111 @@ mod tests {
             &json!({"ok": false, "code": "missing_session"}),
             10
         ));
+    }
+
+    /// user starts a Core exec session when bounded root verification times
+    /// out | Given a managed Git root and an injected `ResolvedPath::TimedOut`
+    /// fault on `root` | When `start_core` runs under the fault and after
+    /// clearing it | Then the timeout refuses with `root_not_project_root`,
+    /// `delivery_state: "not_delivered"`, `execution.started: false`, and zero
+    /// spawns, and clearing the fault allows `start_core` to succeed.
+    #[cfg(unix)]
+    #[test]
+    fn user_exec_start_refuses_when_root_resolution_times_out_with_zero_spawns() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "herdr-exec-start-timeout-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "user.name=Test",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let marker = base.join("should-not-spawn");
+        let snapshot = json!({
+            "panes": [{"pane_id": "core:t1", "workspace_id": "w1", "cwd": repo}],
+            "agents": []
+        });
+        let reg = registry("timeout-refusal");
+
+        crate::fs_security::clear_resolution_faults();
+        crate::fs_security::inject_resolution_fault(
+            &repo,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        let refused = super::start_core(
+            &snapshot,
+            &reg,
+            &json!({
+                "root": repo,
+                "command": format!("touch '{}'", marker.display()),
+            }),
+        );
+        crate::fs_security::clear_resolution_faults();
+
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["reason"], "root_not_project_root", "{refused}");
+        assert_eq!(refused["delivery_state"], "not_delivered", "{refused}");
+        assert_eq!(refused["execution"]["started"], false, "{refused}");
+        assert!(
+            !marker.exists(),
+            "timed-out root verification must not spawn the exec session"
+        );
+
+        let started = super::start_core(
+            &snapshot,
+            &reg,
+            &json!({
+                "root": repo,
+                "program": "pwd",
+            }),
+        );
+        assert_eq!(started["ok"], true, "{started}");
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+        let _kill_guard = KillSessionGuard(&reg, session_id.clone());
+        let _view = wait(
+            &reg,
+            &json!({"session_id": session_id, "stream": "stdout", "timeout_ms": 5_000}),
+        );
+        drop(_kill_guard);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
