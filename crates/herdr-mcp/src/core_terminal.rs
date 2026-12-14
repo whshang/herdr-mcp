@@ -89,6 +89,9 @@ const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Authoritative herdr-core template-name source (`crate::runtime_adapter` uses
 /// the same method for `--spawn-kind core:<template>`).
 const CORE_TEMPLATES_LIST_METHOD: &str = "templates.list";
+/// Hard cap on the read-only template-name probe; it may never consume more than
+/// a quarter of the remaining budget either, so `terminal.run` keeps its own.
+const CORE_TEMPLATE_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Built-in Core endpoint resolution state supplied to `terminal_router`.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -2817,39 +2820,27 @@ pub(crate) fn handle_run(
         // the authoritative name source (feature-detected: a peer that does not
         // advertise it cannot have template mode), so refuse a template name
         // before reserving anything. Program argv keeps the ordinary path.
+        //
+        // The probe is read-only and bounded to a small slice of the remaining
+        // budget, and its failure is NOT a refusal: launching programs is this
+        // verb's main job, so a flaky `templates.list` falls back to the
+        // pre-guard behavior (`terminal.run` with nearly its full budget).
         if managed_spec.is_none() && session.methods.contains(CORE_TEMPLATES_LIST_METHOD) {
-            let probe_timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .min(CORE_WRITE_RPC_TIMEOUT);
-            match session.rpc_call_raw(CORE_TEMPLATES_LIST_METHOD, json!({}), probe_timeout) {
-                Ok(templates_raw) => {
-                    if core_run_argv0_names_template(&templates_raw, &argv[0]) {
-                        return CoreError::new(
-                            "core_template_argv_unsupported",
-                            format!(
-                                "'{}' names a herdr-core template, not a program: herdr-core starts template mode and may hold the reply for up to 60s of agent readiness, beyond this runtime's {}s write budget, which would leave an unclaimable orphan terminal; launch templates with `agent dispatch --spawn-kind core:<template>` (spawn.kind \"core:<template>\") instead",
-                                argv[0],
-                                CORE_WRITE_RPC_TIMEOUT.as_secs(),
-                            ),
-                        )
-                        .into_json(method);
-                    }
-                }
-                Err(err) => {
-                    // Fail closed before any mutation: without `templates.list`
-                    // template mode cannot be ruled out, and `terminal.run` was
-                    // never sent, so the caller may safely retry.
-                    return CoreError {
-                        code: "core_template_probe_failed".to_owned(),
-                        message: format!(
-                            "cannot confirm that argv[0] '{}' is a program rather than a herdr-core template (templates.list failed: {}: {}); herdr_mcp.terminal.run sent nothing",
-                            argv[0], err.code, err.message,
-                        ),
-                        retryable: true,
-                        delivery_state: "not_delivered",
-                    }
-                    .into_json(method);
-                }
+            let probe_timeout = (deadline.saturating_duration_since(Instant::now()) / 4)
+                .min(CORE_TEMPLATE_PROBE_MAX_TIMEOUT);
+            if let Ok(templates_raw) =
+                session.rpc_call_raw(CORE_TEMPLATES_LIST_METHOD, json!({}), probe_timeout)
+                && core_run_argv0_names_template(&templates_raw, &argv[0])
+            {
+                return CoreError::new(
+                    "core_template_argv_unsupported",
+                    format!(
+                        "'{}' names a herdr-core template, not a program: herdr-core starts template mode and may hold the reply for up to 60s of agent readiness, beyond this runtime's {}s write budget, which would leave an unclaimable orphan terminal; launch templates with `agent dispatch --spawn-kind core:<template>` (spawn.kind \"core:<template>\") instead",
+                        argv[0],
+                        CORE_WRITE_RPC_TIMEOUT.as_secs(),
+                    ),
+                )
+                .into_json(method);
             }
         }
 
@@ -5119,13 +5110,13 @@ mod tests {
 
     /// Deterministic fixture for the `terminal.run` template-mode guard: a
     /// private state/write-root tree, one `StateStore`, and one fake herdr-core
-    /// that can advertise `templates.list` and answer it.
+    /// that can advertise `templates.list`, answer it, or fail it.
     #[cfg(unix)]
     fn with_core_run_fixture<F>(
         tag: &str,
         methods: Vec<String>,
         templates: Vec<Value>,
-        drop_on_method: Option<String>,
+        templates_error: Option<String>,
         body: F,
     ) where
         F: FnOnce(
@@ -5189,7 +5180,7 @@ mod tests {
             },
             FakeCoreWriteExt {
                 templates,
-                drop_on_method,
+                templates_error,
                 ..FakeCoreWriteExt::default()
             },
         );
@@ -5300,7 +5291,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn user_run_given_templates_list_failure_when_terminal_run_then_refused_before_spawning() {
+    fn user_run_given_templates_list_failure_when_terminal_run_then_still_spawns() {
         let _env_guard = crate::test_env::lock();
         with_core_run_fixture(
             "coretplprobe",
@@ -5310,7 +5301,7 @@ mod tests {
                 "terminal.run".to_owned(),
             ],
             vec![json!({"name": "reviewer"})],
-            Some(CORE_TEMPLATES_LIST_METHOD.to_owned()),
+            Some("templates directory is unreadable".to_owned()),
             |core_config, store, fake, work_dir| {
                 let req = json!({
                     "backend_instance": "core",
@@ -5323,23 +5314,20 @@ mod tests {
                     req.as_object().unwrap(),
                     Instant::now() + Duration::from_secs(15),
                 );
-                assert_eq!(resp["ok"], json!(false), "{resp}");
-                assert_eq!(resp["code"], json!("core_template_probe_failed"), "{resp}");
-                assert_eq!(
-                    resp["delivery_state"],
-                    json!("not_delivered"),
-                    "an unsent terminal.run must never be reported as uncertain: {resp}"
-                );
-                assert_eq!(resp["retryable"], json!(true), "{resp}");
+                // A read-only probe failure must never add a refusal to the main
+                // path: the run proceeds exactly as before the template guard.
+                assert_eq!(resp["ok"], json!(true), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("delivered"), "{resp}");
+                assert_eq!(resp["receipt_recorded"], json!(true), "{resp}");
                 assert_eq!(
                     fake.run_rpc_count(),
-                    0,
-                    "an unverifiable argv must not reach terminal.run"
+                    1,
+                    "a failed template probe must still reach terminal.run"
                 );
                 let (_, gaps) = list_runtime_core_ownership(store).unwrap();
                 assert!(
                     gaps.is_empty(),
-                    "a refusal must not reserve a spawn gap: {gaps:?}"
+                    "a delivered run clears its spawn gap: {gaps:?}"
                 );
             },
         );

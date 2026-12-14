@@ -4547,7 +4547,6 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "herdr_core_socket_error"
         | "herdr_core_transport_error"
         | "herdr_core_eof"
-        | "core_template_probe_failed"
         | "connection_lost"
         | "response_lost"
         | "stream_interrupted"
@@ -4706,9 +4705,6 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         }
         "core_template_argv_unsupported" => {
             "'hm run' starts programs, not herdr-core templates; launch the template with 'hm agent dispatch --spawn-kind core:<template>'.".to_owned()
-        }
-        "core_template_probe_failed" => {
-            "herdr-core did not answer 'templates.list', so template mode could not be ruled out and nothing was sent; verify the local Core session and retry.".to_owned()
         }
         "protected_root_authorization_required" => {
             crate::tcc_auth::TCC_GRANT_NEXT_STEP.to_owned()
@@ -9950,6 +9946,9 @@ pub(crate) mod tests {
             pub put_wrong_bytes: Option<u64>,
             /// Reply body for `templates.list`; empty means "no templates".
             pub templates: Vec<Value>,
+            /// When set, `templates.list` answers with this JSON-RPC error message
+            /// instead of a template list (probe failure with a live stream).
+            pub templates_error: Option<String>,
         }
 
         pub struct FakeCoreServer {
@@ -10090,13 +10089,28 @@ pub(crate) mod tests {
                                     break;
                                 }
                                 match method {
-                                    "templates.list" => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": {
-                                            "templates": write_bg.lock().unwrap().templates.clone(),
+                                    "templates.list" => {
+                                        let error =
+                                            write_bg.lock().unwrap().templates_error.clone();
+                                        match error {
+                                            Some(message) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32603,
+                                                    "message": message,
+                                                    "data": { "kind": "config" },
+                                                }
+                                            }),
+                                            None => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "templates": write_bg.lock().unwrap().templates.clone(),
+                                                }
+                                            }),
                                         }
-                                    }),
+                                    }
                                     "server.status" => json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
