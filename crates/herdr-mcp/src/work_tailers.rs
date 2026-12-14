@@ -1654,6 +1654,22 @@ mod tests {
             fs::write(&path, body).unwrap();
             path
         }
+
+        /// Reproduce the exact path spelling `collect_jsonl` (and `fs::read_dir` on
+        /// `origin/main`) produces under `key_root`: preserve `key_root` verbatim
+        /// and join each relative component with the platform separator.
+        fn discovered_key(&self, key_root: &Path, path: &Path) -> String {
+            let relative = path
+                .strip_prefix(key_root)
+                .expect("test log path sits under its provider key_root");
+            relative
+                .components()
+                .fold(key_root.to_path_buf(), |acc, component| {
+                    acc.join(component.as_os_str())
+                })
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     impl Drop for Fixture {
@@ -2387,7 +2403,8 @@ mod tests {
             .work_state(&guarded_display, &guarded_display)
             .unwrap()
             .expect("cursor recorded after ordinary ingestion");
-        let log_key = guarded_log.to_string_lossy().into_owned();
+        let pi_root = fixture.dirs.pi_sessions.as_deref().unwrap();
+        let log_key = fixture.discovered_key(pi_root, &guarded_log);
         let cursor_before = decode_cursors(&state_before.log_cursors_json)
             .get(&log_key)
             .copied()
@@ -2694,10 +2711,13 @@ mod tests {
             .work_state(&parent_display, &parent_display)
             .unwrap()
             .expect("parent state stored");
+        let pi_root = fixture.dirs.pi_sessions.as_deref().unwrap();
+        let parent_log_key = fixture.discovered_key(pi_root, &parent_log);
+        let child_log_key = fixture.discovered_key(pi_root, &child_log);
         let parent_cursors = decode_cursors(&parent_state.log_cursors_json);
         assert_eq!(parent_cursors.len(), 1);
-        assert!(parent_cursors.contains_key(&parent_log.to_string_lossy().into_owned()));
-        assert!(!parent_cursors.contains_key(&child_log.to_string_lossy().into_owned()));
+        assert!(parent_cursors.contains_key(&parent_log_key));
+        assert!(!parent_cursors.contains_key(&child_log_key));
         assert!(
             store
                 .work_state(&child_display, &child_display)
@@ -2718,7 +2738,7 @@ mod tests {
             .unwrap()
             .expect("child state recorded after fault cleared");
         let child_cursors_before = decode_cursors(&child_state_before.log_cursors_json);
-        assert!(child_cursors_before.contains_key(&child_log.to_string_lossy().into_owned()));
+        assert!(child_cursors_before.contains_key(&child_log_key));
 
         // Append new lines to B's logs while root B times out again.
         let mut child_file = fs::OpenOptions::new()
