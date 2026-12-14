@@ -6322,7 +6322,7 @@ mod tests {
         static NEXT_PEER_SOCKET: AtomicU64 = AtomicU64::new(0);
 
         fn peer_socket_path(tag: &str) -> PathBuf {
-            std::env::temp_dir().join(format!(
+            crate::test_env::short_socket_base().join(format!(
                 "herdr-core-peer-{tag}-{}-{}.sock",
                 std::process::id(),
                 NEXT_PEER_SOCKET.fetch_add(1, Ordering::Relaxed)
@@ -6434,7 +6434,7 @@ mod tests {
         /// A socket path that was never bound: any call that reaches it fails with
         /// `herdr_core_unreachable`, which is how these tests prove a guard ran first.
         fn absent_socket_path(tag: &str) -> PathBuf {
-            std::env::temp_dir().join(format!(
+            crate::test_env::short_socket_base().join(format!(
                 "herdr-core-absent-{tag}-{}-{}.sock",
                 std::process::id(),
                 NEXT_MOCK.fetch_add(1, Ordering::Relaxed)
@@ -6485,7 +6485,7 @@ mod tests {
                 recorder: HcRecorder,
                 reply: impl Fn(&str, &Value) -> Result<Value, Value> + Send + 'static,
             ) -> Self {
-                let socket_path = std::env::temp_dir().join(format!(
+                let socket_path = crate::test_env::short_socket_base().join(format!(
                     "herdr-core-mock-{tag}-{}-{}.sock",
                     std::process::id(),
                     NEXT_MOCK.fetch_add(1, Ordering::Relaxed)

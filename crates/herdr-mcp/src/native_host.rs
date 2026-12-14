@@ -1505,7 +1505,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        env::temp_dir().join(format!(
+        crate::test_env::short_socket_base().join(format!(
             "hmh-{label}-{:x}-{:x}-{nonce:x}.sock",
             std::process::id(),
             NEXT_TEST.fetch_add(1, Ordering::Relaxed)

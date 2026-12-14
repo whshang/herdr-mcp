@@ -4253,7 +4253,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .as_nanos()
             );
-            let dir = std::env::temp_dir().join(unique);
+            let dir = crate::test_env::short_socket_base().join(unique);
             std::fs::create_dir_all(&dir).expect("create temp socket dir");
             let socket_path = dir.join("hc.sock");
             let socket_guard = crate::test_env::TempUnixSocketGuard::file(&socket_path);

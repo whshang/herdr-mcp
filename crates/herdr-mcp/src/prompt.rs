@@ -12393,7 +12393,7 @@ mod tests {
     static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 
     fn temp_socket() -> PathBuf {
-        env::temp_dir().join(format!(
+        crate::test_env::short_socket_base().join(format!(
             "herdr-mcp-prompt-test-{}-{}-{}.sock",
             std::process::id(),
             now_ms(),

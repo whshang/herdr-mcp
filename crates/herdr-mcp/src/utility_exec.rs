@@ -2521,7 +2521,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
-        let base = env::temp_dir().join(format!(
+        let base = crate::test_env::short_socket_base().join(format!(
             "herdr-private-exec-{}-{}",
             std::process::id(),
             SystemTime::now()

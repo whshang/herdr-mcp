@@ -4805,7 +4805,7 @@ mod tests {
             std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND");
         }
 
-        let socket = std::env::temp_dir().join(format!(
+        let socket = crate::test_env::short_socket_base().join(format!(
             "hm-status-core-probe-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
