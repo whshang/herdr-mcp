@@ -501,12 +501,24 @@ const TMUX_WATCHDOG_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from
 fn escape_for_tmux_run_shell_single_quoted(raw: &str) -> String {
     // POSIX single-quote escaping, plus `#` -> `##` because `tmux run-shell`
     // performs format expansion on the command string before passing it to `/bin/sh`.
+    //
+    // Known limit: the `#[` sequence is NOT supported. tmux reads `#[` as a
+    // style directive and keeps our escaped `##[` verbatim instead of collapsing
+    // it back to `#[`, so such a path reaches the script altered. The only
+    // consequence is a path no server matches: the generation check then fails
+    // and the watchdog exits without killing anything (no injection surface).
     let posix_quoted = format!("'{}'", raw.replace('\'', "'\\''"));
     posix_quoted.replace('#', "##")
 }
 
+/// Builds the detached watchdog script armed with `tmux run-shell -b`.
+///
+/// `server_gen` is the armed server generation (`<pid>_<start_time>`), and the
+/// script only kills the server when the live generation on `socket` still
+/// equals it, so a watchdog that outlives its own server can never kill a
+/// server that was restarted on the same socket path.
 #[cfg(unix)]
-fn build_tmux_watchdog_command(
+pub(crate) fn build_tmux_watchdog_command(
     tmux_bin: &Path,
     socket: &Path,
     server_pid: u32,
@@ -516,13 +528,30 @@ fn build_tmux_watchdog_command(
     let tmux_q = escape_for_tmux_run_shell_single_quoted(&tmux_bin.to_string_lossy());
     let sock_q = escape_for_tmux_run_shell_single_quoted(&socket.to_string_lossy());
     format!(
-        "exec >/dev/null 2>&1; unset TMUX TMUX_PANE; while kill -0 {owner_pid} 2>/dev/null; do kill -0 {server_pid} 2>/dev/null || exit 0; sleep 0.2 2>/dev/null || sleep 1; done; cur=$({tmux_q} -N -S {sock_q} display-message -p '##{{pid}}_##{{start_time}}' 2>/dev/null); if [ \"$cur\" = \"{server_gen}\" ]; then {tmux_q} -N -S {sock_q} kill-server >/dev/null 2>&1 || true; fi; exit 0"
+        "exec >/dev/null 2>&1; unset TMUX TMUX_PANE; while kill -0 {owner_pid} 2>/dev/null; do kill -0 {server_pid} 2>/dev/null || exit 0; sleep 1; done; cur=$({tmux_q} -N -S {sock_q} display-message -p '##{{pid}}_##{{start_time}}' 2>/dev/null); if [ \"$cur\" = \"{server_gen}\" ]; then {tmux_q} -N -S {sock_q} kill-server >/dev/null 2>&1 || true; fi; exit 0"
     )
 }
 
 /// Arms a detached watchdog inside the tmux server running at `socket` so that
 /// if the current test process disappears abruptly (SIGKILL / timeout / Ctrl-C)
 /// without running `Drop`, the tmux server and its panes terminate on their own.
+///
+/// The watchdog is a `tmux run-shell -b` job: the script is spawned by the
+/// *server*, so it outlives the process that armed it and never inherits that
+/// process's process group or controlling terminal. Two constraints follow.
+///
+/// - It must stay POSIX `sh`. Current tmux hands run-shell to `/bin/sh`, but
+///   older tmux (this crate's floor is 3.3) runs every job through
+///   `default-shell`, which is a user's fish/csh on some machines. There the
+///   watchdog cannot run at all; arming reports that as an error rather than
+///   pretending the server is protected.
+/// - Do not kill or misconfigure an armed watchdog: it is a server job, so an
+///   abnormally terminated job (SIGTERM, script syntax error) leaves the pane in
+///   `pane_in_mode`, which would corrupt the assertions of the tests it guards.
+///
+/// The tests that exercise this end to end live with the other live-tmux
+/// fixtures (`terminal_router::tests::live_tmux_tests`), because they need a real
+/// tmux server.
 #[cfg(unix)]
 pub(crate) fn ensure_tmux_server_watchdog(tmux_bin: &Path, socket: &Path) -> Result<(), String> {
     ensure_tmux_server_watchdog_for_pid(tmux_bin, socket, std::process::id())
@@ -1183,215 +1212,5 @@ mod tests {
             index = last + 1;
         }
         functions
-    }
-
-    /// user developer | Given a test tmux server armed with the shared watchdog
-    /// and owned by another process | When that owning process dies without
-    /// running `Drop` or `kill-server` | Then the detached watchdog kills the
-    /// tmux server and its `exec cat` pane within a bounded deadline, without
-    /// adding extra panes or entering view-mode.
-    #[cfg(unix)]
-    #[test]
-    fn user_test_tmux_server_dies_when_owning_process_disappears() {
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        let Ok(tmux_bin) = crate::tmux_terminal::resolve_tmux_binary() else {
-            eprintln!("SKIPPED: tmux executable not available in this environment");
-            return;
-        };
-        let mut ver_cmd = Command::new(&tmux_bin);
-        ver_cmd.arg("-V");
-        let Ok(Some(ver_out)) =
-            crate::child_process::run_bounded_output(&mut ver_cmd, Duration::from_secs(5), 4096)
-        else {
-            eprintln!("SKIPPED: failed or timed out probing tmux -V");
-            return;
-        };
-        if !ver_out.status.success() {
-            eprintln!("SKIPPED: tmux -V returned non-zero");
-            return;
-        }
-        let ver_text = String::from_utf8_lossy(&ver_out.stdout);
-        let raw_ver = ver_text
-            .trim()
-            .strip_prefix("tmux ")
-            .unwrap_or(ver_text.trim());
-        match crate::tmux_terminal::parse_tmux_version(raw_ver) {
-            Some(ver) if ver >= crate::tmux_terminal::TMUX_MIN_VERSION => {}
-            _ => {
-                eprintln!(
-                    "SKIPPED: tmux version '{raw_ver}' is below minimum {}.{}",
-                    crate::tmux_terminal::TMUX_MIN_VERSION.0,
-                    crate::tmux_terminal::TMUX_MIN_VERSION.1
-                );
-                return;
-            }
-        }
-
-        let base = if Path::new("/private/tmp").is_dir() {
-            PathBuf::from("/private/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = base.join(format!("hm-wd-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let _dir_guard = TempUnixSocketGuard::dir(&dir);
-        let socket = dir.join("s.sock");
-        let _sock_guard = TempUnixSocketGuard::file(&socket);
-
-        struct PanicCleanupKillServer {
-            tmux_bin: PathBuf,
-            socket: PathBuf,
-        }
-        impl Drop for PanicCleanupKillServer {
-            fn drop(&mut self) {
-                let mut cmd = Command::new(&self.tmux_bin);
-                cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-                let _ = cmd
-                    .arg("-N")
-                    .arg("-S")
-                    .arg(&self.socket)
-                    .arg("kill-server")
-                    .output();
-            }
-        }
-        let _panic_cleanup = PanicCleanupKillServer {
-            tmux_bin: tmux_bin.clone(),
-            socket: socket.clone(),
-        };
-
-        let mut owner = Command::new("/bin/sh")
-            .args(["-c", "read -r _"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn owner process");
-        let owner_pid = owner.id();
-
-        let mut start_cmd = Command::new(&tmux_bin);
-        start_cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-        start_cmd
-            .arg("-f")
-            .arg("/dev/null")
-            .arg("-S")
-            .arg(&socket)
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                "orphan",
-                "--",
-                "/bin/sh",
-                "-c",
-                "exec cat",
-            ]);
-        let start_out = crate::child_process::run_bounded_output(
-            &mut start_cmd,
-            Duration::from_secs(5),
-            16 * 1024,
-        )
-        .expect("spawn tmux new-session")
-        .expect("tmux new-session timed out");
-        assert!(
-            start_out.status.success(),
-            "tmux new-session failed: {}",
-            String::from_utf8_lossy(&start_out.stderr)
-        );
-
-        super::ensure_tmux_server_watchdog_for_pid(&tmux_bin, &socket, owner_pid)
-            .expect("arm tmux server watchdog");
-
-        let mut panes_cmd = Command::new(&tmux_bin);
-        panes_cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-        panes_cmd.arg("-N").arg("-S").arg(&socket).args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_id}|#{pane_pid}|#{pane_in_mode}",
-        ]);
-        let panes_out =
-            crate::child_process::run_bounded_output(&mut panes_cmd, Duration::from_secs(5), 4096)
-                .expect("spawn list-panes")
-                .expect("list-panes timed out");
-        assert!(
-            panes_out.status.success(),
-            "list-panes failed: {}",
-            String::from_utf8_lossy(&panes_out.stderr)
-        );
-        let panes_text = String::from_utf8_lossy(&panes_out.stdout);
-        let pane_lines: Vec<&str> = panes_text.lines().filter(|l| !l.is_empty()).collect();
-        assert_eq!(
-            pane_lines.len(),
-            1,
-            "watchdog must not create extra panes: {panes_text}"
-        );
-        let parts: Vec<&str> = pane_lines[0].split('|').collect();
-        assert_eq!(parts.len(), 3, "unexpected pane row: {pane_lines:?}");
-        assert_eq!(parts[0], "%0", "pane id must stay %0: {pane_lines:?}");
-        let pane_pid: u32 = parts[1].parse().expect("valid pane_pid");
-        assert_eq!(
-            parts[2], "0",
-            "watchdog must not put %0 into view-mode: {pane_lines:?}"
-        );
-
-        let mut pid_cmd = Command::new(&tmux_bin);
-        pid_cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-        pid_cmd
-            .arg("-N")
-            .arg("-S")
-            .arg(&socket)
-            .args(["display-message", "-p", "#{pid}"]);
-        let pid_out =
-            crate::child_process::run_bounded_output(&mut pid_cmd, Duration::from_secs(5), 4096)
-                .expect("spawn display-message")
-                .expect("display-message timed out");
-        assert!(pid_out.status.success());
-        let server_pid: u32 = String::from_utf8_lossy(&pid_out.stdout)
-            .trim()
-            .parse()
-            .expect("valid server_pid");
-
-        // Kill and reap the owning process without touching `kill-server`.
-        let _ = owner.kill();
-        let _ = owner.wait();
-
-        let pid_alive = |pid: u32| -> bool {
-            Command::new("/bin/kill")
-                .args(["-0", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|st| st.success())
-        };
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socket_dead = false;
-        while Instant::now() < deadline {
-            let connect_dead = matches!(
-                std::os::unix::net::UnixStream::connect(&socket),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-            );
-            if connect_dead && !pid_alive(server_pid) && !pid_alive(pane_pid) {
-                socket_dead = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        assert!(
-            socket_dead,
-            "watchdog must terminate tmux server (pid={server_pid}) and pane (pid={pane_pid}) after owner pid={owner_pid} died"
-        );
     }
 }
