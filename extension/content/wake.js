@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.258";
+const H2W_CONTENT_VERSION = "0.1.259";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -4198,6 +4198,26 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   const registrationInFlight = new Map();
+  const registrationInstanceId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    ? crypto.randomUUID()
+    : `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  let registrationDocumentGeneration = 1;
+  let registeredAccountNativeIdentity = null;
+  let registeredAttempt = 0;
+  let lastCommittedConvKey = null;
+  let lastPublishedAccountNativeIdentity = null;
+  let lastPublishedAttempt = 0;
+  let bfcacheLifecycleListenersInstalled = false;
+
+  function invalidateLocalRegistration({ clearConvKey = true } = {}) {
+    if (clearConvKey) registeredConvKey = null;
+    registeredBrowserSessionRef = null;
+    registeredBrowserGeneration = null;
+    registeredHerdrAppKeyword = null;
+    registeredConversationBound = false;
+    registeredAccountNativeIdentity = null;
+    registeredAttempt = 0;
+  }
   // Privacy-preserving registration diagnostics: finite states only, never IDs.
   let lastBrowserRegistrationStatus = "not_observed";
   let lastBrowserIdentityRelation = "not_observed";
@@ -4285,8 +4305,44 @@ function normalizeHerdrMentionAlias(value) {
   // tab, so the content script asks the background to drop it explicitly (the
   // same clear h2w_register performs when no authenticated identity is present).
   // Fire-and-forget: a refused registration never blocks on this.
-  function clearBrowserRegistrationScope() {
-    void sendBg({ type: "h2w_clear_scope" });
+  function clearBrowserRegistrationScope(attempt = browserRegistrationAttempt, { staleOnly = false } = {}) {
+    if (typeof attempt === "number" && attempt >= lastPublishedAttempt) {
+      lastPublishedAccountNativeIdentity = null;
+      lastPublishedAttempt = 0;
+    }
+    void sendBg({
+      type: "h2w_clear_scope",
+      registrationInstanceId,
+      documentGeneration: registrationDocumentGeneration,
+      registrationAttempt: attempt,
+      ...(staleOnly ? { staleOnly: true } : {}),
+    });
+  }
+
+  function resetRegistrationOnAccountSwitch(accountNativeIdentity, registrationAttempt = browserRegistrationAttempt) {
+    if (typeof registrationAttempt === "number" && registrationAttempt < browserRegistrationAttempt) {
+      return;
+    }
+    const priorAccount = registeredAccountNativeIdentity || lastPublishedAccountNativeIdentity;
+    const priorAttempt = registeredAttempt || lastPublishedAttempt;
+    const accountChanged = Boolean(
+      priorAccount && accountNativeIdentity !== priorAccount,
+    );
+    const identityLost = Boolean(
+      !accountNativeIdentity && (registeredBrowserSessionRef || registeredBrowserGeneration || priorAccount),
+    );
+    if (!accountChanged && !identityLost) return;
+    invalidateLocalRegistration({ clearConvKey: true });
+    lastPublishedAccountNativeIdentity = null;
+    lastPublishedAttempt = 0;
+    if (!(ADAPTER.name === "chatgpt" && !accountNativeIdentity)) {
+      // Immediately revoke the prior account's cached scope without waiting
+      // for the pre-publish fence; stamp the prior attempt so a newer
+      // in-flight registration on the same tab cannot be cleared out of order.
+      clearBrowserRegistrationScope(
+        priorAttempt || (typeof registrationAttempt === "number" ? Math.max(0, registrationAttempt - 1) : 0),
+      );
+    }
   }
 
   async function runConversationRegistration(reason, convKey, registrationAttempt) {
@@ -4314,11 +4370,16 @@ function normalizeHerdrMentionAlias(value) {
     lastBrowserContactProof = accountObservation?.emailProof || "not_observed";
     lastBrowserBearerRelation = accountObservation?.bearerRelation || "not_observed";
     lastBrowserIdentityShape = accountObservation?.idShape || lastBrowserIdentityShape;
+    resetRegistrationOnAccountSwitch(accountNativeIdentity, registrationAttempt);
     // Never attempt to associate a ChatGPT route when no authenticated
     // identity is available. A fresh tab can have conflicting login endpoints
     // during an account switch; report only a bounded diagnostic state.
     if (ADAPTER.name === "chatgpt" && !accountNativeIdentity) {
-      clearBrowserRegistrationScope();
+      if (registrationAttempt < browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
+        return null;
+      }
+      invalidateLocalRegistration({ clearConvKey: true });
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     let chatGptProjectRoute = false;
@@ -4336,13 +4397,8 @@ function normalizeHerdrMentionAlias(value) {
         ? currentChatGptProjectFromCatalog(browserProjects)
         : adapterProject);
     if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
-      if (registeredConvKey === convKey) {
-        if (ADAPTER.getConversationKey() !== convKey) {
-          registeredBrowserSessionRef = null;
-          registeredBrowserGeneration = null;
-          registeredHerdrAppKeyword = null;
-          registeredConversationBound = false;
-        }
+      if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
+        invalidateLocalRegistration({ clearConvKey: false });
       }
       return null;
     }
@@ -4353,8 +4409,8 @@ function normalizeHerdrMentionAlias(value) {
       // A tab that already materialized a session and then moved (SPA) to a
       // different conversation must not carry that create reservation onto the
       // new conversation (live: G1's tab on E1 never rebound to E1).
-      if (browserSessionReservationRef && registeredBrowserSessionRef
-          && registeredConvKey !== null && registeredConvKey !== convKey) {
+      if (browserSessionReservationRef && (registeredBrowserSessionRef || lastCommittedConvKey)
+          && lastCommittedConvKey !== null && lastCommittedConvKey !== convKey) {
         sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY);
         browserSessionReservationRef = null;
       }
@@ -4363,7 +4419,14 @@ function normalizeHerdrMentionAlias(value) {
     // Verify this exact conversation is readable in the current signed-in
     // provider session before publishing any account/session association.
     if (ADAPTER.name === "chatgpt" && chatGptConversationId()) {
+      const isProofAttemptStale = () => (
+        (typeof registrationAttempt === "number"
+          && typeof browserRegistrationAttempt === "number"
+          && (registrationAttempt < browserRegistrationAttempt || registrationAttempt > browserRegistrationAttempt))
+        || (typeof ADAPTER.getConversationKey === "function" && ADAPTER.getConversationKey() !== convKey)
+      );
       const proof = await fetchChatGptConversationSnapshot().catch(() => ({ ok: false }));
+      if (isProofAttemptStale()) return null;
       // #623: an archived conversation exposes no user turn any more, so a
       // `userMessageId`-only proof rejects it and the session can never be
       // registered again. Accept a provider readback that proves the same
@@ -4374,10 +4437,12 @@ function normalizeHerdrMentionAlias(value) {
           conversationId: chatGptConversationId(),
           timeoutMs: 4000,
         }).catch(() => ({ ok: false }));
+        if (isProofAttemptStale()) return null;
         proofArchived = archivedProof?.ok === true && archivedProof?.body?.is_archived === true;
       }
       if ((!proof?.ok || typeof proof.userMessageId !== "string" || !proof.userMessageId.trim())
           && !proofArchived) {
+        if (isProofAttemptStale()) return null;
         lastBrowserRegistrationStatus = "provider_readback_unavailable";
         if (registeredConvKey === convKey) {
           registeredConvKey = null;
@@ -4385,8 +4450,10 @@ function normalizeHerdrMentionAlias(value) {
           registeredBrowserGeneration = null;
           registeredHerdrAppKeyword = null;
           registeredConversationBound = false;
+          if (typeof registeredAccountNativeIdentity !== "undefined") registeredAccountNativeIdentity = null;
         }
-        clearBrowserRegistrationScope();
+        if (typeof registrationAttempt === "number") clearBrowserRegistrationScope(registrationAttempt);
+        else clearBrowserRegistrationScope();
         return null;
       }
     }
@@ -4412,21 +4479,20 @@ function normalizeHerdrMentionAlias(value) {
     if (registrationAttempt !== browserRegistrationAttempt
         || ADAPTER.getConversationKey() !== convKey) {
       if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
-        registeredBrowserSessionRef = null;
-        registeredBrowserGeneration = null;
-        registeredHerdrAppKeyword = null;
-        registeredConversationBound = false;
+        invalidateLocalRegistration({ clearConvKey: false });
       }
       return null;
     }
     if (currentAccount.nativeIdentity !== accountNativeIdentity) {
       lastBrowserRegistrationStatus = "account_changed";
-      clearBrowserRegistrationScope();
+      invalidateLocalRegistration({ clearConvKey: true });
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     if ((currentProject?.id || null) !== (browserCurrentProject?.id || null)) {
       lastBrowserRegistrationStatus = "project_changed";
-      clearBrowserRegistrationScope();
+      invalidateLocalRegistration({ clearConvKey: true });
+      clearBrowserRegistrationScope(registrationAttempt);
       return null;
     }
     const response = await sendBg({
@@ -4441,25 +4507,29 @@ function normalizeHerdrMentionAlias(value) {
       browserCurrentProjectId: browserCurrentProject?.id || null,
       browserCurrentProjectName: browserCurrentProject?.name || null,
       browserSessionReservationRef,
+      registrationInstanceId,
+      documentGeneration: registrationDocumentGeneration,
+      registrationAttempt,
     });
+    if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey
+        || response?.stale === true) {
+      if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
+        invalidateLocalRegistration({ clearConvKey: true });
+      }
+      return null;
+    }
     lastBrowserRegistrationStatus = response === null ? "background_unavailable"
       : Number.isSafeInteger(response?.browser_generation) && response.browser_generation > 0
         && typeof response?.browser_account_ref === "string" && response.browser_account_ref
         ? "registry_observed" : "registry_unobserved";
     if (response !== null) {
-      if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
-        if (registeredConvKey === convKey) {
-          if (ADAPTER.getConversationKey() !== convKey) {
-            registeredBrowserSessionRef = null;
-            registeredBrowserGeneration = null;
-            registeredHerdrAppKeyword = null;
-            registeredConversationBound = false;
-          }
-        }
-        return null;
-      }
-      const changed = registeredConvKey !== null && registeredConvKey !== convKey;
+      const changed = lastCommittedConvKey !== null && lastCommittedConvKey !== convKey;
       registeredConvKey = convKey;
+      lastCommittedConvKey = convKey;
+      registeredAccountNativeIdentity = accountNativeIdentity || null;
+      registeredAttempt = registrationAttempt;
+      lastPublishedAccountNativeIdentity = accountNativeIdentity || null;
+      lastPublishedAttempt = registrationAttempt;
       registeredBrowserSessionRef = typeof response?.browser_session_ref === "string"
         && response.browser_session_ref
         ? response.browser_session_ref
@@ -4524,11 +4594,9 @@ function normalizeHerdrMentionAlias(value) {
     if (!convKey) return null;
     if (registeredConvKey !== null && registeredConvKey !== convKey) {
       // Never let a route change advertise the previous conversation's stable
-      // Browser Registry target while the new route is still registering.
-      registeredBrowserSessionRef = null;
-      registeredBrowserGeneration = null;
-      registeredHerdrAppKeyword = null;
-      registeredConversationBound = false;
+      // Browser Registry target while the new route is still registering, and
+      // clear registeredConvKey so a rapid B->A->B bounce re-registers B.
+      invalidateLocalRegistration({ clearConvKey: true });
     }
     // One registration in flight per conversation key: later callers for the
     // same conversation share it instead of cancelling it, so repeated
@@ -4544,9 +4612,11 @@ function normalizeHerdrMentionAlias(value) {
           // the route moved on while the current run was in flight, skip
           // the refresh instead of registering a redundant new key.
           inFlight.refreshQueued = true;
-          const chainedRefresh = () => (ADAPTER.getConversationKey() === convKey
-            ? registerCurrentConversation(reason)
-            : null);
+          const chainedRefresh = () => (
+            ADAPTER.getConversationKey() === convKey && inFlight.attempt === browserRegistrationAttempt
+              ? registerCurrentConversation(reason)
+              : null
+          );
           inFlight.refreshChain = inFlight.promise.then(chainedRefresh, chainedRefresh);
         }
         return inFlight.refreshChain;
@@ -4565,6 +4635,35 @@ function normalizeHerdrMentionAlias(value) {
       () => { if (registrationInFlight.get(convKey) === entry) registrationInFlight.delete(convKey); },
     );
     return entry.promise;
+  }
+
+  function installBfcacheLifecycleListeners() {
+    if (bfcacheLifecycleListenersInstalled) return;
+    try {
+      window.addEventListener("pageshow", (event) => {
+        if (!event?.persisted) return;
+        if (typeof registrationDocumentGeneration === "number") registrationDocumentGeneration += 1;
+        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
+        try {
+          if (typeof chrome !== "undefined" && chrome?.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({
+              type: "h2w_hello",
+              version: typeof H2W_CONTENT_VERSION === "string" ? H2W_CONTENT_VERSION : "",
+              registrationInstanceId: typeof registrationInstanceId === "string" ? registrationInstanceId : undefined,
+              documentGeneration: typeof registrationDocumentGeneration === "number" ? registrationDocumentGeneration : undefined,
+              restoredFromBfcache: true,
+            });
+          }
+        } catch (_) {}
+        void registerCurrentConversation("pageshow-bfcache");
+      });
+      window.addEventListener("pagehide", () => {
+        if (typeof browserRegistrationAttempt === "number") browserRegistrationAttempt += 1;
+        if (typeof invalidateLocalRegistration === "function") invalidateLocalRegistration({ clearConvKey: true });
+        if (typeof clearBrowserRegistrationScope === "function") clearBrowserRegistrationScope(browserRegistrationAttempt);
+      });
+      bfcacheLifecycleListenersInstalled = true;
+    } catch (_) {}
   }
 
   function startConversationRouteWatch() {
@@ -4615,6 +4714,7 @@ function normalizeHerdrMentionAlias(value) {
     try {
       window.addEventListener("popstate", () => { void registerCurrentConversation("popstate"); });
       window.addEventListener("hashchange", () => { void registerCurrentConversation("hashchange"); });
+      installBfcacheLifecycleListeners();
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) return;
         void registerCurrentConversation("visible");
@@ -6519,7 +6619,15 @@ function normalizeHerdrMentionAlias(value) {
 
   (async () => {
     if (!runtimeAlive()) return;
-    try { chrome.runtime.sendMessage({ type: "h2w_hello", version: H2W_CONTENT_VERSION }); } catch (e) {}
+    try {
+      chrome.runtime.sendMessage({
+        type: "h2w_hello",
+        version: H2W_CONTENT_VERSION,
+        registrationInstanceId,
+        documentGeneration: registrationDocumentGeneration,
+      });
+    } catch (e) {}
+    installBfcacheLifecycleListeners();
     await refreshAutomationState();
     await registerCurrentConversation("startup");
     await reconcileConversationHealthAfterLoad();

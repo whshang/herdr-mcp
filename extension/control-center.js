@@ -853,7 +853,7 @@ async function mutateWorkspaceBinding(workspaceId) {
   renderAll();
 
   const response = currentlyBound
-    ? await bg({ type: "h2w_unbind", binding_key: bindingKey, workspace_id: workspaceId })
+    ? await bg({ type: "h2w_unbind", tabId: pageContext.tabId, binding_key: bindingKey, workspace_id: workspaceId })
     : await bg({
       type: "h2w_bind",
       tabId: pageContext.tabId,
