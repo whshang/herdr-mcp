@@ -18794,11 +18794,16 @@ mod tests {
         prev_home: Option<std::ffi::OsString>,
         prev_broker: Option<std::ffi::OsString>,
         prev_config_dir: Option<std::ffi::OsString>,
+        _socket_guard: crate::test_env::TempUnixSocketGuard,
     }
 
     #[cfg(target_os = "macos")]
     impl CoreTccFixture {
-        fn start(label: &str, terminal_cwd: &std::path::Path, home: &std::path::Path) -> Self {
+        fn spawn_mock_core(
+            label: &str,
+            terminal_cwd: &std::path::Path,
+            home: &std::path::Path,
+        ) -> Self {
             use std::io::{BufRead, BufReader, Write};
             use std::os::unix::net::UnixListener;
             use std::sync::Arc;
@@ -18820,6 +18825,7 @@ mod tests {
             let config_dir = std::fs::canonicalize(&config_dir).unwrap();
             let core_sock = temp_root.join("core.sock");
             let listener = UnixListener::bind(&core_sock).unwrap();
+            let socket_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
@@ -18908,6 +18914,7 @@ mod tests {
                 prev_home,
                 prev_broker,
                 prev_config_dir,
+                _socket_guard: socket_guard,
             }
         }
 
@@ -19093,7 +19100,7 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let (home_root, home, repo) = temp_protected_repo("home", "core-repo");
 
-        let fixture = CoreTccFixture::start("core-renew", &repo, &home);
+        let fixture = CoreTccFixture::spawn_mock_core("core-renew", &repo, &home);
 
         let probes = Arc::new(AtomicUsize::new(0));
         let allow_probe = Arc::new(AtomicBool::new(true));
@@ -19240,7 +19247,7 @@ mod tests {
         let _env_guard = crate::test_env::lock();
         let (home_root, home, repo) = temp_protected_repo("legacy", "legacy-repo");
 
-        let fixture = CoreTccFixture::start("legacy-git", &repo, &home);
+        let fixture = CoreTccFixture::spawn_mock_core("legacy-git", &repo, &home);
         assert!(crate::tcc_auth::active_host_tcc().is_none());
 
         let git_args = json!({"root": repo.to_string_lossy(), "action": "status"});
