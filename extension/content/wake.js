@@ -59,6 +59,63 @@ function normalizeHerdrMentionAlias(value) {
   const CORE = window.HerdrChatGptArtifactCore;
   if (!ADAPTER) { console.warn("[h2w] no adapter; skipping"); return; }
   const experimentalFlag = ADAPTER.policy?.experimentalStorageFlag || null;
+  let experimentalSiteActive = true;
+  let experimentalSiteEpoch = experimentalFlag ? 1 : 0;
+  let activeWakeSiteEpoch = null;
+
+  function isExperimentalSiteActive() {
+    return !experimentalFlag || experimentalSiteActive === true;
+  }
+
+  function currentExperimentalSiteEpoch() {
+    return experimentalFlag ? experimentalSiteEpoch : 0;
+  }
+
+  function isExperimentalSiteEpochCurrent(epoch) {
+    if (!experimentalFlag) return true;
+    if (!experimentalSiteActive) return false;
+    return epoch == null ? true : experimentalSiteEpoch === epoch;
+  }
+
+  function isWakeSiteRequestCurrent() {
+    return isExperimentalSiteEpochCurrent(activeWakeSiteEpoch);
+  }
+
+  function applyExperimentalSiteState(nextEnabled) {
+    if (!experimentalFlag) return;
+    const enabled = nextEnabled === true;
+    try { ADAPTER.setSiteControlEnabled?.(enabled); } catch (_) {}
+    if (enabled === experimentalSiteActive) return;
+    experimentalSiteActive = enabled;
+    experimentalSiteEpoch += 1;
+    if (!enabled) {
+      try {
+        if (typeof browserRegistrationAttempt === "number") browserRegistrationAttempt += 1;
+      } catch (_) {}
+      try { registrationInFlight.clear(); } catch (_) {}
+      try { invalidateLocalRegistration({ clearConvKey: true }); } catch (_) {}
+      try {
+        lastCommittedConvKey = null;
+        lastPublishedAccountNativeIdentity = null;
+        lastPublishedAttempt = 0;
+      } catch (_) {}
+      try { acceptedDispatchAssignments.clear(); } catch (_) {}
+      try { permissionStop(); } catch (_) {}
+      try { if (usesOperationalHud()) clearUnreadyPageHud(); } catch (_) {}
+    }
+  }
+
+  async function syncExperimentalSiteStateFromStorage() {
+    if (!experimentalFlag) return true;
+    try {
+      const cfg = await chrome.storage.local.get([experimentalFlag]);
+      applyExperimentalSiteState(cfg?.[experimentalFlag] === true);
+    } catch (_) {
+      applyExperimentalSiteState(false);
+    }
+    return isExperimentalSiteActive();
+  }
+
   if (experimentalFlag) {
     try {
       const cfg = await chrome.storage.local.get([experimentalFlag]);
@@ -66,9 +123,17 @@ function normalizeHerdrMentionAlias(value) {
         console.log(`[h2w] ${ADAPTER.name} integration is experimental and disabled`);
         return;
       }
+      applyExperimentalSiteState(true);
     } catch (_) {
       return;
     }
+    try {
+      chrome.storage?.onChanged?.addListener((changes, areaName) => {
+        if (areaName !== "local" || !changes) return;
+        if (!Object.prototype.hasOwnProperty.call(changes, experimentalFlag)) return;
+        applyExperimentalSiteState(changes[experimentalFlag]?.newValue === true);
+      });
+    } catch (_) {}
   }
   const SPEAKS = window.__H2W_SPEAKS_JSON__ || null;
   const CONTEXT_PRESSURE = globalThis.H2W_CONTEXT_PRESSURE || null;
@@ -454,9 +519,19 @@ function normalizeHerdrMentionAlias(value) {
 
   // ---- MAIN-world insertion for contenteditable sites ----
   function insertMainWorld(text, selector, append = false) {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+      return Promise.resolve({ ok: false, error: "experimental-site-disabled" });
+    }
     return new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage({ type: "h2w_insert_main", text, selector, append }, (resp) => {
+        chrome.runtime.sendMessage({
+          type: "h2w_insert_main",
+          site: ADAPTER.name,
+          convKey: typeof ADAPTER.getConversationKey === "function" ? ADAPTER.getConversationKey() : null,
+          text,
+          selector,
+          append,
+        }, (resp) => {
           if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: "no-response" });
           else resolve(resp);
         });
@@ -464,9 +539,17 @@ function normalizeHerdrMentionAlias(value) {
     });
   }
   function submitMainWorld(selector) {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+      return Promise.resolve({ ok: false, error: "experimental-site-disabled" });
+    }
     return new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage({ type: "h2w_submit_main", selector }, (resp) => {
+        chrome.runtime.sendMessage({
+          type: "h2w_submit_main",
+          site: ADAPTER.name,
+          convKey: typeof ADAPTER.getConversationKey === "function" ? ADAPTER.getConversationKey() : null,
+          selector,
+        }, (resp) => {
           if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: "no-response" });
           else resolve(resp);
         });
@@ -483,14 +566,17 @@ function normalizeHerdrMentionAlias(value) {
   }
   async function ensureCommitted(text, maxAttempts = 3) {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (mainWorldCommitted(text)) return true;
       if (attempt > 0) console.warn(`[h2w] insertion attempt ${attempt + 1}: "${text.slice(0, 30)}..."`);
       const selector = ADAPTER.getWatchMainWorldSelector();
       if (!selector) return false;
       const r = await insertMainWorld(text, selector);
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!r.ok) return false;
       for (let i = 0; i < 10; i++) {
         await wait(200);
+        if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
         if (mainWorldCommitted(text)) return true;
       }
     }
@@ -498,27 +584,33 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function ensureAppendedCommitted(text) {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (mainWorldCommitted(text)) return true;
     const selector = ADAPTER.getWatchMainWorldSelector();
     if (!selector) return false;
     const result = await insertMainWorld(text, selector, true);
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (!result.ok) return false;
     for (let i = 0; i < 10; i += 1) {
       await wait(100);
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (mainWorldCommitted(text)) return true;
     }
     return mainWorldCommitted(text);
   }
 
   async function ensureTextAfterComposerAppSelection(text) {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     const selector = ADAPTER.getWatchMainWorldSelector();
     if (!selector) return false;
     // Keep the provider-owned app pill. Replacing the composer value after
     // selection removes the pill, so append through the editor path.
     const result = await insertMainWorld(` ${text}`, selector, true);
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (!result.ok) return false;
     for (let i = 0; i < 10; i += 1) {
       await wait(100);
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (mainWorldCommitted(text)) return true;
     }
     return mainWorldCommitted(text);
@@ -582,6 +674,7 @@ function normalizeHerdrMentionAlias(value) {
     return false;
   }
   async function clearComposer() {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return;
     if (ADAPTER.needsMainWorldInsert) {
       const selector = ADAPTER.getWatchMainWorldSelector();
       if (selector) await insertMainWorld("", selector);
@@ -931,9 +1024,11 @@ function normalizeHerdrMentionAlias(value) {
   async function waitForComposerIdle(maxMs = 12000) {
     const t0 = Date.now();
     while (Date.now() - t0 < maxMs) {
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!isComposerGenerating()) return true;
       await wait(300);
     }
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     return !isComposerGenerating();
   }
 
@@ -1166,13 +1261,19 @@ function normalizeHerdrMentionAlias(value) {
   async function waitForSubmitAck(baseline, timeoutMs) {
     const t0 = Date.now();
     while (Date.now() - t0 < timeoutMs) {
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       await wait(200);
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (submitWasAccepted(baseline)) return true;
     }
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     return submitWasAccepted(baseline);
   }
 
   async function submitBrowserActuationOnce(options = {}) {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+      return { ok: false, attempted: false, error: "experimental-site-disabled" };
+    }
     if (isComposerGenerating()) {
       return { ok: false, attempted: false, error: "composer-busy" };
     }
@@ -1181,13 +1282,22 @@ function normalizeHerdrMentionAlias(value) {
       300 + Math.floor((ADAPTER.getInputEl()?.innerText?.length || 0) / 40) * 40,
     );
     await wait(postInsertMs);
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+      return { ok: false, attempted: false, error: "experimental-site-disabled" };
+    }
     const buttonDeadline = Date.now() + 1200;
     let btn = null;
     do {
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+        return { ok: false, attempted: false, error: "experimental-site-disabled" };
+      }
       btn = findSendButton();
       if (isSendButton(btn)) break;
       await wait(100);
     } while (Date.now() < buttonDeadline);
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
+      return { ok: false, attempted: false, error: "experimental-site-disabled" };
+    }
     if (!isSendButton(btn)) {
       return { ok: false, attempted: false, error: "submit-unavailable" };
     }
@@ -1234,9 +1344,12 @@ function normalizeHerdrMentionAlias(value) {
   // second submit primitive after an unproven acknowledgement can create a
   // duplicate provider user message. An unconfirmed click stays unconfirmed.
   async function submitAfterPermissionClick() {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (!lastPermClickAt || Date.now() - lastPermClickAt > 6000) return false;
     await wait(1200);
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     await waitForComposerIdle(4000);
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     const btn = findSendButton();
     if (isSendButton(btn)) {
       const baseline = captureSubmitAckBaseline(btn);
@@ -1247,22 +1360,28 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function submitTextarea() {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     if (ADAPTER.name === "chatgpt") return (await submitChatGptOnce()).ok === true;
     await waitForComposerIdle();
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     await wait(420);
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       const btn = findSendButton();
       if (isSendButton(btn)) {
         const baseline = captureSubmitAckBaseline(btn);
         btn.click();
         if (await waitForSubmitAck(baseline, ADAPTER.policy?.submitAckTimeoutMs ?? 4000)) return true;
       }
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       const enterBaseline = captureSubmitAckBaseline(findSendButton());
       dispatchEnterSubmit(ADAPTER.getInputEl());
       if (await waitForSubmitAck(enterBaseline, 3000)) return true;
       if (attempt < 2) {
+        if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
         console.warn(`[h2w] textarea submit attempt ${attempt + 1} failed; retrying`);
         await wait(800);
+        if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
         await waitForComposerIdle(4000);
       }
     }
@@ -1270,14 +1389,18 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function submit() {
+    if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
     // ChatGPT is single-shot: exactly one dispatch primitive per invocation.
     if (ADAPTER.name === "chatgpt") return (await submitChatGptOnce()).ok === true;
     if (ADAPTER.needsMainWorldInsert) {
       await waitForComposerIdle(2500);
+      if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       const postInsertMs = Math.min(1200, 350 + Math.floor((ADAPTER.getInputEl()?.innerText?.length || 0) / 40) * 50);
       await wait(postInsertMs);
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
         for (let i = 0; i < 16; i++) {
+          if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
           const btn = findSendButton();
           if (isSendButton(btn)) {
             if (ADAPTER.name === "chatgpt" && ADAPTER.inputHasContent()) {
@@ -1287,6 +1410,7 @@ function normalizeHerdrMentionAlias(value) {
               if (mainSubmit?.ok && await waitForSubmitAck(mainBaseline, 4000)) return true;
             }
             const baseline = captureSubmitAckBaseline(btn);
+            if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
             btn.click();
             if (await waitForSubmitAck(baseline, 4000)) return true;
             console.warn("[h2w] composer still has content after Send click; retrying");
@@ -1294,13 +1418,16 @@ function normalizeHerdrMentionAlias(value) {
           }
           await wait(150);
         }
+        if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
         const el = ADAPTER.getInputEl();
         const enterBaseline = captureSubmitAckBaseline(findSendButton());
         dispatchEnterSubmit(el);
         if (await waitForSubmitAck(enterBaseline, 3000)) return true;
         if (attempt < 1) {
+          if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
           console.warn(`[h2w] submit attempt ${attempt + 1} failed; retrying`);
           await wait(800);
+          if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
           await waitForComposerIdle(2000);
         }
       }
@@ -1322,7 +1449,12 @@ function normalizeHerdrMentionAlias(value) {
   let permDeadline = 0;
   let lastPermClickAt = 0;
   function permissionTryClick() {
-    if (!runtimeAlive() || Date.now() > permDeadline) { permissionStop(); return; }
+    if ((typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive())
+        || !runtimeAlive()
+        || Date.now() > permDeadline) {
+      permissionStop();
+      return;
+    }
     const r = permClicker.tryClick(document);
     if (r.handled) {
       lastPermClickAt = Date.now();
@@ -1404,6 +1536,15 @@ function normalizeHerdrMentionAlias(value) {
   }
   async function performWake(data) {
     if (!runtimeAlive()) return { ok: false, error: "context-invalidated" };
+    const siteEpoch = data?._siteEpoch ?? (
+      typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0
+    );
+    const isWakeCurrent = () => (
+      typeof isExperimentalSiteEpochCurrent === "function"
+        ? isExperimentalSiteEpochCurrent(siteEpoch)
+        : true
+    );
+    if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
     if (wakeInFlight) return { ok: false, blocked: "wake-in-flight" };
     const text = (data.template || "").trim();
     if (!text) return { ok: false, error: "empty-template" };
@@ -1454,7 +1595,9 @@ function normalizeHerdrMentionAlias(value) {
       }
     }
     wakeInFlight = true;
+    if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = siteEpoch;
     try {
+      if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
       // Permission-card acceptance is an independent safety-bounded capability.
       // `autoAllow:false` controls wake/continuation automation only; it must never
       // leave a Herdr tool invocation waiting for a manual Allow click.
@@ -1467,6 +1610,9 @@ function normalizeHerdrMentionAlias(value) {
       // latched so this exact text is never re-sent; handoff, queue, recovery, and
       // generic wake all observe the same guard.
       const submitWakeText = async () => {
+        if (!isWakeCurrent()) {
+          return { ok: false, committed: false, site: ADAPTER.name, error: "experimental-site-disabled" };
+        }
         if (ADAPTER.name === "chatgpt") {
           const outcome = await submitChatGptOnce({
             creatingSession: data.browserSessionCreate === true,
@@ -1485,6 +1631,9 @@ function normalizeHerdrMentionAlias(value) {
           return { ...outcome, committed: true, site: ADAPTER.name };
         }
         const sent = await submit();
+        if (!isWakeCurrent()) {
+          return { ok: false, committed: false, site: ADAPTER.name, error: "experimental-site-disabled" };
+        }
         noteWakeResult(n, sent);
         return { ok: sent, committed: true, site: ADAPTER.name, error: sent ? undefined : "submit-failed" };
       };
@@ -1495,14 +1644,18 @@ function normalizeHerdrMentionAlias(value) {
       // bridge's raw channel so they are not rewritten into a coding prompt.
       const jsonBridge = globalThis.__H2W_JSON_BRIDGE__ || null;
       if (data.handoff === true && typeof jsonBridge?.sendRaw === "function") {
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         const sent = await jsonBridge.sendRaw(text);
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         noteWakeResult(n, sent);
         return { ok: sent, committed: sent, site: ADAPTER.name, raw: true, error: sent ? undefined : "submit-failed" };
       }
 
       if (resumeOnly) {
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         if (requiredApps.length > 0) {
           const appSelection = await ensureRequiredComposerApps(requiredApps);
+          if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
           if (!appSelection.ok) {
             return {
               ok: false,
@@ -1512,15 +1665,18 @@ function normalizeHerdrMentionAlias(value) {
             };
           }
         }
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         return { ...(await submitWakeText()), resumed: true };
       }
 
       if (clearBeforeInsert) await clearComposer();
+      if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
 
       if (ADAPTER.needsMainWorldInsert) {
         const idle = await waitForComposerIdle(
           data.manual === true ? 1200 : (boundedBrowserActuation ? 1500 : 15000),
         );
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         if (!idle) {
           return {
             ok: false,
@@ -1534,6 +1690,7 @@ function normalizeHerdrMentionAlias(value) {
       let appSelection = { ok: true, apps: [] };
       if (requiredApps.length > 0) {
         appSelection = await ensureRequiredComposerApps(requiredApps);
+        if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
         if (!appSelection.ok) {
           return { ok: false, error: appSelection.error || "required-app-selection-unavailable" };
         }
@@ -1543,6 +1700,9 @@ function normalizeHerdrMentionAlias(value) {
         committedOk = requiredApps.length > 0
           ? await ensureTextAfterComposerAppSelection(text)
           : await ensureCommitted(text, boundedBrowserActuation ? 1 : 3);
+        if (!isWakeCurrent()) {
+          return { ok: false, error: "experimental-site-disabled" };
+        }
         if (!committedOk) {
           if (requiredApps.length === 0) {
             try {
@@ -1561,16 +1721,26 @@ function normalizeHerdrMentionAlias(value) {
         return await submitWakeText();
       }
 
+      if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
       const el = ADAPTER.getInputEl();
       if (!el) return { ok: false, error: "no-input" };
       const oldOpacity = el.style.opacity;
       el.style.opacity = "0";
       ADAPTER.fillInput(text);
       await wait(420); // React-controlled inputs commit value asynchronously.
+      if (!isWakeCurrent()) {
+        try { el.style.opacity = oldOpacity ?? ""; } catch (_) {}
+        return { ok: false, error: "experimental-site-disabled" };
+      }
       const submission = await submitWakeText();
+      if (!isWakeCurrent()) {
+        try { el.style.opacity = oldOpacity ?? ""; } catch (_) {}
+        return { ok: false, error: "experimental-site-disabled" };
+      }
       setTimeout(() => { if (el) el.style.opacity = oldOpacity ?? ""; }, 600);
       return submission;
     } finally {
+      if (typeof activeWakeSiteEpoch !== "undefined") activeWakeSiteEpoch = null;
       wakeInFlight = false;
     }
   }
@@ -2675,6 +2845,15 @@ function normalizeHerdrMentionAlias(value) {
     const expectedGeneration = Number(command?.expected_generation || 0);
     const evidence = browserActuationEvidence(expectedGeneration);
     const creatingSession = command?.operation === "herdr_mcp.browser_session.create";
+    const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
+    const isActuationCurrent = () => (
+      typeof isExperimentalSiteEpochCurrent === "function"
+        ? isExperimentalSiteEpochCurrent(siteEpoch)
+        : true
+    );
+    if (!isActuationCurrent()) {
+      return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+    }
     if (!adapterSupports("browserActuation")
         || !Number.isSafeInteger(expectedGeneration)
         || expectedGeneration < 1) {
@@ -2747,6 +2926,9 @@ function normalizeHerdrMentionAlias(value) {
       });
       if (!stopButton) {
         return browserRejectedEvidence(evidence, "browser_stop_control_unavailable");
+      }
+      if (!isActuationCurrent()) {
+        return browserUnavailableEvidence(evidence, "experimental_site_disabled");
       }
       stopButton.click();
       evidence.command_accepted = true;
@@ -2983,6 +3165,9 @@ function normalizeHerdrMentionAlias(value) {
         } catch (_) {}
         if (recoverableRaw.has(draftDigests.accepted_user_text_sha256)
             || recoverableCanonical.has(draftDigests.accepted_user_text_canonical_sha256)) {
+          if (!isActuationCurrent()) {
+            return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+          }
           try { await clearComposer(); } catch (_) {}
           const clearDeadline = Date.now() + 1500;
           while (ADAPTER.inputHasContent() && Date.now() < clearDeadline) await wait(100);
@@ -3052,6 +3237,9 @@ function normalizeHerdrMentionAlias(value) {
         };
       } catch (_) {}
     }
+    if (!isActuationCurrent()) {
+      return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+    }
     const result = await performWake({
       template: message,
       autoAllow: false,
@@ -3059,7 +3247,11 @@ function normalizeHerdrMentionAlias(value) {
       browserSessionCreate: creatingSession,
       expectedConvKey: command?.expectedConvKey ?? null,
       requiredApps,
+      _siteEpoch: siteEpoch,
     });
+    if (!isActuationCurrent()) {
+      return browserUnavailableEvidence(evidence, "experimental_site_disabled");
+    }
     // A previously latched uncertain submit cannot be attributed to this
     // dispatch. Preserve uncertainty without attempting another provider send.
     if (boundedChatGptSubmit && result?.blocked === "submit-uncertain") {
@@ -3076,7 +3268,7 @@ function normalizeHerdrMentionAlias(value) {
         try { sessionStorage.removeItem(BROWSER_SESSION_RESERVATION_STORAGE_KEY); } catch (_) {}
       }
       let draftCleanup = null;
-      if (typeof clearAutomationDraft === "function") {
+      if (isActuationCurrent() && typeof clearAutomationDraft === "function") {
         try { draftCleanup = await clearAutomationDraft(message); } catch (_) { draftCleanup = "clear_failed"; }
       }
       if (draftCleanup === "cleared" || draftCleanup === "empty") {
@@ -3723,6 +3915,20 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (msg?.type === "h2w_get_convkey") {
         void (async () => {
+          if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+            sendResponse({
+              convKey: null,
+              url: location.href,
+              site: ADAPTER.name,
+              disabled: true,
+              browserProjectId: null,
+              browserProjectName: null,
+              browserSessionRef: null,
+              browserGeneration: null,
+              registrationStatus: "experimental_site_disabled",
+            });
+            return;
+          }
           let convKey = ADAPTER.getConversationKey();
           // An explicit refresh re-runs the ordinary content registration even
           // when this route already holds a registration from an older extension
@@ -3777,7 +3983,9 @@ function normalizeHerdrMentionAlias(value) {
           const serverUserCurrent = Boolean(server?.ok && server.currentNodeRole === "user");
           const serverSettled = serverAssistantCurrent && server.finished === true;
           const serverOpen = serverAssistantCurrent && server.finished === false;
-          if (serverSettled) void reportBrowserResultSettlement(server).catch(() => {});
+          if (serverSettled && (typeof isExperimentalSiteActive !== "function" || isExperimentalSiteActive())) {
+            void reportBrowserResultSettlement(server).catch(() => {});
+          }
           const assistantText = serverAssistantCurrent && server.text
             ? String(server.text)
             : (serverUserCurrent ? "" : domAssistantText);
@@ -3806,7 +4014,19 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (msg?.type === "h2w_handoff_prompt") {
         (async () => {
+          const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
+          const isCurrent = () => (typeof isExperimentalSiteEpochCurrent === "function"
+            ? isExperimentalSiteEpochCurrent(siteEpoch)
+            : true);
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           await ensureConversationHealth();
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           const beforeText = SPEAKS?.enabled ? SPEAKS.getLatestReply() : "";
           const beforeCount = SPEAKS?.enabled ? SPEAKS.getReplyBlockCount() : 0;
           const result = await performWake({
@@ -3814,7 +4034,12 @@ function normalizeHerdrMentionAlias(value) {
             autoAllow: false,
             handoff: true,
             requiredApps: Array.isArray(msg.requiredApps) ? msg.requiredApps : currentHerdrRequiredApps(),
+            _siteEpoch: siteEpoch,
           });
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           if (result?.ok && ADAPTER.name === "chatgpt" && CONVERSATION_HEALTH && conversationHealth) {
             markConversationState(CONVERSATION_HEALTH.markReplyWaiting(conversationHealth));
           }
@@ -3842,13 +4067,30 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (msg?.type === "h2w_handoff_seed") {
         (async () => {
+          const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
+          const isCurrent = () => (typeof isExperimentalSiteEpochCurrent === "function"
+            ? isExperimentalSiteEpochCurrent(siteEpoch)
+            : true);
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           await ensureConversationHealth();
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           const result = await performWake({
             template: msg.template || "",
             autoAllow: false,
             handoff: true,
             requiredApps: Array.isArray(msg.requiredApps) ? msg.requiredApps : currentHerdrRequiredApps(),
+            _siteEpoch: siteEpoch,
           });
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           if (!result?.ok) { sendResponse(result); return; }
           if (ADAPTER.name === "chatgpt" && CONVERSATION_HEALTH && conversationHealth) {
             markConversationState(CONVERSATION_HEALTH.markReplyWaiting(conversationHealth));
@@ -3878,12 +4120,32 @@ function normalizeHerdrMentionAlias(value) {
         return;
       }
       if (msg?.type === "h2w_bound" || msg?.type === "h2w_unbound") {
+        if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
         console.log(`[h2w] ${msg.type === "h2w_bound" ? "bound " + msg.pane : "unbound"}`);
         void registerCurrentConversation("binding-changed");
         if (usesOperationalHud()) void refreshPageHud();
         return;
       }
       if (msg?.type === "h2w_automation_changed") {
+        if (experimentalFlag) {
+          if (msg?.experimentalSites && Object.prototype.hasOwnProperty.call(msg.experimentalSites, ADAPTER.name)) {
+            applyExperimentalSiteState(msg.experimentalSites[ADAPTER.name] === true);
+            if (!isExperimentalSiteActive()) {
+              sendResponse({ ok: true, disabled: true });
+              return;
+            }
+          } else {
+            void syncExperimentalSiteStateFromStorage().then((active) => {
+              if (!active) return;
+              void refreshAutomationState().then(() => {
+                syncAutomationPermissionWatch();
+                if (usesOperationalHud()) void refreshPageHud();
+              });
+            });
+            sendResponse({ ok: true });
+            return;
+          }
+        }
         void refreshAutomationState().then(() => {
           syncAutomationPermissionWatch();
           if (ADAPTER.name === "chatgpt") void refreshPageHud();
@@ -3959,7 +4221,19 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (msg?.type === "h2w_wake") {
         (async () => {
+          const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
+          const isCurrent = () => (typeof isExperimentalSiteEpochCurrent === "function"
+            ? isExperimentalSiteEpochCurrent(siteEpoch)
+            : true);
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           const automationActive = await refreshAutomationState();
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           // A task this conversation dispatched itself is its own durable work,
           // so its terminal wake is not an Auto continuation: only the Auto
           // on/off preference is bypassed, the runtime must still be available,
@@ -3973,7 +4247,15 @@ function normalizeHerdrMentionAlias(value) {
             return;
           }
           await ensureConversationHealth();
-          const result = await performWake(msg.data || {});
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
+          const result = await performWake({ ...(msg.data || {}), _siteEpoch: siteEpoch });
+          if (!isCurrent()) {
+            sendResponse({ ok: false, error: "experimental-site-disabled" });
+            return;
+          }
           if (result.ok && CONVERSATION_HEALTH) {
             markConversationState(CONVERSATION_HEALTH.markReplyWaiting(conversationHealth));
           }
@@ -4345,7 +4627,7 @@ function normalizeHerdrMentionAlias(value) {
     }
   }
 
-  async function runConversationRegistration(reason, convKey, registrationAttempt) {
+  async function runConversationRegistration(reason, convKey, registrationAttempt, siteEpoch = null) {
     // A provider with the richer account-observation hook records a display-only
     // platform-account label beside the native identity. Providers without it
     // keep the original single-hop identity read.
@@ -4370,6 +4652,7 @@ function normalizeHerdrMentionAlias(value) {
     lastBrowserContactProof = accountObservation?.emailProof || "not_observed";
     lastBrowserBearerRelation = accountObservation?.bearerRelation || "not_observed";
     lastBrowserIdentityShape = accountObservation?.idShape || lastBrowserIdentityShape;
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) return null;
     resetRegistrationOnAccountSwitch(accountNativeIdentity, registrationAttempt);
     // Never attempt to associate a ChatGPT route when no authenticated
     // identity is available. A fresh tab can have conflicting login endpoints
@@ -4390,7 +4673,9 @@ function normalizeHerdrMentionAlias(value) {
       } catch (_) {}
     }
     const browserProjects = chatGptProjectRoute ? [] : await chatGptProjectCatalog(accountNativeIdentity);
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) return null;
     const adapterProject = await currentAdapterProjectIdentity(convKey);
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) return null;
     const browserCurrentProject = chatGptProjectRoute
       ? null
       : (ADAPTER.name === "chatgpt"
@@ -4467,6 +4752,7 @@ function normalizeHerdrMentionAlias(value) {
     // account or project is a refusal that also drops the background's stale
     // tab scope (see clearBrowserRegistrationScope).
     const currentAccount = await browserAccountObservation();
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) return null;
     // ChatGPT's adapter has no DOM project identity method, so its current
     // project is re-derived from the live conversation anchor against the same
     // catalog the association was resolved with. A Project route carries its
@@ -4511,8 +4797,10 @@ function normalizeHerdrMentionAlias(value) {
       documentGeneration: registrationDocumentGeneration,
       registrationAttempt,
     });
-    if (registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey
-        || response?.stale === true) {
+    if ((typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch))
+        || registrationAttempt !== browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey
+        || response?.stale === true
+        || response?.ok === false) {
       if (registeredConvKey === convKey && ADAPTER.getConversationKey() !== convKey) {
         invalidateLocalRegistration({ clearConvKey: true });
       }
@@ -4562,12 +4850,14 @@ function normalizeHerdrMentionAlias(value) {
       const concreteChat = ADAPTER.name !== "chatgpt" || Boolean(chatGptConversationId());
       if (concreteChat) {
         await ensureConversationHealth(convKey);
+        if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) return null;
         if (ADAPTER.name === "chatgpt") {
           void refreshQueuedInsertStatus();
           if (response?.bound === true) void backfillCurrentChatGptContinuity(convKey, reason);
         }
         if (CONTEXT_PRESSURE) {
           contextPressureRecord = await loadContextPressure(convKey);
+          if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) return null;
           void updateContextPressure().then((pressure) => {
             if (pressure && ADAPTER.name === "chatgpt") paintPageHud({ continuity: pressure });
           });
@@ -4590,6 +4880,10 @@ function normalizeHerdrMentionAlias(value) {
 
   async function registerCurrentConversation(reason = "startup", options = null) {
     if (!runtimeAlive()) return null;
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return null;
+    const siteEpoch = typeof currentExperimentalSiteEpoch === "function"
+      ? currentExperimentalSiteEpoch()
+      : null;
     const convKey = ADAPTER.getConversationKey();
     if (!convKey) return null;
     if (registeredConvKey !== null && registeredConvKey !== convKey) {
@@ -4628,7 +4922,7 @@ function normalizeHerdrMentionAlias(value) {
     // route-drift fences in runConversationRegistration stay authoritative.
     const registrationAttempt = ++browserRegistrationAttempt;
     const entry = { attempt: registrationAttempt, promise: null, refreshQueued: false, refreshChain: null };
-    entry.promise = runConversationRegistration(reason, convKey, registrationAttempt);
+    entry.promise = runConversationRegistration(reason, convKey, registrationAttempt, siteEpoch);
     registrationInFlight.set(convKey, entry);
     entry.promise.then(
       () => { if (registrationInFlight.get(convKey) === entry) registrationInFlight.delete(convKey); },
@@ -4673,6 +4967,7 @@ function normalizeHerdrMentionAlias(value) {
     // negligible compared with the existing 5s HUD reconciliation interval.
     // Suspends while the tab is hidden and idle (#1039).
     mountHiddenIdleInterval(() => {
+      if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
       void observeBrowserResultSettlement().catch(() => {});
       maybeRefreshBrowserPendingDispatchAssignment();
       if (document.hidden) {
@@ -7451,6 +7746,9 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function manualContinueAction(action) {
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+      return { ok: false, error: "experimental-site-disabled" };
+    }
     if (hudActionBusy) return { ok: false, error: "action-busy" };
     if (hudCache?.enabled === true) return { ok: false, error: "automation_enabled" };
     if (action === "judge" && isTurnInProgress()) {
@@ -7458,15 +7756,20 @@ function normalizeHerdrMentionAlias(value) {
       showHudToast(hudText("judge_turn_in_progress", null, "Wait for the current reply to finish before LLM decide."), "err");
       return result;
     }
+    const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
     setHudActionBusy(true);
     try {
       const result = await sendBg({
         type: "h2w_manual_continue",
         action,
+        site: ADAPTER.name,
         convKey: ADAPTER.getConversationKey(),
         userText: lastMessageByRole("user"),
         assistantText: lastMessageByRole("assistant"),
       });
+      if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) {
+        return { ok: false, error: "experimental-site-disabled" };
+      }
       if (action === "status" && result?.ok && result?.checked === true) {
         showHudToast(hudText("herdr_status_checked", {
           workspaces: Number(result.workspace_count || 0),
@@ -7490,6 +7793,9 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function manualHandoffAction() {
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+      return { ok: false, error: "experimental-site-disabled" };
+    }
     if (hudActionBusy) return { ok: false, error: "action-busy" };
     const copyPrompt = hudCache?.handoff?.status === "failed"
       ? String(hudCache?.handoff?.copy_prompt || "").trim()
@@ -7827,7 +8133,16 @@ function normalizeHerdrMentionAlias(value) {
 
   async function refreshPageHud() {
     if (!runtimeAlive()) return;
+    if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+      clearUnreadyPageHud();
+      return;
+    }
+    const siteEpoch = typeof currentExperimentalSiteEpoch === "function" ? currentExperimentalSiteEpoch() : 0;
     const hud = await sendBg({ type: "h2w_page_hud", convKey: ADAPTER.getConversationKey() });
+    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(siteEpoch)) {
+      clearUnreadyPageHud();
+      return;
+    }
     paintPageHud({ hud: hud && hud.ok ? hud : null });
   }
 
