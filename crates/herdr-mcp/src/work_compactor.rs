@@ -1,3 +1,5 @@
+use crate::fs_security::normalize_lexical;
+use crate::macos_permissions::resolved_path_must_not_probe;
 use crate::semantic::{SemanticChatMessage, SemanticChatOptions, SemanticService};
 use crate::state_cache::EventCache;
 use crate::state_store::StateStore;
@@ -162,33 +164,43 @@ fn effective_context_budget() -> Duration {
 const WORK_GIT_FILTER_TIMEOUT: Duration = Duration::from_secs(5);
 const WORK_GIT_OUTPUT_LIMIT: usize = 256 * 1024;
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(component.as_os_str()),
-        }
-    }
-    normalized
-}
-
 pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
+    use crate::fs_security::ResolvedPath;
+
     let normalized_worktree = normalize_lexical(worktree);
     if crate::macos_permissions::runtime_must_not_probe(&normalized_worktree) {
         return true;
     }
-    let dot_git = worktree.join(".git");
-    let Ok(metadata) = fs::symlink_metadata(&dot_git) else {
+    let real_worktree = match crate::fs_security::resolve_bounded(worktree) {
+        ResolvedPath::Verified(real) => {
+            if resolved_path_must_not_probe(&real) {
+                return true;
+            }
+            real
+        }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => worktree.to_path_buf(),
+        ResolvedPath::NotFound => return false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
+    };
+    let dot_git = real_worktree.join(".git");
+    let real_dot_git = match crate::fs_security::resolve_bounded(&dot_git) {
+        ResolvedPath::Verified(real) => {
+            if resolved_path_must_not_probe(&real) {
+                return true;
+            }
+            real
+        }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => dot_git.clone(),
+        ResolvedPath::NotFound => return false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
+    };
+    let Ok(metadata) = fs::symlink_metadata(&real_dot_git) else {
         return false;
     };
     if !metadata.file_type().is_file() {
         return false;
     }
-    let Ok(marker) = fs::read_to_string(&dot_git) else {
+    let Ok(marker) = fs::read_to_string(&real_dot_git) else {
         return false;
     };
     let Some(raw) = marker.trim().strip_prefix("gitdir:") else {
@@ -198,26 +210,62 @@ pub(crate) fn worktree_probes_protected_path(worktree: &Path) -> bool {
     let git_dir = normalize_lexical(&if raw_path.is_absolute() {
         raw_path
     } else {
-        worktree.join(raw_path)
+        real_worktree.join(raw_path)
     });
     if crate::macos_permissions::runtime_must_not_probe(&git_dir) {
         return true;
     }
-    if let Ok(common_raw) = fs::read_to_string(git_dir.join("commondir")) {
-        let common_raw = common_raw.trim();
-        if !common_raw.is_empty() {
-            let common_path = PathBuf::from(common_raw);
-            let common_dir = normalize_lexical(&if common_path.is_absolute() {
-                common_path
-            } else {
-                git_dir.join(common_path)
-            });
-            if crate::macos_permissions::runtime_must_not_probe(&common_dir) {
+    let real_git_dir = match crate::fs_security::resolve_bounded(&git_dir) {
+        ResolvedPath::Verified(real) => {
+            if resolved_path_must_not_probe(&real) {
                 return true;
             }
+            real
         }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => git_dir.clone(),
+        ResolvedPath::NotFound => return false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
+    };
+    let commondir_path = real_git_dir.join("commondir");
+    match fs::symlink_metadata(&commondir_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => return true,
+        Ok(_) => {}
     }
-    false
+    let real_commondir = match crate::fs_security::resolve_bounded(&commondir_path) {
+        ResolvedPath::Verified(real) => {
+            if resolved_path_must_not_probe(&real) {
+                return true;
+            }
+            real
+        }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => commondir_path.clone(),
+        ResolvedPath::NotFound => return false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => return true,
+    };
+    let Ok(common_raw) = fs::read_to_string(&real_commondir) else {
+        return true;
+    };
+    let common_raw = common_raw.trim();
+    if common_raw.is_empty() {
+        return false;
+    }
+    let common_path = PathBuf::from(common_raw);
+    let common_dir = normalize_lexical(&if common_path.is_absolute() {
+        common_path
+    } else {
+        real_git_dir.join(common_path)
+    });
+    if crate::macos_permissions::runtime_must_not_probe(&common_dir) {
+        return true;
+    }
+    match crate::fs_security::resolve_bounded(&common_dir) {
+        ResolvedPath::Verified(real) => resolved_path_must_not_probe(&real),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => false,
+        ResolvedPath::NotFound => false,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => true,
+    }
 }
 
 /// What one bounded git invocation is allowed to do (#931).
@@ -1594,8 +1642,18 @@ fn compact_scope(
             refresh_tasks(&mut memory, refs, now_ms);
             memory
         };
-        let target = Path::new(worktree).join("HANDOFF.md");
-        let prompt_memory = build(read_handoff_file(&target).as_deref(), None);
+        let prompt_file_md = match verify_worktree_for_disk(worktree_path) {
+            WorktreeDiskAccess::Verified(real_worktree) => {
+                match read_handoff_file_checked(&real_worktree.join("HANDOFF.md")) {
+                    HandoffFile::Content(content) => Some(content),
+                    HandoffFile::Missing
+                    | HandoffFile::UnsafeTarget
+                    | HandoffFile::Unavailable(_) => None,
+                }
+            }
+            WorktreeDiskAccess::Skipped => None,
+        };
+        let prompt_memory = build(prompt_file_md.as_deref(), None);
         let prompt = compaction_prompt(&prompt_memory, &legacy, &events);
         let semantic_ops = summarizer
             .summarize(&prompt)
@@ -1856,33 +1914,38 @@ fn reconcile_handoff_files(
                 disk: recorded.clone(),
             },
         };
-        if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(worktree))
-            || !worktree.is_dir()
-        {
-            let refreshed = render(None).stored;
-            if refreshed != recorded {
-                state.handoff_md = refreshed;
-                if let Err(error) = store.put_work_state(&state) {
-                    first_error.get_or_insert(error);
+        let real_worktree = match verify_worktree_for_disk(worktree) {
+            WorktreeDiskAccess::Verified(real) => real,
+            WorktreeDiskAccess::Skipped => {
+                let refreshed = render(None).stored;
+                if refreshed != recorded {
+                    state.handoff_md = refreshed;
+                    if let Err(error) = store.put_work_state(&state) {
+                        first_error.get_or_insert(error);
+                    }
                 }
+                continue;
             }
-            continue;
-        }
-        let target = worktree.join("HANDOFF.md");
-        let current = match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_file() => match fs::read_to_string(&target) {
-                Ok(content) => Some(content),
-                Err(error) => {
-                    first_error.get_or_insert(format!("cannot read HANDOFF.md: {error}"));
-                    continue;
+        };
+        let target = real_worktree.join("HANDOFF.md");
+        let (current, unsafe_target) = match read_handoff_file_checked(&target) {
+            HandoffFile::Content(content) => (Some(content), false),
+            HandoffFile::Missing => (None, false),
+            // Never touch or read a symlinked or otherwise non-regular HANDOFF.md;
+            // surface the refusal cleanly without reading external content.
+            HandoffFile::UnsafeTarget => (None, true),
+            HandoffFile::Unavailable(Some(error)) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+            HandoffFile::Unavailable(None) => {
+                let refreshed = render(None).stored;
+                if refreshed != recorded {
+                    state.handoff_md = refreshed;
+                    if let Err(error) = store.put_work_state(&state) {
+                        first_error.get_or_insert(error);
+                    }
                 }
-            },
-            // Never touch a symlinked or otherwise non-regular HANDOFF.md;
-            // surface it through write_handoff's refusal instead.
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                first_error.get_or_insert(format!("cannot stat HANDOFF.md: {error}"));
                 continue;
             }
         };
@@ -1890,13 +1953,17 @@ fn reconcile_handoff_files(
             Some(content) => render(Some(content)),
             None => render(None),
         };
-        let needs_write = match &current {
-            // #H2: an unchanged disk file matches the markdown part, so a tick
-            // without a hand edit never rewrites HANDOFF.md.
-            Some(content) => *content != refreshed.disk,
-            // Do not materialize empty placeholder files in worktrees that
-            // never produced a handoff.
-            None => !recorded_markdown.trim().is_empty(),
+        let needs_write = if unsafe_target {
+            true
+        } else {
+            match &current {
+                // #H2: an unchanged disk file matches the markdown part, so a tick
+                // without a hand edit never rewrites HANDOFF.md.
+                Some(content) => *content != refreshed.disk,
+                // Do not materialize empty placeholder files in worktrees that
+                // never produced a handoff.
+                None => !recorded_markdown.trim().is_empty(),
+            }
         };
         let mut handoff = refreshed.stored;
         let mut error: Option<String> = None;
@@ -1925,19 +1992,87 @@ fn reconcile_handoff_files(
 /// Test helper: write against whatever HANDOFF.md currently holds.
 #[cfg(test)]
 fn write_handoff_current(worktree: &Path, handoff: &str) -> Result<(), String> {
-    let expected = read_handoff_file(&worktree.join("HANDOFF.md"));
+    let expected = read_handoff_file_checked(&worktree.join("HANDOFF.md"));
+    let expected = match expected {
+        HandoffFile::Content(content) => Some(content),
+        HandoffFile::Missing => None,
+        HandoffFile::UnsafeTarget => return Err(HANDOFF_SYMLINK_ERROR.to_owned()),
+        HandoffFile::Unavailable(Some(error)) => return Err(error),
+        HandoffFile::Unavailable(None) => return Ok(()),
+    };
     write_handoff(worktree, handoff, expected.as_deref()).map(|_| ())
 }
 
 const HANDOFF_WRITE_ATTEMPTS: usize = 3;
 const HANDOFF_CONFLICT_ERROR: &str =
     "HANDOFF.md kept changing during compaction; write skipped to preserve agent edits";
+const HANDOFF_SYMLINK_ERROR: &str =
+    "refusing to overwrite HANDOFF.md: target is a symlink or non-regular file";
 
-fn read_handoff_file(target: &Path) -> Option<String> {
-    if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(target)) {
-        return None;
+enum WorktreeDiskAccess {
+    Verified(PathBuf),
+    Skipped,
+}
+
+fn verify_worktree_for_disk(worktree: &Path) -> WorktreeDiskAccess {
+    use crate::fs_security::ResolvedPath;
+
+    if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(worktree)) {
+        return WorktreeDiskAccess::Skipped;
     }
-    fs::read_to_string(target).ok()
+    match crate::fs_security::resolve_bounded(worktree) {
+        ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) && real.is_dir() => {
+            WorktreeDiskAccess::Verified(real)
+        }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") && worktree.is_dir() => {
+            WorktreeDiskAccess::Verified(worktree.to_path_buf())
+        }
+        _ => WorktreeDiskAccess::Skipped,
+    }
+}
+
+enum HandoffFile {
+    Content(String),
+    Missing,
+    UnsafeTarget,
+    Unavailable(Option<String>),
+}
+
+fn read_handoff_file_checked(target: &Path) -> HandoffFile {
+    use crate::fs_security::ResolvedPath;
+
+    if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(target)) {
+        return HandoffFile::Unavailable(None);
+    }
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HandoffFile::Missing,
+        Err(error) => HandoffFile::Unavailable(Some(format!("cannot stat HANDOFF.md: {error}"))),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
+            HandoffFile::UnsafeTarget
+        }
+        Ok(_) => match crate::fs_security::resolve_bounded(target) {
+            ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => {
+                match fs::read_to_string(&real) {
+                    Ok(content) => HandoffFile::Content(content),
+                    Err(error) => {
+                        HandoffFile::Unavailable(Some(format!("cannot read HANDOFF.md: {error}")))
+                    }
+                }
+            }
+            ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+                match fs::read_to_string(target) {
+                    Ok(content) => HandoffFile::Content(content),
+                    Err(error) => {
+                        HandoffFile::Unavailable(Some(format!("cannot read HANDOFF.md: {error}")))
+                    }
+                }
+            }
+            ResolvedPath::NotFound => HandoffFile::Missing,
+            ResolvedPath::Verified(_) | ResolvedPath::Denied | ResolvedPath::TimedOut => {
+                HandoffFile::Unavailable(None)
+            }
+        },
+    }
 }
 
 /// One render: the authoritative SQLite text (markdown + relay-memory JSON)
@@ -1965,12 +2100,31 @@ fn write_handoff_guarded(
     worktree: &Path,
     mut render: impl FnMut(Option<&str>) -> RenderedHandoff,
 ) -> GuardedWrite {
-    let target = worktree.join("HANDOFF.md");
+    let real_worktree = match verify_worktree_for_disk(worktree) {
+        WorktreeDiskAccess::Verified(real) => real,
+        WorktreeDiskAccess::Skipped => return GuardedWrite::Written(render(None)),
+    };
+    let target = real_worktree.join("HANDOFF.md");
     for _ in 0..HANDOFF_WRITE_ATTEMPTS {
-        let seen = read_handoff_file(&target);
+        let seen = match read_handoff_file_checked(&target) {
+            HandoffFile::Content(content) => Some(content),
+            HandoffFile::Missing => None,
+            HandoffFile::UnsafeTarget => {
+                return GuardedWrite::Failed(render(None), HANDOFF_SYMLINK_ERROR.to_owned());
+            }
+            HandoffFile::Unavailable(Some(error)) => {
+                return GuardedWrite::Failed(render(None), error);
+            }
+            HandoffFile::Unavailable(None) => return GuardedWrite::Written(render(None)),
+        };
         let handoff = render(seen.as_deref());
         // Only the markdown goes to disk; `stored` is what SQLite records.
-        return match write_handoff(worktree, &handoff.disk, seen.as_deref()) {
+        return match write_handoff_verified(
+            &real_worktree,
+            worktree,
+            &handoff.disk,
+            seen.as_deref(),
+        ) {
             Ok(true) => GuardedWrite::Written(handoff),
             Ok(false) => continue,
             Err(error) => GuardedWrite::Failed(handoff, error),
@@ -1982,28 +2136,52 @@ fn write_handoff_guarded(
 /// Write HANDOFF.md (plus agent-doc blocks and git excludes). `expected` is
 /// the HANDOFF.md content the handoff was rendered from; returns Ok(false)
 /// without writing when the file no longer matches it.
+#[cfg(test)]
 fn write_handoff(worktree: &Path, handoff: &str, expected: Option<&str>) -> Result<bool, String> {
-    if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(worktree))
-        || !worktree.is_dir()
-    {
-        return Ok(true);
-    }
+    let real_worktree = match verify_worktree_for_disk(worktree) {
+        WorktreeDiskAccess::Verified(real) => real,
+        WorktreeDiskAccess::Skipped => return Ok(true),
+    };
+    write_handoff_verified(&real_worktree, worktree, handoff, expected)
+}
+
+fn write_handoff_verified(
+    real_worktree: &Path,
+    raw_worktree: &Path,
+    handoff: &str,
+    expected: Option<&str>,
+) -> Result<bool, String> {
     // Never drop a file into hidden/config folders (e.g. ~/.ssh) that became
     // an operational root; git checkouts are exempt.
-    let hidden = worktree.components().any(|part| {
-        part.as_os_str()
-            .to_str()
-            .is_some_and(|name| name.starts_with('.') && name.len() > 1)
-    });
-    if hidden && resolve_git_common_dir(worktree)?.is_none() {
+    let has_hidden = |path: &Path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.') && name.len() > 1)
+        })
+    };
+    let hidden = has_hidden(raw_worktree) || has_hidden(real_worktree);
+    if hidden && resolve_git_common_dir(real_worktree)?.is_none() {
         return Ok(true);
     }
-    if !is_allowed_project_root(worktree) {
+    if !is_allowed_project_root(real_worktree) {
         return Ok(true);
     }
-    let target = worktree.join("HANDOFF.md");
-    if read_handoff_file(&target).as_deref() != expected {
-        return Ok(false);
+    let target = real_worktree.join("HANDOFF.md");
+    match read_handoff_file_checked(&target) {
+        HandoffFile::UnsafeTarget => return Err(HANDOFF_SYMLINK_ERROR.to_owned()),
+        HandoffFile::Unavailable(None) => return Ok(true),
+        HandoffFile::Unavailable(Some(error)) => return Err(error),
+        HandoffFile::Content(current) => {
+            if expected != Some(current.as_str()) {
+                return Ok(false);
+            }
+        }
+        HandoffFile::Missing => {
+            if expected.is_some() {
+                return Ok(false);
+            }
+        }
     }
     if expected != Some(handoff) {
         write_regular_file(&target, handoff, "HANDOFF.md")?;
@@ -2014,21 +2192,24 @@ fn write_handoff(worktree: &Path, handoff: &str, expected: Option<&str>) -> Resu
     let claude_used = handoff.lines().any(|line| line.starts_with("- claude "));
     let mut existing_docs = Vec::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
-        if name == "CLAUDE.md" && !claude_used && !worktree.join(name).exists() {
+        if name == "CLAUDE.md"
+            && !claude_used
+            && fs::symlink_metadata(real_worktree.join(name)).is_err()
+        {
             continue;
         }
         existing_docs.push(name);
-        if ensure_handoff_block(&worktree.join(name))? {
+        if ensure_handoff_block(&real_worktree.join(name))? {
             created.push(name);
         }
     }
-    let Some(git_common_dir) = resolve_git_common_dir(worktree)? else {
+    let Some(git_common_dir) = resolve_git_common_dir(real_worktree)? else {
         return Ok(true);
     };
     // Only files we created (plus HANDOFF.md) are excluded. Never commit
     // anything.
     let tracked_or_listed = |name: &str| {
-        git_query_output(worktree, &["ls-files", "--error-unmatch", name])
+        git_query_output(real_worktree, &["ls-files", "--error-unmatch", name])
             .is_some_and(|output| output.status.success())
     };
     created.retain(|name| *name == "HANDOFF.md" || !tracked_or_listed(name));
@@ -2040,9 +2221,16 @@ fn write_handoff(worktree: &Path, handoff: &str, expected: Option<&str>) -> Resu
         if created.contains(&name) || !tracked_or_listed(name) {
             continue;
         }
-        ensure_handoff_filter(worktree, &git_common_dir, name)?;
+        ensure_handoff_filter(real_worktree, &git_common_dir, name)?;
     }
     Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectRootDecision {
+    Allowed,
+    Disallowed,
+    Indeterminate,
 }
 
 /// Scope guard: the relay only ever writes project-local files
@@ -2052,30 +2240,82 @@ fn write_handoff(worktree: &Path, handoff: &str, expected: Option<&str>) -> Resu
 /// global agent config homes `~/.agents`, `~/.claude`, `~/.codex`,
 /// `~/.config`, ... — even when they are Git checkouts).
 pub(crate) fn is_allowed_project_root(path: &Path) -> bool {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    is_allowed_project_root_with_home(path, home.as_deref())
+    check_allowed_project_root(path) == ProjectRootDecision::Allowed
 }
 
+pub(crate) fn check_allowed_project_root(path: &Path) -> ProjectRootDecision {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_allowed_project_root_with_home(path, home.as_deref())
+}
+
+#[cfg(test)]
 fn is_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> bool {
-    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let root = canonical(path);
-    if root.parent().is_none() {
-        return false;
+    check_allowed_project_root_with_home(path, home) == ProjectRootDecision::Allowed
+}
+
+fn check_allowed_project_root_with_home(path: &Path, home: Option<&Path>) -> ProjectRootDecision {
+    use crate::fs_security::ResolvedPath;
+
+    let lexical_root = normalize_lexical(path);
+    if lexical_root.parent().is_none() {
+        return ProjectRootDecision::Disallowed;
     }
-    let Some(home) = home.map(canonical) else {
-        return true;
+    if let Some(home) = home {
+        let lexical_home = normalize_lexical(home);
+        if lexical_home.starts_with(&lexical_root) {
+            return ProjectRootDecision::Disallowed;
+        }
+        if let Ok(relative) = lexical_root.strip_prefix(&lexical_home)
+            && relative
+                .components()
+                .next()
+                .and_then(|first| first.as_os_str().to_str())
+                .is_some_and(|name| name.starts_with('.'))
+        {
+            return ProjectRootDecision::Disallowed;
+        }
+    }
+    if crate::macos_permissions::runtime_must_not_probe(&lexical_root) {
+        return ProjectRootDecision::Allowed;
+    }
+
+    let root = match crate::fs_security::resolve_bounded(path) {
+        ResolvedPath::Verified(real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => lexical_root,
+        ResolvedPath::NotFound => lexical_root,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            return ProjectRootDecision::Indeterminate;
+        }
     };
-    if home.starts_with(&root) {
-        // $HOME itself or an ancestor of it (/home, /Users, ...).
-        return false;
+    if root.parent().is_none() {
+        return ProjectRootDecision::Disallowed;
     }
-    match root.strip_prefix(&home) {
-        Ok(relative) => !relative
-            .components()
-            .next()
-            .and_then(|first| first.as_os_str().to_str())
-            .is_some_and(|name| name.starts_with('.')),
-        Err(_) => true,
+    let Some(home) = home else {
+        return ProjectRootDecision::Allowed;
+    };
+    let real_home = match crate::fs_security::resolve_bounded(home) {
+        ResolvedPath::Verified(real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => normalize_lexical(home),
+        ResolvedPath::NotFound => normalize_lexical(home),
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            return ProjectRootDecision::Indeterminate;
+        }
+    };
+    if real_home.starts_with(&root) {
+        // $HOME itself or an ancestor of it (/home, /Users, ...).
+        return ProjectRootDecision::Disallowed;
+    }
+    match root.strip_prefix(&real_home) {
+        Ok(relative)
+            if relative
+                .components()
+                .next()
+                .and_then(|first| first.as_os_str().to_str())
+                .is_some_and(|name| name.starts_with('.')) =>
+        {
+            ProjectRootDecision::Disallowed
+        }
+        Ok(_) | Err(_) => ProjectRootDecision::Allowed,
     }
 }
 
@@ -2175,16 +2415,28 @@ pub(crate) fn run_git_filter_strip_handoff() -> std::process::ExitCode {
 /// only the text between the markers. Returns true when the file was newly
 /// created. Oversized or non-regular files are left alone.
 fn ensure_handoff_block(path: &Path) -> Result<bool, String> {
+    use crate::fs_security::ResolvedPath;
+
     let block = handoff_block();
     let existing = match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.file_type().is_file() || metadata.len() > AGENT_DOC_MAX_BYTES {
                 return Ok(false);
             }
-            Some(
-                fs::read_to_string(path)
-                    .map_err(|error| format!("cannot read agent doc: {error}"))?,
-            )
+            match crate::fs_security::resolve_bounded(path) {
+                ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => Some(
+                    fs::read_to_string(&real)
+                        .map_err(|error| format!("cannot read agent doc: {error}"))?,
+                ),
+                ResolvedPath::Denied if !cfg!(target_os = "macos") => Some(
+                    fs::read_to_string(path)
+                        .map_err(|error| format!("cannot read agent doc: {error}"))?,
+                ),
+                ResolvedPath::NotFound => None,
+                ResolvedPath::Verified(_) | ResolvedPath::Denied | ResolvedPath::TimedOut => {
+                    return Ok(false);
+                }
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("cannot stat agent doc: {error}")),
@@ -2524,59 +2776,103 @@ fn write_regular_file(path: &Path, content: &str, context: &str) -> Result<(), S
 }
 
 fn resolve_git_dir(worktree: &Path) -> Result<Option<PathBuf>, String> {
+    use crate::fs_security::ResolvedPath;
+
     if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(worktree)) {
         return Ok(None);
     }
-    let dot_git = worktree.join(".git");
-    if dot_git.is_dir() {
-        return Ok(Some(dot_git));
+    let real_worktree = match crate::fs_security::resolve_bounded(worktree) {
+        ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => worktree.to_path_buf(),
+        _ => return Ok(None),
+    };
+    let dot_git = real_worktree.join(".git");
+    let real_dot_git = match crate::fs_security::resolve_bounded(&dot_git) {
+        ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => real,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => dot_git,
+        _ => return Ok(None),
+    };
+    let Ok(metadata) = fs::symlink_metadata(&real_dot_git) else {
+        return Ok(None);
+    };
+    if metadata.file_type().is_dir() {
+        return Ok(Some(real_dot_git));
     }
-    if !dot_git.is_file() {
+    if !metadata.file_type().is_file() {
         return Ok(None);
     }
-    let marker = fs::read_to_string(&dot_git)
+    let marker = fs::read_to_string(&real_dot_git)
         .map_err(|error| format!("cannot read linked-worktree .git file: {error}"))?;
     let Some(raw) = marker.trim().strip_prefix("gitdir:") else {
         return Err("linked-worktree .git file has no gitdir marker".to_owned());
     };
     let path = PathBuf::from(raw.trim());
-    let resolved = if path.is_absolute() {
+    let resolved = normalize_lexical(&if path.is_absolute() {
         path
     } else {
-        worktree.join(path)
-    };
-    if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(&resolved)) {
+        real_worktree.join(path)
+    });
+    if crate::macos_permissions::runtime_must_not_probe(&resolved) {
         return Ok(None);
     }
-    Ok(Some(resolved))
+    match crate::fs_security::resolve_bounded(&resolved) {
+        ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => Ok(Some(real)),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => Ok(Some(resolved)),
+        _ => Ok(None),
+    }
 }
 
 /// Git reads `info/exclude` from the COMMON dir, which differs from the
 /// per-worktree gitdir for linked worktrees: `<gitdir>/commondir` (relative
 /// to the gitdir) points at it when present.
 fn resolve_git_common_dir(worktree: &Path) -> Result<Option<PathBuf>, String> {
+    use crate::fs_security::ResolvedPath;
+
     let Some(git_dir) = resolve_git_dir(worktree)? else {
         return Ok(None);
     };
-    match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw) => {
-            let raw = raw.trim();
-            if raw.is_empty() {
-                return Err("Git commondir file is empty".to_owned());
-            }
-            let path = PathBuf::from(raw);
-            let resolved = if path.is_absolute() {
-                path
-            } else {
-                git_dir.join(path)
-            };
-            if crate::macos_permissions::runtime_must_not_probe(&normalize_lexical(&resolved)) {
+    let commondir_path = git_dir.join("commondir");
+    match fs::symlink_metadata(&commondir_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(git_dir)),
+        Err(error) => return Err(format!("cannot stat Git commondir file: {error}")),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(
+                "refusing to read Git commondir file: target is a symlink or non-regular file"
+                    .to_owned(),
+            );
+        }
+        Ok(_) => {}
+    }
+    let real_commondir = match crate::fs_security::resolve_bounded(&commondir_path) {
+        ResolvedPath::Verified(real) => {
+            if resolved_path_must_not_probe(&real) {
                 return Ok(None);
             }
-            Ok(Some(resolved))
+            real
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(git_dir)),
-        Err(error) => Err(format!("cannot read Git commondir file: {error}")),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => commondir_path,
+        ResolvedPath::NotFound => return Ok(Some(git_dir)),
+        ResolvedPath::Denied | ResolvedPath::TimedOut => return Ok(None),
+    };
+    let raw = fs::read_to_string(&real_commondir)
+        .map_err(|error| format!("cannot read Git commondir file: {error}"))?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("Git commondir file is empty".to_owned());
+    }
+    let path = PathBuf::from(raw);
+    let resolved = normalize_lexical(&if path.is_absolute() {
+        path
+    } else {
+        git_dir.join(path)
+    });
+    if crate::macos_permissions::runtime_must_not_probe(&resolved) {
+        return Ok(None);
+    }
+    match crate::fs_security::resolve_bounded(&resolved) {
+        ResolvedPath::Verified(real) if !resolved_path_must_not_probe(&real) => Ok(Some(real)),
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => Ok(Some(resolved)),
+        _ => Ok(None),
     }
 }
 
@@ -5896,5 +6192,236 @@ mod tests {
         assert_eq!(resolve_git_dir(&linked_wt).unwrap(), None);
         assert_eq!(resolve_git_common_dir(&linked_wt).unwrap(), None);
         fs::remove_dir_all(linked_wt).unwrap();
+    }
+
+    struct CompactorResolutionFaultGuard;
+
+    impl CompactorResolutionFaultGuard {
+        fn new() -> Self {
+            crate::fs_security::clear_resolution_faults();
+            Self
+        }
+    }
+
+    impl Drop for CompactorResolutionFaultGuard {
+        fn drop(&mut self) {
+            crate::fs_security::clear_resolution_faults();
+        }
+    }
+
+    /// user compact_tick refuses symlinked HANDOFF.md | Given a git worktree
+    /// whose HANDOFF.md is a symlink to an external file containing secret
+    /// rules, plus an ordinary sibling worktree | When real compact_tick runs
+    /// with new events and again without new events | Then external content is
+    /// never read into the prompt or SQLite, no files are created or modified in
+    /// the symlinked worktree, and the ordinary worktree compacts normally.
+    #[cfg(unix)]
+    #[test]
+    fn user_compact_tick_refuses_symlinked_handoff_without_reading_external_content_or_modifying_files()
+     {
+        use std::os::unix::fs::symlink;
+
+        let symlinked = temp_dir("compact-symlink");
+        git(&symlinked, &["init", "-q", "-b", "main"]);
+        let exclude_before = fs::read_to_string(symlinked.join(".git/info/exclude")).ok();
+        let external_dir = temp_dir("compact-external");
+        let external_target = external_dir.join("external.md");
+        fs::write(
+            &external_target,
+            "## 公共原则/偏好规范\n- [p1] EXTERNAL_SECRET_RULE\n",
+        )
+        .unwrap();
+        symlink(&external_target, symlinked.join("HANDOFF.md")).unwrap();
+
+        let ordinary = temp_dir("compact-ordinary");
+        git(&ordinary, &["init", "-q", "-b", "main"]);
+
+        let store = StateStore::open(":memory:").unwrap();
+        let now = now_ms();
+        store
+            .append_work_event(&NewWorkEvent {
+                ts: now,
+                project_ref: "proj-sym".to_owned(),
+                worktree: symlinked.to_string_lossy().into_owned(),
+                provider: "test".to_owned(),
+                account: None,
+                kind: "edit".to_owned(),
+                summary: "sym event".to_owned(),
+                source_ref: "test:sym".to_owned(),
+                dedupe_key: None,
+            })
+            .unwrap();
+        store
+            .append_work_event(&NewWorkEvent {
+                ts: now + 1,
+                project_ref: "proj-ord".to_owned(),
+                worktree: ordinary.to_string_lossy().into_owned(),
+                provider: "test".to_owned(),
+                account: None,
+                kind: "edit".to_owned(),
+                summary: "ordinary event".to_owned(),
+                source_ref: "native-log:/tmp/ord.jsonl".to_owned(),
+                dedupe_key: None,
+            })
+            .unwrap();
+
+        let summarizer = RecordingSummarizer {
+            prompts: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let err = compact_tick(&store, &summarizer, &|_| Ok(0), now + 2).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        assert_eq!(
+            fs::read_to_string(&external_target).unwrap(),
+            "## 公共原则/偏好规范\n- [p1] EXTERNAL_SECRET_RULE\n"
+        );
+        assert!(
+            fs::symlink_metadata(symlinked.join("HANDOFF.md"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!symlinked.join("AGENTS.md").exists());
+        assert!(!symlinked.join("CLAUDE.md").exists());
+        assert_eq!(
+            fs::read_to_string(symlinked.join(".git/info/exclude")).ok(),
+            exclude_before
+        );
+        assert!(!fs::read_dir(&symlinked).unwrap().any(|entry| {
+            entry
+                .ok()
+                .is_some_and(|e| e.file_name().to_string_lossy().starts_with(".HANDOFF.md."))
+        }));
+
+        {
+            let prompts = summarizer.prompts.lock().unwrap();
+            assert!(
+                prompts
+                    .iter()
+                    .all(|prompt| !prompt.contains("EXTERNAL_SECRET_RULE")),
+                "external symlink target leaked into prompt"
+            );
+        }
+        let sym_state = store
+            .work_state("proj-sym", symlinked.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!sym_state.handoff_md.contains("EXTERNAL_SECRET_RULE"));
+
+        let ord_handoff = fs::read_to_string(ordinary.join("HANDOFF.md")).unwrap();
+        assert!(ord_handoff.contains("/tmp/ord.jsonl"));
+        let ord_state = store
+            .work_state("proj-ord", ordinary.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(ord_state.handoff_md.contains("compacted"));
+        assert!(ordinary.join("AGENTS.md").exists());
+
+        // Second tick with zero new events exercises reconcile_handoff_files directly.
+        let err2 = compact_tick(&store, &summarizer, &|_| Ok(0), now + 3).unwrap_err();
+        assert!(err2.contains("symlink"), "unexpected error: {err2}");
+        assert_eq!(
+            fs::read_to_string(&external_target).unwrap(),
+            "## 公共原则/偏好规范\n- [p1] EXTERNAL_SECRET_RULE\n"
+        );
+        assert!(!symlinked.join("AGENTS.md").exists());
+
+        fs::remove_dir_all(&symlinked).unwrap();
+        fs::remove_dir_all(&external_dir).unwrap();
+        fs::remove_dir_all(&ordinary).unwrap();
+    }
+
+    /// user commondir symlink and timeout are refused | Given a linked git
+    /// worktree with a valid commondir | When commondir resolves normally,
+    /// times out, or becomes a symlink | Then the ordinary path resolves, a
+    /// timeout fails closed without falling back to gitdir, and a symlink is
+    /// refused without reading external content.
+    #[test]
+    fn user_commondir_symlink_and_timeout_are_refused_while_ordinary_worktree_resolves() {
+        let _fault_guard = CompactorResolutionFaultGuard::new();
+        let base = fs::canonicalize(temp_dir("commondir-bounded")).unwrap();
+        let common = base.join("main.git");
+        let worktree = base.join("wt");
+        let git_dir = common.join("worktrees/wt");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        let commondir_file = git_dir.join("commondir");
+        fs::write(&commondir_file, "../..\n").unwrap();
+
+        assert!(!worktree_probes_protected_path(&worktree));
+        assert_eq!(
+            resolve_git_common_dir(&worktree).unwrap(),
+            Some(common.clone())
+        );
+
+        crate::fs_security::inject_resolution_fault(
+            &commondir_file,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert!(worktree_probes_protected_path(&worktree));
+        assert_eq!(resolve_git_common_dir(&worktree).unwrap(), None);
+        crate::fs_security::clear_resolution_faults();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = base.join("external-common");
+            fs::write(&external, "../..\n").unwrap();
+            fs::remove_file(&commondir_file).unwrap();
+            symlink(&external, &commondir_file).unwrap();
+            assert!(worktree_probes_protected_path(&worktree));
+            let err = resolve_git_common_dir(&worktree).unwrap_err();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// user allowed project root fails closed on timeout | Given an ordinary
+    /// project directory and a HOME directory | When resolving the project root
+    /// times out vs succeeds | Then the timed-out root is rejected and the
+    /// ordinary root remains allowed.
+    #[test]
+    fn user_allowed_project_root_fails_closed_on_timeout_while_allowing_ordinary_roots() {
+        let _fault_guard = CompactorResolutionFaultGuard::new();
+        let base = fs::canonicalize(temp_dir("allowed-root")).unwrap();
+        let home = base.join("home");
+        let proj = home.join("code/proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        assert!(is_allowed_project_root_with_home(&proj, Some(&home)));
+
+        crate::fs_security::inject_resolution_fault(
+            &proj,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert!(!is_allowed_project_root_with_home(&proj, Some(&home)));
+
+        crate::fs_security::inject_resolution_fault(
+            &proj,
+            0,
+            crate::fs_security::ResolvedPath::Denied,
+        );
+        let expected_denied = if cfg!(target_os = "macos") {
+            ProjectRootDecision::Indeterminate
+        } else {
+            ProjectRootDecision::Allowed
+        };
+        assert_eq!(
+            check_allowed_project_root_with_home(&proj, Some(&home)),
+            expected_denied
+        );
+
+        crate::fs_security::clear_resolution_faults();
+        assert!(is_allowed_project_root_with_home(&proj, Some(&home)));
+        fs::remove_dir_all(&base).unwrap();
     }
 }

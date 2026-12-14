@@ -297,40 +297,162 @@ fn string_array(value: Option<&Value>) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectValidation {
+    Validated,
+    Unvalidated,
+    Indeterminate,
+}
+
+fn project_validation_status(project: &projects::ProjectInfo) -> ProjectValidation {
+    if project.vcs == Some("git") && !project.managed {
+        return ProjectValidation::Unvalidated;
+    }
+    match crate::work_compactor::check_allowed_project_root(&project.root) {
+        crate::work_compactor::ProjectRootDecision::Disallowed => {
+            return ProjectValidation::Unvalidated;
+        }
+        crate::work_compactor::ProjectRootDecision::Indeterminate => {
+            return ProjectValidation::Indeterminate;
+        }
+        crate::work_compactor::ProjectRootDecision::Allowed => {}
+    }
+    match crate::fs_security::validate_project_root(project) {
+        crate::fs_security::ProjectRootValidation::Validated(_) => ProjectValidation::Validated,
+        crate::fs_security::ProjectRootValidation::Unvalidated => ProjectValidation::Unvalidated,
+        crate::fs_security::ProjectRootValidation::Indeterminate => {
+            ProjectValidation::Indeterminate
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateWithinRoot {
+    Within,
+    Outside,
+    Indeterminate,
+}
+
+fn candidate_within_root(candidate: &Path, root: &Path) -> CandidateWithinRoot {
+    use crate::fs_security::ResolvedPath;
+
+    let lexical_candidate = crate::fs_security::normalize_lexical(candidate);
+    let lexical_root = crate::fs_security::normalize_lexical(root);
+    if !lexical_candidate.starts_with(&lexical_root) {
+        return CandidateWithinRoot::Outside;
+    }
+    if crate::macos_permissions::runtime_must_not_probe(&lexical_root)
+        || crate::macos_permissions::runtime_must_not_probe(&lexical_candidate)
+    {
+        return CandidateWithinRoot::Within;
+    }
+    let real_root = match crate::fs_security::resolve_bounded(root) {
+        ResolvedPath::Verified(real) => {
+            if crate::macos_permissions::resolved_path_must_not_probe(&real) {
+                return CandidateWithinRoot::Indeterminate;
+            }
+            real
+        }
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => return CandidateWithinRoot::Within,
+        ResolvedPath::NotFound => return CandidateWithinRoot::Within,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            return CandidateWithinRoot::Indeterminate;
+        }
+    };
+    let mut probe = candidate;
+    loop {
+        match crate::fs_security::resolve_bounded(probe) {
+            ResolvedPath::Verified(real_probe) => {
+                if crate::macos_permissions::resolved_path_must_not_probe(&real_probe) {
+                    return CandidateWithinRoot::Indeterminate;
+                }
+                return if real_probe.starts_with(&real_root) {
+                    CandidateWithinRoot::Within
+                } else {
+                    CandidateWithinRoot::Outside
+                };
+            }
+            ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+                return CandidateWithinRoot::Within;
+            }
+            ResolvedPath::Denied | ResolvedPath::TimedOut => {
+                return CandidateWithinRoot::Indeterminate;
+            }
+            ResolvedPath::NotFound => {
+                if crate::fs_security::normalize_lexical(probe) == lexical_root {
+                    return CandidateWithinRoot::Within;
+                }
+                let Some(parent) = probe.parent() else {
+                    return CandidateWithinRoot::Outside;
+                };
+                probe = parent;
+            }
+        }
+    }
+}
+
 fn resolve_scope(arguments: &Value, snapshot: &Value) -> Option<WorkScope> {
     let topology = projects::derive_routing(snapshot);
-    // Tool_call capture scopes to the unified validated-root surface: managed
-    // Git roots plus vcs-less operational roots proven by the live topology
-    // (same surface the tailers tail). Project key = the git root when any,
-    // else the operational folder itself.
-    let validated = crate::fs_security::validated_roots_from(&topology);
     let mut candidates = BTreeSet::new();
     collect_path_candidates(arguments, &mut candidates);
 
-    // Scope guard: $HOME (or an ancestor) and global agent-config folders are
-    // never a relay project, so nothing is journaled or exported for them.
-    let is_validated = |root: &Path| {
-        validated.iter().any(|valid| valid == root)
-            && crate::work_compactor::is_allowed_project_root(root)
-    };
-    let project = candidates
+    // Filter candidates first so unrelated topology roots are never probed,
+    // then boundedly verify only the matching project and candidate path.
+    let mut matched_pairs = candidates
         .iter()
         .flat_map(|candidate| {
-            let candidate = Path::new(candidate);
-            topology.projects.values().filter(|project| {
-                is_validated(&project.root) && candidate.starts_with(&project.root)
+            let candidate_path = Path::new(candidate);
+            let lexical_candidate = crate::fs_security::normalize_lexical(candidate_path);
+            topology.projects.values().filter_map(move |project| {
+                let lexical_root = crate::fs_security::normalize_lexical(&project.root);
+                lexical_candidate.starts_with(&lexical_root).then_some((
+                    lexical_root.components().count(),
+                    candidate_path,
+                    project,
+                ))
             })
         })
-        .max_by_key(|project| project.root.components().count())
-        .or_else(|| {
-            workspace_argument(arguments, snapshot, &topology)
-                .and_then(|workspace| {
-                    projects::projects_for_workspace(&topology, &workspace)
-                        .into_iter()
-                        .find(|project| is_validated(&project.root))
-                })
-                .and_then(|project| topology.projects.get(&project.root))
-        })?;
+        .collect::<Vec<_>>();
+    matched_pairs.sort_by(|(left_depth, _, left), (right_depth, _, right)| {
+        right_depth
+            .cmp(left_depth)
+            .then_with(|| left.root.cmp(&right.root))
+    });
+
+    let mut matched_project = None;
+    for (_, candidate_path, project) in matched_pairs {
+        match project_validation_status(project) {
+            // Unvalidated topology entries (such as $HOME or unmanaged checkouts)
+            // never block parent scopes or explicit workspace fallback.
+            ProjectValidation::Unvalidated => continue,
+            // Never fall through an indeterminate (timed-out/denied) nested root
+            // to a shallower parent or workspace fallback.
+            ProjectValidation::Indeterminate => return None,
+            ProjectValidation::Validated => {
+                match candidate_within_root(candidate_path, &project.root) {
+                    CandidateWithinRoot::Within => {
+                        matched_project = Some(project);
+                        break;
+                    }
+                    CandidateWithinRoot::Outside | CandidateWithinRoot::Indeterminate => {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    let project = matched_project.or_else(|| {
+        workspace_argument(arguments, snapshot, &topology)
+            .and_then(|workspace| {
+                projects::projects_for_workspace(&topology, &workspace)
+                    .into_iter()
+                    .find(|project| {
+                        project_validation_status(project) == ProjectValidation::Validated
+                    })
+            })
+            .and_then(|project| topology.projects.get(&project.root))
+    })?;
 
     let project_ref = project_ref_for(snapshot, &project.root);
     Some(WorkScope {
@@ -1074,5 +1196,242 @@ mod strip_handoff_tests {
         if let Some(event) = event {
             assert!(!event.summary.contains("Handoff context"));
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct CaptureResolutionFaultGuard;
+
+    impl CaptureResolutionFaultGuard {
+        fn new() -> Self {
+            crate::fs_security::clear_resolution_faults();
+            Self
+        }
+    }
+
+    impl Drop for CaptureResolutionFaultGuard {
+        fn drop(&mut self) {
+            crate::fs_security::clear_resolution_faults();
+        }
+    }
+
+    /// user tool call capture rejects escape and timeout while capturing
+    /// ordinary projects | Given an ordinary operational root and an unrelated
+    /// root whose resolution times out | When tool calls target an ordinary
+    /// path, a parent traversal, a symlink escape, or a timed-out candidate |
+    /// Then the ordinary project still captures, unrelated timed-out roots do
+    /// not interfere, and traversal/symlink/timeout candidates return None.
+    #[test]
+    fn user_tool_call_capture_rejects_escape_and_timeout_while_capturing_ordinary_projects() {
+        let _fault_guard = CaptureResolutionFaultGuard::new();
+        let base =
+            std::env::temp_dir().join(format!("herdr-capture-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ordinary = base.join("ordinary");
+        let other_root = base.join("other_root");
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let ordinary = std::fs::canonicalize(&ordinary).unwrap();
+        let other_root = std::fs::canonicalize(&other_root).unwrap();
+
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": ordinary.to_string_lossy()},
+                {"pane_id": "w2:p1", "workspace_id": "w2", "cwd": other_root.to_string_lossy()}
+            ],
+            "agents": []
+        });
+
+        // Unrelated root times out: ordinary project must still capture cleanly.
+        crate::fs_security::inject_resolution_fault(
+            &other_root,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        let ok_child = ordinary.join("notes.md");
+        let captured = event_for_tool_call(
+            "herdr_fs_write",
+            &json!({"path": ok_child.to_string_lossy()}),
+            &snapshot,
+        )
+        .expect("ordinary project capture must succeed despite unrelated root timeout");
+        assert_eq!(captured.worktree, ordinary.to_string_lossy());
+
+        // `..` traversal outside the ordinary root is rejected lexically.
+        let dotdot = ordinary.join("../outside/secret.txt");
+        assert!(
+            event_for_tool_call(
+                "herdr_fs_write",
+                &json!({"path": dotdot.to_string_lossy()}),
+                &snapshot,
+            )
+            .is_none()
+        );
+
+        // Symlink escape (both direct target and non-existent child) is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = std::fs::canonicalize(base.join("outside")).unwrap();
+            let escape_dir = ordinary.join("escape");
+            symlink(&outside, &escape_dir).unwrap();
+            assert!(
+                event_for_tool_call(
+                    "herdr_fs_write",
+                    &json!({"path": escape_dir.to_string_lossy()}),
+                    &snapshot,
+                )
+                .is_none()
+            );
+            assert!(
+                event_for_tool_call(
+                    "herdr_fs_write",
+                    &json!({"path": escape_dir.join("new.txt").to_string_lossy()}),
+                    &snapshot,
+                )
+                .is_none()
+            );
+        }
+
+        // Resolution timeout on the candidate itself fails closed without workspace fallback.
+        let timed_child = ordinary.join("gated.txt");
+        crate::fs_security::inject_resolution_fault(
+            &timed_child,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert!(
+            event_for_tool_call(
+                "herdr_fs_write",
+                &json!({"workspace": "w1", "path": timed_child.to_string_lossy()}),
+                &snapshot,
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// user unvalidated topology project does not block workspace fallback |
+    /// Given a validated workspace project and an unvalidated $HOME pane in
+    /// the live topology | When a tool call targets a path under $HOME outside
+    /// validated roots with the validated workspace | Then capture falls back
+    /// to that workspace instead of dropping the event.
+    #[test]
+    fn user_unvalidated_topology_project_does_not_block_workspace_fallback() {
+        let _env_guard = crate::test_env::lock();
+        let base = std::env::temp_dir().join(format!(
+            "herdr-capture-unvalidated-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let proj = fake_home.join("proj");
+        let outside = fake_home.join("outside");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let fake_home = std::fs::canonicalize(&fake_home).unwrap();
+        let proj = std::fs::canonicalize(&proj).unwrap();
+        let outside = std::fs::canonicalize(&outside).unwrap();
+
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => unsafe { std::env::set_var("HOME", prev) },
+                    None => unsafe { std::env::remove_var("HOME") },
+                }
+            }
+        }
+        let _home_restore = RestoreHome(std::env::var_os("HOME"));
+        unsafe {
+            std::env::set_var("HOME", &fake_home);
+        }
+
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": proj.to_string_lossy()},
+                {"pane_id": "w2:p1", "workspace_id": "w2", "cwd": fake_home.to_string_lossy()}
+            ],
+            "agents": []
+        });
+
+        let captured = event_for_tool_call(
+            "herdr_fs_write",
+            &json!({"workspace": "w1", "path": outside.join("note.txt").to_string_lossy()}),
+            &snapshot,
+        )
+        .expect("unvalidated $HOME project must not block explicit workspace fallback");
+        assert_eq!(captured.worktree, proj.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// user nested root timeout does not fall through to parent or workspace |
+    /// Given nested operational roots A ⊃ B | When resolving root B itself
+    /// times out | Then paths under B fail closed (even when A's workspace is
+    /// passed) while paths directly under A continue capturing.
+    #[test]
+    fn user_nested_root_timeout_does_not_fall_through_to_parent_or_workspace() {
+        let _fault_guard = CaptureResolutionFaultGuard::new();
+        let base = std::env::temp_dir().join(format!(
+            "herdr-capture-nested-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let parent = std::fs::canonicalize(&parent).unwrap();
+        let child = std::fs::canonicalize(&child).unwrap();
+
+        let snapshot = json!({
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": parent.to_string_lossy()},
+                {"pane_id": "w2:p1", "workspace_id": "w2", "cwd": child.to_string_lossy()}
+            ],
+            "agents": []
+        });
+
+        crate::fs_security::inject_resolution_fault(
+            &child,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+
+        let child_file = child.join("file.txt");
+        assert!(
+            event_for_tool_call(
+                "herdr_fs_write",
+                &json!({"path": child_file.to_string_lossy()}),
+                &snapshot,
+            )
+            .is_none()
+        );
+        assert!(
+            event_for_tool_call(
+                "herdr_fs_write",
+                &json!({"workspace": "w1", "path": child_file.to_string_lossy()}),
+                &snapshot,
+            )
+            .is_none()
+        );
+
+        let parent_file = parent.join("other.txt");
+        let captured = event_for_tool_call(
+            "herdr_fs_write",
+            &json!({"path": parent_file.to_string_lossy()}),
+            &snapshot,
+        )
+        .expect("parent root outside timed-out child must still capture");
+        assert_eq!(captured.worktree, parent.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -274,17 +274,41 @@ pub(crate) enum RootKind {
     Operational,
 }
 
-fn root_kind_of(project: &projects::ProjectInfo) -> Option<(PathBuf, RootKind)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectRootValidation {
+    Validated(RootKind),
+    Unvalidated,
+    Indeterminate,
+}
+
+pub(crate) fn validate_project_root(project: &projects::ProjectInfo) -> ProjectRootValidation {
     let home = home_dir();
     match project.vcs {
-        Some("git") => project
-            .managed
-            .then_some((project.root.clone(), RootKind::Git)),
-        None if operational_root_eligible(project, home.as_deref()) => {
-            Some((project.root.clone(), RootKind::Operational))
+        Some("git") => {
+            if project.managed {
+                ProjectRootValidation::Validated(RootKind::Git)
+            } else {
+                ProjectRootValidation::Unvalidated
+            }
         }
-        _ => None,
+        None => operational_root_status(project, home.as_deref()),
+        _ => ProjectRootValidation::Unvalidated,
     }
+}
+
+fn root_kind_of(project: &projects::ProjectInfo) -> Option<(PathBuf, RootKind)> {
+    match validate_project_root(project) {
+        ProjectRootValidation::Validated(kind) => Some((project.root.clone(), kind)),
+        ProjectRootValidation::Unvalidated | ProjectRootValidation::Indeterminate => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path>) -> bool {
+    matches!(
+        operational_root_status(project, home),
+        ProjectRootValidation::Validated(RootKind::Operational)
+    )
 }
 
 /// An Operational root must be a vcs-less canonical existing directory that
@@ -293,39 +317,58 @@ fn root_kind_of(project: &projects::ProjectInfo) -> Option<(PathBuf, RootKind)> 
 /// Rejected: HOME itself or any ancestor of HOME, any unproven sibling, a
 /// secret-like path, and a symlink escape (the canonical real path must still
 /// be a directory that is not HOME or an ancestor of HOME).
-fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path>) -> bool {
+fn operational_root_status(
+    project: &projects::ProjectInfo,
+    home: Option<&Path>,
+) -> ProjectRootValidation {
     if project.vcs.is_some() || project.cwds.is_empty() {
-        return false;
+        return ProjectRootValidation::Unvalidated;
     }
     let Some(home) = home else {
         // Without a known HOME the ancestry guard cannot be evaluated, so a
         // vcs-less root fails closed instead of guessing.
-        return false;
+        return ProjectRootValidation::Unvalidated;
     };
     let guard = HomeGuard::new(home);
     let root = &project.root;
     if !root.is_absolute() || guard.rejects_lexically(root) || denied_secret_path(root) {
-        return false;
+        return ProjectRootValidation::Unvalidated;
     }
     // The identity layer keeps working whenever paths resolve. When it cannot
     // (the delegated case: a protected parent the rotating runtime may not
     // traverse), the broker's own verification is the proof — exactly as
     // before — while every non-delegated root still fails closed.
-    match guard.identity_rejects(root) {
-        Some(true) => return false,
-        Some(false) => {}
-        None if !tcc_delegated_root(home, root) => return false,
-        None => {}
+    match guard.identity_check(root) {
+        HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
+        HomeGuardCheck::Allowed => {}
+        HomeGuardCheck::Indeterminate if !tcc_delegated_root(home, root) => {
+            return if cfg!(target_os = "macos") {
+                ProjectRootValidation::Indeterminate
+            } else {
+                ProjectRootValidation::Unvalidated
+            };
+        }
+        HomeGuardCheck::Indeterminate => {}
     }
     // "canonical existing directory": the live cwd must resolve to a real
     // directory, and that real directory must itself survive the HOME-ancestry
     // and secret-path guards, so a symlinked cwd cannot escape them.
     let root_real = match resolve_bounded(root) {
         ResolvedPath::Verified(real) => {
-            if !real.is_dir() || guard.rejects(&real) || denied_secret_path(&real) {
-                return false;
+            if !real.is_dir() || guard.rejects_lexically(&real) || denied_secret_path(&real) {
+                return ProjectRootValidation::Unvalidated;
             }
-            Some(real)
+            match guard.identity_check(&real) {
+                HomeGuardCheck::Allowed => Some(real),
+                HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
+                HomeGuardCheck::Indeterminate => {
+                    return if cfg!(target_os = "macos") {
+                        ProjectRootValidation::Indeterminate
+                    } else {
+                        ProjectRootValidation::Unvalidated
+                    };
+                }
+            }
         }
         // The rotating runtime is deliberately not the macOS TCC client, so
         // Documents/Desktop/Downloads existence, symlink resolution, and real
@@ -335,23 +378,33 @@ fn operational_root_eligible(project: &projects::ProjectInfo, home: Option<&Path
         // delegation proof is kept for every unresolvable state, so it survives
         // a timeout; every other unresolvable path is refused.
         _ if tcc_delegated_root(home, root) => None,
-        ResolvedPath::NotFound | ResolvedPath::Denied | ResolvedPath::TimedOut => return false,
+        ResolvedPath::Denied if !cfg!(target_os = "macos") => {
+            return ProjectRootValidation::Unvalidated;
+        }
+        ResolvedPath::NotFound => return ProjectRootValidation::Unvalidated,
+        ResolvedPath::Denied | ResolvedPath::TimedOut => {
+            return ProjectRootValidation::Indeterminate;
+        }
     };
     // Exactly proven by live cwd: every cwd attached to this project resolves
     // to this root's real directory (or, when the real path is delegated to
     // TCC, must be this exact cwd). A sibling outside the group therefore
     // cannot borrow this root's authority.
-    project
-        .cwds
-        .iter()
-        .all(|cwd| match (&root_real, resolve_bounded(cwd)) {
-            (Some(root_real), ResolvedPath::Verified(cwd_real)) => &cwd_real == root_real,
+    for cwd in &project.cwds {
+        match (&root_real, resolve_bounded(cwd)) {
+            (Some(root_real), ResolvedPath::Verified(cwd_real)) if &cwd_real != root_real => {
+                return ProjectRootValidation::Unvalidated;
+            }
+            (Some(_), ResolvedPath::Verified(_)) => {}
             // An unresolved cwd cannot borrow a verified root's authority just by
             // spelling the same path. A proven absence or denial keeps the
             // pre-existing exact-spelling comparison.
-            (Some(_), ResolvedPath::TimedOut) => false,
-            _ => cwd == root,
-        })
+            (Some(_), ResolvedPath::TimedOut) => return ProjectRootValidation::Indeterminate,
+            _ if cwd != root => return ProjectRootValidation::Unvalidated,
+            _ => {}
+        }
+    }
+    ProjectRootValidation::Validated(RootKind::Operational)
 }
 
 /// macOS Documents/Desktop/Downloads roots are executed/read through the TCC
@@ -524,9 +577,11 @@ impl HomeGuard {
         }
     }
 
+    #[cfg(test)]
     fn rejects(&self, candidate: &Path) -> bool {
         // Fail closed: an unknowable identity may be an alias of HOME.
-        self.rejects_lexically(candidate) || self.identity_rejects(candidate).unwrap_or(true)
+        self.rejects_lexically(candidate)
+            || !matches!(self.identity_check(candidate), HomeGuardCheck::Allowed)
     }
 
     /// Layer 1: HOME itself, its ancestors, and firmlink spellings.
@@ -542,17 +597,28 @@ impl HomeGuard {
         })
     }
 
-    /// Layer 2: stable identity. `None` means the identity is unknowable, which
-    /// is not the same answer as "a different directory".
-    fn identity_rejects(&self, candidate: &Path) -> Option<bool> {
+    /// Layer 2: stable identity. `Indeterminate` means the identity is
+    /// unknowable, which is not the same answer as "a different directory".
+    fn identity_check(&self, candidate: &Path) -> HomeGuardCheck {
         match bounded_identity(candidate) {
             BoundedIdentity::Verified(identity) => {
-                Some(self.identities.contains(&identity) || self.incomplete_identity)
+                if self.identities.contains(&identity) || self.incomplete_identity {
+                    HomeGuardCheck::Rejected
+                } else {
+                    HomeGuardCheck::Allowed
+                }
             }
-            BoundedIdentity::Unknown => None,
-            BoundedIdentity::Absent => Some(false),
+            BoundedIdentity::Unknown => HomeGuardCheck::Indeterminate,
+            BoundedIdentity::Absent => HomeGuardCheck::Allowed,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeGuardCheck {
+    Allowed,
+    Rejected,
+    Indeterminate,
 }
 
 /// macOS firmlink alias for the Data volume. `/System/Volumes/Data/<rest>` is
@@ -1112,7 +1178,7 @@ fn resolve_input(input: &str) -> Result<PathBuf, Value> {
     Ok(normalize_lexical(&resolved))
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut output = PathBuf::new();
     for component in path.components() {
         match component {
@@ -2024,6 +2090,11 @@ mod tests {
             assert!(
                 !operational_root_eligible(&project, Some(&home)),
                 "an incomplete HOME identity set must fail closed"
+            );
+            assert_eq!(
+                operational_root_status(&project, Some(&home)),
+                ProjectRootValidation::Unvalidated,
+                "incomplete HOME identity set with a verified candidate maps to Rejected/Unvalidated, not Indeterminate"
             );
         });
         fs::remove_dir_all(parent).unwrap();
