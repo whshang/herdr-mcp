@@ -175,7 +175,7 @@ pub(crate) fn with_probe_deadline<T>(deadline: std::time::Instant, check: impl F
 
 #[cfg(any(target_os = "macos", test))]
 const PROTECTED_FOLDERS: [&str; 3] = ["Documents", "Desktop", "Downloads"];
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const ORDINARY_EXCLUDED_HOME_FOLDERS: [&str; 5] =
     ["Documents", "Desktop", "Downloads", "Library", ".Trash"];
 #[cfg(any(target_os = "macos", test))]
@@ -245,11 +245,11 @@ fn path_has_any_component(path: &Path, names: &[&str]) -> bool {
 /// Pure lexical check before any syscall on `path` for the ordinary fast-path.
 ///
 /// Anything that could sit under current-user protected folders, iCloud /
-/// `~/Library/*`, `~/.Trash`, another user's home under `/Users/<other>`, or
-/// `/Volumes` / `/Network` (in either primary or Data-firmlink spelling) is
-/// excluded here so it routes through the bounded single slot instead of a
-/// synchronous `open(O_NOFOLLOW_ANY)`.
-#[cfg(any(target_os = "macos", test))]
+/// `~/Library/*`, `~/.Trash`, inside another user's home under
+/// `/Users/<other>/<child>`, or `/Volumes` / `/Network` (in either primary or
+/// Data-firmlink spelling) is excluded here so it routes through the bounded
+/// single slot instead of a synchronous `open(O_NOFOLLOW_ANY)`.
+#[cfg(target_os = "macos")]
 fn is_potentially_tcc_path_lexical(path: &Path, home: &Path) -> bool {
     if !path.is_absolute()
         || !home.is_absolute()
@@ -283,7 +283,9 @@ fn is_potentially_tcc_path_lexical(path: &Path, home: &Path) -> bool {
     ) && matches!(
         primary_components.next(),
         Some(std::path::Component::Normal(part)) if os_eq_macos(part, "Users")
-    ) && !starts_with_protected(&primary_path, &primary_home)
+    ) && primary_components.next().is_some()
+        && primary_components.next().is_some()
+        && !starts_with_protected(&primary_path, &primary_home)
     {
         return true;
     }
@@ -325,9 +327,21 @@ fn ordinary_real_path(path: &Path) -> Option<BoundedRealPath> {
 }
 
 #[cfg(target_os = "macos")]
+fn fd_getpath(fd: std::os::fd::RawFd) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut bytes = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: caller owns `fd` and F_GETPATH writes at most PATH_MAX bytes.
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, bytes.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    let end = bytes.iter().position(|byte| *byte == 0)?;
+    Some(Path::new(std::ffi::OsStr::from_bytes(&bytes[..end])).to_owned())
+}
+
+#[cfg(target_os = "macos")]
 fn no_follow_path(path: &Path) -> Option<BoundedRealPath> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
     // Darwin checks every component in one lookup. A separate lstat walk
@@ -342,14 +356,226 @@ fn no_follow_path(path: &Path) -> Option<BoundedRealPath> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Some(BoundedRealPath::NotFound),
         Err(_) => return None,
     };
-    let mut bytes = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: file owns the descriptor and F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, bytes.as_mut_ptr()) } == -1 {
+    let resolved = fd_getpath(file.as_raw_fd())?;
+    (resolved == path).then_some(BoundedRealPath::Resolved(resolved))
+}
+
+#[cfg(target_os = "macos")]
+fn open_ordinary_root_fd() -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_EVTONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd` is a newly opened descriptor owned exclusively here.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_ordinary_dir_nofollow(path: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW_ANY
+                | libc::O_EVTONLY
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd` is a newly opened descriptor owned exclusively here.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_ordinary_ancestor_candidate(path: &Path, home: &Path) -> bool {
+    !is_potentially_tcc_path_lexical(path, home)
+        && !path_has_any_component(path, &ORDINARY_EXCLUDED_HOME_FOLDERS)
+}
+
+/// Resolve an ordinary path that may traverse symlinks (such as a symlinked
+/// `HOME` or `/tmp` -> `/private/tmp`) component-by-component with `openat` +
+/// `O_NOFOLLOW`, checking every intermediate and symlink-target step against
+/// `is_potentially_tcc_path_lexical` and `ORDINARY_EXCLUDED_HOME_FOLDERS`
+/// before touching it. Any potentially protected, excluded, looping, or
+/// ambiguous step bails out (`None`) to `PROTECTED_PROBE_SLOT`.
+#[cfg(target_os = "macos")]
+fn ordinary_symlink_real_path_for_home(path: &Path, home: &Path) -> Option<BoundedRealPath> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    enum Step {
+        Parent,
+        Normal(OsString),
+    }
+
+    if !is_ordinary_ancestor_candidate(path, home) {
         return None;
     }
-    let end = bytes.iter().position(|byte| *byte == 0)?;
-    let resolved = Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]));
-    (resolved == path).then(|| BoundedRealPath::Resolved(resolved.to_owned()))
+
+    let mut pending = VecDeque::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => pending.push_back(Step::Normal(part.to_os_string())),
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    let mut current_fd = open_ordinary_root_fd()?;
+    let mut current_path = PathBuf::from("/");
+    let mut symlinks_followed = 0usize;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            Step::Parent => {
+                current_path.pop();
+                if current_path.as_os_str().is_empty() {
+                    current_path = PathBuf::from("/");
+                }
+                if !is_ordinary_ancestor_candidate(&current_path, home) {
+                    return None;
+                }
+                current_fd = open_ordinary_dir_nofollow(&current_path)?;
+            }
+            Step::Normal(part) => {
+                let next_path = current_path.join(&part);
+                if !is_ordinary_ancestor_candidate(&next_path, home) {
+                    return None;
+                }
+                let c_name = std::ffi::CString::new(part.as_bytes()).ok()?;
+                let fd = unsafe {
+                    libc::openat(
+                        current_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_EVTONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    // SAFETY: `fd` is a newly opened descriptor owned exclusively here.
+                    current_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+                    current_path = next_path;
+                    continue;
+                }
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::ENOENT) {
+                    return Some(BoundedRealPath::NotFound);
+                }
+                if errno != Some(libc::ELOOP) {
+                    return None;
+                }
+                symlinks_followed += 1;
+                if symlinks_followed > MAX_SYMLINK_HOPS {
+                    return None;
+                }
+                let mut target_buf = [0u8; libc::PATH_MAX as usize];
+                let len = unsafe {
+                    libc::readlinkat(
+                        current_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        target_buf.as_mut_ptr().cast::<libc::c_char>(),
+                        target_buf.len(),
+                    )
+                };
+                if len <= 0 || (len as usize) >= target_buf.len() {
+                    return None;
+                }
+                let target = Path::new(std::ffi::OsStr::from_bytes(&target_buf[..len as usize]));
+                if path_has_any_component(target, &ORDINARY_EXCLUDED_HOME_FOLDERS) {
+                    return None;
+                }
+                if target.is_absolute() {
+                    if !target.components().any(|part| part == Component::ParentDir)
+                        && is_potentially_tcc_path_lexical(target, home)
+                    {
+                        return None;
+                    }
+                    current_fd = open_ordinary_root_fd()?;
+                    current_path = PathBuf::from("/");
+                }
+                let mut target_steps = Vec::new();
+                for part in target.components() {
+                    match part {
+                        Component::RootDir | Component::CurDir => {}
+                        Component::ParentDir => target_steps.push(Step::Parent),
+                        Component::Normal(name) => {
+                            target_steps.push(Step::Normal(name.to_os_string()))
+                        }
+                        Component::Prefix(_) => return None,
+                    }
+                }
+                for step in target_steps.into_iter().rev() {
+                    pending.push_front(step);
+                }
+            }
+        }
+    }
+
+    let resolved = fd_getpath(current_fd.as_raw_fd())?;
+    is_ordinary_ancestor_candidate(&resolved, home).then_some(BoundedRealPath::Resolved(resolved))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bounded_probe_budget() -> Option<Duration> {
+    let budget = PROBE_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or(PROTECTED_REALPATH_BUDGET)
+        .min(PROTECTED_REALPATH_BUDGET);
+    (!budget.is_zero()).then_some(budget)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bounded_real_path_via_slot(path: &Path, budget: Duration) -> BoundedRealPath {
+    let probe_path = path.to_path_buf();
+    match run_exclusive_probe_bounded(&PROTECTED_PROBE_SLOT, budget, move || {
+        std::fs::canonicalize(&probe_path)
+    }) {
+        Some(Ok(resolved)) => BoundedRealPath::Resolved(resolved),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            BoundedRealPath::NotFound
+        }
+        Some(Err(_)) => BoundedRealPath::Failed,
+        None => BoundedRealPath::TimedOut,
+    }
+}
+
+/// Resolve a `HOME` ancestor path using the ordinary symlink-safe resolver when
+/// neither the path nor any symlink target enters a potentially TCC-protected
+/// folder, falling back to the single consent-gated probe slot otherwise.
+#[cfg(target_os = "macos")]
+pub(crate) fn bounded_real_path_for_home_ancestor(path: &Path, home: &Path) -> BoundedRealPath {
+    #[cfg(test)]
+    REAL_PATH_PROBES.with(|count| count.set(count.get() + 1));
+    let Some(budget) = bounded_probe_budget() else {
+        return BoundedRealPath::TimedOut;
+    };
+    if let Some(result) = ordinary_real_path_for_home(path, home) {
+        return result;
+    }
+    if let Some(result) = ordinary_symlink_real_path_for_home(path, home) {
+        return result;
+    }
+    bounded_real_path_via_slot(path, budget)
 }
 
 /// Resolve a real path without letting a pending macOS consent prompt park the
@@ -366,28 +592,14 @@ fn no_follow_path(path: &Path) -> Option<BoundedRealPath> {
 pub(crate) fn bounded_real_path(path: &Path) -> BoundedRealPath {
     #[cfg(test)]
     REAL_PATH_PROBES.with(|count| count.set(count.get() + 1));
-    let budget = PROBE_DEADLINE
-        .try_with(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
-        .unwrap_or(PROTECTED_REALPATH_BUDGET)
-        .min(PROTECTED_REALPATH_BUDGET);
-    if budget.is_zero() {
+    let Some(budget) = bounded_probe_budget() else {
         return BoundedRealPath::TimedOut;
-    }
+    };
     #[cfg(target_os = "macos")]
     if let Some(result) = ordinary_real_path(path) {
         return result;
     }
-    let probe_path = path.to_path_buf();
-    match run_exclusive_probe_bounded(&PROTECTED_PROBE_SLOT, budget, move || {
-        std::fs::canonicalize(&probe_path)
-    }) {
-        Some(Ok(resolved)) => BoundedRealPath::Resolved(resolved),
-        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            BoundedRealPath::NotFound
-        }
-        Some(Err(_)) => BoundedRealPath::Failed,
-        None => BoundedRealPath::TimedOut,
-    }
+    bounded_real_path_via_slot(path, budget)
 }
 
 /// Wall-clock budget for one consent-gated real-path resolution. A granted
@@ -2876,6 +3088,30 @@ mod tests {
         assert!(ordinary_real_path_for_home(&docs, &firmlink_home).is_none());
         assert!(ordinary_real_path_for_home(&firmlink_icloud, &home).is_none());
 
+        // `/Users` itself and direct non-home children like `/Users/.git` stay on the
+        // ordinary fast path, while paths inside another user's home remain excluded.
+        assert!(!is_potentially_tcc_path_lexical(Path::new("/Users"), &home));
+        assert!(!is_potentially_tcc_path_lexical(
+            Path::new("/Users/.git"),
+            &home
+        ));
+        assert!(!is_potentially_tcc_path_lexical(
+            Path::new("/System/Volumes/Data/Users"),
+            &home
+        ));
+        assert!(is_potentially_tcc_path_lexical(
+            Path::new("/Users/other/code/proj"),
+            &home
+        ));
+        assert!(is_potentially_tcc_path_lexical(
+            Path::new("/Users/other/Documents/proj"),
+            &home
+        ));
+        assert!(is_potentially_tcc_path_lexical(
+            Path::new("/System/Volumes/Data/Users/other/code/proj"),
+            &home
+        ));
+
         // Genuine ordinary paths still resolve synchronously via O_NOFOLLOW_ANY.
         assert_eq!(
             ordinary_real_path_for_home(&ordinary, &home),
@@ -2934,6 +3170,62 @@ mod tests {
         assert_eq!(
             check_resolved_user_path_for_home(&ordinary_with_docs, &home_link, None),
             ProtectedPathCheck::TimedOut
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// user resolves symlinked ordinary HOME without touching the parked slot |
+    /// Given a parked protected probe slot and a symlinked HOME | When
+    /// `bounded_real_path_for_home_ancestor` resolves an ordinary relative symlink, a
+    /// symlink pointing into `Documents`, and a symlink loop | Then the ordinary symlink
+    /// resolves to its real target while protected/looping targets bail out to `TimedOut`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_home_ancestor_symlink_resolver_isolates_ordinary_and_bails_out_on_protected() {
+        use std::os::unix::fs::symlink;
+
+        const CHILD: &str = "HERDR_TEST_HOME_ANCESTOR_SYMLINK";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let _guard = crate::test_env::lock();
+        let base = temp_dir("home-ancestor-symlink").canonicalize().unwrap();
+        let sub = base.join("sub");
+        let home_real = sub.join("home-real");
+        let nested = base.join("nested");
+        let home_link = nested.join("home-link");
+        let docs_dir = base.join("Documents");
+        let docs_link = base.join("docs-link");
+        let loop_a = base.join("loop-a");
+        let loop_b = base.join("loop-b");
+        fs::create_dir_all(&home_real).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+        symlink(Path::new("../sub/home-real"), &home_link).unwrap();
+        symlink(&docs_dir, &docs_link).unwrap();
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+
+        let _release = park_path_probe();
+        assert_eq!(
+            bounded_real_path_for_home_ancestor(&home_link, &home_link),
+            BoundedRealPath::Resolved(home_real)
+        );
+        assert_eq!(
+            bounded_real_path_for_home_ancestor(&docs_link, &docs_link),
+            BoundedRealPath::TimedOut
+        );
+        assert_eq!(
+            bounded_real_path_for_home_ancestor(&loop_a, &loop_a),
+            BoundedRealPath::TimedOut
         );
 
         let _ = fs::remove_dir_all(&base);

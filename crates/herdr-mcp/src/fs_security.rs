@@ -33,6 +33,27 @@ pub(crate) enum ResolvedPath {
     TimedOut,
 }
 
+#[cfg(target_os = "macos")]
+fn map_bounded_real_path(outcome: crate::macos_permissions::BoundedRealPath) -> ResolvedPath {
+    match outcome {
+        crate::macos_permissions::BoundedRealPath::Resolved(real) => ResolvedPath::Verified(real),
+        crate::macos_permissions::BoundedRealPath::NotFound => ResolvedPath::NotFound,
+        crate::macos_permissions::BoundedRealPath::Failed => ResolvedPath::Denied,
+        crate::macos_permissions::BoundedRealPath::TimedOut => ResolvedPath::TimedOut,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn canonicalize_resolved(path: &Path) -> ResolvedPath {
+    // No other target gates path resolution behind a consent prompt, so an
+    // ordinary canonicalize already carries the same four states.
+    match std::fs::canonicalize(path) {
+        Ok(real) => ResolvedPath::Verified(real),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ResolvedPath::NotFound,
+        Err(_) => ResolvedPath::Denied,
+    }
+}
+
 /// Resolve `path` to its real directory through the single consent-gated probe
 /// slot.
 ///
@@ -46,24 +67,30 @@ pub(crate) fn resolve_bounded(path: &Path) -> ResolvedPath {
     }
     #[cfg(target_os = "macos")]
     {
-        match crate::macos_permissions::bounded_real_path(path) {
-            crate::macos_permissions::BoundedRealPath::Resolved(real) => {
-                ResolvedPath::Verified(real)
-            }
-            crate::macos_permissions::BoundedRealPath::NotFound => ResolvedPath::NotFound,
-            crate::macos_permissions::BoundedRealPath::Failed => ResolvedPath::Denied,
-            crate::macos_permissions::BoundedRealPath::TimedOut => ResolvedPath::TimedOut,
-        }
+        map_bounded_real_path(crate::macos_permissions::bounded_real_path(path))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // No other target gates path resolution behind a consent prompt, so an
-        // ordinary canonicalize already carries the same four states.
-        match std::fs::canonicalize(path) {
-            Ok(real) => ResolvedPath::Verified(real),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ResolvedPath::NotFound,
-            Err(_) => ResolvedPath::Denied,
-        }
+        canonicalize_resolved(path)
+    }
+}
+
+#[cfg(unix)]
+fn resolve_home_ancestor_bounded(path: &Path, home: &Path) -> ResolvedPath {
+    #[cfg(test)]
+    if let Some(state) = injected_resolution(path) {
+        return state;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        map_bounded_real_path(
+            crate::macos_permissions::bounded_real_path_for_home_ancestor(path, home),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = home;
+        canonicalize_resolved(path)
     }
 }
 
@@ -376,15 +403,28 @@ fn path_identity(path: &Path) -> Option<FileIdentity> {
 
 /// Identity of `path`, following symlinks, resolved without parking the caller.
 #[cfg(unix)]
-fn bounded_identity(path: &Path) -> BoundedIdentity {
-    match resolve_bounded(path) {
-        ResolvedPath::Verified(real) => std::fs::metadata(&real)
-            .ok()
-            .and_then(|metadata| file_identity(&metadata))
-            .map_or(BoundedIdentity::Unknown, BoundedIdentity::Verified),
-        ResolvedPath::NotFound => BoundedIdentity::Absent,
-        ResolvedPath::Denied | ResolvedPath::TimedOut => BoundedIdentity::Unknown,
+fn identity_from_resolved(resolved: ResolvedPath) -> (BoundedIdentity, Option<PathBuf>) {
+    match resolved {
+        ResolvedPath::Verified(real) => {
+            let identity = std::fs::metadata(&real)
+                .ok()
+                .and_then(|metadata| file_identity(&metadata))
+                .map_or(BoundedIdentity::Unknown, BoundedIdentity::Verified);
+            (identity, Some(real))
+        }
+        ResolvedPath::NotFound => (BoundedIdentity::Absent, None),
+        ResolvedPath::Denied | ResolvedPath::TimedOut => (BoundedIdentity::Unknown, None),
     }
+}
+
+#[cfg(unix)]
+fn bounded_identity(path: &Path) -> BoundedIdentity {
+    identity_from_resolved(resolve_bounded(path)).0
+}
+
+#[cfg(unix)]
+fn bounded_home_ancestor_identity(path: &Path, home: &Path) -> (BoundedIdentity, Option<PathBuf>) {
+    identity_from_resolved(resolve_home_ancestor_bounded(path, home))
 }
 
 #[cfg(not(unix))]
@@ -392,6 +432,12 @@ fn bounded_identity(_path: &Path) -> BoundedIdentity {
     // No portable device+inode pair here; the lexical and canonical-path layers
     // decide exactly as before.
     BoundedIdentity::Absent
+}
+
+#[cfg(not(unix))]
+fn bounded_home_ancestor_identity(path: &Path, home: &Path) -> (BoundedIdentity, Option<PathBuf>) {
+    let _ = (path, home);
+    (BoundedIdentity::Absent, None)
 }
 
 #[cfg(unix)]
@@ -436,13 +482,39 @@ impl HomeGuard {
         }
         let mut identities = std::collections::BTreeSet::new();
         let mut incomplete_identity = false;
+        let mut resolved_home = None;
         for ancestor in home.ancestors() {
-            match bounded_identity(ancestor) {
+            let (identity, real) = bounded_home_ancestor_identity(ancestor, home);
+            if ancestor == home
+                && let Some(real) = real
+                && real != home
+            {
+                resolved_home = Some(real);
+            }
+            match identity {
                 BoundedIdentity::Verified(identity) => {
                     identities.insert(identity);
                 }
                 BoundedIdentity::Absent => {}
                 BoundedIdentity::Unknown => incomplete_identity = true,
+            }
+        }
+        if let Some(real_home) = resolved_home {
+            spellings.push(real_home.clone());
+            if let Some(primary) = firmlink_primary_spelling(&real_home) {
+                spellings.push(primary);
+            }
+            for ancestor in real_home.ancestors().skip(1) {
+                if home.ancestors().any(|seen| seen == ancestor) {
+                    continue;
+                }
+                match bounded_home_ancestor_identity(ancestor, &real_home).0 {
+                    BoundedIdentity::Verified(identity) => {
+                        identities.insert(identity);
+                    }
+                    BoundedIdentity::Absent => {}
+                    BoundedIdentity::Unknown => incomplete_identity = true,
+                }
             }
         }
         Self {
@@ -2036,6 +2108,64 @@ mod tests {
             "a write must reuse the verified root kind, not re-probe the root"
         );
         clear_resolution_faults();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    /// user keeps operational roots working with symlinked HOME while protected probe is parked |
+    /// Given a parked protected probe slot and HOME symlinked to `sub/home-real` |
+    /// When `operational_root_eligible` evaluates an ordinary project, `home-real`, `sub`, and a
+    /// HOME symlink pointing to `Documents` | Then the ordinary project is accepted while
+    /// canonical HOME, its ancestor, and a Documents-aliased HOME are rejected.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_operational_root_handles_symlinked_home_while_protected_probe_is_parked() {
+        use std::os::unix::fs::symlink;
+
+        const CHILD: &str = "HERDR_TEST_OP_ROOT_SYMLINK_HOME_PARKED";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let _guard = crate::test_env::lock();
+        let parent = plain_parent("op-root-symlink-home", &[])
+            .canonicalize()
+            .unwrap();
+        let sub_dir = parent.join("sub");
+        let home_real = sub_dir.join("home-real");
+        let ordinary_proj = parent.join("ordinary-proj");
+        let docs_dir = parent.join("Documents");
+        let home_link = parent.join("home-link");
+        let docs_home_link = parent.join("docs-home-link");
+        fs::create_dir_all(&home_real).unwrap();
+        fs::create_dir_all(&ordinary_proj).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+        symlink(&home_real, &home_link).unwrap();
+        symlink(&docs_dir, &docs_home_link).unwrap();
+
+        let _release = crate::macos_permissions::park_path_probe();
+        assert!(operational_root_eligible(
+            &vcs_less_project(&ordinary_proj),
+            Some(&home_link)
+        ));
+        assert!(!operational_root_eligible(
+            &vcs_less_project(&home_real),
+            Some(&home_link)
+        ));
+        assert!(!operational_root_eligible(
+            &vcs_less_project(&sub_dir),
+            Some(&home_link)
+        ));
+        assert!(!operational_root_eligible(
+            &vcs_less_project(&ordinary_proj),
+            Some(&docs_home_link)
+        ));
+
         fs::remove_dir_all(parent).unwrap();
     }
 }
