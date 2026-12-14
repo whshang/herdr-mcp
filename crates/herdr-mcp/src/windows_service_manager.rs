@@ -432,6 +432,21 @@ pub fn doctor_status() -> Result<Value, String> {
     }))
 }
 
+/// Read-only legacy-CLI diagnosis for `doctor` only. Kept out of
+/// `doctor_status()` because that function has a dozen callers and would
+/// re-scan PATH and re-hash the runtime binary on every one; named instances
+/// skip it exactly as `install` does.
+pub fn user_cli_diagnosis() -> Option<crate::user_cli::UserCliDiagnosis> {
+    let paths = WindowsPaths::discover().ok()?;
+    if paths.instance_name.is_some() {
+        return None;
+    }
+    Some(crate::user_cli::diagnose_windows_user_cli(
+        &paths.home,
+        &paths.current_binary,
+    ))
+}
+
 pub fn doctor_runtime_token() -> Result<Option<String>, String> {
     match runtime_token() {
         Ok(token) => Ok(Some(token)),
@@ -637,6 +652,8 @@ fn install() -> Result<(), String> {
     let mut boundary = RealWindowsBoundary;
     install_cutover_with(ctx, &mut boundary)?;
 
+    let (user_cli, user_cli_shadow_repairs, user_cli_shadow_warnings) =
+        ensure_windows_user_cli(&paths)?;
     print_json(&json!({
         "ok": true,
         "action": "service_install",
@@ -648,7 +665,9 @@ fn install() -> Result<(), String> {
         "legacy_run_removed": previous_run_value.is_some(),
         "link_reconciled": health_link_ready(paths.port),
         "runtime_token_printed": false,
-        "user_cli": ensure_windows_user_cli(&paths)?,
+        "user_cli": user_cli,
+        "user_cli_shadow_repairs": user_cli_shadow_repairs,
+        "user_cli_shadow_warnings": user_cli_shadow_warnings,
     }))
 }
 
@@ -1322,13 +1341,28 @@ where
 
 /// Maintain the stable per-user `herdr-mcp` PATH entry after a successful
 /// Windows service install/upgrade. Named instances keep their default entry
-/// (consistent with the Unix ownership contract).
-fn ensure_windows_user_cli(paths: &WindowsPaths) -> Result<String, String> {
+/// (consistent with the Unix ownership contract). Returns the entry path, the
+/// verified legacy copies moved aside, and every diagnosis left for the user.
+fn ensure_windows_user_cli(paths: &WindowsPaths) -> Result<(String, Value, Value), String> {
     if paths.instance_name.is_some() {
-        return Ok("skipped".to_owned());
+        return Ok(("skipped".to_owned(), json!([]), json!([])));
     }
     let link = crate::user_cli::ensure_link(&paths.home, &paths.current_binary)?;
-    Ok(format!("{}", link.path.to_string_lossy()))
+    let repairs = link
+        .shadow_repairs
+        .iter()
+        .map(crate::user_cli::ShadowMove::json)
+        .collect::<Vec<_>>();
+    let warnings = link
+        .shadow_warnings
+        .iter()
+        .map(crate::user_cli::ShadowWarning::json)
+        .collect::<Vec<_>>();
+    Ok((
+        link.path.to_string_lossy().to_string(),
+        Value::Array(repairs),
+        Value::Array(warnings),
+    ))
 }
 
 fn remove_windows_user_cli(paths: &WindowsPaths) -> Result<bool, String> {
@@ -2454,7 +2488,7 @@ fn copy_verified(source: &Path, target: &Path, expected_sha: &str) -> Result<(),
     Ok(())
 }
 
-fn file_sha256(path: &Path) -> Result<String, String> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {

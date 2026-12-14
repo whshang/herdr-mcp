@@ -1294,6 +1294,24 @@ pub fn print_doctor(
         println!("{line}");
     }
     let service_status = service_manager::doctor_status().ok();
+    // A legacy `herdr-mcp.exe` / `hm.exe` that shadows the managed `.cmd` shim
+    // is invisible in every other layer: the old binary answers while the
+    // service is healthy. Compute the read-only diagnosis here, once, instead
+    // of inside `doctor_status()` (a dozen callers would re-scan PATH and
+    // re-hash the runtime binary on each).
+    let user_cli_diagnosis = {
+        #[cfg(target_os = "windows")]
+        {
+            service_manager::user_cli_diagnosis()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None::<crate::user_cli::UserCliDiagnosis>
+        }
+    };
+    for line in user_cli_shadow_warning_lines(user_cli_diagnosis.as_ref()) {
+        println!("{line}");
+    }
     let single_host = crate::single_host::collect_doctor_inventory(
         paths,
         config,
@@ -1337,6 +1355,14 @@ pub fn print_doctor(
         let mut report = doctor_json;
         report["linux_service"] = service_status
             .unwrap_or_else(|| json!({"ok": false, "reason": "linux_service_owner_unverified"}));
+        report
+    };
+    #[cfg(target_os = "windows")]
+    let doctor_json = {
+        let mut report = doctor_json;
+        if let Some(diagnosis) = user_cli_diagnosis.as_ref() {
+            report["user_cli"] = diagnosis.json();
+        }
         report
     };
     println!("DOCTOR_JSON {doctor_json}");
@@ -1575,6 +1601,33 @@ pub fn print_doctor(
             &orphan_candidates,
             language,
         ));
+        if let Some(diagnosis) = user_cli_diagnosis.as_ref() {
+            for warning in &diagnosis.warnings {
+                attention.push(format!(
+                    "{}: {} - {}",
+                    language.text("Legacy CLI shadow", "旧 CLI 遮蔽", "レガシー CLI の隠蔽"),
+                    warning.detail,
+                    user_cli_shadow_attention_hint(warning, language),
+                ));
+            }
+            if !diagnosis.pending_moves.is_empty() {
+                attention.push(
+                    language
+                        .text(
+                            "a verified legacy herdr-mcp.exe is awaiting rename; run `{cmd}` to finish the repair",
+                            "已验证的旧 herdr-mcp.exe 正在等待改名；运行 `{cmd}` 完成修复",
+                            "検証済みの旧 herdr-mcp.exe が改名待ちです。修復を完了するには `{cmd}` を実行してください",
+                        )
+                        .replace(
+                            "{cmd}",
+                            &format!(
+                                "& {} service install",
+                                crate::user_cli::ps_literal(&diagnosis.path.to_string_lossy())
+                            ),
+                        ),
+                );
+            }
+        }
         if !attention.is_empty() {
             std::println!();
             std::println!("{}:", language.text("Attention", "需要处理", "要確認"));
@@ -2491,6 +2544,62 @@ fn format_service_layer() -> String {
             )
         }
         Err(error) => format!("error detail={}", compact_detail(&error)),
+    }
+}
+
+/// Doctor lines for a legacy user CLI entry that shadows the managed shim.
+/// Read-only: doctor reports exactly what an install/upgrade would repair and
+/// what the operator must do themselves for anything outside our directory.
+fn user_cli_shadow_warning_lines(
+    diagnosis: Option<&crate::user_cli::UserCliDiagnosis>,
+) -> Vec<String> {
+    diagnosis
+        .map(|diagnosis| {
+            diagnosis
+                .warnings
+                .iter()
+                .map(crate::user_cli::ShadowWarning::doctor_line)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Concise `doctor` hint for one shadow warning. An empty repair command means
+/// we deliberately left the file alone; the hint says why instead of asking
+/// the operator to move it.
+fn user_cli_shadow_attention_hint(
+    warning: &crate::user_cli::ShadowWarning,
+    language: crate::locale::Locale,
+) -> String {
+    if !warning.command.is_empty() {
+        return warning.command.clone();
+    }
+    match warning.code {
+        crate::user_cli::ShadowWarningCode::ScanFailed => language
+            .text(
+                "no automatic repair; check access and re-run doctor",
+                "无法自动修复；请检查访问权限并重新运行诊断",
+                "自動修復はできません。アクセスを確認して doctor を再実行してください",
+            )
+            .to_owned(),
+        crate::user_cli::ShadowWarningCode::HmEntryKept
+        | crate::user_cli::ShadowWarningCode::InsideManagedRuntime
+        | crate::user_cli::ShadowWarningCode::PathIdentityUnknown => language
+            .text(
+                "left in place on purpose; no rename needed",
+                "按设计保留原位，无需改名",
+                "意図的にそのまま保持しています。名前変更は不要です",
+            )
+            .to_owned(),
+        crate::user_cli::ShadowWarningCode::UnprovenManagedEntry
+        | crate::user_cli::ShadowWarningCode::EarlierPathEntry
+        | crate::user_cli::ShadowWarningCode::MoveFailed => language
+            .text(
+                "no automatic repair; move the file aside manually",
+                "无法自动修复；请手动移走该文件",
+                "自動修復はできません。ファイルを手動で退避してください",
+            )
+            .to_owned(),
     }
 }
 
@@ -4780,5 +4889,74 @@ mod tests {
                 None => std::env::remove_var("HERDR_MCP_RUNTIME_BACKEND"),
             }
         }
+    }
+
+    /// user can explain a stale `herdr-mcp --version` | Given the Windows doctor
+    /// diagnosis of a shadowing legacy copy | When the warning lines render |
+    /// Then the path, the reason and the exact repair command stay on one line,
+    /// and hosts without a user CLI diagnosis contribute nothing.
+    #[test]
+    fn user_doctor_given_shadowing_legacy_cli_when_rendered_then_command_visible() {
+        use crate::user_cli::{ShadowWarning, ShadowWarningCode, UserCliDiagnosis};
+        let diagnosis = UserCliDiagnosis {
+            path: PathBuf::from(r"C:\Users\example\.local\bin\herdr-mcp.cmd"),
+            shadowed: true,
+            pending_moves: Vec::new(),
+            warnings: vec![ShadowWarning {
+                code: ShadowWarningCode::UnprovenManagedEntry,
+                path: PathBuf::from(r"C:\Users\example\.local\bin\herdr-mcp.exe"),
+                detail: "sha256=ab ownership is unproven".to_owned(),
+                command: r"Rename-Item -LiteralPath 'C:\Users\example\.local\bin\herdr-mcp.exe' 'herdr-mcp.exe.shadowed'".to_owned(),
+            }],
+        };
+
+        let lines = user_cli_shadow_warning_lines(Some(&diagnosis));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("WARN user_cli_shadow code=unproven_managed_entry"));
+        assert!(lines[0].contains(r"path=C:\Users\example\.local\bin\herdr-mcp.exe"));
+        assert!(lines[0].contains("detail=sha256=ab ownership is unproven"));
+        assert!(lines[0].contains("Rename-Item -LiteralPath"));
+
+        // Hosts without a user CLI diagnosis contribute nothing.
+        assert!(user_cli_shadow_warning_lines(None).is_empty());
+    }
+
+    /// user gets an actionable shadow hint | Given scan_failed and kept-entry
+    /// warnings with no repair command | When concise hints are rendered
+    /// | Then only the access failure asks for action and a kept file is not
+    /// described as something to move, while a real command is kept verbatim.
+    #[test]
+    fn user_doctor_given_scan_failed_shadow_warning_when_hint_rendered_then_checks_access() {
+        use crate::locale::Locale;
+        use crate::user_cli::ShadowWarning;
+        let scan_failed = ShadowWarning {
+            code: crate::user_cli::ShadowWarningCode::ScanFailed,
+            path: PathBuf::from(r"C:\Users\example\.local\bin\herdr-mcp.exe"),
+            command: String::new(),
+            detail: "cannot scan: access denied".to_owned(),
+        };
+        let hint = user_cli_shadow_attention_hint(&scan_failed, Locale::En);
+        assert!(hint.contains("check access and re-run doctor"), "{hint}");
+        assert!(!hint.contains("move the file"), "{hint}");
+
+        let kept = ShadowWarning {
+            code: crate::user_cli::ShadowWarningCode::HmEntryKept,
+            path: PathBuf::from(r"C:\Users\example\.local\bin\hm.exe"),
+            command: String::new(),
+            detail: "hm.cmd forwards".to_owned(),
+        };
+        let hint = user_cli_shadow_attention_hint(&kept, Locale::En);
+        assert!(hint.contains("no rename needed"), "{hint}");
+
+        let manual = ShadowWarning {
+            code: crate::user_cli::ShadowWarningCode::UnprovenManagedEntry,
+            path: PathBuf::from(r"C:\Users\example\.local\bin\herdr-mcp.exe"),
+            command: "Rename-Item -LiteralPath".to_owned(),
+            detail: "unproven".to_owned(),
+        };
+        assert_eq!(
+            user_cli_shadow_attention_hint(&manual, Locale::En),
+            "Rename-Item -LiteralPath"
+        );
     }
 }

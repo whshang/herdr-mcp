@@ -23,6 +23,10 @@ pub struct UserCliLink {
     pub path: PathBuf,
     pub target: PathBuf,
     pub changed: bool,
+    /// Verified legacy copies renamed aside so the managed shim wins.
+    pub shadow_repairs: Vec<ShadowMove>,
+    /// Unprovable or out-of-directory shadowing: diagnosed, never touched.
+    pub shadow_warnings: Vec<ShadowWarning>,
 }
 
 /// `~/.local/bin/herdr-mcp[.cmd]` path under the given home.
@@ -74,6 +78,8 @@ pub fn ensure_link(home: &Path, current_binary: &Path) -> Result<UserCliLink, St
             path: herdr_path,
             target,
             changed: herdr_changed || hm_changed,
+            shadow_repairs: Vec::new(),
+            shadow_warnings: Vec::new(),
         })
     }
 }
@@ -337,10 +343,19 @@ fn ensure_windows_cmd(home: &Path, current_binary: &Path) -> Result<UserCliLink,
         changed = true;
     }
 
+    // The shims and the PATH registration are in place before a verified
+    // legacy copy is moved aside, so the managed `.cmd` wins the whole time.
+    let (shadow_repairs, shadow_warnings) = match repair_and_diagnose(home, &target) {
+        Ok(result) => result,
+        Err(error) => (Vec::new(), vec![scan_failed_warning(&path, &error)]),
+    };
+
     Ok(UserCliLink {
         path,
         target,
         changed,
+        shadow_repairs,
+        shadow_warnings,
     })
 }
 
@@ -588,6 +603,701 @@ fn write_environment_string(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Legacy stable-entry shadowing
+// ---------------------------------------------------------------------------
+//
+// Windows resolves a bare command through `PATHEXT` inside each PATH directory,
+// so a plain `herdr-mcp.exe` sitting next to our managed `herdr-mcp.cmd`
+// forwarding shim always wins and keeps printing the old version after an
+// upgrade. Earlier releases never wrote such an `.exe` themselves: the documented
+// manual install protocol told operators to download the release binary and put
+// it on the user PATH (`~/.local/bin/herdr-mcp`, i.e. `.local\bin\herdr-mcp.exe`
+// on Windows). Ownership is therefore only provable when the copy is a regular
+// file at our managed entry and its full SHA-256 equals the binary of an
+// immutable generation we installed (`runtime\generations\rust-<prefix>`).
+// Verified copies are renamed aside (never deleted); everything else is
+// diagnosed and left untouched, including PATH entries outside our directory.
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod shadow {
+    use super::*;
+
+    /// Facts about one file that may shadow a managed shim.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ShadowCandidate {
+        pub path: PathBuf,
+        /// True when the candidate is in the managed `.local\bin` directory.
+        /// Candidates from earlier PATH directories are diagnosed, never moved.
+        pub in_managed_dir: bool,
+        /// True only for a plain regular file that is not the active runtime binary.
+        pub regular_file: bool,
+        pub sha256: Option<String>,
+        /// Digest of the installed generation binary named by `sha256`, when readable.
+        pub generation_sha256: Option<String>,
+        /// Real-path membership in the managed runtime tree: `Some(true)`
+        /// inside it, `Some(false)` outside, `None` when identity is unprovable.
+        /// A candidate inside the runtime tree is never auto-renamed.
+        pub inside_managed_runtime: Option<bool>,
+        /// Set when this file's own metadata read failed; the sibling file's
+        /// scan still proceeds and is kept.
+        pub read_error: Option<String>,
+    }
+
+    /// Input of the pure shadow decision: file facts only.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ShadowScan {
+        pub managed_bin_dir: PathBuf,
+        /// Effective `PATHEXT` of the resolving shell (empty means the default).
+        pub pathext: String,
+        pub candidates: Vec<ShadowCandidate>,
+    }
+
+    /// A verified managed legacy copy and the backup name it is renamed to.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ShadowMove {
+        pub from: PathBuf,
+        pub backup: PathBuf,
+        pub generation: String,
+    }
+
+    /// Why a shadowing file is diagnosed instead of repaired.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ShadowWarningCode {
+        UnprovenManagedEntry,
+        EarlierPathEntry,
+        MoveFailed,
+        ScanFailed,
+        HmEntryKept,
+        InsideManagedRuntime,
+        PathIdentityUnknown,
+    }
+
+    impl ShadowWarningCode {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::UnprovenManagedEntry => "unproven_managed_entry",
+                Self::EarlierPathEntry => "earlier_path_entry",
+                Self::MoveFailed => "move_failed",
+                Self::ScanFailed => "scan_failed",
+                Self::HmEntryKept => "hm_entry_kept",
+                Self::InsideManagedRuntime => "inside_managed_runtime",
+                Self::PathIdentityUnknown => "path_identity_unknown",
+            }
+        }
+    }
+
+    /// Operator-visible diagnosis for a shadowing file left in place.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ShadowWarning {
+        pub code: ShadowWarningCode,
+        pub path: PathBuf,
+        /// Exact PowerShell command that stops the shadowing without deleting data.
+        pub command: String,
+        pub detail: String,
+    }
+
+    impl ShadowWarning {
+        pub fn json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "code": self.code.as_str(),
+                "path": self.path.to_string_lossy(),
+                "command": self.command,
+                "detail": self.detail,
+            })
+        }
+
+        /// One verbose doctor line; the repair command is omitted when empty.
+        pub fn doctor_line(&self) -> String {
+            format!(
+                "WARN user_cli_shadow code={} path={} detail={} command={}",
+                self.code.as_str(),
+                self.path.display(),
+                self.detail,
+                if self.command.is_empty() {
+                    "none"
+                } else {
+                    &self.command
+                },
+            )
+        }
+    }
+
+    impl ShadowMove {
+        pub fn json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "path": self.from.to_string_lossy(),
+                "backup": self.backup.to_string_lossy(),
+                "generation": self.generation,
+            })
+        }
+    }
+
+    /// The decision for one scan: verified repairs plus every diagnosis.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ShadowPlan {
+        pub moves: Vec<ShadowMove>,
+        pub warnings: Vec<ShadowWarning>,
+    }
+
+    /// Read-only doctor diagnosis of legacy CLI entries. A failed scan is
+    /// reported as a `scan_failed` warning instead of an error field.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UserCliDiagnosis {
+        pub path: PathBuf,
+        pub shadowed: bool,
+        pub pending_moves: Vec<ShadowMove>,
+        pub warnings: Vec<ShadowWarning>,
+    }
+
+    impl UserCliDiagnosis {
+        pub fn json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "path": self.path.to_string_lossy(),
+                "shadowed": self.shadowed,
+                "pending_moves": self.pending_moves.iter().map(ShadowMove::json).collect::<Vec<_>>(),
+                "warnings": self.warnings.iter().map(ShadowWarning::json).collect::<Vec<_>>(),
+            })
+        }
+    }
+
+    /// Decide what to do about files that can shadow the managed `.cmd` shims.
+    /// Pure: no filesystem, registry or process access, so every platform can
+    /// test the Windows policy. Only a regular file in the managed directory
+    /// whose full SHA-256 equals an installed generation is moved aside; an
+    /// earlier PATH entry is diagnosed even when `.cmd` resolves first.
+    pub fn decide_shadow_repair(scan: &ShadowScan) -> ShadowPlan {
+        let mut plan = ShadowPlan::default();
+        let exe_first = pathext_prefers_exe(&scan.pathext);
+        for candidate in &scan.candidates {
+            if let Some(error) = &candidate.read_error {
+                plan.warnings
+                    .push(scan_failed_warning(&candidate.path, error));
+                continue;
+            }
+            if candidate.in_managed_dir {
+                // A `.cmd`-first shell lets the managed shim win inside this
+                // directory, so no managed repair or warning is needed.
+                if !exe_first {
+                    continue;
+                }
+                // `hm.cmd` forwards to `herdr-mcp.exe`, so `argv[0]` is no
+                // longer `hm` after a rename and `hm` subcommands break. That
+                // forwarding bug exists independently; here we only stop
+                // auto-renaming `hm.exe` and diagnose it instead.
+                if is_hm_entry(&candidate.path) {
+                    plan.warnings.push(ShadowWarning {
+                        code: ShadowWarningCode::HmEntryKept,
+                        command: String::new(),
+                        path: candidate.path.clone(),
+                        detail: format!(
+                            "hm.exe is kept in place: hm.cmd forwards to herdr-mcp.exe, so renaming it would change argv[0] and break hm commands (regular_file={})",
+                            candidate.regular_file
+                        ),
+                    });
+                    continue;
+                }
+                match candidate.inside_managed_runtime {
+                    Some(true) => plan.warnings.push(ShadowWarning {
+                        code: ShadowWarningCode::InsideManagedRuntime,
+                        command: String::new(),
+                        path: candidate.path.clone(),
+                        detail: format!(
+                            "real path is inside the managed runtime directory; this immutable generation file is never renamed (regular_file={})",
+                            candidate.regular_file
+                        ),
+                    }),
+                    None => plan.warnings.push(ShadowWarning {
+                        code: ShadowWarningCode::PathIdentityUnknown,
+                        command: String::new(),
+                        path: candidate.path.clone(),
+                        detail: format!(
+                            "cannot establish the real path relative to the managed runtime directory; leaving it untouched (regular_file={})",
+                            candidate.regular_file
+                        ),
+                    }),
+                    Some(false) => match managed_copy_generation(candidate) {
+                        Some(generation) => plan.moves.push(ShadowMove {
+                            from: candidate.path.clone(),
+                            backup: shadow_backup_path(&candidate.path, 0),
+                            generation,
+                        }),
+                        None => plan.warnings.push(ShadowWarning {
+                            code: ShadowWarningCode::UnprovenManagedEntry,
+                            command: rename_command(
+                                &candidate.path,
+                                &shadow_backup_path(&candidate.path, 0),
+                            ),
+                            path: candidate.path.clone(),
+                            detail: unproven_detail(candidate),
+                        }),
+                    },
+                }
+            } else {
+                plan.warnings.push(ShadowWarning {
+                    code: ShadowWarningCode::EarlierPathEntry,
+                    command: rename_command(
+                        &candidate.path,
+                        &shadow_backup_path(&candidate.path, 0),
+                    ),
+                    path: candidate.path.clone(),
+                    detail: earlier_path_detail(scan, candidate),
+                });
+            }
+        }
+        plan
+    }
+
+    /// True for the `hm` executable entry, which is diagnosed but never moved.
+    fn is_hm_entry(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("hm.exe"))
+    }
+
+    /// Backup naming: the first attempt appends `.shadowed`, the next appends
+    /// `-2`, then `-3`, so an existing backup is never overwritten.
+    pub fn shadow_backup_path(path: &Path, attempt: usize) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        let backup = if attempt == 0 {
+            format!("{name}.shadowed")
+        } else {
+            format!("{name}.shadowed-{}", attempt + 1)
+        };
+        path.with_file_name(backup)
+    }
+
+    /// First backup name from `start_attempt` that the predicate says is free.
+    /// Used after every numbered name was proven taken, so the suggested
+    /// recovery command never points at an occupied file.
+    pub fn next_free_backup(
+        from: &Path,
+        start_attempt: usize,
+        mut is_taken: impl FnMut(&Path) -> bool,
+    ) -> PathBuf {
+        const MAX_ATTEMPTS: usize = 1024;
+        let mut attempt = start_attempt;
+        while attempt < MAX_ATTEMPTS {
+            let backup = shadow_backup_path(from, attempt);
+            if !is_taken(&backup) {
+                return backup;
+            }
+            attempt += 1;
+        }
+        shadow_backup_path(from, MAX_ATTEMPTS)
+    }
+
+    /// Move within a directory without replacing an existing name. Thin on
+    /// Windows (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`); the
+    /// non-Windows branch lets CI test the no-overwrite contract.
+    pub fn move_file_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+            let wide = |path: &Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>()
+            };
+            let moved = unsafe {
+                MoveFileExW(
+                    wide(from).as_ptr(),
+                    wide(to).as_ptr(),
+                    MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if moved == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // `hard_link` fails when the target name exists, so the taken
+            // backup is kept byte-for-byte; unlinking the legacy name completes
+            // the move.
+            fs::hard_link(from, to)?;
+            fs::remove_file(from)
+        }
+    }
+
+    /// Case-insensitive directory comparison with a trailing separator trimmed.
+    fn same_dir(left: &Path, right: &Path) -> bool {
+        let normalize = |path: &Path| {
+            path.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_owned()
+        };
+        normalize(left).eq_ignore_ascii_case(&normalize(right))
+    }
+
+    /// True when `.exe` is listed before `.cmd` in `PATHEXT`.
+    fn pathext_prefers_exe(pathext: &str) -> bool {
+        let rank = |wanted: &str| {
+            pathext
+                .split(';')
+                .position(|extension| extension.trim().eq_ignore_ascii_case(wanted))
+        };
+        match (rank(".exe"), rank(".cmd")) {
+            (Some(exe), Some(cmd)) => exe < cmd,
+            _ => false,
+        }
+    }
+
+    /// The immutable generation id derived from a digest prefix.
+    fn generation_id_for(sha256: &str) -> String {
+        let prefix: String = sha256.chars().take(16).collect();
+        format!("rust-{prefix}")
+    }
+
+    /// A move is proven only by a full digest match against our installed
+    /// generation. This is the single comparison that gates every rename.
+    fn managed_copy_generation(candidate: &ShadowCandidate) -> Option<String> {
+        if !candidate.regular_file {
+            return None;
+        }
+        let sha256 = candidate.sha256.as_deref()?;
+        let generation_sha256 = candidate.generation_sha256.as_deref()?;
+        if sha256.len() != 64 || !sha256.eq_ignore_ascii_case(generation_sha256) {
+            return None;
+        }
+        Some(generation_id_for(sha256))
+    }
+
+    fn unproven_detail(candidate: &ShadowCandidate) -> String {
+        let digest = candidate.sha256.as_deref().unwrap_or("unreadable");
+        format!(
+            "sha256={digest} does not match an installed herdr-mcp generation, so ownership is unproven; this copy still pre-empts the managed shim (regular_file={})",
+            candidate.regular_file
+        )
+    }
+
+    fn earlier_path_detail(scan: &ShadowScan, candidate: &ShadowCandidate) -> String {
+        let managed_copy = managed_copy_generation(candidate).is_some();
+        let parent = candidate
+            .path
+            .parent()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        format!(
+            "PATH entry {} resolves before {}; copy_of_installed_generation={managed_copy} sha256={}; herdr-mcp never modifies files outside {}",
+            parent,
+            scan.managed_bin_dir.display(),
+            candidate.sha256.as_deref().unwrap_or("unreadable"),
+            scan.managed_bin_dir.display(),
+        )
+    }
+
+    /// PowerShell single-quoted literal: a quote is escaped by doubling it.
+    pub fn ps_literal(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    /// The exact command a user can run to stop the shadowing themselves.
+    fn rename_command(path: &Path, backup: &Path) -> String {
+        let backup_name = backup
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        format!(
+            "Rename-Item -LiteralPath {} {}",
+            ps_literal(&path.to_string_lossy()),
+            ps_literal(&backup_name)
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+
+    #[cfg(target_os = "windows")]
+    fn effective_pathext() -> String {
+        std::env::var("PATHEXT")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_PATHEXT.to_owned())
+    }
+
+    pub fn scan_failed_warning(path: &Path, error: &str) -> ShadowWarning {
+        ShadowWarning {
+            code: ShadowWarningCode::ScanFailed,
+            path: path.to_path_buf(),
+            command: String::new(),
+            detail: format!("cannot scan for a shadowing legacy copy: {error}"),
+        }
+    }
+
+    /// Read-only diagnosis for `doctor`: same scan and decision as an install,
+    /// but nothing is renamed and no PATH/registry value is written.
+    #[cfg(target_os = "windows")]
+    pub fn diagnose_windows_user_cli(home: &Path, current_binary: &Path) -> UserCliDiagnosis {
+        let path = user_cli_path(home);
+        match scan_windows_shadow(home, current_binary) {
+            Ok(scan) => {
+                let plan = decide_shadow_repair(&scan);
+                UserCliDiagnosis {
+                    path,
+                    shadowed: !plan.moves.is_empty() || !plan.warnings.is_empty(),
+                    pending_moves: plan.moves,
+                    warnings: plan.warnings,
+                }
+            }
+            Err(error) => UserCliDiagnosis {
+                path: path.clone(),
+                shadowed: false,
+                pending_moves: Vec::new(),
+                warnings: vec![scan_failed_warning(&path, &error)],
+            },
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn scan_windows_shadow(home: &Path, current_binary: &Path) -> Result<ShadowScan, String> {
+        let bin_dir = user_cli_path(home)
+            .parent()
+            .ok_or_else(|| "user CLI path has no parent directory".to_owned())?
+            .to_path_buf();
+        let generations = current_binary
+            .parent()
+            .and_then(Path::parent)
+            .map(|runtime| runtime.join("generations"));
+        let mut candidates =
+            read_shadow_dir(&bin_dir, true, current_binary, generations.as_deref());
+        for dir in earlier_path_dirs(&bin_dir) {
+            candidates.extend(read_shadow_dir(
+                &dir,
+                false,
+                current_binary,
+                generations.as_deref(),
+            ));
+        }
+        Ok(ShadowScan {
+            managed_bin_dir: bin_dir,
+            pathext: effective_pathext(),
+            candidates,
+        })
+    }
+
+    /// Verify and rename proven managed copies before scanning earlier PATH
+    /// directories, so no other directory I/O sits between hash and rename.
+    #[cfg(target_os = "windows")]
+    pub fn repair_and_diagnose(
+        home: &Path,
+        current_binary: &Path,
+    ) -> Result<(Vec<ShadowMove>, Vec<ShadowWarning>), String> {
+        let bin_dir = user_cli_path(home)
+            .parent()
+            .ok_or_else(|| "user CLI path has no parent directory".to_owned())?
+            .to_path_buf();
+        let generations = current_binary
+            .parent()
+            .and_then(Path::parent)
+            .map(|runtime| runtime.join("generations"));
+        let pathext = effective_pathext();
+        let managed = read_shadow_dir(&bin_dir, true, current_binary, generations.as_deref());
+        let plan = decide_shadow_repair(&ShadowScan {
+            managed_bin_dir: bin_dir.clone(),
+            pathext,
+            candidates: managed,
+        });
+        let (moves, mut warnings) = apply_shadow_plan(plan);
+        for dir in earlier_path_dirs(&bin_dir) {
+            let early = read_shadow_dir(&dir, false, current_binary, generations.as_deref());
+            let early_plan = decide_shadow_repair(&ShadowScan {
+                managed_bin_dir: bin_dir.clone(),
+                pathext: effective_pathext(),
+                candidates: early,
+            });
+            warnings.extend(early_plan.warnings);
+        }
+        Ok((moves, warnings))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn read_shadow_dir(
+        dir: &Path,
+        in_managed_dir: bool,
+        current_binary: &Path,
+        generations: Option<&Path>,
+    ) -> Vec<ShadowCandidate> {
+        let mut candidates = Vec::new();
+        for name in ["herdr-mcp.exe", "hm.exe"] {
+            let path = dir.join(name);
+            // An unreadable file becomes a `scan_failed` candidate; it never
+            // discards the sibling file's successful scan or aborts the dir.
+            match read_shadow_candidate(path.clone(), in_managed_dir, current_binary, generations) {
+                Ok(Some(candidate)) => candidates.push(candidate),
+                Ok(None) => {}
+                Err(error) => candidates.push(ShadowCandidate {
+                    path,
+                    in_managed_dir,
+                    regular_file: false,
+                    sha256: None,
+                    generation_sha256: None,
+                    inside_managed_runtime: None,
+                    read_error: Some(error),
+                }),
+            }
+        }
+        candidates
+    }
+
+    #[cfg(target_os = "windows")]
+    fn read_shadow_candidate(
+        path: PathBuf,
+        in_managed_dir: bool,
+        current_binary: &Path,
+        generations: Option<&Path>,
+    ) -> Result<Option<ShadowCandidate>, String> {
+        use std::os::windows::fs::MetadataExt;
+
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+        };
+        let reparse_point = metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0;
+        let regular_file = metadata.is_file() && !reparse_point;
+        if !regular_file {
+            return Ok(Some(ShadowCandidate {
+                path,
+                in_managed_dir,
+                regular_file: false,
+                sha256: None,
+                generation_sha256: None,
+                inside_managed_runtime: None,
+                read_error: None,
+            }));
+        }
+        // A junction from `.local\bin` to `runtime\current` would make the
+        // candidate the active binary itself. Never rename that.
+        if fs::canonicalize(&path)
+            .ok()
+            .zip(fs::canonicalize(current_binary).ok())
+            .is_some_and(|(candidate, current)| candidate == current)
+        {
+            return Ok(None);
+        }
+        // A junction into `runtime\generations` makes the candidate the
+        // immutable generation file itself; its digest matches by construction
+        // and rollback still needs it. Compare real paths to the runtime tree:
+        // `None` means identity cannot be established (warn only, never rename).
+        let inside_managed_runtime = current_binary
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|runtime| {
+                fs::canonicalize(runtime)
+                    .ok()
+                    .zip(fs::canonicalize(&path).ok())
+            })
+            .map(|(runtime, real_candidate)| real_candidate.starts_with(&runtime));
+        let sha256 = crate::windows_service_manager::file_sha256(&path).ok();
+        // The comparison itself lives in `managed_copy_generation`; here we
+        // only read the generation binary named by the digest prefix.
+        let generation_sha256 = match sha256.as_deref().zip(generations) {
+            Some((sha256, generations)) => crate::windows_service_manager::file_sha256(
+                &generations
+                    .join(generation_id_for(sha256))
+                    .join("herdr-mcp.exe"),
+            )
+            .ok(),
+            None => None,
+        };
+        Ok(Some(ShadowCandidate {
+            path,
+            in_managed_dir,
+            regular_file: true,
+            sha256,
+            generation_sha256,
+            inside_managed_runtime,
+            read_error: None,
+        }))
+    }
+
+    /// Executable directories that resolve before the managed directory in
+    /// this process's effective PATH.
+    #[cfg(target_os = "windows")]
+    fn earlier_path_dirs(bin_dir: &Path) -> Vec<PathBuf> {
+        let mut directories: Vec<PathBuf> = Vec::new();
+        let Some(value) = std::env::var_os("PATH") else {
+            return directories;
+        };
+        for dir in std::env::split_paths(&value) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if same_dir(&dir, bin_dir) {
+                return directories;
+            }
+            if !directories.iter().any(|existing| same_dir(existing, &dir)) {
+                directories.push(dir);
+            }
+        }
+        directories
+    }
+
+    /// Rename every verified copy aside, never overwriting an existing backup.
+    #[cfg(target_os = "windows")]
+    fn apply_shadow_plan(plan: ShadowPlan) -> (Vec<ShadowMove>, Vec<ShadowWarning>) {
+        const MAX_BACKUP_ATTEMPTS: usize = 8;
+
+        let mut repaired = Vec::new();
+        let mut warnings = plan.warnings;
+        for move_out in plan.moves {
+            let mut attempt = 0;
+            loop {
+                let backup = shadow_backup_path(&move_out.from, attempt);
+                match move_file_no_replace(&move_out.from, &backup) {
+                    Ok(()) => {
+                        repaired.push(ShadowMove {
+                            from: move_out.from,
+                            backup,
+                            generation: move_out.generation,
+                        });
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists
+                            && attempt < MAX_BACKUP_ATTEMPTS =>
+                    {
+                        attempt += 1;
+                    }
+                    Err(error) => {
+                        // When every numbered name was taken, suggest the next
+                        // free one instead of the name just proven occupied.
+                        let suggested = if error.kind() == io::ErrorKind::AlreadyExists {
+                            next_free_backup(&move_out.from, attempt + 1, |path| {
+                                fs::symlink_metadata(path).is_ok()
+                            })
+                        } else {
+                            shadow_backup_path(&move_out.from, attempt)
+                        };
+                        warnings.push(ShadowWarning {
+                            code: ShadowWarningCode::MoveFailed,
+                            command: rename_command(&move_out.from, &suggested),
+                            path: move_out.from,
+                            detail: format!(
+                                "verified managed copy could not be renamed aside ({error}); it still pre-empts the managed shim"
+                            ),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        (repaired, warnings)
+    }
+}
+
+pub use shadow::*;
+
 /// Note: we deliberately do not broadcast the user-environment change from
 /// the install/upgrade path. Broadcasting `WM_SETTINGCHANGE` synchronously (or
 /// from a process whose parent is waiting on it) can deadlock the install. New
@@ -800,5 +1510,380 @@ mod windows_tests {
             .collect::<Vec<_>>()
             .join(";");
         assert_eq!(updated, "C:\\Windows;C:\\Tools");
+    }
+}
+
+/// Shadowing of the managed Windows shim by a legacy `herdr-mcp.exe` / `hm.exe`.
+///
+/// A real device reported that after an upgrade `herdr-mcp --version` still
+/// printed the old version: `%USERPROFILE%\.local\bin\herdr-mcp.exe` (a copy the
+/// operator placed there following the documented "download the binary, put it
+/// on the user PATH" install protocol) wins PATHEXT resolution over the managed
+/// `herdr-mcp.cmd` shim in the same directory. The decision below is pure so
+/// every platform can test it; only the scan/rename I/O is Windows-specific.
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+
+    fn managed_dir() -> PathBuf {
+        PathBuf::from(r"C:\Users\example\.local\bin")
+    }
+
+    fn candidate(
+        name: &str,
+        dir: &Path,
+        in_managed_dir: bool,
+        sha256: Option<&str>,
+        generation_sha256: Option<&str>,
+    ) -> ShadowCandidate {
+        ShadowCandidate {
+            path: dir.join(name),
+            in_managed_dir,
+            regular_file: true,
+            sha256: sha256.map(str::to_owned),
+            generation_sha256: generation_sha256.map(str::to_owned),
+            inside_managed_runtime: Some(false),
+            read_error: None,
+        }
+    }
+
+    fn scan(pathext: &str, candidates: Vec<ShadowCandidate>) -> ShadowScan {
+        ShadowScan {
+            managed_bin_dir: managed_dir(),
+            pathext: pathext.to_owned(),
+            candidates,
+        }
+    }
+
+    fn digest(byte: char) -> String {
+        std::iter::repeat_n(byte, 64).collect()
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-mcp-shadow-{label}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// user keeps hm subcommands working | Given verified legacy copies of both
+    /// commands in the managed bin directory | When the shadow decision runs
+    /// | Then only herdr-mcp.exe is renamed and hm.exe is diagnosed in place.
+    #[test]
+    fn user_upgrade_given_verified_managed_copies_when_decided_then_only_renames_herdr_mcp() {
+        let sha = digest('a');
+        let plan = decide_shadow_repair(&scan(
+            DEFAULT_PATHEXT,
+            vec![
+                candidate(
+                    "herdr-mcp.exe",
+                    &managed_dir(),
+                    true,
+                    Some(&sha),
+                    Some(&sha),
+                ),
+                candidate("hm.exe", &managed_dir(), true, Some(&sha), Some(&sha)),
+            ],
+        ));
+
+        assert_eq!(
+            plan.moves,
+            vec![ShadowMove {
+                from: managed_dir().join("herdr-mcp.exe"),
+                backup: managed_dir().join("herdr-mcp.exe.shadowed"),
+                generation: "rust-aaaaaaaaaaaaaaaa".to_owned(),
+            }]
+        );
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        let warning = &plan.warnings[0];
+        assert_eq!(warning.code, ShadowWarningCode::HmEntryKept);
+        assert_eq!(warning.path, managed_dir().join("hm.exe"));
+        assert!(warning.command.is_empty());
+        assert!(warning.detail.contains("argv[0]"));
+    }
+
+    /// user keeps the immutable generation intact | Given a digest-matching
+    /// candidate whose real path is inside the managed runtime tree and one
+    /// whose identity cannot be established | When the shadow decision runs
+    /// | Then neither is renamed and both are diagnosed.
+    #[test]
+    fn user_upgrade_given_runtime_tree_candidate_when_decided_then_warns_without_renaming() {
+        let sha = digest('d');
+        let mut inside = candidate(
+            "herdr-mcp.exe",
+            &managed_dir(),
+            true,
+            Some(&sha),
+            Some(&sha),
+        );
+        inside.inside_managed_runtime = Some(true);
+        let mut unknown = candidate(
+            "herdr-mcp.exe",
+            &managed_dir(),
+            true,
+            Some(&sha),
+            Some(&sha),
+        );
+        unknown.inside_managed_runtime = None;
+        let outside = candidate(
+            "herdr-mcp.exe",
+            &managed_dir(),
+            true,
+            Some(&sha),
+            Some(&sha),
+        );
+
+        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, vec![inside, unknown, outside]));
+        assert_eq!(plan.moves.len(), 1, "{:?}", plan.moves);
+        assert_eq!(plan.moves[0].from, managed_dir().join("herdr-mcp.exe"));
+        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
+        assert_eq!(
+            plan.warnings
+                .iter()
+                .map(|warning| warning.code)
+                .collect::<Vec<_>>(),
+            vec![
+                ShadowWarningCode::InsideManagedRuntime,
+                ShadowWarningCode::PathIdentityUnknown,
+            ]
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .all(|warning| warning.command.is_empty())
+        );
+        assert!(
+            plan.warnings[0]
+                .detail
+                .contains("inside the managed runtime directory")
+        );
+        assert!(
+            plan.warnings[1]
+                .detail
+                .contains("cannot establish the real path")
+        );
+    }
+
+    /// user keeps a successful scan when a sibling file is unreadable | Given
+    /// one candidate with a read error and a verified candidate in the same
+    /// directory | When the shadow decision runs | Then the verified copy is
+    /// still renamed and the failure is a separate scan_failed warning.
+    #[test]
+    fn user_doctor_given_one_unreadable_file_when_decided_then_keeps_sibling_result() {
+        let sha = digest('e');
+        let mut failed = candidate("hm.exe", &managed_dir(), true, None, None);
+        failed.read_error = Some("cannot inspect hm.exe: access denied".to_owned());
+        let good = candidate(
+            "herdr-mcp.exe",
+            &managed_dir(),
+            true,
+            Some(&sha),
+            Some(&sha),
+        );
+
+        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, vec![failed, good]));
+        assert_eq!(plan.moves.len(), 1, "{:?}", plan.moves);
+        assert_eq!(plan.moves[0].from, managed_dir().join("herdr-mcp.exe"));
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        let warning = &plan.warnings[0];
+        assert_eq!(warning.code, ShadowWarningCode::ScanFailed);
+        assert!(warning.command.is_empty());
+        assert!(warning.detail.contains("access denied"));
+    }
+
+    /// user reads the doctor JSON payload as one document | Given a Windows
+    /// diagnosis in a warning state | When that payload is serialized and
+    /// reparsed | Then it is a single JSON document carrying every warning.
+    #[test]
+    fn user_doctor_given_warning_state_when_json_serialized_then_parses_as_one_document() {
+        use crate::user_cli::UserCliDiagnosis;
+        let diagnosis = UserCliDiagnosis {
+            path: managed_dir().join("herdr-mcp.cmd"),
+            shadowed: true,
+            pending_moves: Vec::new(),
+            warnings: vec![
+                ShadowWarning {
+                    code: ShadowWarningCode::HmEntryKept,
+                    path: managed_dir().join("hm.exe"),
+                    command: String::new(),
+                    detail: "argv[0] would change".to_owned(),
+                },
+                ShadowWarning {
+                    code: ShadowWarningCode::ScanFailed,
+                    path: managed_dir().join("herdr-mcp.exe"),
+                    command: String::new(),
+                    detail: "access denied; re-run doctor".to_owned(),
+                },
+            ],
+        };
+        let payload = serde_json::json!({ "user_cli": diagnosis.json() }).to_string();
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["user_cli"]["shadowed"], true);
+        let codes = parsed["user_cli"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["code"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(codes, vec!["hm_entry_kept", "scan_failed"]);
+    }
+
+    /// user gets an accurate diagnosis instead of a deletion | Given an
+    /// unproven copy, a reparse point, a `.cmd`-first PATHEXT and no candidates
+    /// | When the shadow decision runs | Then only the unproven managed file is
+    /// diagnosed with its path, reason and exact PowerShell rename command.
+    #[test]
+    fn user_upgrade_given_unproven_or_reparse_managed_copy_when_decided_then_warns_only() {
+        let sha = digest('b');
+        let cased = PathBuf::from(r"C:\Users\Example\.local\bin");
+        let unproven = candidate("herdr-mcp.exe", &cased, true, Some(&sha), None);
+
+        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, vec![unproven]));
+        assert!(plan.moves.is_empty(), "{:?}", plan.moves);
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        let warning = &plan.warnings[0];
+        assert_eq!(warning.code, ShadowWarningCode::UnprovenManagedEntry);
+        assert_eq!(warning.path, cased.join("herdr-mcp.exe"));
+        assert!(
+            warning.detail.contains("ownership is unproven"),
+            "{}",
+            warning.detail
+        );
+        assert_eq!(
+            warning.command,
+            format!(
+                "Rename-Item -LiteralPath '{}' 'herdr-mcp.exe.shadowed'",
+                warning.path.display()
+            )
+        );
+
+        let mut reparse = candidate(
+            "herdr-mcp.exe",
+            &managed_dir(),
+            true,
+            Some(&sha),
+            Some(&sha),
+        );
+        reparse.regular_file = false;
+        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, vec![reparse]));
+        assert!(plan.moves.is_empty());
+        assert_eq!(
+            plan.warnings[0].code,
+            ShadowWarningCode::UnprovenManagedEntry
+        );
+
+        // A `.cmd`-first shell lets the shim win in the managed directory, and
+        // an empty candidate set needs no repair.
+        let probe = candidate(
+            "herdr-mcp.exe",
+            &managed_dir(),
+            true,
+            Some(&sha),
+            Some(&sha),
+        );
+        let plan = decide_shadow_repair(&scan(".COM;.CMD;.BAT;.EXE", vec![probe]));
+        assert!(plan.moves.is_empty() && plan.warnings.is_empty());
+        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, Vec::new()));
+        assert!(plan.moves.is_empty() && plan.warnings.is_empty());
+    }
+
+    /// user can fix a PATH-order problem themselves | Given a byte-identical
+    /// copy in an earlier PATH entry with a `.cmd`-first PATHEXT | When the
+    /// shadow decision runs | Then it is diagnosed without touching it, even
+    /// though the managed shim wins within its own directory, and a quote in
+    /// the path is doubled in the PowerShell literal.
+    #[test]
+    fn user_upgrade_given_earlier_path_copy_when_decided_then_warns_without_touching() {
+        let tools = PathBuf::from(r"C:\Tools");
+        let sha = digest('c');
+        let copy = candidate("herdr-mcp.exe", &tools, false, Some(&sha), Some(&sha));
+
+        let plan = decide_shadow_repair(&scan(".COM;.CMD;.BAT;.EXE", vec![copy]));
+        assert!(plan.moves.is_empty(), "{:?}", plan.moves);
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        let warning = &plan.warnings[0];
+        assert_eq!(warning.code, ShadowWarningCode::EarlierPathEntry);
+        assert!(
+            warning.detail.contains("resolves before"),
+            "{}",
+            warning.detail
+        );
+        assert!(
+            warning.detail.contains("copy_of_installed_generation=true"),
+            "{}",
+            warning.detail
+        );
+        assert_eq!(
+            warning.command,
+            format!(
+                "Rename-Item -LiteralPath '{}' 'herdr-mcp.exe.shadowed'",
+                warning.path.display()
+            )
+        );
+
+        assert_eq!(ps_literal("plain"), "'plain'");
+        assert_eq!(ps_literal("C:\\a'b"), "'C:\\a''b'");
+    }
+
+    /// user keeps every earlier backup | Given a taken backup name | When the
+    /// backup is planned and the legacy file is moved aside | Then the next
+    /// numbered name receives the identical bytes and the taken backup is kept.
+    #[test]
+    fn user_upgrade_given_taken_backup_when_moving_aside_then_preserves_both() {
+        let path = managed_dir().join("herdr-mcp.exe");
+        assert_eq!(
+            shadow_backup_path(&path, 0),
+            managed_dir().join("herdr-mcp.exe.shadowed")
+        );
+        assert_eq!(
+            shadow_backup_path(&path, 1),
+            managed_dir().join("herdr-mcp.exe.shadowed-2")
+        );
+        assert_eq!(
+            shadow_backup_path(&path, 2),
+            managed_dir().join("herdr-mcp.exe.shadowed-3")
+        );
+        assert_eq!(
+            shadow_backup_path(&path, 8),
+            managed_dir().join("herdr-mcp.exe.shadowed-9")
+        );
+        assert_eq!(
+            shadow_backup_path(&path, 9),
+            managed_dir().join("herdr-mcp.exe.shadowed-10")
+        );
+        let taken = (0..9)
+            .map(|attempt| shadow_backup_path(&path, attempt))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            next_free_backup(&path, 9, |backup| taken.iter().any(|taken| taken == backup)),
+            managed_dir().join("herdr-mcp.exe.shadowed-10")
+        );
+
+        let dir = temp_dir("move-aside");
+        let legacy = dir.join("herdr-mcp.exe");
+        let taken = dir.join("herdr-mcp.exe.shadowed");
+        fs::write(&legacy, b"legacy-1.4.1-bytes").unwrap();
+        fs::write(&taken, b"previous-backup").unwrap();
+
+        let error = move_file_no_replace(&legacy, &taken).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(legacy.exists());
+        assert_eq!(fs::read(&taken).unwrap(), b"previous-backup");
+
+        let free = shadow_backup_path(&legacy, 1);
+        move_file_no_replace(&legacy, &free).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(fs::read(&free).unwrap(), b"legacy-1.4.1-bytes");
+        assert_eq!(fs::read(&taken).unwrap(), b"previous-backup");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

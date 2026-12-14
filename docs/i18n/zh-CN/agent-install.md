@@ -27,6 +27,8 @@
 
 不要因为 `herdr` 缺失或 Herdr Server 尚未启动就暂停安装。直接从 <https://github.com/whshang/herdr-mcp/releases> 取得当前 **Latest stable** 的 herdr-mcp 平台二进制，放入用户 `PATH`（推荐 `~/.local/bin/herdr-mcp`），并执行：
 
+> **Windows：** 把下载的 `herdr-mcp.exe` 放到 `PATH` 之外的临时目录（例如 `%TEMP%\herdr-mcp-install\`），再从该目录运行 `herdr-mcp install`。不要把 `.exe` 放到 `PATH` 或 `%USERPROFILE%\.local\bin`。该目录专用于受管的 `herdr-mcp.cmd` / `hm.cmd` 转发入口；放在更早 `PATH` 目录里的副本仍会遮蔽受管入口。放在这里的 `.exe` 会在 PATHEXT 解析中优先命中，导致升级后仍执行旧版本。`service install` 只对照已安装世代校验受管目录中的副本，把可证明归属的副本改名保留，不会删除文件。
+
 ```bash
 herdr-mcp --version
 herdr-mcp install
