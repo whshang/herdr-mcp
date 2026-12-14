@@ -186,28 +186,37 @@ pub fn canonicalize_lease_path(raw: &str) -> Result<String, String> {
     if !normalized.is_absolute() {
         return Err("project_root must resolve to an absolute path".to_owned());
     }
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return Ok(canon.to_string_lossy().into_owned());
-    }
+    crate::mutation::probe_mutation_path(move || resolve_existing_ancestor(&normalized))
+        .ok_or_else(|| "lease path resolution timed out or unavailable".to_owned())?
+}
+
+fn resolve_existing_ancestor(normalized: &Path) -> Result<String, String> {
     let mut tail = Vec::new();
-    let mut cursor: &Path = &normalized;
-    while let Some(parent) = cursor.parent() {
-        if let Some(name) = cursor.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut rebuilt = canon_parent;
-            for part in tail.into_iter().rev() {
-                rebuilt.push(part);
+    for cursor in normalized.ancestors() {
+        match std::fs::canonicalize(cursor) {
+            Ok(mut resolved) => {
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "lease path is not UTF-8".to_owned());
             }
-            return Ok(rebuilt.to_string_lossy().into_owned());
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is not a verified missing component.
+                if !matches!(std::fs::symlink_metadata(cursor), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err("cannot verify missing lease path".into());
+                }
+                if let Some(name) = cursor.file_name() {
+                    tail.push(name.to_os_string());
+                }
+            }
+            Err(error) => return Err(format!("cannot resolve lease path: {error}")),
         }
-        if parent == cursor {
-            break;
-        }
-        cursor = parent;
     }
-    Ok(normalized.to_string_lossy().into_owned())
+    Err("cannot resolve lease path ancestor".into())
 }
 
 fn validate_lane_key(raw: Option<&str>) -> Result<String, String> {
@@ -486,20 +495,28 @@ fn load_stored_lease(
 }
 
 impl StateStore {
-    #[cfg_attr(not(test), allow(dead_code))] // all callers are test modules; production uses acquire_mutation_lease_for_device
+    #[cfg(test)]
     pub fn acquire_mutation_lease(
         &mut self,
         input: MutationLeaseAcquireInput<'_>,
     ) -> Result<MutationLeaseAcquireOutcome, String> {
-        self.acquire_mutation_lease_for_device(input, None)
+        let project_root = canonicalize_lease_path(input.project_root)?;
+        self.acquire_mutation_lease_for_device(
+            MutationLeaseAcquireInput {
+                project_root: &project_root,
+                ..input
+            },
+            None,
+        )
     }
 
+    /// All lease operations take a project root resolved before locking the store.
     pub fn acquire_mutation_lease_for_device(
         &mut self,
         input: MutationLeaseAcquireInput<'_>,
         device_id: Option<&str>,
     ) -> Result<MutationLeaseAcquireOutcome, String> {
-        let project_root = canonicalize_lease_path(input.project_root)?;
+        let project_root = input.project_root.to_owned();
         let lane_key = validate_lane_key(input.lane_key)?;
         let holder_id = validate_holder_id(input.holder_id)?;
         let intent = match input.intent.unwrap_or("write") {
@@ -804,7 +821,7 @@ impl StateStore {
         &mut self,
         input: MutationLeaseRenewInput<'_>,
     ) -> Result<MutationLeaseRenewOutcome, String> {
-        let project_root = canonicalize_lease_path(input.project_root)?;
+        let project_root = input.project_root.to_owned();
         let lane_key = validate_lane_key(input.lane_key)?;
         let holder_id = validate_holder_id(input.holder_id)?;
         if input.lease_epoch < 1 {
@@ -954,7 +971,7 @@ impl StateStore {
         &mut self,
         input: MutationLeaseReleaseInput<'_>,
     ) -> Result<MutationLeaseReleaseOutcome, String> {
-        let project_root = canonicalize_lease_path(input.project_root)?;
+        let project_root = input.project_root.to_owned();
         let lane_key = validate_lane_key(input.lane_key)?;
         let holder_id = validate_holder_id(input.holder_id)?;
         if input.lease_epoch < 1 {
@@ -1140,13 +1157,6 @@ impl StateStore {
         lane_key_filter: Option<&str>,
         now_ms: i64,
     ) -> Result<Vec<MutationLeaseRecord>, String> {
-        let canonical_root = match project_root_filter
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(raw) => Some(canonicalize_lease_path(raw)?),
-            None => None,
-        };
         let lane_filter = match lane_key_filter
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1170,7 +1180,7 @@ impl StateStore {
             .map_err(|error| format!("cannot prepare list_active_mutation_leases: {error}"))?;
         let rows = stmt
             .query_map(
-                params![now_ms, canonical_root.as_deref(), lane_filter.as_deref()],
+                params![now_ms, project_root_filter, lane_filter.as_deref()],
                 row_to_stored_lease,
             )
             .map_err(|error| format!("cannot query active mutation leases: {error}"))?;
@@ -1191,9 +1201,29 @@ impl StateStore {
     /// so unleased project roots experience zero friction.
     /// When at least one active root lease exists and `target_path` cannot be canonicalized,
     /// fails closed with `Conflict { reason: "lease_target_path_invalid", .. }`.
+    #[cfg(test)]
     pub fn check_root_mutation_lease_for_path(
         &self,
         target_path: &str,
+        caller_holder_id: Option<&str>,
+        caller_lease_epoch: Option<i64>,
+        caller_lease_token: Option<&str>,
+        _caller_session_bound: bool,
+        now_ms: i64,
+    ) -> Result<MutationLeaseEnforcementVerdict, String> {
+        self.check_resolved_root_mutation_lease(
+            canonicalize_lease_path(target_path),
+            caller_holder_id,
+            caller_lease_epoch,
+            caller_lease_token,
+            _caller_session_bound,
+            now_ms,
+        )
+    }
+
+    pub fn check_resolved_root_mutation_lease(
+        &self,
+        target_path: Result<String, String>,
         caller_holder_id: Option<&str>,
         caller_lease_epoch: Option<i64>,
         caller_lease_token: Option<&str>,
@@ -1223,12 +1253,13 @@ impl StateStore {
         }
 
         if active_rows.is_empty() {
+            target_path?;
             return Ok(MutationLeaseEnforcementVerdict::Allowed {
                 matched_lease: None,
             });
         }
 
-        let canonical_target = match canonicalize_lease_path(target_path) {
+        let canonical_target = match target_path {
             Ok(path) => path,
             Err(_) => {
                 // Fail-closed: never allow an unnormalizable path to bypass an active root lease.

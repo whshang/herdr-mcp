@@ -120,6 +120,40 @@ pub fn check_global(action: &str) -> Result<(), Value> {
     check_global_with_policy(action, &MutationPolicy::from_env())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TIMEOUT_PROBE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+// Bound the entire filesystem operation, including ancestor walks and metadata.
+pub(crate) fn probe_mutation_path<T: Send + 'static>(
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    #[cfg(test)]
+    if let Some(on_timeout) = TIMEOUT_PROBE.take() {
+        on_timeout();
+        return None;
+    }
+    #[cfg(any(target_os = "macos", test))]
+    {
+        use crate::macos_permissions::{
+            ExclusiveProbeResult, ProbeSlot, run_exclusive_probe_bounded_named,
+        };
+        static SLOT: ProbeSlot = ProbeSlot::new();
+        match run_exclusive_probe_bounded_named(
+            &SLOT,
+            "mutation-path",
+            std::time::Duration::from_millis(500),
+            probe,
+        ) {
+            ExclusiveProbeResult::Completed(value) => Some(value),
+            ExclusiveProbeResult::TimedOut | ExclusiveProbeResult::SpawnFailed(_) => None,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    Some(probe())
+}
+
 /// Apply explicitly configured write roots to an already-resolved text target.
 /// Relative roots resolve from process CWD; text targets resolve from HOME.
 /// Empty values are unrestricted; comma-only values are invalid, while empty
@@ -132,6 +166,12 @@ pub fn check_text_write_root(target: &Path) -> Result<(), Value> {
         Err(env::VarError::NotPresent) => return Ok(()),
         Err(env::VarError::NotUnicode(_)) => return Err(invalid_text_write_roots()),
     };
+    let target = target.to_owned();
+    probe_mutation_path(move || check_configured_text_roots(&roots, &target))
+        .ok_or_else(invalid_text_write_roots)?
+}
+
+fn check_configured_text_roots(roots: &str, target: &Path) -> Result<(), Value> {
     let mut configured = false;
     let mut allowed = false;
     for root in roots
@@ -271,11 +311,18 @@ fn check_with_policy_and_topology(
     }
 
     if !policy.write_roots.is_empty() {
-        let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let allowed = policy.write_roots.iter().any(|base| {
-            let base_real = fs::canonicalize(base).unwrap_or_else(|_| base.clone());
-            fs_security::path_within(&base_real, &root_real)
-        });
+        let target = root.to_owned();
+        let roots = policy.write_roots.clone();
+        // An entry that cannot be resolved grants nothing but must not hide later entries.
+        let allowed = probe_mutation_path(move || {
+            fs::canonicalize(target).is_ok_and(|target| {
+                roots.iter().any(|base| {
+                    fs::canonicalize(base)
+                        .is_ok_and(|base| fs_security::path_within(&base, &target))
+                })
+            })
+        })
+        .unwrap_or(false);
         if !allowed {
             return Err(json!({
                 "ok": false,
@@ -645,6 +692,13 @@ mod tests {
         let allowed = MutationPolicy::new(false, vec![root.clone()]);
         assert_eq!(
             check_with_policy(&snap, &root, false, &allowed).unwrap_err()["reason"],
+            "agent_working"
+        );
+        // An unresolvable whitelist entry listed first must not hide a later valid root.
+        let missing = other.join("deleted-worktree");
+        let missing_first = MutationPolicy::new(false, vec![missing, root.clone()]);
+        assert_eq!(
+            check_with_policy(&snap, &root, false, &missing_first).unwrap_err()["reason"],
             "agent_working"
         );
         assert_eq!(
