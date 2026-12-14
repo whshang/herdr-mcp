@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.261";
+const H2W_SCRIPT_VERSION = "0.1.262";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -303,6 +303,9 @@ const PUSH_CONNECT_MS = 5000;
 const PUSH_STREAM_STALL_MS = 22000;
 const STATE_FETCH_MS = 4000;
 const TAB_RECOVERY_COOLDOWN_MS = 30000;
+const BROWSER_RECOVERY_TAB_TIMEOUT_MS = 5000;
+const BROWSER_RECOVERY_CHAIN_TIMEOUT_MS = 15000;
+const BROWSER_RECOVERY_RETRY_COOLDOWN_MS = 30000;
 const PAGE_HEALTH_FORCE_RELOAD_COOLDOWN_MS = 180000;
 const PAGE_HEALTH_FORCE_RELOAD_REQUEST_MAX_AGE_MS = 15000;
 const PAGE_HEALTH_STORAGE_KEY = "h2wConversationHealthByConv";
@@ -347,6 +350,37 @@ const tabVersions = new Map();
 const reloadedTabs = new Set();
 let chatGptPerfMigrationPending = false;
 const tabRecoveryAttemptAt = new Map();
+const browserRegistryRecoveryCooldownUntil = new Map();
+let browserRegistryRecoveryInFlight = null;
+let browserRegistryRecoveryDiagnostics = {
+  last_run_started_at: null,
+  last_run_finished_at: null,
+  last_duration_ms: 0,
+  total_tabs: 0,
+  observed: 0,
+  timed_out: 0,
+  failed: 0,
+  cooldown_skipped: 0,
+  chain_capped: false,
+  chain_capped_skipped: 0,
+  tab_timeout_ms: BROWSER_RECOVERY_TAB_TIMEOUT_MS,
+  chain_timeout_ms: BROWSER_RECOVERY_CHAIN_TIMEOUT_MS,
+  retry_cooldown_ms: BROWSER_RECOVERY_RETRY_COOLDOWN_MS,
+  active_cooldown_tabs: 0,
+  status: "idle",
+};
+let browserRouteRecoveryDiagnostics = {
+  last_at: null,
+  last_reason: null,
+  checked_tabs: 0,
+  rejected_account_mismatch: 0,
+  rejected_identity_missing: 0,
+  rejected_identity_unobserved: 0,
+  timed_out_tabs: 0,
+  chain_capped: false,
+  recovered: false,
+  duration_ms: 0,
+};
 const pageHealthForceReloadAt = new Map();
 const FALLBACK_TEMPLATE =
   "herdr workspace {workspace_label}: agents stopped (focus {agent} @ {pane} → {status}).\n\nFocus pane output:\n{output}\n\n{roster}\n\n{idle_hint}\n\nContinue orchestration from these results; prefer fs/exec over expensive models.";
@@ -953,6 +987,9 @@ function reclaimClosedTabState(tabId, now = Date.now()) {
   tabVersions.delete(tabId);
   reloadedTabs.delete(tabId);
   tabRecoveryAttemptAt.delete(tabId);
+  if (typeof browserRegistryRecoveryCooldownUntil !== "undefined") {
+    browserRegistryRecoveryCooldownUntil.delete(tabId);
+  }
   browserTabScopes.delete(tabId);
   if (typeof browserSessionTargets !== "undefined") {
     for (const [sessionRef, target] of browserSessionTargets) {
@@ -1157,13 +1194,74 @@ function enrichConversationInfoWithBrowserScope(tabId, info) {
   };
 }
 
-async function conversationInfoForTab(tabId, { refreshObservation = false } = {}) {
+async function conversationInfoForTab(
+  tabId,
+  {
+    refreshObservation = false,
+    timeoutMs = undefined,
+    allowReload = true,
+    failOnTimeout = false,
+    now = Date.now,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
+) {
   if (!tabId) return null;
-  const handshake = refreshObservation
-    ? { type: "h2w_get_convkey", refreshObservation: true }
-    : { type: "h2w_get_convkey" };
+  const defaultTimeoutMs = typeof BROWSER_RECOVERY_TAB_TIMEOUT_MS === "number"
+    ? BROWSER_RECOVERY_TAB_TIMEOUT_MS
+    : 5000;
+  const effectiveTimeoutMs = timeoutMs === undefined
+    ? defaultTimeoutMs
+    : (Number(timeoutMs) > 0 ? Number(timeoutMs) : 0);
+  const nowFn = typeof now === "function" ? now : Date.now;
+  const setTimerFn = typeof setTimer === "function" ? setTimer : setTimeout;
+  const clearTimerFn = typeof clearTimer === "function" ? clearTimer : clearTimeout;
+  const deadline = effectiveTimeoutMs > 0 ? nowFn() + effectiveTimeoutMs : Infinity;
+  const remainingMs = () => (Number.isFinite(deadline) ? Math.max(0, deadline - nowFn()) : 0);
+
+  const handshake = {
+    type: "h2w_get_convkey",
+    ...(refreshObservation ? { refreshObservation: true } : {}),
+    ...(effectiveTimeoutMs > 0 ? { waitTimeoutMs: effectiveTimeoutMs } : {}),
+  };
+
+  const sendHandshakeBounded = async (budgetMs) => {
+    if (!(Number(budgetMs) > 0)) {
+      return chrome.tabs.sendMessage(tabId, handshake);
+    }
+    let timer = null;
+    try {
+      return await Promise.race([
+        chrome.tabs.sendMessage(tabId, handshake),
+        new Promise((_, reject) => {
+          timer = setTimerFn(() => {
+            const timeoutError = new Error("tab_recovery_timeout");
+            timeoutError.code = "tab_recovery_timeout";
+            reject(timeoutError);
+          }, Number(budgetMs));
+          timer?.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimerFn(timer);
+    }
+  };
+
+  let initialError = null;
   try {
-    const live = await chrome.tabs.sendMessage(tabId, handshake);
+    const live = await sendHandshakeBounded(effectiveTimeoutMs);
+    if (live?.recoveryTimedOut === true) {
+      if (failOnTimeout) {
+        return {
+          recoveryTimedOut: true,
+          tabId,
+          registrationStatus: live.registrationStatus || "registration_pending",
+        };
+      }
+      const parsed = live.convKey ? browserConversationInfoFromSupportedUrl(live.url || live.convKey) : null;
+      const info = parsed ? { ...live, ...parsed, convKey: parsed.convKey } : live;
+      return enrichConversationInfoWithBrowserScope(tabId, info);
+    }
     if (live?.convKey) {
       if (typeof isRefusalRegistrationStatus === "function"
           && isRefusalRegistrationStatus(live.registrationStatus)) {
@@ -1171,12 +1269,33 @@ async function conversationInfoForTab(tabId, { refreshObservation = false } = {}
         if (!live.browserSessionRef && typeof clearTabRegistrationScopeAndTargets === "function") {
           clearTabRegistrationScopeAndTargets(tabId);
         }
+      } else if (live.browserSessionRef
+          && typeof clearTabBrowserRegistryRecoveryCooldown === "function") {
+        clearTabBrowserRegistryRecoveryCooldown(tabId);
       }
       const parsed = browserConversationInfoFromSupportedUrl(live.url || live.convKey);
       const info = parsed ? { ...live, ...parsed, convKey: parsed.convKey } : live;
       return enrichConversationInfoWithBrowserScope(tabId, info);
     }
-  } catch (_) {}
+  } catch (error) {
+    initialError = error;
+  }
+
+  if (initialError?.code === "tab_recovery_timeout") {
+    if (failOnTimeout) {
+      return {
+        recoveryTimedOut: true,
+        tabId,
+        registrationStatus: "registration_pending",
+      };
+    }
+    let timedOutTab = null;
+    try { timedOutTab = await chrome.tabs.get(tabId); } catch (_) {}
+    const timedOutFallback = browserConversationInfoFromSupportedUrl(timedOutTab?.url);
+    return timedOutFallback
+      ? { ...enrichConversationInfoWithBrowserScope(tabId, timedOutFallback), recoveryTimedOut: true }
+      : null;
+  }
 
   let tab = null;
   try { tab = await chrome.tabs.get(tabId); } catch (_) {}
@@ -1187,17 +1306,44 @@ async function conversationInfoForTab(tabId, { refreshObservation = false } = {}
   // an already-open supported tab without a live listener. Never re-inject the manifest-managed classic-script bundle
   // or a dynamically registered classic-script bundle into the same document:
   // top-level declarations can collide. One bounded page reload gives Chrome a fresh document and one load.
-  if (["chatgpt", "gemini", "claude", "grok"].includes(fallback.site)) {
+  if (allowReload !== false
+      && ["chatgpt", "gemini", "claude", "grok"].includes(fallback.site)) {
     try {
       const last = tabRecoveryAttemptAt.get(tabId) || 0;
-      if (Date.now() - last >= TAB_RECOVERY_COOLDOWN_MS) {
-        tabRecoveryAttemptAt.set(tabId, Date.now());
+      if (nowFn() - last >= TAB_RECOVERY_COOLDOWN_MS) {
+        tabRecoveryAttemptAt.set(tabId, nowFn());
         await chrome.tabs.reload(tabId);
-        await waitForTabComplete(tabId, 15000);
+        const loadBudget = Number.isFinite(deadline) ? Math.min(15000, remainingMs()) : 15000;
+        if (loadBudget > 0 || !Number.isFinite(deadline)) {
+          await waitForTabComplete(tabId, loadBudget > 0 ? loadBudget : 15000);
+        }
       }
       for (let attempt = 0; attempt < 20; attempt += 1) {
+        const budget = Number.isFinite(deadline) ? remainingMs() : effectiveTimeoutMs;
+        if (Number.isFinite(deadline) && budget <= 0) {
+          if (failOnTimeout) {
+            return {
+              recoveryTimedOut: true,
+              tabId,
+              registrationStatus: "registration_pending",
+            };
+          }
+          break;
+        }
         try {
-          const live = await chrome.tabs.sendMessage(tabId, handshake);
+          const live = await sendHandshakeBounded(budget);
+          if (live?.recoveryTimedOut === true) {
+            if (failOnTimeout) {
+              return {
+                recoveryTimedOut: true,
+                tabId,
+                registrationStatus: live.registrationStatus || "registration_pending",
+              };
+            }
+            const parsed = live.convKey ? browserConversationInfoFromSupportedUrl(live.url || live.convKey) : null;
+            const info = parsed ? { ...live, ...parsed, convKey: parsed.convKey } : live;
+            return enrichConversationInfoWithBrowserScope(tabId, info);
+          }
           if (live?.convKey) {
             if (typeof isRefusalRegistrationStatus === "function"
                 && isRefusalRegistrationStatus(live.registrationStatus)) {
@@ -1205,12 +1351,25 @@ async function conversationInfoForTab(tabId, { refreshObservation = false } = {}
               if (!live.browserSessionRef && typeof clearTabRegistrationScopeAndTargets === "function") {
                 clearTabRegistrationScopeAndTargets(tabId);
               }
+            } else if (live.browserSessionRef
+                && typeof clearTabBrowserRegistryRecoveryCooldown === "function") {
+              clearTabBrowserRegistryRecoveryCooldown(tabId);
             }
             const parsed = browserConversationInfoFromSupportedUrl(live.url || live.convKey);
             const info = parsed ? { ...live, ...parsed, convKey: parsed.convKey } : live;
             return enrichConversationInfoWithBrowserScope(tabId, info);
           }
         } catch (error) {
+          if (error?.code === "tab_recovery_timeout") {
+            if (failOnTimeout) {
+              return {
+                recoveryTimedOut: true,
+                tabId,
+                registrationStatus: "registration_pending",
+              };
+            }
+            break;
+          }
           if (!missingReceiverError(error)) throw error;
         }
         await sleep(100);
@@ -1712,43 +1871,68 @@ function mutateQueuedInsertState(mutator) {
   return run;
 }
 
-async function queuedInsertStateForConversation(convKey) {
-  return queuedInsertStatus(await readQueuedInsertState(), convKey);
+function queuedInsertActorAccountRef(tabId) {
+  const validTab = Number.isInteger(tabId) && tabId > 0;
+  const scope = validTab && typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  const identityStatus = validTab && typeof getTabIdentityStatus === "function"
+    ? getTabIdentityStatus(tabId)
+    : "unobserved";
+  const accountRef = typeof scope?.accountRef === "string" && scope.accountRef.trim()
+    ? scope.accountRef.trim()
+    : null;
+  return { accountRef, identityStatus };
 }
 
-async function queuedInsertStateForConversationStrict(convKey) {
-  return queuedInsertStatus(await readQueuedInsertStateStrict(), convKey);
+async function queuedInsertStateForConversation(convKey, options = {}) {
+  return queuedInsertStatus(await readQueuedInsertState(), convKey, options);
 }
 
-async function enqueueQueuedInsertForConversation(convKey, text) {
+async function queuedInsertStateForConversationStrict(convKey, options = {}) {
+  return queuedInsertStatus(await readQueuedInsertStateStrict(), convKey, options);
+}
+
+async function enqueueQueuedInsertForConversation(convKey, text, options = {}) {
   const id = typeof crypto?.randomUUID === "function"
     ? `qi:${crypto.randomUUID()}`
     : `qi:${Date.now().toString(36)}:${Math.random().toString(36).slice(2)}`;
-  return mutateQueuedInsertState((state) => enqueueQueuedInsert(state, convKey, text, { id }));
-}
-
-async function ackQueuedInsertForConversation(convKey, entryIds) {
-  return mutateQueuedInsertState((state) => ({
-    ok: true,
-    state: ackQueuedInsertBatch(state, convKey, entryIds),
+  return mutateQueuedInsertState((state) => enqueueQueuedInsert(state, convKey, text, {
+    id,
+    accountRef: options?.accountRef ?? null,
   }));
 }
 
-async function clearQueuedInsertForConversation(convKey) {
+async function ackQueuedInsertForConversation(convKey, entryIds, options = {}) {
   return mutateQueuedInsertState((state) => ({
     ok: true,
-    state: clearQueuedInserts(state, convKey),
+    state: ackQueuedInsertBatch(state, convKey, entryIds, {
+      accountRef: options?.accountRef ?? null,
+    }),
   }));
 }
 
-async function moveQueuedInsertForHandoff(sourceConvKey, targetConvKey, targetTabId = null) {
-  const result = await mutateQueuedInsertState((state) => moveQueuedInserts(state, sourceConvKey, targetConvKey));
+async function clearQueuedInsertForConversation(convKey, options = {}) {
+  return mutateQueuedInsertState((state) => ({
+    ok: true,
+    state: clearQueuedInserts(state, convKey, {
+      accountRef: options?.accountRef ?? null,
+    }),
+  }));
+}
+
+async function moveQueuedInsertForHandoff(sourceConvKey, targetConvKey, targetTabId = null, options = {}) {
+  const actorAccountRef = options?.accountRef
+    ?? (Number.isInteger(targetTabId) ? queuedInsertActorAccountRef(targetTabId).accountRef : null);
+  const result = await mutateQueuedInsertState((state) => moveQueuedInserts(state, sourceConvKey, targetConvKey, {
+    accountRef: actorAccountRef,
+  }));
   if (!result.ok) {
     callLog(`queued insert handoff migration skipped ${sourceConvKey} -> ${targetConvKey}: ${result.error}`);
     return result;
   }
   if (result.moved_count > 0) {
-    const status = queuedInsertStatus(result.state, targetConvKey);
+    const status = queuedInsertStatus(result.state, targetConvKey, { accountRef: actorAccountRef });
     notifyQueuedInsertState(targetTabId, targetConvKey, status, { migrated: result.moved_count });
     callLog(`moved ${result.moved_count} queued insert(s) to handoff target ${targetConvKey}`);
   }
@@ -1771,22 +1955,42 @@ function notifyQueuedInsertState(tabId, convKey, status, extra = {}) {
 async function flushQueuedInsert(convKey, tabId, reason = "manual") {
   if (!convKey) return { ok: false, error: "conversation-required" };
   if (!tabId) return { ok: false, error: "tab-unavailable" };
-  if (queuedInsertInFlight.has(convKey)) {
+  const actor = queuedInsertActorAccountRef(tabId);
+  if (actor.identityStatus === "missing" || actor.identityStatus === "switching") {
+    return {
+      ok: false,
+      queued: true,
+      error: "account-identity-unavailable",
+      status: { count: 0, chars: 0, oldest_at: null },
+    };
+  }
+  const flightKey = `${convKey}::${actor.accountRef || ""}`;
+  if (queuedInsertInFlight.has(flightKey)) {
     return {
       ok: false,
       queued: true,
       blocked: "queue-in-flight",
-      status: await queuedInsertStateForConversation(convKey),
+      status: await queuedInsertStateForConversation(convKey, { accountRef: actor.accountRef }),
     };
   }
-  queuedInsertInFlight.add(convKey);
+  queuedInsertInFlight.add(flightKey);
   try {
     const state = await readQueuedInsertStateStrict();
-    const batch = queuedInsertBatch(state, convKey);
+    const batch = queuedInsertBatch(state, convKey, { accountRef: actor.accountRef });
     if (!batch) {
-      const status = queuedInsertStatus(state, convKey);
+      const status = queuedInsertStatus(state, convKey, { accountRef: actor.accountRef });
       notifyQueuedInsertState(tabId, convKey, status);
       return { ok: true, queued: false, delivered: false, reason: "queue-empty", status };
+    }
+    const batchAccountRef = batch.account_ref || actor.accountRef || null;
+    let expectedSessionRef = null;
+    if (typeof browserSessionTargets !== "undefined") {
+      for (const [sessionRef, target] of browserSessionTargets.entries()) {
+        if (!target || target.tabId !== tabId || target.convKey !== convKey) continue;
+        if (batchAccountRef && target.accountRef && target.accountRef !== batchAccountRef) continue;
+        expectedSessionRef = sessionRef;
+        break;
+      }
     }
     let delivery;
     try {
@@ -1797,28 +2001,31 @@ async function flushQueuedInsert(convKey, tabId, reason = "manual") {
         text: batch.text,
         count: batch.count,
         reason,
+        ...(batchAccountRef ? { expectedAccountRef: batchAccountRef } : {}),
+        ...(expectedSessionRef ? { expectedSessionRef } : {}),
       });
     } catch (e) {
       return {
         ok: false,
         queued: true,
         error: e?.message || "queue-delivery-failed",
-        status: queuedInsertStatus(state, convKey),
+        status: queuedInsertStatus(state, convKey, { accountRef: actor.accountRef }),
       };
     }
     if (!delivery?.ok) {
-      const status = queuedInsertStatus(state, convKey);
+      const status = queuedInsertStatus(state, convKey, { accountRef: actor.accountRef });
       notifyQueuedInsertState(tabId, convKey, status, { blocked: delivery?.blocked || delivery?.error || null });
       return {
         ok: false,
         queued: true,
         blocked: delivery?.blocked || null,
         error: delivery?.error || "queue-delivery-failed",
+        ...(delivery?.identityInvalidated ? { identityInvalidated: true } : {}),
         status,
       };
     }
-    await ackQueuedInsertForConversation(convKey, batch.entry_ids);
-    const status = await queuedInsertStateForConversation(convKey);
+    await ackQueuedInsertForConversation(convKey, batch.entry_ids, { accountRef: batchAccountRef });
+    const status = await queuedInsertStateForConversation(convKey, { accountRef: actor.accountRef });
     notifyQueuedInsertState(tabId, convKey, status, { delivered: batch.count, batch_id: batch.batch_id });
     return {
       ok: true,
@@ -1829,7 +2036,7 @@ async function flushQueuedInsert(convKey, tabId, reason = "manual") {
       status,
     };
   } finally {
-    queuedInsertInFlight.delete(convKey);
+    queuedInsertInFlight.delete(flightKey);
   }
 }
 
@@ -3794,36 +4001,199 @@ async function setLocalBrowserWebchatControlConsent() {
 }
 
 async function recoverOpenChatGptBrowserRegistry() {
-  let tabs = [];
-  let recoverySites = null;
-  try {
-    const providers = supportedBrowserRegistryProviders();
-    recoverySites = new Set(providers.map((entry) => entry.site));
-    tabs = await chrome.tabs.query({
-      url: providers.map((entry) => entry.tabPattern),
-    });
-  } catch (_) {
-    return { observed: 0 };
+  const opts = arguments[0] && typeof arguments[0] === "object" ? arguments[0] : {};
+  const hasCustomOpts = Boolean(
+    opts.tabTimeoutMs !== undefined
+    || opts.chainTimeoutMs !== undefined
+    || opts.retryCooldownMs !== undefined
+    || opts.now !== undefined
+    || opts.setTimer !== undefined
+    || opts.clearTimer !== undefined,
+  );
+  if (!hasCustomOpts
+      && typeof browserRegistryRecoveryInFlight !== "undefined"
+      && browserRegistryRecoveryInFlight) {
+    return browserRegistryRecoveryInFlight;
   }
-  let observed = 0;
-  for (const tab of tabs) {
-    if (!tab?.id) continue;
+
+  const runRecovery = async () => {
+    const tabTimeoutMs = Number(opts.tabTimeoutMs) > 0
+      ? Number(opts.tabTimeoutMs)
+      : (typeof BROWSER_RECOVERY_TAB_TIMEOUT_MS === "number" ? BROWSER_RECOVERY_TAB_TIMEOUT_MS : 5000);
+    const chainTimeoutMs = Number(opts.chainTimeoutMs) > 0
+      ? Number(opts.chainTimeoutMs)
+      : (typeof BROWSER_RECOVERY_CHAIN_TIMEOUT_MS === "number" ? BROWSER_RECOVERY_CHAIN_TIMEOUT_MS : 15000);
+    const retryCooldownMs = Number(opts.retryCooldownMs) >= 0
+      ? Number(opts.retryCooldownMs)
+      : (typeof BROWSER_RECOVERY_RETRY_COOLDOWN_MS === "number" ? BROWSER_RECOVERY_RETRY_COOLDOWN_MS : 30000);
+    const nowFn = typeof opts.now === "function" ? opts.now : Date.now;
+    const setTimerFn = typeof opts.setTimer === "function" ? opts.setTimer : setTimeout;
+    const clearTimerFn = typeof opts.clearTimer === "function" ? opts.clearTimer : clearTimeout;
+    const cooldownMap = typeof browserRegistryRecoveryCooldownUntil !== "undefined"
+      ? browserRegistryRecoveryCooldownUntil
+      : (recoverOpenChatGptBrowserRegistry._cooldownMap ||= new Map());
+
+    const startedAt = nowFn();
+    const chainDeadline = chainTimeoutMs > 0 ? startedAt + chainTimeoutMs : Infinity;
+    let tabs = [];
+    let recoverySites = null;
     try {
-      // The opaque page-identity handshake is the only recovery trigger here,
-      // with an explicit refresh so an already-registered tab that still holds
-      // a previous generation's opaque refs re-runs the content-side
-      // registerCurrentConversation("identity-recovery"). That ordinary content
-      // registration is the single identity source and publishes
-      // provider/account/space/session facts through h2w_register. Background
-      // never receives raw account identity on this handshake and does not
-      // implement a second identity source.
-      const pageInfo = await conversationInfoForTab(tab.id, { refreshObservation: true });
-      if (recoverySites.has(pageInfo?.site) && pageInfo?.convKey) observed += 1;
-    } catch (error) {
-      callLog("browser registry recovery failed:", error?.message || String(error));
+      const providers = supportedBrowserRegistryProviders();
+      recoverySites = new Set(providers.map((entry) => entry.site));
+      tabs = await chrome.tabs.query({
+        url: providers.map((entry) => entry.tabPattern),
+      });
+    } catch (_) {
+      return { observed: 0 };
     }
+
+    const TIMEOUT_SENTINEL = Symbol("recovery-tab-timeout");
+    let totalTabs = 0;
+    let observed = 0;
+    let timedOut = 0;
+    let failed = 0;
+    let cooldownSkipped = 0;
+    let chainCapped = false;
+    let chainCappedSkipped = 0;
+
+    for (const tab of tabs) {
+      if (!tab?.id) continue;
+      totalTabs += 1;
+      const currentNow = nowFn();
+      const remainingChainMs = Number.isFinite(chainDeadline) ? chainDeadline - currentNow : tabTimeoutMs;
+      if (remainingChainMs <= 0) {
+        chainCapped = true;
+        chainCappedSkipped += 1;
+        continue;
+      }
+      const cooldownUntil = cooldownMap.get(tab.id) || 0;
+      if (cooldownUntil > currentNow) {
+        cooldownSkipped += 1;
+        continue;
+      }
+      const tabBudgetMs = Number.isFinite(chainDeadline)
+        ? Math.min(tabTimeoutMs, remainingChainMs)
+        : tabTimeoutMs;
+      let timer = null;
+      try {
+        // The opaque page-identity handshake is the only recovery trigger here,
+        // with an explicit refresh so an already-registered tab that still holds
+        // a previous generation's opaque refs re-runs the content-side
+        // registerCurrentConversation("identity-recovery"). That ordinary content
+        // registration is the single identity source and publishes
+        // provider/account/space/session facts through h2w_register. Background
+        // never receives raw account identity on this handshake and does not
+        // implement a second identity source.
+        const probePromise = Promise.resolve(
+          conversationInfoForTab(tab.id, {
+            refreshObservation: true,
+            timeoutMs: tabBudgetMs,
+            allowReload: true,
+            failOnTimeout: true,
+            now: nowFn,
+            setTimer: setTimerFn,
+            clearTimer: clearTimerFn,
+          }),
+        );
+        const outcome = tabBudgetMs > 0
+          ? await Promise.race([
+              probePromise,
+              new Promise((resolve) => {
+                timer = setTimerFn(() => resolve(TIMEOUT_SENTINEL), tabBudgetMs);
+                timer?.unref?.();
+              }),
+            ])
+          : await probePromise;
+        if (outcome === TIMEOUT_SENTINEL || outcome?.recoveryTimedOut === true) {
+          timedOut += 1;
+          if (retryCooldownMs > 0) cooldownMap.set(tab.id, nowFn() + retryCooldownMs);
+          callLog(`browser registry recovery tab timeout tab=${tab.id} budgetMs=${tabBudgetMs}`);
+          continue;
+        }
+        if (recoverySites.has(outcome?.site) && outcome?.convKey) {
+          observed += 1;
+          cooldownMap.delete(tab.id);
+        }
+      } catch (error) {
+        failed += 1;
+        if (retryCooldownMs > 0) cooldownMap.set(tab.id, nowFn() + retryCooldownMs);
+        callLog("browser registry recovery failed:", error?.message || String(error));
+      } finally {
+        if (timer !== null) clearTimerFn(timer);
+      }
+    }
+
+    const finishedAt = nowFn();
+    for (const [cooledTabId, until] of cooldownMap.entries()) {
+      if (until <= finishedAt) cooldownMap.delete(cooledTabId);
+    }
+    const status = chainCapped
+      ? "chain_capped"
+      : (timedOut > 0
+        ? "partial_timeout"
+        : (failed > 0 ? "partial_failed" : (cooldownSkipped > 0 ? "cooldown_skipped" : "ok")));
+    const snapshot = {
+      last_run_started_at: startedAt,
+      last_run_finished_at: finishedAt,
+      last_duration_ms: Math.max(0, finishedAt - startedAt),
+      total_tabs: totalTabs,
+      observed,
+      timed_out: timedOut,
+      failed,
+      cooldown_skipped: cooldownSkipped,
+      chain_capped: chainCapped,
+      chain_capped_skipped: chainCappedSkipped,
+      tab_timeout_ms: tabTimeoutMs,
+      chain_timeout_ms: chainTimeoutMs,
+      retry_cooldown_ms: retryCooldownMs,
+      active_cooldown_tabs: cooldownMap.size,
+      status,
+    };
+    if (typeof browserRegistryRecoveryDiagnostics !== "undefined") {
+      browserRegistryRecoveryDiagnostics = snapshot;
+    }
+    recoverOpenChatGptBrowserRegistry._lastDiagnostics = snapshot;
+    if (chainCapped || timedOut > 0 || cooldownSkipped > 0) {
+      callLog(
+        `browser registry recovery summary status=${status} observed=${observed} timed_out=${timedOut} cooldown_skipped=${cooldownSkipped} chain_capped_skipped=${chainCappedSkipped} durationMs=${snapshot.last_duration_ms}`,
+      );
+    }
+    return { observed };
+  };
+
+  const pending = runRecovery().finally(() => {
+    if (typeof browserRegistryRecoveryInFlight !== "undefined"
+        && browserRegistryRecoveryInFlight === pending) {
+      browserRegistryRecoveryInFlight = null;
+    }
+  });
+  if (!hasCustomOpts && typeof browserRegistryRecoveryInFlight !== "undefined") {
+    browserRegistryRecoveryInFlight = pending;
   }
-  return { observed };
+  return pending;
+}
+
+function getBrowserRegistryRecoveryDiagnostics() {
+  const source = typeof browserRegistryRecoveryDiagnostics !== "undefined"
+    ? browserRegistryRecoveryDiagnostics
+    : recoverOpenChatGptBrowserRegistry._lastDiagnostics;
+  if (!source) return null;
+  const cooldownMap = typeof browserRegistryRecoveryCooldownUntil !== "undefined"
+    ? browserRegistryRecoveryCooldownUntil
+    : recoverOpenChatGptBrowserRegistry._cooldownMap;
+  return {
+    ...source,
+    active_cooldown_tabs: cooldownMap ? cooldownMap.size : Number(source.active_cooldown_tabs || 0),
+  };
+}
+
+function clearTabBrowserRegistryRecoveryCooldown(tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  const cooldownMap = typeof browserRegistryRecoveryCooldownUntil !== "undefined"
+    ? browserRegistryRecoveryCooldownUntil
+    : recoverOpenChatGptBrowserRegistry._cooldownMap;
+  if (!cooldownMap) return false;
+  return cooldownMap.delete(tabId);
 }
 
 // ---- #632 browser endpoint runtime reconciliation (begin) ----
@@ -5696,7 +6066,7 @@ async function handleBrowserActuation(command) {
               "id_conflict_unverified_email", "id_namespace_unconfirmed",
               "email_conflict",
               "account_changed", "project_changed", "identity_rate_limited",
-              "provider_readback_unavailable",
+              "provider_readback_unavailable", "registration_pending",
               "background_unavailable", "registry_observed", "registry_unobserved",
             ].includes(status)) probeRegistrationStatus = status;
             const relation = response?.identityRelation;
@@ -8283,7 +8653,19 @@ async function maybeIdleNudge(msg) {
 async function maybeIdleNudgeInner(msg) {
   const convKey = msg.convKey;
   if (!convKey) return rememberIdleNudge("", { nudged: false, reason: "no_conv" });
-  const queued = await queuedInsertStateForConversation(convKey);
+  const senderTabId = Number.isInteger(msg?._senderTabId) && msg._senderTabId > 0 ? msg._senderTabId : null;
+  const senderActor = senderTabId && typeof queuedInsertActorAccountRef === "function"
+    ? queuedInsertActorAccountRef(senderTabId)
+    : { accountRef: null, identityStatus: "unobserved" };
+  const bindings = await loadBindings();
+  const convBindings = bindingsForConv(bindings, convKey);
+  const actorBindings = senderTabId && typeof filterBindingsForTabActor === "function"
+    ? filterBindingsForTabActor(convBindings, senderTabId)
+    : convBindings;
+  const primary = actorBindings[0] || null;
+  const queueAccountRef = senderActor.accountRef
+    || (typeof bindingOwningAccountRef === "function" ? bindingOwningAccountRef(primary) : null);
+  const queued = await queuedInsertStateForConversation(convKey, { accountRef: queueAccountRef });
   if (queued.count > 0) {
     return rememberIdleNudge(convKey, {
       nudged: false,
@@ -8304,8 +8686,6 @@ async function maybeIdleNudgeInner(msg) {
     assistantText: msg.assistantText || "",
     endedAt: msg.endedAt || Date.now(),
   });
-  const bindings = await loadBindings();
-  const primary = primaryBindingForConv(bindings, convKey);
   if (!primary) return rememberIdleNudge(convKey, { nudged: false, reason: "unbound" });
   const b = primary;
 
@@ -8823,6 +9203,99 @@ async function deliverWakeToTab(b, payload, options = null) {
   if (!isTokenCurrent()) {
     return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
   }
+
+  const ownerAccountRef = typeof bindingOwningAccountRef === "function"
+    ? bindingOwningAccountRef(b)
+    : (typeof b?.browser_account_ref === "string" && b.browser_account_ref.trim()
+      ? b.browser_account_ref.trim()
+      : null);
+  const allowUrlRecovery = options?.allowUrlRecovery !== false;
+  const tabTimeoutMs = Number(options?.tabTimeoutMs) > 0
+    ? Number(options.tabTimeoutMs)
+    : (typeof BROWSER_RECOVERY_TAB_TIMEOUT_MS === "number" ? BROWSER_RECOVERY_TAB_TIMEOUT_MS : 5000);
+  const chainTimeoutMs = Number(options?.chainTimeoutMs) > 0
+    ? Number(options.chainTimeoutMs)
+    : (typeof BROWSER_RECOVERY_CHAIN_TIMEOUT_MS === "number" ? BROWSER_RECOVERY_CHAIN_TIMEOUT_MS : 15000);
+  const nowFn = typeof options?.now === "function" ? options.now : Date.now;
+  const setTimerFn = typeof options?.setTimer === "function" ? options.setTimer : setTimeout;
+  const clearTimerFn = typeof options?.clearTimer === "function" ? options.clearTimer : clearTimeout;
+
+  const sessionRefForTab = (tabId, accountRef) => {
+    if (!tabId || typeof browserSessionTargets === "undefined") return null;
+    for (const [sessionRef, target] of browserSessionTargets.entries()) {
+      if (!target || target.tabId !== tabId || target.convKey !== deliveryConvKey) continue;
+      if (accountRef && target.accountRef && target.accountRef !== accountRef) continue;
+      return sessionRef;
+    }
+    return null;
+  };
+
+  const payloadForTab = (tabId) => {
+    if (!ownerAccountRef) return payload;
+    const expectedSessionRef = sessionRefForTab(tabId, ownerAccountRef);
+    return {
+      ...payload,
+      data: {
+        ...(payload?.data || {}),
+        requireAccountIdentity: true,
+        expectedConvKey: deliveryConvKey,
+        ...(expectedSessionRef ? { expectedSessionRef } : {}),
+      },
+    };
+  };
+
+  const verifyTabAccountForDelivery = async (tabId, budgetMs) => {
+    if (!ownerAccountRef) return { ok: true, accountRef: null };
+    const scope = typeof browserTabScopes !== "undefined" ? (browserTabScopes.get(tabId) || null) : null;
+    const idStatus = typeof getTabIdentityStatus === "function" ? getTabIdentityStatus(tabId) : "unobserved";
+    if (scope?.accountRef) {
+      if (scope.accountRef === ownerAccountRef) return { ok: true, accountRef: scope.accountRef };
+      return { ok: false, reason: "account_mismatch", confirmedConflict: true, actorAccountRef: scope.accountRef };
+    }
+    if (idStatus === "missing" || idStatus === "switching") {
+      return { ok: false, reason: "identity_missing", confirmedConflict: true, actorAccountRef: null };
+    }
+    if (typeof conversationInfoForTab === "function" && budgetMs > 0) {
+      try {
+        const refreshed = await conversationInfoForTab(tabId, {
+          refreshObservation: true,
+          timeoutMs: budgetMs,
+          allowReload: false,
+          failOnTimeout: true,
+          now: nowFn,
+          setTimer: setTimerFn,
+          clearTimer: clearTimerFn,
+        });
+        if (!isTokenCurrent()) {
+          return { ok: false, reason: "experimental-site-disabled", confirmedConflict: false };
+        }
+        if (refreshed?.recoveryTimedOut === true) {
+          return { ok: false, reason: "tab_timeout", confirmedConflict: false };
+        }
+        const scope2 = typeof browserTabScopes !== "undefined" ? (browserTabScopes.get(tabId) || null) : null;
+        const idStatus2 = typeof getTabIdentityStatus === "function" ? getTabIdentityStatus(tabId) : "unobserved";
+        if (scope2?.accountRef) {
+          if (scope2.accountRef === ownerAccountRef) return { ok: true, accountRef: scope2.accountRef };
+          return { ok: false, reason: "account_mismatch", confirmedConflict: true, actorAccountRef: scope2.accountRef };
+        }
+        if (idStatus2 === "missing" || idStatus2 === "switching") {
+          return { ok: false, reason: "identity_missing", confirmedConflict: true, actorAccountRef: null };
+        }
+      } catch (_) {}
+    }
+    return { ok: false, reason: "identity_unobserved", confirmedConflict: false, actorAccountRef: null };
+  };
+
+  const recordRouteDiag = (diag) => {
+    if (typeof browserRouteRecoveryDiagnostics !== "undefined") {
+      browserRouteRecoveryDiagnostics = diag;
+    }
+    deliverWakeToTab._lastDiagnostics = diag;
+  };
+
+  let rejectedDirectTabId = null;
+  let directRejectReason = null;
+
   // 1) Send directly to the latest registered tabId.
   if (b.tabId) {
     try {
@@ -8837,12 +9310,65 @@ async function deliverWakeToTab(b, payload, options = null) {
       if (!isTokenCurrent()) {
         return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
       }
-      const result = await chrome.tabs.sendMessage(b.tabId, payload);
-      callLog(`wake sent to tab ${b.tabId}`, JSON.stringify(result || {}));
-      return result || { ok: true };
+      const ownership = await verifyTabAccountForDelivery(b.tabId, tabTimeoutMs);
+      if (!isTokenCurrent()) {
+        return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+      }
+      if (!ownership.ok) {
+        rejectedDirectTabId = b.tabId;
+        directRejectReason = ownership.reason;
+        if (ownership.confirmedConflict
+            && typeof revokeBindingDeliveryEligibilityForTab === "function"
+            && (b.storeKey || b.workspace_id)) {
+          const currentBindings = await loadBindings();
+          if (revokeBindingDeliveryEligibilityForTab(
+            currentBindings,
+            b.tabId,
+            ownership.actorAccountRef || null,
+            { confirmedMissing: ownership.reason === "identity_missing" },
+          )) {
+            await saveBindings(currentBindings);
+          }
+          b.tabId = null;
+          b.tabUrl = null;
+        }
+        if (!allowUrlRecovery) {
+          recordRouteDiag({
+            last_at: nowFn(),
+            last_reason: ownership.reason,
+            checked_tabs: 1,
+            rejected_account_mismatch: ownership.reason === "account_mismatch" ? 1 : 0,
+            rejected_identity_missing: ownership.reason === "identity_missing" ? 1 : 0,
+            rejected_identity_unobserved: ownership.reason === "identity_unobserved" ? 1 : 0,
+            timed_out_tabs: ownership.reason === "tab_timeout" ? 1 : 0,
+            chain_capped: false,
+            recovered: false,
+            duration_ms: 0,
+          });
+          return { ok: false, reason: ownership.reason, error: ownership.reason };
+        }
+      } else {
+        const result = await chrome.tabs.sendMessage(b.tabId, payloadForTab(b.tabId));
+        callLog(`wake sent to tab ${b.tabId}`, JSON.stringify(result || {}));
+        if (result?.identityInvalidated === true) {
+          return { ok: false, reason: result?.error || "account_mismatch", ...result };
+        }
+        return result || { ok: true };
+      }
     } catch (e) { /* Stale tab; recover by URL. */ }
   }
+  if (!allowUrlRecovery) {
+    return { ok: false, reason: directRejectReason || "no_tab" };
+  }
   // 2) Recover by conversation URL after page refresh or browser restart.
+  const startedAt = nowFn();
+  const chainDeadline = chainTimeoutMs > 0 ? startedAt + chainTimeoutMs : Infinity;
+  let checkedTabs = 0;
+  let rejectedMismatch = directRejectReason === "account_mismatch" ? 1 : 0;
+  let rejectedMissing = directRejectReason === "identity_missing" ? 1 : 0;
+  let rejectedUnobserved = directRejectReason === "identity_unobserved" ? 1 : 0;
+  let timedOutTabs = directRejectReason === "tab_timeout" ? 1 : 0;
+  let chainCapped = false;
   try {
     if (!isTokenCurrent()) {
       return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
@@ -8857,23 +9383,97 @@ async function deliverWakeToTab(b, payload, options = null) {
       if (!isTokenCurrent()) {
         return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
       }
+      if (!t?.id || t.id === rejectedDirectTabId) continue;
+      if (typeof browserConversationInfoFromSupportedUrl === "function") {
+        const parsedLive = browserConversationInfoFromSupportedUrl(t.url);
+        if (parsedLive?.convKey && parsedLive.convKey !== deliveryConvKey) continue;
+      }
+      const remainingMs = Number.isFinite(chainDeadline) ? chainDeadline - nowFn() : tabTimeoutMs;
+      if (remainingMs <= 0) {
+        chainCapped = true;
+        break;
+      }
+      checkedTabs += 1;
+      const ownership = await verifyTabAccountForDelivery(
+        t.id,
+        Number.isFinite(chainDeadline) ? Math.min(tabTimeoutMs, remainingMs) : tabTimeoutMs,
+      );
+      if (!isTokenCurrent()) {
+        return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+      }
+      if (!ownership.ok) {
+        if (ownership.reason === "account_mismatch") rejectedMismatch += 1;
+        else if (ownership.reason === "identity_missing") rejectedMissing += 1;
+        else if (ownership.reason === "tab_timeout") timedOutTabs += 1;
+        else rejectedUnobserved += 1;
+        continue;
+      }
       try {
-        const result = await chrome.tabs.sendMessage(t.id, payload);
-        b.tabId = t.id;
-        b.tabUrl = t.url;
+        const result = await chrome.tabs.sendMessage(t.id, payloadForTab(t.id));
+        if (result?.identityInvalidated === true) {
+          rejectedMismatch += 1;
+          continue;
+        }
         const bindings = await loadBindings();
         if (!isTokenCurrent()) {
           return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
         }
         const sk = bindingStoreKeyFromBinding(b);
-        if (sk && bindings[sk]) bindings[sk].tabId = t.id;
-        await saveBindings(bindings);
+        const liveActorAccountRef = typeof browserTabScopes !== "undefined"
+          ? (browserTabScopes.get(t.id)?.accountRef || null)
+          : null;
+        const canRebind = !sk || !bindings[sk] || typeof evaluateBindingAccountOwnership !== "function"
+          || evaluateBindingAccountOwnership(bindings[sk], liveActorAccountRef, { confirmedMissing: true }).allowed;
+        if (canRebind) {
+          b.tabId = t.id;
+          b.tabUrl = t.url;
+          if (sk && bindings[sk]) {
+            bindings[sk].tabId = t.id;
+            bindings[sk].tabUrl = t.url;
+          }
+          await saveBindings(bindings);
+        }
+        recordRouteDiag({
+          last_at: nowFn(),
+          last_reason: "recovered",
+          checked_tabs: checkedTabs,
+          rejected_account_mismatch: rejectedMismatch,
+          rejected_identity_missing: rejectedMissing,
+          rejected_identity_unobserved: rejectedUnobserved,
+          timed_out_tabs: timedOutTabs,
+          chain_capped: false,
+          recovered: true,
+          duration_ms: Math.max(0, nowFn() - startedAt),
+        });
         callLog(`wake sent to recovered tab ${t.id} (${t.url})`, JSON.stringify(result || {}));
         return result || { ok: true };
       } catch (e) { /* No content script in this tab; try the next match. */ }
     }
-    callLog(`no reachable tab for convKey=${deliveryConvKey}; retaining binding for registration recovery`);
-    return { ok: false, reason: "no_tab" };
+    const failReason = chainCapped
+      ? "route_recovery_timeout"
+      : (rejectedMismatch > 0
+        ? "account_mismatch"
+        : (rejectedMissing > 0
+          ? "identity_missing"
+          : (timedOutTabs > 0
+            ? "route_recovery_timeout"
+            : (rejectedUnobserved > 0 ? "identity_unobserved" : "no_tab"))));
+    recordRouteDiag({
+      last_at: nowFn(),
+      last_reason: failReason,
+      checked_tabs: checkedTabs,
+      rejected_account_mismatch: rejectedMismatch,
+      rejected_identity_missing: rejectedMissing,
+      rejected_identity_unobserved: rejectedUnobserved,
+      timed_out_tabs: timedOutTabs,
+      chain_capped: chainCapped,
+      recovered: false,
+      duration_ms: Math.max(0, nowFn() - startedAt),
+    });
+    callLog(
+      `no reachable tab for convKey=${deliveryConvKey}; reason=${failReason} checked=${checkedTabs} mismatch=${rejectedMismatch} missing=${rejectedMissing} unobserved=${rejectedUnobserved} timeout=${timedOutTabs}`,
+    );
+    return { ok: false, reason: failReason };
   } catch (e) {
     callLog("route recovery failed:", e.message);
     return { ok: false, reason: "route_failed", error: e.message };
@@ -8887,7 +9487,11 @@ async function manualDirectContinue(tabId, convKey, expToken = null) {
   if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const bindings = await loadBindings();
   if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
-  const binding = primaryBindingForConv(bindings, convKey);
+  const convBindings = bindingsForConv(bindings, convKey);
+  const actorBindings = typeof filterBindingsForTabActor === "function"
+    ? filterBindingsForTabActor(convBindings, tabId)
+    : convBindings;
+  const binding = actorBindings[0] || null;
   const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
   return deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
@@ -8897,7 +9501,7 @@ async function manualDirectContinue(tabId, convKey, expToken = null) {
       autoAllow: false,
       requiredApps: bindingRequiredApps(binding),
     },
-  }, { experimentalToken: expToken });
+  }, { experimentalToken: expToken, allowUrlRecovery: false });
 }
 
 async function manualHerdrStatusContinue(_tabId, convKey, expToken = null) {
@@ -8987,8 +9591,14 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
 
   const bindings = await loadBindings();
   if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
+  if (typeof filterBindingsForTabActor === "function") {
+    for (const [k, v] of Object.entries(bindings || {})) {
+      if (filterBindingsForTabActor([v], tabId).length === 0) delete bindings[k];
+    }
+  }
   const binding = primaryBindingForConv(bindings, convKey);
-  const result = await deliverWakeToTab({ tabId, convKey, site: expToken?.site || "chatgpt" }, {
+  const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
+  const result = await deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
     data: {
       template: verdict.nudgeText,
@@ -8997,7 +9607,7 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
       autoAllow: false,
       requiredApps: bindingRequiredApps(binding),
     },
-  }, { experimentalToken: expToken });
+  }, { experimentalToken: expToken, allowUrlRecovery: false });
   if (!result?.ok) {
     return rememberIdleNudge(convKey, {
       ok: false,
@@ -9016,6 +9626,13 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, e
     raw: verdict.raw,
     send: verdict.nudgeText,
   });
+}
+
+function getBrowserRouteRecoveryDiagnostics() {
+  const source = typeof browserRouteRecoveryDiagnostics !== "undefined"
+    ? browserRouteRecoveryDiagnostics
+    : deliverWakeToTab._lastDiagnostics;
+  return source ? { ...source } : null;
 }
 
 // ---- Conversation handoff (ChatGPT Project + z.ai persisted chat) ----
@@ -9095,6 +9712,12 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
       transfer.source_conv_key,
       targetInfo.convKey,
       targetTabId || transfer.target_tab_id || null,
+      {
+        accountRef: source.map(bindingOwningAccountRef).find(Boolean)
+          || target.map(bindingOwningAccountRef).find(Boolean)
+          || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
+          || null,
+      },
     );
     void bestEffortDiscardRetiredSourceTab(transfer, targetTabId || transfer.target_tab_id || null);
     return { ok: true, recovered: true, transfer: handoffView(done) };
@@ -9166,6 +9789,12 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
       transfer.source_conv_key,
       targetInfo.convKey,
       targetTabId || transfer.target_tab_id || null,
+      {
+        accountRef: source.map(bindingOwningAccountRef).find(Boolean)
+          || target.map(bindingOwningAccountRef).find(Boolean)
+          || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
+          || null,
+      },
     );
     try {
       if (transfer.source_tab_id) chrome.tabs.sendMessage(transfer.source_tab_id, { type: "h2w_handoff_moved", transferId, targetConvKey: targetInfo.convKey });
@@ -9249,6 +9878,12 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
       transfer.source_conv_key,
       targetInfo.convKey,
       targetTabId || transfer.target_tab_id || null,
+      {
+        accountRef: source.map(bindingOwningAccountRef).find(Boolean)
+          || target.map(bindingOwningAccountRef).find(Boolean)
+          || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
+          || null,
+      },
     );
     try {
       if (transfer.source_tab_id) chrome.tabs.sendMessage(transfer.source_tab_id, { type: "h2w_handoff_moved", transferId, targetConvKey: targetInfo.convKey });
@@ -9331,6 +9966,12 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
     transfer.source_conv_key,
     targetInfo.convKey,
     targetTabId || transfer.target_tab_id || null,
+    {
+      accountRef: source.map(bindingOwningAccountRef).find(Boolean)
+        || target.map(bindingOwningAccountRef).find(Boolean)
+        || browserTabScopes.get(targetTabId || transfer.target_tab_id)?.accountRef
+        || null,
+    },
   );
   try {
     if (transfer.source_tab_id) chrome.tabs.sendMessage(transfer.source_tab_id, { type: "h2w_handoff_moved", transferId, targetConvKey: targetInfo.convKey });
@@ -13281,6 +13922,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           markTabIdentityStatus(sender.tab.id, "missing");
           clearTabRegistrationScopeAndTargets(sender.tab.id);
         }
+        if (browserObservation?.accountRef && sender.tab?.id
+            && isTabRegistrationClaimCurrent(registrationClaim)
+            && typeof clearTabBrowserRegistryRecoveryCooldown === "function") {
+          clearTabBrowserRegistryRecoveryCooldown(sender.tab.id);
+        }
       }
       if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       // #786: this registration is the Runtime's confirmation that the exact
@@ -14155,6 +14801,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         accountDisplay: msg.tabId ? (browserTabScopes.get(msg.tabId)?.accountDisplay || null) : null,
         bindingKey,
         browserEndpoint: browserEndpointView(browserEndpoint),
+        browserRegistryRecovery: typeof getBrowserRegistryRecoveryDiagnostics === "function"
+          ? getBrowserRegistryRecoveryDiagnostics()
+          : null,
+        browserRouteRecovery: typeof getBrowserRouteRecoveryDiagnostics === "function"
+          ? getBrowserRouteRecoveryDiagnostics()
+          : null,
         binding: bindingViewOne,
         sessionBindings,
         idleNudgeLast,
@@ -14556,7 +15208,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "conversation-required", status: { count: 0, chars: 0, oldest_at: null } });
         return;
       }
-      sendResponse({ ok: true, status: await queuedInsertStateForConversationStrict(convKey) });
+      const actor = queuedInsertActorAccountRef(msg.tabId || sender.tab?.id);
+      sendResponse({
+        ok: true,
+        status: await queuedInsertStateForConversationStrict(convKey, { accountRef: actor.accountRef }),
+      });
     })().catch((error) => {
       callLog("queued insert status failed:", error?.message || String(error));
       sendResponse({ ok: false, error: "queue-storage-unavailable" });
@@ -14571,8 +15227,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "conversation-required" });
         return;
       }
-      const result = await enqueueQueuedInsertForConversation(convKey, msg.text || "");
-      const status = result.status || queuedInsertStatus(result.state, convKey);
+      const actor = queuedInsertActorAccountRef(sender.tab?.id);
+      if (actor.identityStatus === "missing" || actor.identityStatus === "switching") {
+        sendResponse({ ok: false, error: "account-identity-unavailable" });
+        return;
+      }
+      const result = await enqueueQueuedInsertForConversation(convKey, msg.text || "", {
+        accountRef: actor.accountRef,
+      });
+      const status = result.status || queuedInsertStatus(result.state, convKey, {
+        accountRef: actor.accountRef,
+      });
       notifyQueuedInsertState(sender.tab?.id, convKey, status);
       sendResponse({ ok: result.ok === true, error: result.error || null, status });
     })().catch((error) => {
@@ -14605,8 +15270,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "conversation-required" });
         return;
       }
-      await clearQueuedInsertForConversation(convKey);
-      const status = await queuedInsertStateForConversation(convKey);
+      const actor = queuedInsertActorAccountRef(sender.tab?.id);
+      await clearQueuedInsertForConversation(convKey, { accountRef: actor.accountRef });
+      const status = await queuedInsertStateForConversation(convKey, { accountRef: actor.accountRef });
       notifyQueuedInsertState(sender.tab?.id, convKey, status, { cleared: true });
       sendResponse({ ok: true, status });
     })().catch((error) => {
@@ -14888,9 +15554,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         startedAt: msg?.startedAt || null,
         nowRaw: msg?.endedAt || Date.now(),
       });
+      const turnEndActor = queuedInsertActorAccountRef(sender.tab?.id);
       let queued;
       try {
-        queued = await queuedInsertStateForConversationStrict(msg.convKey || "");
+        queued = await queuedInsertStateForConversationStrict(msg.convKey || "", {
+          accountRef: turnEndActor.accountRef,
+        });
       } catch (error) {
         callLog("queued insert turn-end read failed:", error?.message || String(error));
         sendResponse({
@@ -14916,7 +15585,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         return;
       }
-      const r = await maybeIdleNudge(msg);
+      const r = await maybeIdleNudge({ ...msg, _senderTabId: sender.tab?.id });
       sendResponse(r);
     })();
     return true;
