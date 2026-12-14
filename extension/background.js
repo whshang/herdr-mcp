@@ -2805,7 +2805,6 @@ async function registerLocalBrowserEndpointOnce() {
     if (response.ok && parsed?.ok === true && parsed.endpoint) {
       browserEndpoint = parsed.endpoint;
       await getBrowserObservationGeneration();
-      await recoverOpenChatGptBrowserRegistry();
       await refreshPushStreamAfterEndpointRegistration().catch((error) => {
         // The endpoint is registered; a failed stream replacement must keep the
         // pending demand for the next trigger, not fail the registration.
@@ -2813,6 +2812,12 @@ async function registerLocalBrowserEndpointOnce() {
           "push stream refresh after browser endpoint re-register failed:",
           error?.message || String(error),
         );
+      });
+      // Run open-tab recovery asynchronously after endpoint registration settles
+      // so h2w_register -> registerLocalBrowserEndpoint ->
+      // recoverOpenChatGptBrowserRegistry -> h2w_get_convkey cannot deadlock.
+      void recoverOpenChatGptBrowserRegistry().catch((error) => {
+        callLog("browser registry recovery failed:", error?.message || String(error));
       });
       return browserEndpoint;
     }
