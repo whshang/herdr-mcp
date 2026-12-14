@@ -40,7 +40,7 @@ pub fn edit_with_topology(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Some(error) = fs_security::reject_operational_root_mutation(topology, &target.root) {
+    if let Some(error) = fs_security::reject_operational_root_mutation_verified(&target) {
         return error;
     }
     let working =
@@ -192,7 +192,7 @@ fn write_bytes_with_topology(
         Ok(value) => value,
         Err(error) => return error,
     };
-    if let Some(error) = fs_security::reject_operational_root_mutation(topology, &target.root) {
+    if let Some(error) = fs_security::reject_operational_root_mutation_verified(&target) {
         return error;
     }
     let working =
