@@ -772,6 +772,11 @@ mod shadow {
                     .push(scan_failed_warning(&candidate.path, error));
                 continue;
             }
+            // A `.cmd`-first shell lets the managed shim win inside its own
+            // directory, so nothing there shadows it.
+            if candidate.in_managed_dir && !exe_first {
+                continue;
+            }
             // These guards apply to every PATH directory, before the managed
             // and earlier-directory branches. Renaming `hm.exe` changes the
             // `argv[0]` its shim forwards; a generation file reached through a
@@ -799,11 +804,6 @@ mod shadow {
                 continue;
             }
             if candidate.in_managed_dir {
-                // A `.cmd`-first shell lets the managed shim win inside this
-                // directory, so no managed repair or warning is needed.
-                if !exe_first {
-                    continue;
-                }
                 if candidate.inside_managed_runtime == Some(false) {
                     match managed_copy_generation(candidate) {
                         Some(generation) => plan.moves.push(ShadowMove {
@@ -1763,8 +1763,13 @@ mod shadow_tests {
             Some(&sha),
             Some(&sha),
         );
-        let plan = decide_shadow_repair(&scan(".COM;.CMD;.BAT;.EXE", vec![probe]));
-        assert!(plan.moves.is_empty() && plan.warnings.is_empty());
+        let hm = candidate("hm.exe", &managed_dir(), true, Some(&sha), Some(&sha));
+        let plan = decide_shadow_repair(&scan(".COM;.CMD;.BAT;.EXE", vec![probe, hm]));
+        assert!(
+            plan.moves.is_empty() && plan.warnings.is_empty(),
+            "{:?}",
+            plan.warnings
+        );
         let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, Vec::new()));
         assert!(plan.moves.is_empty() && plan.warnings.is_empty());
     }
