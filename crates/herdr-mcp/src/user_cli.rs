@@ -1051,7 +1051,7 @@ mod shadow {
     /// directory I/O sits between hash and rename. `read_shadow_dir` cannot
     /// fail, so this has no unreachable `Result`/`Err` path.
     #[cfg(target_os = "windows")]
-    fn scan_and_repair_shadow(
+    pub fn scan_and_repair_shadow(
         home: &Path,
         current_binary: &Path,
         apply: bool,
