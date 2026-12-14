@@ -531,21 +531,30 @@ pub(crate) fn validate_workspace_roots(raw_roots: &[String]) -> Result<Vec<PathB
         }
 
         let real = canonicalize_workspace_root(path, raw)?;
-        if !real.is_dir() {
-            return Err(format!(
-                "invalid workspace_roots entry '{raw}': '{}' must be an existing directory",
-                real.display()
-            ));
-        }
         if crate::fs_security::denied_secret_path(&real) {
             return Err(format!(
                 "unsafe workspace_roots entry '{raw}': resolved path '{}' is a denied secret/credential path",
                 real.display()
             ));
         }
-        if crate::macos_permissions::is_protected_user_path(&real) {
+        #[cfg(target_os = "macos")]
+        match crate::macos_permissions::check_resolved_user_path(&real) {
+            crate::macos_permissions::ProtectedPathCheck::Ordinary => {}
+            crate::macos_permissions::ProtectedPathCheck::Protected => {
+                return Err(format!(
+                    "unsafe workspace_roots entry '{raw}': resolved path '{}' is inside a macOS TCC-protected folder",
+                    real.display()
+                ));
+            }
+            crate::macos_permissions::ProtectedPathCheck::TimedOut => {
+                return Err(format!(
+                    "unsafe workspace_roots entry '{raw}': HOME canonicalization timed out while verifying macOS TCC-protected path safety"
+                ));
+            }
+        }
+        if !real.is_dir() {
             return Err(format!(
-                "unsafe workspace_roots entry '{raw}': resolved path '{}' is inside a macOS TCC-protected folder",
+                "invalid workspace_roots entry '{raw}': '{}' must be an existing directory",
                 real.display()
             ));
         }
@@ -2880,6 +2889,97 @@ mod tests {
         assert!(
             still_registered,
             "same-thread re-entry must leave outer in_flight marker intact"
+        );
+    }
+
+    /// user cannot bypass Documents protection via firmlinked HOME | Given HOME
+    /// spelled via `/System/Volumes/Data` and a symlink pointing to `<primary-home>/Documents/...` |
+    /// When `validate_workspace_roots` checks the symlink | Then it rejects the root
+    /// as inside a macOS TCC-protected folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_validate_workspace_roots_rejects_documents_symlink_when_home_uses_data_firmlink() {
+        use std::os::unix::fs::symlink;
+
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, base, home) = setup_test_home();
+        let real_home = home.canonicalize().unwrap();
+        let primary_docs_proj = real_home.join("Documents").join("docs-proj");
+        fs::create_dir_all(&primary_docs_proj).unwrap();
+
+        let firmlink_home = Path::new("/System/Volumes/Data").join(
+            real_home
+                .strip_prefix("/")
+                .expect("canonical temp home is absolute"),
+        );
+        unsafe {
+            std::env::set_var("HOME", &firmlink_home);
+        }
+
+        let alias = base.join("ordinary-link");
+        symlink(&primary_docs_proj, &alias).unwrap();
+
+        let err = validate_workspace_roots(&[alias.to_string_lossy().into_owned()]).expect_err(
+            "symlink into primary Documents must be rejected when HOME uses Data firmlink",
+        );
+        assert!(
+            err.contains("TCC-protected"),
+            "unexpected rejection reason: {err}"
+        );
+    }
+
+    /// user sees timeout instead of protected-folder error when HOME resolution stalls |
+    /// Given a parked protected probe slot, a symlinked HOME, and an ordinary root whose
+    /// path contains a `Documents` component | When `validate_workspace_roots` checks it |
+    /// Then it reports a HOME canonicalization timeout rather than a TCC-protected folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_validate_workspace_roots_reports_home_timeout_not_protected_folder() {
+        use std::os::unix::fs::symlink;
+
+        const CHILD: &str = "HERDR_TEST_PROJECTS_HOME_TIMEOUT";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, base, home) = setup_test_home();
+        let base_real = base.canonicalize().unwrap();
+        let home_real = home.canonicalize().unwrap();
+        let home_link = base_real.join("home-link");
+        symlink(&home_real, &home_link).unwrap();
+        unsafe {
+            std::env::set_var("HOME", &home_link);
+        }
+        let ordinary_proj = base_real.join("work").join("ordinary-proj");
+        let ordinary_with_docs_component = base_real.join("work").join("Documents").join("proj");
+        fs::create_dir_all(&ordinary_proj).unwrap();
+        fs::create_dir_all(&ordinary_with_docs_component).unwrap();
+
+        let _release = crate::macos_permissions::park_path_probe();
+        assert!(
+            validate_workspace_roots(&[ordinary_proj.to_string_lossy().into_owned()]).is_ok(),
+            "ordinary root without protected components must succeed even with symlinked HOME and parked slot"
+        );
+        assert_eq!(
+            crate::macos_permissions::check_resolved_user_path(&ordinary_with_docs_component),
+            crate::macos_permissions::ProtectedPathCheck::TimedOut,
+            "HOME timeout must be reported as TimedOut, not Protected"
+        );
+        let err = validate_workspace_roots(&[ordinary_with_docs_component
+            .to_string_lossy()
+            .into_owned()])
+        .expect_err("parked resolution with Documents component and symlink HOME must fail closed with timeout");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            !err.contains("inside a macOS TCC-protected folder"),
+            "timeout must not be folded into protected-folder error: {err}"
         );
     }
 }

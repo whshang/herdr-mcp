@@ -49,7 +49,11 @@ const HOST_TOKIO_WORKER_THREADS: usize = 2;
 /// Schema version of the `/health.single_host` object. Promoted from the
 /// candidate-only payload to the production-capable host contract.
 pub(crate) const HOST_HEALTH_SCHEMA_VERSION: u32 = 1;
-const HOST_TOKIO_MAX_BLOCKING_THREADS: usize = 16;
+const HOST_TOTAL_BLOCKING_THREADS: usize = 16;
+// Keep the total blocking thread budget at 16 while reserving MAX_HTTP_CHECKS
+// dedicated admission workers outside Tokio's general blocking pool.
+const HOST_TOKIO_MAX_BLOCKING_THREADS: usize =
+    HOST_TOTAL_BLOCKING_THREADS - mcp_http::MAX_HTTP_CHECKS;
 
 /// Default bounded restart budget for supervised subsystem tasks.
 pub(crate) const DEFAULT_TASK_RESTART_MAX: u32 = 5;

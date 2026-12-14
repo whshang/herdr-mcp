@@ -19,7 +19,8 @@ use super::{
     admitted_backend_gate, admitted_backend_is_core, admitted_backend_is_none,
     attach_runtime_generation_header, caller_mutation_lease_headers, constant_time_eq, epoch_ms,
     expected_runtime_identity_fence, is_stateless_client, json_response,
-    json_response_with_session, session_id, sse_response, wants_sse,
+    json_response_with_session, mcp_blocking_overloaded_response, run_business_blocking,
+    session_id, sse_response, wants_sse,
 };
 use crate::config::{TailnetConfig, normalize_device_id};
 use crate::mcp::{self, RuntimeContext};
@@ -1312,7 +1313,7 @@ async fn post_tailnet_mcp(
 
     #[cfg(test)]
     let lock_token = crate::test_env::lock_token_if_owned();
-    let handled = tokio::task::spawn_blocking(move || {
+    let handled = match run_business_blocking(move || {
         #[cfg(test)]
         let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
         crate::observability::reset_connect_ms();
@@ -1349,7 +1350,15 @@ async fn post_tailnet_mcp(
         let response = mcp::handle(&blocking_request, &context);
         (response, dispatch_started_ms)
     })
-    .await;
+    .await
+    {
+        Ok(handled) => handled,
+        Err(_) => {
+            return mcp_blocking_overloaded_response(
+                request.get("id").cloned().unwrap_or(Value::Null),
+            );
+        }
+    };
 
     let (response, dispatch_started_ms) = match handled {
         Ok(handled) => handled,

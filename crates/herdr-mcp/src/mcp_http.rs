@@ -888,7 +888,8 @@ async fn post_internal_tcc_verify(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr) {
+    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr).await
+    {
         return response;
     }
     if body.len() > 4096 {
@@ -935,9 +936,9 @@ async fn post_internal_tcc_verify(
     };
     let snapshot = match action.as_str() {
         "mark_pending" => controller.mark_pending_verification(),
-        "verify" => match tokio::task::spawn_blocking(move || controller.verify_now()).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
+        "verify" => match run_business_blocking(move || controller.verify_now()).await {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({
@@ -947,6 +948,7 @@ async fn post_internal_tcc_verify(
                     }),
                 );
             }
+            Err(_) => return business_blocking_overloaded_response("/internal/tcc"),
         },
         _ => {
             return json_response(
@@ -987,23 +989,36 @@ fn strict_single_bearer_authorized(headers: &HeaderMap, token: &[u8]) -> bool {
     !provided.is_empty() && constant_time_eq(provided.as_bytes(), token)
 }
 
-fn verify_tailnet_private_entry_request(
+async fn verify_tailnet_private_entry_request(
     state: &TailnetPrivateState,
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
 ) -> Option<Response> {
-    if let Err(message) = crate::runtime_adapter::verify_admitted_backend_config(
-        &state.runtime_backend,
-        &state.admitted_config,
-    ) {
-        return Some(json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({
-                "ok": false,
-                "code": "backend_admission_failed",
-                "error": message,
-            }),
-        ));
+    match verify_http_admission(&state.runtime_backend, &state.admitted_config).await {
+        Ok(()) => {}
+        Err(HttpAdmissionError::Overloaded(message)) => {
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "ok": false,
+                    "code": "backend_admission_overloaded",
+                    "retryable": true,
+                    "delivery_state": "not_delivered",
+                    "error": message,
+                }),
+            ));
+        }
+        Err(HttpAdmissionError::ConfigDrift(message)) => {
+            return Some(json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "ok": false,
+                    "code": "backend_admission_failed",
+                    "retryable": false,
+                    "error": message,
+                }),
+            ));
+        }
     }
     // Must arrive over a real loopback TCP socket (Unix IPC has peer_addr == None).
     let Some(peer) = peer_addr else {
@@ -1072,7 +1087,8 @@ async fn post_internal_tailnet_revocation_sync(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr) {
+    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr).await
+    {
         return response;
     }
     if body.len() > MAX_TAILNET_SYNC_BODY_BYTES {
@@ -1150,7 +1166,8 @@ async fn get_internal_tailnet_state(
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr) {
+    if let Some(response) = verify_tailnet_private_entry_request(&state, &headers, peer_addr).await
+    {
         return response;
     }
     let tailnet_view = state
@@ -1226,6 +1243,294 @@ fn candidate_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+// Reserved dedicated blocking workers for HTTP admission checks, carved out of
+// the host's 16-thread total blocking budget (12 Tokio + 4 admission).
+pub(crate) const MAX_HTTP_CHECKS: usize = 4;
+// Measured under `release-fast` (`opt-level = "s"`): steady-state cache hit is ~1 us
+// (0.3-1.4 ms for 32 concurrent); cold 32-concurrent bursts take 62-131 ms for 128
+// ordinary roots and up to 768 ms for 128 deep symlinked roots (serialized on
+// PROTECTED_PROBE_SLOT). 1500 ms gives ~2x headroom over that worst-case burst
+// while keeping stalled admission fail-fast.
+const HTTP_CHECK_BUDGET: Duration = Duration::from_millis(1500);
+const HTTP_ADMISSION_TIMEOUT_MSG: &str = "backend admission timed out";
+const SSE_OVERLOAD_RETRY_WAIT: Duration = Duration::from_millis(250);
+const MAX_BUSINESS_BLOCKING_ACTIVE: usize = 10;
+const MAX_BUSINESS_BLOCKING_WAITERS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HttpAdmissionError {
+    Overloaded(String),
+    ConfigDrift(String),
+}
+
+type AdmissionJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct AdmissionPoolState {
+    queue: VecDeque<AdmissionJob>,
+    spawned: usize,
+    idle: usize,
+}
+
+pub(crate) struct AdmissionPool {
+    permits: tokio::sync::Semaphore,
+    state: Mutex<AdmissionPoolState>,
+    wake: std::sync::Condvar,
+    limit: usize,
+}
+
+impl AdmissionPool {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::const_new(limit),
+            state: Mutex::new(AdmissionPoolState {
+                queue: VecDeque::new(),
+                spawned: 0,
+                idle: 0,
+            }),
+            wake: std::sync::Condvar::new(),
+            limit,
+        }
+    }
+
+    fn submit(&'static self, job: AdmissionJob) -> Result<(), HttpAdmissionError> {
+        // Queue the job and decide on a new worker in one critical section, the
+        // same one an idle worker uses to decide to exit: either a worker sees
+        // this job, or this submitter sees that worker gone and spawns another.
+        let need_spawn = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.queue.push_back(job);
+            let need = state.idle < state.queue.len() && state.spawned < self.limit;
+            if need {
+                state.spawned += 1;
+            }
+            self.wake.notify_one();
+            need
+        };
+        if need_spawn
+            && let Err(err) = std::thread::Builder::new()
+                .name("herdr-http-admission".to_owned())
+                .spawn(move || self.worker_loop())
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.spawned = state.spawned.saturating_sub(1);
+            return Err(HttpAdmissionError::Overloaded(format!(
+                "backend admission worker spawn failed: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn worker_loop(&'static self) {
+        struct WorkerGuard(&'static AdmissionPool);
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.spawned = state.spawned.saturating_sub(1);
+            }
+        }
+
+        const IDLE_TTL: Duration = Duration::from_secs(30);
+        let guard = WorkerGuard(self);
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        break job;
+                    }
+                    state.idle += 1;
+                    let (next_state, wait_res) = self
+                        .wake
+                        .wait_timeout(state, IDLE_TTL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next_state;
+                    state.idle = state.idle.saturating_sub(1);
+                    if wait_res.timed_out() && state.queue.is_empty() {
+                        // Leave under the same lock a submitter reads, so it
+                        // never counts this exiting worker and queues a job
+                        // that no thread will take.
+                        state.spawned = state.spawned.saturating_sub(1);
+                        std::mem::forget(guard);
+                        return;
+                    }
+                }
+            };
+            job();
+        }
+    }
+}
+
+static HTTP_ADMISSION_POOL: AdmissionPool = AdmissionPool::new(MAX_HTTP_CHECKS);
+
+pub(crate) struct BusinessBlockingOverloaded;
+
+pub(crate) struct BusinessBlockingGate {
+    active: tokio::sync::Semaphore,
+    waiters: tokio::sync::Semaphore,
+}
+
+impl BusinessBlockingGate {
+    pub(crate) const fn new(active_limit: usize, waiter_limit: usize) -> Self {
+        Self {
+            active: tokio::sync::Semaphore::const_new(active_limit),
+            waiters: tokio::sync::Semaphore::const_new(waiter_limit),
+        }
+    }
+
+    pub(crate) async fn run_on<F, T>(
+        &'static self,
+        work: F,
+    ) -> Result<Result<T, tokio::task::JoinError>, BusinessBlockingOverloaded>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = match self.active.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _waiter = self
+                    .waiters
+                    .try_acquire()
+                    .map_err(|_| BusinessBlockingOverloaded)?;
+                self.active
+                    .acquire()
+                    .await
+                    .map_err(|_| BusinessBlockingOverloaded)?
+            }
+        };
+        Ok(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_waiters(&self) -> usize {
+        self.waiters.available_permits()
+    }
+}
+
+static BUSINESS_BLOCKING_GATE: BusinessBlockingGate =
+    BusinessBlockingGate::new(MAX_BUSINESS_BLOCKING_ACTIVE, MAX_BUSINESS_BLOCKING_WAITERS);
+
+pub(crate) async fn run_business_blocking<F, T>(
+    work: F,
+) -> Result<Result<T, tokio::task::JoinError>, BusinessBlockingOverloaded>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    BUSINESS_BLOCKING_GATE.run_on(work).await
+}
+
+pub(crate) fn business_blocking_overloaded_response(path: &str) -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &json!({
+            "ok": false,
+            "code": "server_overloaded",
+            "operation": "candidate_transport",
+            "path": path,
+            "message": "server blocking worker queue is full; retry later",
+            "retryable": true,
+            "delivery_state": "not_delivered",
+        }),
+    )
+}
+
+pub(crate) fn mcp_blocking_overloaded_response(id: Value) -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &json!({
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32002,
+                "message": "Server overloaded; retry later",
+                "data": {
+                    "ok": false,
+                    "code": "server_overloaded",
+                    "retryable": true,
+                    "delivery_state": "not_delivered",
+                }
+            },
+            "id": id
+        }),
+    )
+}
+
+async fn verify_http_admission(
+    admitted: &crate::runtime_adapter::RuntimeBackendSelection,
+    config: &crate::runtime_adapter::AdmittedBackendConfig,
+) -> Result<(), HttpAdmissionError> {
+    verify_http_admission_on(&HTTP_ADMISSION_POOL, admitted, config).await
+}
+
+async fn verify_http_admission_on(
+    pool: &'static AdmissionPool,
+    admitted: &crate::runtime_adapter::RuntimeBackendSelection,
+    config: &crate::runtime_adapter::AdmittedBackendConfig,
+) -> Result<(), HttpAdmissionError> {
+    let admitted = admitted.clone();
+    let config = config.clone();
+    bounded_http_check(pool, move || {
+        crate::runtime_adapter::verify_admitted_backend_config(&admitted, &config).map(|_| ())
+    })
+    .await
+}
+
+async fn bounded_http_check(
+    pool: &'static AdmissionPool,
+    check: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), HttpAdmissionError> {
+    let deadline = tokio::time::Instant::now() + HTTP_CHECK_BUDGET;
+    tokio::time::timeout_at(deadline, async {
+        let permit = pool
+            .permits
+            .acquire()
+            .await
+            .map_err(|e| HttpAdmissionError::Overloaded(e.to_string()))?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::runtime::Handle::try_current().ok();
+        #[cfg(test)]
+        let lock_token = crate::test_env::lock_token_if_owned();
+        pool.submit(Box::new(move || {
+            // A timed-out or cancelled caller must not free capacity while its syscall is still running.
+            let _permit = permit;
+            #[cfg(test)]
+            let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
+            let _rt_guard = handle.as_ref().map(tokio::runtime::Handle::enter);
+            if tx.is_closed() || tokio::time::Instant::now() >= deadline {
+                let _ = tx.send(Err(HttpAdmissionError::Overloaded(
+                    HTTP_ADMISSION_TIMEOUT_MSG.to_owned(),
+                )));
+                return;
+            }
+            let outcome =
+                match crate::macos_permissions::with_probe_deadline(deadline.into_std(), check) {
+                    Ok(()) => Ok(()),
+                    Err(_) if tokio::time::Instant::now() >= deadline => Err(
+                        HttpAdmissionError::Overloaded(HTTP_ADMISSION_TIMEOUT_MSG.to_owned()),
+                    ),
+                    Err(message) => Err(HttpAdmissionError::ConfigDrift(message)),
+                };
+            let _ = tx.send(outcome);
+        }))?;
+        rx.await.map_err(|_| {
+            HttpAdmissionError::Overloaded("backend admission worker dropped".to_owned())
+        })?
+    })
+    .await
+    .map_err(|_| HttpAdmissionError::Overloaded(HTTP_ADMISSION_TIMEOUT_MSG.to_owned()))??;
+    // Tokio polls a ready future before checking its timer.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(HttpAdmissionError::Overloaded(
+            HTTP_ADMISSION_TIMEOUT_MSG.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fail closed on every candidate request whose pinned startup config no longer
 /// admits the backend this process started with (#768, #936).
 ///
@@ -1241,13 +1546,33 @@ async fn admitted_backend_gate(
     request: Request,
     next: Next,
 ) -> Response {
-    match crate::runtime_adapter::verify_admitted_backend_config(
-        &state.runtime_backend,
-        &state.admitted_config,
-    ) {
-        Ok(_selection) => next.run(request).await,
-        Err(message) => admitted_backend_refusal(request.uri().path(), &state, &message),
+    match verify_http_admission(&state.runtime_backend, &state.admitted_config).await {
+        Ok(()) => next.run(request).await,
+        Err(HttpAdmissionError::ConfigDrift(message)) => {
+            admitted_backend_refusal(request.uri().path(), &state, &message)
+        }
+        Err(HttpAdmissionError::Overloaded(message)) => {
+            admitted_backend_overloaded_refusal(request.uri().path(), &state, &message)
+        }
     }
+}
+
+fn admitted_backend_overloaded_refusal(path: &str, state: &AppState, message: &str) -> Response {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &json!({
+            "ok": false,
+            "code": "backend_admission_overloaded",
+            "operation": "candidate_transport",
+            "path": path,
+            "message": message,
+            "admitted_runtime_backend": state.runtime_backend.summary_json(),
+            "fallback_allowed": false,
+            "retryable": true,
+            "delivery_state": "not_delivered",
+            "failure_phase": "backend_admission",
+        }),
+    )
 }
 
 fn admitted_backend_refusal(path: &str, state: &AppState, message: &str) -> Response {
@@ -1454,12 +1779,13 @@ async fn get_extension_semantic_status(State(state): State<AppState>) -> Respons
             &json!({"ok": false, "code": "trusted_extension_ipc_required"}),
         );
     }
-    match tokio::task::spawn_blocking(crate::semantic::extension_status_json).await {
-        Ok(value) => json_response(StatusCode::OK, &value),
-        Err(_) => json_response(
+    match run_business_blocking(crate::semantic::extension_status_json).await {
+        Ok(Ok(value)) => json_response(StatusCode::OK, &value),
+        Ok(Err(_)) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({"ok": false, "code": "semantic_task_failed"}),
         ),
+        Err(_) => business_blocking_overloaded_response("/extension/semantic/status"),
     }
 }
 
@@ -1493,12 +1819,13 @@ async fn extension_semantic_call(
             );
         }
     };
-    match tokio::task::spawn_blocking(move || operation(&payload)).await {
-        Ok(value) => json_response(StatusCode::OK, &value),
-        Err(_) => json_response(
+    match run_business_blocking(move || operation(&payload)).await {
+        Ok(Ok(value)) => json_response(StatusCode::OK, &value),
+        Ok(Err(_)) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({"ok": false, "code": "semantic_task_failed"}),
         ),
+        Err(_) => business_blocking_overloaded_response("/extension/semantic/chat"),
     }
 }
 
@@ -2519,11 +2846,15 @@ async fn get_extension_fleet(State(state): State<AppState>) -> Response {
     if !state.trusted_extension_ipc {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let result = tokio::task::spawn_blocking(|| {
+    let result = match run_business_blocking(|| {
         let paths = RuntimePaths::discover()?;
         crate::worker::extension_fleet_snapshot(&paths)
     })
-    .await;
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => return business_blocking_overloaded_response("/extension/fleet"),
+    };
     match result {
         Ok(Ok(payload)) => json_response(StatusCode::OK, &payload),
         Ok(Err(error)) => json_response(
@@ -2636,7 +2967,7 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
     let state_store = state.state_store.clone();
     // #1038: the store is a std Mutex over SQLite (busy_timeout 5 s); keep
     // the wait and the write off the async workers like the other store routes.
-    tokio::task::spawn_blocking(move || {
+    match run_business_blocking(move || {
         let appended = match state_store.lock() {
             Ok(mut store) => match store.append_continuity_turn(ContinuityTurnInput {
                 continuity_id: &continuity_id,
@@ -2685,7 +3016,10 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
         }
     })
     .await
-    .unwrap_or_else(continuity_task_failed)
+    {
+        Ok(res) => res.unwrap_or_else(continuity_task_failed),
+        Err(_) => business_blocking_overloaded_response("/extension/continuity/turn"),
+    }
 }
 
 fn continuity_task_failed(error: tokio::task::JoinError) -> Response {
@@ -2739,7 +3073,7 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
     let conversation_id = conversation_id.map(str::to_owned);
     let state_store = state.state_store.clone();
     // #1038: same blocking isolation as the continuity turn route.
-    tokio::task::spawn_blocking(move || {
+    match run_business_blocking(move || {
         let resolved = match state_store.lock() {
             Ok(store) => {
                 let continuity_id = if let Some(continuity_id) = requested_continuity_id {
@@ -2791,7 +3125,10 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
         }
     })
     .await
-    .unwrap_or_else(continuity_task_failed)
+    {
+        Ok(res) => res.unwrap_or_else(continuity_task_failed),
+        Err(_) => business_blocking_overloaded_response("/extension/continuity/resolve"),
+    }
 }
 
 pub(crate) async fn shutdown_signal() {
@@ -2828,6 +3165,8 @@ struct PushStreamState {
     /// #768: set once this stream discovered a backend drift; the next poll ends
     /// it instead of continuing to publish on an unadmitted backend.
     fenced: bool,
+    overload_retry: bool,
+    admission_pool: &'static AdmissionPool,
     admitted: crate::runtime_adapter::RuntimeBackendSelection,
     admitted_config: crate::runtime_adapter::AdmittedBackendConfig,
     last_heartbeat: Instant,
@@ -2956,7 +3295,7 @@ async fn post_extension_control_action(State(state): State<AppState>, body: Byte
         }
     };
     let blocking_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = match run_business_blocking(move || {
         browser_control::execute_action(
             &blocking_state.client,
             &blocking_state.cache,
@@ -2965,15 +3304,18 @@ async fn post_extension_control_action(State(state): State<AppState>, body: Byte
         )
     })
     .await
-    .unwrap_or_else(|error| {
-        json!({
-            "ok": false,
-            "outcome": "uncertain",
-            "delivery_phase": "uncertain",
-            "code": "control_task_failed",
-            "message": error.to_string(),
-        })
-    });
+    {
+        Ok(res) => res.unwrap_or_else(|error| {
+            json!({
+                "ok": false,
+                "outcome": "uncertain",
+                "delivery_phase": "uncertain",
+                "code": "control_task_failed",
+                "message": error.to_string(),
+            })
+        }),
+        Err(_) => return business_blocking_overloaded_response("/extension/control/action"),
+    };
     json_response(StatusCode::OK, &result)
 }
 
@@ -3137,6 +3479,32 @@ fn push_events_response(
         crate::runtime_adapter::AdmittedBackendConfig,
     ),
 ) -> Response {
+    push_events_response_with_pool(
+        cache,
+        filters,
+        browser_actuation,
+        trusted_extension_ipc,
+        browser_endpoint_ref,
+        endpoint_registered,
+        admission,
+        &HTTP_ADMISSION_POOL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_events_response_with_pool(
+    cache: Arc<EventCache>,
+    filters: PushFilters,
+    browser_actuation: BrowserActuationBroker,
+    trusted_extension_ipc: bool,
+    browser_endpoint_ref: Option<String>,
+    endpoint_registered: bool,
+    admission: (
+        crate::runtime_adapter::RuntimeBackendSelection,
+        crate::runtime_adapter::AdmittedBackendConfig,
+    ),
+    admission_pool: &'static AdmissionPool,
+) -> Response {
     let (admitted, admitted_config) = admission;
     // Subscribe before reading the initial digest so an event racing this setup
     // cannot be missed. At worst an already-included event causes one harmless
@@ -3180,6 +3548,8 @@ fn push_events_response(
         statuses,
         first: true,
         fenced: false,
+        overload_retry: false,
+        admission_pool,
         admitted,
         admitted_config,
         last_heartbeat: Instant::now(),
@@ -3249,6 +3619,11 @@ fn push_events_response(
 
         loop {
             let heartbeat_wait = SSE_HEARTBEAT.saturating_sub(state.last_heartbeat.elapsed());
+            let select_wait = if state.overload_retry {
+                heartbeat_wait.min(SSE_OVERLOAD_RETRY_WAIT)
+            } else {
+                heartbeat_wait
+            };
             tokio::select! {
                 changed = state.cursor_rx.changed() => {
                     if changed.is_err() {
@@ -3260,7 +3635,7 @@ fn push_events_response(
                         return None;
                     }
                 }
-                _ = tokio::time::sleep(heartbeat_wait) => {}
+                _ = tokio::time::sleep(select_wait) => {}
             }
             // #768: the wait above can span a config change, and the wake may be
             // a queued browser command. Re-check admission after every wake,
@@ -3268,19 +3643,38 @@ fn push_events_response(
             // a drifted runtime publishes neither actuation nor pane state. This
             // is the same check the request entrypoint performs: a metadata
             // stamp per wake/heartbeat, re-parsing only after a config change.
-            if let Err(message) = crate::runtime_adapter::verify_admitted_backend_config(
+            match verify_http_admission_on(
+                state.admission_pool,
                 &state.admitted,
                 &state.admitted_config,
-            ) {
-                state.fenced = true;
-                let code = crate::runtime_adapter::INVALID_RUNTIME_BACKEND_CODE;
-                return Some((
-                    Ok::<Bytes, Infallible>(Bytes::from(sse_event(
-                        "error",
-                        &json!({"ok": false, "code": code, "message": message}),
-                    ))),
-                    state,
-                ));
+            )
+            .await
+            {
+                Ok(()) => {
+                    state.overload_retry = false;
+                }
+                Err(HttpAdmissionError::ConfigDrift(message)) => {
+                    state.fenced = true;
+                    let code = crate::runtime_adapter::INVALID_RUNTIME_BACKEND_CODE;
+                    return Some((
+                        Ok::<Bytes, Infallible>(Bytes::from(sse_event(
+                            "error",
+                            &json!({"ok": false, "code": code, "message": message}),
+                        ))),
+                        state,
+                    ));
+                }
+                Err(HttpAdmissionError::Overloaded(_)) => {
+                    state.overload_retry = true;
+                    if state.last_heartbeat.elapsed() >= SSE_HEARTBEAT {
+                        state.last_heartbeat = Instant::now();
+                        return Some((
+                            Ok::<Bytes, Infallible>(Bytes::from_static(b": keepalive\n\n")),
+                            state,
+                        ));
+                    }
+                    continue;
+                }
             }
             let digest = state.cache.digest_since(state.cursor);
             state.cursor = digest.cursor;
@@ -4135,7 +4529,7 @@ async fn post_mcp(
     // the worker. No token means this call is not that test's work.
     #[cfg(test)]
     let lock_token = crate::test_env::lock_token_if_owned();
-    let handled = tokio::task::spawn_blocking(move || {
+    let handled = match run_business_blocking(move || {
         #[cfg(test)]
         let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
         // 1.2 S0: per-request observability scope. The blocking thread that
@@ -4176,7 +4570,15 @@ async fn post_mcp(
         let response = mcp::handle(&blocking_request, &context);
         (response, dispatch_started_ms)
     })
-    .await;
+    .await
+    {
+        Ok(handled) => handled,
+        Err(_) => {
+            return mcp_blocking_overloaded_response(
+                request.get("id").cloned().unwrap_or(Value::Null),
+            );
+        }
+    };
     let (response, dispatch_started_ms) = match handled {
         Ok(handled) => handled,
         Err(_) => {
@@ -7172,8 +7574,67 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn core_fs_read_list_grep_image_use_terminal_topology_not_hc_files() {
+        exercise_core_reads(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_ordinary_requests_finish_while_protected_probe_is_parked() {
+        // Given a private process so parking the production slot cannot affect other tests.
+        const CHILD: &str = "HERDR_TEST_PARK_PATH_PROBE";
+        if env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        exercise_core_reads(true);
+    }
+
+    /// user keeps ordinary file reads and health checks alive even with symlinked HOME |
+    /// Given a parked protected probe slot and HOME set to a symlink to the same dir |
+    /// When an ordinary workspace root is validated and file/inspect/health run |
+    /// Then all succeed (200 OK, not 409) without re-probing HOME, while drift still fences health.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_ordinary_requests_finish_while_protected_probe_is_parked_with_symlinked_home() {
+        const CHILD: &str = "HERDR_TEST_PARK_PATH_PROBE_SYMLINK_HOME";
+        if env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        exercise_core_reads_with_home(true, true);
+    }
+
+    #[cfg(unix)]
+    fn exercise_core_reads(park: bool) {
+        exercise_core_reads_with_home(park, false);
+    }
+
+    #[cfg(unix)]
+    fn exercise_core_reads_with_home(park: bool, symlink_home: bool) {
         let _guard = crate::test_env::lock();
         let root = test_root("core-fs-read");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let previous_home = env::var_os("HOME");
+        if symlink_home {
+            let home_real = root.join("home-real");
+            let home_link = root.join("home-link");
+            std::fs::create_dir_all(&home_real).unwrap();
+            std::os::unix::fs::symlink(&home_real, &home_link).unwrap();
+            unsafe {
+                env::set_var("HOME", &home_link);
+            }
+        }
         let project = root.join("project");
         let outside_dir = root.join("outside");
         std::fs::create_dir_all(&project).unwrap();
@@ -7250,6 +7711,36 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            #[cfg(target_os = "macos")]
+            let _release = park.then(|| {
+                use crate::macos_permissions::{
+                    BoundedRealPath, bounded_real_path, park_path_probe,
+                };
+                let release = park_path_probe();
+                let alias = root.join("alias");
+                std::os::unix::fs::symlink(&project, &alias).unwrap();
+                assert_eq!(
+                    bounded_real_path(&alias.join("notes.txt")),
+                    BoundedRealPath::TimedOut
+                );
+                assert_eq!(
+                    bounded_real_path(&project.join("missing")),
+                    BoundedRealPath::NotFound
+                );
+                release
+            });
+            // When admission must revalidate an ordinary workspace root.
+            if park {
+                std::fs::write(
+                    config_dir.join("config.json"),
+                    json!({
+                        "runtime": {"backend": "herdr-core", "herdr_core_socket": core_socket},
+                        "workspace_roots": [project]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
             let read = call_public_tool(
                 &app,
                 "herdr_fs_read",
@@ -7258,6 +7749,31 @@ mod tests {
             .await;
             assert_eq!(read["ok"], true, "{read}");
             assert_eq!(read["content"], "alpha-marker\n", "{read}");
+
+            if park {
+                // Then read, inspect and health complete before release, and drift still fences health.
+                let inspect = call_public_tool(&app, "herdr_inspect", json!({})).await;
+                assert_eq!(inspect["ok"], true, "{inspect}");
+                let health = || {
+                    app.clone().oneshot(
+                        Request::builder()
+                            .uri("/health")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                };
+                assert_eq!(health().await.unwrap().status(), StatusCode::OK);
+                std::fs::write(
+                    config_dir.join("config.json"),
+                    r#"{"runtime":{"backend":"tui"}}"#,
+                )
+                .unwrap();
+                assert_eq!(
+                    health().await.unwrap().status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+                return;
+            }
 
             let listed = call_public_tool(
                 &app,
@@ -7333,6 +7849,10 @@ mod tests {
             assert_eq!(methods.len(), 5, "{methods:?}");
         });
         unsafe {
+            match previous_home {
+                Some(value) => env::set_var("HOME", value),
+                None => env::remove_var("HOME"),
+            }
             match previous_config_dir {
                 Some(value) => env::set_var("HERDR_MCP_CONFIG_DIR", value),
                 None => env::remove_var("HERDR_MCP_CONFIG_DIR"),
@@ -10393,6 +10913,402 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// user bounds admission workers, recovers permits, and handles client cancellation |
+    /// Given more requests than available admission workers | When the deadline expires,
+    /// when held workers later release, and when queued or in-flight clients cancel |
+    /// Then timeout returns `Overloaded`, no permits leak, and admission recovers.
+    #[tokio::test]
+    async fn user_http_admission_bounds_workers_even_after_timeout() {
+        // Given more requests than available checks, with each worker held at a channel.
+        static POOL: AdmissionPool = AdmissionPool::new(MAX_HTTP_CHECKS);
+        let (started, mut workers) = tokio::sync::mpsc::unbounded_channel();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let started = started.clone();
+            calls.spawn(bounded_http_check(&POOL, move || {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                started.send(release).unwrap();
+                let _ = wait.recv();
+                Ok(())
+            }));
+        }
+        drop(started);
+        let mut held = Vec::new();
+        for _ in 0..MAX_HTTP_CHECKS {
+            held.push(workers.recv().await.unwrap());
+        }
+        // When the common budget expires, queued requests must also fail closed as Overloaded.
+        tokio::time::pause();
+        tokio::time::advance(HTTP_CHECK_BUDGET).await;
+        while let Some(result) = calls.join_next().await {
+            assert_eq!(
+                result.unwrap().unwrap_err(),
+                HttpAdmissionError::Overloaded(HTTP_ADMISSION_TIMEOUT_MSG.to_owned())
+            );
+        }
+        // Then at most four checks entered the pool and all still own their permits.
+        assert_eq!(held.len() + workers.len(), MAX_HTTP_CHECKS);
+        assert_eq!(POOL.permits.available_permits(), 0);
+
+        // When held workers release, all permits return and admission recovers.
+        tokio::time::resume();
+        drop(held);
+        let recovered = POOL
+            .permits
+            .acquire_many(MAX_HTTP_CHECKS as u32)
+            .await
+            .unwrap();
+        drop(recovered);
+        assert_eq!(POOL.permits.available_permits(), MAX_HTTP_CHECKS);
+        assert_eq!(bounded_http_check(&POOL, || Ok(())).await, Ok(()));
+
+        // Client cancellation: queued and in-flight cancellations must never leak permits.
+        let (started, mut workers) = tokio::sync::mpsc::unbounded_channel();
+        let mut in_flight = Vec::new();
+        for _ in 0..MAX_HTTP_CHECKS {
+            let started = started.clone();
+            in_flight.push(tokio::spawn(bounded_http_check(&POOL, move || {
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let _ = started.send(release);
+                let _ = wait.recv();
+                Ok(())
+            })));
+        }
+        drop(started);
+        let mut held = Vec::new();
+        for _ in 0..MAX_HTTP_CHECKS {
+            held.push(workers.recv().await.unwrap());
+        }
+        let queued = tokio::spawn(bounded_http_check(&POOL, || Ok(())));
+        tokio::task::yield_now().await;
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        let aborted_in_flight = in_flight.remove(0);
+        aborted_in_flight.abort();
+        assert!(aborted_in_flight.await.unwrap_err().is_cancelled());
+        assert_eq!(POOL.permits.available_permits(), 0);
+
+        drop(held);
+        for task in in_flight {
+            assert_eq!(task.await.unwrap(), Ok(()));
+        }
+        let recovered = POOL
+            .permits
+            .acquire_many(MAX_HTTP_CHECKS as u32)
+            .await
+            .unwrap();
+        drop(recovered);
+        assert_eq!(POOL.permits.available_permits(), MAX_HTTP_CHECKS);
+        assert_eq!(bounded_http_check(&POOL, || Ok(())).await, Ok(()));
+    }
+
+    /// user health and MCP admission survive a saturated Tokio blocking pool |
+    /// Given a Tokio runtime with max_blocking_threads(16) and all 16 Tokio blocking
+    /// threads parked on channels | When `GET /health` and `GET /mcp` admission run,
+    /// and when `BusinessBlockingGate` receives more waiters than its bound |
+    /// Then `/health` returns 200 OK via reserved admission workers and excess business
+    /// blocking callers fail fast with 503 `server_overloaded` (`retryable=true`).
+    #[test]
+    fn user_health_and_mcp_admission_survive_saturated_tokio_blocking_pool() {
+        let _guard = crate::test_env::lock();
+        let root = test_root("saturated-blocking-pool");
+        let mut state = test_state(&root);
+        let config_file = root.join("config.json");
+        std::fs::write(&config_file, r#"{"runtime":{"backend":"tui"}}"#).unwrap();
+        state.admitted_config = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_file,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let app = candidate_router(state);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(16)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut blockers = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let started_tx = started_tx.clone();
+                blockers.push(tokio::task::spawn_blocking(move || {
+                    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                    let _ = started_tx.send(release_tx);
+                    let _ = release_rx.recv();
+                }));
+            }
+            drop(started_tx);
+            let mut releases = Vec::with_capacity(16);
+            for _ in 0..16 {
+                releases.push(started_rx.recv().await.unwrap());
+            }
+
+            // Even with all 16 Tokio blocking threads parked, reserved admission serves /health
+            // and GET /mcp admission is not starved (returns 401/200/etc., not 503 overload).
+            let health = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health.status(), StatusCode::OK);
+            let mcp_get = app
+                .clone()
+                .oneshot(rpc_request(Method::GET, "/mcp", None, &[]))
+                .await
+                .unwrap();
+            assert_ne!(mcp_get.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            drop(releases);
+            for blocker in blockers {
+                blocker.await.unwrap();
+            }
+
+            // Business blocking gate bounds active and queued waiters separately.
+            static TEST_GATE: BusinessBlockingGate = BusinessBlockingGate::new(2, 2);
+            let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut active = Vec::new();
+            for _ in 0..2 {
+                let gate_tx = gate_tx.clone();
+                active.push(tokio::spawn(TEST_GATE.run_on(move || {
+                    let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+                    let _ = gate_tx.send(rel_tx);
+                    let _ = rel_rx.recv();
+                    42_u8
+                })));
+            }
+            drop(gate_tx);
+            let mut gate_releases = Vec::new();
+            for _ in 0..2 {
+                gate_releases.push(gate_rx.recv().await.unwrap());
+            }
+            let mut waiters = Vec::new();
+            for _ in 0..2 {
+                waiters.push(tokio::spawn(TEST_GATE.run_on(|| 7_u8)));
+            }
+            while TEST_GATE.available_waiters() > 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                TEST_GATE.run_on(|| 9_u8).await.is_err(),
+                "excess waiter beyond bounded queue must be rejected immediately"
+            );
+
+            drop(gate_releases);
+            for task in active {
+                assert_eq!(task.await.unwrap().ok().unwrap().unwrap(), 42);
+            }
+            for task in waiters {
+                assert_eq!(task.await.unwrap().ok().unwrap().unwrap(), 7);
+            }
+        });
+
+        let overloaded_http = business_blocking_overloaded_response("/extension/fleet");
+        assert_eq!(overloaded_http.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let overloaded_mcp = mcp_blocking_overloaded_response(json!(1));
+        assert_eq!(overloaded_mcp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// user distinguishes transient overload from config drift | Given an admission
+    /// refusal due to transient overload vs configuration drift | When formatting the
+    /// HTTP refusal | Then overload returns 503 with `retryable=true` and
+    /// `backend_admission_overloaded`, while drift returns `invalid_runtime_backend`
+    /// with `retryable=false`.
+    #[tokio::test]
+    async fn user_http_admission_distinguishes_transient_overload_from_config_drift() {
+        let root = test_root("admission-error-distinction");
+        let state = test_state(&root);
+
+        let overload_health =
+            admitted_backend_overloaded_refusal("/health", &state, HTTP_ADMISSION_TIMEOUT_MSG);
+        let overload_mcp =
+            admitted_backend_overloaded_refusal("/mcp", &state, HTTP_ADMISSION_TIMEOUT_MSG);
+        assert_eq!(overload_health.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(overload_mcp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for resp in [overload_health, overload_mcp] {
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], "backend_admission_overloaded", "{json}");
+            assert_eq!(json["retryable"], true, "{json}");
+            assert_eq!(json["delivery_state"], "not_delivered", "{json}");
+        }
+
+        let drift_health = admitted_backend_refusal("/health", &state, "drifted");
+        let drift_mcp = admitted_backend_refusal("/mcp", &state, "drifted");
+        assert_eq!(drift_health.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(drift_mcp.status(), StatusCode::CONFLICT);
+        for resp in [drift_health, drift_mcp] {
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                json["code"],
+                crate::runtime_adapter::INVALID_RUNTIME_BACKEND_CODE,
+                "{json}"
+            );
+            assert_eq!(json["retryable"], false, "{json}");
+        }
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// user keeps SSE stream alive across transient overload and fences on real drift |
+    /// Given a live `/push/events` stream with an isolated admission pool | When a wake
+    /// hits transient `Overloaded` | Then the stream stays alive without emitting `error`,
+    /// delivers the pending actuation once overload clears, and only terminates with
+    /// `invalid_runtime_backend` when config actually drifts.
+    #[tokio::test]
+    async fn user_sse_push_stream_survives_transient_admission_overload_and_fences_drift() {
+        use futures_util::StreamExt as _;
+
+        static SSE_POOL: AdmissionPool = AdmissionPool::new(1);
+        let _guard = crate::test_env::lock();
+        let root = test_root("sse-transient-overload");
+        std::fs::create_dir_all(&root).unwrap();
+        let config_file = root.join("config.json");
+        std::fs::write(&config_file, r#"{"runtime":{"backend":"tui"}}"#).unwrap();
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [],
+            "panes": [],
+            "agents": []
+        })));
+        let browser_actuation =
+            BrowserActuationBroker::with_durations(Duration::from_secs(5), Duration::from_secs(5));
+        browser_actuation.note_extension_poll(None);
+        let admitted = crate::runtime_adapter::resolve_backend_selection_with_env(
+            None,
+            false,
+            &crate::runtime_adapter::EnvOverrides::default(),
+        )
+        .unwrap();
+        let admitted_config = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_file.clone(),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+
+        let response = push_events_response_with_pool(
+            cache,
+            PushFilters::default(),
+            browser_actuation.clone(),
+            true,
+            None,
+            false,
+            (admitted, admitted_config),
+            &SSE_POOL,
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let hello = body.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+
+        // Hold SSE_POOL's single permit so the next SSE wake check hits Overloaded.
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let blocker = tokio::spawn(bounded_http_check(&SSE_POOL, move || {
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+            let _ = started_tx.send(rel_tx);
+            let _ = rel_rx.recv();
+            Ok(())
+        }));
+        let release = started_rx.recv().await.unwrap();
+
+        // Queue a real actuation wake while the admission pool is busy.
+        let mut wake_rx = browser_actuation.subscribe_wake();
+        let broker_for_actuate = browser_actuation.clone();
+        let actuate_thread = std::thread::spawn(move || {
+            broker_for_actuate.actuate("herdr_mcp.browser_dispatch", &json!({}), 1, None)
+        });
+        wake_rx.changed().await.unwrap();
+        let next_task = tokio::spawn(async move {
+            let item = body.next().await;
+            (item, body)
+        });
+        // Let next_task wake on browser_actuation_rx and enqueue on SSE_POOL, then expire budget.
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(HTTP_CHECK_BUDGET + Duration::from_millis(1)).await;
+        assert!(
+            !next_task.is_finished(),
+            "transient admission overload must not emit error or terminate the SSE stream"
+        );
+
+        // Release overload and wake stream to deliver the queued actuation.
+        tokio::time::resume();
+        drop(release);
+        assert!(blocker.await.unwrap().is_err());
+        let recovered = SSE_POOL.permits.acquire_many(1).await.unwrap();
+        drop(recovered);
+        browser_actuation.trigger_wake_for_test();
+
+        let (frame, mut body) = next_task.await.unwrap();
+        let frame_bytes = frame.unwrap().unwrap();
+        let frame_text = String::from_utf8_lossy(&frame_bytes);
+        assert!(
+            frame_text.contains("event: browser_actuation"),
+            "recovered stream must deliver queued actuation: {frame_text}"
+        );
+        assert!(!frame_text.contains("event: error"), "{frame_text}");
+        let data_line = frame_text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("SSE data line");
+        let cmd: Value = serde_json::from_str(data_line).unwrap();
+        let actuation_id = cmd["actuation_id"].as_str().unwrap();
+        browser_actuation
+            .complete(
+                actuation_id,
+                BrowserPostconditionEvidence {
+                    observed_generation: 1,
+                    command_accepted: true,
+                    browser_online: true,
+                    resource_available: true,
+                    rejected: false,
+                    stable_resource_ref_observed: false,
+                    lifecycle_observed: false,
+                    canonical_url_observed: false,
+                    accepted_message_observed: true,
+                    message_baseline_advanced: false,
+                    reasoning_effort_readback: None,
+                    required_apps_readback: Vec::new(),
+                    generation_owner: Some(1),
+                    generation_status_observed: false,
+                    generation_stopped: false,
+                    endpoint_last_seen_age_ms: Some(0),
+                    result: None,
+                },
+            )
+            .unwrap();
+        assert!(actuate_thread.join().unwrap().is_ok());
+
+        // Real config drift must still fence and terminate the stream.
+        std::fs::write(
+            &config_file,
+            r#"{"runtime":{"backend":"herdr-core","herdr_core_socket":"/tmp/herdr-sse-drift.sock"}}"#,
+        )
+        .unwrap();
+        browser_actuation.trigger_wake_for_test();
+        let drift_frame = body.next().await.unwrap().unwrap();
+        let drift_text = String::from_utf8_lossy(&drift_frame);
+        assert!(drift_text.contains("event: error"), "{drift_text}");
+        assert!(
+            drift_text.contains(crate::runtime_adapter::INVALID_RUNTIME_BACKEND_CODE),
+            "{drift_text}"
+        );
+        assert!(
+            body.next().await.is_none(),
+            "drifted SSE stream must terminate after error frame"
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[test]
     fn bearer_check_is_exact() {
         let mut headers = HeaderMap::new();
@@ -11112,6 +12028,8 @@ mod tests {
             statuses: HashMap::new(),
             first: false,
             fenced: false,
+            overload_retry: false,
+            admission_pool: &HTTP_ADMISSION_POOL,
             admitted: crate::test_env::tui_backend_selection(),
             admitted_config: crate::test_env::pinned_tui_admission(
                 &std::env::temp_dir().join(format!("herdr-push-pin-{}", std::process::id())),
