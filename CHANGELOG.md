@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **修复 Windows 升级后旧 `hm.exe` 遮蔽受管 `hm.cmd` 入口：** 受管 `hm.cmd` 已改用内部派发标记而非 `argv[0]`，因此 `decide_shadow_repair` 不再保留 `hm.exe`（移除 `hm_entry_kept`）；受管 `.local\bin` 中与已安装世代字节一致的旧 `hm.exe` 现在与 `herdr-mcp.exe` 一样自动改名为 `.shadowed`，无法证明归属或位于更早 PATH 目录的 `hm.exe` 按 `unproven_managed_entry` / `earlier_path_entry` 报告并给出改名命令，`.cmd` 优先的 `PATHEXT` 仍跳过处理。
+
 - **修复 Windows 受管 `hm.cmd` 无法进入 `hm` 命令树：** 受管 `.cmd` 现在以内部参数标记调用 `runtime\current\herdr-mcp.exe`，`main.rs` 在公共参数解析前识别该标记并转入 `hm`；Unix 符号链接的 `argv[0]` 派发不变；`herdr-mcp` 公共参数中的非 Unicode 字节改为替换字符而不再崩溃；已安装环境在下一次 `service install` / `update apply` 因内容变化自动重写 `hm.cmd`，卸载同时识别新旧两版 `hm.cmd`。
 
 - **修复 Windows 升级后旧 `herdr-mcp.exe` 遮蔽受管 `.cmd` 入口（#1291）：** `service install`、`update apply` 与 `worker connect` 在受管 `.local\bin` 中校验并改名与已安装世代字节一致的旧 `herdr-mcp.exe`；`hm.exe` 为保证 `hm` 子命令的 `argv[0]` 不变而只诊断不改名，无法证明归属、身份不可判定或位于更早 PATH 目录的副本也只报告不改动；`doctor --json` 新增只读 `user_cli` 键（含 `warnings` 与 `pending_moves`），简洁 doctor 在 `Attention` 中提示待改名副本与修复命令，安装结果新增 `user_cli_shadow_repairs` 与 `user_cli_shadow_warnings` 键。
