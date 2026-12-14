@@ -117,8 +117,12 @@ const ALLOWED_OPS: [&str; 8] = [
 /// refused at this boundary.
 pub const IN_PROCESS_READONLY_OPS: [&str; 5] = ["fs_read", "fs_list", "fs_grep", "fs_image", "git"];
 
+#[cfg(not(test))]
 static IN_PROCESS_READONLY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static IN_PROCESS_READONLY_ACTIVE: std::sync::Mutex<(bool, Option<crate::test_env::LockToken>)> =
+    std::sync::Mutex::new((false, None));
 static IN_PROCESS_REQUESTS_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static IN_PROCESS_REQUESTS_DENIED: std::sync::atomic::AtomicU64 =
@@ -126,27 +130,68 @@ static IN_PROCESS_REQUESTS_DENIED: std::sync::atomic::AtomicU64 =
 
 /// RAII guard enabling the single-host in-process read-only TCC dispatcher for
 /// the lifetime of `herdr-mcp host run`. Reset automatically on drop.
+///
+/// Under `#[cfg(test)]`, the active flag is scoped to the `test_env::lock`
+/// owner token (and any worker that explicitly adopts it) so concurrent
+/// non-locking tests never observe another test's in-process TCC state.
 pub(crate) struct InProcessTccGuard {
+    #[cfg(not(test))]
     previous: bool,
+    #[cfg(test)]
+    previous: (bool, Option<crate::test_env::LockToken>),
 }
 
 impl InProcessTccGuard {
     pub(crate) fn activate() -> Self {
         IN_PROCESS_REQUESTS_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
         IN_PROCESS_REQUESTS_DENIED.store(0, std::sync::atomic::Ordering::Relaxed);
-        let previous = IN_PROCESS_READONLY_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst);
-        Self { previous }
+        #[cfg(not(test))]
+        {
+            let previous =
+                IN_PROCESS_READONLY_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst);
+            Self { previous }
+        }
+        #[cfg(test)]
+        {
+            let mut state = IN_PROCESS_READONLY_ACTIVE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous =
+                std::mem::replace(&mut *state, (true, crate::test_env::lock_token_if_owned()));
+            Self { previous }
+        }
     }
 }
 
 impl Drop for InProcessTccGuard {
     fn drop(&mut self) {
-        IN_PROCESS_READONLY_ACTIVE.store(self.previous, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        {
+            IN_PROCESS_READONLY_ACTIVE.store(self.previous, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        {
+            let mut state = IN_PROCESS_READONLY_ACTIVE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *state = self.previous;
+        }
     }
 }
 
 pub(crate) fn in_process_readonly_enabled() -> bool {
-    IN_PROCESS_READONLY_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+    #[cfg(not(test))]
+    {
+        IN_PROCESS_READONLY_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(test)]
+    {
+        let state = IN_PROCESS_READONLY_ACTIVE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (active, owner) = *state;
+        active && owner.is_some_and(|token| crate::test_env::lock_token_if_owned() == Some(token))
+    }
 }
 
 thread_local! {

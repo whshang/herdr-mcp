@@ -19256,6 +19256,8 @@ mod tests {
             "refusals must happen before Core snapshot with zero terminal.list calls"
         );
 
+        drop(_tcc_guard);
+        drop(_host_guard);
         drop(fixture);
         let _ = std::fs::remove_dir_all(&home_root);
     }
@@ -19847,6 +19849,8 @@ mod tests {
             "Denied herdr_exec_start must refuse before Core terminal.list"
         );
 
+        drop(_tcc_guard);
+        drop(_host_guard);
         drop(fixture);
         let _ = std::fs::remove_dir_all(&home_root);
     }

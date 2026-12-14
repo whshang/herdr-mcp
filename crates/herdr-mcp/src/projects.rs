@@ -1012,12 +1012,16 @@ struct GitStatus {
 }
 
 fn git_statuses(snapshot: &Value, roots: &[PathBuf]) -> HashMap<PathBuf, GitStatus> {
+    #[cfg(test)]
+    let lock_token = crate::test_env::lock_token_if_owned();
     thread::scope(|scope| {
         let jobs = roots
             .iter()
             .map(|root| {
                 let root = root.clone();
                 scope.spawn(move || {
+                    #[cfg(test)]
+                    let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
                     let status = if should_use_stable_broker(snapshot, &root)
                         && !implicit_broker_git_probe_allowed(snapshot, &root)
                     {

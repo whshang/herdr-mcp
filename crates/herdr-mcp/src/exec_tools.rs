@@ -997,6 +997,13 @@ mod tests {
         });
         let reg = registry("timeout-refusal");
 
+        struct ResolutionFaultGuard;
+        impl Drop for ResolutionFaultGuard {
+            fn drop(&mut self) {
+                crate::fs_security::clear_resolution_faults();
+            }
+        }
+        let _fault_guard = ResolutionFaultGuard;
         crate::fs_security::clear_resolution_faults();
         crate::fs_security::inject_resolution_fault(
             &repo,
@@ -1011,7 +1018,7 @@ mod tests {
                 "command": format!("touch '{}'", marker.display()),
             }),
         );
-        crate::fs_security::clear_resolution_faults();
+        drop(_fault_guard);
 
         assert_eq!(refused["ok"], false, "{refused}");
         assert_eq!(refused["reason"], "root_not_project_root", "{refused}");

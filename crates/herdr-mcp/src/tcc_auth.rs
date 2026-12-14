@@ -2443,21 +2443,54 @@ pub(crate) fn probe_fda_directories_sync(home: &Path) -> BoundedProbeOutcome {
     }
 }
 
+#[cfg(not(test))]
 static ACTIVE_HOST_TCC: RwLock<Option<Arc<HostTccController>>> = RwLock::new(None);
+
+#[cfg(test)]
+#[derive(Clone)]
+struct ActiveHostTccSlot {
+    controller: Arc<HostTccController>,
+    owner: Option<crate::test_env::LockToken>,
+}
+
+#[cfg(test)]
+static ACTIVE_HOST_TCC: RwLock<Option<ActiveHostTccSlot>> = RwLock::new(None);
 
 /// RAII guard registering the active process-wide `HostTccController` and
 /// restoring the previous slot on drop.
+///
+/// Under `#[cfg(test)]`, the active slot is scoped to the `test_env::lock`
+/// owner token (and any worker that explicitly adopts it) so concurrent
+/// non-locking tests never observe or invoke another test's host controller.
 pub(crate) struct HostTccActiveGuard {
+    #[cfg(not(test))]
     previous: Option<Arc<HostTccController>>,
+    #[cfg(test)]
+    previous: Option<ActiveHostTccSlot>,
 }
 
 impl HostTccActiveGuard {
     pub(crate) fn activate(controller: Arc<HostTccController>) -> Self {
-        let mut guard = ACTIVE_HOST_TCC
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let previous = guard.replace(controller);
-        Self { previous }
+        #[cfg(not(test))]
+        {
+            let mut guard = ACTIVE_HOST_TCC
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = guard.replace(controller);
+            Self { previous }
+        }
+        #[cfg(test)]
+        {
+            let slot = ActiveHostTccSlot {
+                controller,
+                owner: crate::test_env::lock_token_if_owned(),
+            };
+            let mut guard = ACTIVE_HOST_TCC
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = guard.replace(slot);
+            Self { previous }
+        }
     }
 }
 
@@ -2471,10 +2504,22 @@ impl Drop for HostTccActiveGuard {
 }
 
 pub(crate) fn active_host_tcc() -> Option<Arc<HostTccController>> {
-    ACTIVE_HOST_TCC
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
+    #[cfg(not(test))]
+    {
+        ACTIVE_HOST_TCC
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+    #[cfg(test)]
+    {
+        let guard = ACTIVE_HOST_TCC
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let slot = guard.as_ref()?;
+        let owner = slot.owner?;
+        (crate::test_env::lock_token_if_owned() == Some(owner)).then(|| slot.controller.clone())
+    }
 }
 
 pub(crate) fn is_managed_host_tcc_active() -> bool {
@@ -4899,6 +4944,75 @@ mod tests {
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// user isolates test TCC guards across concurrent threads | Given an active
+    /// `HostTccActiveGuard` and `InProcessTccGuard` created under `test_env::lock` |
+    /// When an unrelated spawned thread queries `active_host_tcc`,
+    /// `in_process_readonly_enabled`, and `is_managed_host_tcc_active` vs a
+    /// worker thread adopting the owner's `LockToken` | Then the unrelated
+    /// thread sees none of them active while the adopting worker sees all active.
+    #[test]
+    fn user_host_and_in_process_tcc_guards_are_scoped_to_test_env_owner() {
+        let _env_guard = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-tcc-scope-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let controller = Arc::new(HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            None,
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "scope-test".to_owned(),
+            None,
+            5_000,
+            Arc::new(|| BoundedProbeOutcome::Granted),
+            Arc::new(|| 1_700_000_000_000),
+        ));
+        let _host_guard = HostTccActiveGuard::activate(controller);
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        assert!(active_host_tcc().is_some());
+        assert!(crate::tcc_broker::in_process_readonly_enabled());
+        assert!(is_managed_host_tcc_active());
+
+        let token = crate::test_env::lock_token_if_owned();
+        let (stranger_host, stranger_in_proc, stranger_managed) = std::thread::spawn(|| {
+            (
+                active_host_tcc().is_some(),
+                crate::tcc_broker::in_process_readonly_enabled(),
+                is_managed_host_tcc_active(),
+            )
+        })
+        .join()
+        .unwrap();
+        assert!(!stranger_host);
+        assert!(!stranger_in_proc);
+        assert!(!stranger_managed);
+
+        let (adopted_host, adopted_in_proc, adopted_managed) = std::thread::spawn(move || {
+            let _adopted = crate::test_env::adopt_lock_token(token);
+            (
+                active_host_tcc().is_some(),
+                crate::tcc_broker::in_process_readonly_enabled(),
+                is_managed_host_tcc_active(),
+            )
+        })
+        .join()
+        .unwrap();
+        assert!(adopted_host);
+        assert!(adopted_in_proc);
+        assert!(adopted_managed);
 
         let _ = fs::remove_dir_all(&root);
     }

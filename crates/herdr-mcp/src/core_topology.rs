@@ -1333,7 +1333,18 @@ mod tests {
         for dir in [&config_dir, &ord_dir, &prot_dir, &mix_ord, &mix_prot] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let prev_home = std::env::var_os("HOME");
+        struct HomeEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeEnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("HOME", v),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            }
+        }
+        let _home_guard = HomeEnvGuard(std::env::var_os("HOME"));
         unsafe {
             std::env::set_var("HOME", &home);
         }
@@ -1528,12 +1539,9 @@ mod tests {
         assert_eq!(refusal["delivery_state"], "not_delivered");
         assert_eq!(refusal["execution"]["started"], false);
 
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
+        drop(_tcc_guard);
+        drop(_host_guard);
+        drop(_home_guard);
         std::fs::remove_dir_all(&root).ok();
     }
 }

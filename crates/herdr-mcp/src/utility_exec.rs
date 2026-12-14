@@ -4563,6 +4563,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn user_core_exec_refuses_mixed_workspace_with_unresolved_protected_member_and_zero_spawns() {
+        // `run_durable_for_core` checks `HOME` via `project_path_needs_protected_transport`.
+        let _env_guard = crate::test_env::lock();
         let base = std::env::temp_dir().join(format!(
             "herdr-exec-mixed-unres-{}-{}",
             std::process::id(),
@@ -4657,6 +4659,13 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
+        struct ResolutionFaultGuard;
+        impl Drop for ResolutionFaultGuard {
+            fn drop(&mut self) {
+                crate::fs_security::clear_resolution_faults();
+            }
+        }
+        let _fault_guard = ResolutionFaultGuard;
         crate::fs_security::clear_resolution_faults();
         crate::fs_security::inject_resolution_fault(
             &link,
@@ -4667,7 +4676,7 @@ mod tests {
             !paths_equivalent_with_protection(&link, &target, false),
             "bounded timeout must fail closed instead of equating paths"
         );
-        crate::fs_security::clear_resolution_faults();
+        drop(_fault_guard);
         assert!(
             paths_equivalent_with_protection(&link, &target, false),
             "cleared resolution must equate the symlink and target"
