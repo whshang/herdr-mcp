@@ -28,6 +28,7 @@ use crate::progressive_skills::{
 use crate::prompt::{self, PromptRegistry};
 use crate::skill::SkillService;
 use crate::state_cache::EventCache;
+use crate::state_store::mutation_leases::canonicalize_lease_path;
 use crate::state_store::{
     BrowserDeliveryState, BrowserDispatchAuthorizationInput, BrowserDispatchRecord,
     BrowserDispatchReservation, BrowserDispatchReserveInput, BrowserDispatchUpdateInput,
@@ -4347,7 +4348,13 @@ fn orchestration_lease_call(
             "message": "orchestration lease params must be an object",
         });
     };
-    let now_ms = mutation_lease_now_ms();
+    let resolve_root = |root: &str| {
+        canonicalize_lease_path(root).map_err(|message| {
+            json!({
+                "ok": false, "code": "invalid_params", "retryable": false, "message": message,
+            })
+        })
+    };
     match method {
         ORCHESTRATION_LEASE_ACQUIRE_METHOD => {
             const ALLOWED: &[&str] = &[
@@ -4455,12 +4462,16 @@ fn orchestration_lease_call(
                 Ok(v) => v,
                 Err(err) => return err,
             };
+            let project_root = match resolve_root(project_root) {
+                Ok(root) => root,
+                Err(error) => return error,
+            };
             let Ok(mut store) = context.state_store.lock() else {
                 return json!({"ok": false, "code": "state_store_unavailable", "retryable": true});
             };
             match store.acquire_mutation_lease_for_device(
                 MutationLeaseAcquireInput {
-                    project_root,
+                    project_root: &project_root,
                     lane_key,
                     intent,
                     holder_id: &holder_id,
@@ -4469,7 +4480,7 @@ fn orchestration_lease_call(
                     workspace_id,
                     pane_id,
                     branch,
-                    now_ms,
+                    now_ms: mutation_lease_now_ms(),
                 },
                 context.local_device_id,
             ) {
@@ -4594,17 +4605,21 @@ fn orchestration_lease_call(
                     }
                 },
             };
+            let project_root = match resolve_root(project_root) {
+                Ok(root) => root,
+                Err(error) => return error,
+            };
             let Ok(mut store) = context.state_store.lock() else {
                 return json!({"ok": false, "code": "state_store_unavailable", "retryable": true});
             };
             match store.renew_mutation_lease(MutationLeaseRenewInput {
-                project_root,
+                project_root: &project_root,
                 lane_key,
                 holder_id: &holder_id,
                 lease_epoch,
                 lease_token: token_opt.as_deref(),
                 ttl_seconds,
-                now_ms,
+                now_ms: mutation_lease_now_ms(),
             }) {
                 Ok(MutationLeaseRenewOutcome::Renewed { lease, lease_token }) => {
                     let mut lease_obj = serde_json::to_value(&lease).unwrap_or_else(|_| json!({}));
@@ -4706,16 +4721,20 @@ fn orchestration_lease_call(
                     "message": "lease_epoch is required",
                 });
             };
+            let project_root = match resolve_root(project_root) {
+                Ok(root) => root,
+                Err(error) => return error,
+            };
             let Ok(mut store) = context.state_store.lock() else {
                 return json!({"ok": false, "code": "state_store_unavailable", "retryable": true});
             };
             match store.release_mutation_lease(MutationLeaseReleaseInput {
-                project_root,
+                project_root: &project_root,
                 lane_key,
                 holder_id: &holder_id,
                 lease_epoch,
                 lease_token: token_opt.as_deref(),
-                now_ms,
+                now_ms: mutation_lease_now_ms(),
             }) {
                 Ok(MutationLeaseReleaseOutcome::Released {
                     lease,
@@ -4781,10 +4800,22 @@ fn orchestration_lease_call(
                     });
                 }
             };
+            let project_root = match project_root
+                .filter(|root| !root.trim().is_empty())
+                .map(resolve_root)
+                .transpose()
+            {
+                Ok(root) => root,
+                Err(error) => return error,
+            };
             let Ok(store) = context.state_store.lock() else {
                 return json!({"ok": false, "code": "state_store_unavailable", "retryable": true});
             };
-            match store.list_active_mutation_leases(project_root, lane_key, now_ms) {
+            match store.list_active_mutation_leases(
+                project_root.as_deref(),
+                lane_key,
+                mutation_lease_now_ms(),
+            ) {
                 Ok(leases) => json!({
                     "ok": true,
                     "count": leases.len(),
@@ -4984,6 +5015,10 @@ fn check_mutating_tool_root_lease_with_snapshot(
             Err(invalid) => return Some(invalid),
         };
 
+    let resolved: Vec<_> = candidate_paths
+        .iter()
+        .map(|path| canonicalize_lease_path(path))
+        .collect();
     let Ok(store) = context.state_store.lock() else {
         return Some(format_mutation_lease_conflict(
             "lease_store_unavailable",
@@ -4993,27 +5028,27 @@ fn check_mutating_tool_root_lease_with_snapshot(
     check_root_mutation_lease_paths_with_credentials(
         &store,
         &active_roots,
-        candidate_paths.iter().map(String::as_str),
+        resolved,
         (
             holder_opt.as_deref(),
             epoch_opt,
             token_opt.as_deref(),
             session_bound,
         ),
-        now_ms,
+        mutation_lease_now_ms(),
     )
 }
 
-fn check_root_mutation_lease_paths_with_credentials<'a>(
+fn check_root_mutation_lease_paths_with_credentials(
     store: &StateStore,
     active_roots: &[crate::state_store::MutationLeaseRecord],
-    candidate_paths: impl IntoIterator<Item = &'a str>,
+    candidate_paths: impl IntoIterator<Item = Result<String, String>>,
     credentials: (Option<&str>, Option<i64>, Option<&str>, bool),
     now_ms: i64,
 ) -> Option<Value> {
     let (holder_opt, epoch_opt, token_opt, session_bound) = credentials;
     for path in candidate_paths {
-        match store.check_root_mutation_lease_for_path(
+        match store.check_resolved_root_mutation_lease(
             path,
             holder_opt,
             epoch_opt,
@@ -5065,7 +5100,7 @@ pub(crate) fn check_root_mutation_leases_for_candidates(
     check_root_mutation_lease_paths_with_credentials(
         store,
         &active_roots,
-        candidate_paths.iter().copied(),
+        candidate_paths.iter().copied().map(canonicalize_lease_path),
         (None, None, None, false),
         now_ms,
     )

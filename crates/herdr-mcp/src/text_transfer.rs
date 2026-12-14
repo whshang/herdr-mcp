@@ -153,7 +153,7 @@ pub fn read(params: &Value) -> Value {
 /// Commit-time authority handed to [`write_fenced`].
 ///
 /// It carries the *same* lease authority the runtime uses for admission
-/// (`StateStore::check_root_mutation_lease_for_path`) plus the caller's lease
+/// (`StateStore::check_resolved_root_mutation_lease`) plus the caller's lease
 /// credentials. It is not a second lease authority and adds no lock file: the
 /// fence re-runs the existing check immediately before the publish rename so a
 /// lease acquired after admission still blocks the commit.
@@ -172,14 +172,22 @@ impl CommitFence {
                 json!({"ok": false, "code": "invalid_path", "message": "text transfer requires UTF-8 paths"}),
             );
         };
-        let Ok(store) = self.store.lock() else {
-            return Err(crate::mcp::format_mutation_lease_conflict(
-                "lease_store_unavailable",
-                None,
-            ));
-        };
-        match store.check_root_mutation_lease_for_path(
-            target,
+        let unavailable =
+            || crate::mcp::format_mutation_lease_conflict("lease_store_unavailable", None);
+        {
+            let store = self.store.lock().map_err(|_| unavailable())?;
+            if store
+                .list_active_mutation_leases(None, Some("*"), crate::mcp::mutation_lease_now_ms())
+                .map_err(|_| unavailable())?
+                .is_empty()
+            {
+                return Ok(());
+            }
+        }
+        let resolved = crate::state_store::mutation_leases::canonicalize_lease_path(target);
+        let store = self.store.lock().map_err(|_| unavailable())?;
+        match store.check_resolved_root_mutation_lease(
+            resolved,
             self.holder_id.as_deref(),
             self.lease_epoch,
             self.lease_token.as_deref(),
@@ -1751,10 +1759,7 @@ mod tests {
         test_hooks::clear_backup_stamp();
     }
 
-    #[test]
-    fn lease_acquired_after_admission_blocks_commit() {
-        let home = Home::new("lease");
-        let fence = fence();
+    fn acquire_project_lease(home: &Home, fence: &CommitFence) {
         fs::create_dir(home.path("project")).unwrap();
         let project_root = fs::canonicalize(home.path("project"))
             .unwrap()
@@ -1782,7 +1787,40 @@ mod tests {
                 crate::state_store::MutationLeaseAcquireOutcome::Acquired { .. }
             ));
         }
+    }
 
+    #[test]
+    #[cfg(unix)]
+    fn user_write_refused_while_lease_resolution_stalls() {
+        // Given an active lease and a symlink to its root.
+        let home = Home::new("lease-timeout");
+        let fence = fence();
+        acquire_project_lease(&home, &fence);
+        std::os::unix::fs::symlink(home.path("project"), home.path("alias")).unwrap();
+        // When resolution stalls, another store operation must still complete.
+        let store = Arc::clone(&fence.store);
+        crate::mutation::TIMEOUT_PROBE.set(Some(Box::new(move || {
+            let store = store.try_lock().expect("resolution held the store lock");
+            assert_eq!(
+                store
+                    .list_active_mutation_leases(None, None, now_ms() as i64)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        })));
+        // Then the commit fence refuses the unknown target.
+        let refusal = fence.check_target(&home.path("alias/new.txt")).unwrap_err();
+        assert_eq!(refusal["conflict_reason"], "lease_target_path_invalid");
+        let conflict = fence.check_target(&home.path("alias/new.txt")).unwrap_err();
+        assert_eq!(conflict["conflict_reason"], "lease_credentials_required");
+    }
+
+    #[test]
+    fn lease_acquired_after_admission_blocks_commit() {
+        let home = Home::new("lease");
+        let fence = fence();
+        acquire_project_lease(&home, &fence);
         let result = write_params("project/new.txt", "hello", false, &fence);
         assert_eq!(result["ok"], false, "{result}");
         assert_eq!(result["code"], "single_writer_lease_conflict", "{result}");

@@ -18256,11 +18256,14 @@ mod tests {
 
     #[test]
     fn mutation_lease_readers_conflicts_renew_and_release() {
+        static READ_REPO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            crate::state_store::mutation_leases::canonicalize_lease_path("/read-repo").unwrap()
+        });
         let path = temp_db_path();
         let mut store = StateStore::open(&path).unwrap();
         let input = |holder: &'static str, intent: Option<&'static str>, now_ms| {
             MutationLeaseAcquireInput {
-                project_root: "/read-repo",
+                project_root: READ_REPO.as_str(),
                 lane_key: None,
                 holder_id: holder,
                 intent,
@@ -18320,7 +18323,7 @@ mod tests {
         );
         fn renew(token: &str, epoch: i64) -> MutationLeaseRenewInput<'_> {
             MutationLeaseRenewInput {
-                project_root: "/read-repo",
+                project_root: READ_REPO.as_str(),
                 lane_key: None,
                 holder_id: "a",
                 lease_epoch: epoch,
@@ -18349,7 +18352,7 @@ mod tests {
             now_ms: i64,
         ) -> MutationLeaseReleaseInput<'a> {
             MutationLeaseReleaseInput {
-                project_root: "/read-repo",
+                project_root: READ_REPO.as_str(),
                 lane_key: None,
                 holder_id: holder,
                 lease_epoch: epoch,
@@ -18363,7 +18366,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .list_active_mutation_leases(Some("/read-repo"), None, 5_000)
+                .list_active_mutation_leases(Some(READ_REPO.as_str()), None, 5_000)
                 .unwrap()
                 .len(),
             1
@@ -18374,7 +18377,7 @@ mod tests {
         );
         assert!(
             store
-                .list_active_mutation_leases(Some("/read-repo"), None, 6_000)
+                .list_active_mutation_leases(Some(READ_REPO.as_str()), None, 6_000)
                 .unwrap()
                 .is_empty()
         );
@@ -18465,6 +18468,9 @@ mod tests {
 
     #[test]
     fn mutation_leases_fencing_conflict_expiry_and_v1_1_rollback_compatibility() {
+        static REPO: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            crate::state_store::mutation_leases::canonicalize_lease_path("/repo").unwrap()
+        });
         let path = temp_db_path();
         // Pre-seed a v16 database with the original 11-column mutation_leases table (before lease_token_sha256)
         // to prove forward-additive ALTER TABLE migration works seamlessly.
@@ -18497,7 +18503,7 @@ mod tests {
         // 1. Acquire lease on /repo for holder-a -> epoch 1 + unpredictable lease_token
         let acq1 = store
             .acquire_mutation_lease(MutationLeaseAcquireInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-a",
                 lease_token: None,
@@ -18528,7 +18534,7 @@ mod tests {
         // 2a. Spoofed re-acquire by same holder_id WITHOUT lease_token is rejected as Conflict
         let spoof_re_acq = store
             .acquire_mutation_lease(MutationLeaseAcquireInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: Some("*"),
                 holder_id: "holder-a",
                 lease_token: None,
@@ -18551,7 +18557,7 @@ mod tests {
         // 2b. Idempotent re-acquire by same holder with valid lease_token keeps epoch 1 and extends expiry
         let re_acq = store
             .acquire_mutation_lease(MutationLeaseAcquireInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: Some("*"),
                 holder_id: "holder-a",
                 lease_token: Some(&token1),
@@ -18581,7 +18587,7 @@ mod tests {
         // 3. Another holder attempting acquire while active gets deterministic Conflict
         let conflict = store
             .acquire_mutation_lease(MutationLeaseAcquireInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-b",
                 lease_token: None,
@@ -18609,7 +18615,7 @@ mod tests {
         // 4. Renew fenced on (holder_id, lease_epoch, lease_token)
         let renew_wrong_holder = store
             .renew_mutation_lease(MutationLeaseRenewInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-b",
                 lease_epoch: 1,
@@ -18628,7 +18634,7 @@ mod tests {
 
         let renew_missing_token = store
             .renew_mutation_lease(MutationLeaseRenewInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-a",
                 lease_epoch: 1,
@@ -18647,7 +18653,7 @@ mod tests {
 
         let renew_ok = store
             .renew_mutation_lease(MutationLeaseRenewInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-a",
                 lease_epoch: 1,
@@ -18665,7 +18671,7 @@ mod tests {
         // 5. Expiry releases lease; next acquire advances monotonic lease_epoch to 2 and rotates token
         let acq2 = store
             .acquire_mutation_lease(MutationLeaseAcquireInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-b",
                 lease_token: None,
@@ -18807,7 +18813,7 @@ mod tests {
         // Release by holder-b at epoch 2 with token2, then re-acquire advances epoch to 3
         let rel = store
             .release_mutation_lease(MutationLeaseReleaseInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-b",
                 lease_epoch: 2,
@@ -18824,14 +18830,14 @@ mod tests {
         ));
         assert!(
             store
-                .list_active_mutation_leases(Some("/repo"), None, 170_000)
+                .list_active_mutation_leases(Some(REPO.as_str()), None, 170_000)
                 .unwrap()
                 .is_empty()
         );
 
         let acq3 = store
             .acquire_mutation_lease(MutationLeaseAcquireInput {
-                project_root: "/repo",
+                project_root: REPO.as_str(),
                 lane_key: None,
                 holder_id: "holder-a",
                 lease_token: None,
