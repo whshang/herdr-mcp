@@ -831,6 +831,16 @@ fn probe_herdr_core_id(
 /// The script re-verifies `core.id` via `server status --json` before calling
 /// `server stop --json`, so a stale watchdog can never stop a newly recreated
 /// core with a different identity on the same socket path.
+///
+/// Safety and boundedness properties:
+/// - `owner_alive()` runs `kill -0` under `LC_ALL=C` and treats only `ESRCH`
+///   (`No such process`) as owner disappearance; `EPERM` or other signal errors
+///   in restricted sandboxes keep waiting until `state_dir` is removed rather
+///   than prematurely stopping the fixture Core.
+/// - `run_hc_bounded()` bounds `hc server status --json` and
+///   `hc server stop --json` with a portable POSIX `sh` timer
+///   (`HERDR_CORE_WATCHDOG_CMD_TIMEOUT`, `SIGTERM` then 1s grace then `SIGKILL`)
+///   so a hung `hc` cannot leak a permanent `sh` + `hc` pair.
 #[cfg(unix)]
 pub(crate) fn build_herdr_core_watchdog_script(
     hc_bin: &Path,
@@ -840,12 +850,109 @@ pub(crate) fn build_herdr_core_watchdog_script(
     core_id: &str,
     owner_pid: u32,
 ) -> String {
-    let hc_q = escape_posix_single_quoted(&hc_bin.to_string_lossy());
-    let state_q = escape_posix_single_quoted(&state_dir.to_string_lossy());
-    let session_q = escape_posix_single_quoted(session);
-    let sock_q = escape_posix_single_quoted(&socket.to_string_lossy());
+    build_herdr_core_watchdog_script_with_outcome(
+        hc_bin, state_dir, session, socket, core_id, owner_pid, None,
+    )
+}
+
+/// Variant of [`build_herdr_core_watchdog_script`] that atomically writes the
+/// terminal branch outcome (`state_dir_gone`, `socket_missing`, `status_failed`,
+/// `stopped`, `core_id_mismatch`, `status_missing_id`) to `outcome_marker` when
+/// provided, so tests can verify the exact exit branch taken.
+#[cfg(unix)]
+pub(crate) fn build_herdr_core_watchdog_script_with_outcome(
+    hc_bin: &Path,
+    state_dir: &Path,
+    session: &str,
+    socket: &Path,
+    core_id: &str,
+    owner_pid: u32,
+    outcome_marker: Option<&Path>,
+) -> String {
+    build_herdr_core_watchdog_script_inner(&HerdrCoreWatchdogSpec {
+        hc_bin,
+        state_dir,
+        session,
+        socket,
+        core_id,
+        owner_pid,
+        cmd_timeout_secs: HERDR_CORE_WATCHDOG_CMD_TIMEOUT.as_secs().max(1),
+        outcome_marker,
+    })
+}
+
+#[cfg(unix)]
+struct HerdrCoreWatchdogSpec<'a> {
+    hc_bin: &'a Path,
+    state_dir: &'a Path,
+    session: &'a str,
+    socket: &'a Path,
+    core_id: &'a str,
+    owner_pid: u32,
+    cmd_timeout_secs: u64,
+    outcome_marker: Option<&'a Path>,
+}
+
+#[cfg(unix)]
+fn build_herdr_core_watchdog_script_inner(spec: &HerdrCoreWatchdogSpec<'_>) -> String {
+    let hc_q = escape_posix_single_quoted(&spec.hc_bin.to_string_lossy());
+    let state_q = escape_posix_single_quoted(&spec.state_dir.to_string_lossy());
+    let session_q = escape_posix_single_quoted(spec.session);
+    let sock_q = escape_posix_single_quoted(&spec.socket.to_string_lossy());
+    let core_id = spec.core_id;
+    let owner_pid = spec.owner_pid;
+    let cmd_timeout_secs = spec.cmd_timeout_secs.max(1);
+    let mark_fn = match spec.outcome_marker {
+        Some(marker) => {
+            let mut marker_tmp = marker.as_os_str().to_os_string();
+            marker_tmp.push(".tmp");
+            let marker_q = escape_posix_single_quoted(&marker.to_string_lossy());
+            let marker_tmp_q = escape_posix_single_quoted(&marker_tmp.to_string_lossy());
+            format!(
+                "mark() {{ printf '%s\\n' \"$1\" > {marker_tmp_q} && mv {marker_tmp_q} {marker_q}; }}"
+            )
+        }
+        None => "mark() { :; }".to_owned(),
+    };
     format!(
-        "trap '' HUP; exec </dev/null >/dev/null 2>&1; unset HC_SOCKET XDG_RUNTIME_DIR HC_TERMINAL_ID; while kill -0 {owner_pid} 2>/dev/null; do [ -d {state_q} ] || exit 0; sleep 1; done; [ -S {sock_q} ] || exit 0; status=$(HOME={state_q} XDG_CONFIG_HOME={state_q} XDG_STATE_HOME={state_q} HC_SESSION={session_q} HC_SOCKET={sock_q} {hc_q} server status --json 2>/dev/null) || exit 0; case \"$status\" in *'\"id\":\"{core_id}\"'*|*'\"id\": \"{core_id}\"'*) HOME={state_q} XDG_CONFIG_HOME={state_q} XDG_STATE_HOME={state_q} HC_SESSION={session_q} HC_SOCKET={sock_q} {hc_q} server stop --json >/dev/null 2>&1 || true ;; esac; exit 0"
+        "trap '' HUP; exec </dev/null >/dev/null 2>&1; export LC_ALL=C; unset HC_SOCKET XDG_RUNTIME_DIR HC_TERMINAL_ID; \
+{mark_fn}; \
+owner_alive() {{ \
+  kill -0 {owner_pid} 2>/dev/null && return 0; \
+  kill_err=$(LC_ALL=C kill -0 {owner_pid} 2>&1) && return 0; \
+  case \"$kill_err\" in *'No such process'*|*'no such process'*) return 1 ;; *) return 0 ;; esac; \
+}}; \
+run_hc_bounded() {{ \
+  HOME={state_q} XDG_CONFIG_HOME={state_q} XDG_STATE_HOME={state_q} HC_SESSION={session_q} HC_SOCKET={sock_q} {hc_q} \"$@\" & \
+  cmd_pid=$!; \
+  ( \
+    sp=\"\"; \
+    trap '[ -n \"$sp\" ] && kill \"$sp\" 2>/dev/null; exit 0' TERM INT; \
+    sleep {cmd_timeout_secs} </dev/null >/dev/null 2>&1 & \
+    sp=$!; \
+    wait \"$sp\" 2>/dev/null; \
+    kill -TERM \"$cmd_pid\" 2>/dev/null; \
+    sleep 1 </dev/null >/dev/null 2>&1 & \
+    sp=$!; \
+    wait \"$sp\" 2>/dev/null; \
+    kill -KILL \"$cmd_pid\" 2>/dev/null; \
+  ) </dev/null >/dev/null 2>&1 & \
+  timer_pid=$!; \
+  wait \"$cmd_pid\" 2>/dev/null; \
+  rc=$?; \
+  kill -TERM \"$timer_pid\" 2>/dev/null || true; \
+  wait \"$timer_pid\" 2>/dev/null || true; \
+  return \"$rc\"; \
+}}; \
+while owner_alive; do [ -d {state_q} ] || {{ mark state_dir_gone; exit 0; }}; sleep 1; done; \
+[ -S {sock_q} ] || {{ mark socket_missing; exit 0; }}; \
+status=$(run_hc_bounded server status --json) || {{ mark status_failed; exit 0; }}; \
+case \"$status\" in \
+  *'\"id\":\"{core_id}\"'*|*'\"id\": \"{core_id}\"'*) run_hc_bounded server stop --json >/dev/null 2>&1 || true; mark stopped ;; \
+  *'\"id\":\"'*|*'\"id\": \"'*) mark core_id_mismatch ;; \
+  *) mark status_missing_id ;; \
+esac; \
+exit 0"
     )
 }
 
@@ -1163,10 +1270,11 @@ mod tests {
     }
 
     /// user developer | Given fixture paths containing single quotes and a
-    /// verified `core.id` | When `build_herdr_core_watchdog_script` renders the
-    /// detached POSIX `sh` script | Then paths are POSIX-quoted, ambient
-    /// `HC_SOCKET`/`XDG_RUNTIME_DIR`/`HC_TERMINAL_ID` are cleared, and
-    /// `server stop --json` is gated on `core.id`.
+    /// verified `core.id` | When `build_herdr_core_watchdog_script` and
+    /// `build_herdr_core_watchdog_script_with_outcome` render the detached
+    /// POSIX `sh` script | Then paths are POSIX-quoted, ambient env vars are
+    /// cleared, `kill -0` checks only ESRCH, `hc` calls are timeout-bounded,
+    /// and outcome markers distinguish `core_id_mismatch`.
     #[cfg(unix)]
     #[test]
     fn user_herdr_core_watchdog_script_quotes_paths_and_pins_core_id() {
@@ -1179,18 +1287,142 @@ mod tests {
             4242,
         );
         assert!(script.contains("trap '' HUP"), "{script}");
+        assert!(script.contains("export LC_ALL=C"), "{script}");
         assert!(
             script.contains("unset HC_SOCKET XDG_RUNTIME_DIR HC_TERMINAL_ID"),
             "{script}"
         );
-        assert!(
-            script.contains("while kill -0 4242 2>/dev/null; do"),
-            "{script}"
-        );
+        assert!(script.contains("owner_alive()"), "{script}");
+        assert!(script.contains("kill -0 4242"), "{script}");
+        assert!(script.contains("No such process"), "{script}");
+        assert!(script.contains("run_hc_bounded()"), "{script}");
+        assert!(script.contains("kill -TERM"), "{script}");
+        assert!(script.contains("kill -KILL"), "{script}");
+        assert!(script.contains("while owner_alive; do"), "{script}");
         assert!(script.contains("'/tmp/o'\\''reilly/hc'"), "{script}");
         assert!(script.contains("core-id-abc"), "{script}");
         assert!(script.contains("server status --json"), "{script}");
         assert!(script.contains("server stop --json"), "{script}");
+
+        let marked = super::build_herdr_core_watchdog_script_with_outcome(
+            Path::new("/tmp/hc"),
+            Path::new("/private/tmp/hm-hc-99-tag"),
+            "b2tag",
+            Path::new("/private/tmp/hm-hc-99-tag/herdr-core/b2tag/b2tag.sock"),
+            "core-id-abc",
+            4242,
+            Some(Path::new("/private/tmp/hm-hc-99-tag/o'reilly.outcome")),
+        );
+        for token in [
+            "state_dir_gone",
+            "socket_missing",
+            "status_failed",
+            "stopped",
+            "core_id_mismatch",
+            "status_missing_id",
+            "'/private/tmp/hm-hc-99-tag/o'\\''reilly.outcome'",
+            "'/private/tmp/hm-hc-99-tag/o'\\''reilly.outcome.tmp'",
+        ] {
+            assert!(marked.contains(token), "missing {token} in {marked}");
+        }
+    }
+
+    /// user developer | Given a fake `hc` that hangs indefinitely or a pid whose
+    /// `kill -0` returns `EPERM`/success | When the detached watchdog script runs |
+    /// Then hung `hc` calls abort at the bounded deadline (`status_failed`) and
+    /// `EPERM` keeps polling until `state_dir` is removed (`state_dir_gone`).
+    #[cfg(unix)]
+    #[test]
+    fn user_herdr_core_watchdog_script_bounds_hung_hc_and_treats_eperm_as_alive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_dir = std::env::temp_dir().join(format!("hm-wdog-bound-{}", std::process::id()));
+        let _base_guard = TempUnixSocketGuard::dir(&base_dir);
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let state_a = base_dir.join("state-a");
+        std::fs::create_dir_all(&state_a).unwrap();
+        let fake_hc = base_dir.join("fake-hc.sh");
+        std::fs::write(&fake_hc, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_hc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hc, perms).unwrap();
+
+        let sock_a = state_a.join("a.sock");
+        let _sock_a_guard = TempUnixSocketGuard::file(&sock_a);
+        let _listener_a = std::os::unix::net::UnixListener::bind(&sock_a).unwrap();
+
+        let mut owner = std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn owner process");
+
+        let marker_a = base_dir.join("outcome-a");
+        let script_a =
+            super::build_herdr_core_watchdog_script_inner(&super::HerdrCoreWatchdogSpec {
+                hc_bin: &fake_hc,
+                state_dir: &state_a,
+                session: "wdogbound",
+                socket: &sock_a,
+                core_id: "core-id-bound",
+                owner_pid: owner.id(),
+                cmd_timeout_secs: 1,
+                outcome_marker: Some(&marker_a),
+            });
+        super::spawn_detached_herdr_core_watchdog_script(&script_a)
+            .expect("spawn bounded watchdog script");
+
+        let _ = owner.kill();
+        let _ = owner.wait();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !marker_a.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            marker_a.exists(),
+            "watchdog script must abort hung fake hc within bounded deadline"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_a).unwrap().trim(),
+            "status_failed"
+        );
+
+        let state_b = base_dir.join("state-b");
+        std::fs::create_dir_all(&state_b).unwrap();
+        let sock_b = state_b.join("b.sock");
+        let _sock_b_guard = TempUnixSocketGuard::file(&sock_b);
+        let _listener_b = std::os::unix::net::UnixListener::bind(&sock_b).unwrap();
+        let marker_b = base_dir.join("outcome-b");
+        let script_b =
+            super::build_herdr_core_watchdog_script_inner(&super::HerdrCoreWatchdogSpec {
+                hc_bin: &fake_hc,
+                state_dir: &state_b,
+                session: "wdogeperm",
+                socket: &sock_b,
+                core_id: "core-id-eperm",
+                owner_pid: 1,
+                cmd_timeout_secs: 1,
+                outcome_marker: Some(&marker_b),
+            });
+        super::spawn_detached_herdr_core_watchdog_script(&script_b)
+            .expect("spawn pid-1 watchdog script");
+        std::fs::remove_dir_all(&state_b).unwrap();
+
+        let deadline_b = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker_b.exists() && std::time::Instant::now() < deadline_b {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            marker_b.exists(),
+            "watchdog watching pid 1 must exit with state_dir_gone once state_dir is removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_b).unwrap().trim(),
+            "state_dir_gone"
+        );
     }
 
     fn short_temp_path(name: &str) -> PathBuf {

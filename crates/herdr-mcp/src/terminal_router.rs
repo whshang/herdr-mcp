@@ -9066,8 +9066,11 @@ mod tests {
             };
             let state_dir = base.join(format!("hm-hc-{}-{}", std::process::id(), tag));
             let _ = std::fs::remove_dir_all(&state_dir);
-            std::fs::create_dir_all(&state_dir).unwrap();
+            for dir in ["home", "config", "cache", "tmp"] {
+                std::fs::create_dir_all(state_dir.join(dir)).unwrap();
+            }
             let session = format!("b2{tag}");
+            std::fs::create_dir_all(state_dir.join("herdr-core").join(&session)).unwrap();
             let server = Self {
                 hc_bin,
                 state_dir,
@@ -9101,28 +9104,30 @@ mod tests {
                 .join(format!("{}.sock", self.session))
         }
 
-        fn cmd(&self, args: &[&str]) -> std::process::Output {
-            std::process::Command::new(&self.hc_bin)
-                .env_remove("HC_SOCKET")
-                .env_remove("XDG_RUNTIME_DIR")
+        fn build_cmd(&self, args: &[&str]) -> std::process::Command {
+            let mut cmd = std::process::Command::new(&self.hc_bin);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", self.state_dir.join("home"))
                 .env("XDG_STATE_HOME", &self.state_dir)
+                .env("XDG_CONFIG_HOME", self.state_dir.join("config"))
+                .env("XDG_CACHE_HOME", self.state_dir.join("cache"))
+                .env("TMPDIR", self.state_dir.join("tmp"))
                 .env("HC_SESSION", &self.session)
-                .args(args)
-                .output()
-                .expect("spawn isolated hc")
+                .env("HC_SOCKET", self.socket_path())
+                .args(args);
+            cmd
+        }
+
+        fn cmd(&self, args: &[&str]) -> std::process::Output {
+            self.build_cmd(args).output().expect("spawn isolated hc")
         }
     }
 
     #[cfg(unix)]
     impl Drop for IsolatedHcServer {
         fn drop(&mut self) {
-            let _ = std::process::Command::new(&self.hc_bin)
-                .env_remove("HC_SOCKET")
-                .env_remove("XDG_RUNTIME_DIR")
-                .env("XDG_STATE_HOME", &self.state_dir)
-                .env("HC_SESSION", &self.session)
-                .args(["server", "stop"])
-                .output();
+            let _ = self.build_cmd(&["server", "stop"]).output();
             let _ = std::fs::remove_dir_all(&self.state_dir);
         }
     }
@@ -9335,6 +9340,7 @@ mod tests {
             String::from_utf8_lossy(&start_out.stdout),
             String::from_utf8_lossy(&start_out.stderr)
         );
+        hc.arm_watchdog();
         let (core_id_b, core_pid_b, _) = parse_hc_status(&hc);
         assert_ne!(
             core_id_a, core_id_b,
@@ -9344,19 +9350,16 @@ mod tests {
         let mut owner = spawn_core_watchdog_owner();
         let socket = hc.socket_path();
         let marker = hc.state_dir.join("stale-watchdog-finished");
-        let script = crate::test_env::build_herdr_core_watchdog_script(
+        let script = crate::test_env::build_herdr_core_watchdog_script_with_outcome(
             &hc.hc_bin,
             &hc.state_dir,
             &hc.session,
             &socket,
             &core_id_a,
             owner.id(),
+            Some(&marker),
         );
-        let marked_script = format!(
-            "( {script} ); : > '{}'",
-            marker.to_string_lossy().replace('\'', "'\\''")
-        );
-        crate::test_env::spawn_detached_herdr_core_watchdog_script(&marked_script)
+        crate::test_env::spawn_detached_herdr_core_watchdog_script(&script)
             .expect("spawn stale watchdog script");
 
         let _ = owner.kill();
@@ -9365,6 +9368,12 @@ mod tests {
         assert!(
             core_wait_until(10, || marker.exists()),
             "the stale watchdog must finish its core.id check"
+        );
+        let outcome = std::fs::read_to_string(&marker).expect("read stale watchdog outcome");
+        assert_eq!(
+            outcome.trim(),
+            "core_id_mismatch",
+            "stale watchdog must reach core.id comparison and observe mismatch, got: {outcome:?}"
         );
         assert!(
             core_pid_alive(core_pid_b) && !core_socket_refuses(&socket),
@@ -16359,6 +16368,7 @@ mod tests {
                 .env("TMPDIR", &self.tmp_dir)
                 .env("PATH", "/usr/bin:/bin")
                 .env("HC_SESSION", &self.session)
+                .env("HC_SOCKET", &self.socket_path)
                 .args(args)
                 .output()
                 .expect("spawn isolated hc with env -i")

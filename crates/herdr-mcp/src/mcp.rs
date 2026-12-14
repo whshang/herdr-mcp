@@ -39986,6 +39986,9 @@ mod mp3b_legacy_core_acceptance_tests {
                 session: format!("mp3b{tag}{suffix}"),
                 terminal: None,
             };
+            if let Some(parent) = server.socket().parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
             let started = server.run(&["server", "start", "--json"]);
             assert!(
                 started.status.success(),
@@ -40012,6 +40015,7 @@ mod mp3b_legacy_core_acceptance_tests {
                 .env("XDG_STATE_HOME", self.root.join("state"))
                 .env("XDG_CONFIG_HOME", self.root.join("config"))
                 .env("HC_SESSION", &self.session)
+                .env("HC_SOCKET", self.socket())
                 .current_dir(&self.root)
                 .args(args)
                 .output()
