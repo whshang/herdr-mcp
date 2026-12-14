@@ -943,6 +943,10 @@ test("user never reports a wrong-account settlement from direct report, snapshot
   await backfillHarness.backfill();
   await new Promise(setImmediate);
   assert.equal(backfillHarness.resultPosts.length, 0);
+  assert.equal(
+    backfillHarness.sent.filter((m) => m?.type === "h2w_continuity_backfill").length,
+    0,
+  );
 
   // 6. Positive control: account A settles once and replays locally idempotently
   const positive = buildAccountHarness({ liveAccountFn: async () => ({ nativeIdentity: "acct-A" }) });
@@ -1309,4 +1313,313 @@ test("user never forwards wrong-account or disabled-site settlement in backgroun
   const coldWake = backgroundResultHarness();
   assert.deepEqual(await coldWake.dispatch(baseMsg), { ok: true, settled: true, replayed: false });
   assert.equal(coldWake.postCalls.length, 1);
+});
+
+test("user never writes a wrong-account backfill turn onto account A continuity | Given a ChatGPT conversation bound to account A continuity | When the page switches to account B during backfill wait and B finishes a turn on the same route | Then wake sends neither h2w_browser_result nor h2w_continuity_backfill, background refuses wrong-account backfill before journalAppendFinalizedTurn, and matching account A with idempotent replay succeeds", { timeout: 10000 }, async () => {
+  const snapshotStart = wakeSource.indexOf('      if (msg?.type === "h2w_snapshot_turn") {');
+  const snapshotEnd = wakeSource.indexOf('      if (msg?.type === "h2w_handoff_prompt") {', snapshotStart);
+  assert.ok(snapshotStart >= 0 && snapshotEnd > snapshotStart);
+  const backfillStart = wakeSource.indexOf("  async function backfillCurrentChatGptContinuity(");
+  const backfillEnd = wakeSource.indexOf("  async function browserAccountNativeIdentity()", backfillStart);
+  assert.ok(backfillStart >= 0 && backfillEnd > backfillStart);
+  const backfillSource = wakeSource.slice(backfillStart, backfillEnd);
+
+  const bgHelpersStart = backgroundSource.indexOf("function bindingOwningAccountRef(");
+  const bgHelpersEnd = backgroundSource.indexOf("function clearTabBrowserTargets(", bgHelpersStart);
+  assert.ok(bgHelpersStart >= 0 && bgHelpersEnd > bgHelpersStart);
+  const bgOwnershipSource = backgroundSource.slice(bgHelpersStart, bgHelpersEnd);
+
+  const bgScopeStart = backgroundSource.indexOf("function browserResultScopeError(");
+  const bgScopeEnd = backgroundSource.indexOf("function buildMainWorldIdentityFence(", bgScopeStart);
+  assert.ok(bgScopeStart >= 0 && bgScopeEnd > bgScopeStart);
+  const bgScopeSource = backgroundSource.slice(bgScopeStart, bgScopeEnd);
+
+  const bgBackfillStart = backgroundSource.indexOf('  if (msg?.type === "h2w_continuity_backfill") {');
+  const bgBackfillEnd = backgroundSource.indexOf('  if (msg?.type === "h2w_browser_result") {', bgBackfillStart);
+  assert.ok(bgBackfillStart >= 0 && bgBackfillEnd > bgBackfillStart);
+  const bgBackfillSource = backgroundSource.slice(bgBackfillStart, bgBackfillEnd);
+
+  const bgResultStart = backgroundSource.indexOf('  if (msg?.type === "h2w_browser_result") {');
+  const bgResultEnd = backgroundSource.indexOf('  if (msg?.type === "h2w_turn_ended") {', bgResultStart);
+  assert.ok(bgResultStart >= 0 && bgResultEnd > bgResultStart);
+  const bgResultSource = backgroundSource.slice(bgResultStart, bgResultEnd);
+
+  const buildEndToEndHarness = ({
+    initialAccount = "acct-A",
+    initialSessionRef = "br_sess_A",
+    initialTabAccountRef = "br_acct_A",
+    bindingOwnerAccountRef = "br_acct_A",
+  } = {}) => {
+    const convKey = "https://chatgpt.com/c/conv-backfill-acc6b";
+    let liveAccount = initialAccount;
+    let currentSnapshots = [];
+    let currentDomUser = { messageId: null, text: "", messageAt: 100 };
+    let currentDomAssistant = { messageId: null, text: "", messageAt: 200 };
+    const waitResolvers = [];
+    const wakeMessages = [];
+    const journalCalls = [];
+    const resolveJournalCalls = [];
+    const dispatchResultPosts = [];
+
+    const bindings = {
+      [`${convKey}::w1`]: {
+        convKey,
+        site: "chatgpt",
+        workspace_id: "w1",
+        workspace_label: "ws-1",
+        continuity_id: "hc:acct-A",
+        browser_account_ref: bindingOwnerAccountRef,
+        tabId: 10,
+      },
+    };
+    const browserTabScopes = new Map([
+      [10, { provider: "chatgpt", accountRef: initialTabAccountRef, observationGeneration: 7 }],
+    ]);
+    const browserSessionTargets = new Map([
+      [initialSessionRef, { provider: "chatgpt", tabId: 10, accountRef: initialTabAccountRef, observationGeneration: 7, convKey, conversationId: "conv-backfill-acc6b" }],
+    ]);
+    const tabRegistrationStates = new Map([[10, { identityStatus: "verified" }]]);
+
+    const bgDispatch = new Function(
+      "bindings",
+      "browserTabScopes",
+      "browserSessionTargets",
+      "tabRegistrationStates",
+      "evaluateBindingAccountOwnership_unused",
+      "loadBindings",
+      "bindingsForConv",
+      "browserConversationInfoFromSupportedUrl",
+      "normalizeWorkspaceId",
+      "resolveJournalContinuityId",
+      "journalAppendFinalizedTurn",
+      "experimentalSiteEnabled",
+      "getProviderEntry",
+      "configReady",
+      "postBrowserDispatchResult",
+      `
+      ${bgOwnershipSource}
+      ${bgScopeSource}
+      return async (msg, sender = { tab: { id: 10 }, frameId: 0, documentLifecycle: "active" }) => {
+        let response = null;
+        let resolved;
+        const done = new Promise((r) => { resolved = r; });
+        const sendResponse = (res) => { response = res; resolved(res); };
+        const dispatched = (() => {
+          ${bgBackfillSource}
+          ${bgResultSource}
+          return false;
+        })();
+        if (!dispatched) return null;
+        await done;
+        return response;
+      };
+      `,
+    )(
+      bindings,
+      browserTabScopes,
+      browserSessionTargets,
+      tabRegistrationStates,
+      null,
+      async () => bindings,
+      (all, key) => Object.values(all).filter((b) => b.convKey === key),
+      (key) => ({ site: "chatgpt", convKey: key, conversation_id: "conv-backfill-acc6b", project_id: null }),
+      (b) => b?.workspace_id || null,
+      async (key) => {
+        resolveJournalCalls.push(key);
+        return "hc:resolved-fallback";
+      },
+      async (payload) => {
+        journalCalls.push(payload);
+        return { ok: true, durable: true, continuity_id: payload.continuityId };
+      },
+      () => true,
+      () => ({ tier: "core" }),
+      Promise.resolve(),
+      async (payload) => {
+        dispatchResultPosts.push(payload);
+        return { ok: true, result_settled: true, replayed: dispatchResultPosts.length > 1 };
+      },
+    );
+
+    const assignments = new Map([[
+      initialSessionRef,
+      {
+        dispatchId: TEST_DISPATCH_ID,
+        generation: 7,
+        acceptedUserMessageRef: "user-msg-A",
+        reportedAssistantRef: null,
+      },
+    ]]);
+
+    const wakeApi = new Function(
+      "assignments",
+      "sendBg",
+      "ADAPTER",
+      "fetchChatGptConversationSnapshot",
+      "chatGptConversationId",
+      "latestDomMessageSnapshot",
+      "normText",
+      "isTurnInProgress",
+      "CONVERSATION_HEALTH",
+      "conversationHealth",
+      "wait",
+      `
+      let registeredBrowserSessionRef = ${JSON.stringify(initialSessionRef)};
+      let registeredBrowserGeneration = 7;
+      let registeredConvKey = ${JSON.stringify(convKey)};
+      let registeredAccountNativeIdentity = ${JSON.stringify(initialAccount)};
+      const acceptedDispatchAssignments = assignments;
+      const resetRegistrationOnAccountSwitch = () => {
+        registeredBrowserSessionRef = null;
+        registeredBrowserGeneration = null;
+        registeredConvKey = null;
+        registeredAccountNativeIdentity = null;
+      };
+      ${settlementSource}
+      const continuityBackfillInFlight = new Set();
+      ${backfillSource}
+      return {
+        runBackfill: () => backfillCurrentChatGptContinuity(${JSON.stringify(convKey)}, "register"),
+      };
+      `,
+    )(
+      assignments,
+      async (payload) => {
+        wakeMessages.push(payload);
+        return bgDispatch(payload);
+      },
+      {
+        name: "chatgpt",
+        getConversationKey: () => convKey,
+        getAccountObservation: async () => ({ nativeIdentity: liveAccount }),
+      },
+      async () => currentSnapshots.shift() || { ok: false },
+      () => "conv-backfill-acc6b",
+      (role) => (role === "user" ? currentDomUser : currentDomAssistant),
+      (v) => String(v || "").trim(),
+      () => false,
+      null,
+      null,
+      () => new Promise((resolve) => { waitResolvers.push(resolve); }),
+    );
+
+    return {
+      convKey,
+      wakeApi,
+      bgDispatch,
+      bindings,
+      browserTabScopes,
+      browserSessionTargets,
+      tabRegistrationStates,
+      waitResolvers,
+      wakeMessages,
+      journalCalls,
+      resolveJournalCalls,
+      dispatchResultPosts,
+      setLiveAccount: (next) => { liveAccount = next; },
+      setSnapshots: (next) => { currentSnapshots = next; },
+      setDomTurns: (user, assistant) => { currentDomUser = user; currentDomAssistant = assistant; },
+    };
+  };
+
+  // 1. Mid-backfill account switch A -> B during wait: B finishes a turn on the same route.
+  const h = buildEndToEndHarness();
+  h.setSnapshots([{ ok: false }]);
+  const backfillPromise = h.wakeApi.runBackfill();
+  while (h.waitResolvers.length === 0) await new Promise(setImmediate);
+
+  // Switch page and background tab scope to account B before resolving wait(250).
+  h.setLiveAccount("acct-B");
+  h.browserTabScopes.set(10, { provider: "chatgpt", accountRef: "br_acct_B", observationGeneration: 8 });
+  h.browserSessionTargets.delete("br_sess_A");
+  h.setDomTurns(
+    { messageId: "user-msg-B", text: "account B prompt", messageAt: 300 },
+    { messageId: "assistant-msg-B", text: "account B answer", messageAt: 400 },
+  );
+  h.waitResolvers.shift()();
+  await backfillPromise;
+  await new Promise(setImmediate);
+
+  assert.equal(
+    h.wakeMessages.filter((m) => m?.type === "h2w_browser_result").length,
+    0,
+    "switched account B must emit zero h2w_browser_result messages",
+  );
+  assert.equal(
+    h.wakeMessages.filter((m) => m?.type === "h2w_continuity_backfill").length,
+    0,
+    "switched account B must emit zero h2w_continuity_backfill messages",
+  );
+  assert.equal(h.journalCalls.length, 0, "zero turns may be written onto account A continuity");
+  assert.equal(h.resolveJournalCalls.length, 0);
+
+  // 2. Direct background h2w_continuity_backfill from wrong or missing account must refuse before journalAppendFinalizedTurn.
+  const directBackfillPayload = {
+    type: "h2w_continuity_backfill",
+    convKey: h.convKey,
+    conversation_id: "conv-backfill-acc6b",
+    userMessageId: "user-msg-B",
+    userText: "account B prompt",
+    userCreatedAt: 300,
+    messageId: "assistant-msg-B",
+    assistantText: "account B answer",
+    assistantUpdatedAt: 400,
+  };
+  const mismatchRes = await h.bgDispatch(directBackfillPayload);
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(mismatchRes.durable, false);
+  assert.equal(mismatchRes.error, "continuity_account_mismatch");
+  assert.equal(h.journalCalls.length, 0);
+  assert.equal(h.resolveJournalCalls.length, 0);
+
+  h.browserTabScopes.delete(10);
+  h.tabRegistrationStates.set(10, { identityStatus: "missing" });
+  const missingRes = await h.bgDispatch(directBackfillPayload);
+  assert.equal(missingRes.ok, false);
+  assert.equal(missingRes.error, "continuity_account_unavailable");
+  assert.equal(h.journalCalls.length, 0);
+
+  h.tabRegistrationStates.set(10, { identityStatus: "unobserved" });
+  const unobservedRes = await h.bgDispatch(directBackfillPayload);
+  assert.equal(unobservedRes.ok, false);
+  assert.equal(unobservedRes.error, "continuity_account_unavailable");
+  assert.equal(h.journalCalls.length, 0);
+
+  // 3. Matching account A succeeds and idempotent replay succeeds cleanly.
+  const pos = buildEndToEndHarness();
+  pos.setSnapshots([{
+    ok: true,
+    currentNodeRole: "assistant",
+    finished: true,
+    userMessageId: "user-msg-A",
+    userText: "account A prompt",
+    userCreatedAt: 100,
+    messageId: "assistant-msg-A",
+    text: "account A answer",
+    updatedAt: 200,
+  }]);
+  const firstRes = await pos.wakeApi.runBackfill();
+  assert.equal(firstRes?.ok, true);
+  assert.equal(firstRes?.backfilled, true);
+  assert.equal(pos.dispatchResultPosts.length, 1);
+  assert.equal(pos.journalCalls.length, 1);
+  assert.equal(pos.journalCalls[0].continuityId, "hc:acct-A");
+  assert.equal(pos.journalCalls[0].account, "br_acct_A");
+
+  pos.setSnapshots([{
+    ok: true,
+    currentNodeRole: "assistant",
+    finished: true,
+    userMessageId: "user-msg-A",
+    userText: "account A prompt",
+    userCreatedAt: 100,
+    messageId: "assistant-msg-A",
+    text: "account A answer",
+    updatedAt: 200,
+  }]);
+  const replayRes = await pos.wakeApi.runBackfill();
+  assert.equal(replayRes?.ok, true);
+  assert.equal(replayRes?.backfilled, true);
+  assert.equal(pos.dispatchResultPosts.length, 1, "local idempotency avoids duplicate dispatch.result");
+  assert.equal(pos.journalCalls.length, 2);
 });

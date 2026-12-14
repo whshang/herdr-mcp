@@ -4936,13 +4936,20 @@ function normalizeHerdrMentionAlias(value) {
     registrationGeneration,
     convKey = null,
     timeoutMs = 1500,
+    requireSessionRef = true,
   } = {}) {
     if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
       return { ok: false, reason: "experimental_site_disabled" };
     }
-    if (!sessionRef || registeredBrowserSessionRef !== sessionRef
-        || !Number.isSafeInteger(registrationGeneration)
-        || registeredBrowserGeneration !== registrationGeneration) {
+    if (requireSessionRef) {
+      if (!sessionRef || registeredBrowserSessionRef !== sessionRef
+          || !Number.isSafeInteger(registrationGeneration)
+          || registeredBrowserGeneration !== registrationGeneration) {
+        return { ok: false, reason: "browser_result_session_mismatch" };
+      }
+    } else if ((sessionRef && registeredBrowserSessionRef !== sessionRef)
+        || (Number.isSafeInteger(registrationGeneration)
+          && registeredBrowserGeneration !== registrationGeneration)) {
       return { ok: false, reason: "browser_result_session_mismatch" };
     }
     const expectedConvKey = convKey || (typeof registeredConvKey !== "undefined" ? registeredConvKey : null);
@@ -5005,8 +5012,12 @@ function normalizeHerdrMentionAlias(value) {
       }
       return { ok: false, reason: "browser_result_account_mismatch" };
     }
-    if (registeredBrowserSessionRef !== sessionRef
-        || registeredBrowserGeneration !== registrationGeneration) {
+    if (requireSessionRef
+        ? (registeredBrowserSessionRef !== sessionRef
+          || registeredBrowserGeneration !== registrationGeneration)
+        : ((sessionRef && registeredBrowserSessionRef !== sessionRef)
+          || (Number.isSafeInteger(registrationGeneration)
+            && registeredBrowserGeneration !== registrationGeneration))) {
       return { ok: false, reason: "browser_result_session_mismatch" };
     }
     if (expectedConvKey && typeof ADAPTER?.getConversationKey === "function"
@@ -6004,12 +6015,44 @@ function normalizeHerdrMentionAlias(value) {
     // Prefer ChatGPT's server mapping when it is readable, but never depend on the
     // private backend: some logged-in surfaces return conversation_inaccessible
     // while the same conversation is already rendered with stable message ids.
+    const hasRegisteredAccountTracking = typeof registeredAccountNativeIdentity !== "undefined";
+    const baselineAccount = hasRegisteredAccountTracking ? registeredAccountNativeIdentity : null;
+    const baselineSessionRef = typeof registeredBrowserSessionRef !== "undefined"
+      ? registeredBrowserSessionRef
+      : null;
+    const baselineGeneration = typeof registeredBrowserGeneration !== "undefined"
+      ? registeredBrowserGeneration
+      : null;
+    const requireSessionRef = Boolean(baselineSessionRef && Number.isSafeInteger(baselineGeneration));
+
+    const verifyBackfillAccount = async () => {
+      if (chatGptConversationId() !== conversationId) return false;
+      if (hasRegisteredAccountTracking
+          && (!baselineAccount || registeredAccountNativeIdentity !== baselineAccount)) {
+        return false;
+      }
+      const check = await verifyBrowserSettlementAccount({
+        sessionRef: baselineSessionRef,
+        registrationGeneration: baselineGeneration,
+        convKey,
+        requireSessionRef,
+      });
+      if (!check.ok) return false;
+      if (chatGptConversationId() !== conversationId) return false;
+      if (hasRegisteredAccountTracking && registeredAccountNativeIdentity !== baselineAccount) {
+        return false;
+      }
+      return true;
+    };
+
     let server = null;
     try {
+      if (!await verifyBackfillAccount()) return null;
       server = await fetchChatGptConversationSnapshot();
+      if (!await verifyBackfillAccount()) return null;
       for (const delayMs of [0, 250, 750, 2000, 5000]) {
         if (delayMs > 0) await wait(delayMs);
-        if (chatGptConversationId() !== conversationId) return null;
+        if (!await verifyBackfillAccount()) return null;
 
         const domUser = latestDomMessageSnapshot("user");
         const domAssistant = latestDomMessageSnapshot("assistant");
@@ -6023,7 +6066,8 @@ function normalizeHerdrMentionAlias(value) {
         if (assistantFinished && server?.ok && server.finished === true) {
           // A closed/reopened physical tab re-derives the same provider server
           // snapshot, so the durable result still reaches the runtime.
-          void reportBrowserResultSettlement(server).catch(() => {});
+          await reportBrowserResultSettlement(server).catch(() => false);
+          if (!await verifyBackfillAccount()) return null;
         }
         const submitAt = Number(
           (server?.ok ? server.userCreatedAt : null)
@@ -6041,6 +6085,7 @@ function normalizeHerdrMentionAlias(value) {
           type: "h2w_continuity_backfill",
           convKey,
           conversation_id: conversationId,
+          ...(baselineSessionRef ? { session_ref: baselineSessionRef } : {}),
           userMessageId: (server?.ok ? server.userMessageId : null) || domUser.messageId || null,
           userText,
           userCreatedAt: (server?.ok ? server.userCreatedAt : null) || domUser.messageAt || submitAt,
