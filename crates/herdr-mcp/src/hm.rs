@@ -130,6 +130,39 @@ pub fn invoked_as_hm(argv0: Option<&OsStr>) -> bool {
     }
 }
 
+/// Internal dispatch marker prepended by the managed Windows `hm.cmd` shim.
+///
+/// A batch file cannot set the launched executable's `argv[0]`, so `hm.cmd`
+/// passes this as its first argument and `herdr-mcp.exe` recognizes it before
+/// public CLI parsing. It is deliberately not part of the public CLI grammar.
+pub const HM_CMD_DISPATCH_ARG: &str = "--__herdr_hm_cmd";
+
+/// Process dispatch selected from the entrypoint name or the internal marker.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Enter the `hm` command tree with the marker stripped.
+    Hm(Vec<String>),
+    /// Enter the public `herdr-mcp` CLI with the original arguments.
+    Public,
+}
+
+/// Resolve process dispatch from `argv[0]` and the arguments following it.
+///
+/// `argv[0]` stays authoritative for Unix symlinks; the marker covers the
+/// Windows batch shim, which always launches `herdr-mcp.exe`. Pure and
+/// platform-independent so both paths are testable off Windows.
+pub fn resolve_dispatch(argv0: Option<&OsStr>, args: &[String]) -> Dispatch {
+    let (marked, args) = match args.split_first() {
+        Some((first, rest)) if first == HM_CMD_DISPATCH_ARG => (true, rest),
+        _ => (false, args),
+    };
+    if marked || invoked_as_hm(argv0) {
+        Dispatch::Hm(args.to_vec())
+    } else {
+        Dispatch::Public
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Text,
@@ -9620,6 +9653,49 @@ pub(crate) mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// user hm command | Given the managed Windows hm.cmd prepends its internal marker | When process dispatch resolves herdr-mcp.exe plus that marker and `help` | Then the marker is stripped and hm returns hm help.
+    #[test]
+    fn user_hm_cmd_marker_routes_to_hm_command_tree() {
+        let argv = vec![HM_CMD_DISPATCH_ARG.to_owned(), "help".to_owned()];
+        assert!(
+            crate::cli::parse(argv.clone()).is_err(),
+            "the internal marker must not be a public argument"
+        );
+
+        let dispatch = resolve_dispatch(Some(OsStr::new("herdr-mcp.exe")), &argv);
+        let Dispatch::Hm(hm_args) = dispatch else {
+            panic!("the marker must enter the hm command tree");
+        };
+        assert_eq!(hm_args, vec!["help".to_owned()]);
+        assert_eq!(
+            resolve_dispatch(Some(OsStr::new("hm")), &argv),
+            Dispatch::Hm(hm_args.clone())
+        );
+
+        let response = execute(&hm_args, false);
+        assert_eq!(response.exit_code, exit_code::OK);
+        assert!(response.stdout.contains("Terminals"));
+    }
+
+    /// user herdr-mcp command | Given a normal public invocation with no leading marker | When process dispatch resolves the same argv | Then arguments stay unchanged and the public CLI still parses them.
+    #[test]
+    fn user_public_cli_args_unchanged_without_hm_marker() {
+        let argv = vec!["--help".to_owned()];
+        assert_eq!(
+            resolve_dispatch(Some(OsStr::new("herdr-mcp.exe")), &argv),
+            Dispatch::Public
+        );
+        assert_eq!(
+            crate::cli::parse(argv).unwrap().command,
+            crate::cli::Command::Help {
+                section: crate::cli::HelpSection::General
+            }
+        );
+
+        let shifted = vec!["status".to_owned(), HM_CMD_DISPATCH_ARG.to_owned()];
+        assert_eq!(resolve_dispatch(None, &shifted), Dispatch::Public);
     }
 
     #[test]

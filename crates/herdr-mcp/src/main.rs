@@ -189,13 +189,13 @@ fn main_inner() -> ExitCode {
 fn run() -> Result<ExitCode, String> {
     let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next();
-    if hm::invoked_as_hm(argv0.as_deref()) {
-        let hm_args = raw_args
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        return Ok(hm::run(&hm_args, std::io::stdout().is_terminal()));
+    let args = raw_args
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    match hm::resolve_dispatch(argv0.as_deref(), &args) {
+        hm::Dispatch::Hm(hm_args) => Ok(hm::run(&hm_args, std::io::stdout().is_terminal())),
+        hm::Dispatch::Public => run_public_argv(args, |_| Ok(())),
     }
-    run_public_argv(std::env::args().skip(1), |_| Ok(()))
 }
 
 fn run_public_argv(

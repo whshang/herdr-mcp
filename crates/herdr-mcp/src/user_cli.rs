@@ -281,9 +281,19 @@ fn wide_z(value: &str) -> Vec<u16> {
 }
 
 /// The batch payload that forwards all arguments to `runtime\current\herdr-mcp.exe`.
-#[cfg(target_os = "windows")]
-fn cmd_payload(target: &Path) -> String {
-    format!("@echo off\r\n\"{}\" %*\r\n", target.to_string_lossy())
+/// The `hm` entry prepends the internal dispatch marker so the exe selects the
+/// `hm` command tree; the public `herdr-mcp` entry forwards arguments verbatim.
+#[cfg(any(target_os = "windows", test))]
+fn cmd_payload(target: &Path, hm: bool) -> String {
+    let dispatch = if hm {
+        format!("{} ", crate::hm::HM_CMD_DISPATCH_ARG)
+    } else {
+        String::new()
+    };
+    format!(
+        "@echo off\r\n\"{}\" {dispatch}%*\r\n",
+        target.to_string_lossy()
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -291,7 +301,8 @@ fn ensure_windows_cmd(home: &Path, current_binary: &Path) -> Result<UserCliLink,
     let path = user_cli_path(home);
     let hm_path = hm_cli_path(home);
     let target = active_runtime_target(current_binary)?;
-    let payload = cmd_payload(&target);
+    let public_payload = cmd_payload(&target, false);
+    let hm_payload = cmd_payload(&target, true);
     let bin_dir = path
         .parent()
         .ok_or_else(|| "user CLI path has no parent directory".to_owned())?;
@@ -310,9 +321,12 @@ fn ensure_windows_cmd(home: &Path, current_binary: &Path) -> Result<UserCliLink,
     }
 
     let mut changed = false;
-    for (entry, stem) in [(&path, "herdr-mcp"), (&hm_path, "hm")] {
+    for (entry, stem, payload) in [
+        (&path, "herdr-mcp", &public_payload),
+        (&hm_path, "hm", &hm_payload),
+    ] {
         match fs::read_to_string(entry) {
-            Ok(existing) if existing == payload => {}
+            Ok(existing) if existing == *payload => {}
             Ok(_) | Err(_) => {
                 fs::create_dir_all(bin_dir).map_err(|error| {
                     format!(
@@ -361,12 +375,13 @@ fn remove_windows_cmd_if_owned(home: &Path, current_binary: &Path) -> Result<boo
     let path = user_cli_path(home);
     let hm_path = hm_cli_path(home);
     let target = active_runtime_target(current_binary)?;
-    let payload = cmd_payload(&target);
+    let public_payload = cmd_payload(&target, false);
+    let hm_payload = cmd_payload(&target, true);
 
     let mut removed_any = false;
-    for entry in [&path, &hm_path] {
+    for (entry, payload) in [(&path, &public_payload), (&hm_path, &hm_payload)] {
         let owned = match fs::read_to_string(entry) {
-            Ok(existing) => existing == payload,
+            Ok(existing) => existing == *payload,
             Err(_) => false,
         };
         if owned {
@@ -1319,6 +1334,31 @@ mod tests {
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, b"runtime-binary").unwrap();
         binary
+    }
+
+    /// user hm shim | Given the generated Windows batch shims for one runtime | When payloads are generated for hm and herdr-mcp | Then only hm.cmd carries the internal marker and herdr-mcp.cmd stays unchanged.
+    #[test]
+    fn user_windows_cmd_payloads_mark_only_hm_entry() {
+        let target = PathBuf::from(
+            "C:\\Users\\example\\.config\\herdr-mcp\\runtime\\current\\herdr-mcp.exe",
+        );
+        let public = cmd_payload(&target, false);
+        let hm = cmd_payload(&target, true);
+
+        assert_eq!(
+            public,
+            format!("@echo off\r\n\"{}\" %*\r\n", target.to_string_lossy())
+        );
+        assert_eq!(
+            hm,
+            format!(
+                "@echo off\r\n\"{}\" {} %*\r\n",
+                target.to_string_lossy(),
+                crate::hm::HM_CMD_DISPATCH_ARG
+            )
+        );
+        assert!(!public.contains(crate::hm::HM_CMD_DISPATCH_ARG));
+        assert!(hm.contains(crate::hm::HM_CMD_DISPATCH_ARG));
     }
 
     #[test]
