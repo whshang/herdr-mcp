@@ -1991,7 +1991,14 @@ mod tests {
             // When the `.git` probe is denied or times out, then "worktree
             // unknown" is not read as "not a worktree": the request is refused
             // instead of falling back to ordinary root validation.
+            // Inject on both spellings: Windows probes the canonical
+            // (`\\?\`, long-name) form of the worktree directory.
             inject_resolution_fault(&root.join(".git"), 0, ResolvedPath::TimedOut);
+            inject_resolution_fault(
+                &fs::canonicalize(&root).unwrap().join(".git"),
+                0,
+                ResolvedPath::TimedOut,
+            );
             let refused = validate_existing_validated_with_worktrees_root(
                 &live,
                 path,
