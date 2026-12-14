@@ -6650,7 +6650,7 @@ fn shape_final_excerpt(text: &str) -> String {
 
 /// Removes ANSI escape sequences and control characters while keeping
 /// newlines and tabs so the excerpt stays line-structured.
-fn strip_ansi_and_control(text: &str) -> String {
+pub(crate) fn strip_ansi_and_control(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(current) = chars.next() {
@@ -8432,7 +8432,9 @@ pub fn run_with_caller_and_core_context(
                 }),
             )
         } else {
-            // Terminal was spawned, but `first_message.sent` was false: never
+            // Terminal was spawned, but the first task never reached a running
+            // agent: either `first_message.sent` was false, or the launch
+            // produced no agent at all (`core_launch_not_an_agent`). Never
             // re-send and never spawn a second terminal on same-key retry.
             let delivery_state = core_spawn
                 .get("delivery_state")
@@ -8442,6 +8444,10 @@ pub fn run_with_caller_and_core_context(
                 .get("code")
                 .and_then(Value::as_str)
                 .unwrap_or("core_first_message_not_sent");
+            // A refused launch is proven not to have reached an agent, so it is
+            // not delivery-uncertain; the terminal stays on the ledger as an
+            // uncertain task so the existing reclaim path can retire it.
+            let launch_refused = code == "core_launch_not_an_agent";
             let message = core_spawn
                 .get("message")
                 .and_then(Value::as_str)
@@ -8452,7 +8458,8 @@ pub fn run_with_caller_and_core_context(
                     "ok": false,
                     "code": code,
                     "message": message,
-                    "failed_step": "first_message",
+                    "failed_step": if launch_refused { "core_launch" } else { "first_message" },
+                    "spawned": true,
                     "target": canonical_core_target,
                     "terminal": address,
                     "runtime": "herdr-core",
@@ -8460,7 +8467,7 @@ pub fn run_with_caller_and_core_context(
                     "keep": keep_value,
                     "submitted": Value::Null,
                     "delivery_state": delivery_state,
-                    "delivery_uncertain": true,
+                    "delivery_uncertain": !launch_refused,
                     "fallback_allowed": false,
                     "retryable": false,
                     "dispatch_id": task_id,
@@ -8469,6 +8476,14 @@ pub fn run_with_caller_and_core_context(
                 }),
             )
         };
+        // Surface the bounded redacted tail of a refused launch at the dispatch
+        // result, not only inside the nested spawn object.
+        if let Some(tail) = core_spawn.get("terminal_tail").cloned()
+            && let Some(object) = result.as_object_mut()
+        {
+            object.insert("terminal_tail".to_owned(), tail);
+            object.insert("terminal_tail_redacted".to_owned(), json!(true));
+        }
         let spawn_core_id = core_spawn
             .pointer("/core/core_id")
             .and_then(Value::as_str)
@@ -22313,6 +22328,64 @@ mod tests {
         run_address: String,
         first_message: Value,
         terminal_get_labels: Value,
+        /// Explicit `terminal.run` / `terminal.get` launch state (foreground,
+        /// status, reported, template). `None` derives a ready agent from the
+        /// template command, which is what a real `herdr-core` returns.
+        launch_state: Option<Value>,
+        /// Body served by `terminal.read` for the bounded refusal tail.
+        read_text: Option<Value>,
+    }
+
+    /// Launch state reported by the mock for a template spawn. `herdr-core`
+    /// launches the template's command and the agent names itself through
+    /// OSC 7501 once ready, so the default is that agent, already reporting.
+    #[cfg(unix)]
+    fn mock_core_launch_state(behavior: &MockCoreSpawnBehavior, argv: Option<&Value>) -> Value {
+        if let Some(explicit) = behavior.launch_state.as_ref() {
+            return explicit.clone();
+        }
+        let program = argv
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_str)
+            .map(|template| {
+                behavior
+                    .templates
+                    .as_array()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .find(|item| item.get("name").and_then(Value::as_str) == Some(template))
+                    })
+                    .and_then(|item| item.get("command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(template)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(template)
+                    .to_owned()
+            })
+            .unwrap_or_else(|| "pi".to_owned());
+        json!({
+            "template": program,
+            "foreground": {"pid": 4242, "name": program, "argv": [program], "cwd": "/tmp"},
+            "reported": true,
+            "status": {"state": "idle", "app": program},
+        })
+    }
+
+    #[cfg(unix)]
+    fn apply_mock_core_launch_state(
+        term: &mut Value,
+        behavior: &MockCoreSpawnBehavior,
+        argv: Option<&Value>,
+    ) {
+        let state = mock_core_launch_state(behavior, argv);
+        if let (Some(target), Some(extra)) = (term.as_object_mut(), state.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -22364,6 +22437,7 @@ mod tests {
                                     "templates.list",
                                     "terminal.list",
                                     "terminal.get",
+                                    "terminal.read",
                                     "terminal.run",
                                     "terminal.send",
                                     "terminal.kill",
@@ -22381,10 +22455,8 @@ mod tests {
                             "id": id,
                             "result": { "terminals": behavior.live_terminals }
                         }),
-                        "terminal.run" => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
+                        "terminal.run" => {
+                            let mut term = json!({
                                 "address": behavior.run_address,
                                 "name": params.get("name").cloned().unwrap_or(Value::Null),
                                 "argv": params.get("argv").cloned().unwrap_or(json!([])),
@@ -22395,17 +22467,28 @@ mod tests {
                                 "screen": "exact",
                                 "cols": 80,
                                 "rows": 24,
-                                "first_message": behavior.first_message
-                            }
-                        }),
-                        "terminal.get" => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
+                                "first_message": behavior.first_message,
+                            });
+                            apply_mock_core_launch_state(&mut term, &behavior, params.get("argv"));
+                            json!({"jsonrpc": "2.0", "id": id, "result": term})
+                        }
+                        "terminal.get" => {
+                            let mut term = json!({
                                 "address": params.get("terminal").cloned().unwrap_or(json!("")),
                                 "state": "live",
                                 "created_ms": 1796100000000u64,
-                                "labels": behavior.terminal_get_labels
+                                "labels": behavior.terminal_get_labels,
+                            });
+                            apply_mock_core_launch_state(&mut term, &behavior, None);
+                            json!({"jsonrpc": "2.0", "id": id, "result": term})
+                        }
+                        "terminal.read" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "text": behavior.read_text.clone().unwrap_or(json!("")),
+                                "complete": true,
+                                "how": "screen",
                             }
                         }),
                         "terminal.kill" => json!({
@@ -22502,6 +22585,8 @@ mod tests {
                 run_address: "t40".to_owned(),
                 first_message: json!({"sent": true}),
                 terminal_get_labels: json!({}),
+                launch_state: None,
+                read_text: None,
             },
         );
         registry.set_core_socket_for_test(sock_missing_tpl);
@@ -22541,6 +22626,8 @@ mod tests {
                 run_address: "t41".to_owned(),
                 first_message: json!({"sent": true}),
                 terminal_get_labels: json!({}),
+                launch_state: None,
+                read_text: None,
             },
         );
         registry.set_core_socket_for_test(sock_cap);
@@ -22587,6 +22674,8 @@ mod tests {
                 run_address: "t42".to_owned(),
                 first_message: json!({"sent": true, "started": true, "turn": 1}),
                 terminal_get_labels: json!({}),
+                launch_state: None,
+                read_text: None,
             },
         );
         registry.set_core_socket_for_test(sock_ok.clone());
@@ -22661,6 +22750,8 @@ mod tests {
                     "herdr_mcp_managed": "true",
                     "herdr_mcp_task_id": task_id,
                 }),
+                launch_state: None,
+                read_text: None,
             },
         );
         registry.set_core_socket_for_test(sock_reclaim);
@@ -22702,6 +22793,8 @@ mod tests {
                 run_address: "t55".to_owned(),
                 first_message: json!({"sent": false, "reason": "agent_blocked"}),
                 terminal_get_labels: json!({}),
+                launch_state: None,
+                read_text: None,
             },
         );
         registry.set_core_socket_for_test(sock_fm);
@@ -22741,6 +22834,8 @@ mod tests {
                 run_address: "t99".to_owned(),
                 first_message: json!({"sent": true}),
                 terminal_get_labels: json!({"user_owned": "true"}),
+                launch_state: None,
+                read_text: None,
             },
         );
         let sel = crate::runtime_adapter::RuntimeBackendSelection {
@@ -22785,6 +22880,223 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Restores the two env vars a core-spawn test overrides, even on panic.
+    #[cfg(unix)]
+    struct CoreSpawnEnvGuard {
+        root: PathBuf,
+        allowed: PathBuf,
+        prev_roots: Option<std::ffi::OsString>,
+        prev_cap: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl CoreSpawnEnvGuard {
+        fn new(tag: &str) -> Self {
+            let prev_roots = env::var_os("HERDR_MCP_WRITE_ROOTS");
+            let prev_cap = env::var_os("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS");
+            let root = env::temp_dir().join(format!("herdr-launchfix-{tag}-{}", now_ms()));
+            let allowed = root.join("allowed");
+            fs::create_dir_all(&allowed).unwrap();
+            unsafe {
+                env::set_var("HERDR_MCP_WRITE_ROOTS", &allowed);
+                env::set_var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS", "2");
+            }
+            Self {
+                root,
+                allowed,
+                prev_roots,
+                prev_cap,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CoreSpawnEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.prev_roots.take() {
+                    Some(value) => env::set_var("HERDR_MCP_WRITE_ROOTS", value),
+                    None => env::remove_var("HERDR_MCP_WRITE_ROOTS"),
+                }
+                match self.prev_cap.take() {
+                    Some(value) => env::set_var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS", value),
+                    None => env::remove_var("HERDR_MCP_CORE_MAX_MANAGED_TERMINALS"),
+                }
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// user launch accepted | Given a template launch that leaves a real agent running | When the dispatch completes | Then the task is delivered with no reread, no tail, and no re-send
+    #[cfg(unix)]
+    #[test]
+    fn user_core_template_launch_given_running_agent_when_dispatched_then_delivered() {
+        let _env_lock = crate::test_env::lock();
+        let env_guard = CoreSpawnEnvGuard::new("ok");
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+        let store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&env_guard.root, "state").unwrap(),
+        ));
+        let registry = PromptRegistry::with_store_only(store);
+
+        let sock = portable_tmp_socket("launch-ok");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let (calls, server) = spawn_mock_herdr_core_for_slice2(
+            &sock,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([{
+                    "name": "reviewer",
+                    "description": "rev",
+                    "command": "pi --approve",
+                    "error": null
+                }]),
+                live_terminals: json!([]),
+                run_address: "t7c".to_owned(),
+                first_message: json!({"sent": true, "started": true, "turn": 1}),
+                terminal_get_labels: json!({}),
+                launch_state: None,
+                read_text: None,
+            },
+        );
+        registry.set_core_socket_for_test(sock);
+
+        let spawned = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {"kind": "core:reviewer", "cwd": env_guard.allowed},
+                "text": "review src/main.rs",
+                "idempotency_key": "k-launch-agent-ok"
+            }),
+        );
+        server.join().unwrap();
+
+        assert_eq!(spawned["ok"], json!(true), "spawn failed: {spawned}");
+        assert_eq!(spawned["delivery_state"], json!("delivered"));
+        assert_eq!(spawned["submitted"], json!(true));
+        assert!(spawned.get("terminal_tail").is_none());
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded.iter().any(|(method, _)| method == "terminal.run"),
+            "terminal.run must still be the launch call"
+        );
+        assert!(
+            !recorded.iter().any(|(method, _)| method == "terminal.get"),
+            "a proven agent launch needs no reread"
+        );
+        assert!(!recorded.iter().any(|(method, _)| method == "terminal.read"));
+        assert!(
+            !recorded.iter().any(|(method, _)| method == "terminal.send"),
+            "a delivered launch is never re-sent"
+        );
+        drop(recorded);
+        assert_eq!(
+            tui_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    /// user launch refused | Given a template launch whose program is gone and left a login shell with no status report | When the dispatch completes | Then it refuses with core_launch_not_an_agent, one bounded reread, a redacted tail, and no re-send
+    #[cfg(unix)]
+    #[test]
+    fn user_core_template_launch_given_shell_foreground_when_dispatched_then_refused_with_tail() {
+        let _env_lock = crate::test_env::lock();
+        let env_guard = CoreSpawnEnvGuard::new("refuse");
+        let tui_sock = temp_socket();
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let _tui_listener = refused_spawn_server(&tui_sock);
+        let tui_client = HerdrClient::new(&tui_sock);
+        let store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&env_guard.root, "state").unwrap(),
+        ));
+        let registry = PromptRegistry::with_store_only(store);
+
+        let sock = portable_tmp_socket("launch-refuse");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let (calls, server) = spawn_mock_herdr_core_for_slice2(
+            &sock,
+            1,
+            MockCoreSpawnBehavior {
+                templates: json!([{
+                    "name": "reviewer",
+                    "description": "rev",
+                    "command": "agy --dangerously-skip-permissions",
+                    "error": null
+                }]),
+                live_terminals: json!([]),
+                run_address: "t7f".to_owned(),
+                first_message: json!({"sent": true, "started": false, "turn": 0}),
+                terminal_get_labels: json!({}),
+                launch_state: Some(json!({
+                    "template": null,
+                    "foreground": {"pid": 4242, "name": "-zsh", "argv": ["-zsh"], "cwd": "/tmp"},
+                    "reported": false,
+                    "status": null,
+                })),
+                read_text: Some(json!(
+                    "\u{1b}[1magy: unknown flag\u{1b}[0m review src/main.rs\n"
+                )),
+            },
+        );
+        registry.set_core_socket_for_test(sock);
+
+        let spawned = run(
+            &tui_client,
+            &registry,
+            &json!({
+                "spawn": {"kind": "core:reviewer", "cwd": env_guard.allowed},
+                "text": "review src/main.rs",
+                "idempotency_key": "k-launch-agent-refused"
+            }),
+        );
+        server.join().unwrap();
+
+        assert_eq!(spawned["ok"], json!(false), "must refuse: {spawned}");
+        assert_eq!(spawned["code"], json!("core_launch_not_an_agent"));
+        assert_eq!(spawned["failed_step"], json!("core_launch"));
+        assert_eq!(spawned["spawned"], json!(true));
+        assert_eq!(spawned["delivery_state"], json!("not_delivered"));
+        assert_eq!(spawned["delivery_uncertain"], json!(false));
+        assert_eq!(spawned["retryable"], json!(false));
+        assert_eq!(spawned["terminal"], json!("t7f"));
+        assert_eq!(
+            spawned["spawn"]["launch_evidence"]["code"],
+            json!("core_launch_shell_foreground")
+        );
+        assert_eq!(spawned["terminal_tail_redacted"], json!(true));
+        let tail = spawned["terminal_tail"].as_str().unwrap_or_default();
+        assert!(
+            tail.contains("agy: unknown flag"),
+            "tail must carry the screen evidence: {tail}"
+        );
+        assert!(!tail.contains('\u{1b}'), "tail must be ANSI-free: {tail}");
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(method, _)| method == "terminal.get")
+                .count(),
+            1,
+            "exactly one bounded reread"
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(method, _)| method == "terminal.read")
+                .count(),
+            1
+        );
+        assert!(
+            !recorded.iter().any(|(method, _)| method == "terminal.send"),
+            "a refused launch is never re-sent"
+        );
     }
 
     /// Stateful mock `herdr-core` Unix socket server for #1113 F1 (OSC 7501/7577)
