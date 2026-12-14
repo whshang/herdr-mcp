@@ -4704,7 +4704,7 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
             "Protected (macOS TCC) root execution is refused under herdr-core; run in an unprotected workspace root instead.".to_owned()
         }
         "core_template_argv_unsupported" => {
-            "'hm run' starts programs, not herdr-core templates; launch the template with 'hm agent dispatch --spawn-kind core:<template>'.".to_owned()
+            "'hm run' starts programs, not herdr-core templates; launch the template with 'hm agent dispatch --spawn-kind core:<template>', or pass the same-named program's absolute path to run it instead.".to_owned()
         }
         "protected_root_authorization_required" => {
             crate::tcc_auth::TCC_GRANT_NEXT_STEP.to_owned()
@@ -9949,6 +9949,12 @@ pub(crate) mod tests {
             /// When set, `templates.list` answers with this JSON-RPC error message
             /// instead of a template list (probe failure with a live stream).
             pub templates_error: Option<String>,
+            /// When set, `templates.list` stalls in the middle of its reply line:
+            /// only a fragment without a trailing newline is written, and the rest
+            /// is written when the next request arrives on that same connection.
+            /// Models a probe whose read deadline expires half-way through the
+            /// reply.
+            pub templates_hold_partial: bool,
         }
 
         pub struct FakeCoreServer {
@@ -10030,6 +10036,9 @@ pub(crate) mod tests {
                             continue;
                         };
                         let mut reader = BufReader::new(cloned);
+                        // Tail of a deliberately half-written `templates.list` reply,
+                        // flushed when the next request arrives on this connection.
+                        let mut held_templates_suffix: Option<&'static str> = None;
                         loop {
                             let mut line = String::new();
                             match reader.read_line(&mut line) {
@@ -10089,6 +10098,21 @@ pub(crate) mod tests {
                                     break;
                                 }
                                 match method {
+                                    "templates.list"
+                                        if write_bg.lock().unwrap().templates_hold_partial =>
+                                    {
+                                        let _ = stream.write_all(
+                                            format!(
+                                                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"templates\":[",
+                                                id.as_u64().unwrap_or_default(),
+                                            )
+                                            .as_bytes(),
+                                        );
+                                        let _ = stream.flush();
+                                        held_templates_suffix =
+                                            Some("{\"name\":\"held-template\"}]}}\n");
+                                        continue;
+                                    }
                                     "templates.list" => {
                                         let error =
                                             write_bg.lock().unwrap().templates_error.clone();
@@ -10375,6 +10399,10 @@ pub(crate) mod tests {
                                     }),
                                 }
                             };
+                            if let Some(suffix) = held_templates_suffix.take() {
+                                let _ = stream.write_all(suffix.as_bytes());
+                                let _ = stream.flush();
+                            }
                             if writeln!(stream, "{reply}").is_err() || stream.flush().is_err() {
                                 break;
                             }

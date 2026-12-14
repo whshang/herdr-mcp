@@ -1797,6 +1797,12 @@ struct CoreUnixSession {
     info: CoreEndpointInfo,
     methods: HashSet<String>,
     next_id: u64,
+    /// True when the last `rpc_call_raw` consumed a whole reply line whose `id`
+    /// matched, i.e. the stream is still at a message boundary. Timeout, IO,
+    /// EOF, oversize and parse failures leave it false: the reply is half-read
+    /// and its consumed bytes are gone, so the connection can never answer in a
+    /// well-ordered way again.
+    last_reply_complete: bool,
 }
 
 #[cfg(unix)]
@@ -1870,6 +1876,7 @@ impl CoreUnixSession {
             },
             methods: HashSet::new(),
             next_id: 1,
+            last_reply_complete: false,
         };
 
         let hello_raw = session
@@ -1925,6 +1932,27 @@ impl CoreUnixSession {
         Ok(session)
     }
 
+    /// Closes `self` and dials a brand-new admitted session.
+    ///
+    /// Only used when a previous reply was left half-read on this stream: those
+    /// bytes are already lost, so any later request here would read the
+    /// remainder first and answer `parse_error`. Closing first also releases a
+    /// listener that serves one connection at a time. A failed reconnect keeps
+    /// the ordinary connect-failure result (`herdr_core_unreachable` /
+    /// `stale_generation`, `delivery_state:"not_delivered"`).
+    fn replace_with_fresh(
+        self,
+        expected_target: Option<&ParsedExpectedUnixTarget>,
+        timeout: Duration,
+    ) -> Result<Self, CoreError> {
+        let socket_path = self.socket_path.clone();
+        drop(self);
+        let fresh = Self::connect(&socket_path, expected_target, timeout)?;
+        // Same admission the run path performs right after connecting.
+        fresh.require_method("terminal.run")?;
+        Ok(fresh)
+    }
+
     fn require_method(&self, method: &str) -> Result<(), CoreError> {
         if self.methods.contains(method) {
             Ok(())
@@ -1950,6 +1978,7 @@ impl CoreUnixSession {
 
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        self.last_reply_complete = false;
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -2039,6 +2068,9 @@ impl CoreUnixSession {
             if envelope.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
+            // A whole line for this request arrived, so the stream is back at a
+            // message boundary whatever the payload says.
+            self.last_reply_complete = true;
             if let Some(error) = envelope.get("error") {
                 let kind = error.pointer("/data/kind").and_then(Value::as_str);
                 let message = sanitize_socket_from_message(
@@ -2824,23 +2856,42 @@ pub(crate) fn handle_run(
         // The probe is read-only and bounded to a small slice of the remaining
         // budget, and its failure is NOT a refusal: launching programs is this
         // verb's main job, so a flaky `templates.list` falls back to the
-        // pre-guard behavior (`terminal.run` with nearly its full budget).
+        // pre-guard behavior (`terminal.run` with nearly its full budget). Only a
+        // failure that left the reply half-read costs the session: those bytes
+        // are gone, so the run request would read the remainder first and answer
+        // `parse_error` with `delivery_state:"unknown"`, which is exactly the
+        // orphan this guard exists to prevent. In that case dial a fresh admitted
+        // session inside the remaining budget before transmitting anything.
         if managed_spec.is_none() && session.methods.contains(CORE_TEMPLATES_LIST_METHOD) {
             let probe_timeout = (deadline.saturating_duration_since(Instant::now()) / 4)
                 .min(CORE_TEMPLATE_PROBE_MAX_TIMEOUT);
-            if let Ok(templates_raw) =
-                session.rpc_call_raw(CORE_TEMPLATES_LIST_METHOD, json!({}), probe_timeout)
-                && core_run_argv0_names_template(&templates_raw, &argv[0])
-            {
-                return CoreError::new(
-                    "core_template_argv_unsupported",
-                    format!(
-                        "'{}' names a herdr-core template, not a program: herdr-core starts template mode and may hold the reply for up to 60s of agent readiness, beyond this runtime's {}s write budget, which would leave an unclaimable orphan terminal; launch templates with `agent dispatch --spawn-kind core:<template>` (spawn.kind \"core:<template>\") instead",
-                        argv[0],
-                        CORE_WRITE_RPC_TIMEOUT.as_secs(),
-                    ),
-                )
-                .into_json(method);
+            match session.rpc_call_raw(CORE_TEMPLATES_LIST_METHOD, json!({}), probe_timeout) {
+                Ok(templates_raw) => {
+                    if core_run_argv0_names_template(&templates_raw, &argv[0]) {
+                        let template = &argv[0];
+                        return CoreError::new(
+                            "core_template_argv_unsupported",
+                            format!(
+                                "'{template}' is a herdr-core template name, not a program: herdr-core starts template mode for it and may hold the reply for up to 60s of agent readiness, beyond this runtime's {}s write budget, which would leave an unclaimable orphan terminal; launch the template with `agent dispatch --spawn-kind core:{template}` (spawn.kind \"core:{template}\"), and to run a program that happens to share that name, pass its absolute path instead (for example \"/usr/bin/{template}\")",
+                                CORE_WRITE_RPC_TIMEOUT.as_secs(),
+                            ),
+                        )
+                        .into_json(method);
+                    }
+                }
+                // A complete JSON-RPC error reply answered the probe, so the
+                // stream is still at a message boundary and stays reusable.
+                Err(_) if session.last_reply_complete => {}
+                Err(_) => {
+                    let remaining = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(CORE_WRITE_RPC_TIMEOUT);
+                    session = match session.replace_with_fresh(expected_target.as_ref(), remaining)
+                    {
+                        Ok(fresh) => fresh,
+                        Err(err) => return err.into_json(method),
+                    };
+                }
             }
         }
 
@@ -5230,8 +5281,15 @@ mod tests {
                     resp["message"]
                         .as_str()
                         .unwrap_or_default()
-                        .contains("agent dispatch --spawn-kind core:<template>"),
-                    "refusal must point at the supported template path: {resp}"
+                        .contains("agent dispatch --spawn-kind core:reviewer"),
+                    "refusal must name the actual template and its supported path: {resp}"
+                );
+                assert!(
+                    resp["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("absolute path"),
+                    "refusal must tell same-named program users to pass an absolute path: {resp}"
                 );
                 assert_eq!(
                     fake.run_rpc_count(),
@@ -5328,6 +5386,60 @@ mod tests {
                 assert!(
                     gaps.is_empty(),
                     "a delivered run clears its spawn gap: {gaps:?}"
+                );
+            },
+        );
+    }
+
+    /// A probe that stalls half-way through its own reply line leaves bytes that
+    /// can never be re-synchronized. Sharing that connection would make
+    /// `terminal.run` read the fragment first and settle as `parse_error` plus
+    /// `delivery_state:"unknown"` — the unclaimable orphan this guard exists to
+    /// prevent. The run must therefore go out over a freshly admitted session.
+    #[cfg(unix)]
+    #[test]
+    fn user_run_given_templates_list_reply_stalled_past_probe_deadline_when_terminal_run_then_spawns_on_fresh_session()
+     {
+        let _env_guard = crate::test_env::lock();
+        with_core_run_fixture(
+            "coretplstall",
+            vec![
+                "terminal.list".to_owned(),
+                CORE_TEMPLATES_LIST_METHOD.to_owned(),
+                "terminal.run".to_owned(),
+            ],
+            vec![json!({"name": "reviewer"})],
+            None,
+            |core_config, store, fake, work_dir| {
+                // The fixture writes the first fragment of its `templates.list`
+                // reply and holds the rest until a later request arrives on the
+                // same connection, so the probe's bounded read deadline expires
+                // half-way through the reply.
+                fake.write.lock().unwrap().templates_hold_partial = true;
+                let req = json!({
+                    "backend_instance": "core",
+                    "argv": ["/bin/cat"],
+                    "cwd": work_dir.to_string_lossy(),
+                });
+                let resp = handle_run(
+                    core_config,
+                    store,
+                    req.as_object().unwrap(),
+                    Instant::now() + Duration::from_millis(1_000),
+                );
+                assert_eq!(resp["ok"], json!(true), "{resp}");
+                assert_ne!(resp["code"], json!("parse_error"), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("delivered"), "{resp}");
+                assert_eq!(resp["receipt_recorded"], json!(true), "{resp}");
+                assert_eq!(
+                    fake.run_rpc_count(),
+                    1,
+                    "the run still reaches terminal.run exactly once"
+                );
+                let (_, gaps) = list_runtime_core_ownership(store).unwrap();
+                assert!(
+                    gaps.is_empty(),
+                    "a delivered run must not leave a pending spawn gap: {gaps:?}"
                 );
             },
         );
