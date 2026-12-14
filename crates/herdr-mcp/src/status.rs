@@ -2568,8 +2568,7 @@ fn user_cli_shadow_attention_hint(
                 "自動修復はできません。アクセスを確認して doctor を再実行してください",
             )
             .to_owned(),
-        crate::user_cli::ShadowWarningCode::HmEntryKept
-        | crate::user_cli::ShadowWarningCode::InsideManagedRuntime
+        crate::user_cli::ShadowWarningCode::InsideManagedRuntime
         | crate::user_cli::ShadowWarningCode::PathIdentityUnknown => language
             .text(
                 "left in place on purpose; no rename needed",
@@ -4926,10 +4925,10 @@ mod tests {
         assert!(!hint.contains("move the file"), "{hint}");
 
         let kept = ShadowWarning {
-            code: crate::user_cli::ShadowWarningCode::HmEntryKept,
+            code: crate::user_cli::ShadowWarningCode::InsideManagedRuntime,
             path: PathBuf::from(r"C:\Users\example\.local\bin\hm.exe"),
             command: String::new(),
-            detail: "hm.cmd forwards".to_owned(),
+            detail: "real path is inside the managed runtime directory".to_owned(),
         };
         let hint = user_cli_shadow_attention_hint(&kept, Locale::En);
         assert!(hint.contains("no rename needed"), "{hint}");

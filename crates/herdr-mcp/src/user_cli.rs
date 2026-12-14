@@ -626,20 +626,24 @@ fn write_environment_string(name: &str, value: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 //
 // Windows resolves a bare command through `PATHEXT` inside each PATH directory,
-// so a plain `herdr-mcp.exe` sitting next to our managed `herdr-mcp.cmd`
-// forwarding shim always wins and keeps printing the old version after an
-// upgrade. Earlier releases never wrote such an `.exe` themselves: the documented
-// manual install protocol told operators to download the release binary and put
-// it on the user PATH (`~/.local/bin/herdr-mcp`, i.e. `.local\bin\herdr-mcp.exe`
-// on Windows). Ownership is therefore only provable when the copy is a regular
-// file at our managed entry and its full SHA-256 equals the binary of an
-// immutable generation we installed (`runtime\generations\rust-<prefix>`).
-// Verified copies are renamed aside (never deleted); everything else is
-// diagnosed and left untouched, including PATH entries outside our directory.
+// so a plain `herdr-mcp.exe` or `hm.exe` sitting next to our managed
+// `herdr-mcp.cmd` / `hm.cmd` forwarding shim always wins and keeps running the
+// old binary after an upgrade. Earlier releases never wrote such an `.exe`
+// themselves: the documented manual install protocol told operators to download
+// the release binary and put it on the user PATH (`~/.local/bin/herdr-mcp`,
+// i.e. `.local\bin\herdr-mcp.exe` or `hm.exe` on Windows). Ownership is therefore
+// only provable when the copy is a regular file at our managed entry and its
+// full SHA-256 equals the binary of an immutable generation we installed
+// (`runtime\generations\rust-<prefix>`). Verified copies are renamed aside
+// (never deleted); everything else is diagnosed and left untouched, including
+// PATH entries outside our directory.
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod shadow {
     use super::*;
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) const SHADOW_CANDIDATE_NAMES: [&str; 2] = ["herdr-mcp.exe", "hm.exe"];
 
     /// Facts about one file that may shadow a managed shim.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,7 +690,6 @@ mod shadow {
         EarlierPathEntry,
         MoveFailed,
         ScanFailed,
-        HmEntryKept,
         InsideManagedRuntime,
         PathIdentityUnknown,
     }
@@ -698,7 +701,6 @@ mod shadow {
                 Self::EarlierPathEntry => "earlier_path_entry",
                 Self::MoveFailed => "move_failed",
                 Self::ScanFailed => "scan_failed",
-                Self::HmEntryKept => "hm_entry_kept",
                 Self::InsideManagedRuntime => "inside_managed_runtime",
                 Self::PathIdentityUnknown => "path_identity_unknown",
             }
@@ -798,21 +800,9 @@ mod shadow {
             if candidate.in_managed_dir && !exe_first {
                 continue;
             }
-            // These guards apply to every PATH directory, before the managed
-            // and earlier-directory branches. Renaming `hm.exe` changes the
-            // `argv[0]` its shim forwards; a generation file reached through a
-            // junction is still needed for rollback.
-            if is_hm_entry(&candidate.path) {
-                plan.warnings.push(kept_warning(
-                    ShadowWarningCode::HmEntryKept,
-                    &candidate.path,
-                    format!(
-                        "hm.exe is kept in place: hm.cmd forwards to herdr-mcp.exe, so renaming it would change argv[0] and break hm commands (regular_file={})",
-                        candidate.regular_file
-                    ),
-                ));
-                continue;
-            }
+            // This guard applies to every PATH directory, before the managed
+            // and earlier-directory branches: a generation file reached through
+            // a junction is still needed for rollback.
             if candidate.inside_managed_runtime == Some(true) {
                 plan.warnings.push(kept_warning(
                     ShadowWarningCode::InsideManagedRuntime,
@@ -881,13 +871,6 @@ mod shadow {
             path: candidate.path.clone(),
             detail: unproven_detail(candidate),
         }
-    }
-
-    /// True for the `hm` executable entry, which is diagnosed but never moved.
-    fn is_hm_entry(path: &Path) -> bool {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("hm.exe"))
     }
 
     /// Backup naming: the first attempt appends `.shadowed`, the next appends
@@ -1134,7 +1117,7 @@ mod shadow {
         generations: Option<&Path>,
     ) -> Vec<ShadowCandidate> {
         let mut candidates = Vec::new();
-        for name in ["herdr-mcp.exe", "hm.exe"] {
+        for name in SHADOW_CANDIDATE_NAMES {
             let path = dir.join(name);
             // An unreadable file becomes a `scan_failed` candidate; it never
             // discards the sibling file's successful scan or aborts the dir.
@@ -1608,11 +1591,17 @@ mod shadow_tests {
         dir
     }
 
-    /// user keeps hm subcommands working | Given verified legacy copies of both
-    /// commands in the managed bin directory | When the shadow decision runs
-    /// | Then only herdr-mcp.exe is renamed and hm.exe is diagnosed in place.
+    /// user renames both verified shadow copies | Given verified legacy copies of
+    /// both commands in the managed bin directory | When the shadow decision runs
+    /// | Then both herdr-mcp.exe and hm.exe are renamed and the scan list omits .cmd shims.
     #[test]
-    fn user_upgrade_given_verified_managed_copies_when_decided_then_only_renames_herdr_mcp() {
+    fn user_upgrade_given_verified_managed_copies_when_decided_then_renames_both_exes() {
+        assert_eq!(shadow::SHADOW_CANDIDATE_NAMES, ["herdr-mcp.exe", "hm.exe"]);
+        assert!(
+            !shadow::SHADOW_CANDIDATE_NAMES.contains(&"herdr-mcp.cmd")
+                && !shadow::SHADOW_CANDIDATE_NAMES.contains(&"hm.cmd")
+        );
+
         let sha = digest('a');
         let plan = decide_shadow_repair(&scan(
             DEFAULT_PATHEXT,
@@ -1630,18 +1619,20 @@ mod shadow_tests {
 
         assert_eq!(
             plan.moves,
-            vec![ShadowMove {
-                from: managed_dir().join("herdr-mcp.exe"),
-                backup: managed_dir().join("herdr-mcp.exe.shadowed"),
-                generation: "rust-aaaaaaaaaaaaaaaa".to_owned(),
-            }]
+            vec![
+                ShadowMove {
+                    from: managed_dir().join("herdr-mcp.exe"),
+                    backup: managed_dir().join("herdr-mcp.exe.shadowed"),
+                    generation: "rust-aaaaaaaaaaaaaaaa".to_owned(),
+                },
+                ShadowMove {
+                    from: managed_dir().join("hm.exe"),
+                    backup: managed_dir().join("hm.exe.shadowed"),
+                    generation: "rust-aaaaaaaaaaaaaaaa".to_owned(),
+                },
+            ]
         );
-        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
-        let warning = &plan.warnings[0];
-        assert_eq!(warning.code, ShadowWarningCode::HmEntryKept);
-        assert_eq!(warning.path, managed_dir().join("hm.exe"));
-        assert!(warning.command.is_empty());
-        assert!(warning.detail.contains("argv[0]"));
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 
     /// user keeps the immutable generation intact | Given a digest-matching
@@ -1744,10 +1735,10 @@ mod shadow_tests {
             shadowed: true,
             pending_moves: Vec::new(),
             warnings: vec![ShadowWarning {
-                code: ShadowWarningCode::HmEntryKept,
+                code: ShadowWarningCode::InsideManagedRuntime,
                 path: managed_dir().join("hm.exe"),
                 command: String::new(),
-                detail: "argv[0] would change".to_owned(),
+                detail: "real path is inside the managed runtime directory".to_owned(),
             }],
         };
         let payload = serde_json::json!({ "user_cli": diagnosis.json() });
@@ -1770,25 +1761,27 @@ mod shadow_tests {
         let sha = digest('b');
         let cased = PathBuf::from(r"C:\Users\Example\.local\bin");
         let unproven = candidate("herdr-mcp.exe", &cased, true, Some(&sha), None);
+        let unproven_hm = candidate("hm.exe", &cased, true, Some(&sha), None);
 
-        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, vec![unproven]));
+        let plan = decide_shadow_repair(&scan(DEFAULT_PATHEXT, vec![unproven, unproven_hm]));
         assert!(plan.moves.is_empty(), "{:?}", plan.moves);
-        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
-        let warning = &plan.warnings[0];
-        assert_eq!(warning.code, ShadowWarningCode::UnprovenManagedEntry);
-        assert_eq!(warning.path, cased.join("herdr-mcp.exe"));
-        assert!(
-            warning.detail.contains("ownership is unproven"),
-            "{}",
-            warning.detail
-        );
-        assert_eq!(
-            warning.command,
-            format!(
-                "Rename-Item -LiteralPath '{}' 'herdr-mcp.exe.shadowed'",
-                warning.path.display()
-            )
-        );
+        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
+        for (warning, name) in plan.warnings.iter().zip(["herdr-mcp.exe", "hm.exe"]) {
+            assert_eq!(warning.code, ShadowWarningCode::UnprovenManagedEntry);
+            assert_eq!(warning.path, cased.join(name));
+            assert!(
+                warning.detail.contains("ownership is unproven"),
+                "{}",
+                warning.detail
+            );
+            assert_eq!(
+                warning.command,
+                format!(
+                    "Rename-Item -LiteralPath '{}' '{name}.shadowed'",
+                    warning.path.display()
+                )
+            );
+        }
 
         let mut reparse = candidate("herdr-mcp.exe", &managed_dir(), true, None, None);
         reparse.regular_file = false;
@@ -1830,29 +1823,31 @@ mod shadow_tests {
         let tools = PathBuf::from(r"C:\Tools");
         let sha = digest('c');
         let copy = candidate("herdr-mcp.exe", &tools, false, Some(&sha), Some(&sha));
+        let hm_copy = candidate("hm.exe", &tools, false, Some(&sha), Some(&sha));
 
-        let plan = decide_shadow_repair(&scan(".COM;.CMD;.BAT;.EXE", vec![copy]));
+        let plan = decide_shadow_repair(&scan(".COM;.CMD;.BAT;.EXE", vec![copy, hm_copy]));
         assert!(plan.moves.is_empty(), "{:?}", plan.moves);
-        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
-        let warning = &plan.warnings[0];
-        assert_eq!(warning.code, ShadowWarningCode::EarlierPathEntry);
-        assert!(
-            warning.detail.contains("resolves before"),
-            "{}",
-            warning.detail
-        );
-        assert!(
-            warning.detail.contains("copy_of_installed_generation=true"),
-            "{}",
-            warning.detail
-        );
-        assert_eq!(
-            warning.command,
-            format!(
-                "Rename-Item -LiteralPath '{}' 'herdr-mcp.exe.shadowed'",
-                warning.path.display()
-            )
-        );
+        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
+        for (warning, name) in plan.warnings.iter().zip(["herdr-mcp.exe", "hm.exe"]) {
+            assert_eq!(warning.code, ShadowWarningCode::EarlierPathEntry);
+            assert!(
+                warning.detail.contains("resolves before"),
+                "{}",
+                warning.detail
+            );
+            assert!(
+                warning.detail.contains("copy_of_installed_generation=true"),
+                "{}",
+                warning.detail
+            );
+            assert_eq!(
+                warning.command,
+                format!(
+                    "Rename-Item -LiteralPath '{}' '{name}.shadowed'",
+                    warning.path.display()
+                )
+            );
+        }
 
         assert_eq!(ps_literal("plain"), "'plain'");
         assert_eq!(ps_literal("C:\\a'b"), "'C:\\a''b'");

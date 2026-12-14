@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- **修复 Windows 升级后旧 `hm.exe` 遮蔽受管 `hm.cmd` 入口：** 受管 `hm.cmd` 已改用内部派发标记而非 `argv[0]`，因此 `decide_shadow_repair` 不再保留 `hm.exe`（移除 `hm_entry_kept`）；受管 `.local\bin` 中与已安装世代字节一致的旧 `hm.exe` 现在与 `herdr-mcp.exe` 一样自动改名为 `.shadowed`，无法证明归属或位于更早 PATH 目录的 `hm.exe` 按 `unproven_managed_entry` / `earlier_path_entry` 报告并给出改名命令，`.cmd` 优先的 `PATHEXT` 仍跳过处理。若之后经 `service rollback --restore-split` 或手动安装回到本修复之前的版本，旧二进制不识别 `hm.cmd` 的派发标记，可执行 `Rename-Item "$env:USERPROFILE\.local\bin\hm.exe.shadowed" hm.exe` 恢复 `hm`。
+
 - **修复 Windows 受管 `hm.cmd` 无法进入 `hm` 命令树：** 受管 `.cmd` 现在以内部参数标记调用 `runtime\current\herdr-mcp.exe`，`main.rs` 在公共参数解析前识别该标记并转入 `hm`；Unix 符号链接的 `argv[0]` 派发不变；`herdr-mcp` 公共参数中的非 Unicode 字节改为替换字符而不再崩溃；已安装环境在下一次 `service install` / `update apply` 因内容变化自动重写 `hm.cmd`，卸载同时识别新旧两版 `hm.cmd`。
 
-- **修复 Windows 升级后旧 `herdr-mcp.exe` 遮蔽受管 `.cmd` 入口（#1291）：** `service install`、`update apply` 与 `worker connect` 在受管 `.local\bin` 中校验并改名与已安装世代字节一致的旧 `herdr-mcp.exe`；`hm.exe` 为保证 `hm` 子命令的 `argv[0]` 不变而只诊断不改名，无法证明归属、身份不可判定或位于更早 PATH 目录的副本也只报告不改动；`doctor --json` 新增只读 `user_cli` 键（含 `warnings` 与 `pending_moves`），简洁 doctor 在 `Attention` 中提示待改名副本与修复命令，安装结果新增 `user_cli_shadow_repairs` 与 `user_cli_shadow_warnings` 键。
+- **修复 Windows 升级后旧 `herdr-mcp.exe` 遮蔽受管 `.cmd` 入口（#1291）：** `service install`、`update apply` 与 `worker connect` 在受管 `.local\bin` 中校验并改名与已安装世代字节一致的旧 `herdr-mcp.exe`；无法证明归属、身份不可判定或位于更早 PATH 目录的副本也只报告不改动；`doctor --json` 新增只读 `user_cli` 键（含 `warnings` 与 `pending_moves`），简洁 doctor 在 `Attention` 中提示待改名副本与修复命令，安装结果新增 `user_cli_shadow_repairs` 与 `user_cli_shadow_warnings` 键。
 
 - **不兼容变更 — 退役非 AI 站点私有方法（X 与 Bilibili，保留 Doubao；#980 B5）：**
   - 按 owner 2026-12-13 决策退役 `herdr_mcp.x.search.posts`、`herdr_mcp.x.thread.read` 与 `herdr_mcp.bilibili.video.transcript`：已从 Rust 运行时（`crates/herdr-mcp/src/mcp.rs`、`progressive_skills.rs`、`progressive_skills/schemas.rs`）、浏览器扩展（`extension/background.js`，扩展版本由 `0.1.257` 升至 `0.1.258`）、Cloudflare Edge（`edge/cloudflare/src/page-scoped-methods.ts`，`PAGE_SCOPED_LOCAL_METHODS` 由 8 项缩减为 5 项）、对应单测与现行文档中移除；`herdr_mcp.doubao.image.generate` 与 `herdr_mcp.doubao.image.status` 作为第二梯队 AI provider 保持不变。
