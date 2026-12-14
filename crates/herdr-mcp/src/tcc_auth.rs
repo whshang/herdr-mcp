@@ -443,12 +443,31 @@ struct IdentityCacheKey {
 #[cfg(target_os = "macos")]
 static IDENTITY_CACHE: Mutex<Option<(IdentityCacheKey, RuntimeCodeIdentity)>> = Mutex::new(None);
 
+// Counts code-identity inspections on the current thread, so a test can prove a host
+// controller forked no `codesign` during construction and first use without watching a
+// process-global side effect (child-process registry lock) that any concurrently running
+// test can also produce. Thread-local on purpose: the count must never observe inspections
+// performed by another test. Counted before the cache lookup so even a cached or
+// result-discarding inspection is visible.
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static IDENTITY_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn identity_inspection_count() -> usize {
+    IDENTITY_INSPECTIONS.with(std::cell::Cell::get)
+}
+
 #[cfg(target_os = "macos")]
 fn inspect_runtime_code_identity_macos(path: &Path) -> RuntimeCodeIdentity {
     use crate::child_process;
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::thread;
+
+    #[cfg(test)]
+    IDENTITY_INSPECTIONS.with(|count| count.set(count.get() + 1));
 
     let Ok(meta) = std::fs::metadata(path) else {
         return RuntimeCodeIdentity::unverifiable();
@@ -1743,20 +1762,28 @@ impl std::fmt::Debug for HostTccController {
 
 impl HostTccController {
     pub(crate) fn new_for_host(paths: &crate::paths::RuntimePaths, host_generation: &str) -> Self {
-        Self::new_for_host_with_resolver(paths, host_generation, |path| std::fs::canonicalize(path))
+        Self::new_for_host_in(&paths.config_dir, host_generation)
     }
 
-    /// [`Self::new_for_host`] with an injectable path resolver, so tests can drive the
+    /// [`Self::new_for_host`] against an explicit config dir, so a test exercises the real
+    /// construction path without redirecting the process-global `HERDR_MCP_CONFIG_DIR`.
+    fn new_for_host_in(config_dir: &Path, host_generation: &str) -> Self {
+        Self::new_for_host_in_with_resolver(config_dir, host_generation, |path| {
+            std::fs::canonicalize(path)
+        })
+    }
+
+    /// [`Self::new_for_host_in`] with an injectable path resolver, so tests can drive the
     /// resolution-failure branch that reports an unverifiable identity.
-    fn new_for_host_with_resolver(
-        paths: &crate::paths::RuntimePaths,
+    fn new_for_host_in_with_resolver(
+        config_dir: &Path,
         host_generation: &str,
         resolve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
     ) -> Self {
         let is_macos = cfg!(target_os = "macos");
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let bundle_path = home.as_deref().map(managed_host_bundle_path);
-        let active_bin = active_runtime_binary_path(&paths.config_dir);
+        let active_bin = active_runtime_binary_path(config_dir);
         let candidate = if active_bin.is_file() {
             Some(active_bin)
         } else {
@@ -1792,7 +1819,7 @@ impl HostTccController {
         });
         let mut controller = Self::with_injected(
             is_macos,
-            paths.config_dir.clone(),
+            config_dir.to_path_buf(),
             target_path,
             bundle_path,
             crate::macos_privacy::STABLE_CODE_IDENTIFIER.to_owned(),
@@ -3912,20 +3939,26 @@ mod tests {
 
     #[test]
     fn host_tcc_controller_new_for_host_does_not_spawn_child_or_write_registry() {
-        let _env_guard = crate::test_env::lock();
         let root = unique_temp_dir("herdr-tcc-lazy-init");
         let config_dir = root.join("config");
         let active_bin = active_runtime_binary_path(&config_dir);
         fs::create_dir_all(active_bin.parent().unwrap()).unwrap();
         fs::write(&active_bin, b"dummy-binary").unwrap();
 
-        let _cfg_guard = EnvVarRestore::set("HERDR_MCP_CONFIG_DIR", config_dir.as_os_str());
-        let _reg_guard = EnvVarRestore::set("HERDR_MCP_CHILD_REGISTRY", std::ffi::OsStr::new("1"));
+        // A child process spawned here would be registered in the process-global child
+        // registry, which any concurrently running test also writes, so this test observes
+        // its own construction instead: the identity inspection count on this thread
+        // (counted before the identity cache, on purpose) must not move.
+        #[cfg(target_os = "macos")]
+        let inspections_before = identity_inspection_count();
+        let controller = HostTccController::new_for_host_in(&config_dir, "rust-test-lazy");
 
-        let paths = crate::paths::RuntimePaths::discover().unwrap();
-        let controller = HostTccController::new_for_host(&paths, "rust-test-lazy");
-
-        assert!(!config_dir.join("child-process-registry.json").exists());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            identity_inspection_count(),
+            inspections_before,
+            "construction inspected a code identity, which would fork codesign"
+        );
         assert!(!config_dir.join("tcc-runtime-auth.json").exists());
         if cfg!(target_os = "macos") {
             assert!(controller.snapshot().code_identity.is_none());
@@ -4046,20 +4079,16 @@ mod tests {
     /// example a path that exceeds `PATH_MAX` once the generation segment is added),
     /// `runtime/current/herdr-mcp` may still be the mutable pointer. The constructor
     /// must then report the identity as unverifiable: inspecting it here would fork
-    /// `codesign` and populate the child-process registry before the bridge precheck can
-    /// refuse this process, and deferring it would follow the pointer after recovery
-    /// switched it to generation B and bind this host to B.
+    /// `codesign` and register an owned child before the bridge precheck can refuse this
+    /// process, and deferring it would follow the pointer after recovery switched it to
+    /// generation B and bind this host to B. The test observes the code-identity
+    /// inspection count on its own thread rather than the process-global child-process
+    /// registry, which any concurrently running test can also write.
     #[cfg(unix)]
     #[test]
     fn host_identity_is_unverifiable_when_generation_pinning_fails() {
-        let _env_guard = crate::test_env::lock();
         let root = unique_temp_dir("herdr-tcc-unpinned-generation");
         let config_dir = root.join("config");
-        // Redirect the config dir and arm the child-process registry before anything
-        // runs, so a codesign probe would write into this directory instead of the real
-        // config dir and stay observable.
-        let _cfg_guard = EnvVarRestore::set("HERDR_MCP_CONFIG_DIR", config_dir.as_os_str());
-        let _reg_guard = EnvVarRestore::set("HERDR_MCP_CHILD_REGISTRY", std::ffi::OsStr::new("1"));
         let runtime_dir = config_dir.join("runtime");
         let gen_a = runtime_dir.join("generations/rust-a/herdr-mcp");
         let gen_b = runtime_dir.join("generations/rust-b/herdr-mcp");
@@ -4080,17 +4109,26 @@ mod tests {
         let current = runtime_dir.join("current");
         std::os::unix::fs::symlink(runtime_dir.join("generations/rust-a"), &current).unwrap();
 
-        let paths = crate::paths::RuntimePaths::discover().unwrap();
-        let controller = HostTccController::new_for_host_with_resolver(
-            &paths,
+        // A child process spawned here would be registered in the process-global child
+        // registry, which any concurrently running test also writes, so this test observes
+        // its own construction instead: the identity inspection count on this thread
+        // (counted before the identity cache, on purpose) must not move. On non-macOS the
+        // inspector returns a constant and can spawn nothing, so there is nothing to count.
+        #[cfg(target_os = "macos")]
+        let inspections_before = identity_inspection_count();
+        let controller = HostTccController::new_for_host_in_with_resolver(
+            &config_dir,
             "rust-test-unpinned",
             |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::InvalidFilename)),
         );
 
-        // Construction started no child process, so it registered none and acquired no
-        // registry lock.
-        assert!(!config_dir.join("child-process-registry.json").exists());
-        assert!(!config_dir.join("child-process-registry.lock").exists());
+        // Construction started no child process, so it inspected no code identity.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            identity_inspection_count(),
+            inspections_before,
+            "construction inspected a code identity, which would fork codesign"
+        );
         // The unresolvable target is kept as-is instead of being redirected or probed.
         assert_eq!(
             controller.target_path.as_deref(),
@@ -4111,15 +4149,19 @@ mod tests {
         std::os::unix::fs::symlink(runtime_dir.join("generations/rust-b"), &current).unwrap();
 
         // First use must still report the same unverifiable identity and never inspect
-        // the switched pointer.
+        // the switched pointer (or the kept target path) on the way there.
         let snapshot = controller.mark_pending_verification();
         assert_eq!(snapshot.code_identity.as_ref(), Some(&created));
         assert_eq!(
             controller.current_identity().cloned(),
             Some(created.clone())
         );
-        assert!(!config_dir.join("child-process-registry.json").exists());
-        assert!(!config_dir.join("child-process-registry.lock").exists());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            identity_inspection_count(),
+            inspections_before,
+            "first use inspected a code identity instead of reporting the unverifiable constant"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
