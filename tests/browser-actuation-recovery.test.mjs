@@ -8195,3 +8195,1044 @@ test("user blocks reconcile when account switches before or mid-reconcile | Give
   assert.equal(midSettleRes.resource_available, false);
   assert.equal(midSettleRes.result?.error, "browser_reconcile_account_mismatch");
 });
+
+function mainWorldPageExecutionHarness({
+  tabs = [],
+  tabScopes = [],
+  sessionTargets = [],
+  tabRegStates = [],
+  pageState = {},
+  onBeforeExecute = null,
+  onDebuggerAttach = null,
+  onSleep = null,
+} = {}) {
+  const tabMap = new Map(tabs.map((t) => [t.id, { status: "complete", windowId: 1, active: false, ...t }]));
+  const browserTabScopes = new Map(tabScopes);
+  const browserSessionTargets = new Map(sessionTargets);
+  const tabRegistrationStates = new Map(tabRegStates);
+  const focusCalls = [];
+  const execCommandCalls = [];
+  const sendClickCalls = [];
+  const sentDebuggerKeys = [];
+  const debuggerCalls = [];
+  const sleepCalls = [];
+  let debuggerAttached = false;
+  let detachCalls = 0;
+
+  const page = {
+    locationUrl: pageState.locationUrl || "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555",
+    composerText: pageState.composerText || "",
+    localStorageData: { ...(pageState.localStorageData || {}) },
+    authPayloads: pageState.authPayloads || {},
+    authFetchCount: 0,
+    ...pageState,
+  };
+
+  const makePageVmContext = (args) => {
+    const u = new URL(page.locationUrl);
+    const sendButton = {
+      disabled: false,
+      getAttribute: (name) => (name === "type" ? "submit" : null),
+      click: () => { sendClickCalls.push({ locationUrl: page.locationUrl }); },
+    };
+    const form = {
+      requestSubmit: () => {},
+      querySelector: (sel) => (sel.includes("send-button") ? sendButton : null),
+    };
+    const inputEl = {
+      offsetParent: {},
+      get innerText() { return page.composerText; },
+      set innerText(v) { page.composerText = String(v || ""); },
+      get textContent() { return page.composerText; },
+      set textContent(v) { page.composerText = String(v || ""); },
+      lastChild: null,
+      focus: () => { focusCalls.push({ locationUrl: page.locationUrl }); },
+      dispatchEvent: () => true,
+      closest: (sel) => (sel === "form" ? form : null),
+      cloneNode: () => ({
+        querySelectorAll: () => [],
+        innerText: page.composerText,
+        textContent: page.composerText,
+      }),
+    };
+    const document = {
+      querySelectorAll: (sel) => (String(sel || "").includes("prompt-textarea") || String(sel || "").includes("ProseMirror") || String(sel || "").includes("ql-editor") || String(sel || "").includes("ds-scroll-area") || String(sel || "").includes("textbox") ? [inputEl] : []),
+      createRange: () => ({
+        selectNodeContents: () => {},
+        collapse: () => {},
+      }),
+      execCommand: (cmd, _ui, val) => {
+        execCommandCalls.push({ cmd, val });
+        if (cmd === "insertText") {
+          page.composerText = `${page.composerText}${String(val || "")}`;
+          return true;
+        }
+        if (cmd === "delete") {
+          page.composerText = "";
+          return true;
+        }
+        return true;
+      },
+    };
+    const windowObj = {
+      getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    };
+    class FakeInputEvent { constructor(type, init = {}) { this.type = type; this.init = init; } }
+    class FakeClipboardEvent { constructor(type, init = {}) { this.type = type; this.init = init; } }
+    class FakeDataTransfer { constructor() { this.map = new Map(); } setData(k, v) { this.map.set(k, v); } }
+    class FakeAbortController { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } }
+
+    return vm.createContext({
+      args,
+      document,
+      window: windowObj,
+      location: { origin: u.origin, pathname: u.pathname, href: page.locationUrl },
+      localStorage: {
+        getItem: (k) => (Object.prototype.hasOwnProperty.call(page.localStorageData, k) ? page.localStorageData[k] : null),
+      },
+      fetch: async (url) => {
+        page.authFetchCount += 1;
+        const spec = typeof page.resolveAuthPayload === "function"
+          ? await page.resolveAuthPayload(String(url), page)
+          : page.authPayloads[String(url)];
+        if (!spec) return { ok: false, status: 404, json: async () => ({}) };
+        return {
+          ok: spec.ok !== false,
+          status: spec.status ?? 200,
+          json: async () => spec.body,
+        };
+      },
+      crypto: webcrypto,
+      AbortController: FakeAbortController,
+      setTimeout,
+      clearTimeout,
+      InputEvent: FakeInputEvent,
+      ClipboardEvent: FakeClipboardEvent,
+      DataTransfer: FakeDataTransfer,
+      Promise,
+      RegExp,
+      URL,
+      Array,
+      Object,
+      String,
+      Boolean,
+      Number,
+      JSON,
+      TextEncoder,
+      Uint8Array,
+    });
+  };
+
+  const chrome = {
+    runtime: {
+      getManifest: () => ({}),
+    },
+    tabs: {
+      async get(tabId) {
+        const tab = tabMap.get(tabId);
+        if (!tab) throw new Error(`missing tab ${tabId}`);
+        return { ...tab };
+      },
+    },
+    scripting: {
+      async executeScript(details) {
+        await Promise.resolve();
+        if (typeof onBeforeExecute === "function") await onBeforeExecute(details, page, browserTabScopes);
+        const fnSource = details.func.toString();
+        const clonedArgs = details.args ? structuredClone(details.args) : [];
+        const ctx = makePageVmContext(clonedArgs);
+        const result = await vm.runInNewContext(`(${fnSource})(...args)`, ctx);
+        return [{ result }];
+      },
+    },
+    debugger: {
+      async attach(target, version) {
+        debuggerAttached = true;
+        debuggerCalls.push({ op: "attach", target, version });
+        if (typeof onDebuggerAttach === "function") await onDebuggerAttach(target, page, browserTabScopes);
+      },
+      async sendCommand(target, method, params) {
+        debuggerCalls.push({ op: "sendCommand", target, method, params });
+        if (method === "Input.dispatchKeyEvent" && params?.type === "keyDown") {
+          sentDebuggerKeys.push(params);
+        }
+      },
+      async detach(target) {
+        debuggerAttached = false;
+        detachCalls += 1;
+        debuggerCalls.push({ op: "detach", target });
+      },
+    },
+  };
+
+  const mainWorldScopeStart = backgroundSource.indexOf("function mainWorldActuationScopeError(");
+  const mainWorldScopeEnd = backgroundSource.indexOf("// ---- WebChat registration ownership and document generation (end) ----", mainWorldScopeStart);
+  assert.ok(mainWorldScopeStart >= 0 && mainWorldScopeEnd > mainWorldScopeStart);
+
+  const insertFnIdx = backgroundSource.indexOf("function h2wMainWorldInsertText(text, selector, append)");
+  const insertLineStart = backgroundSource.lastIndexOf("\n", insertFnIdx) + 1;
+  const insertFnEnd = backgroundSource.indexOf("\nfunction h2wFillTargetProbe", insertFnIdx);
+  assert.ok(insertFnIdx >= 0 && insertFnEnd > insertFnIdx);
+
+  const trustedStart = backgroundSource.indexOf('  if (msg?.type === "h2w_type_trusted_mention") {');
+  const trustedEnd = backgroundSource.indexOf('\n  if (msg?.type === "h2w_get_config") {', trustedStart);
+  assert.ok(trustedStart >= 0 && trustedEnd > trustedStart);
+
+  const sleep = async (ms) => {
+    sleepCalls.push(ms);
+    if (typeof onSleep === "function") await onSleep(ms, page, browserTabScopes);
+  };
+
+  const api = new Function("deps", `
+    with (deps) {
+      ${backgroundSource.slice(mainWorldScopeStart, mainWorldScopeEnd)}
+      ${backgroundSource.slice(insertLineStart, insertFnEnd)}
+      async function dispatch(msg, sender) {
+        return await new Promise((resolve) => {
+          const sendResponse = (resp) => resolve(resp);
+          ${backgroundSource.slice(trustedStart, trustedEnd)}
+          resolve({ ok: false, error: "unhandled" });
+        });
+      }
+      return { dispatch };
+    }
+  `)({
+    chrome,
+    browserTabScopes,
+    browserSessionTargets,
+    tabRegistrationStates,
+    experimentalSiteForRequest: () => null,
+    captureExperimentalSiteToken: () => null,
+    isExperimentalSiteTokenCurrent: () => true,
+    configReady: Promise.resolve(),
+    sleep,
+  });
+
+  return {
+    dispatch: api.dispatch,
+    page,
+    browserTabScopes,
+    focusCalls,
+    execCommandCalls,
+    sendClickCalls,
+    sentDebuggerKeys,
+    debuggerCalls,
+    sleepCalls,
+    isDebuggerAttached: () => debuggerAttached,
+    getDetachCalls: () => detachCalls,
+  };
+}
+
+test("user blocks MAIN-world insert and submit when account switches during executeScript | Given account A passed background scope check for ChatGPT, Claude, or Grok | When the page switches to account B before the MAIN-world script writes or clicks | Then zero DOM writes or Send clicks occur while Z.ai and DeepSeek still insert without account_ref", { timeout: 10000 }, async () => {
+  const sha256Hex = (value) => createHash("sha256").update(String(value)).digest("hex");
+  const claudeUuidA = "11111111-1111-4111-8111-111111111111";
+  const claudeUuidB = "22222222-2222-4222-8222-222222222222";
+  const grokUuidA = "33333333-3333-4333-8333-333333333333";
+  const grokUuidB = "44444444-4444-4444-8444-444444444444";
+
+  const isolatedCases = [
+    {
+      name: "chatgpt",
+      site: "chatgpt",
+      convKey: "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555",
+      selector: "#prompt-textarea",
+      acctA: "user-chatA1111111",
+      initialAuth: {
+        "/backend-api/me": { body: { id: "user-chatA1111111", email: "a@example.com" } },
+        "/api/auth/session": { body: { user: { id: "user-chatA1111111", email: "a@example.com" } } },
+      },
+      switchedAuth: {
+        "/backend-api/me": { body: { id: "user-chatB2222222", email: "b@example.com" } },
+        "/api/auth/session": { body: { user: { id: "user-chatB2222222", email: "b@example.com" } } },
+      },
+    },
+    {
+      name: "claude-endpoint",
+      site: "claude",
+      convKey: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555",
+      selector: "div.ProseMirror[contenteditable=\"true\"]",
+      acctA: `claude-account-sha256:${sha256Hex("claude-a@example.com")}`,
+      initialAuth: {
+        "/api/auth/current_account": { body: { account: { email_address: "claude-a@example.com" } } },
+      },
+      switchedAuth: {
+        "/api/auth/current_account": { body: { account: { email_address: "claude-b@example.com" } } },
+      },
+    },
+    {
+      name: "claude-localstorage",
+      site: "claude",
+      convKey: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555",
+      selector: "div.ProseMirror[contenteditable=\"true\"]",
+      acctA: `claude-account-sha256:${sha256Hex(claudeUuidA)}`,
+      initialLocalStorage: {
+        __qk_hint_account_uuid: claudeUuidA,
+        "rq-cache-confirmed-account": claudeUuidA,
+      },
+      switchedLocalStorage: {
+        __qk_hint_account_uuid: claudeUuidB,
+        "rq-cache-confirmed-account": claudeUuidB,
+      },
+      initialAuth: {},
+      switchedAuth: {},
+    },
+    {
+      name: "grok",
+      site: "grok",
+      convKey: "https://grok.com/c/11111111-2222-4333-8444-555555555555",
+      selector: "div[role=\"textbox\"][contenteditable=\"true\"]",
+      acctA: `grok-account-sha256:${sha256Hex(grokUuidA)}`,
+      initialAuth: {
+        "/api/auth/session": { body: { session: { userId: grokUuidA, email: "grok-a@example.com" } } },
+      },
+      switchedAuth: {
+        "/api/auth/session": { body: { session: { userId: grokUuidB, email: "grok-b@example.com" } } },
+      },
+    },
+  ];
+
+  for (const spec of isolatedCases) {
+    // 1. Account switches during chrome.scripting.executeScript await -> zero DOM writes & zero clicks.
+    const switched = mainWorldPageExecutionHarness({
+      tabs: [{ id: 801, url: spec.convKey }],
+      tabScopes: [[801, { provider: spec.site, accountRef: "bra_A", spaceRef: null, observationGeneration: 17 }]],
+      tabRegStates: [[801, { activeAccountNativeIdentity: spec.acctA, identityStatus: "verified" }]],
+      pageState: {
+        locationUrl: spec.convKey,
+        composerText: "existing text",
+        authPayloads: spec.initialAuth,
+        localStorageData: spec.initialLocalStorage,
+      },
+      onBeforeExecute: async (_details, page) => {
+        page.authPayloads = spec.switchedAuth;
+        if (spec.switchedLocalStorage) page.localStorageData = { ...spec.switchedLocalStorage };
+      },
+    });
+
+    const insertResp = await switched.dispatch(
+      {
+        type: "h2w_insert_main",
+        site: spec.site,
+        convKey: spec.convKey,
+        text: "secret prompt",
+        selector: spec.selector,
+        expectedSessionRef: "br_A",
+        expectedAccountRef: "bra_A",
+        expectedGeneration: 17,
+      },
+      { tab: { id: 801, url: spec.convKey } },
+    );
+    const submitResp = await switched.dispatch(
+      {
+        type: "h2w_submit_main",
+        site: spec.site,
+        convKey: spec.convKey,
+        selector: spec.selector,
+        expectedSessionRef: "br_A",
+        expectedAccountRef: "bra_A",
+        expectedGeneration: 17,
+      },
+      { tab: { id: 801, url: spec.convKey } },
+    );
+    assert.equal(insertResp.ok, false, `${spec.name} h2w_insert_main must fail when account switched during executeScript`);
+    assert.equal(submitResp.ok, false, `${spec.name} h2w_submit_main must fail when account switched during executeScript`);
+    assert.equal(switched.focusCalls.length, 0, `${spec.name} must not focus composer after account switch`);
+    assert.equal(switched.execCommandCalls.length, 0, `${spec.name} must not execute DOM insertText after account switch`);
+    assert.equal(switched.sendClickCalls.length, 0, `${spec.name} must not click Send after account switch`);
+
+    // 2. Same account still inserts and submits normally.
+    const sameAcct = mainWorldPageExecutionHarness({
+      tabs: [{ id: 802, url: spec.convKey }],
+      tabScopes: [[802, { provider: spec.site, accountRef: "bra_A", spaceRef: null, observationGeneration: 17 }]],
+      tabRegStates: [[802, { activeAccountNativeIdentity: spec.acctA, identityStatus: "verified" }]],
+      pageState: {
+        locationUrl: spec.convKey,
+        composerText: "",
+        authPayloads: spec.initialAuth,
+        localStorageData: spec.initialLocalStorage,
+      },
+    });
+    const okInsert = await sameAcct.dispatch(
+      {
+        type: "h2w_insert_main",
+        site: spec.site,
+        convKey: spec.convKey,
+        text: "same account prompt",
+        selector: spec.selector,
+        expectedSessionRef: "br_A",
+        expectedAccountRef: "bra_A",
+        expectedGeneration: 17,
+      },
+      { tab: { id: 802, url: spec.convKey } },
+    );
+    const okSubmit = await sameAcct.dispatch(
+      {
+        type: "h2w_submit_main",
+        site: spec.site,
+        convKey: spec.convKey,
+        selector: spec.selector,
+        expectedSessionRef: "br_A",
+        expectedAccountRef: "bra_A",
+        expectedGeneration: 17,
+      },
+      { tab: { id: 802, url: spec.convKey } },
+    );
+    assert.equal(okInsert.ok, true, `${spec.name} same-account insert must succeed`);
+    assert.equal(okSubmit.ok, true, `${spec.name} same-account submit must succeed`);
+  }
+
+  // 3. Z.ai and DeepSeek remain free of account_ref requirement and do no auth fetches.
+  for (const expSite of [
+    { site: "zai", url: "https://chat.z.ai/c/123", selector: "div[role=\"textbox\"]" },
+    { site: "deepseek", url: "https://chat.deepseek.com/a/chat/s/123", selector: "div.ds-scroll-area div[role=\"textbox\"]" },
+  ]) {
+    const exp = mainWorldPageExecutionHarness({
+      tabs: [{ id: 803, url: expSite.url }],
+      pageState: { locationUrl: expSite.url, composerText: "" },
+    });
+    const expResp = await exp.dispatch(
+      {
+        type: "h2w_insert_main",
+        site: expSite.site,
+        convKey: expSite.url,
+        text: "experimental hello",
+        selector: expSite.selector,
+      },
+      { tab: { id: 803, url: expSite.url } },
+    );
+    assert.equal(expResp.ok, true, `${expSite.site} insert must still succeed without account_ref`);
+    assert.equal(exp.page.authFetchCount, 0, `${expSite.site} must not perform account auth fetch`);
+  }
+});
+
+test("user blocks trusted mention keystrokes when account switches during debugger attach | Given account A passed background scope check for h2w_type_trusted_mention | When the tab switches to account B during chrome.debugger.attach or between keystrokes | Then zero keys hit B and the debugger detaches cleanly", { timeout: 10000 }, async () => {
+  const convKey = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+  const baseScopes = [[810, { provider: "chatgpt", accountRef: "bra_A", spaceRef: null, observationGeneration: 17 }]];
+  const baseRegStates = [[810, { activeAccountNativeIdentity: "user-chatA1111111", identityStatus: "verified" }]];
+  const chatGptAuthA = {
+    "/backend-api/me": { body: { id: "user-chatA1111111", email: "a@example.com" } },
+    "/api/auth/session": { body: { user: { id: "user-chatA1111111", email: "a@example.com" } } },
+  };
+  const chatGptAuthB = {
+    "/backend-api/me": { body: { id: "user-chatB2222222", email: "b@example.com" } },
+    "/api/auth/session": { body: { user: { id: "user-chatB2222222", email: "b@example.com" } } },
+  };
+
+  // 1. Background tab scope switches during chrome.debugger.attach -> zero keystrokes, detaches.
+  const scopeDuringAttach = mainWorldPageExecutionHarness({
+    tabs: [{ id: 810, url: convKey }],
+    tabScopes: baseScopes,
+    tabRegStates: baseRegStates,
+    pageState: { locationUrl: convKey, authPayloads: chatGptAuthA },
+    onDebuggerAttach: async (_target, _page, scopes) => {
+      scopes.set(810, { provider: "chatgpt", accountRef: "bra_B", spaceRef: null, observationGeneration: 17 });
+    },
+  });
+  const resp1 = await scopeDuringAttach.dispatch(
+    {
+      type: "h2w_type_trusted_mention",
+      site: "chatgpt",
+      convKey,
+      keyword: "herdr",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 810, url: convKey } },
+  );
+  assert.equal(resp1.ok, false);
+  assert.equal(scopeDuringAttach.sentDebuggerKeys.length, 0, "zero keystrokes after scope switches during attach");
+  assert.equal(scopeDuringAttach.getDetachCalls(), 1, "debugger must detach on abort");
+  assert.equal(scopeDuringAttach.isDebuggerAttached(), false);
+
+  // 2. Live page auth switches to B during attach while background cache is still stale -> zero keystrokes, detaches.
+  const pageDuringAttach = mainWorldPageExecutionHarness({
+    tabs: [{ id: 810, url: convKey }],
+    tabScopes: baseScopes,
+    tabRegStates: baseRegStates,
+    pageState: { locationUrl: convKey, authPayloads: chatGptAuthA },
+    onDebuggerAttach: async (_target, page) => {
+      page.authPayloads = chatGptAuthB;
+    },
+  });
+  const resp2 = await pageDuringAttach.dispatch(
+    {
+      type: "h2w_type_trusted_mention",
+      site: "chatgpt",
+      convKey,
+      keyword: "herdr",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 810, url: convKey } },
+  );
+  assert.equal(resp2.ok, false);
+  assert.equal(pageDuringAttach.sentDebuggerKeys.length, 0, "zero keystrokes when live page switches to B during attach");
+  assert.equal(pageDuringAttach.getDetachCalls(), 1);
+  assert.equal(pageDuringAttach.isDebuggerAttached(), false);
+
+  // 3. Switch during inter-key sleep stops remaining keystrokes immediately and detaches.
+  const midTypingSwitch = mainWorldPageExecutionHarness({
+    tabs: [{ id: 810, url: convKey }],
+    tabScopes: baseScopes,
+    tabRegStates: baseRegStates,
+    pageState: { locationUrl: convKey, authPayloads: chatGptAuthA },
+    onSleep: async (_ms, _page, scopes) => {
+      scopes.set(810, { provider: "chatgpt", accountRef: "bra_B", spaceRef: null, observationGeneration: 17 });
+    },
+  });
+  const resp3 = await midTypingSwitch.dispatch(
+    {
+      type: "h2w_type_trusted_mention",
+      site: "chatgpt",
+      convKey,
+      keyword: "herdr",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 810, url: convKey } },
+  );
+  assert.equal(resp3.ok, false);
+  assert.equal(midTypingSwitch.sentDebuggerKeys.length, 1, "must abort before remaining chars once switched");
+  assert.equal(midTypingSwitch.getDetachCalls(), 1);
+
+  // 4. Same-account mention typing dispatches all 6 chars and detaches cleanly.
+  const sameAccount = mainWorldPageExecutionHarness({
+    tabs: [{ id: 810, url: convKey }],
+    tabScopes: baseScopes,
+    tabRegStates: baseRegStates,
+    pageState: { locationUrl: convKey, authPayloads: chatGptAuthA },
+  });
+  const resp4 = await sameAccount.dispatch(
+    {
+      type: "h2w_type_trusted_mention",
+      site: "chatgpt",
+      convKey,
+      keyword: "herdr",
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+    },
+    { tab: { id: 810, url: convKey } },
+  );
+  assert.equal(resp4.ok, true);
+  assert.equal(sameAccount.sentDebuggerKeys.length, 6);
+  assert.equal(sameAccount.getDetachCalls(), 1);
+});
+
+test("user blocks permission card click when account switches during wait | Given a ChatGPT permission watcher waiting for an Allow card under account A | When the account switches to B before the click or after a first click already occurred | Then zero clicks run on B and no second click happens after a post-click switch", { timeout: 10000 }, async () => {
+  const baseSource = readFileSync(path.join(__dirname, "..", "extension", "content", "base.js"), "utf8");
+  const basePermStart = baseSource.indexOf("const H2W_PERMISSION_DIALOG_RE");
+  const basePermEnd = baseSource.indexOf("\nwindow.__H2W_ADAPTER__ =", basePermStart);
+  assert.ok(basePermStart >= 0 && basePermEnd > basePermStart);
+
+  const guardHelperStart = wakeSource.indexOf("  function activeActuationGuard()");
+  const guardHelperEnd = wakeSource.indexOf("\n  async function insertMainWorld", guardHelperStart);
+  assert.ok(guardHelperStart >= 0 && guardHelperEnd > guardHelperStart);
+
+  const permStart = wakeSource.indexOf("  const PERM = window.__H2W_PERMISSION__;");
+  const permEnd = wakeSource.indexOf("\n  // ---- Perform one wake-up ----", permStart);
+  assert.ok(permStart >= 0 && permEnd > permStart);
+
+  function buildPermissionHarness({
+    initialAccount = "user-A",
+    initialGuard = null,
+    initialMounted = true,
+  } = {}) {
+    const state = {
+      liveAccount: initialAccount,
+      registeredAccount: initialAccount,
+      currentConvKey: "https://chatgpt.com/c/perm-conv",
+      authReads: 0,
+      resolveObservation: null,
+      mounted: initialMounted,
+    };
+
+    const makeElement = (tag, attrs = {}, children = [], text = "") => {
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        isConnected: true,
+        disabled: false,
+        hidden: false,
+        className: attrs.class || "",
+        childNodes: [],
+        parentElement: null,
+        ownerDocument: null,
+        clickCount: 0,
+        attrs: { ...attrs },
+        getAttribute: (k) => (Object.prototype.hasOwnProperty.call(el.attrs, k) ? el.attrs[k] : null),
+        hasAttribute: (k) => Object.prototype.hasOwnProperty.call(el.attrs, k),
+        matches: (sel) => {
+          const s = String(sel || "");
+          if (tag === "button" && s.includes("button")) return true;
+          return false;
+        },
+        querySelectorAll: (sel) => {
+          const out = [];
+          const wantBtn = String(sel || "").includes("button");
+          const walk = (n) => {
+            for (const c of n.childNodes || []) {
+              if (c.nodeType === 1) {
+                if (wantBtn && c.tagName === "BUTTON") out.push(c);
+                walk(c);
+              }
+            }
+          };
+          walk(el);
+          return out;
+        },
+        click: () => {
+          el.clickCount += 1;
+          if (typeof state.onAllowClick === "function" && tag === "button") state.onAllowClick(el, state);
+        },
+      };
+      if (text) {
+        el.childNodes.push({ nodeType: 3, data: text });
+        el.innerText = text;
+        el.textContent = text;
+      }
+      for (const ch of children) {
+        ch.parentElement = el;
+        el.childNodes.push(ch);
+      }
+      return el;
+    };
+
+    const allowBtn = makeElement("button", {}, [], "Allow");
+    const denyBtn = makeElement("button", {}, [], "Deny");
+    const cardText = { nodeType: 3, data: "Herdr asks permission to run tool action" };
+    const actionArea = makeElement("div", { "data-testid": "tool-action-buttons" }, [allowBtn, denyBtn]);
+    const dialog = makeElement("div", { role: "dialog" }, [cardText, actionArea]);
+    const body = makeElement("body", {}, []);
+    const docEl = makeElement("html", {}, [body]);
+    const document = {
+      hidden: false,
+      body,
+      documentElement: docEl,
+      querySelectorAll: (sel) => (state.mounted ? body.querySelectorAll(sel) : []),
+    };
+    const setOwner = (n) => {
+      n.ownerDocument = document;
+      for (const c of n.childNodes || []) {
+        if (c.nodeType === 1) setOwner(c);
+      }
+    };
+    body.childNodes.push(dialog);
+    dialog.parentElement = body;
+    setOwner(docEl);
+
+    const MutationObserver = class {
+      constructor(cb) { this.cb = cb; }
+      observe() {}
+      disconnect() {}
+    };
+
+    const windowObj = {};
+    const globalShim = { __H2W_ACTIVE_ACTUATION_GUARD__: initialGuard };
+
+    const api = new Function("window", "document", "MutationObserver", "globalThis", "state", "allowBtn", "actionArea", "makeElement", `
+      const location = { hostname: "chatgpt.com" };
+      const BROWSER_PERFORMANCE = null;
+      const runtimeAlive = () => true;
+      const isExperimentalSiteActive = () => true;
+      const resetRegistrationOnAccountSwitch = (nextId) => {
+        if (state.registeredAccount && nextId !== state.registeredAccount) state.registeredAccount = null;
+      };
+      let registeredAccountNativeIdentity = state.registeredAccount;
+      const ADAPTER = {
+        name: "chatgpt",
+        getConversationKey: () => state.currentConvKey,
+        getAccountObservation: async () => {
+          state.authReads += 1;
+          if (typeof state.resolveObservation === "function") {
+            return await state.resolveObservation(state);
+          }
+          return { nativeIdentity: state.liveAccount, email: null };
+        },
+        getAccountNativeIdentity: async () => (await ADAPTER.getAccountObservation()).nativeIdentity,
+      };
+      const uiPressure = { recordMutation() {} };
+      ${baseSource.slice(basePermStart, basePermEnd)}
+      ${wakeSource.slice(guardHelperStart, guardHelperEnd)}
+      ${wakeSource.slice(permStart, permEnd)}
+      return {
+        permissionTryClick,
+        startPermissionWatch,
+        permissionStop,
+        syncAutomationPermissionWatch,
+        allowBtn,
+        getLastPermClickAt: () => lastPermClickAt,
+        addSecondAllowButton: () => {
+          const secondAllow = makeElement("button", {}, [], "Allow");
+          secondAllow.parentElement = actionArea;
+          secondAllow.ownerDocument = document;
+          actionArea.childNodes.push(secondAllow);
+          return secondAllow;
+        },
+      };
+    `)(windowObj, document, MutationObserver, globalShim, state, allowBtn, actionArea, makeElement);
+
+    return { api, state, globalShim };
+  }
+
+  // 1. No Allow card present -> zero identity reads (preserves R1-4 / avoids DOM mutation polling spam).
+  const idle = buildPermissionHarness({ initialMounted: false });
+  idle.api.syncAutomationPermissionWatch();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(idle.state.authReads, 0, "must not probe account identity when no Allow card is mounted");
+
+  // 2. Active actuation guard detects account switch to B while verifying before click -> zero clicks.
+  let guardSwitchVerify = 0;
+  const guarded = buildPermissionHarness({
+    initialAccount: "user-A",
+    initialGuard: {
+      expectedSessionRef: "br_A",
+      expectedAccountRef: "bra_A",
+      expectedGeneration: 17,
+      attempted: false,
+      identityInvalidated: false,
+      noteAttempted() { this.attempted = true; },
+      async verify() {
+        guardSwitchVerify += 1;
+        this.identityInvalidated = true;
+        this.failureKind = "mismatch";
+        this.failureReason = "browser_dispatch_account_mismatch";
+        return { ok: false, kind: "mismatch", reason: "browser_dispatch_account_mismatch" };
+      },
+    },
+  });
+  guarded.api.startPermissionWatch(Number.POSITIVE_INFINITY);
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.ok(guardSwitchVerify >= 1, "active guard verify must run before permission click");
+  assert.equal(guarded.api.allowBtn.clickCount, 0, "account switch before permission click must click 0 times");
+
+  // 3. Persistent observer (no active actuationGuard) catches account B via live read during wait -> zero clicks.
+  const persistent = buildPermissionHarness({
+    initialAccount: "user-A",
+    initialGuard: null,
+  });
+  persistent.state.resolveObservation = async (s) => {
+    await Promise.resolve();
+    s.liveAccount = "user-B";
+    return { nativeIdentity: "user-B", email: null };
+  };
+  persistent.api.syncAutomationPermissionWatch();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.equal(persistent.api.allowBtn.clickCount, 0, "persistent observer must not click after account switched to B");
+
+  // 4. Same-account first click marks attempted, then post-click switch to B prevents a second card click.
+  let activeGuardSame = {
+    expectedSessionRef: "br_A",
+    expectedAccountRef: "bra_A",
+    expectedGeneration: 17,
+    attempted: false,
+    identityInvalidated: false,
+    noteAttempted() { this.attempted = true; },
+    async verify() {
+      if (same.state.liveAccount !== "user-A") {
+        this.identityInvalidated = true;
+        this.failureKind = "mismatch";
+        this.failureReason = "browser_dispatch_account_mismatch";
+        return { ok: false, kind: "mismatch", reason: "browser_dispatch_account_mismatch" };
+      }
+      return { ok: true, nativeIdentity: "user-A" };
+    },
+  };
+  const same = buildPermissionHarness({
+    initialAccount: "user-A",
+    initialGuard: activeGuardSame,
+  });
+  same.api.startPermissionWatch(Number.POSITIVE_INFINITY);
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.equal(same.api.allowBtn.clickCount, 1, "same-account Allow card must still click once");
+  assert.equal(activeGuardSame.attempted, true, "permission click must mark actuationGuard.attempted");
+  same.state.liveAccount = "user-B";
+  const secondAllow = same.api.addSecondAllowButton();
+  same.api.permissionTryClick();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.equal(secondAllow.clickCount, 0, "second permission card after account switch must not be clicked");
+  assert.equal(same.api.allowBtn.clickCount, 1);
+});
+
+function archiveRevalidationHarness(overrides = {}) {
+  const state = {
+    now: 1_000_000,
+    currentConvKey: "https://chatgpt.com/c/arch-conv",
+    registeredConvKey: "https://chatgpt.com/c/arch-conv",
+    registeredSessionRef: "br_" + "a".repeat(64),
+    registeredGeneration: 17,
+    registeredAccountNativeIdentity: "acct-A",
+    liveAccountNativeIdentity: "acct-A",
+    headerClicks: 0,
+    archiveClicks: 0,
+    patchCalls: 0,
+    menuReadyAfterPolls: 2,
+    pollCount: 0,
+    preflightReadbacks: 0,
+    postClickReadbacks: 0,
+    onPreflightRead: null,
+    onMenuPollWait: null,
+    onPostClickRead: null,
+    accessToken: null,
+    ...overrides,
+  };
+  const storage = new Map();
+  const menuHelpersStart = wakeSource.indexOf("  function visibleChatGptArchiveMenuItem()");
+  const menuHelpersEnd = wakeSource.indexOf("\n  // ---- Deferred self-archive ----", menuHelpersStart);
+  assert.ok(menuHelpersStart >= 0 && menuHelpersEnd > menuHelpersStart);
+
+  const archiveStart = wakeSource.indexOf("  const PENDING_SELF_ARCHIVE_STORAGE_KEY");
+  const actuationCmdStart = wakeSource.indexOf("  async function performBrowserActuationCommand(");
+  const commandEnd = wakeSource.indexOf("  async function reportBrowserResultSettlement(", actuationCmdStart);
+  assert.ok(archiveStart >= 0 && actuationCmdStart > archiveStart && commandEnd > actuationCmdStart);
+
+  const evidenceStart = wakeSource.indexOf("  function browserActuationEvidence(");
+  const evidenceEnd = wakeSource.indexOf("  function providerMessageSnapshot(", evidenceStart);
+  const acceptanceStart = wakeSource.indexOf("  // The exact Unicode White_Space set Rust");
+  const acceptanceEnd = wakeSource.indexOf("\n  function providerCanonicalConversationObserved()", acceptanceStart);
+  const guardStart = wakeSource.indexOf("  function activeActuationGuard()");
+  const guardEnd = wakeSource.indexOf("\n  async function insertMainWorld", guardStart);
+  const wakeSubmitStart = wakeSource.indexOf("  function captureSubmitAckBaseline(");
+  const wakeSubmitEnd = wakeSource.indexOf("  // ---- Delivery confirmation on SpeaksJSON sites ----", wakeSubmitStart);
+  assert.ok(evidenceStart >= 0 && evidenceEnd > evidenceStart);
+  assert.ok(acceptanceStart >= 0 && acceptanceEnd > acceptanceStart);
+  assert.ok(guardStart >= 0 && guardEnd > guardStart);
+  assert.ok(wakeSubmitStart >= 0 && wakeSubmitEnd > wakeSubmitStart);
+
+  const sessionStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => { storage.set(k, String(v)); },
+    removeItem: (k) => { storage.delete(k); },
+  };
+  const dateShim = { now: () => state.now };
+  state.crypto = webcrypto;
+
+  const api = new Function("ctx", "sessionStorage", "Date", `
+    const crypto = ctx.crypto;
+    const wait = async (ms = 0) => {
+      ctx.now += Math.max(1, ms || 1);
+      if (typeof ctx.onMenuPollWait === "function") await ctx.onMenuPollWait(ms, ctx);
+    };
+    const runtimeAlive = () => true;
+    const currentExperimentalSiteEpoch = () => 1;
+    const isExperimentalSiteEpochCurrent = () => true;
+    const isWakeSiteRequestCurrent = () => true;
+    const normText = (v) => String(v || "").replace(/\\s+/g, " ").trim();
+    const ADAPTER = {
+      name: "chatgpt",
+      capabilities: {
+        browserActuation: true,
+        sessionArchive: true,
+        sessionArchiveStatus: true,
+      },
+      policy: { submitAckTimeoutMs: 4000 },
+      elementVisible: () => true,
+      getConversationKey: () => ctx.currentConvKey,
+      getCanonicalConversationUrl: () => ctx.currentConvKey,
+      getAccountObservation: async () => ({
+        nativeIdentity: typeof ctx.getLiveAccount === "function" ? ctx.getLiveAccount(ctx) : ctx.liveAccountNativeIdentity,
+        email: null,
+      }),
+      getAccountNativeIdentity: async () => (typeof ctx.getLiveAccount === "function" ? ctx.getLiveAccount(ctx) : ctx.liveAccountNativeIdentity),
+      getStopButtonCandidates: () => [],
+      getInputEl: () => null,
+      inputHasContent: () => false,
+    };
+    const chatGptConversationId = () => {
+      const m = String(ADAPTER.getConversationKey() || "").match(/\\/c\\/([^/?#]+)/);
+      return m ? m[1] : null;
+    };
+    const stopButtons = () => [];
+    const assistantStreaming = () => false;
+    const assistantToolsInProgress = () => false;
+    const composerBusyReason = () => null;
+    const performWake = async () => ({ ok: false });
+    const chatGptCurrentConversationAnchor = () => null;
+    const headerButton = {
+      getAttribute: (k) => (k === "aria-label" ? "More" : null),
+      textContent: "More",
+      dispatchEvent: () => {},
+      click: () => { ctx.headerClicks += 1; },
+    };
+    const archiveMenuItem = {
+      innerText: "Archive",
+      textContent: "Archive",
+      click: () => { ctx.archiveClicks += 1; },
+    };
+    const document = {
+      hidden: false,
+      querySelectorAll: (sel) => {
+        if (String(sel).includes("aria-haspopup")) return [headerButton];
+        if (String(sel) === '[role="menuitem"]') {
+          ctx.pollCount += 1;
+          return ctx.headerClicks > 0 && ctx.pollCount >= ctx.menuReadyAfterPolls ? [archiveMenuItem] : [];
+        }
+        return [];
+      },
+    };
+    const PointerEvent = class {};
+    const MouseEvent = class {};
+    const fetch = async (url, opts) => {
+      if (opts?.method === "PATCH") {
+        ctx.patchCalls += 1;
+        return { ok: true, status: 200, json: async () => ({ is_archived: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const fetchChatGptConversation = async () => {
+      if (ctx.archiveClicks === 0 && ctx.patchCalls === 0) {
+        ctx.preflightReadbacks += 1;
+        if (typeof ctx.onPreflightRead === "function") await ctx.onPreflightRead(ctx);
+        return { ok: true, status: 200, body: { is_archived: false } };
+      }
+      ctx.postClickReadbacks += 1;
+      if (typeof ctx.onPostClickRead === "function") return await ctx.onPostClickRead(ctx);
+      return { ok: true, status: 200, body: { is_archived: true } };
+    };
+    const fetchChatGptConversationDetail = async () => ({ ok: false });
+    const fetchChatGptArchivedConversationList = async () => ({ ok: false });
+    const readChatGptAccessToken = async () => ctx.accessToken;
+    const isTurnInProgress = () => false;
+    const isComposerGenerating = () => false;
+    const acceptedDispatchAssignments = new Map();
+    const providerCanonicalConversationObserved = () => true;
+    const composerNorm = () => "";
+    const composerHasSameWake = () => false;
+    const isExtensionStaleComposer = () => false;
+    const normalizeHerdrMentionAlias = (v) => String(v || "").toLowerCase();
+    const currentHerdrRequiredApps = () => [];
+    const registerCurrentConversation = async () => {
+      if (ctx.liveAccountNativeIdentity === ctx.registeredAccountNativeIdentity) {
+        registeredBrowserSessionRef = ctx.registeredSessionRef;
+        registeredBrowserGeneration = ctx.registeredGeneration;
+        registeredConvKey = ctx.registeredConvKey;
+        registeredAccountNativeIdentity = ctx.registeredAccountNativeIdentity;
+        return { sessionRef: registeredBrowserSessionRef, generation: registeredBrowserGeneration };
+      }
+      return null;
+    };
+    const resetRegistrationOnAccountSwitch = (nextId) => {
+      if (registeredAccountNativeIdentity && nextId !== registeredAccountNativeIdentity) {
+        registeredBrowserSessionRef = null;
+        registeredBrowserGeneration = null;
+        registeredConvKey = null;
+        registeredAccountNativeIdentity = null;
+      }
+    };
+    const ensureRequiredComposerApps = async () => ({ ok: true, apps: [] });
+    const ensureTextAfterComposerAppSelection = async () => true;
+    const ensureCommitted = async () => true;
+    const clearComposer = async () => {};
+    const clearAutomationDraft = async () => "cleared";
+    const waitForComposerIdle = async () => true;
+    const latestTurnForRole = () => null;
+    const observeBrowserResultSettlement = async () => true;
+    const fetchChatGptConversationSnapshot = async () => ({ ok: false });
+    const providerMessageSnapshot = () => null;
+    const projectChatGptConversationTitle = async () => ({ status: "applied" });
+    const chatGptDisplayTitle = () => "";
+    let registeredBrowserSessionRef = ctx.registeredSessionRef;
+    let registeredBrowserGeneration = ctx.registeredGeneration;
+    let registeredConvKey = ctx.registeredConvKey;
+    let registeredAccountNativeIdentity = ctx.registeredAccountNativeIdentity;
+    ${wakeSource.slice(guardStart, guardEnd)}
+    ${wakeSource.slice(evidenceStart, evidenceEnd)}
+    ${wakeSource.slice(acceptanceStart, acceptanceEnd)}
+    ${wakeSource.slice(menuHelpersStart, menuHelpersEnd)}
+    ${wakeSource.slice(archiveStart, actuationCmdStart)}
+    ${wakeSource.slice(actuationCmdStart, commandEnd)}
+    return { performBrowserActuationCommand };
+  `)(state, sessionStorage, dateShim);
+
+  return { performBrowserActuationCommand: api.performBrowserActuationCommand, ctx: state };
+}
+
+test("user blocks archive click on pre-click account switch and keeps post-click switch uncertain | Given ChatGPT archive actuation waiting for the archive menu or post-click readback | When the account switches to B during the menu wait versus after the archive click | Then pre-click switch performs zero archive clicks or PATCH writes and post-click switch stays uncertain without clicking again", { timeout: 10000 }, async () => {
+  const sessionA = "br_" + "a".repeat(64);
+
+  // 1. Account switches during openChatGptArchiveMenu wait -> zero archive clicks, zero PATCH, resource_available: false.
+  const midMenu = archiveRevalidationHarness({
+    menuReadyAfterPolls: 3,
+    onMenuPollWait: (_ms, s) => {
+      s.liveAccountNativeIdentity = "acct-B";
+    },
+  });
+  const midMenuRes = await midMenu.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_session.archive",
+    expected_generation: 17,
+    expectedConvKey: "https://chatgpt.com/c/arch-conv",
+    params: { session_ref: sessionA, idempotency_key: "arch-mid-menu-1" },
+  });
+  assert.equal(midMenu.ctx.archiveClicks, 0, "must not click archive menu item after account switched during wait");
+  assert.equal(midMenu.ctx.patchCalls, 0, "must not PATCH archive after account switched during menu wait");
+  assert.equal(midMenuRes.command_accepted, false);
+  assert.equal(midMenuRes.resource_available, false);
+  assert.match(String(midMenuRes.result?.error || ""), /account_mismatch/);
+
+  // 2. Account switches before headerMore click (during preflight fetchChatGptConversation) -> zero menu or archive clicks.
+  const preMenu = archiveRevalidationHarness({
+    onPreflightRead: (s) => {
+      s.liveAccountNativeIdentity = "acct-B";
+    },
+  });
+  const preMenuRes = await preMenu.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_session.archive",
+    expected_generation: 17,
+    expectedConvKey: "https://chatgpt.com/c/arch-conv",
+    params: { session_ref: sessionA, idempotency_key: "arch-pre-menu-1" },
+  });
+  assert.equal(preMenu.ctx.headerClicks, 0, "must not open More menu after preflight detects account switch");
+  assert.equal(preMenu.ctx.archiveClicks, 0);
+  assert.equal(preMenu.ctx.patchCalls, 0);
+  assert.equal(preMenuRes.command_accepted, false);
+  assert.equal(preMenuRes.resource_available, false);
+
+  // 3. Account switches AFTER archive click (during post-click readback) -> stay uncertain, never accept B's is_archived, never click twice.
+  const postClick = archiveRevalidationHarness({
+    menuReadyAfterPolls: 1,
+    onPostClickRead: (s) => {
+      s.liveAccountNativeIdentity = "acct-B";
+      return { ok: true, status: 200, body: { is_archived: true } };
+    },
+  });
+  const postClickRes = await postClick.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_session.archive",
+    expected_generation: 17,
+    expectedConvKey: "https://chatgpt.com/c/arch-conv",
+    params: { session_ref: sessionA, idempotency_key: "arch-post-click-1" },
+  });
+  assert.equal(postClick.ctx.archiveClicks, 1, "archive was clicked once before switch");
+  assert.equal(postClickRes.command_accepted, true);
+  assert.equal(postClickRes.resource_available, true);
+  assert.equal(postClickRes.rejected, false);
+  assert.equal(postClickRes.lifecycle_observed, false, "must never accept post-click readback after account switched to B");
+  assert.match(String(postClickRes.result?.error || ""), /account_mismatch/);
+
+  // Re-entering with the same key under account A after resetting identity still never clicks twice.
+  postClick.ctx.liveAccountNativeIdentity = "acct-A";
+  const retryRes = await postClick.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_session.archive",
+    expected_generation: 17,
+    expectedConvKey: "https://chatgpt.com/c/arch-conv",
+    params: { session_ref: sessionA, idempotency_key: "arch-post-click-1" },
+  });
+  assert.equal(postClick.ctx.archiveClicks, 1, "must never click archive a second time for an already-clicked key");
+  assert.equal(retryRes.command_accepted, true);
+
+  // 4. Same-account archive succeeds normally.
+  const sameAcct = archiveRevalidationHarness({ menuReadyAfterPolls: 1 });
+  const sameRes = await sameAcct.performBrowserActuationCommand({
+    operation: "herdr_mcp.browser_session.archive",
+    expected_generation: 17,
+    expectedConvKey: "https://chatgpt.com/c/arch-conv",
+    params: { session_ref: sessionA, idempotency_key: "arch-same-1" },
+  });
+  assert.equal(sameAcct.ctx.archiveClicks, 1);
+  assert.equal(sameRes.command_accepted, true);
+  assert.equal(sameRes.resource_available, true);
+  assert.equal(sameRes.lifecycle_observed, true);
+});

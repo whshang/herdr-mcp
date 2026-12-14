@@ -3344,6 +3344,233 @@ function mainWorldActuationScopeError(msg, tabId) {
   }
   return null;
 }
+function buildMainWorldIdentityFence(msg, tabId) {
+  const expectedSessionRef = typeof msg?.expectedSessionRef === "string"
+    ? msg.expectedSessionRef.trim()
+    : "";
+  const expectedAccountRef = typeof msg?.expectedAccountRef === "string"
+    ? msg.expectedAccountRef.trim()
+    : "";
+  const expectedAccountNativeIdentity = typeof msg?.expectedAccountNativeIdentity === "string"
+      && msg.expectedAccountNativeIdentity.trim()
+    ? msg.expectedAccountNativeIdentity.trim()
+    : (typeof tabRegistrationStates !== "undefined"
+      ? (String(tabRegistrationStates.get(tabId)?.activeAccountNativeIdentity || "").trim() || null)
+      : null);
+  if (!expectedSessionRef && !expectedAccountRef && !expectedAccountNativeIdentity) {
+    return null;
+  }
+  const scope = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  const site = String(msg?.site || scope?.provider || "").trim().toLowerCase();
+  const expectedConvKey = typeof msg?.expectedConvKey === "string" && msg.expectedConvKey.trim()
+    ? msg.expectedConvKey.trim()
+    : (typeof msg?.convKey === "string" && msg.convKey.trim() ? msg.convKey.trim() : null);
+  const accountIsolatedSite = site === "chatgpt" || site === "claude" || site === "grok";
+  return {
+    site,
+    expectedConvKey,
+    expectedAccountNativeIdentity: expectedAccountNativeIdentity || null,
+    requireAccountIdentity: accountIsolatedSite,
+    timeoutMs: 1500,
+  };
+}
+
+// Must remain self-contained for chrome.scripting.executeScript({ world: "MAIN" }).
+// When `selector` is null, performs identity/route verification only (used after
+// chrome.debugger.attach); otherwise verifies immediately before clicking Send.
+async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
+  try {
+    if (identityFence && typeof identityFence === "object") {
+      const site = String(identityFence.site || "").toLowerCase();
+      const expectedConvKey = typeof identityFence.expectedConvKey === "string"
+        ? identityFence.expectedConvKey.trim()
+        : "";
+      const routeKey = () => {
+        try {
+          const u = new URL(location.href);
+          const path = u.pathname.replace(/\/+$/, "") || "/";
+          if (site === "chatgpt") {
+            if (path === "/") return u.origin;
+            const normal = path.match(/^\/c\/([^/]+)$/);
+            if (normal) return /^local-chatgpt(?::|%3a)/i.test(normal[1]) ? null : `${u.origin}/c/${normal[1]}`;
+            const projConv = path.match(/^\/g\/(g-p-[^/]+)\/c\/([^/]+)$/i);
+            const projHome = path.match(/^\/g\/(g-p-[^/]+)(?:\/project)?$/i);
+            if (projConv && /^local-chatgpt(?::|%3a)/i.test(projConv[2])) return null;
+            const seg = projConv?.[1] || projHome?.[1] || null;
+            if (!seg) return null;
+            const m = seg.match(/^(g-p-[0-9a-f]{32})(?:-[^/]*)?$/i);
+            const pKey = `${u.origin}/g/${m ? m[1] : seg}`;
+            return projConv ? `${pKey}/c/${projConv[2]}` : pKey;
+          }
+          if (site === "claude") {
+            const m = path.match(/^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            return m ? `https://claude.ai/chat/${m[1].toLowerCase()}` : null;
+          }
+          if (site === "grok") {
+            const d = path.match(/^\/(c|bot)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            if (d) return `${u.origin}/${d[1].toLowerCase()}/${d[2].toLowerCase()}`;
+            const p = path.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            const chats = u.searchParams.getAll("chat");
+            if (p && chats.length === 1 && /^[0-9a-f-]{36}$/i.test(chats[0])) {
+              return `${u.origin}/project/${p[1].toLowerCase()}?chat=${chats[0].toLowerCase()}`;
+            }
+            return null;
+          }
+          return path === "/" ? u.origin : `${u.origin}${path}`;
+        } catch (_) {
+          return null;
+        }
+      };
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+      if (identityFence.requireAccountIdentity) {
+        const expectedAcct = typeof identityFence.expectedAccountNativeIdentity === "string"
+          ? identityFence.expectedAccountNativeIdentity.trim()
+          : "";
+        if (!expectedAcct) return { ok: false, error: "account-identity-unavailable" };
+        const boundedMs = Number.isFinite(identityFence.timeoutMs) && identityFence.timeoutMs > 0
+          ? identityFence.timeoutMs
+          : 1500;
+        const readJson = async (url, headers = { accept: "application/json" }) => {
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+          let timer = null;
+          try {
+            const task = (async () => {
+              const resp = await fetch(url, {
+                method: "GET",
+                credentials: "include",
+                cache: "no-store",
+                headers,
+                ...(controller ? { signal: controller.signal } : {}),
+              });
+              if (!resp?.ok) return { ok: false, status: resp?.status || 0, body: null };
+              return { ok: true, status: resp.status || 200, body: await resp.json() };
+            })().catch(() => ({ ok: false, status: 0, body: null }));
+            if (!hasTimers) return await task;
+            return await Promise.race([
+              task,
+              new Promise((resolve) => {
+                timer = setTimeout(() => {
+                  try { controller?.abort(); } catch (_) {}
+                  resolve({ ok: false, status: 0, body: null });
+                }, boundedMs);
+              }),
+            ]);
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+        };
+        const sha256Hex = async (text) => {
+          if (!text || !globalThis.crypto?.subtle) return null;
+          const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+          return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        };
+
+        let liveAcct = null;
+        if (site === "chatgpt") {
+          const readFacts = (payload) => {
+            if (!payload || typeof payload !== "object") return null;
+            const s = (v) => (typeof v === "string" ? v.trim() : "");
+            const rawEmail = payload.email || payload.user?.email || payload.account?.email || payload.email_address || null;
+            const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+            return {
+              userId: s(payload.user?.id),
+              topLevelId: s(payload.id),
+              accountId: s(payload.account?.id),
+              email: /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(em) ? em : null,
+            };
+          };
+          const userIdOf = (facts) => (facts?.userId || (facts?.topLevelId && facts.topLevelId !== facts.accountId ? facts.topLevelId : "") || "");
+          const meRes = await readJson("/backend-api/me");
+          if (meRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
+          const sessionRes = await readJson("/api/auth/session");
+          if (sessionRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
+          const meFacts = meRes.ok ? readFacts(meRes.body) : null;
+          const sessionFacts = sessionRes.ok ? readFacts(sessionRes.body) : null;
+          const meUserId = userIdOf(meFacts);
+          const sessionUserId = userIdOf(sessionFacts);
+          const emailConflict = Boolean(meFacts?.email && sessionFacts?.email && meFacts.email !== sessionFacts.email);
+          if (emailConflict) return { ok: false, error: "account-identity-unavailable" };
+          if (meUserId && sessionUserId) {
+            if (meUserId === sessionUserId) {
+              liveAcct = meUserId;
+            } else {
+              const token = typeof sessionRes.body?.accessToken === "string" ? sessionRes.body.accessToken.trim() : "";
+              if (token && sessionFacts?.email && (!meFacts?.email || meFacts.email === sessionFacts.email)) {
+                const bearerRes = await readJson("/backend-api/me", { accept: "application/json", authorization: `Bearer ${token}` });
+                const bearerUserId = bearerRes.ok ? userIdOf(readFacts(bearerRes.body)) : "";
+                if (bearerUserId && bearerUserId === sessionUserId) liveAcct = sessionUserId;
+              }
+            }
+          } else if (meUserId || sessionUserId) {
+            const other = meUserId ? sessionFacts : meFacts;
+            if (!other) liveAcct = sessionUserId || meUserId;
+            else if (meFacts?.accountId && sessionFacts?.accountId && meFacts.accountId === sessionFacts.accountId) {
+              liveAcct = meUserId || sessionUserId;
+            }
+          }
+        } else if (site === "claude") {
+          const res = await readJson("/api/auth/current_account");
+          const rawEmail = res.ok ? (res.body?.account?.email_address || res.body?.email_address || null) : null;
+          const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+          if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+            const hex = await sha256Hex(em);
+            if (hex) liveAcct = `claude-account-sha256:${hex}`;
+          }
+          if (!liveAcct) {
+            try {
+              const hint = String(localStorage.getItem("__qk_hint_account_uuid") || "").trim().toLowerCase();
+              const confirmed = String(localStorage.getItem("rq-cache-confirmed-account") || "").trim().toLowerCase();
+              const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+              if (uuidRe.test(hint) && uuidRe.test(confirmed) && hint === confirmed) {
+                const hex = await sha256Hex(confirmed);
+                if (hex) liveAcct = `claude-account-sha256:${hex}`;
+              }
+            } catch (_) {}
+          }
+        } else if (site === "grok") {
+          const res = await readJson("/api/auth/session");
+          const rawUid = res.ok ? (res.body?.session?.userId || res.body?.userId || null) : null;
+          const uid = typeof rawUid === "string" ? rawUid.trim().toLowerCase() : "";
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uid)) {
+            const hex = await sha256Hex(uid);
+            if (hex) liveAcct = `grok-account-sha256:${hex}`;
+          }
+        }
+        if (!liveAcct) return { ok: false, error: "account-identity-unavailable" };
+        if (liveAcct !== expectedAcct) return { ok: false, error: "account-identity-mismatch" };
+      }
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+    }
+    if (selector === null || selector === undefined) return { ok: true };
+    const all = [...document.querySelectorAll(selector)];
+    const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
+    if (!el) return { ok: false, error: "no-input" };
+    const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (!text) return { ok: false, error: "empty-input" };
+    const form = el.closest("form");
+    if (!form || typeof form.requestSubmit !== "function") {
+      return { ok: false, error: "no-submit-form" };
+    }
+    const sendButton = form.querySelector(
+      'button[data-testid="send-button"], button[data-testid="composer-send-button"], #composer-submit-button',
+    );
+    if (!sendButton
+        || sendButton.disabled
+        || sendButton.getAttribute("aria-disabled") === "true"
+        || String(sendButton.getAttribute("type") || "").toLowerCase() !== "submit") {
+      return { ok: false, error: "no-submit-button" };
+    }
+    sendButton.click();
+    return { ok: true, submitted: true };
+  } catch (e) { return { ok: false, error: String(e) }; }
+}
 // ---- WebChat registration ownership and document generation (end) ----
 
 async function observeBrowserConversation({
@@ -11444,8 +11671,176 @@ async function performBrowserPageActionRequest(msg) {
 
 // MAIN-world rich-editor insertion shared by WebChat composer insert and
 // browser_page fill. Must stay self-contained (runs via executeScript).
-function h2wMainWorldInsertText(text, selector, append) {
+// Must stay self-contained for chrome.scripting.executeScript({ world: "MAIN" }).
+async function h2wMainWorldInsertText(text, selector, append) {
   try {
+    const identityFence = arguments.length >= 4 ? arguments[3] : null;
+    if (identityFence && typeof identityFence === "object") {
+      const site = String(identityFence.site || "").toLowerCase();
+      const expectedConvKey = typeof identityFence.expectedConvKey === "string"
+        ? identityFence.expectedConvKey.trim()
+        : "";
+      const routeKey = () => {
+        try {
+          const u = new URL(location.href);
+          const path = u.pathname.replace(/\/+$/, "") || "/";
+          if (site === "chatgpt") {
+            if (path === "/") return u.origin;
+            const normal = path.match(/^\/c\/([^/]+)$/);
+            if (normal) return /^local-chatgpt(?::|%3a)/i.test(normal[1]) ? null : `${u.origin}/c/${normal[1]}`;
+            const projConv = path.match(/^\/g\/(g-p-[^/]+)\/c\/([^/]+)$/i);
+            const projHome = path.match(/^\/g\/(g-p-[^/]+)(?:\/project)?$/i);
+            if (projConv && /^local-chatgpt(?::|%3a)/i.test(projConv[2])) return null;
+            const seg = projConv?.[1] || projHome?.[1] || null;
+            if (!seg) return null;
+            const m = seg.match(/^(g-p-[0-9a-f]{32})(?:-[^/]*)?$/i);
+            const pKey = `${u.origin}/g/${m ? m[1] : seg}`;
+            return projConv ? `${pKey}/c/${projConv[2]}` : pKey;
+          }
+          if (site === "claude") {
+            const m = path.match(/^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            return m ? `https://claude.ai/chat/${m[1].toLowerCase()}` : null;
+          }
+          if (site === "grok") {
+            const d = path.match(/^\/(c|bot)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            if (d) return `${u.origin}/${d[1].toLowerCase()}/${d[2].toLowerCase()}`;
+            const p = path.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            const chats = u.searchParams.getAll("chat");
+            if (p && chats.length === 1 && /^[0-9a-f-]{36}$/i.test(chats[0])) {
+              return `${u.origin}/project/${p[1].toLowerCase()}?chat=${chats[0].toLowerCase()}`;
+            }
+            return null;
+          }
+          return path === "/" ? u.origin : `${u.origin}${path}`;
+        } catch (_) {
+          return null;
+        }
+      };
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+      if (identityFence.requireAccountIdentity) {
+        const expectedAcct = typeof identityFence.expectedAccountNativeIdentity === "string"
+          ? identityFence.expectedAccountNativeIdentity.trim()
+          : "";
+        if (!expectedAcct) return { ok: false, error: "account-identity-unavailable" };
+        const boundedMs = Number.isFinite(identityFence.timeoutMs) && identityFence.timeoutMs > 0
+          ? identityFence.timeoutMs
+          : 1500;
+        const readJson = async (url, headers = { accept: "application/json" }) => {
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+          let timer = null;
+          try {
+            const task = (async () => {
+              const resp = await fetch(url, {
+                method: "GET",
+                credentials: "include",
+                cache: "no-store",
+                headers,
+                ...(controller ? { signal: controller.signal } : {}),
+              });
+              if (!resp?.ok) return { ok: false, status: resp?.status || 0, body: null };
+              return { ok: true, status: resp.status || 200, body: await resp.json() };
+            })().catch(() => ({ ok: false, status: 0, body: null }));
+            if (!hasTimers) return await task;
+            return await Promise.race([
+              task,
+              new Promise((resolve) => {
+                timer = setTimeout(() => {
+                  try { controller?.abort(); } catch (_) {}
+                  resolve({ ok: false, status: 0, body: null });
+                }, boundedMs);
+              }),
+            ]);
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+        };
+        const sha256Hex = async (text) => {
+          if (!text || !globalThis.crypto?.subtle) return null;
+          const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+          return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        };
+
+        let liveAcct = null;
+        if (site === "chatgpt") {
+          const readFacts = (payload) => {
+            if (!payload || typeof payload !== "object") return null;
+            const s = (v) => (typeof v === "string" ? v.trim() : "");
+            const rawEmail = payload.email || payload.user?.email || payload.account?.email || payload.email_address || null;
+            const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+            return {
+              userId: s(payload.user?.id),
+              topLevelId: s(payload.id),
+              accountId: s(payload.account?.id),
+              email: /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(em) ? em : null,
+            };
+          };
+          const userIdOf = (facts) => (facts?.userId || (facts?.topLevelId && facts.topLevelId !== facts.accountId ? facts.topLevelId : "") || "");
+          const meRes = await readJson("/backend-api/me");
+          if (meRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
+          const sessionRes = await readJson("/api/auth/session");
+          if (sessionRes.status === 429) return { ok: false, error: "account-identity-unavailable" };
+          const meFacts = meRes.ok ? readFacts(meRes.body) : null;
+          const sessionFacts = sessionRes.ok ? readFacts(sessionRes.body) : null;
+          const meUserId = userIdOf(meFacts);
+          const sessionUserId = userIdOf(sessionFacts);
+          const emailConflict = Boolean(meFacts?.email && sessionFacts?.email && meFacts.email !== sessionFacts.email);
+          if (emailConflict) return { ok: false, error: "account-identity-unavailable" };
+          if (meUserId && sessionUserId) {
+            if (meUserId === sessionUserId) {
+              liveAcct = meUserId;
+            } else {
+              const token = typeof sessionRes.body?.accessToken === "string" ? sessionRes.body.accessToken.trim() : "";
+              if (token && sessionFacts?.email && (!meFacts?.email || meFacts.email === sessionFacts.email)) {
+                const bearerRes = await readJson("/backend-api/me", { accept: "application/json", authorization: `Bearer ${token}` });
+                const bearerUserId = bearerRes.ok ? userIdOf(readFacts(bearerRes.body)) : "";
+                if (bearerUserId && bearerUserId === sessionUserId) liveAcct = sessionUserId;
+              }
+            }
+          } else if (meUserId || sessionUserId) {
+            const other = meUserId ? sessionFacts : meFacts;
+            if (!other) liveAcct = sessionUserId || meUserId;
+            else if (meFacts?.accountId && sessionFacts?.accountId && meFacts.accountId === sessionFacts.accountId) {
+              liveAcct = meUserId || sessionUserId;
+            }
+          }
+        } else if (site === "claude") {
+          const res = await readJson("/api/auth/current_account");
+          const rawEmail = res.ok ? (res.body?.account?.email_address || res.body?.email_address || null) : null;
+          const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+          if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+            const hex = await sha256Hex(em);
+            if (hex) liveAcct = `claude-account-sha256:${hex}`;
+          }
+          if (!liveAcct) {
+            try {
+              const hint = String(localStorage.getItem("__qk_hint_account_uuid") || "").trim().toLowerCase();
+              const confirmed = String(localStorage.getItem("rq-cache-confirmed-account") || "").trim().toLowerCase();
+              const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+              if (uuidRe.test(hint) && uuidRe.test(confirmed) && hint === confirmed) {
+                const hex = await sha256Hex(confirmed);
+                if (hex) liveAcct = `claude-account-sha256:${hex}`;
+              }
+            } catch (_) {}
+          }
+        } else if (site === "grok") {
+          const res = await readJson("/api/auth/session");
+          const rawUid = res.ok ? (res.body?.session?.userId || res.body?.userId || null) : null;
+          const uid = typeof rawUid === "string" ? rawUid.trim().toLowerCase() : "";
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uid)) {
+            const hex = await sha256Hex(uid);
+            if (hex) liveAcct = `grok-account-sha256:${hex}`;
+          }
+        }
+        if (!liveAcct) return { ok: false, error: "account-identity-unavailable" };
+        if (liveAcct !== expectedAcct) return { ok: false, error: "account-identity-mismatch" };
+      }
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+    }
     const all = [...document.querySelectorAll(selector)];
     const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
     if (!el) return { ok: false, error: "no-input" };
@@ -13102,6 +13497,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       ? mainWorldActuationScopeError(msg, tabId)
       : null;
     if (scopeError) { sendResponse({ ok: false, error: scopeError }); return; }
+    const identityFence = typeof buildMainWorldIdentityFence === "function"
+      ? buildMainWorldIdentityFence(msg, tabId)
+      : null;
+    const recheckScope = async (verifyLive = false) => {
+      const currentScopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, tabId)
+        : null;
+      if (currentScopeError) return { ok: false, error: currentScopeError };
+      if (verifyLive
+          && identityFence
+          && typeof chrome?.scripting?.executeScript === "function"
+          && typeof h2wMainWorldVerifyOrSubmit === "function") {
+        const verifyRes = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: h2wMainWorldVerifyOrSubmit,
+          args: [null, identityFence],
+        });
+        const verifyOut = verifyRes?.[0]?.result;
+        if (!verifyOut?.ok) {
+          return { ok: false, error: verifyOut?.error || "account-identity-mismatch" };
+        }
+        const postScopeError = typeof mainWorldActuationScopeError === "function"
+          ? mainWorldActuationScopeError(msg, tabId)
+          : null;
+        if (postScopeError) return { ok: false, error: postScopeError };
+      }
+      return { ok: true };
+    };
     const target = { tabId };
     const send = (method, params) => chrome.debugger.sendCommand(target, method, params);
     const typeChar = async (ch) => {
@@ -13119,17 +13543,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         await chrome.debugger.attach(target, "1.3");
         attached = true;
+        const attachCheck = await recheckScope(true);
+        if (!attachCheck.ok) return attachCheck;
         if (msg.mode === "clear") {
+          const selectAllCheck = await recheckScope(false);
+          if (!selectAllCheck.ok) return selectAllCheck;
           // Remove only the automation-typed search text: select all, delete.
           const selectAll = { key: "a", code: "KeyA", modifiers: 4 };
           await send("Input.dispatchKeyEvent", { type: "keyDown", commands: ["selectAll"], ...selectAll });
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...selectAll });
+          const delCheck = await recheckScope(false);
+          if (!delCheck.ok) return delCheck;
           const del = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 };
           await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...del });
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...del });
           return { ok: true };
         }
         for (const ch of `@${keyword}`) {
+          const keyCheck = await recheckScope(false);
+          if (!keyCheck.ok) return keyCheck;
           await typeChar(ch);
           await sleep(40);
         }
@@ -13154,7 +13586,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (scopeError) { sendResponse({ ok: false, error: scopeError }); return; }
     Promise.resolve()
       .then(() => chrome.windows.update(windowId, { focused: true }))
-      .then(() => chrome.tabs.update(tabId, { active: true }))
+      .then(() => {
+        const postFocusScopeError = typeof mainWorldActuationScopeError === "function"
+          ? mainWorldActuationScopeError(msg, tabId)
+          : null;
+        if (postFocusScopeError) throw new Error(postFocusScopeError);
+        return chrome.tabs.update(tabId, { active: true });
+      })
       .then(() => sendResponse({ ok: true }))
       .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }));
     return true;
@@ -13194,18 +13632,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: scopeError });
         return;
       }
+      const identityFence = typeof buildMainWorldIdentityFence === "function"
+        ? buildMainWorldIdentityFence(msg, sender.tab.id)
+        : null;
       const res = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id },
         world: "MAIN",
         func: h2wMainWorldInsertText,
-        args: [msg.text, msg.selector, Boolean(msg.append)],
+        args: [msg.text, msg.selector, Boolean(msg.append), identityFence],
       });
       if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
       const r = res && res[0] && res[0].result;
-      sendResponse(r || { ok: false, error: "no-result" });
+      if (!r || r.ok !== true) {
+        sendResponse(r || { ok: false, error: "no-result" });
+        return;
+      }
+      const postScopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, sender.tab.id)
+        : null;
+      if (postScopeError) {
+        sendResponse({ ok: false, error: postScopeError });
+        return;
+      }
+      sendResponse(r);
     })().catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
@@ -13236,41 +13688,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: scopeError });
         return;
       }
+      const identityFence = typeof buildMainWorldIdentityFence === "function"
+        ? buildMainWorldIdentityFence(msg, sender.tab.id)
+        : null;
       const res = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id },
         world: "MAIN",
-        func: (selector) => {
-          try {
-            const all = [...document.querySelectorAll(selector)];
-            const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
-            if (!el) return { ok: false, error: "no-input" };
-            const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-            if (!text) return { ok: false, error: "empty-input" };
-            const form = el.closest("form");
-            if (!form || typeof form.requestSubmit !== "function") {
-              return { ok: false, error: "no-submit-form" };
-            }
-            const sendButton = form.querySelector(
-              'button[data-testid="send-button"], button[data-testid="composer-send-button"], #composer-submit-button',
-            );
-            if (!sendButton
-                || sendButton.disabled
-                || sendButton.getAttribute("aria-disabled") === "true"
-                || String(sendButton.getAttribute("type") || "").toLowerCase() !== "submit") {
-              return { ok: false, error: "no-submit-button" };
-            }
-            sendButton.click();
-            return { ok: true, submitted: true };
-          } catch (e) { return { ok: false, error: String(e) }; }
-        },
-        args: [msg.selector],
+        func: h2wMainWorldVerifyOrSubmit,
+        args: [msg.selector, identityFence],
       });
       if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
       const r = res && res[0] && res[0].result;
-      sendResponse(r || { ok: false, error: "no-result" });
+      if (!r || r.ok !== true) {
+        sendResponse(r || { ok: false, error: "no-result" });
+        return;
+      }
+      const postScopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, sender.tab.id)
+        : null;
+      if (postScopeError) {
+        sendResponse({ ok: false, error: postScopeError });
+        return;
+      }
+      sendResponse(r);
     })().catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }

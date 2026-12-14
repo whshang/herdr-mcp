@@ -572,11 +572,31 @@ function normalizeHerdrMentionAlias(value) {
   }
   function activeActuationScopePayload(guard) {
     if (!guard) return {};
+    const expectedAccountNativeIdentity = typeof guard.getExpectedAccountNativeIdentity === "function"
+      ? guard.getExpectedAccountNativeIdentity()
+      : (typeof guard.expectedAccountNativeIdentity === "string" ? guard.expectedAccountNativeIdentity : "");
     return {
       ...(guard.expectedSessionRef ? { expectedSessionRef: guard.expectedSessionRef } : {}),
       ...(guard.expectedAccountRef ? { expectedAccountRef: guard.expectedAccountRef } : {}),
       ...(guard.expectedGeneration ? { expectedGeneration: guard.expectedGeneration } : {}),
+      ...(guard.expectedConvKey ? { expectedConvKey: guard.expectedConvKey } : {}),
+      ...(expectedAccountNativeIdentity ? { expectedAccountNativeIdentity } : {}),
     };
+  }
+  function noteMainWorldIdentityFailure(guard, errorCode) {
+    if (!guard || typeof guard.noteFailure !== "function") return;
+    if (errorCode === "account-identity-unavailable") {
+      guard.noteFailure({ kind: "unavailable", reason: "browser_dispatch_account_unavailable" });
+    } else if (errorCode === "account-identity-mismatch"
+        || errorCode === "session-identity-mismatch"
+        || errorCode === "stale-capability-generation") {
+      guard.noteFailure({
+        kind: "mismatch",
+        reason: errorCode === "stale-capability-generation"
+          ? "browser_dispatch_generation_mismatch"
+          : "browser_dispatch_account_mismatch",
+      });
+    }
   }
   async function insertMainWorld(text, selector, append = false) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
@@ -586,7 +606,7 @@ function normalizeHerdrMentionAlias(value) {
     if (!guardCheck.ok) {
       return { ok: false, error: guardCheck.reason || "account-identity-mismatch" };
     }
-    return await new Promise((resolve) => {
+    const resp = await new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage({
           type: "h2w_insert_main",
@@ -602,6 +622,8 @@ function normalizeHerdrMentionAlias(value) {
         });
       } catch (e) { resolve({ ok: false, error: String(e) }); }
     });
+    if (resp?.ok !== true) noteMainWorldIdentityFailure(guardCheck.guard, resp?.error);
+    return resp;
   }
   async function submitMainWorld(selector) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
@@ -611,7 +633,7 @@ function normalizeHerdrMentionAlias(value) {
     if (!guardCheck.ok) {
       return { ok: false, error: guardCheck.reason || "account-identity-mismatch" };
     }
-    return await new Promise((resolve) => {
+    const resp = await new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage({
           type: "h2w_submit_main",
@@ -625,6 +647,8 @@ function normalizeHerdrMentionAlias(value) {
         });
       } catch (e) { resolve({ ok: false, error: String(e) }); }
     });
+    if (resp?.ok !== true) noteMainWorldIdentityFailure(guardCheck.guard, resp?.error);
+    return resp;
   }
   function mainWorldCommitted(text) {
     const el = ADAPTER.getInputEl();
@@ -1128,15 +1152,24 @@ function normalizeHerdrMentionAlias(value) {
       return text === `@${app}` || text === app;
     };
     if (ours()) {
+      const expectedNative = guard
+        ? (typeof guard.getExpectedAccountNativeIdentity === "function"
+          ? guard.getExpectedAccountNativeIdentity()
+          : (guard.expectedAccountNativeIdentity || null))
+        : null;
       await new Promise((resolve) => {
         try {
           chrome.runtime.sendMessage({
             type: 'h2w_type_trusted_mention',
+            site: ADAPTER.name,
+            convKey: typeof ADAPTER.getConversationKey === "function" ? ADAPTER.getConversationKey() : null,
             keyword: app,
             mode: 'clear',
             ...(guard?.expectedSessionRef ? { expectedSessionRef: guard.expectedSessionRef } : {}),
             ...(guard?.expectedAccountRef ? { expectedAccountRef: guard.expectedAccountRef } : {}),
             ...(guard?.expectedGeneration ? { expectedGeneration: guard.expectedGeneration } : {}),
+            ...(guard?.expectedConvKey ? { expectedConvKey: guard.expectedConvKey } : {}),
+            ...(expectedNative ? { expectedAccountNativeIdentity: expectedNative } : {}),
           }, () => {
             void chrome.runtime.lastError;
             resolve();
@@ -1206,10 +1239,19 @@ function normalizeHerdrMentionAlias(value) {
       }
       return typeof guard.verify === "function" ? guard.verify() : { ok: true };
     };
+    const expectedNative = guard
+      ? (typeof guard.getExpectedAccountNativeIdentity === "function"
+        ? guard.getExpectedAccountNativeIdentity()
+        : (guard.expectedAccountNativeIdentity || null))
+      : null;
     const scopePayload = guard ? {
+      site: ADAPTER.name,
+      convKey: typeof ADAPTER.getConversationKey === 'function' ? ADAPTER.getConversationKey() : null,
       ...(guard.expectedSessionRef ? { expectedSessionRef: guard.expectedSessionRef } : {}),
       ...(guard.expectedAccountRef ? { expectedAccountRef: guard.expectedAccountRef } : {}),
       ...(guard.expectedGeneration ? { expectedGeneration: guard.expectedGeneration } : {}),
+      ...(guard.expectedConvKey ? { expectedConvKey: guard.expectedConvKey } : {}),
+      ...(expectedNative ? { expectedAccountNativeIdentity: expectedNative } : {}),
     } : {};
     for (const app of requested) {
       const preAppCheck = await verifyAppGuard();
@@ -1269,6 +1311,12 @@ function normalizeHerdrMentionAlias(value) {
       const afterTrustedCheck = await verifyAppGuard();
       if (!afterTrustedCheck.ok) {
         return { ok: false, error: afterTrustedCheck.reason || 'browser_dispatch_account_mismatch' };
+      }
+      if (!trusted?.ok && trusted?.error && typeof noteMainWorldIdentityFailure === "function" && guard) {
+        noteMainWorldIdentityFailure(guard, trusted.error);
+        if (guard.identityInvalidated) {
+          return { ok: false, error: guard.failureReason || 'browser_dispatch_account_mismatch' };
+        }
       }
       if (trusted.ok) {
         searchInserted = true;
@@ -1734,18 +1782,126 @@ function normalizeHerdrMentionAlias(value) {
   let permScheduler = null;
   let permDeadline = 0;
   let lastPermClickAt = 0;
+  let permVerifyInFlight = false;
+  let permVerifyPending = false;
   function permissionTryClick() {
     if ((typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive())
         || !runtimeAlive()
-        || Date.now() > permDeadline) {
+        || Date.now() > permDeadline
+        || !permClicker) {
       permissionStop();
       return;
     }
-    const r = permClicker.tryClick(document);
-    if (r.handled) {
-      lastPermClickAt = Date.now();
-      console.log(`[h2w] auto-clicked permission action "${(r.button.innerText || r.button.textContent || "?").trim()}"`);
+    // Fast-exit with zero identity read when no unclicked Allow button exists.
+    if (typeof PERM?.findAllowAction === "function") {
+      const candidate = PERM.findAllowAction(document);
+      if (!candidate || permClicker.isClicked(candidate.button)) return;
     }
+    if (permVerifyInFlight) {
+      permVerifyPending = true;
+      return;
+    }
+    permVerifyInFlight = true;
+    void (async () => {
+      try {
+        const guard = typeof activeActuationGuard === "function" ? activeActuationGuard() : null;
+        const expectedConvKey = typeof ADAPTER?.getConversationKey === "function"
+          ? ADAPTER.getConversationKey()
+          : null;
+        const expectedSession = typeof registeredBrowserSessionRef !== "undefined"
+          ? registeredBrowserSessionRef
+          : null;
+        const expectedGen = typeof registeredBrowserGeneration !== "undefined"
+          ? registeredBrowserGeneration
+          : null;
+        const expectedAccount = typeof registeredAccountNativeIdentity !== "undefined"
+          ? registeredAccountNativeIdentity
+          : null;
+
+        if (guard) {
+          const check = typeof verifyActiveActuationGuard === "function"
+            ? await verifyActiveActuationGuard()
+            : { ok: true };
+          if (!check?.ok) return;
+          if ((typeof activeActuationGuard === "function" ? activeActuationGuard() : null) !== guard) return;
+          if (guard.identityInvalidated) return;
+        } else if (typeof ADAPTER?.getAccountObservation === "function"
+            || typeof ADAPTER?.getAccountNativeIdentity === "function") {
+          if (typeof registeredAccountNativeIdentity !== "undefined" && !expectedAccount) return;
+          let timer = null;
+          const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+          let liveIdentity = null;
+          try {
+            const readTask = (async () => {
+              if (typeof ADAPTER.getAccountObservation === "function") {
+                const observed = await ADAPTER.getAccountObservation(1500);
+                return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
+                  ? observed.nativeIdentity.trim()
+                  : null;
+              }
+              const value = await ADAPTER.getAccountNativeIdentity(1500);
+              return typeof value === "string" && value.trim() ? value.trim() : null;
+            })().catch(() => null);
+            liveIdentity = hasTimers
+              ? await Promise.race([
+                  readTask,
+                  new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); }),
+                ])
+              : await readTask;
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+          if (!liveIdentity) {
+            if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+            return;
+          }
+          if (expectedAccount && liveIdentity !== expectedAccount) {
+            if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
+            return;
+          }
+          if (typeof registeredAccountNativeIdentity !== "undefined") {
+            if (!registeredAccountNativeIdentity || registeredAccountNativeIdentity !== liveIdentity) {
+              if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
+              return;
+            }
+          }
+        }
+
+        if ((typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive())
+            || !runtimeAlive()
+            || Date.now() > permDeadline
+            || !permClicker) {
+          return;
+        }
+        const currentGuard = typeof activeActuationGuard === "function" ? activeActuationGuard() : null;
+        if (currentGuard?.identityInvalidated) return;
+        if (expectedConvKey && typeof ADAPTER?.getConversationKey === "function"
+            && ADAPTER.getConversationKey() !== expectedConvKey) {
+          return;
+        }
+        if (expectedSession && typeof registeredBrowserSessionRef !== "undefined"
+            && registeredBrowserSessionRef !== expectedSession) {
+          return;
+        }
+        if (expectedGen != null && typeof registeredBrowserGeneration !== "undefined"
+            && registeredBrowserGeneration !== expectedGen) {
+          return;
+        }
+
+        const r = permClicker.tryClick(document);
+        if (r.handled) {
+          lastPermClickAt = Date.now();
+          currentGuard?.noteAttempted?.();
+          console.log(`[h2w] auto-clicked permission action "${(r.button.innerText || r.button.textContent || "?").trim()}"`);
+        }
+      } finally {
+        permVerifyInFlight = false;
+        if (permVerifyPending) {
+          permVerifyPending = false;
+          permissionTryClick();
+        }
+      }
+    })();
   }
   function permissionStop() {
     if (permObs) { try { permObs.disconnect(); } catch (e) {} permObs = null; }
@@ -2819,7 +2975,16 @@ function normalizeHerdrMentionAlias(value) {
     if (button.getAttribute("aria-expanded") !== "true") button.click();
   }
 
-  async function openChatGptArchiveMenu() {
+  async function openChatGptArchiveMenu(verifyIdentity = null) {
+    const stillAllowed = async () => {
+      if (typeof verifyIdentity === "function") {
+        return Boolean((await verifyIdentity())?.ok);
+      }
+      if (typeof verifyActiveActuationGuard === "function") {
+        return Boolean((await verifyActiveActuationGuard())?.ok);
+      }
+      return true;
+    };
     const moreLabels = /^(更多|More|その他)$/i;
     const buttons = [...document.querySelectorAll('button[aria-haspopup="menu"], button[aria-label]')];
     const headerMore = buttons.find((button) => (
@@ -2827,12 +2992,14 @@ function normalizeHerdrMentionAlias(value) {
       && moreLabels.test(normText(button.getAttribute("aria-label") || button.textContent || ""))
     ));
     if (headerMore) {
+      if (!(await stillAllowed())) return null;
       pressMenuTrigger(headerMore);
       const deadline = Date.now() + 1500;
       do {
         const item = visibleChatGptArchiveMenuItem();
         if (item) return item;
         await wait(50);
+        if (!(await stillAllowed())) return null;
       } while (Date.now() < deadline);
     }
 
@@ -2844,12 +3011,14 @@ function normalizeHerdrMentionAlias(value) {
         && /(?:对话选项|conversation options|chat options|チャット.*オプション)/i.test(label);
     });
     if (!options) return null;
+    if (!(await stillAllowed())) return null;
     pressMenuTrigger(options);
     const deadline = Date.now() + 1500;
     do {
       const item = visibleChatGptArchiveMenuItem();
       if (item) return item;
       await wait(50);
+      if (!(await stillAllowed())) return null;
     } while (Date.now() < deadline);
     return null;
   }
@@ -2898,6 +3067,10 @@ function normalizeHerdrMentionAlias(value) {
   function enqueuePendingSelfArchive(params, sessionRef, generation, conversationId) {
     const idempotencyKey = typeof params.idempotency_key === "string" ? params.idempotency_key : "";
     if (!idempotencyKey) return false;
+    const accountNativeIdentity = typeof registeredAccountNativeIdentity === "string"
+        && registeredAccountNativeIdentity
+      ? registeredAccountNativeIdentity
+      : null;
     const list = readPendingSelfArchives();
     const existing = list.find((item) => item.idempotencyKey === idempotencyKey);
     if (existing) {
@@ -2906,9 +3079,17 @@ function normalizeHerdrMentionAlias(value) {
       existing.sessionRef = sessionRef;
       existing.generation = generation;
       existing.conversationId = conversationId;
+      if (accountNativeIdentity) existing.accountNativeIdentity = accountNativeIdentity;
       return writePendingSelfArchives(list);
     }
-    list.push({ idempotencyKey, sessionRef, generation, conversationId, requestedAt: Date.now() });
+    list.push({
+      idempotencyKey,
+      sessionRef,
+      generation,
+      conversationId,
+      ...(accountNativeIdentity ? { accountNativeIdentity } : {}),
+      requestedAt: Date.now(),
+    });
     return writePendingSelfArchives(list);
   }
 
@@ -2968,17 +3149,123 @@ function normalizeHerdrMentionAlias(value) {
     }, PENDING_SELF_ARCHIVE_POLL_MS);
   }
 
-  async function actuateChatGptArchive(conversationId, identity, { durableAuthority = false } = {}) {
+  async function verifyArchiveActuationIdentity(guard = null, expected = null, reasonPrefix = "browser_archive") {
+    const resolvedGuard = guard
+      || (typeof activeActuationGuard === "function" ? activeActuationGuard() : null);
+    if (resolvedGuard) {
+      if (resolvedGuard.identityInvalidated) {
+        return {
+          ok: false,
+          reason: resolvedGuard.failureReason || `${reasonPrefix}_account_mismatch`,
+        };
+      }
+      if (typeof resolvedGuard.verify === "function") {
+        const check = await resolvedGuard.verify();
+        if (!check?.ok) {
+          return {
+            ok: false,
+            reason: check?.reason || `${reasonPrefix}_account_mismatch`,
+          };
+        }
+      }
+    }
+    const expectedSession = typeof expected?.sessionRef === "string" ? expected.sessionRef : "";
+    if (expectedSession && typeof registeredBrowserSessionRef !== "undefined"
+        && registeredBrowserSessionRef !== expectedSession) {
+      return { ok: false, reason: `${reasonPrefix}_account_mismatch` };
+    }
+    const expectedGen = expected?.generation;
+    if (Number.isSafeInteger(expectedGen) && typeof registeredBrowserGeneration !== "undefined"
+        && registeredBrowserGeneration !== expectedGen) {
+      return { ok: false, reason: `${reasonPrefix}_generation_mismatch` };
+    }
+    const expectedConvId = typeof expected?.conversationId === "string" ? expected.conversationId : "";
+    if (expectedConvId && chatGptConversationId() !== expectedConvId) {
+      return { ok: false, reason: `${reasonPrefix}_identity_mismatch` };
+    }
+    if (!resolvedGuard && (typeof ADAPTER?.getAccountObservation === "function"
+        || typeof ADAPTER?.getAccountNativeIdentity === "function")) {
+      const trackedAcct = typeof registeredAccountNativeIdentity !== "undefined"
+        ? registeredAccountNativeIdentity
+        : null;
+      const expectedAcct = (typeof expected?.accountNativeIdentity === "string"
+          && expected.accountNativeIdentity)
+        ? expected.accountNativeIdentity
+        : trackedAcct;
+      if (!expectedAcct) {
+        return { ok: false, reason: `${reasonPrefix}_account_unavailable` };
+      }
+      const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+      let timer = null;
+      let liveIdentity = null;
+      try {
+        const readTask = (async () => {
+          if (typeof ADAPTER.getAccountObservation === "function") {
+            const observed = await ADAPTER.getAccountObservation(1500);
+            return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
+              ? observed.nativeIdentity.trim()
+              : null;
+          }
+          const value = await ADAPTER.getAccountNativeIdentity(1500);
+          return typeof value === "string" && value.trim() ? value.trim() : null;
+        })().catch(() => null);
+        liveIdentity = hasTimers
+          ? await Promise.race([
+              readTask,
+              new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); }),
+            ])
+          : await readTask;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+      if (!liveIdentity) {
+        if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+        return { ok: false, reason: `${reasonPrefix}_account_unavailable` };
+      }
+      if (liveIdentity !== expectedAcct) {
+        if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
+        return { ok: false, reason: `${reasonPrefix}_account_mismatch` };
+      }
+      if (expectedSession && typeof registeredBrowserSessionRef !== "undefined"
+          && registeredBrowserSessionRef !== expectedSession) {
+        return { ok: false, reason: `${reasonPrefix}_account_mismatch` };
+      }
+      if (Number.isSafeInteger(expectedGen) && typeof registeredBrowserGeneration !== "undefined"
+          && registeredBrowserGeneration !== expectedGen) {
+        return { ok: false, reason: `${reasonPrefix}_generation_mismatch` };
+      }
+      if (expectedConvId && chatGptConversationId() !== expectedConvId) {
+        return { ok: false, reason: `${reasonPrefix}_identity_mismatch` };
+      }
+    }
+    return { ok: true };
+  }
+
+  async function actuateChatGptArchive(conversationId, identity, { durableAuthority = false, actuationGuard = null } = {}) {
     const idempotencyKey = typeof identity?.idempotencyKey === "string" ? identity.idempotencyKey : "";
     if (!durableAuthority && pendingSelfArchiveAlreadyClicked(idempotencyKey)) {
       // This exact key already dispatched an archive click whose readback was
       // inconclusive. Never click a second time; stay honest about uncertainty.
       return { outcome: "uncertain", delivered: true };
     }
+    const expectedIdentity = {
+      sessionRef: identity?.sessionRef,
+      generation: identity?.generation,
+      conversationId,
+      accountNativeIdentity: identity?.accountNativeIdentity,
+    };
+    const preReadCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+    if (!preReadCheck.ok) {
+      return { outcome: "unavailable", delivered: false, reason: preReadCheck.reason };
+    }
     const existing = await fetchChatGptConversation({
       conversationId,
       timeoutMs: 2500,
     }).catch(() => ({ ok: false }));
+    const postPreflightCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+    if (!postPreflightCheck.ok) {
+      return { outcome: "unavailable", delivered: false, reason: postPreflightCheck.reason };
+    }
     if (existing?.ok && existing?.body?.is_archived === true) {
       return { outcome: "applied", delivered: false, alreadyArchived: true };
     }
@@ -2991,11 +3278,26 @@ function normalizeHerdrMentionAlias(value) {
     // Some conversations (live: uncertain-create workers J1/K1/A1) never expose
     // the header options menu. Fall back to ChatGPT's own conversation PATCH
     // (the same endpoint title projection uses), under the same one-shot claim.
-    const archive = await openChatGptArchiveMenu();
+    const archive = await openChatGptArchiveMenu(
+      () => verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive"),
+    );
+    const postMenuCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+    if (!postMenuCheck.ok) {
+      return { outcome: "unavailable", delivered: false, reason: postMenuCheck.reason };
+    }
     const viaApi = !archive;
-    if (viaApi && (typeof readChatGptAccessToken !== "function"
-        || !(await readChatGptAccessToken(4000).catch(() => null)))) {
-      return { outcome: "rejected", delivered: false };
+    let apiToken = null;
+    if (viaApi) {
+      apiToken = typeof readChatGptAccessToken === "function"
+        ? String(await readChatGptAccessToken(4000).catch(() => null) || "")
+        : "";
+      const postTokenCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+      if (!postTokenCheck.ok) {
+        return { outcome: "unavailable", delivered: false, reason: postTokenCheck.reason };
+      }
+      if (!apiToken) {
+        return { outcome: "rejected", delivered: false };
+      }
     }
     // Converge the one-shot rule here, before the real click: persist and verify
     // the delivery claim first, so a reload or same-key re-entry inside the
@@ -3013,8 +3315,8 @@ function normalizeHerdrMentionAlias(value) {
     }
     try {
       if (viaApi) {
-        const token = String(await readChatGptAccessToken(4000) || "");
-        if (!token || token.length > 4096) return { outcome: "uncertain", delivered: true };
+        if (!apiToken || apiToken.length > 4096) return { outcome: "uncertain", delivered: true };
+        actuationGuard?.noteAttempted?.();
         let response = null;
         try {
           response = await fetch(`/backend-api/conversation/${encodeURIComponent(conversationId)}`, {
@@ -3022,7 +3324,7 @@ function normalizeHerdrMentionAlias(value) {
             credentials: "include",
             cache: "no-store",
             redirect: "error",
-            headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${token}` },
+            headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${apiToken}` },
             body: JSON.stringify({ is_archived: true }),
           });
         } catch (_) {
@@ -3030,6 +3332,10 @@ function normalizeHerdrMentionAlias(value) {
           // failed; the one-shot claim is already persisted, so stay uncertain
           // and never re-mutate.
           return { outcome: "uncertain", delivered: true };
+        }
+        const postPatchCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+        if (!postPatchCheck.ok) {
+          return { outcome: "uncertain", delivered: true, reason: postPatchCheck.reason };
         }
         if (response?.ok !== true) {
           const status = Number(response?.status || 0);
@@ -3044,6 +3350,7 @@ function normalizeHerdrMentionAlias(value) {
           return { outcome: "rejected", delivered: true, rejectedStatus: status };
         }
       } else {
+        actuationGuard?.noteAttempted?.();
         archive.click();
       }
     } catch (_) {
@@ -3052,8 +3359,16 @@ function normalizeHerdrMentionAlias(value) {
     const deadline = Date.now() + 6000;
     do {
       const archived = await fetchChatGptConversation({ conversationId, timeoutMs: 2500 }).catch(() => ({ ok: false }));
+      const postReadbackCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+      if (!postReadbackCheck.ok) {
+        return { outcome: "uncertain", delivered: true, reason: postReadbackCheck.reason };
+      }
       if (archived?.ok && archived.body?.is_archived === true) return { outcome: "applied", delivered: true };
       await wait(200);
+      const postWaitCheck = await verifyArchiveActuationIdentity(actuationGuard, expectedIdentity, "browser_archive");
+      if (!postWaitCheck.ok) {
+        return { outcome: "uncertain", delivered: true, reason: postWaitCheck.reason };
+      }
     } while (Date.now() < deadline);
     return { outcome: "uncertain", delivered: true };
   }
@@ -3074,9 +3389,13 @@ function normalizeHerdrMentionAlias(value) {
         return;
       }
       for (const record of pending) {
+        const accountMatches = !record.accountNativeIdentity
+          || typeof registeredAccountNativeIdentity === "undefined"
+          || record.accountNativeIdentity === registeredAccountNativeIdentity;
         const stillCurrent = record.sessionRef === registeredBrowserSessionRef
           && record.generation === registeredBrowserGeneration
-          && record.conversationId === chatGptConversationId();
+          && record.conversationId === chatGptConversationId()
+          && accountMatches;
         if (!stillCurrent || Date.now() - record.requestedAt > PENDING_SELF_ARCHIVE_MAX_WAIT_MS) {
           // Fail closed: never actuate an archive for a superseded identity.
           removePendingSelfArchive(record.idempotencyKey);
@@ -3105,7 +3424,7 @@ function normalizeHerdrMentionAlias(value) {
     }
   }
 
-  async function performChatGptSessionArchive(command, evidence) {
+  async function performChatGptSessionArchive(command, evidence, actuationGuard = null) {
     // Capability gate, not a provider-name gate: the adapter that declares
     // `sessionArchive` owns the implementation below.
     if (!adapterSupports("sessionArchive")) {
@@ -3119,6 +3438,14 @@ function normalizeHerdrMentionAlias(value) {
     }
     if (evidence.observed_generation !== registeredBrowserGeneration) {
       return browserUnavailableEvidence(evidence, "browser_archive_generation_unavailable");
+    }
+    const preCheck = await verifyArchiveActuationIdentity(actuationGuard, {
+      sessionRef,
+      generation: registeredBrowserGeneration,
+      conversationId,
+    }, "browser_archive");
+    if (!preCheck.ok) {
+      return browserUnavailableEvidence(evidence, preCheck.reason);
     }
     const idempotencyKey = typeof params.idempotency_key === "string" ? params.idempotency_key : "";
     const durableAuthority = command?.durable_archive === true;
@@ -3149,7 +3476,10 @@ function normalizeHerdrMentionAlias(value) {
       idempotencyKey,
       sessionRef,
       generation: registeredBrowserGeneration,
-    }, { durableAuthority });
+    }, { durableAuthority, actuationGuard });
+    if (attempt.outcome === "unavailable") {
+      return browserUnavailableEvidence(evidence, attempt.reason || "browser_archive_account_mismatch");
+    }
     if (attempt.outcome === "rejected") {
       return browserRejectedEvidence(
         evidence,
@@ -3157,6 +3487,7 @@ function normalizeHerdrMentionAlias(value) {
       );
     }
     evidence.command_accepted = true;
+    evidence.resource_available = true;
     evidence.stable_resource_ref_observed = true;
     if (attempt.outcome === "applied") {
       evidence.lifecycle_observed = true;
@@ -3165,11 +3496,12 @@ function normalizeHerdrMentionAlias(value) {
       }
     } else {
       evidence.lifecycle_observed = false;
+      if (attempt.reason) evidence.result = { error: attempt.reason };
     }
     return evidence;
   }
 
-  async function performChatGptSessionArchiveStatus(command, evidence) {
+  async function performChatGptSessionArchiveStatus(command, evidence, actuationGuard = null) {
     if (!adapterSupports("sessionArchiveStatus")) {
       return browserUnavailableEvidence(evidence, "browser_archive_status_provider_unavailable");
     }
@@ -3181,6 +3513,15 @@ function normalizeHerdrMentionAlias(value) {
     }
     if (evidence.observed_generation !== registeredBrowserGeneration) {
       return browserUnavailableEvidence(evidence, "browser_archive_status_generation_unavailable");
+    }
+    const statusExpected = {
+      sessionRef,
+      generation: registeredBrowserGeneration,
+      conversationId,
+    };
+    const preStatusCheck = await verifyArchiveActuationIdentity(actuationGuard, statusExpected, "browser_archive_status");
+    if (!preStatusCheck.ok) {
+      return browserUnavailableEvidence(evidence, preStatusCheck.reason);
     }
     evidence.command_accepted = true;
     evidence.stable_resource_ref_observed = true;
@@ -3194,6 +3535,10 @@ function normalizeHerdrMentionAlias(value) {
         conversationId,
         timeoutMs: lateReadback ? 10000 : 2500,
       }).catch(() => ({ ok: false }));
+      const postAttemptCheck = await verifyArchiveActuationIdentity(actuationGuard, statusExpected, "browser_archive_status");
+      if (!postAttemptCheck.ok) {
+        return browserUnavailableEvidence({ ...evidence, command_accepted: false, lifecycle_observed: false }, postAttemptCheck.reason);
+      }
       if (readback?.ok) break;
     }
     if (readback?.ok && typeof readback?.body?.is_archived === "boolean") {
@@ -3215,6 +3560,10 @@ function normalizeHerdrMentionAlias(value) {
         // mapping). Fetch the conversation detail once for the user turn.
         const detail = await fetchChatGptConversationDetail({ conversationId, timeoutMs: 10000 })
           .catch(() => ({ ok: false }));
+        const postDetailCheck = await verifyArchiveActuationIdentity(actuationGuard, statusExpected, "browser_archive_status");
+        if (!postDetailCheck.ok) {
+          return browserUnavailableEvidence({ ...evidence, command_accepted: false, lifecycle_observed: false }, postDetailCheck.reason);
+        }
         if (!detail?.ok) {
           const detailError = String(detail?.reason || detail?.error || "");
           evidence.result.readback_detail_error = /^[a-z0-9_-]{1,48}$/.test(detailError) ? detailError : "unavailable";
@@ -3274,6 +3623,10 @@ function normalizeHerdrMentionAlias(value) {
     const archivedList = await fetchChatGptArchivedConversationList({
       timeoutMs: 3000,
     }).catch(() => ({ ok: false }));
+    const postListCheck = await verifyArchiveActuationIdentity(actuationGuard, statusExpected, "browser_archive_status");
+    if (!postListCheck.ok) {
+      return browserUnavailableEvidence({ ...evidence, command_accepted: false, lifecycle_observed: false }, postListCheck.reason);
+    }
     const archived = archivedList?.ok
       && Array.isArray(archivedList.items)
       && archivedList.items.some((item) => {
@@ -3345,11 +3698,15 @@ function normalizeHerdrMentionAlias(value) {
       : "";
     const reasonPrefix = operation === "herdr_mcp.browser_session.open"
       ? "browser_open"
-      : (operation === "herdr_mcp.browser_dispatch.stop"
-        ? "browser_stop"
-        : (operation === "herdr_mcp.browser_dispatch.reconcile"
-          ? "browser_reconcile"
-          : (creatingSession ? "browser_create" : "browser_dispatch")));
+      : (operation === "herdr_mcp.browser_session.archive"
+        ? "browser_archive"
+        : (operation === "herdr_mcp.browser_session.archive_status"
+          ? "browser_archive_status"
+          : (operation === "herdr_mcp.browser_dispatch.stop"
+            ? "browser_stop"
+            : (operation === "herdr_mcp.browser_dispatch.reconcile"
+              ? "browser_reconcile"
+              : (creatingSession ? "browser_create" : "browser_dispatch")))));
     const adapterHasAccountIdentity = typeof ADAPTER.getAccountObservation === "function"
       || typeof ADAPTER.getAccountNativeIdentity === "function";
     const hasRegisteredAccountTracking = typeof registeredAccountNativeIdentity !== "undefined";
@@ -3586,6 +3943,12 @@ function normalizeHerdrMentionAlias(value) {
       expectedSessionRef,
       expectedAccountRef,
       expectedGeneration,
+      expectedConvKey: expectedRouteConvKey,
+      getExpectedAccountNativeIdentity() {
+        return baselineAccountNativeIdentity
+          || (hasRegisteredAccountTracking ? registeredAccountNativeIdentity : null)
+          || null;
+      },
       attempted: false,
       identityInvalidated: false,
       failureKind: null,
@@ -3665,10 +4028,34 @@ function normalizeHerdrMentionAlias(value) {
       return evidence;
     }
     if (command?.operation === "herdr_mcp.browser_session.archive_status") {
-      return performChatGptSessionArchiveStatus(command, evidence);
+      if (!adapterSupports("sessionArchiveStatus")) {
+        return browserUnavailableEvidence(evidence, "browser_archive_status_provider_unavailable");
+      }
+      const statusInitCheck = await ensureInitialActuationIdentity();
+      if (!statusInitCheck.ok) {
+        return browserUnavailableEvidence(evidence, statusInitCheck.reason);
+      }
+      return performChatGptSessionArchiveStatus(command, evidence, actuationGuard);
     }
     if (command?.operation === "herdr_mcp.browser_session.archive") {
-      return performChatGptSessionArchive(command, evidence);
+      if (!adapterSupports("sessionArchive")) {
+        return browserUnavailableEvidence(evidence, "browser_archive_provider_unavailable");
+      }
+      const archiveInitCheck = await ensureInitialActuationIdentity();
+      if (!archiveInitCheck.ok) {
+        return browserUnavailableEvidence(evidence, archiveInitCheck.reason);
+      }
+      const hadArchiveGuard = typeof globalThis !== "undefined";
+      const prevArchiveGuard = hadArchiveGuard ? globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ : undefined;
+      if (hadArchiveGuard) globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = actuationGuard;
+      try {
+        return await performChatGptSessionArchive(command, evidence, actuationGuard);
+      } finally {
+        if (hadArchiveGuard) {
+          if (prevArchiveGuard === undefined) delete globalThis.__H2W_ACTIVE_ACTUATION_GUARD__;
+          else globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ = prevArchiveGuard;
+        }
+      }
     }
     if (command?.operation === "herdr_mcp.browser_dispatch.stop") {
       if (!adapterSupports("stopGeneration")) {
