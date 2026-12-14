@@ -39,6 +39,7 @@ const EXTENSION_TESTS = new Set([
   "tests/page-assist-core.test.mjs",
   "tests/queued-insert.test.mjs",
   "tests/registration-single-flight.test.mjs",
+  "tests/webchat-cold-start-registration.test.mjs",
 ]);
 
 const EDGE_TESTS = new Set([
