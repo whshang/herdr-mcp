@@ -42,7 +42,7 @@ Flags change between agent versions; confirm with `<agent> --help` when a start 
 Permission flags are orthogonal to how the task itself is delivered. Start the agent **without** a task, wait for readiness, then send it:
 
 ```bash
-hc run --bg <name> -- <agent> <flags>   # no task in argv
+hc run --bg --name <name> <agent> <flags>   # no task in argv
 hc wait <name>                          # readiness handshake
 hc send <name> "<task>"
 ```
