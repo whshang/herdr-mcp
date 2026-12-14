@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.259";
+const H2W_SCRIPT_VERSION = "0.1.260";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -788,13 +788,42 @@ function inheritedAutomationStorageForTransfer(transfer, targetConvKey) {
   return { updates: {}, projectAutomation: null, conversationAutomation: null };
 }
 
-async function notifyAutomationChanged() {
+function experimentalSiteStatesSnapshot() {
+  const out = {};
+  for (const entry of PROVIDER_ENTRIES) {
+    if (entry.tier === "experimental") out[entry.site] = experimentalSiteEnabled(entry.site);
+  }
+  return out;
+}
+
+async function notifyAutomationChanged(options = null) {
   try {
-    const urls = await activeH2WTabUrls();
-    const groups = await Promise.all(urls.map((url) => chrome.tabs.query({ url })));
+    let patterns;
+    if (Array.isArray(options?.sites)) {
+      patterns = options.sites
+        .map((site) => getProviderEntry(site))
+        .filter((entry) => entry?.tier === "experimental" && entry.tabPattern)
+        .map((entry) => entry.tabPattern);
+    } else {
+      const patternSet = new Set(await activeH2WTabUrls());
+      for (const entry of PROVIDER_ENTRIES) {
+        if (entry.tier === "experimental" && entry.tabPattern) {
+          patternSet.add(entry.tabPattern);
+        }
+      }
+      patterns = [...patternSet];
+    }
+    if (!patterns.length) return;
+    const groups = await Promise.all(
+      patterns.map((url) => chrome.tabs.query({ url }).catch(() => [])),
+    );
     const tabs = [...new Map(groups.flat().filter((tab) => tab?.id).map((tab) => [tab.id, tab])).values()];
+    const payload = {
+      type: "h2w_automation_changed",
+      experimentalSites: experimentalSiteStatesSnapshot(),
+    };
     await Promise.allSettled(tabs.map((tab) => (
-      chrome.tabs.sendMessage(tab.id, { type: "h2w_automation_changed" })
+      chrome.tabs.sendMessage(tab.id, payload)
     )));
   } catch (_) {}
 }
@@ -975,8 +1004,29 @@ function reclaimUnboundConversationState(oldBindings, newBindings) {
 
 if (chrome.storage?.onChanged?.addListener) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes?.herdrWakeBindings) return;
-    reclaimUnboundConversationState(changes.herdrWakeBindings.oldValue, changes.herdrWakeBindings.newValue);
+    if (areaName !== "local" || !changes) return;
+    if (changes.herdrWakeBindings) {
+      reclaimUnboundConversationState(changes.herdrWakeBindings.oldValue, changes.herdrWakeBindings.newValue);
+    }
+    if (typeof PROVIDER_ENTRIES === "undefined") return;
+    const changedSites = [];
+    for (const entry of PROVIDER_ENTRIES) {
+      if (entry.tier !== "experimental" || !entry.experimentalFlag) continue;
+      if (!Object.prototype.hasOwnProperty.call(changes, entry.experimentalFlag)) continue;
+      const nextEnabled = changes[entry.experimentalFlag]?.newValue === true;
+      const prevEnabled = CFG[entry.experimentalFlag] === true;
+      if (prevEnabled !== nextEnabled) {
+        CFG[entry.experimentalFlag] = nextEnabled;
+        if (typeof invalidateExperimentalSiteState === "function") {
+          invalidateExperimentalSiteState(entry.site, { enabled: nextEnabled });
+        }
+        changedSites.push(entry.site);
+      }
+    }
+    if (changedSites.length > 0) {
+      void notifyAutomationChanged({ sites: changedSites });
+      void syncExperimentalContentScripts().catch(() => {});
+    }
   });
 }
 
@@ -2908,8 +2958,147 @@ function activateTabDocumentHello(msg, sender) {
   return { accepted: true, tracked: true, epoch: state.epoch };
 }
 
+const experimentalSiteEpochs = new Map();
+
+function experimentalSiteEpoch(site) {
+  const entry = getProviderEntry(site);
+  if (!entry || entry.tier !== "experimental") return 0;
+  return experimentalSiteEpochs.get(entry.site) || 0;
+}
+
+function bumpExperimentalSiteEpoch(site) {
+  const entry = getProviderEntry(site);
+  if (!entry || entry.tier !== "experimental") return 0;
+  const next = (experimentalSiteEpochs.get(entry.site) || 0) + 1;
+  experimentalSiteEpochs.set(entry.site, next);
+  return next;
+}
+
+function experimentalSiteForUrl(rawUrl) {
+  try {
+    const entry = PROVIDER_BY_ORIGIN.get(new URL(String(rawUrl || "")).origin);
+    return entry?.tier === "experimental" ? entry.site : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function experimentalSiteForRequest({ site = null, url = null, convKey = null, tabId = null, sender = null } = {}) {
+  const rawSite = typeof site === "string" ? site.trim() : "";
+  const normalizedSite = rawSite === "claude.ai" ? "claude" : rawSite;
+  const direct = getProviderEntry(normalizedSite);
+  if (direct) return direct.tier === "experimental" ? direct.site : null;
+  for (const candidate of [convKey, url, sender?.tab?.url, sender?.url]) {
+    const fromUrl = experimentalSiteForUrl(candidate);
+    if (fromUrl) return fromUrl;
+  }
+  const numericTabId = Number(tabId || sender?.tab?.id || 0);
+  if (numericTabId > 0) {
+    if (typeof browserTabScopes !== "undefined") {
+      const scopeProvider = browserTabScopes.get(numericTabId)?.provider;
+      const scopeEntry = getProviderEntry(scopeProvider);
+      if (scopeEntry?.tier === "experimental") return scopeEntry.site;
+    }
+    const stateSite = tabRegistrationStates.get(numericTabId)?.site;
+    const stateEntry = getProviderEntry(stateSite);
+    if (stateEntry?.tier === "experimental") return stateEntry.site;
+  }
+  return null;
+}
+
+function snapshotExperimentalSiteEpochs() {
+  const out = {};
+  for (const entry of PROVIDER_ENTRIES) {
+    if (entry.tier === "experimental") {
+      out[entry.site] = {
+        enabled: experimentalSiteEnabled(entry.site),
+        epoch: experimentalSiteEpoch(entry.site),
+      };
+    }
+  }
+  return out;
+}
+
+function isExperimentalSiteSnapshotCurrent(site, snapshots) {
+  const entry = getProviderEntry(site);
+  if (!entry || entry.tier !== "experimental") return true;
+  const snap = snapshots?.[entry.site];
+  if (!snap || snap.enabled !== true) return false;
+  return experimentalSiteEnabled(entry.site) && experimentalSiteEpoch(entry.site) === snap.epoch;
+}
+
+function captureExperimentalSiteToken(site) {
+  const entry = getProviderEntry(site);
+  if (!entry || entry.tier !== "experimental") return null;
+  return {
+    site: entry.site,
+    enabled: experimentalSiteEnabled(entry.site),
+    epoch: experimentalSiteEpoch(entry.site),
+  };
+}
+
+function isExperimentalSiteTokenCurrent(token) {
+  if (!token) return true;
+  if (token.enabled !== true) return false;
+  return experimentalSiteEnabled(token.site) && experimentalSiteEpoch(token.site) === token.epoch;
+}
+
+function invalidateExperimentalSiteState(site, { enabled = false } = {}) {
+  const entry = getProviderEntry(site);
+  if (!entry || entry.tier !== "experimental") return;
+  bumpExperimentalSiteEpoch(entry.site);
+  if (enabled) return;
+  const matchingTabIds = new Set();
+  if (typeof browserTabScopes !== "undefined") {
+    for (const [tabId, scope] of [...browserTabScopes.entries()]) {
+      if (scope?.provider === entry.site) {
+        matchingTabIds.add(tabId);
+        browserTabScopes.delete(tabId);
+      }
+    }
+  }
+  if (typeof browserSessionTargets !== "undefined") {
+    for (const [sessionRef, target] of [...browserSessionTargets.entries()]) {
+      if (target?.provider === entry.site) {
+        if (Number.isInteger(target?.tabId)) matchingTabIds.add(target.tabId);
+        browserSessionTargets.delete(sessionRef);
+      }
+    }
+  }
+  for (const [tabId, state] of tabRegistrationStates.entries()) {
+    if (state?.site === entry.site || matchingTabIds.has(tabId)) {
+      state.epoch = ++nextTabRegistrationEpoch;
+      state.activeAccountNativeIdentity = null;
+      state.identityStatus = "missing";
+    }
+  }
+  if (typeof autoBindWatches !== "undefined") {
+    let removedWatch = false;
+    for (const [sessionRef, watch] of [...autoBindWatches.entries()]) {
+      const watchSite = watch?.site || experimentalSiteForUrl(watch?.convKey || watch?.tabUrl);
+      if (watchSite === entry.site) {
+        autoBindWatches.delete(sessionRef);
+        removedWatch = true;
+      }
+    }
+    if (removedWatch && typeof persistAutoBindState === "function") {
+      void persistAutoBindState().catch(() => {});
+    }
+  }
+  if (typeof idleNudgeRetryTimers !== "undefined" && typeof clearIdleNudgeRetry === "function") {
+    for (const convKey of [...idleNudgeRetryTimers.keys()]) {
+      if (experimentalSiteForUrl(convKey) === entry.site) clearIdleNudgeRetry(convKey);
+    }
+  }
+}
+
 function beginTabRegistrationClaim(msg, sender) {
   const meta = extractSenderRegistrationMeta(msg, sender);
+  const rawSite = String(msg?.site || "").trim();
+  const normalizedSite = rawSite === "claude.ai" ? "claude" : rawSite;
+  const providerEntry = getProviderEntry(normalizedSite);
+  const experimentalSite = providerEntry?.tier === "experimental" ? providerEntry.site : null;
+  const experimentalEpoch = experimentalSite ? experimentalSiteEpoch(experimentalSite) : 0;
   if (meta.frameId !== undefined && meta.frameId !== 0) {
     return { ok: false, error: "subframe_registration_rejected" };
   }
@@ -2917,12 +3106,13 @@ function beginTabRegistrationClaim(msg, sender) {
     return { ok: false, error: "inactive_document_registration_rejected" };
   }
   if (!meta.tabId) {
-    return { ok: true, tracked: false };
+    return { ok: true, tracked: false, experimentalSite, experimentalEpoch };
   }
   const incomingAccountId = typeof msg?.accountNativeIdentity === "string" && msg.accountNativeIdentity.trim()
     ? msg.accountNativeIdentity.trim()
     : null;
   const state = ensureTabRegistrationState(meta.tabId);
+  if (normalizedSite) state.site = normalizedSite;
   if (!meta.documentId && !meta.instanceId) {
     const accountChanged = Boolean(
       (state.activeAccountNativeIdentity && incomingAccountId !== state.activeAccountNativeIdentity)
@@ -2936,7 +3126,15 @@ function beginTabRegistrationClaim(msg, sender) {
       state.activeAccountNativeIdentity = incomingAccountId;
     }
     state.epoch = ++nextTabRegistrationEpoch;
-    return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
+    return {
+      ok: true,
+      tracked: true,
+      tabId: meta.tabId,
+      stateRef: state,
+      epoch: state.epoch,
+      experimentalSite,
+      experimentalEpoch,
+    };
   }
 
   const docKey = meta.documentId || meta.instanceId;
@@ -2981,7 +3179,15 @@ function beginTabRegistrationClaim(msg, sender) {
       docGen: state.activeDocGen,
       lastAttempt: state.lastAttempt,
     });
-    return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
+    return {
+      ok: true,
+      tracked: true,
+      tabId: meta.tabId,
+      stateRef: state,
+      epoch: state.epoch,
+      experimentalSite,
+      experimentalEpoch,
+    };
   }
 
   const prev = docKey ? state.docWatermarks.get(docKey) : null;
@@ -3007,10 +3213,22 @@ function beginTabRegistrationClaim(msg, sender) {
     docGen: state.activeDocGen,
     lastAttempt: state.lastAttempt,
   });
-  return { ok: true, tracked: true, tabId: meta.tabId, stateRef: state, epoch: state.epoch };
+  return {
+    ok: true,
+    tracked: true,
+    tabId: meta.tabId,
+    stateRef: state,
+    epoch: state.epoch,
+    experimentalSite,
+    experimentalEpoch,
+  };
 }
 
 function isTabRegistrationClaimCurrent(claim) {
+  if (claim?.experimentalSite) {
+    if (!experimentalSiteEnabled(claim.experimentalSite)) return false;
+    if (experimentalSiteEpoch(claim.experimentalSite) !== claim.experimentalEpoch) return false;
+  }
   if (!claim || claim.tracked !== true) return true;
   const live = tabRegistrationStates.get(claim.tabId);
   return Boolean(live && live === claim.stateRef && !live.closed && live.epoch === claim.epoch);
@@ -4113,6 +4331,9 @@ async function handoffMessageWithRequiredApps(site, message) {
 }
 
 async function sendHandoffTabMessage(tabId, site, message) {
+  if (getProviderEntry(site)?.tier === "experimental" && !experimentalSiteEnabled(site)) {
+    throw new Error("experimental-site-disabled");
+  }
   const outbound = await handoffMessageWithRequiredApps(site, message);
   if (site === "chatgpt") return sendChatGptTabMessage(tabId, outbound);
   let lastError = null;
@@ -4560,6 +4781,12 @@ async function closeArchivedChatGptTabAfterProjectHome({
 }
 
 async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUrl, expectedGeneration) {
+  const expToken = typeof captureExperimentalSiteToken === "function"
+    ? captureExperimentalSiteToken(provider)
+    : null;
+  if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+    return { target: null, ambiguous: false };
+  }
   const canonicalInfo = browserConversationInfo(provider, canonicalUrl);
   if (!canonicalInfo?.conversation_id) return { target: null, ambiguous: false };
   const canonicalPattern = hostPermissionPatternForUrl(canonicalInfo.convKey || canonicalUrl);
@@ -4567,6 +4794,9 @@ async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUr
   let exactTarget = null;
   try {
     const candidates = await chrome.tabs.query({ url: [canonicalPattern] });
+    if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+      return { target: null, ambiguous: false };
+    }
     for (const tab of candidates) {
       if (!tab?.id) continue;
       const live = browserConversationInfo(provider, tab.url || "");
@@ -4601,6 +4831,13 @@ async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUr
 }
 
 async function recoverBrowserSessionTarget(sessionRef, expectedGeneration, provider = null) {
+  const expSnapshots = typeof snapshotExperimentalSiteEpochs === "function"
+    ? snapshotExperimentalSiteEpochs()
+    : null;
+  if (provider && typeof isExperimentalSiteSnapshotCurrent === "function"
+      && !isExperimentalSiteSnapshotCurrent(provider, expSnapshots)) {
+    return { target: null, observedGeneration: expectedGeneration, ambiguous: false };
+  }
   let observedGeneration = expectedGeneration;
   let exactTarget = null;
   try {
@@ -4643,6 +4880,10 @@ async function recoverBrowserSessionTarget(sessionRef, expectedGeneration, provi
       exactTarget = target;
     }
   } catch (_) {}
+  if (exactTarget && typeof isExperimentalSiteSnapshotCurrent === "function"
+      && !isExperimentalSiteSnapshotCurrent(exactTarget.provider, expSnapshots)) {
+    return { target: null, observedGeneration, ambiguous: false };
+  }
   if (exactTarget) browserSessionTargets.set(sessionRef, exactTarget);
   return { target: exactTarget, observedGeneration, ambiguous: false };
 }
@@ -4761,6 +5002,19 @@ async function handleBrowserActuation(command) {
   if (!/^ba_[0-9a-f]{16}$/.test(actuationId)
       || !Number.isSafeInteger(expectedGeneration)
       || expectedGeneration < 1) {
+    return;
+  }
+  const expSnapshots = typeof snapshotExperimentalSiteEpochs === "function"
+    ? snapshotExperimentalSiteEpochs()
+    : null;
+  const actuationProviderHint = typeof params.provider === "string" ? params.provider : "";
+  if (actuationProviderHint
+      && typeof isExperimentalSiteSnapshotCurrent === "function"
+      && !isExperimentalSiteSnapshotCurrent(actuationProviderHint, expSnapshots)) {
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "experimental_site_disabled"),
+    ).catch(() => {});
     return;
   }
   if (command?.protocol !== "herdr-browser-actuation/v1") {
@@ -5498,8 +5752,28 @@ async function handleBrowserActuation(command) {
   };
   let target = browserSessionTargets.get(sessionRef) || null;
   if (target) {
+    if (typeof isExperimentalSiteSnapshotCurrent === "function"
+        && !isExperimentalSiteSnapshotCurrent(target.provider || params.provider, expSnapshots)) {
+      browserSessionTargets.delete(sessionRef);
+      await closeTemporaryArchiveStatusTab();
+      await postBrowserActuationEvidence(
+        actuationId,
+        unavailableBrowserActuationEvidence(expectedGeneration, "experimental_site_disabled"),
+      );
+      return;
+    }
     let cachedTab = null;
     try { cachedTab = await chrome.tabs.get(target.tabId); } catch (_) {}
+    if (typeof isExperimentalSiteSnapshotCurrent === "function"
+        && !isExperimentalSiteSnapshotCurrent(target.provider || params.provider, expSnapshots)) {
+      browserSessionTargets.delete(sessionRef);
+      await closeTemporaryArchiveStatusTab();
+      await postBrowserActuationEvidence(
+        actuationId,
+        unavailableBrowserActuationEvidence(expectedGeneration, "experimental_site_disabled"),
+      );
+      return;
+    }
     const cachedProvider = target.provider || "chatgpt";
     const cachedLive = browserConversationInfo(cachedProvider, cachedTab?.url || "");
     const cachedTargetCurrent = target.observationGeneration === expectedGeneration
@@ -5551,8 +5825,15 @@ async function handleBrowserActuation(command) {
             );
             return;
           }
-          target = existing.target;
-          if (target) browserSessionTargets.set(sessionRef, target);
+            target = existing.target;
+            if (target) {
+              if (typeof isExperimentalSiteSnapshotCurrent === "function"
+                  && !isExperimentalSiteSnapshotCurrent(target.provider || providerRecovery, expSnapshots)) {
+                target = null;
+              } else {
+                browserSessionTargets.set(sessionRef, target);
+              }
+            }
         }
       }
     }
@@ -5653,8 +5934,28 @@ async function handleBrowserActuation(command) {
     );
     return;
   }
+  if (typeof isExperimentalSiteSnapshotCurrent === "function"
+      && !isExperimentalSiteSnapshotCurrent(target.provider || params.provider, expSnapshots)) {
+    browserSessionTargets.delete(sessionRef);
+    await closeTemporaryArchiveStatusTab();
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "experimental_site_disabled"),
+    );
+    return;
+  }
   let tab = null;
   try { tab = await chrome.tabs.get(target.tabId); } catch (_) {}
+  if (typeof isExperimentalSiteSnapshotCurrent === "function"
+      && !isExperimentalSiteSnapshotCurrent(target.provider || params.provider, expSnapshots)) {
+    browserSessionTargets.delete(sessionRef);
+    await closeTemporaryArchiveStatusTab();
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(expectedGeneration, "experimental_site_disabled"),
+    );
+    return;
+  }
   const targetProvider = target.provider || "chatgpt";
   const live = browserConversationInfo(targetProvider, tab?.url || "");
   if (!tab || live?.conversation_id !== target.conversationId || live?.convKey !== target.convKey) {
@@ -7817,13 +8118,33 @@ async function routeWake(b, extra, template = CFG.wakeTemplate || defaultWakeTem
 }
 
 async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || defaultWakeTemplate(), wakeKind = null, { ownTask = false } = {}) {
+  const routeExpSite = typeof experimentalSiteForRequest === "function"
+    ? experimentalSiteForRequest({
+        site: b?.site,
+        convKey: bindingDeliveryConvKey(b) || b?.convKey,
+        url: b?.tabUrl,
+        tabId: b?.tabId,
+      })
+    : null;
+  const routeExpToken = routeExpSite && typeof captureExperimentalSiteToken === "function"
+    ? captureExperimentalSiteToken(routeExpSite)
+    : null;
+  if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
+    return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+  }
   // `ownTask` marks a wake for a task this conversation dispatched itself. That
   // task is the conversation's own durable work, so only the Auto on/off
   // preference is bypassed; every other gate below still applies.
   if (!ownTask && !automationEnabledForBinding(b)) return { ok: false, reason: "disabled" };
   const runtimeGate = await automationRuntimeGate();
+  if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
+    return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+  }
   if (!runtimeGate.ok) return runtimeGate;
   const handoffs = await loadHandoffTransfers();
+  if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
+    return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+  }
   if (activeTransferFromSource(handoffs, bindingDeliveryConvKey(b) || b?.convKey || "")) {
     return { ok: false, reason: "handoff_active" };
   }
@@ -7845,7 +8166,7 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
         requiredApps: bindingRequiredApps(b),
       },
     };
-    return deliverWakeToTab(b, payload);
+    return deliverWakeToTab(b, payload, { experimentalToken: routeExpToken });
   }
 
   const ws = normalizeWorkspaceId(b) || "";
@@ -7864,6 +8185,9 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   if (!roster || !cachedMeta) {
     try {
       const st = await fetchState();
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
+        return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+      }
       const scope = agentsInWorkspace(st.agents || [], ws);
       const meta = (st.workspaces || []).find((w) => w.id === ws) || null;
       if (meta) {
@@ -7927,7 +8251,10 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
     },
   };
 
-  const result = await deliverWakeToTab(b, payload);
+  if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
+    return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+  }
+  const result = await deliverWakeToTab(b, payload, { experimentalToken: routeExpToken });
   return {
     ...(result || {}),
     h2w_wake_kind: effectiveWakeKind,
@@ -7935,19 +8262,37 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   };
 }
 
-async function deliverWakeToTab(b, payload) {
+async function deliverWakeToTab(b, payload, options = null) {
   const deliveryConvKey = bindingDeliveryConvKey(b);
   if (!deliveryConvKey) {
     callLog(`binding ${b?.convKey || "unknown"} has no active conversation target yet`);
     return { ok: false, reason: "no_target" };
+  }
+  const expSite = options?.experimentalToken?.site || (typeof experimentalSiteForRequest === "function"
+    ? experimentalSiteForRequest({ site: b?.site, convKey: deliveryConvKey, url: b?.tabUrl, tabId: b?.tabId })
+    : null);
+  const expToken = options?.experimentalToken || (expSite && typeof captureExperimentalSiteToken === "function"
+    ? captureExperimentalSiteToken(expSite)
+    : null);
+  const isTokenCurrent = () => (typeof isExperimentalSiteTokenCurrent === "function"
+    ? isExperimentalSiteTokenCurrent(expToken)
+    : true);
+  if (!isTokenCurrent()) {
+    return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
   }
   // 1) Send directly to the latest registered tabId.
   if (b.tabId) {
     try {
       if (isProjectScopedBinding(b)) {
         const tab = await chrome.tabs.get(b.tabId);
+        if (!isTokenCurrent()) {
+          return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+        }
         const live = chatGptConversationInfo(tab?.url);
         if (!live?.conversation_id || live.convKey !== deliveryConvKey) throw new Error("project-target-moved");
+      }
+      if (!isTokenCurrent()) {
+        return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
       }
       const result = await chrome.tabs.sendMessage(b.tabId, payload);
       callLog(`wake sent to tab ${b.tabId}`, JSON.stringify(result || {}));
@@ -7956,15 +8301,27 @@ async function deliverWakeToTab(b, payload) {
   }
   // 2) Recover by conversation URL after page refresh or browser restart.
   try {
+    if (!isTokenCurrent()) {
+      return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+    }
     const url = new URL(deliveryConvKey);
     const glob = `${url.origin}${url.pathname}*`;
     const tabs = await chrome.tabs.query({ url: glob });
+    if (!isTokenCurrent()) {
+      return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+    }
     for (const t of tabs) {
+      if (!isTokenCurrent()) {
+        return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+      }
       try {
         const result = await chrome.tabs.sendMessage(t.id, payload);
         b.tabId = t.id;
         b.tabUrl = t.url;
         const bindings = await loadBindings();
+        if (!isTokenCurrent()) {
+          return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
+        }
         const sk = bindingStoreKeyFromBinding(b);
         if (sk && bindings[sk]) bindings[sk].tabId = t.id;
         await saveBindings(bindings);
@@ -7980,10 +8337,15 @@ async function deliverWakeToTab(b, payload) {
   }
 }
 
-async function manualDirectContinue(tabId, convKey) {
+async function manualDirectContinue(tabId, convKey, expToken = null) {
+  const isTokenCurrent = () => (typeof isExperimentalSiteTokenCurrent === "function"
+    ? isExperimentalSiteTokenCurrent(expToken)
+    : true);
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const bindings = await loadBindings();
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const binding = primaryBindingForConv(bindings, convKey);
-  const target = binding || { tabId, convKey, site: "chatgpt" };
+  const target = binding || { tabId, convKey, site: expToken?.site || "chatgpt" };
   return deliverWakeToTab({ ...target, tabId, convKey }, {
     type: "h2w_wake",
     data: {
@@ -7992,15 +8354,21 @@ async function manualDirectContinue(tabId, convKey) {
       autoAllow: false,
       requiredApps: bindingRequiredApps(binding),
     },
-  });
+  }, { experimentalToken: expToken });
 }
 
-async function manualHerdrStatusContinue(_tabId, convKey) {
+async function manualHerdrStatusContinue(_tabId, convKey, expToken = null) {
+  const isTokenCurrent = () => (typeof isExperimentalSiteTokenCurrent === "function"
+    ? isExperimentalSiteTokenCurrent(expToken)
+    : true);
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const bindings = await loadBindings();
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const session = bindingsForConv(bindings, convKey);
   if (!session.length) return { ok: false, error: "binding_required" };
 
   const state = await fetchStateFresh();
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   if (!state?.ok) return { ok: false, error: "herdr_state_unavailable" };
 
   const blocks = [];
@@ -8037,8 +8405,13 @@ async function manualHerdrStatusContinue(_tabId, convKey) {
   };
 }
 
-async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText) {
+async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText, expToken = null) {
+  const isTokenCurrent = () => (typeof isExperimentalSiteTokenCurrent === "function"
+    ? isExperimentalSiteTokenCurrent(expToken)
+    : true);
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const semanticCapabilities = await runtimeSemanticCapabilities();
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   if (!semanticCapabilities.chat_available) {
     return rememberIdleNudge(convKey, { ok: false, nudged: false, reason: "llm_not_configured", error: "llm_not_configured" });
   }
@@ -8051,6 +8424,7 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText) {
     timeoutMs: MANUAL_LLM_JUDGE_TIMEOUT_MS,
     maxAttempts: 1,
   });
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   if (!judged.ok) {
     return rememberIdleNudge(convKey, {
       ok: false,
@@ -8069,8 +8443,9 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText) {
   }
 
   const bindings = await loadBindings();
+  if (!isTokenCurrent()) return { ok: false, error: "experimental-site-disabled" };
   const binding = primaryBindingForConv(bindings, convKey);
-  const result = await deliverWakeToTab({ tabId, convKey, site: "chatgpt" }, {
+  const result = await deliverWakeToTab({ tabId, convKey, site: expToken?.site || "chatgpt" }, {
     type: "h2w_wake",
     data: {
       template: verdict.nudgeText,
@@ -8079,7 +8454,7 @@ async function manualLlmJudgeContinue(tabId, convKey, userText, assistantText) {
       autoAllow: false,
       requiredApps: bindingRequiredApps(binding),
     },
-  });
+  }, { experimentalToken: expToken });
   if (!result?.ok) {
     return rememberIdleNudge(convKey, {
       ok: false,
@@ -11999,7 +12374,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(access);
         return;
       }
+      const expToken = typeof captureExperimentalSiteToken === "function"
+        ? captureExperimentalSiteToken(access.site)
+        : null;
       const result = await jsonBridgeRpc(CFG.herdrMcpUrl, "tools/list", {});
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       sendResponse(result.ok
         ? { ok: true, tools: result.result?.tools || [] }
         : result);
@@ -12014,12 +12396,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(access);
         return;
       }
+      const expToken = typeof captureExperimentalSiteToken === "function"
+        ? captureExperimentalSiteToken(access.site)
+        : null;
       const batch = normalizeJsonBridgeBatch(msg.calls);
       if (!batch.ok) {
         sendResponse(batch);
         return;
       }
       const responses = await runJsonBridgeBatch(CFG.herdrMcpUrl, batch.calls);
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       sendResponse({ ok: true, responses });
     })();
     return true;
@@ -12032,10 +12421,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(access);
         return;
       }
+      const expToken = typeof captureExperimentalSiteToken === "function"
+        ? captureExperimentalSiteToken(access.site)
+        : null;
       const result = await jsonBridgeRpc(CFG.herdrMcpUrl, "tools/call", {
         name: String(msg.tool || ""),
         arguments: msg.args || {},
       });
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       sendResponse(result.ok
         ? { ok: true, result: result.result }
         : result);
@@ -12057,10 +12453,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     void (async () => {
       const rejectStale = () => {
+        if (registrationClaim.experimentalSite) {
+          sendResponse({ ok: false, stale: true, error: "experimental-site-disabled" });
+          return;
+        }
         sendResponse({ ok: false, stale: true, error: "stale_registration" });
       };
       await configReady;
-      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       const rawRegisteringSite = String(msg.site || "").trim();
       const registeringSite = rawRegisteringSite === "claude.ai" ? "claude" : rawRegisteringSite;
       const registeringProvider = getProviderEntry(registeringSite);
@@ -12068,6 +12467,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
+      if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       if (registeringProvider?.tier === "supported_dynamic"
           && !await hasHostPermission(registeringProvider.permPattern)) {
         sendResponse({ ok: false, error: "site-access-disabled" });
@@ -12331,9 +12731,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         if (updatedBindingsCount > 0 || revokedAfterReload) {
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
           ensurePushStream(bindings);
           await saveBindings(bindings);
+          if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
         }
+        if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
         const responseMatched = liveMatched.length ? liveMatched : matched;
         const first = responseMatched[0];
         const firstBinding = bindings[first.storeKey] || first;
@@ -12441,51 +12844,95 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // without committing the editor model. Select the last visible match because
     // contenteditable selectors may match several elements and the composer is usually last.
     if (!sender.tab?.id) { sendResponse({ ok: false, error: "no-tab" }); return; }
-    chrome.scripting.executeScript({
-      target: { tabId: sender.tab.id },
-      world: "MAIN",
-      func: h2wMainWorldInsertText,
-      args: [msg.text, msg.selector, Boolean(msg.append)],
-    }).then((res) => {
+    void (async () => {
+      await configReady;
+      const expSite = typeof experimentalSiteForRequest === "function"
+        ? experimentalSiteForRequest({
+            site: msg.site,
+            convKey: msg.convKey,
+            url: msg.url,
+            tabId: sender.tab?.id,
+            sender,
+          })
+        : null;
+      const expToken = expSite && typeof captureExperimentalSiteToken === "function"
+        ? captureExperimentalSiteToken(expSite)
+        : null;
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id },
+        world: "MAIN",
+        func: h2wMainWorldInsertText,
+        args: [msg.text, msg.selector, Boolean(msg.append)],
+      });
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       const r = res && res[0] && res[0].result;
       sendResponse(r || { ok: false, error: "no-result" });
-    }).catch((e) => sendResponse({ ok: false, error: e.message }));
+    })().catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
   if (msg?.type === "h2w_submit_main") {
     if (!sender.tab?.id) { sendResponse({ ok: false, error: "no-tab" }); return; }
-    chrome.scripting.executeScript({
-      target: { tabId: sender.tab.id },
-      world: "MAIN",
-      func: (selector) => {
-        try {
-          const all = [...document.querySelectorAll(selector)];
-          const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
-          if (!el) return { ok: false, error: "no-input" };
-          const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-          if (!text) return { ok: false, error: "empty-input" };
-          const form = el.closest("form");
-          if (!form || typeof form.requestSubmit !== "function") {
-            return { ok: false, error: "no-submit-form" };
-          }
-          const sendButton = form.querySelector(
-            'button[data-testid="send-button"], button[data-testid="composer-send-button"], #composer-submit-button',
-          );
-          if (!sendButton
-              || sendButton.disabled
-              || sendButton.getAttribute("aria-disabled") === "true"
-              || String(sendButton.getAttribute("type") || "").toLowerCase() !== "submit") {
-            return { ok: false, error: "no-submit-button" };
-          }
-          sendButton.click();
-          return { ok: true, submitted: true };
-        } catch (e) { return { ok: false, error: String(e) }; }
-      },
-      args: [msg.selector],
-    }).then((res) => {
+    void (async () => {
+      await configReady;
+      const expSite = typeof experimentalSiteForRequest === "function"
+        ? experimentalSiteForRequest({
+            site: msg.site,
+            convKey: msg.convKey,
+            url: msg.url,
+            tabId: sender.tab?.id,
+            sender,
+          })
+        : null;
+      const expToken = expSite && typeof captureExperimentalSiteToken === "function"
+        ? captureExperimentalSiteToken(expSite)
+        : null;
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: sender.tab.id },
+        world: "MAIN",
+        func: (selector) => {
+          try {
+            const all = [...document.querySelectorAll(selector)];
+            const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
+            if (!el) return { ok: false, error: "no-input" };
+            const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+            if (!text) return { ok: false, error: "empty-input" };
+            const form = el.closest("form");
+            if (!form || typeof form.requestSubmit !== "function") {
+              return { ok: false, error: "no-submit-form" };
+            }
+            const sendButton = form.querySelector(
+              'button[data-testid="send-button"], button[data-testid="composer-send-button"], #composer-submit-button',
+            );
+            if (!sendButton
+                || sendButton.disabled
+                || sendButton.getAttribute("aria-disabled") === "true"
+                || String(sendButton.getAttribute("type") || "").toLowerCase() !== "submit") {
+              return { ok: false, error: "no-submit-button" };
+            }
+            sendButton.click();
+            return { ok: true, submitted: true };
+          } catch (e) { return { ok: false, error: String(e) }; }
+        },
+        args: [msg.selector],
+      });
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       const r = res && res[0] && res[0].result;
       sendResponse(r || { ok: false, error: "no-result" });
-    }).catch((e) => sendResponse({ ok: false, error: e.message }));
+    })().catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
   if (msg?.type === "h2w_get_config") {
@@ -12747,6 +13194,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       delete incoming.experimentalGrokEnabled;
       delete incoming.enabled;
       delete incoming.idleNudgeEnabled;
+      const prevExperimental = typeof experimentalSiteStatesSnapshot === "function"
+        ? experimentalSiteStatesSnapshot()
+        : null;
       CFG = { ...CFG, ...incoming };
       CFG.enabled = false;
       CFG.idleNudgeEnabled = false;
@@ -12761,6 +13211,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       delete CFG.jevJudgeBaseUrl;
       delete CFG.jevJudgeApiKey;
       delete CFG.jevJudgeModel;
+      if (prevExperimental && typeof invalidateExperimentalSiteState === "function") {
+        const disabledSites = [];
+        for (const entry of PROVIDER_ENTRIES) {
+          if (entry.tier !== "experimental") continue;
+          const nextEnabled = experimentalSiteEnabled(entry.site);
+          if (nextEnabled !== prevExperimental[entry.site]) {
+            invalidateExperimentalSiteState(entry.site, { enabled: nextEnabled });
+            if (!nextEnabled) disabledSites.push(entry.site);
+          }
+        }
+        if (disabledSites.length > 0) {
+          void notifyAutomationChanged({ sites: disabledSites });
+        }
+      }
       await chrome.storage.local.set({ ...CFG, enabled: false, idleNudgeEnabled: false });
       try {
         await chrome.storage.local.remove([
@@ -13236,25 +13700,63 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg?.type === "h2w_manual_continue") {
     void (async () => {
+      await configReady;
       const tabId = msg.tabId || sender.tab?.id;
       if (!tabId) { sendResponse({ ok: false, error: "tab-unavailable" }); return; }
+      const expSnapshots = typeof snapshotExperimentalSiteEpochs === "function"
+        ? snapshotExperimentalSiteEpochs()
+        : null;
+      const initialExpSite = typeof experimentalSiteForRequest === "function"
+        ? experimentalSiteForRequest({
+            site: msg.site,
+            convKey: msg.convKey,
+            url: msg.url,
+            tabId,
+            sender,
+          })
+        : null;
+      if (initialExpSite
+          && typeof isExperimentalSiteSnapshotCurrent === "function"
+          && !isExperimentalSiteSnapshotCurrent(initialExpSite, expSnapshots)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       const convInfo = await conversationInfoForTab(tabId);
       const convKey = String(msg.convKey || convInfo?.convKey || "").trim();
+      const expSite = initialExpSite || (typeof experimentalSiteForRequest === "function"
+        ? experimentalSiteForRequest({
+            site: convInfo?.site,
+            convKey,
+            url: convInfo?.url,
+            tabId,
+            sender,
+          })
+        : null);
+      const expSnap = expSite ? expSnapshots?.[expSite] : null;
+      const expToken = expSite ? {
+        site: expSite,
+        enabled: expSnap ? expSnap.enabled === true : false,
+        epoch: expSnap ? expSnap.epoch : -1,
+      } : null;
+      if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
+        sendResponse({ ok: false, error: "experimental-site-disabled" });
+        return;
+      }
       if (!convKey) { sendResponse({ ok: false, error: "conversation-unavailable" }); return; }
       if (automationScopeForConversation(convKey).enabled) {
         sendResponse({ ok: false, error: "automation_enabled" });
         return;
       }
       if (msg.action === "direct") {
-        sendResponse(await manualDirectContinue(tabId, convKey));
+        sendResponse(await manualDirectContinue(tabId, convKey, expToken));
         return;
       }
       if (msg.action === "status") {
-        sendResponse(await manualHerdrStatusContinue(tabId, convKey));
+        sendResponse(await manualHerdrStatusContinue(tabId, convKey, expToken));
         return;
       }
       if (msg.action === "judge") {
-        sendResponse(await manualLlmJudgeContinue(tabId, convKey, msg.userText || "", msg.assistantText || ""));
+        sendResponse(await manualLlmJudgeContinue(tabId, convKey, msg.userText || "", msg.assistantText || "", expToken));
         return;
       }
       sendResponse({ ok: false, error: "manual_action_unknown" });

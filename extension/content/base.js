@@ -19,6 +19,35 @@ class BaseAdapter {
   get capabilities() { return H2W_BASE_ADAPTER_CAPABILITIES; }
   get policy() { return H2W_BASE_ADAPTER_POLICY; }
 
+  isSiteControlEnabled() {
+    return this._siteControlEnabled !== false;
+  }
+
+  getSiteControlEpoch() {
+    return Number(this._siteControlEpoch || 0);
+  }
+
+  cancelPendingSends() {
+    if (!this._pendingSendTimers) return;
+    for (const timerId of this._pendingSendTimers) {
+      try { clearTimeout(timerId); } catch (_) {}
+    }
+    this._pendingSendTimers.clear();
+  }
+
+  setSiteControlEnabled(enabled) {
+    const next = enabled === true;
+    const prev = this._siteControlEnabled !== false;
+    if (prev !== next) {
+      this._siteControlEnabled = next;
+      this._siteControlEpoch = Number(this._siteControlEpoch || 0) + 1;
+      if (!next) this.cancelPendingSends();
+    } else if (!next) {
+      this.cancelPendingSends();
+    }
+    return { enabled: this._siteControlEnabled !== false, epoch: this.getSiteControlEpoch() };
+  }
+
   supportsCapability(name) {
     return this.capabilities?.[String(name || "")] === true;
   }
@@ -79,13 +108,20 @@ class BaseAdapter {
 
   // Submit by focusing and dispatching Enter. Delay for React-controlled value commits.
   send() {
+    if (!this.isSiteControlEnabled()) return false;
     const ta = this.getInputEl();
     if (!ta) return false;
+    const sendEpoch = this.getSiteControlEpoch();
+    if (!this._pendingSendTimers) this._pendingSendTimers = new Set();
     ta.focus();
-    setTimeout(() => {
+    const timerId = setTimeout(() => {
+      this._pendingSendTimers?.delete(timerId);
+      if (!this.isSiteControlEnabled() || this.getSiteControlEpoch() !== sendEpoch) return;
+      if (ta.isConnected === false) return;
       ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
       ta.dispatchEvent(new KeyboardEvent("keypress", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
     }, 400);
+    this._pendingSendTimers.add(timerId);
     return true;
   }
 
@@ -96,6 +132,7 @@ class BaseAdapter {
 
   // Fill text and dispatch input events using the native setter for controlled inputs.
   fillInput(text) {
+    if (!this.isSiteControlEnabled()) return false;
     const el = this.getInputEl();
     if (!el) return false;
     if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
