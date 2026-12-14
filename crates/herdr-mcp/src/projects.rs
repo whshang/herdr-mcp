@@ -935,15 +935,45 @@ fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+fn git_toplevel_bounded(cwd: &Path) -> Option<PathBuf> {
+    let mut current = absolute_path(cwd)?;
+    loop {
+        if crate::macos_permissions::runtime_must_not_probe(&current) {
+            return None;
+        }
+        match crate::fs_security::resolve_bounded(&current.join(".git")) {
+            crate::fs_security::ResolvedPath::Verified(_) => return Some(current),
+            crate::fs_security::ResolvedPath::NotFound => {}
+            crate::fs_security::ResolvedPath::Denied
+            | crate::fs_security::ResolvedPath::TimedOut => return None,
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+
+    None
+}
+
 fn git_toplevel_tcc_safe(snapshot: &Value, cwd: &Path) -> Option<PathBuf> {
     if should_use_broker_for_toplevel(snapshot, cwd) {
         if crate::tcc_broker::is_in_process_broker_dispatch() {
             // Inside in-process dispatch this thread is already running the
             // routing path: starting a probe would recurse into it, and
             // waiting on another thread's probe can strand the dispatch. Only
-            // evidence that already exists may be read here, so a status the
-            // runtime legitimately observed moments ago still yields its root.
-            return cached_git_status_read_only(cwd).map(|status| status.root);
+            // evidence that already exists may be read here, or — when the
+            // host already holds valid cached TCC auth — a bounded `.git`
+            // check without renewing auth.
+            if let Some(status) = cached_git_status_read_only(cwd) {
+                return Some(status.root);
+            }
+            if crate::tcc_auth::managed_host_protected_roots_ready_cached() {
+                return git_toplevel_bounded(cwd);
+            }
+            return None;
+        }
+        if !implicit_broker_git_probe_allowed(snapshot, cwd) {
+            return None;
         }
         return cached_git_status(snapshot, cwd).map(|status| status.root);
     }
@@ -988,7 +1018,13 @@ fn git_statuses(snapshot: &Value, roots: &[PathBuf]) -> HashMap<PathBuf, GitStat
             .map(|root| {
                 let root = root.clone();
                 scope.spawn(move || {
-                    let status = cached_git_status(snapshot, &root);
+                    let status = if should_use_stable_broker(snapshot, &root)
+                        && !implicit_broker_git_probe_allowed(snapshot, &root)
+                    {
+                        None
+                    } else {
+                        cached_git_status(snapshot, &root)
+                    };
                     (root, status)
                 })
             })
@@ -1423,6 +1459,66 @@ fn should_use_stable_broker(snapshot: &Value, path: &Path) -> bool {
     // into a protected folder is still routed to the broker without ever
     // parking the caller on the protected target itself.
     crate::macos_permissions::is_protected_user_path(path)
+}
+
+fn implicit_broker_git_probe_allowed(snapshot: &Value, root: &Path) -> bool {
+    if !crate::tcc_broker::in_process_readonly_enabled() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        !implicit_git_probe_requires_protected_auth(snapshot, root)
+            || crate::tcc_auth::managed_host_protected_roots_ready_cached()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (snapshot, root);
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn implicit_git_probe_requires_protected_auth(snapshot: &Value, path: &Path) -> bool {
+    if crate::macos_permissions::is_protected_user_path_lexical(path)
+        || snapshot_declares_protected_repo_storage(snapshot, path)
+        || crate::macos_permissions::is_protected_user_path(path)
+    {
+        return true;
+    }
+    is_herdr_managed_worktree(path) && worktree_gitdir_requires_protected_auth(path)
+}
+
+#[cfg(target_os = "macos")]
+fn worktree_gitdir_requires_protected_auth(path: &Path) -> bool {
+    let real_dot_git = match crate::fs_security::resolve_bounded(&path.join(".git")) {
+        crate::fs_security::ResolvedPath::Verified(real) => real,
+        crate::fs_security::ResolvedPath::NotFound => return false,
+        crate::fs_security::ResolvedPath::Denied | crate::fs_security::ResolvedPath::TimedOut => {
+            return true;
+        }
+    };
+    if crate::macos_permissions::is_protected_user_path_lexical(&real_dot_git) {
+        return true;
+    }
+    if !real_dot_git.is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&real_dot_git) else {
+        return true;
+    };
+    let Some(raw) = content.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    let git_dir = PathBuf::from(raw);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        path.join(git_dir)
+    };
+    crate::macos_permissions::is_protected_user_path(&git_dir)
 }
 
 fn is_herdr_managed_worktree(path: &Path) -> bool {
@@ -2640,21 +2736,47 @@ mod tests {
             invalidate_git_status_cache_all();
             reset_derive_routing_call_count();
             let full = derive(&snapshot);
-            assert_eq!(derive_routing_call_count(), 1);
+            assert_eq!(derive_routing_call_count(), 0);
             let full_project = full.projects.get(&repo).expect("repo cwd missing");
             assert_eq!(full_project.vcs, None);
             assert!(!full_project.managed);
         }
 
-        // Outside dispatch, derive_routing enters broker once (inner depth 2) and stops.
+        // Outside dispatch without cached host TCC authorization, implicit
+        // derive_routing must not start a broker probe.
+        for (snap, path) in [(&snapshot, &repo), (&alias_snapshot, &alias)] {
+            invalidate_git_status_cache_all();
+            reset_derive_routing_call_count();
+            let topology = derive_routing(snap);
+            assert_eq!(derive_routing_call_count(), 1);
+            let project = topology.projects.get(path).expect("cwd missing");
+            assert_eq!(project.vcs, None);
+            assert!(!project.managed);
+        }
+
+        // With valid cached host TCC authorization, outside-dispatch derive and
+        // derive_routing enter broker once, prove the Git root via bounded
+        // `.git` lookup inside dispatch, and stop without recursing.
+        let (controller, _host_tcc_guard) =
+            activate_test_host_tcc(&home, 60_000, true, Arc::new(|| 1_700_000_000_000));
+        assert!(controller.verify_now().ready);
+
+        invalidate_git_status_cache_all();
+        reset_derive_routing_call_count();
+        let full = derive(&snapshot);
+        assert_eq!(derive_routing_call_count(), 1);
+        let full_project = full.projects.get(&repo).expect("repo cwd missing");
+        assert_eq!(full_project.vcs, Some("git"));
+        assert!(full_project.managed);
+
         for (snap, path) in [(&snapshot, &repo), (&alias_snapshot, &alias)] {
             invalidate_git_status_cache_all();
             reset_derive_routing_call_count();
             let topology = derive_routing(snap);
             assert_eq!(derive_routing_call_count(), 2);
             let project = topology.projects.get(path).expect("cwd missing");
-            assert_eq!(project.vcs, None);
-            assert!(!project.managed);
+            assert_eq!(project.vcs, Some("git"));
+            assert!(project.managed);
         }
     }
 
@@ -2981,5 +3103,225 @@ mod tests {
             !err.contains("inside a macOS TCC-protected folder"),
             "timeout must not be folded into protected-folder error: {err}"
         );
+    }
+
+    /// user resolves Git root inside dispatch | Given an in-process dispatch
+    /// context and a protected Git repo | When `git_toplevel_tcc_safe` runs on
+    /// a cache hit, a cache miss with valid auth, a `.git` timeout, and an
+    /// expired auth state | Then cache hits skip `.git` probes, valid misses
+    /// run a bounded `.git` lookup, timeouts fail closed to `None`, and
+    /// expired auth returns `None` with zero `.git` probes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_dispatch_bounded_git_lookup_runs_only_on_cache_miss_with_valid_auth() {
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, _base, home) = setup_test_home();
+        let repo = home.join("Documents/dispatch-git-repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        let snapshot = test_workspace_snapshot(&repo, None);
+
+        let now_ms = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+        let clock = now_ms.clone();
+        let (controller, _host_tcc_guard) = activate_test_host_tcc(
+            &home,
+            5_000,
+            true,
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+        assert!(controller.verify_now().ready);
+
+        invalidate_git_status_cache_all();
+        reset_git_status_probe_count(&repo);
+        GIT_STATUS_CACHE
+            .get_or_init(|| Mutex::new(GitStatusCacheState::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .insert(
+                repo.clone(),
+                GitStatusCacheEntry {
+                    expires_at: cache_now() + GIT_STATUS_CACHE_TTL,
+                    value: Some(GitStatus {
+                        root: repo.clone(),
+                        dirty: false,
+                        changed_files: 0,
+                        source: "tcc_broker",
+                        repo_identity: None,
+                    }),
+                    repo_identity: None,
+                },
+            );
+
+        let _dispatch = crate::tcc_broker::InProcessBrokerDispatchGuard::enter();
+        crate::fs_security::clear_resolution_faults();
+
+        // 1. Cache hit skips bounded `.git` lookup.
+        assert_eq!(git_toplevel_tcc_safe(&snapshot, &repo), Some(repo.clone()));
+        assert_eq!(crate::fs_security::resolution_count(&repo.join(".git")), 0);
+
+        // 2. Cache miss with valid cached auth uses bounded `.git` lookup.
+        advance_git_status_clock(GIT_STATUS_CACHE_TTL + Duration::from_millis(1));
+        assert_eq!(git_toplevel_tcc_safe(&snapshot, &repo), Some(repo.clone()));
+        assert_eq!(crate::fs_security::resolution_count(&repo.join(".git")), 1);
+        assert_eq!(git_status_probe_count(&repo), 0);
+
+        // 3. `.git` timeout fails closed to `None`.
+        crate::fs_security::inject_resolution_fault(
+            &repo.join(".git"),
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        assert_eq!(git_toplevel_tcc_safe(&snapshot, &repo), None);
+        crate::fs_security::clear_resolution_faults();
+
+        // 4. Expired auth inside dispatch returns `None` without resolving `.git`.
+        now_ms.fetch_add(6_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        assert_eq!(git_toplevel_tcc_safe(&snapshot, &repo), None);
+        assert_eq!(crate::fs_security::resolution_count(&repo.join(".git")), 0);
+    }
+
+    /// user inspects projects without renewing TCC auth | Given single-host
+    /// mode with declared protected Git roots and a worktree backed by a
+    /// protected repo | When `projects::derive` runs with expired auth and
+    /// then after an explicit `verify_now()` | Then expired auth triggers zero
+    /// TCC or Git probes without poisoning the cache, and existing valid auth
+    /// lets the next `derive` observe Git status without renewing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_implicit_discovery_uses_only_existing_auth_without_renewing() {
+        let _env_guard = crate::test_env::lock();
+        let (_dir_cleanup, _home_guard, _base, home) = setup_test_home();
+
+        let declared_repo = home.join("Documents/declared-repo");
+        fs::create_dir_all(&declared_repo).unwrap();
+        run_test_git(&declared_repo, &["init", "-q"]);
+        fs::write(declared_repo.join("dirty.txt"), "dirty\n").unwrap();
+
+        let protected_repo = home.join("Documents/protected-repo");
+        let protected_worktree = home.join(".herdr/worktrees/protected-repo/feat");
+        fs::create_dir_all(&protected_repo).unwrap();
+        fs::create_dir_all(protected_worktree.parent().unwrap()).unwrap();
+        run_test_git(&protected_repo, &["init", "-q"]);
+        fs::write(protected_repo.join("README.md"), "init\n").unwrap();
+        run_test_git(&protected_repo, &["add", "README.md"]);
+        run_test_git(
+            &protected_repo,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        run_test_git(
+            &protected_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                protected_worktree.to_str().unwrap(),
+            ],
+        );
+        fs::write(protected_worktree.join("wt-dirty.txt"), "dirty\n").unwrap();
+
+        let config_dir = home.join(".config/herdr-mcp");
+        fs::create_dir_all(&config_dir).unwrap();
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes_c = probes.clone();
+        let now_ms = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+        let clock = now_ms.clone();
+        let identity = crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            Some(crate::tcc_auth::managed_host_bundle_path(&home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            5_000,
+            Arc::new(move || {
+                probes_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::tcc_auth::BoundedProbeOutcome::Granted
+            }),
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::Relaxed)),
+        ));
+        let _host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(controller.clone());
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+
+        assert!(controller.verify_now().ready);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Expire host TCC auth before implicit discovery.
+        now_ms.fetch_add(6_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+
+        let snapshot = json!({
+            "workspaces": [
+                {
+                    "workspace_id": "w1",
+                    "name": "declared",
+                    "worktree": {"checkout_path": declared_repo.to_string_lossy()},
+                },
+                {
+                    "workspace_id": "w2",
+                    "name": "wt",
+                    "worktree": {
+                        "checkout_path": protected_worktree.to_string_lossy(),
+                        "repo_root": protected_repo.to_string_lossy(),
+                    },
+                },
+            ],
+            "panes": [
+                {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": declared_repo.to_string_lossy()},
+                {"pane_id": "w2:p1", "workspace_id": "w2", "cwd": protected_worktree.to_string_lossy()},
+            ],
+            "agents": [],
+        });
+
+        invalidate_git_status_cache_all();
+        reset_git_status_probe_count(&declared_repo);
+        reset_git_status_probe_count(&protected_worktree);
+
+        let before = derive(&snapshot);
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "implicit discovery must never renew expired TCC auth"
+        );
+        assert_eq!(git_status_probe_count(&declared_repo), 0);
+        assert_eq!(git_status_probe_count(&protected_worktree), 0);
+        assert!(!before.projects[&declared_repo].git_status_observed);
+        assert!(!before.projects[&protected_worktree].git_status_observed);
+
+        // Explicitly verify auth, then implicit discovery uses existing auth
+        // without renewing and without having poisoned GIT_STATUS_CACHE.
+        assert!(controller.verify_now().ready);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let after = derive(&snapshot);
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "derive after verify_now must reuse existing auth without renewing"
+        );
+        assert!(after.projects[&declared_repo].git_status_observed);
+        assert!(after.projects[&declared_repo].dirty);
+        assert!(after.projects[&protected_worktree].git_status_observed);
+        assert!(after.projects[&protected_worktree].dirty);
     }
 }

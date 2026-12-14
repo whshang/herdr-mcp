@@ -1389,7 +1389,7 @@ pub(crate) fn fs_operation_target_path(
 ) -> Option<PathBuf> {
     let key = match op {
         "fs_read" | "fs_list" | "fs_image" | "fs_edit" | "fs_write" => "path",
-        "fs_grep" | "fs_patch" => "root",
+        "fs_grep" | "fs_patch" | "git" => "root",
         _ => return None,
     };
     let raw = arguments
@@ -1487,12 +1487,16 @@ pub(crate) fn check_protected_root_fs_request(op: &str, arguments: &Value) -> Op
         if crate::tcc_broker::is_broker_child_process() {
             return None;
         }
+        let controller = active_host_tcc();
+        if op == "git" && controller.is_none() {
+            return None;
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         let target = fs_operation_target_path(op, arguments, &home)?;
         if !macos_permissions::is_protected_user_path_lexical_for_home(&target, &home) {
             return None;
         }
-        let auth = if let Some(controller) = active_host_tcc() {
+        let auth = if let Some(controller) = controller {
             controller.verify_for_protected_exec()
         } else {
             let config_dir = crate::paths::RuntimePaths::discover()
@@ -1500,6 +1504,36 @@ pub(crate) fn check_protected_root_fs_request(op: &str, arguments: &Value) -> Op
                 .unwrap_or_else(|_| home.join(".config").join("herdr-mcp"));
             collect_runtime_tcc_auth(&config_dir, true)
         };
+        gate_protected_root_fs_request(true, op, arguments, &home, &auth)
+    }
+}
+
+/// Single-host Core pre-snapshot gate for fs and git requests.
+///
+/// Only runs on macOS when an active `HostTccController` is registered (never
+/// in a broker child, legacy broker route, or no-controller direct route).
+/// Ordinary paths outside protected folders return `None` with zero probes.
+pub(crate) fn check_protected_root_single_host_fs_git_request(
+    op: &str,
+    arguments: &Value,
+) -> Option<Value> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (op, arguments);
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if crate::tcc_broker::is_broker_child_process() {
+            return None;
+        }
+        let controller = active_host_tcc()?;
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let target = fs_operation_target_path(op, arguments, &home)?;
+        if !macos_permissions::is_protected_user_path_lexical_for_home(&target, &home) {
+            return None;
+        }
+        let auth = controller.verify_for_protected_exec();
         gate_protected_root_fs_request(true, op, arguments, &home, &auth)
     }
 }
@@ -4732,6 +4766,139 @@ mod tests {
         assert_eq!(recovered.probe, "host_verified");
         assert_eq!(started_probes.load(Ordering::SeqCst), 2);
         assert_eq!(max_concurrent_probes.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// user routes git under macOS TCC | Given a protected `root` argument for
+    /// `git` | When checked with and without an active `HostTccController` |
+    /// Then `git` extracts `root`, gates only when the single-host controller
+    /// is active, renews on expiry, refuses Denied, and leaves ordinary paths
+    /// untouched.
+    #[test]
+    fn user_single_host_git_gate_applies_only_with_active_controller() {
+        let _env_guard = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-tcc-git-gate-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        fs::create_dir_all(home.join("Documents/repo")).unwrap();
+        fs::create_dir_all(home.join("work/repo")).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let protected_git_args = json!({
+            "root": home.join("Documents/repo").to_string_lossy(),
+            "action": "status",
+        });
+        let ordinary_git_args = json!({
+            "root": home.join("work/repo").to_string_lossy(),
+            "action": "status",
+        });
+        assert_eq!(
+            fs_operation_target_path("git", &protected_git_args, &home),
+            Some(home.join("Documents/repo"))
+        );
+
+        let denied_auth = build_snapshot(
+            true,
+            TccAuthorizationState::Required,
+            None,
+            None,
+            Some("dev.herdr-mcp.host".to_owned()),
+            None,
+            None,
+            None,
+            "host_denied".to_owned(),
+            None,
+            Some("tcc_authorization_required".to_owned()),
+            Some(TCC_GRANT_NEXT_STEP.to_owned()),
+        );
+        let refusal =
+            gate_protected_root_fs_request(true, "git", &protected_git_args, &home, &denied_auth)
+                .expect("protected git root must be refused when auth is not Granted");
+        assert_eq!(refusal["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
+        assert_eq!(refusal["delivery_state"], "not_delivered");
+        assert_eq!(refusal["operation"], "git");
+        assert!(
+            gate_protected_root_fs_request(true, "git", &ordinary_git_args, &home, &denied_auth)
+                .is_none()
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let prev_home = std::env::var_os("HOME");
+            unsafe {
+                std::env::set_var("HOME", &home);
+            }
+            assert!(
+                check_protected_root_fs_request("git", &protected_git_args).is_none(),
+                "legacy/no-controller git route must stay ungated"
+            );
+            assert!(
+                check_protected_root_single_host_fs_git_request("git", &protected_git_args)
+                    .is_none(),
+                "single-host gate must be inactive without HostTccController"
+            );
+
+            let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let allow_probe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let now_ms = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+            let probes_c = probes.clone();
+            let allow_c = allow_probe.clone();
+            let now_c = now_ms.clone();
+            let controller = Arc::new(HostTccController::with_injected(
+                true,
+                config_dir.clone(),
+                None,
+                Some(managed_host_bundle_path(&home)),
+                "dev.herdr-mcp.host".to_owned(),
+                std::process::id(),
+                "test-boot".to_owned(),
+                None,
+                5_000,
+                Arc::new(move || {
+                    probes_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if allow_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        BoundedProbeOutcome::Granted
+                    } else {
+                        BoundedProbeOutcome::Denied
+                    }
+                }),
+                Arc::new(move || now_c.load(std::sync::atomic::Ordering::Relaxed)),
+            ));
+            let _guard = HostTccActiveGuard::activate(controller);
+
+            assert!(
+                check_protected_root_single_host_fs_git_request("git", &ordinary_git_args)
+                    .is_none()
+            );
+            assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            assert!(
+                check_protected_root_single_host_fs_git_request("git", &protected_git_args)
+                    .is_none()
+            );
+            assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            now_ms.fetch_add(6_000, std::sync::atomic::Ordering::Relaxed);
+            allow_probe.store(false, std::sync::atomic::Ordering::SeqCst);
+            let denied =
+                check_protected_root_single_host_fs_git_request("git", &protected_git_args)
+                    .expect("expired controller renewed into Denied must refuse protected git");
+            assert_eq!(denied["code"], TCC_AUTHORIZATION_REQUIRED_CODE);
+            assert_eq!(denied["delivery_state"], "not_delivered");
+            assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            unsafe {
+                match prev_home {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
