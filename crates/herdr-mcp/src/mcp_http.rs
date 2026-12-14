@@ -1293,12 +1293,17 @@ impl AdmissionPool {
     }
 
     fn submit(&'static self, job: AdmissionJob) -> Result<(), HttpAdmissionError> {
+        // Queue the job and decide on a new worker in one critical section, the
+        // same one an idle worker uses to decide to exit: either a worker sees
+        // this job, or this submitter sees that worker gone and spawns another.
         let need_spawn = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let need = state.idle <= state.queue.len() && state.spawned < self.limit;
+            state.queue.push_back(job);
+            let need = state.idle < state.queue.len() && state.spawned < self.limit;
             if need {
                 state.spawned += 1;
             }
+            self.wake.notify_one();
             need
         };
         if need_spawn
@@ -1312,9 +1317,6 @@ impl AdmissionPool {
                 "backend admission worker spawn failed: {err}"
             )));
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.queue.push_back(job);
-        self.wake.notify_one();
         Ok(())
     }
 
@@ -1328,7 +1330,7 @@ impl AdmissionPool {
         }
 
         const IDLE_TTL: Duration = Duration::from_secs(30);
-        let _guard = WorkerGuard(self);
+        let guard = WorkerGuard(self);
         loop {
             let job = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1344,6 +1346,11 @@ impl AdmissionPool {
                     state = next_state;
                     state.idle = state.idle.saturating_sub(1);
                     if wait_res.timed_out() && state.queue.is_empty() {
+                        // Leave under the same lock a submitter reads, so it
+                        // never counts this exiting worker and queues a job
+                        // that no thread will take.
+                        state.spawned = state.spawned.saturating_sub(1);
+                        std::mem::forget(guard);
                         return;
                     }
                 }
