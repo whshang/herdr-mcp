@@ -7316,6 +7316,10 @@ mod tests {
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
+                if matches!(args.first().copied(), Some("new-session" | "start-server")) {
+                    crate::test_env::ensure_tmux_server_watchdog(&self.tmux_bin, &self.socket)
+                        .expect("arm tmux server watchdog");
+                }
             }
 
             fn kill_server(&self) -> Result<(), String> {
@@ -8366,33 +8370,8 @@ mod tests {
         };
 
         // Isolated tmux server with one pane printing a unique marker.
-        let tag = format!("mix-{}", std::process::id());
-        let base = if std::path::Path::new("/private/tmp").is_dir() {
-            std::path::PathBuf::from("/private/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = base.join(format!("hm-mix-{}", tag));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("s.sock");
-        let run_tmux = |args: &[&str]| {
-            let mut cmd = std::process::Command::new(&tmux_bin);
-            cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-            cmd.arg("-f")
-                .arg("/dev/null")
-                .arg("-S")
-                .arg(&socket)
-                .args(args);
-            let out = cmd.output().expect("tmux command");
-            assert!(
-                out.status.success(),
-                "tmux {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run_tmux(&[
+        let tmux_srv = live_tmux_tests::TestTmuxServer::new(&tmux_bin, "mix");
+        tmux_srv.run(&[
             "new-session",
             "-d",
             "-x",
@@ -8403,36 +8382,13 @@ mod tests {
             "mixs",
             "sh",
         ]);
-        run_tmux(&[
+        tmux_srv.run(&[
             "send-keys",
             "-t",
             "mixs",
             "echo TMUX_MIX_MARKER; sleep 60",
             "Enter",
         ]);
-        struct TmuxGuard {
-            tmux_bin: std::path::PathBuf,
-            socket: std::path::PathBuf,
-            dir: std::path::PathBuf,
-        }
-        impl Drop for TmuxGuard {
-            fn drop(&mut self) {
-                let mut cmd = std::process::Command::new(&self.tmux_bin);
-                cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-                let _ = cmd
-                    .arg("-N")
-                    .arg("-S")
-                    .arg(&self.socket)
-                    .arg("kill-server")
-                    .output();
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-        let _guard = TmuxGuard {
-            tmux_bin: tmux_bin.clone(),
-            socket: socket.clone(),
-            dir: dir.clone(),
-        };
 
         // Mock rex endpoint.
         let server = MockServer::start(full_behavior(CANNED_SCREEN)).await;
@@ -8441,7 +8397,7 @@ mod tests {
         let mut terminals = TerminalsConfig::default();
         terminals
             .tmux
-            .insert("dev".to_owned(), socket.to_string_lossy().into_owned());
+            .insert("dev".to_owned(), tmux_srv.socket_str());
         terminals.rex.insert("work".to_owned(), rex_socket);
 
         // Give the tmux pane a moment to print.
@@ -13631,6 +13587,10 @@ mod tests {
                 args,
                 String::from_utf8_lossy(&out.stderr)
             );
+            if matches!(args.first().copied(), Some("new-session" | "start-server")) {
+                crate::test_env::ensure_tmux_server_watchdog(&self.tmux_bin, &self.socket)
+                    .expect("arm tmux server watchdog");
+            }
         }
 
         fn run_no_start(&self, args: &[&str]) -> std::process::Output {
