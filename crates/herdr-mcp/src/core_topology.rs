@@ -51,7 +51,7 @@ pub(crate) enum ExecSnapshotOutcome {
 /// session to the single admitted Core endpoint, then intersects local layout
 /// space members with C0-eligible local terminals. Terminal labels, space
 /// names, folders, focus, and recent lists never decide membership.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn exec_snapshot(client: &HerdrCoreClient, prompt: &PromptRegistry) -> Result<Value, Value> {
     let (listed, layout_doc) = client.list_terminals_and_workspace_layout()?;
     let (excluded, gaps) = prompt

@@ -2968,6 +2968,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn read_only_protected_exec_uses_a_reclaimed_one_shot_pane() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
@@ -3064,6 +3067,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn one_shot_send_text_failure_registers_a_trackable_pane_session() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
@@ -3162,6 +3168,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn one_shot_timeout_reports_unreclaimed_pane_when_close_fails() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
@@ -3301,6 +3310,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn one_shot_pane_rename_failure_is_observable_on_timeout() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
@@ -3382,6 +3394,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn parallel_read_only_protected_execs_do_not_contend_for_the_utility_pane() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
@@ -3468,6 +3483,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn run_durable_protected_documents_root_uses_utility_path_on_control_plane_failure() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
@@ -3608,6 +3626,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn run_durable_protected_root_reports_pre_start_evidence_on_prepare_failure() {
+        // Reads the process-global HOME; other tests point HOME at temp
+        // dirs under this lock, so the read must be serialized with them.
+        let _env_guard = crate::test_env::lock();
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
