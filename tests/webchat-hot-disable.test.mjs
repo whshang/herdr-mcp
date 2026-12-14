@@ -809,6 +809,8 @@ function createWakeContentHarness(options = {}) {
     insertMainDeferred = null,
     accountIdentityDeferred = null,
     registerDeferred = null,
+    automationStateDeferreds = null,
+    registerDeferreds = null,
     automationStateEnabled = false,
   } = options;
 
@@ -952,6 +954,11 @@ function createWakeContentHarness(options = {}) {
             return;
           }
           if (msg?.type === "h2w_automation_state") {
+            if (Array.isArray(automationStateDeferreds) && automationStateDeferreds.length > 0) {
+              const deferred = automationStateDeferreds.shift();
+              void deferred.promise.then((r) => cb?.(r ?? { ok: true, enabled: automationStateEnabled, runtime_available: true, labels: {} }));
+              return;
+            }
             cb?.({ ok: true, enabled: automationStateEnabled, runtime_available: true, labels: {} });
             return;
           }
@@ -972,6 +979,11 @@ function createWakeContentHarness(options = {}) {
             return;
           }
           if (msg?.type === "h2w_register") {
+            if (Array.isArray(registerDeferreds) && registerDeferreds.length > 0) {
+              const deferred = registerDeferreds.shift();
+              void deferred.promise.then((r) => cb?.(r));
+              return;
+            }
             if (registerDeferred) {
               void registerDeferred.promise.then((r) => cb?.(r));
               return;
@@ -1028,7 +1040,12 @@ function createWakeContentHarness(options = {}) {
     vm.runInContext(deepseekSource, context, { filename: "deepseek.js" });
   }
   if (accountIdentityDeferred) {
-    context.__H2W_ADAPTER__.getAccountNativeIdentity = async () => accountIdentityDeferred.promise;
+    let identityCallCount = 0;
+    context.__H2W_ADAPTER__.getAccountNativeIdentity = async () => {
+      identityCallCount += 1;
+      if (identityCallCount === 1) return accountIdentityDeferred.promise;
+      return new Promise(() => {});
+    };
   }
   const origClear = vm.runInContext("BaseAdapter.prototype.fillInput", context);
   vm.runInContext("BaseAdapter.prototype", context).fillInput = function (text) {
@@ -1720,5 +1737,116 @@ test(
     const freshSubmitRes = await freshSubmit;
     assert.equal(freshSubmitRes.ok, true);
     assert.ok(jb.dispatchedEvents.length >= 2);
+  },
+);
+
+test(
+  "user gets one fresh registration and no stale delayed Enter after re-enable following interrupted startup | Given DeepSeek and Gemini wake.js paused inside startup refreshAutomationState or deferred startup awaits with a delayed Enter in flight | When hot-disabled and re-enabled before startup finishes | Then exactly one h2w_register follows re-enable, duplicate enables do not re-register, and the cancelled delayed Enter never fires",
+  { timeout: 10000 },
+  async () => {
+    // 1. Startup IIFE paused inside refreshAutomationState with a cancelled h2w_wake 420ms delayed Enter.
+    const startupRefreshDeferred = createDeferred();
+    const wake = createWakeContentHarness({
+      site: "deepseek",
+      initialEnabled: true,
+      automationStateEnabled: true,
+      automationStateDeferreds: [startupRefreshDeferred],
+    });
+    await flushMicrotasks(12);
+    assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
+
+    const cancelledWake = wake.dispatchContentMessage({
+      type: "h2w_wake",
+      data: { template: "stale delayed enter", manual: true },
+    });
+    await flushMicrotasks(12);
+    assert.equal(wake.fillInputCalls.length, 1);
+
+    await wake.timers.advanceBy(100);
+    await wake.setExperimentalEnabled(false);
+    await wake.setExperimentalEnabled(true);
+    await flushMicrotasks(16);
+
+    assert.equal(
+      wake.sendBgCalls.filter((m) => m.type === "h2w_register").length,
+      1,
+      "re-enabling after interrupted startup IIFE must send one fresh h2w_register",
+    );
+
+    startupRefreshDeferred.resolve({ ok: true, enabled: true, runtime_available: true, labels: {} });
+    await flushMicrotasks(16);
+    // Duplicate enable must not restart an already-current registration.
+    await wake.setExperimentalEnabled(true);
+    await flushMicrotasks(12);
+
+    await wake.timers.advanceBy(5000);
+    await flushMicrotasks(12);
+
+    const cancelledRes = await cancelledWake;
+    assert.equal(cancelledRes.ok, false);
+    assert.equal(wake.enterEvents.length, 0);
+    assert.equal(wake.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+    const convInfo = await wake.dispatchContentMessage({ type: "h2w_get_convkey" });
+    assert.equal(convInfo.browserSessionRef, "br_sess_1");
+
+    // 2. runDeferredExperimentalWakeStartup paused inside refreshAutomationState with cancelled BaseAdapter.send() delayed Enter.
+    const deferredRefresh2 = createDeferred();
+    const wake2 = createWakeContentHarness({
+      site: "deepseek",
+      initialEnabled: false,
+      automationStateDeferreds: [deferredRefresh2],
+    });
+    await flushMicrotasks(12);
+    assert.equal(wake2.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
+
+    await wake2.setExperimentalEnabled(true);
+    assert.equal(wake2.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
+
+    wake2.context.__H2W_ADAPTER__.send("stale base enter");
+    await wake2.timers.advanceBy(50);
+    await wake2.setExperimentalEnabled(false);
+    await wake2.setExperimentalEnabled(true);
+    await flushMicrotasks(16);
+
+    assert.equal(
+      wake2.sendBgCalls.filter((m) => m.type === "h2w_register").length,
+      1,
+      "re-enabling after interrupted deferred startup must send one fresh h2w_register",
+    );
+
+    deferredRefresh2.resolve({ ok: true, enabled: false, runtime_available: true, labels: {} });
+    await wake2.setExperimentalEnabled(true);
+    await wake2.timers.advanceBy(5000);
+    await flushMicrotasks(12);
+
+    assert.equal(wake2.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+    assert.equal(wake2.enterEvents.length, 0);
+    const convInfo2 = await wake2.dispatchContentMessage({ type: "h2w_get_convkey" });
+    assert.equal(convInfo2.browserSessionRef, "br_sess_1");
+
+    // 3. runDeferredExperimentalWakeStartup cancelled mid-registerCurrentConversation re-registers once on re-enable.
+    const staleRegDeferred = createDeferred();
+    const wake3 = createWakeContentHarness({
+      site: "gemini",
+      initialEnabled: false,
+      registerDeferreds: [staleRegDeferred],
+    });
+    await flushMicrotasks(12);
+    await wake3.setExperimentalEnabled(true);
+    await flushMicrotasks(12);
+    assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+
+    await wake3.setExperimentalEnabled(false);
+    await wake3.setExperimentalEnabled(true);
+    await flushMicrotasks(16);
+    assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 2);
+
+    staleRegDeferred.resolve({ ok: false, error: "experimental-site-disabled" });
+    await wake3.setExperimentalEnabled(true);
+    await flushMicrotasks(12);
+
+    assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 2);
+    const convInfo3 = await wake3.dispatchContentMessage({ type: "h2w_get_convkey" });
+    assert.equal(convInfo3.browserSessionRef, "br_sess_1");
   },
 );

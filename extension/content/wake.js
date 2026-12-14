@@ -63,7 +63,9 @@ function normalizeHerdrMentionAlias(value) {
   let experimentalSiteEpoch = experimentalFlag ? 1 : 0;
   let activeWakeSiteEpoch = null;
   let wakeBodyInitialized = false;
-  let wakeStartupStarted = false;
+  let wakeStartupCompleted = false;
+  let wakeStartupInFlightEpoch = null;
+  let wakeStartupRunSeq = 0;
   let wakeWatchersMounted = false;
   let sawExperimentalStorageChange = false;
 
@@ -109,11 +111,20 @@ function normalizeHerdrMentionAlias(value) {
       return false;
     }
     if (!wakeBodyInitialized) return false;
-    if (!wakeStartupStarted) {
-      void runDeferredExperimentalWakeStartup(experimentalSiteEpoch);
-      return true;
+    if (!wakeStartupCompleted) {
+      if (wakeStartupInFlightEpoch !== experimentalSiteEpoch) {
+        void runDeferredExperimentalWakeStartup(experimentalSiteEpoch);
+        return true;
+      }
+      return false;
     }
     if (!wakeWatchersMounted) ensureWakeWatchersMounted();
+    const convKey = typeof ADAPTER.getConversationKey === "function"
+      ? ADAPTER.getConversationKey()
+      : null;
+    if (convKey && registeredConvKey !== convKey && !registrationInFlight.has(convKey)) {
+      void registerCurrentConversation("re-enable");
+    }
     return false;
   }
 
@@ -4160,9 +4171,9 @@ function normalizeHerdrMentionAlias(value) {
               return;
             }
           } else {
-            const wasStarted = wakeStartupStarted;
+            const prevStartupRunSeq = wakeStartupRunSeq;
             void syncExperimentalSiteStateFromStorage().then((active) => {
-              if (!active || (!wasStarted && wakeStartupStarted)) return;
+              if (!active || wakeStartupRunSeq !== prevStartupRunSeq) return;
               void refreshAutomationState().then(() => {
                 syncAutomationPermissionWatch();
                 if (usesOperationalHud()) void refreshPageHud();
@@ -6952,25 +6963,35 @@ function normalizeHerdrMentionAlias(value) {
   }
 
   async function runDeferredExperimentalWakeStartup(siteEpoch) {
-    if (!runtimeAlive() || wakeStartupStarted || !isExperimentalSiteEpochCurrent(siteEpoch)) return;
-    wakeStartupStarted = true;
-    try { document.documentElement?.setAttribute(QUEUED_INSERT_OWNER_ATTR, queuedInsertOwnerId); } catch (_) {}
+    if (!runtimeAlive() || wakeStartupCompleted || wakeStartupInFlightEpoch === siteEpoch || !isExperimentalSiteEpochCurrent(siteEpoch)) {
+      return;
+    }
+    wakeStartupInFlightEpoch = siteEpoch;
+    wakeStartupRunSeq += 1;
     try {
-      chrome.runtime.sendMessage({
-        type: "h2w_hello",
-        version: H2W_CONTENT_VERSION,
-        registrationInstanceId,
-        documentGeneration: registrationDocumentGeneration,
-      });
-    } catch (e) {}
-    installBfcacheLifecycleListeners();
-    await refreshAutomationState();
-    if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
-    await registerCurrentConversation("startup");
-    if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
-    await reconcileConversationHealthAfterLoad();
-    if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
-    ensureWakeWatchersMounted();
+      try { document.documentElement?.setAttribute(QUEUED_INSERT_OWNER_ATTR, queuedInsertOwnerId); } catch (_) {}
+      try {
+        chrome.runtime.sendMessage({
+          type: "h2w_hello",
+          version: H2W_CONTENT_VERSION,
+          registrationInstanceId,
+          documentGeneration: registrationDocumentGeneration,
+        });
+      } catch (e) {}
+      installBfcacheLifecycleListeners();
+      await refreshAutomationState();
+      if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
+      await registerCurrentConversation("startup");
+      if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
+      await reconcileConversationHealthAfterLoad();
+      if (!isExperimentalSiteEpochCurrent(siteEpoch)) return;
+      wakeStartupCompleted = true;
+      ensureWakeWatchersMounted();
+    } finally {
+      if (wakeStartupInFlightEpoch === siteEpoch) {
+        wakeStartupInFlightEpoch = null;
+      }
+    }
   }
 
   wakeBodyInitialized = true;
@@ -6978,52 +6999,61 @@ function normalizeHerdrMentionAlias(value) {
   (async () => {
     if (!runtimeAlive()) return;
     if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) return;
-    if (typeof wakeStartupStarted !== "undefined") {
-      if (wakeStartupStarted) return;
-      wakeStartupStarted = true;
-    }
     const startupEpoch = typeof currentExperimentalSiteEpoch === "function"
       ? currentExperimentalSiteEpoch()
       : null;
-    try {
-      chrome.runtime.sendMessage({
-        type: "h2w_hello",
-        version: H2W_CONTENT_VERSION,
-        registrationInstanceId,
-        documentGeneration: registrationDocumentGeneration,
-      });
-    } catch (e) {}
-    installBfcacheLifecycleListeners();
-    await refreshAutomationState();
-    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
-    await registerCurrentConversation("startup");
-    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
-    await reconcileConversationHealthAfterLoad();
-    if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
-    if (typeof wakeWatchersMounted !== "undefined") wakeWatchersMounted = true;
-    startConversationRouteWatch();
-    // ChatGPT Connector permission cards can appear outside wake-up, so watch continuously.
-    syncAutomationPermissionWatch();
-    // The operational HUD is shared by ChatGPT and the JSON-bridge sites.
-    // ChatGPT-only idle/recovery watchers remain scoped to ChatGPT below.
-    if (usesOperationalHud()) {
-      startPageHud();
+    if (typeof wakeStartupCompleted !== "undefined" && wakeStartupCompleted) return;
+    if (typeof wakeStartupInFlightEpoch !== "undefined") {
+      if (wakeStartupInFlightEpoch === startupEpoch) return;
+      wakeStartupInFlightEpoch = startupEpoch;
     }
-    // Talk-without-tools: watch turn boundaries and ask background to check MCP activity.
-    if (ADAPTER.name === "chatgpt") {
-      startIdleNudgeWatch();
-      startConversationHealthWatch();
-      if (!isTurnInProgress()) {
-        try {
-          chrome.runtime.sendMessage({
-            type: "h2w_durable_archive_ready",
-            convKey: ADAPTER.getConversationKey(),
-            trigger: "startup-idle",
-          });
-        } catch (_) {}
+    if (typeof wakeStartupRunSeq === "number") wakeStartupRunSeq += 1;
+    try {
+      try {
+        chrome.runtime.sendMessage({
+          type: "h2w_hello",
+          version: H2W_CONTENT_VERSION,
+          registrationInstanceId,
+          documentGeneration: registrationDocumentGeneration,
+        });
+      } catch (e) {}
+      installBfcacheLifecycleListeners();
+      await refreshAutomationState();
+      if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
+      await registerCurrentConversation("startup");
+      if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
+      await reconcileConversationHealthAfterLoad();
+      if (typeof isExperimentalSiteEpochCurrent === "function" && !isExperimentalSiteEpochCurrent(startupEpoch)) return;
+      if (typeof wakeStartupCompleted !== "undefined") wakeStartupCompleted = true;
+      if (typeof wakeWatchersMounted !== "undefined") wakeWatchersMounted = true;
+      startConversationRouteWatch();
+      // ChatGPT Connector permission cards can appear outside wake-up, so watch continuously.
+      syncAutomationPermissionWatch();
+      // The operational HUD is shared by ChatGPT and the JSON-bridge sites.
+      // ChatGPT-only idle/recovery watchers remain scoped to ChatGPT below.
+      if (usesOperationalHud()) {
+        startPageHud();
       }
-      // Resume a self-archive persisted before a page reload.
-      if (readPendingSelfArchives().length > 0) schedulePendingSelfArchiveDrain();
+      // Talk-without-tools: watch turn boundaries and ask background to check MCP activity.
+      if (ADAPTER.name === "chatgpt") {
+        startIdleNudgeWatch();
+        startConversationHealthWatch();
+        if (!isTurnInProgress()) {
+          try {
+            chrome.runtime.sendMessage({
+              type: "h2w_durable_archive_ready",
+              convKey: ADAPTER.getConversationKey(),
+              trigger: "startup-idle",
+            });
+          } catch (_) {}
+        }
+        // Resume a self-archive persisted before a page reload.
+        if (readPendingSelfArchives().length > 0) schedulePendingSelfArchiveDrain();
+      }
+    } finally {
+      if (typeof wakeStartupInFlightEpoch !== "undefined" && wakeStartupInFlightEpoch === startupEpoch) {
+        wakeStartupInFlightEpoch = null;
+      }
     }
   })();
 
