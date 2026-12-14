@@ -976,3 +976,948 @@ test("context pressure persists metadata only and proactive rollover is fail-clo
   assert.equal(pressure.shouldAutoRollover({ ...base, mutationPending: true }), false);
   assert.equal(pressure.shouldAutoRollover({ ...base, handoffStatus: "summary_requested" }), false);
 });
+
+function sliceSource(source, startMarker, endMarker, what) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
+  return source.slice(start, end);
+}
+
+function createVirtualClock(initialMs = 1_000_000) {
+  let currentMs = initialMs;
+  let nextId = 1;
+  const timers = new Map();
+  async function flushMicrotasks(turns = 16) {
+    for (let i = 0; i < turns; i += 1) await Promise.resolve();
+  }
+  return {
+    now: () => currentMs,
+    setTimer(fn, delayMs = 0) {
+      const id = nextId++;
+      const at = currentMs + Math.max(0, Number(delayMs) || 0);
+      timers.set(id, { id, at, fn });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    async advance(ms) {
+      const target = currentMs + Math.max(0, Number(ms) || 0);
+      await flushMicrotasks();
+      while (true) {
+        let nextTimer = null;
+        for (const entry of timers.values()) {
+          if (entry.at <= target && (!nextTimer || entry.at < nextTimer.at || (entry.at === nextTimer.at && entry.id < nextTimer.id))) {
+            nextTimer = entry;
+          }
+        }
+        if (!nextTimer) break;
+        timers.delete(nextTimer.id);
+        currentMs = nextTimer.at;
+        nextTimer.fn();
+        await flushMicrotasks();
+      }
+      currentMs = target;
+      await flushMicrotasks();
+    },
+    flushMicrotasks,
+  };
+}
+
+function createBrowserRegistryRecoveryHarness({ tabs = [], tabMessageHandler = null, clock = createVirtualClock() } = {}) {
+  const backgroundSource = fs.readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const ownershipSource = sliceSource(
+    backgroundSource,
+    "// ---- WebChat registration ownership and document generation (begin) ----",
+    "// ---- WebChat registration ownership and document generation (end) ----",
+    "ownership helpers",
+  );
+  const convInfoTabSource = sliceSource(
+    backgroundSource,
+    "function enrichConversationInfoWithBrowserScope(",
+    "\n// ---- ChatGPT MAIN-world",
+    "conversationInfoForTab",
+  );
+  const recoverRegistrySource = sliceSource(
+    backgroundSource,
+    "async function recoverOpenChatGptBrowserRegistry()",
+    "\n// ---- #632 browser endpoint runtime reconciliation (begin) ----",
+    "recoverOpenChatGptBrowserRegistry",
+  );
+  const urlParserSource = sliceSource(
+    backgroundSource,
+    "function browserConversationInfoFromSupportedUrl(",
+    "\nfunction enrichConversationInfoWithBrowserScope(",
+    "browserConversationInfoFromSupportedUrl",
+  );
+  const registrySource = sliceSource(
+    backgroundSource,
+    "const UUID_RE =",
+    "\nconst RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS =",
+    "PROVIDER_REGISTRY",
+  );
+
+  const logs = [];
+  const reloadCalls = [];
+  const probedTabs = [];
+
+  const chatGptConversationInfo = (rawUrl) => {
+    const m = String(rawUrl || "").match(/^https:\/\/chatgpt\.com\/c\/([^/?#]+)/);
+    if (!m) return null;
+    return {
+      site: "chatgpt",
+      conversation_id: m[1],
+      project_id: null,
+      convKey: `https://chatgpt.com/c/${m[1]}`,
+    };
+  };
+
+  const chrome = {
+    tabs: {
+      query: async () => tabs,
+      get: async (tabId) => tabs.find((t) => t.id === tabId) || null,
+      reload: async (tabId) => { reloadCalls.push(tabId); },
+      sendMessage: async (tabId, msg) => {
+        probedTabs.push({ tabId, msg, at: clock.now() });
+        if (tabMessageHandler) return tabMessageHandler(tabId, msg);
+        return null;
+      },
+    },
+  };
+
+  const api = new Function(
+    "chrome",
+    "chatGptConversationInfo",
+    "callLog",
+    "setTimeout",
+    "clearTimeout",
+    `
+    const CFG = { experimentalZAiEnabled: false, experimentalDeepSeekEnabled: false, experimentalGeminiEnabled: false };
+    const experimentalSiteEnabled = () => false;
+    const TAB_RECOVERY_COOLDOWN_MS = 30000;
+    const BROWSER_RECOVERY_TAB_TIMEOUT_MS = 5000;
+    const BROWSER_RECOVERY_CHAIN_TIMEOUT_MS = 15000;
+    const BROWSER_RECOVERY_RETRY_COOLDOWN_MS = 30000;
+    const tabRecoveryAttemptAt = new Map();
+    const browserRegistryRecoveryCooldownUntil = new Map();
+    let browserRegistryRecoveryInFlight = null;
+    let browserRegistryRecoveryDiagnostics = {
+      last_run_started_at: null,
+      last_run_finished_at: null,
+      last_duration_ms: 0,
+      total_tabs: 0,
+      observed: 0,
+      timed_out: 0,
+      failed: 0,
+      cooldown_skipped: 0,
+      chain_capped: false,
+      chain_capped_skipped: 0,
+      tab_timeout_ms: BROWSER_RECOVERY_TAB_TIMEOUT_MS,
+      chain_timeout_ms: BROWSER_RECOVERY_CHAIN_TIMEOUT_MS,
+      retry_cooldown_ms: BROWSER_RECOVERY_RETRY_COOLDOWN_MS,
+      active_cooldown_tabs: 0,
+      status: "idle",
+    };
+    const browserTabScopes = new Map();
+    const browserSessionTargets = new Map();
+    const waitForTabComplete = async () => {};
+    const sleep = async () => {};
+    const missingReceiverError = (e) => /receiving end does not exist|could not establish connection/i.test(String(e?.message || e || ""));
+    ${registrySource}
+    function supportedBrowserRegistryProviders() {
+      return PROVIDER_ENTRIES.filter((entry) => (entry.tier === "core" || entry.tier === "supported_dynamic") && typeof entry.parseConversation === "function");
+    }
+    ${ownershipSource}
+    ${urlParserSource}
+    ${convInfoTabSource}
+    ${recoverRegistrySource}
+    return {
+      conversationInfoForTab,
+      recoverOpenChatGptBrowserRegistry,
+      getDiagnostics: () => (typeof getBrowserRegistryRecoveryDiagnostics === "function" ? getBrowserRegistryRecoveryDiagnostics() : null),
+      clearCooldown: (tabId) => (typeof clearTabBrowserRegistryRecoveryCooldown === "function" ? clearTabBrowserRegistryRecoveryCooldown(tabId) : false),
+      browserTabScopes,
+      browserRegistryRecoveryCooldownUntil,
+    };
+    `,
+  )(
+    chrome,
+    chatGptConversationInfo,
+    (...args) => logs.push(args.join(" ")),
+    (fn, ms) => clock.setTimer(fn, ms),
+    (id) => clock.clearTimer(id),
+  );
+
+  return { api, logs, reloadCalls, probedTabs, clock };
+}
+
+test("user recovers healthy tabs when one tab hangs during browser registry recovery | Given two open ChatGPT tabs where tab 1 hangs in h2w_get_convkey and tab 2 responds normally | When recoverOpenChatGptBrowserRegistry runs with bounded per-tab timeout | Then tab 1 times out without reloading, tab 2 is still observed, and recovery diagnostics report the timeout", { timeout: 5000 }, async () => {
+  const clock = createVirtualClock();
+  const tabs = [
+    { id: 1, url: "https://chatgpt.com/c/11111111-1111-4111-8111-111111111111" },
+    { id: 2, url: "https://chatgpt.com/c/22222222-2222-4222-8222-222222222222" },
+  ];
+  const h = createBrowserRegistryRecoveryHarness({
+    tabs,
+    clock,
+    tabMessageHandler: (tabId) => {
+      if (tabId === 1) return new Promise(() => {});
+      return Promise.resolve({
+        site: "chatgpt",
+        url: tabs[1].url,
+        convKey: tabs[1].url,
+        browserSessionRef: "bs_tab2",
+        browserGeneration: 1,
+        registrationStatus: "registry_observed",
+      });
+    },
+  });
+
+  const recoveryPromise = h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await clock.advance(5000);
+  const result = await recoveryPromise;
+
+  assert.deepEqual(result, { observed: 1 });
+  assert.equal(h.reloadCalls.length, 0, "tab timeout must never force-reload a live tab");
+  assert.deepEqual(h.probedTabs.map((p) => p.tabId), [1, 2]);
+  const diag = h.api.getDiagnostics();
+  assert.ok(diag, "recovery diagnostics must be exposed");
+  assert.equal(diag.observed, 1);
+  assert.equal(diag.timed_out, 1);
+  assert.equal(diag.chain_capped, false);
+  assert.equal(diag.status, "partial_timeout");
+});
+
+test("user caps total wait across a multi-tab browser registry recovery chain | Given five open ChatGPT tabs that all hang past the per-tab timeout | When recoverOpenChatGptBrowserRegistry runs with a 5s per-tab budget and 15s whole-chain cap on a virtual clock | Then recovery stops at the 15s chain cap after three tabs, skips the remaining two tabs, and diagnostics record chain_capped with accurate counts", { timeout: 5000 }, async () => {
+  const clock = createVirtualClock();
+  const tabs = [11, 12, 13, 14, 15].map((id) => ({
+    id,
+    url: `https://chatgpt.com/c/${id}111111-1111-4111-8111-111111111111`,
+  }));
+  const h = createBrowserRegistryRecoveryHarness({
+    tabs,
+    clock,
+    tabMessageHandler: () => new Promise(() => {}),
+  });
+
+  const recoveryPromise = h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await clock.advance(5000);
+  await clock.advance(5000);
+  await clock.advance(5000);
+  const result = await recoveryPromise;
+
+  assert.deepEqual(result, { observed: 0 });
+  assert.deepEqual(h.probedTabs.map((p) => p.tabId), [11, 12, 13]);
+  assert.equal(h.reloadCalls.length, 0);
+  const diag = h.api.getDiagnostics();
+  assert.ok(diag, "chain-capped diagnostics must be exposed");
+  assert.equal(diag.timed_out, 3);
+  assert.equal(diag.chain_capped, true);
+  assert.equal(diag.chain_capped_skipped, 2);
+  assert.equal(diag.status, "chain_capped");
+  assert.ok(diag.last_duration_ms <= 15000);
+});
+
+test("user finishes a slow multi-project registration without cancelling it or returning stale account A on refresh timeout | Given a ChatGPT tab on account A that runs a slow 17s registration for account B while an explicit refreshObservation handshake hits its 5s bounded wait | When the recovery wait expires before registration finishes and the slow registration later completes at 17s | Then the timed-out refresh handshake returns no stale account A session ref, does not cancel the in-flight registration, and both content and background converge onto account B once the slow registration completes", { timeout: 5000 }, async () => {
+  const backgroundSource = fs.readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const wakeSource = fs.readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  const clock = createVirtualClock();
+  const CONV_ID = "33333333-3333-4333-8333-333333333333";
+  const CONV_KEY = `https://chatgpt.com/c/${CONV_ID}`;
+  const TAB_ID = 77;
+  const projects = Array.from({ length: 100 }, (_, i) => ({ id: `g-p-proj${i}`, name: `Project ${i}` }));
+
+  const ownershipSource = sliceSource(
+    backgroundSource,
+    "// ---- WebChat registration ownership and document generation (begin) ----",
+    "// ---- WebChat registration ownership and document generation (end) ----",
+    "ownership helpers",
+  );
+  const observeSource = sliceSource(
+    backgroundSource,
+    "async function observeBrowserConversation(",
+    "\nfunction validBrowserProfileSeed(",
+    "observeBrowserConversation",
+  );
+  const browserCapabilitiesSource = sliceSource(
+    backgroundSource,
+    "function browserProviderCapabilities(",
+    "\n// ---- WebChat registration ownership",
+    "browserProviderCapabilities",
+  );
+  const registrationSource = sliceSource(
+    wakeSource,
+    "  async function currentAdapterProjectIdentity(convKey)",
+    "\n  function startConversationRouteWatch()",
+    "registration helpers",
+  );
+  const h2wGetConvKeySource = sliceSource(
+    wakeSource,
+    '      if (msg?.type === "h2w_get_convkey") {',
+    '\n      if (msg?.type === "h2w_snapshot_turn") {',
+    "h2w_get_convkey",
+  );
+
+  let currentAccount = "acct-a";
+  let h2wRegisterCalls = 0;
+  let observeCalls = 0;
+
+  const bg = new Function(
+    "TAB_ID",
+    "CONV_ID",
+    "CONV_KEY",
+    "clock",
+    `
+    let browserEndpoint = { endpoint_ref: "bep_" + "1".repeat(64), consent_revision: 0 };
+    const browserTabScopes = new Map();
+    const browserSessionTargets = new Map();
+    const getOrCreateBrowserProfileSeed = async () => "a".repeat(64);
+    const getBrowserObservationGeneration = async () => 1;
+    const registerLocalBrowserEndpoint = async () => browserEndpoint;
+    const getProviderEntry = (site) => (site === "chatgpt" ? { site: "chatgpt", tier: "core", parseConversation: () => ({ site: "chatgpt", conversation_id: CONV_ID, convKey: CONV_KEY }) } : null);
+    const postBrowserRegistry = async (body) => {
+      if (body.operation === "provider.observe") return { ok: true };
+      if (body.operation === "resource.observe") {
+        // Simulate 100-project space.observe batch taking ~170ms each = 17s total on virtual clock.
+        if (body.kind === "space") {
+          await new Promise((resolve) => clock.setTimer(resolve, 170));
+        }
+        const prefix = body.kind === "account" ? "ba_" : body.kind === "space" ? "bp_" : "bs_";
+        const tag = body.kind === "session" ? body.parent_ref + "_" + body.native_identity : body.native_identity;
+        const ref = prefix + Buffer.from(tag).toString("hex").slice(0, 64).padEnd(64, "0");
+        return { ok: true, resource: { resource_ref: ref }, pending_dispatch: null };
+      }
+      return { ok: true };
+    };
+    ${ownershipSource}
+    ${browserCapabilitiesSource}
+    ${observeSource}
+    return {
+      browserTabScopes,
+      browserSessionTargets,
+      observeBrowserConversation,
+      beginTabRegistrationClaim,
+      isTabRegistrationClaimCurrent,
+    };
+    `,
+  )(TAB_ID, CONV_ID, CONV_KEY, clock);
+
+  const handleH2wRegister = async (msg) => {
+    h2wRegisterCalls += 1;
+    const claim = bg.beginTabRegistrationClaim(msg, { tab: { id: TAB_ID, url: CONV_KEY }, frameId: 0, documentId: "doc-1" });
+    assert.equal(claim.ok, true);
+    const obs = await bg.observeBrowserConversation({
+      provider: "chatgpt",
+      tabId: TAB_ID,
+      convKey: CONV_KEY,
+      pageInfo: { site: "chatgpt", conversation_id: CONV_ID, project_id: null, convKey: CONV_KEY },
+      accountNativeIdentity: msg.accountNativeIdentity,
+      projects: msg.browserProjects || [],
+      registrationClaim: claim,
+    });
+    observeCalls += 1;
+    return {
+      bound: false,
+      browser_session_ref: obs?.sessionRef || null,
+      browser_generation: obs?.observationGeneration || null,
+      browser_account_ref: obs?.accountRef || null,
+      browser_space_ref: obs?.spaceRef || null,
+    };
+  };
+
+  const content = new Function(
+    "handleH2wRegister",
+    "getCurrentAccount",
+    "projects",
+    "CONV_ID",
+    "CONV_KEY",
+    "setTimeout",
+    "clearTimeout",
+    `
+    let registeredConvKey = null;
+    let registeredBrowserSessionRef = null;
+    let registeredBrowserGeneration = null;
+    let registeredHerdrAppKeyword = null;
+    let registeredConversationBound = false;
+    let browserRegistrationAttempt = 0;
+    const chatGptProjectCatalogCache = { projects: [] };
+    const ADAPTER = {
+      name: "chatgpt",
+      getConversationKey: () => CONV_KEY,
+      resolveProjectIdentity: async () => null,
+      getAccountObservation: async () => ({ nativeIdentity: getCurrentAccount(), email: null }),
+    };
+    const location = { href: CONV_KEY, origin: "https://chatgpt.com" };
+    const runtimeAlive = () => true;
+    const browserAccountNativeIdentity = async () => getCurrentAccount();
+    const chatGptProjectCatalog = async (acct) => (acct === "acct-b" ? projects : []);
+    const currentChatGptProjectFromCatalog = () => null;
+    const chatGptConversationId = () => CONV_ID;
+    const fetchChatGptConversationSnapshot = async () => ({ ok: true, userMessageId: "u1" });
+    const fetchChatGptConversation = async () => ({ ok: false });
+    const BROWSER_SESSION_RESERVATION_STORAGE_KEY = "herdrBrowserSessionReservationRef";
+    const sessionStorage = { getItem: () => null, removeItem: () => {} };
+    const sendBg = async (msg) => (msg?.type === "h2w_register" ? handleH2wRegister(msg) : null);
+    const ensureConversationHealth = async () => {};
+    const refreshQueuedInsertStatus = () => {};
+    const backfillCurrentChatGptContinuity = () => {};
+    const restoreBrowserResultAssignment = () => {};
+    const armBrowserPendingDispatchRefresh = () => {};
+    const clearBrowserPendingDispatchRefresh = () => {};
+    const acceptedDispatchAssignments = new Map();
+    const observeBrowserResultSettlement = async () => {};
+    let browserResultProbeState = null;
+    let conversationHealth = null;
+    let contextPressureRecord = null;
+    const CONTEXT_PRESSURE = false;
+    const loadContextPressure = async () => null;
+    const updateContextPressure = async () => null;
+    const paintPageHud = () => {};
+    let queuedInsertCount = 0;
+    const removeQueuedInsertButton = () => {};
+    const latestTurnForRole = () => null;
+    const usesOperationalHud = () => false;
+    const refreshPageHud = () => {};
+    ${registrationSource}
+    function handleMessage(msg) {
+      return new Promise((resolve) => {
+        const sendResponse = (payload) => resolve(payload);
+        ${h2wGetConvKeySource}
+        resolve(null);
+      });
+    }
+    return {
+      register: (reason, opts) => registerCurrentConversation(reason, opts),
+      handleMessage,
+      state: () => ({
+        convKey: registeredConvKey,
+        sessionRef: registeredBrowserSessionRef,
+        generation: registeredBrowserGeneration,
+        account: registeredAccountNativeIdentity,
+      }),
+    };
+    `,
+  )(
+    handleH2wRegister,
+    () => currentAccount,
+    projects,
+    CONV_ID,
+    CONV_KEY,
+    (fn, ms) => clock.setTimer(fn, ms),
+    (id) => clock.clearTimer(id),
+  );
+
+  // 1. Register Account A first.
+  const regA = await content.register("startup");
+  const sessionA = regA.browser_session_ref;
+  assert.ok(sessionA, "account A session must register initially");
+  assert.equal(content.state().sessionRef, sessionA);
+
+  // 2. Switch to Account B (100 projects -> 17s on virtual clock) and trigger an explicit bounded recovery refresh (5s wait).
+  currentAccount = "acct-b";
+  const slowRefreshPromise = content.handleMessage({
+    type: "h2w_get_convkey",
+    refreshObservation: true,
+    waitTimeoutMs: 5000,
+  });
+  await clock.advance(5000);
+  const timedOutReply = await slowRefreshPromise;
+
+  // R2-1: timed-out refresh must NOT return stale account A sessionRef.
+  assert.equal(timedOutReply.recoveryTimedOut, true);
+  assert.equal(timedOutReply.registrationPending, true);
+  assert.equal(timedOutReply.registrationStatus, "registration_pending");
+  assert.equal(timedOutReply.browserSessionRef, null, "timed-out refresh must not expose stale account A sessionRef");
+  assert.equal(timedOutReply.browserGeneration, null);
+
+  // R1-2 / R1-1 / R2-3: the slow 17s registration continues uninterrupted and converges both sides to Account B.
+  await clock.advance(13000);
+  const settledReply = await content.handleMessage({ type: "h2w_get_convkey" });
+  assert.equal(h2wRegisterCalls, 2, "slow registration must not be cancelled or duplicated");
+  assert.equal(observeCalls, 2);
+  const sessionB = content.state().sessionRef;
+  assert.ok(sessionB && sessionB !== sessionA, "content must converge onto account B session");
+  assert.equal(settledReply.browserSessionRef, sessionB);
+  assert.equal(bg.browserTabScopes.get(TAB_ID)?.accountRef, "ba_" + Buffer.from("acct-b").toString("hex").slice(0, 64).padEnd(64, "0"));
+  assert.equal(bg.browserSessionTargets.get(sessionB)?.tabId, TAB_ID);
+  assert.equal(bg.browserSessionTargets.get(sessionA), undefined, "stale account A target must be replaced");
+});
+
+test("user skips recently timed-out tabs during retry cooldown and retries after cooldown expires or registration succeeds | Given tab 1 timed out during browser registry recovery | When recovery runs again inside the 30s retry cooldown window | Then tab 1 is skipped with cooldown_skipped diagnostics while healthy tabs recover, and once cooldown expires or tab 1 completes h2w_register the cooldown clears", { timeout: 5000 }, async () => {
+  const clock = createVirtualClock();
+  let tab1Hangs = true;
+  const tabs = [
+    { id: 1, url: "https://chatgpt.com/c/11111111-1111-4111-8111-111111111111" },
+    { id: 2, url: "https://chatgpt.com/c/22222222-2222-4222-8222-222222222222" },
+  ];
+  const h = createBrowserRegistryRecoveryHarness({
+    tabs,
+    clock,
+    tabMessageHandler: (tabId) => {
+      if (tabId === 1 && tab1Hangs) return new Promise(() => {});
+      return Promise.resolve({
+        site: "chatgpt",
+        url: tabs[tabId - 1].url,
+        convKey: tabs[tabId - 1].url,
+        browserSessionRef: `bs_tab_${tabId}`,
+        browserGeneration: 1,
+        registrationStatus: "registry_observed",
+      });
+    },
+  });
+
+  // Pass 1: tab 1 times out at t+5000 -> cooldown set until t+35000; tab 2 observed.
+  const pass1 = h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await clock.advance(5000);
+  assert.deepEqual(await pass1, { observed: 1 });
+
+  // Pass 2 inside 30s cooldown: tab 1 is skipped without probing; tab 2 still recovers.
+  await clock.advance(10000);
+  const pass2 = await h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  assert.deepEqual(pass2, { observed: 1 });
+  assert.equal(h.probedTabs.filter((p) => p.tabId === 1).length, 1, "tab 1 must not be probed during cooldown");
+  assert.equal(h.api.getDiagnostics().cooldown_skipped, 1);
+
+  // Registration success clears cooldown immediately.
+  tab1Hangs = false;
+  h.api.clearCooldown(1);
+  const pass3 = await h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  assert.deepEqual(pass3, { observed: 2 });
+
+  // Natural expiry: trigger another timeout, advance past 30s cooldown, and verify retry runs.
+  tab1Hangs = true;
+  const pass4 = h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await clock.advance(5000);
+  assert.deepEqual(await pass4, { observed: 1 });
+
+  await clock.advance(30001);
+  tab1Hangs = false;
+  const pass5 = await h.api.recoverOpenChatGptBrowserRegistry({
+    tabTimeoutMs: 5000,
+    chainTimeoutMs: 15000,
+    retryCooldownMs: 30000,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  assert.deepEqual(pass5, { observed: 2 });
+});
+
+test("user keeps wake route recovery isolated per account while preserving own-task and unbound manual direct | Given account A owns a bound ChatGPT conversation whose tab is missing while account B has a tab open at the same URL | When routeWakeAttempt runs URL recovery for account A | Then account B receives zero h2w_wake messages and account A binding tabId is not rebound to account B, while same-account own-task wake with Auto off, unbound manual direct, and Z.ai or DeepSeek wakes without account_ref all succeed", { timeout: 5000 }, async () => {
+  const backgroundSource = fs.readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const clock = createVirtualClock();
+  const ownershipSource = sliceSource(
+    backgroundSource,
+    "// ---- WebChat registration ownership and document generation (begin) ----",
+    "// ---- WebChat registration ownership and document generation (end) ----",
+    "ownership helpers",
+  );
+  const convInfoTabSource = sliceSource(
+    backgroundSource,
+    "function enrichConversationInfoWithBrowserScope(",
+    "\n// ---- ChatGPT MAIN-world",
+    "conversationInfoForTab",
+  );
+  const routeWakeSource = sliceSource(
+    backgroundSource,
+    "async function routeWakeAttempt(",
+    "\n// ---- Conversation handoff",
+    "routeWakeAttempt + deliverWakeToTab",
+  );
+  const urlParserSource = sliceSource(
+    backgroundSource,
+    "function browserConversationInfoFromSupportedUrl(",
+    "\nfunction enrichConversationInfoWithBrowserScope(",
+    "browserConversationInfoFromSupportedUrl",
+  );
+  const registrySource = sliceSource(
+    backgroundSource,
+    "const UUID_RE =",
+    "\nconst RETIRED_DYNAMIC_CONTENT_SCRIPT_IDS =",
+    "PROVIDER_REGISTRY",
+  );
+
+  const CONV_A = "https://chatgpt.com/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const UNBOUND_CONV = "https://chatgpt.com/c/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const ZAI_CONV = "https://chat.z.ai/c/zai-conv-1";
+  const DEEPSEEK_CONV = "https://chat.deepseek.com/a/chat/s/ds-conv-1";
+
+  let storedBindings = {
+    [`${CONV_A}::ws1`]: {
+      convKey: CONV_A,
+      workspace_id: "ws1",
+      site: "chatgpt",
+      tabId: 10,
+      tabUrl: CONV_A,
+      browser_account_ref: "ba_acct_a",
+      herdr_app_keyword: "herdr",
+    },
+    [`${ZAI_CONV}::ws2`]: {
+      convKey: ZAI_CONV,
+      workspace_id: "ws2",
+      site: "zai",
+      tabId: 50,
+      tabUrl: ZAI_CONV,
+    },
+    [`${DEEPSEEK_CONV}::ws3`]: {
+      convKey: DEEPSEEK_CONV,
+      workspace_id: "ws3",
+      site: "deepseek",
+      tabId: 60,
+      tabUrl: DEEPSEEK_CONV,
+    },
+  };
+  let openTabs = [
+    { id: 20, url: CONV_A, status: "complete" },
+    { id: 40, url: UNBOUND_CONV, status: "complete" },
+    { id: 50, url: ZAI_CONV, status: "complete" },
+    { id: 60, url: DEEPSEEK_CONV, status: "complete" },
+  ];
+  let autoEnabled = true;
+  const sentMessages = [];
+  const logs = [];
+
+  const chatGptConversationInfo = (rawUrl) => {
+    const m = String(rawUrl || "").match(/^https:\/\/chatgpt\.com\/c\/([^/?#]+)/);
+    return m ? { site: "chatgpt", conversation_id: m[1], project_id: null, convKey: `https://chatgpt.com/c/${m[1]}` } : null;
+  };
+
+  const chrome = {
+    tabs: {
+      get: async (tabId) => {
+        const tab = openTabs.find((t) => t.id === tabId);
+        if (!tab) throw new Error("No tab with id");
+        return tab;
+      },
+      query: async (spec) => {
+        const pat = String(spec?.url || "");
+        const prefix = pat.replace(/\*$/, "");
+        return openTabs.filter((t) => String(t.url || "").startsWith(prefix));
+      },
+      reload: async () => {},
+      sendMessage: async (tabId, msg) => {
+        sentMessages.push({ tabId, msg });
+        if (msg?.type === "h2w_get_convkey") {
+          const tab = openTabs.find((t) => t.id === tabId);
+          return tab ? { convKey: tab.url, url: tab.url, site: "chatgpt" } : null;
+        }
+        return { ok: true, submitted: true };
+      },
+    },
+  };
+
+  const api = new Function(
+    "chrome",
+    "chatGptConversationInfo",
+    "getStoredBindings",
+    "setStoredBindings",
+    "isAutoEnabled",
+    "callLog",
+    "setTimeout",
+    "clearTimeout",
+    `
+    const CFG = { experimentalZAiEnabled: true, experimentalDeepSeekEnabled: true, experimentalGeminiEnabled: false, wakeTemplate: "wake {status}" };
+    const experimentalSiteEnabled = () => true;
+    const TAB_RECOVERY_COOLDOWN_MS = 30000;
+    const BROWSER_RECOVERY_TAB_TIMEOUT_MS = 5000;
+    const BROWSER_RECOVERY_CHAIN_TIMEOUT_MS = 15000;
+    const BROWSER_RECOVERY_RETRY_COOLDOWN_MS = 30000;
+    const MANUAL_LLM_JUDGE_TIMEOUT_MS = 15000;
+    const tabRecoveryAttemptAt = new Map();
+    const browserRegistryRecoveryCooldownUntil = new Map();
+    const browserTabScopes = new Map();
+    const browserSessionTargets = new Map();
+    const waitForTabComplete = async () => {};
+    const sleep = async () => {};
+    const missingReceiverError = (e) => /receiving end does not exist|could not establish connection/i.test(String(e?.message || e || ""));
+    const automationEnabledForBinding = () => isAutoEnabled();
+    const automationRuntimeGate = async () => ({ ok: true });
+    const loadHandoffTransfers = async () => ({});
+    const activeTransferFromSource = () => null;
+    const bindingDeliveryConvKey = (b) => b?.active_conv_key || b?.convKey || null;
+    const isProjectScopedBinding = () => false;
+    const bindingRequiredApps = (b) => (b?.herdr_app_keyword ? [b.herdr_app_keyword] : []);
+    const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+    const workingPaneMap = () => ({});
+    const cachedPushWorkspaceCatalog = () => [];
+    const workspaceMetaForBinding = () => null;
+    const canonicalWorkspaceLabel = () => "";
+    const fetchState = async () => ({ ok: true, agents: [], workspaces: [] });
+    const agentsInWorkspace = () => [];
+    const formatWorkspaceRoster = () => ({ roster: "roster", idle_hint: "", working_count: 0, workspace_label: "ws1" });
+    const workspaceTitleWithId = ({ id }) => id;
+    const reconcileWorkspaceWakeKind = (k) => k;
+    const defaultWakeTemplate = () => "wake";
+    const defaultPartialTemplate = () => "partial";
+    const buildWakeTemplate = (t) => t;
+    const configuredManualContinueMessage = () => "Continue";
+    const loadBindings = async () => structuredClone(getStoredBindings());
+    const saveBindings = async (next) => { setStoredBindings(structuredClone(next)); };
+    const bindingStoreKeyFromBinding = (b) => (b?.convKey && (b?.workspace_id || b?.storeKey) ? (b.storeKey || (b.convKey + "::" + b.workspace_id)) : null);
+    const bindingsForConv = (bindings, convKey) => Object.entries(bindings || {}).filter(([, b]) => b?.convKey === convKey).map(([storeKey, b]) => ({ storeKey, ...b }));
+    const primaryBindingForConv = (bindings, convKey) => bindingsForConv(bindings, convKey)[0] || null;
+    const runtimeSemanticCapabilities = async () => ({ chat_available: false });
+    const rememberIdleNudge = (_k, v) => v;
+    const clearProgressTimer = () => {};
+    ${registrySource}
+    ${ownershipSource}
+    ${urlParserSource}
+    ${convInfoTabSource}
+    ${routeWakeSource}
+    return {
+      browserTabScopes,
+      browserSessionTargets,
+      routeWakeAttempt,
+      deliverWakeToTab,
+      manualDirectContinue,
+      getRouteDiagnostics: () => (typeof getBrowserRouteRecoveryDiagnostics === "function" ? getBrowserRouteRecoveryDiagnostics() : null),
+    };
+    `,
+  )(
+    chrome,
+    chatGptConversationInfo,
+    () => storedBindings,
+    (next) => { storedBindings = next; },
+    () => autoEnabled,
+    (...args) => logs.push(args.join(" ")),
+    (fn, ms) => clock.setTimer(fn, ms),
+    (id) => clock.clearTimer(id),
+  );
+
+  // Tab 20 is at CONV_A, but logged in as Account B!
+  api.browserTabScopes.set(20, { provider: "chatgpt", accountRef: "ba_acct_b", observationGeneration: 1 });
+
+  // Case A: Account A wake must NOT recover onto Account B's tab 20 or rebind A -> tab 20.
+  const resA = await api.routeWakeAttempt(
+    { storeKey: `${CONV_A}::ws1`, ...storedBindings[`${CONV_A}::ws1`] },
+    { status: "settled", output: "done" },
+  );
+  assert.equal(resA.ok, false);
+  assert.equal(sentMessages.filter((m) => m.tabId === 20 && m.msg?.type === "h2w_wake").length, 0, "account B tab must receive zero h2w_wake messages");
+  assert.notEqual(storedBindings[`${CONV_A}::ws1`].tabId, 20, "account A binding must never rebind to account B tab");
+  assert.ok((api.getRouteDiagnostics()?.rejected_account_mismatch || 0) >= 1);
+
+  // Case B: Account B clicking manualDirectContinue on tab 20 must NOT inherit Account A's requiredApps or rebind A.
+  const manualB = await api.manualDirectContinue(20, CONV_A);
+  assert.equal(manualB.ok, true);
+  const manualBMsg = sentMessages.find((m) => m.tabId === 20 && m.msg?.type === "h2w_wake");
+  assert.ok(manualBMsg);
+  assert.deepEqual(manualBMsg.msg.data.requiredApps, [], "account B manual direct must not inherit account A binding requiredApps");
+  assert.notEqual(storedBindings[`${CONV_A}::ws1`].tabId, 20);
+
+  // Case C: Own-task wake with Auto OFF recovers cleanly onto Account A's tab 30.
+  openTabs.push({ id: 30, url: CONV_A, status: "complete" });
+  api.browserTabScopes.set(30, { provider: "chatgpt", accountRef: "ba_acct_a", observationGeneration: 1 });
+  api.browserSessionTargets.set("bs_a_30", { provider: "chatgpt", tabId: 30, convKey: CONV_A, accountRef: "ba_acct_a", observationGeneration: 1 });
+  autoEnabled = false;
+  const ownTaskRes = await api.routeWakeAttempt(
+    { storeKey: `${CONV_A}::ws1`, ...storedBindings[`${CONV_A}::ws1`] },
+    { status: "completed", output: "task done" },
+    undefined,
+    null,
+    { ownTask: true },
+  );
+  assert.equal(ownTaskRes.ok, true);
+  const ownWakeMsg = sentMessages.find((m) => m.tabId === 30 && m.msg?.type === "h2w_wake");
+  assert.ok(ownWakeMsg, "own-task wake must recover onto Account A's matching tab even with Auto off");
+  assert.equal(ownWakeMsg.msg.data.own_task, true);
+  assert.equal(ownWakeMsg.msg.data.requireAccountIdentity, true);
+  assert.equal(ownWakeMsg.msg.data.expectedSessionRef, "bs_a_30");
+  assert.equal(storedBindings[`${CONV_A}::ws1`].tabId, 30);
+
+  // Case D: Unbound manual direct stays legal without any browser_account_ref.
+  const unboundRes = await api.manualDirectContinue(40, UNBOUND_CONV);
+  assert.equal(unboundRes.ok, true);
+  assert.equal(sentMessages.filter((m) => m.tabId === 40 && m.msg?.type === "h2w_wake").length, 1);
+
+  // Case E: Z.ai and DeepSeek continue working without account_ref.
+  autoEnabled = true;
+  const zaiRes = await api.routeWakeAttempt(
+    { storeKey: `${ZAI_CONV}::ws2`, ...storedBindings[`${ZAI_CONV}::ws2`] },
+    { status: "settled", output: "zai ok" },
+  );
+  const dsRes = await api.routeWakeAttempt(
+    { storeKey: `${DEEPSEEK_CONV}::ws3`, ...storedBindings[`${DEEPSEEK_CONV}::ws3`] },
+    { status: "settled", output: "ds ok" },
+  );
+  assert.equal(zaiRes.ok, true);
+  assert.equal(dsRes.ok, true);
+});
+
+test("user blocks h2w_wake composer mutation when a tab switches from account A to account B mid-flight | Given an account-owned wake delivered to a ChatGPT tab whose live account flips from A to B before submit | When wake.js executes h2w_wake | Then zero composer insert or submit occurs and the wake fails closed with account mismatch", { timeout: 5000 }, async () => {
+  const wakeSource = fs.readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+  const performWakeSource = sliceSource(
+    wakeSource,
+    "  async function performWake(data) {",
+    "\n  // ---- Delivery confirmation",
+    "performWake",
+  );
+  const h2wWakeSource = sliceSource(
+    wakeSource,
+    '      if (msg?.type === "h2w_wake") {',
+    '\n      // Generic Web Page Assist owns this message.',
+    "h2w_wake handler",
+  );
+
+  const CONV = "https://chatgpt.com/c/cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  let liveAccount = "acct-a";
+  const composerMutations = [];
+
+  const api = new Function(
+    "getLiveAccount",
+    "composerMutations",
+    "CONV",
+    `
+    let registeredConvKey = CONV;
+    let registeredAccountNativeIdentity = "acct-a";
+    let registeredBrowserSessionRef = "bs_acct_a";
+    let wakeInFlight = false;
+    let lastWakeNorm = "";
+    let lastWakeAt = 0;
+    let lastFailedWakeNorm = "";
+    let uncertainSubmitWakeNorm = "";
+    const noteWakeResult = (textNorm, sent) => {
+      if (sent) { lastWakeNorm = textNorm; lastWakeAt = Date.now(); lastFailedWakeNorm = ""; }
+      else if (textNorm) lastFailedWakeNorm = textNorm;
+    };
+    const noteUncertainSubmit = (textNorm) => { if (textNorm) uncertainSubmitWakeNorm = textNorm; };
+    const clearUncertainSubmit = (textNorm) => { if (!textNorm || uncertainSubmitWakeNorm === textNorm) uncertainSubmitWakeNorm = ""; };
+    let activeWakeSiteEpoch = 0;
+    let automationRuntimeAvailable = true;
+    let conversationHealth = null;
+    const CONVERSATION_HEALTH = null;
+    const ADAPTER = {
+      name: "chatgpt",
+      needsMainWorldInsert: true,
+      getConversationKey: () => CONV,
+      getSelectedComposerApps: () => [],
+      composerHasOnlyAppPills: () => false,
+      inputHasContent: () => false,
+      getAccountObservation: async () => ({ nativeIdentity: getLiveAccount(), email: null }),
+      getAccountNativeIdentity: async () => getLiveAccount(),
+      getInputEl: () => ({ style: {}, childNodes: [] }),
+    };
+    const runtimeAlive = () => true;
+    const normText = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+    const composerNorm = () => "";
+    const isExtensionStaleComposer = () => false;
+    const composerHasSameWake = () => false;
+    const composerBusyReason = () => "";
+    const currentHerdrRequiredApps = () => [];
+    const normalizeHerdrMentionAlias = (a) => String(a || "");
+    const startPermissionWatch = () => {};
+    const waitForComposerIdle = async () => true;
+    const ensureRequiredComposerApps = async () => ({ ok: true, apps: [] });
+    const ensureTextAfterComposerAppSelection = async () => true;
+    const ensureCommitted = async (text) => {
+      composerMutations.push({ type: "insert", text, account: getLiveAccount() });
+      return true;
+    };
+    const submitChatGptOnce = async () => {
+      composerMutations.push({ type: "submit", account: getLiveAccount() });
+      return { ok: true, attempted: true };
+    };
+    const submit = async () => true;
+    const clearComposer = async () => {};
+    const wait = async () => {};
+    const ensureConversationHealth = async () => {};
+    const markConversationState = () => {};
+    const refreshAutomationState = async () => true;
+    const confirmReplyStarted = async () => ({ monitored: false });
+    const sendBg = async () => ({ ok: true });
+    const resetRegistrationOnAccountSwitch = (nextAcct) => {
+      if (nextAcct !== registeredAccountNativeIdentity) {
+        registeredAccountNativeIdentity = null;
+        registeredBrowserSessionRef = null;
+      }
+    };
+    ${performWakeSource}
+    function handleWake(msg) {
+      return new Promise((resolve) => {
+        const sendResponse = (resp) => resolve(resp);
+        ${h2wWakeSource}
+      });
+    }
+    return {
+      handleWake,
+      setRegistered(acct, sref) {
+        registeredAccountNativeIdentity = acct;
+        registeredBrowserSessionRef = sref;
+      },
+    };
+    `,
+  )(() => liveAccount, composerMutations, CONV);
+
+  // Flip live account to B before account-owned h2w_wake runs.
+  liveAccount = "acct-b";
+  const rejected = await api.handleWake({
+    type: "h2w_wake",
+    data: {
+      template: "Continue account A task",
+      autoAllow: true,
+      requireAccountIdentity: true,
+      expectedConvKey: CONV,
+      expectedSessionRef: "bs_acct_a",
+    },
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.identityInvalidated, true);
+  assert.equal(composerMutations.length, 0, "account switch before h2w_wake must leave composer untouched");
+
+  // Unbound manual direct (requireAccountIdentity not set) stays legal without registered account tracking.
+  api.setRegistered(null, null);
+  liveAccount = null;
+  const manualOk = await api.handleWake({
+    type: "h2w_wake",
+    data: {
+      template: "Continue manually",
+      manual: true,
+      autoAllow: false,
+    },
+  });
+  assert.equal(manualOk.ok, true);
+  assert.equal(composerMutations.length, 2);
+});

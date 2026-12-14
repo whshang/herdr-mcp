@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.261";
+const H2W_CONTENT_VERSION = "0.1.262";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -5260,6 +5260,11 @@ function normalizeHerdrMentionAlias(value) {
           // generation; without it the handshake stays a pure read and returns
           // the previously registered opaque refs.
           const refreshObservation = msg?.refreshObservation === true;
+          const rawWaitTimeoutMs = Number(msg?.waitTimeoutMs);
+          const waitTimeoutMs = Number.isFinite(rawWaitTimeoutMs) && rawWaitTimeoutMs > 0
+            ? rawWaitTimeoutMs
+            : 0;
+          let registrationTimedOut = false;
           if (convKey && (refreshObservation
               || registeredConvKey !== convKey
               || !registeredBrowserSessionRef || !registeredBrowserGeneration)) {
@@ -5269,10 +5274,30 @@ function normalizeHerdrMentionAlias(value) {
             // account / space / session facts through the existing h2w_register
             // path. Callers that need those facts trigger this handshake rather
             // than receiving raw account identity here.
-            await registerCurrentConversation("identity-recovery", { refreshObservation }).catch(() => null);
+            const regPromise = registerCurrentConversation("identity-recovery", { refreshObservation })
+              .catch(() => null);
+            if (waitTimeoutMs > 0) {
+              const TIMEOUT_SENTINEL = Symbol("convkey-wait-timeout");
+              let timer = null;
+              try {
+                const outcome = await Promise.race([
+                  regPromise,
+                  new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), waitTimeoutMs);
+                    timer?.unref?.();
+                  }),
+                ]);
+                if (outcome === TIMEOUT_SENTINEL) registrationTimedOut = true;
+              } finally {
+                if (timer !== null) clearTimeout(timer);
+              }
+            } else {
+              await regPromise;
+            }
             convKey = ADAPTER.getConversationKey();
           }
           const identityMatchesRoute = Boolean(convKey && registeredConvKey === convKey);
+          const exposeRegisteredRefs = identityMatchesRoute && !(refreshObservation && registrationTimedOut);
           const project = ADAPTER.name === "chatgpt"
             ? currentChatGptProjectFromCatalog(chatGptProjectCatalogCache.projects)
             : (typeof ADAPTER.getProjectIdentity === "function" ? ADAPTER.getProjectIdentity() : null);
@@ -5282,9 +5307,11 @@ function normalizeHerdrMentionAlias(value) {
             site: ADAPTER.name,
             browserProjectId: project?.id || null,
             browserProjectName: project?.name || null,
-            browserSessionRef: identityMatchesRoute ? registeredBrowserSessionRef : null,
-            browserGeneration: identityMatchesRoute ? registeredBrowserGeneration : null,
-            registrationStatus: lastBrowserRegistrationStatus,
+            browserSessionRef: exposeRegisteredRefs ? registeredBrowserSessionRef : null,
+            browserGeneration: exposeRegisteredRefs ? registeredBrowserGeneration : null,
+            registrationStatus: registrationTimedOut ? "registration_pending" : lastBrowserRegistrationStatus,
+            registrationPending: registrationTimedOut === true,
+            recoveryTimedOut: registrationTimedOut === true,
             identityRelation: lastBrowserIdentityRelation,
             contactProof: lastBrowserContactProof,
             bearerRelation: lastBrowserBearerRelation,
@@ -5515,6 +5542,99 @@ function normalizeHerdrMentionAlias(value) {
             sendResponse({ ok: true, deduped: true, queued_insert: true });
             return;
           }
+          const expectedQueueSessionRef = typeof msg?.expectedSessionRef === "string" && msg.expectedSessionRef.trim()
+            ? msg.expectedSessionRef.trim()
+            : null;
+          const enforceQueueAccount = Boolean(msg?.expectedAccountRef || expectedQueueSessionRef)
+            || (typeof registeredAccountNativeIdentity === "string" && Boolean(registeredAccountNativeIdentity));
+          const hasAdapterIdentity = typeof ADAPTER.getAccountObservation === "function"
+            || typeof ADAPTER.getAccountNativeIdentity === "function";
+          const queueBaselineAccount = typeof registeredAccountNativeIdentity === "string"
+            && registeredAccountNativeIdentity
+            ? registeredAccountNativeIdentity
+            : null;
+          const queueGuard = enforceQueueAccount && hasAdapterIdentity ? {
+            attempted: false,
+            identityInvalidated: false,
+            failureKind: null,
+            failureReason: null,
+            noteAttempted() { this.attempted = true; },
+            noteFailure(check) {
+              this.identityInvalidated = true;
+              this.failureKind = check?.kind || "mismatch";
+              this.failureReason = check?.reason || "queue_account_mismatch";
+            },
+            async verify() {
+              if (this.identityInvalidated) {
+                return { ok: false, kind: this.failureKind || "mismatch", reason: this.failureReason || "queue_account_mismatch" };
+              }
+              if (ADAPTER.getConversationKey() !== convKey) {
+                const fail = { ok: false, kind: "mismatch", reason: "queue_identity_mismatch" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              if (expectedQueueSessionRef && typeof registeredBrowserSessionRef !== "undefined"
+                  && registeredBrowserSessionRef && registeredBrowserSessionRef !== expectedQueueSessionRef) {
+                const fail = { ok: false, kind: "mismatch", reason: "queue_account_mismatch" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              if (typeof registeredAccountNativeIdentity !== "undefined" && !queueBaselineAccount) {
+                const fail = { ok: false, kind: "unavailable", reason: "queue_account_unavailable" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              let liveIdentity = null;
+              let timer = null;
+              try {
+                const readPromise = typeof ADAPTER.getAccountObservation === "function"
+                  ? Promise.resolve(ADAPTER.getAccountObservation()).then((obs) => (
+                    typeof obs?.nativeIdentity === "string" && obs.nativeIdentity.trim()
+                      ? obs.nativeIdentity.trim()
+                      : null
+                  ))
+                  : Promise.resolve(ADAPTER.getAccountNativeIdentity()).then((val) => (
+                    typeof val === "string" && val.trim() ? val.trim() : null
+                  ));
+                liveIdentity = await Promise.race([
+                  readPromise.catch(() => null),
+                  new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(null), 1500);
+                    timer?.unref?.();
+                  }),
+                ]);
+              } finally {
+                if (timer !== null) clearTimeout(timer);
+              }
+              if (!liveIdentity) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+                const fail = { ok: false, kind: "unavailable", reason: "queue_account_unavailable" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              if (queueBaselineAccount && liveIdentity !== queueBaselineAccount) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
+                const fail = { ok: false, kind: "mismatch", reason: "queue_account_mismatch" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              return { ok: true, nativeIdentity: liveIdentity };
+            },
+          } : null;
+          if (queueGuard) {
+            const preQueueIdentity = await queueGuard.verify();
+            if (!preQueueIdentity.ok) {
+              sendResponse({
+                ok: false,
+                attempted: false,
+                identityInvalidated: true,
+                error: preQueueIdentity.reason || "queue_account_mismatch",
+                queued_insert: true,
+                batch_id: batchId,
+              });
+              return;
+            }
+          }
           // The queued path never interrupts a live assistant turn and never
           // overwrites a draft the user started after queueing the message.
           if (isTurnInProgress()) {
@@ -5536,9 +5656,10 @@ function normalizeHerdrMentionAlias(value) {
             template: text,
             autoAllow: false,
             queueInsert: true,
+            ...(queueGuard ? { actuationGuard: queueGuard } : {}),
             requiredApps: queuedSelectedApps.length > 0 ? queuedSelectedApps : currentHerdrRequiredApps(),
           });
-          if (result.ok || result.uncertain === true) {
+          if ((result.ok || result.uncertain === true) && !(result.identityInvalidated && !result.attempted)) {
             // An uncertain single-shot submit is terminal for this batch: the
             // provider mutation was already dispatched, so remember the batch
             // instead of letting a redelivery send a duplicate turn.
@@ -5578,12 +5699,111 @@ function normalizeHerdrMentionAlias(value) {
             });
             return;
           }
+          const expectedWakeSessionRef = typeof msg?.data?.expectedSessionRef === "string"
+            && msg.data.expectedSessionRef.trim()
+            ? msg.data.expectedSessionRef.trim()
+            : null;
+          const expectedWakeConvKey = typeof msg?.data?.expectedConvKey === "string"
+            && msg.data.expectedConvKey.trim()
+            ? msg.data.expectedConvKey.trim()
+            : null;
+          const enforceWakeAccount = (msg?.data?.requireAccountIdentity === true || Boolean(expectedWakeSessionRef))
+            && (typeof ADAPTER.getAccountObservation === "function"
+              || typeof ADAPTER.getAccountNativeIdentity === "function");
+          const wakeBaselineAccount = typeof registeredAccountNativeIdentity === "string"
+            && registeredAccountNativeIdentity
+            ? registeredAccountNativeIdentity
+            : null;
+          const wakeGuard = enforceWakeAccount ? {
+            attempted: false,
+            identityInvalidated: false,
+            failureKind: null,
+            failureReason: null,
+            noteAttempted() { this.attempted = true; },
+            noteFailure(check) {
+              this.identityInvalidated = true;
+              this.failureKind = check?.kind || "mismatch";
+              this.failureReason = check?.reason || "wake_account_mismatch";
+            },
+            async verify() {
+              if (this.identityInvalidated) {
+                return { ok: false, kind: this.failureKind || "mismatch", reason: this.failureReason || "wake_account_mismatch" };
+              }
+              if (expectedWakeConvKey && ADAPTER.getConversationKey() !== expectedWakeConvKey) {
+                const fail = { ok: false, kind: "mismatch", reason: "wake_identity_mismatch" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              if (expectedWakeSessionRef && typeof registeredBrowserSessionRef !== "undefined"
+                  && registeredBrowserSessionRef && registeredBrowserSessionRef !== expectedWakeSessionRef) {
+                const fail = { ok: false, kind: "mismatch", reason: "wake_account_mismatch" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              if (typeof registeredAccountNativeIdentity !== "undefined" && !wakeBaselineAccount) {
+                const fail = { ok: false, kind: "unavailable", reason: "wake_account_unavailable" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              let liveIdentity = null;
+              let timer = null;
+              try {
+                const readPromise = typeof ADAPTER.getAccountObservation === "function"
+                  ? Promise.resolve(ADAPTER.getAccountObservation()).then((obs) => (
+                    typeof obs?.nativeIdentity === "string" && obs.nativeIdentity.trim()
+                      ? obs.nativeIdentity.trim()
+                      : null
+                  ))
+                  : Promise.resolve(ADAPTER.getAccountNativeIdentity()).then((val) => (
+                    typeof val === "string" && val.trim() ? val.trim() : null
+                  ));
+                liveIdentity = await Promise.race([
+                  readPromise.catch(() => null),
+                  new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(null), 1500);
+                    timer?.unref?.();
+                  }),
+                ]);
+              } finally {
+                if (timer !== null) clearTimeout(timer);
+              }
+              if (!liveIdentity) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+                const fail = { ok: false, kind: "unavailable", reason: "wake_account_unavailable" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              if (wakeBaselineAccount && liveIdentity !== wakeBaselineAccount) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveIdentity);
+                const fail = { ok: false, kind: "mismatch", reason: "wake_account_mismatch" };
+                this.noteFailure(fail);
+                return fail;
+              }
+              return { ok: true, nativeIdentity: liveIdentity };
+            },
+          } : null;
+          if (wakeGuard) {
+            const preWakeIdentity = await wakeGuard.verify();
+            if (!preWakeIdentity.ok) {
+              sendResponse({
+                ok: false,
+                attempted: false,
+                identityInvalidated: true,
+                error: preWakeIdentity.reason || "wake_account_mismatch",
+              });
+              return;
+            }
+          }
           await ensureConversationHealth();
           if (!isCurrent()) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
             return;
           }
-          const result = await performWake({ ...(msg.data || {}), _siteEpoch: siteEpoch });
+          const result = await performWake({
+            ...(msg.data || {}),
+            ...(wakeGuard ? { actuationGuard: wakeGuard } : {}),
+            _siteEpoch: siteEpoch,
+          });
           if (!isCurrent()) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
             return;
