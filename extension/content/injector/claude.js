@@ -422,7 +422,8 @@ class ClaudeAdapter extends BaseAdapter {
       .some((element) => this.elementVisible(element));
   }
 
-  async getAccountObservation() {
+  async getAccountObservation(timeoutMs = 1500) {
+    const boundedTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
     const sha256Identity = async (value) => {
       if (!value || !globalThis.crypto?.subtle) return null;
       const digest = await globalThis.crypto.subtle.digest(
@@ -435,15 +436,33 @@ class ClaudeAdapter extends BaseAdapter {
       return `claude-account-sha256:${hex}`;
     };
 
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+    let timer = null;
     try {
-      const response = await fetch("/api/auth/current_account", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        headers: { accept: "application/json" },
-      });
-      if (response.ok) {
-        const payload = await response.json();
+      const fetchTask = (async () => {
+        const response = await fetch("/api/auth/current_account", {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+          headers: { accept: "application/json" },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!response?.ok) return null;
+        return await response.json();
+      })().catch(() => null);
+      const payload = hasTimers
+        ? await Promise.race([
+            fetchTask,
+            new Promise((resolve) => {
+              timer = setTimeout(() => {
+                try { controller?.abort(); } catch (_) {}
+                resolve(null);
+              }, boundedTimeoutMs);
+            }),
+          ])
+        : await fetchTask;
+      if (payload) {
         const rawEmail = payload?.account?.email_address || payload?.email_address || null;
         const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
         if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -451,7 +470,10 @@ class ClaudeAdapter extends BaseAdapter {
           return { nativeIdentity: await sha256Identity(email), email: display };
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
 
     // Claude's current web app no longer exposes /api/auth/current_account.
     // It does publish the active account UUID through two independent local
@@ -470,8 +492,8 @@ class ClaudeAdapter extends BaseAdapter {
     }
   }
 
-  async getAccountNativeIdentity() {
-    return (await this.getAccountObservation()).nativeIdentity;
+  async getAccountNativeIdentity(timeoutMs = 1500) {
+    return (await this.getAccountObservation(timeoutMs)).nativeIdentity;
   }
 }
 

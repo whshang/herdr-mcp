@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.260";
+const H2W_SCRIPT_VERSION = "0.1.261";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -3301,6 +3301,275 @@ function invalidateClosedTabRegistrationState(tabId) {
     tabRegistrationStates.delete(tabId);
   }
 }
+
+/**
+ * Fence MAIN-world and debugger composer mutations sent from a content script
+ * during browser actuation so an in-flight account switch on the tab cannot
+ * mutate the newly signed-in account's composer.
+ */
+function mainWorldActuationScopeError(msg, tabId) {
+  const expectedSessionRef = typeof msg?.expectedSessionRef === "string"
+    ? msg.expectedSessionRef.trim()
+    : "";
+  const expectedAccountRef = typeof msg?.expectedAccountRef === "string"
+    ? msg.expectedAccountRef.trim()
+    : "";
+  const expectedGeneration = Number(msg?.expectedGeneration || 0);
+  if (!expectedSessionRef && !expectedAccountRef) return null;
+  if (typeof tabRegistrationStates !== "undefined"
+      && tabRegistrationStates.get(tabId)?.identityStatus === "missing") {
+    return "account-identity-unavailable";
+  }
+  const scope = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  if (expectedAccountRef && (!scope || scope.accountRef !== expectedAccountRef)) {
+    return "account-identity-mismatch";
+  }
+  if (Number.isSafeInteger(expectedGeneration) && expectedGeneration > 0
+      && scope && scope.observationGeneration !== expectedGeneration) {
+    return "stale-capability-generation";
+  }
+  if (expectedSessionRef && typeof browserSessionTargets !== "undefined") {
+    const mapped = browserSessionTargets.get(expectedSessionRef) || null;
+    if (mapped && (mapped.tabId !== tabId
+        || (scope?.accountRef && mapped.accountRef && mapped.accountRef !== scope.accountRef))) {
+      return "session-identity-mismatch";
+    }
+    for (const [otherRef, otherTarget] of browserSessionTargets.entries()) {
+      if (otherRef !== expectedSessionRef && otherTarget?.tabId === tabId) {
+        return "session-identity-mismatch";
+      }
+    }
+  }
+  return null;
+}
+function buildMainWorldIdentityFence(msg, tabId) {
+  const expectedSessionRef = typeof msg?.expectedSessionRef === "string"
+    ? msg.expectedSessionRef.trim()
+    : "";
+  const expectedAccountRef = typeof msg?.expectedAccountRef === "string"
+    ? msg.expectedAccountRef.trim()
+    : "";
+  const expectedAccountNativeIdentity = typeof msg?.expectedAccountNativeIdentity === "string"
+      && msg.expectedAccountNativeIdentity.trim()
+    ? msg.expectedAccountNativeIdentity.trim()
+    : (typeof tabRegistrationStates !== "undefined"
+      ? (String(tabRegistrationStates.get(tabId)?.activeAccountNativeIdentity || "").trim() || null)
+      : null);
+  if (!expectedSessionRef && !expectedAccountRef && !expectedAccountNativeIdentity) {
+    return null;
+  }
+  const scope = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  const site = String(msg?.site || scope?.provider || "").trim().toLowerCase();
+  const expectedConvKey = typeof msg?.expectedConvKey === "string" && msg.expectedConvKey.trim()
+    ? msg.expectedConvKey.trim()
+    : (typeof msg?.convKey === "string" && msg.convKey.trim() ? msg.convKey.trim() : null);
+  const accountIsolatedSite = site === "chatgpt" || site === "claude" || site === "grok";
+  return {
+    site,
+    expectedConvKey,
+    expectedAccountNativeIdentity: expectedAccountNativeIdentity || null,
+    requireAccountIdentity: accountIsolatedSite,
+    timeoutMs: 1500,
+  };
+}
+
+// Must remain self-contained for chrome.scripting.executeScript({ world: "MAIN" }).
+// When `selector` is null, performs identity/route verification only (used after
+// chrome.debugger.attach); otherwise verifies immediately before clicking Send.
+async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
+  try {
+    if (identityFence && typeof identityFence === "object") {
+      const site = String(identityFence.site || "").toLowerCase();
+      const expectedConvKey = typeof identityFence.expectedConvKey === "string"
+        ? identityFence.expectedConvKey.trim()
+        : "";
+      const routeKey = () => {
+        try {
+          const u = new URL(location.href);
+          const path = u.pathname.replace(/\/+$/, "") || "/";
+          if (site === "chatgpt") {
+            if (path === "/") return u.origin;
+            const normal = path.match(/^\/c\/([^/]+)$/);
+            if (normal) return /^local-chatgpt(?::|%3a)/i.test(normal[1]) ? null : `${u.origin}/c/${normal[1]}`;
+            const projConv = path.match(/^\/g\/(g-p-[^/]+)\/c\/([^/]+)$/i);
+            const projHome = path.match(/^\/g\/(g-p-[^/]+)(?:\/project)?$/i);
+            if (projConv && /^local-chatgpt(?::|%3a)/i.test(projConv[2])) return null;
+            const seg = projConv?.[1] || projHome?.[1] || null;
+            if (!seg) return null;
+            const m = seg.match(/^(g-p-[0-9a-f]{32})(?:-[^/]*)?$/i);
+            const pKey = `${u.origin}/g/${m ? m[1] : seg}`;
+            return projConv ? `${pKey}/c/${projConv[2]}` : pKey;
+          }
+          if (site === "claude") {
+            const m = path.match(/^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            return m ? `https://claude.ai/chat/${m[1].toLowerCase()}` : null;
+          }
+          if (site === "grok") {
+            const d = path.match(/^\/(c|bot)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            if (d) return `${u.origin}/${d[1].toLowerCase()}/${d[2].toLowerCase()}`;
+            const p = path.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            const chats = u.searchParams.getAll("chat");
+            if (p && chats.length === 1 && /^[0-9a-f-]{36}$/i.test(chats[0])) {
+              return `${u.origin}/project/${p[1].toLowerCase()}?chat=${chats[0].toLowerCase()}`;
+            }
+            return null;
+          }
+          return path === "/" ? u.origin : `${u.origin}${path}`;
+        } catch (_) {
+          return null;
+        }
+      };
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+      if (identityFence.requireAccountIdentity) {
+        const expectedAcct = typeof identityFence.expectedAccountNativeIdentity === "string"
+          ? identityFence.expectedAccountNativeIdentity.trim()
+          : "";
+        if (!expectedAcct) return { ok: false, error: "account-identity-unavailable" };
+        const boundedMs = Number.isFinite(identityFence.timeoutMs) && identityFence.timeoutMs > 0
+          ? identityFence.timeoutMs
+          : 1500;
+        const readJson = async (url, headers = { accept: "application/json" }) => {
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+          let timer = null;
+          try {
+            const task = (async () => {
+              const resp = await fetch(url, {
+                method: "GET",
+                credentials: "include",
+                cache: "no-store",
+                headers,
+                ...(controller ? { signal: controller.signal } : {}),
+              });
+              if (!resp?.ok) return { ok: false, status: resp?.status || 0, body: null };
+              return { ok: true, status: resp.status || 200, body: await resp.json() };
+            })().catch(() => ({ ok: false, status: 0, body: null }));
+            if (!hasTimers) return await task;
+            return await Promise.race([
+              task,
+              new Promise((resolve) => {
+                timer = setTimeout(() => {
+                  try { controller?.abort(); } catch (_) {}
+                  resolve({ ok: false, status: 0, body: null });
+                }, boundedMs);
+              }),
+            ]);
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+        };
+        const sha256Hex = async (text) => {
+          if (!text || !globalThis.crypto?.subtle) return null;
+          const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+          return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        };
+
+        let liveAcct = null;
+        if (site === "chatgpt") {
+          const readFacts = (payload) => {
+            if (!payload || typeof payload !== "object") return null;
+            const s = (v) => (typeof v === "string" ? v.trim() : "");
+            const rawEmail = payload.email || payload.user?.email || payload.account?.email || payload.email_address || null;
+            const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+            return {
+              userId: s(payload.user?.id),
+              topLevelId: s(payload.id),
+              accountId: s(payload.account?.id),
+              email: /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(em) ? em : null,
+            };
+          };
+          const userIdOf = (facts) => (facts?.userId || (facts?.topLevelId && facts.topLevelId !== facts.accountId ? facts.topLevelId : "") || "");
+          const meRes = await readJson("/backend-api/me");
+          if (meRes.status === 429 || !meRes.ok) return { ok: false, error: "account-identity-unavailable" };
+          const sessionRes = await readJson("/api/auth/session");
+          if (sessionRes.status === 429 || !sessionRes.ok) return { ok: false, error: "account-identity-unavailable" };
+          const meFacts = readFacts(meRes.body);
+          const sessionFacts = readFacts(sessionRes.body);
+          if (!meFacts || !sessionFacts) return { ok: false, error: "account-identity-unavailable" };
+          const meUserId = userIdOf(meFacts);
+          const sessionUserId = userIdOf(sessionFacts);
+          const emailConflict = Boolean(meFacts.email && sessionFacts.email && meFacts.email !== sessionFacts.email);
+          if (emailConflict) return { ok: false, error: "account-identity-unavailable" };
+          if (meUserId && sessionUserId) {
+            if (meUserId === sessionUserId) {
+              liveAcct = meUserId;
+            } else {
+              const token = typeof sessionRes.body?.accessToken === "string" ? sessionRes.body.accessToken.trim() : "";
+              if (token && sessionFacts.email && (!meFacts.email || meFacts.email === sessionFacts.email)) {
+                const bearerRes = await readJson("/backend-api/me", { accept: "application/json", authorization: `Bearer ${token}` });
+                const bearerUserId = bearerRes.ok ? userIdOf(readFacts(bearerRes.body)) : "";
+                if (bearerUserId && bearerUserId === sessionUserId) liveAcct = sessionUserId;
+              }
+            }
+          } else if (meUserId || sessionUserId) {
+            if (meFacts.accountId && sessionFacts.accountId && meFacts.accountId === sessionFacts.accountId) {
+              liveAcct = meUserId || sessionUserId;
+            }
+          }
+        } else if (site === "claude") {
+          const res = await readJson("/api/auth/current_account");
+          const rawEmail = res.ok ? (res.body?.account?.email_address || res.body?.email_address || null) : null;
+          const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+          if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+            const hex = await sha256Hex(em);
+            if (hex) liveAcct = `claude-account-sha256:${hex}`;
+          }
+          if (!liveAcct) {
+            try {
+              const hint = String(localStorage.getItem("__qk_hint_account_uuid") || "").trim().toLowerCase();
+              const confirmed = String(localStorage.getItem("rq-cache-confirmed-account") || "").trim().toLowerCase();
+              const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+              if (uuidRe.test(hint) && uuidRe.test(confirmed) && hint === confirmed) {
+                const hex = await sha256Hex(confirmed);
+                if (hex) liveAcct = `claude-account-sha256:${hex}`;
+              }
+            } catch (_) {}
+          }
+        } else if (site === "grok") {
+          const res = await readJson("/api/auth/session");
+          const rawUid = res.ok ? (res.body?.session?.userId || res.body?.userId || null) : null;
+          const uid = typeof rawUid === "string" ? rawUid.trim().toLowerCase() : "";
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uid)) {
+            const hex = await sha256Hex(uid);
+            if (hex) liveAcct = `grok-account-sha256:${hex}`;
+          }
+        }
+        if (!liveAcct) return { ok: false, error: "account-identity-unavailable" };
+        if (liveAcct !== expectedAcct) return { ok: false, error: "account-identity-mismatch" };
+      }
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+    }
+    if (selector === null || selector === undefined) return { ok: true };
+    const all = [...document.querySelectorAll(selector)];
+    const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
+    if (!el) return { ok: false, error: "no-input" };
+    const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (!text) return { ok: false, error: "empty-input" };
+    const form = el.closest("form");
+    if (!form || typeof form.requestSubmit !== "function") {
+      return { ok: false, error: "no-submit-form" };
+    }
+    const sendButton = form.querySelector(
+      'button[data-testid="send-button"], button[data-testid="composer-send-button"], #composer-submit-button',
+    );
+    if (!sendButton
+        || sendButton.disabled
+        || sendButton.getAttribute("aria-disabled") === "true"
+        || String(sendButton.getAttribute("type") || "").toLowerCase() !== "submit") {
+      return { ok: false, error: "no-submit-button" };
+    }
+    sendButton.click();
+    return { ok: true, submitted: true };
+  } catch (e) { return { ok: false, error: String(e) }; }
+}
 // ---- WebChat registration ownership and document generation (end) ----
 
 async function observeBrowserConversation({
@@ -4780,7 +5049,15 @@ async function closeArchivedChatGptTabAfterProjectHome({
   }
 }
 
-async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUrl, expectedGeneration) {
+async function findBrowserSessionTargetByCanonicalIdentity(
+  provider,
+  canonicalUrl,
+  expectedGeneration,
+  options = {},
+) {
+  const { sessionRef = null, accountRef = null } = options && typeof options === "object"
+    ? options
+    : {};
   const expToken = typeof captureExperimentalSiteToken === "function"
     ? captureExperimentalSiteToken(provider)
     : null;
@@ -4799,6 +5076,10 @@ async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUr
     }
     for (const tab of candidates) {
       if (!tab?.id) continue;
+      if (typeof tabRegistrationStates !== "undefined"
+          && tabRegistrationStates.get(tab.id)?.identityStatus === "missing") {
+        continue;
+      }
       const live = browserConversationInfo(provider, tab.url || "");
       // ChatGPT Project URLs can carry a cosmetic slug. Compare the normalized
       // conversation key, not the raw URL, so `/g/g-p-<id>/c/<id>` and
@@ -4807,8 +5088,19 @@ async function findBrowserSessionTargetByCanonicalIdentity(provider, canonicalUr
       const scope = browserTabScopes.get(tab.id) || null;
       if (scope && (scope.provider !== provider
           || scope.observationGeneration !== expectedGeneration
+          || (accountRef && scope.accountRef && scope.accountRef !== accountRef)
           || (canonicalInfo.project_id && scope.projectId && scope.projectId !== canonicalInfo.project_id))) {
         continue;
+      }
+      if (sessionRef && typeof browserSessionTargets !== "undefined") {
+        let ownedByAnotherSession = false;
+        for (const [otherRef, otherTarget] of browserSessionTargets.entries()) {
+          if (otherRef !== sessionRef && otherTarget?.tabId === tab.id) {
+            ownedByAnotherSession = true;
+            break;
+          }
+        }
+        if (ownedByAnotherSession) continue;
       }
       const target = {
         provider,
@@ -4846,6 +5138,10 @@ async function recoverBrowserSessionTarget(sessionRef, expectedGeneration, provi
     });
     for (const tab of candidates) {
       if (!tab?.id || tab.status !== "complete") continue;
+      if (typeof tabRegistrationStates !== "undefined"
+          && tabRegistrationStates.get(tab.id)?.identityStatus === "missing") {
+        continue;
+      }
       let live = null;
       try {
         live = await sendTabMessageWithTimeout(
@@ -4856,7 +5152,7 @@ async function recoverBrowserSessionTarget(sessionRef, expectedGeneration, provi
       } catch (_) {
         continue;
       }
-      if (live?.browserSessionRef !== sessionRef) continue;
+      if (!live || live.disabled === true || live.browserSessionRef !== sessionRef) continue;
       const liveGeneration = Number(live?.browserGeneration || 0);
       if (Number.isSafeInteger(liveGeneration) && liveGeneration > 0) {
         observedGeneration = liveGeneration;
@@ -4864,6 +5160,18 @@ async function recoverBrowserSessionTarget(sessionRef, expectedGeneration, provi
       if (liveGeneration !== expectedGeneration) continue;
       const pageInfo = browserConversationInfoFromSupportedUrl(live.url || live.convKey);
       if (!pageInfo?.conversation_id) continue;
+      const scope = typeof browserTabScopes !== "undefined"
+        ? (browserTabScopes.get(tab.id) || null)
+        : null;
+      if (scope && (scope.provider !== pageInfo.site
+          || scope.observationGeneration !== liveGeneration
+          || !scope.accountRef)) {
+        continue;
+      }
+      if (typeof tabRegistrationStates !== "undefined"
+          && tabRegistrationStates.get(tab.id)?.identityStatus === "missing") {
+        continue;
+      }
       const target = {
         provider: pageInfo.site,
         tabId: tab.id,
@@ -4871,7 +5179,8 @@ async function recoverBrowserSessionTarget(sessionRef, expectedGeneration, provi
         conversationId: pageInfo.conversation_id,
         projectId: pageInfo.project_id || null,
         observationGeneration: liveGeneration,
-        spaceRef: null,
+        accountRef: scope?.accountRef || null,
+        spaceRef: scope?.spaceRef || null,
         lastSeenAt: Date.now(),
       };
       // The same logical browser session may be visible in multiple tabs. Do
@@ -4899,9 +5208,20 @@ async function resolveBrowserCreateAnchorWindow({
   if (sourceSessionRef) {
     let target = browserSessionTargets.get(sourceSessionRef) || null;
     let sourceTab = null;
+    const cachedScope = target && typeof browserTabScopes !== "undefined"
+      ? (browserTabScopes.get(target.tabId) || null)
+      : null;
+    const cachedScopeValid = !cachedScope || (
+      cachedScope.provider === provider
+      && cachedScope.accountRef === accountRef
+      && (spaceRef ? cachedScope.spaceRef === spaceRef : !cachedScope.spaceRef)
+      && cachedScope.observationGeneration === expectedGeneration
+    );
     if (target
         && target.provider === provider
         && target.observationGeneration === expectedGeneration
+        && (!target.accountRef || target.accountRef === accountRef)
+        && cachedScopeValid
         && target.conversationId) {
       try {
         const candidate = await chrome.tabs.get(target.tabId);
@@ -4938,7 +5258,18 @@ async function resolveBrowserCreateAnchorWindow({
         }
       }
     }
-    if (target && (target.provider !== provider || target.observationGeneration !== expectedGeneration)) {
+    const liveSourceScope = target && typeof browserTabScopes !== "undefined"
+      ? (browserTabScopes.get(target.tabId) || null)
+      : null;
+    if (target && (target.provider !== provider
+        || target.observationGeneration !== expectedGeneration
+        || (target.accountRef && target.accountRef !== accountRef)
+        || (liveSourceScope && (
+          liveSourceScope.provider !== provider
+          || liveSourceScope.accountRef !== accountRef
+          || (spaceRef ? liveSourceScope.spaceRef !== spaceRef : Boolean(liveSourceScope.spaceRef))
+          || liveSourceScope.observationGeneration !== expectedGeneration
+        )))) {
       return { windowId: null, unavailable: true, reason: "source_session_scope_mismatch" };
     }
     if (target && Number.isInteger(sourceTab?.windowId)) {
@@ -5028,6 +5359,65 @@ async function handleBrowserActuation(command) {
     }).catch(() => {});
     return;
   }
+  const scopeMatchesTarget = (tabId, provider, expectedGen, expectedAccountRef = null) => {
+    if (typeof tabRegistrationStates !== "undefined"
+        && tabRegistrationStates.get(tabId)?.identityStatus === "missing") {
+      return false;
+    }
+    const scope = typeof browserTabScopes !== "undefined"
+      ? (browserTabScopes.get(tabId) || null)
+      : null;
+    if (!scope) return true;
+    if (provider && scope.provider !== provider) return false;
+    if (scope.observationGeneration !== expectedGen) return false;
+    if (!scope.accountRef) return false;
+    if (expectedAccountRef && scope.accountRef !== expectedAccountRef) return false;
+    return true;
+  };
+  const verifyCanonicalCandidateForSession = async (
+    candidate,
+    expectedSessionRef,
+    provider,
+    expectedGen,
+  ) => {
+    if (!candidate?.tabId || !expectedSessionRef) return null;
+    if (!scopeMatchesTarget(candidate.tabId, provider, expectedGen, candidate.accountRef)) {
+      return null;
+    }
+    let live = null;
+    try {
+      live = typeof sendTabMessageWithTimeout === "function"
+        ? await sendTabMessageWithTimeout(candidate.tabId, { type: "h2w_get_convkey" }, 1000)
+        : await chrome.tabs.sendMessage(candidate.tabId, { type: "h2w_get_convkey" });
+    } catch (_) {
+      return null;
+    }
+    if (!live || live.disabled === true) return null;
+    if (live.browserSessionRef !== expectedSessionRef) return null;
+    if (Number(live.browserGeneration || 0) !== expectedGen) return null;
+    const liveInfo = browserConversationInfo(provider, live.url || live.convKey || "");
+    if (!liveInfo?.conversation_id
+        || liveInfo.conversation_id !== candidate.conversationId
+        || liveInfo.convKey !== candidate.convKey) {
+      return null;
+    }
+    if (typeof isExperimentalSiteSnapshotCurrent === "function"
+        && !isExperimentalSiteSnapshotCurrent(provider, expSnapshots)) {
+      return null;
+    }
+    if (!scopeMatchesTarget(candidate.tabId, provider, expectedGen)) {
+      return null;
+    }
+    const verifiedScope = typeof browserTabScopes !== "undefined"
+      ? (browserTabScopes.get(candidate.tabId) || null)
+      : null;
+    return {
+      ...candidate,
+      accountRef: verifiedScope?.accountRef || candidate.accountRef || null,
+      spaceRef: verifiedScope?.spaceRef || candidate.spaceRef || null,
+      lastSeenAt: Date.now(),
+    };
+  };
   if (operation === "herdr_mcp.browser_page.action") {
     let result;
     try {
@@ -5421,6 +5811,46 @@ async function handleBrowserActuation(command) {
     }
     try {
       await protectBoundTab(createdTab.id);
+      const createScopeCheck = typeof browserTabScopes !== "undefined"
+        ? (browserTabScopes.get(createdTab.id) || null)
+        : null;
+      const createIdentityMissing = typeof tabRegistrationStates !== "undefined"
+        && tabRegistrationStates.get(createdTab.id)?.identityStatus === "missing";
+      if (createIdentityMissing
+          || !createScopeCheck
+          || createScopeCheck.provider !== providerCreate
+          || createScopeCheck.accountRef !== accountRefCreate
+          || (spaceRefCreate ? createScopeCheck.spaceRef !== spaceRefCreate : Boolean(createScopeCheck.spaceRef))
+          || createScopeCheck.observationGeneration !== expectedGeneration) {
+        let tabClosed = false;
+        let tabCleanupVerified = false;
+        try {
+          await chrome.tabs.remove(createdTab.id);
+          tabClosed = true;
+        } catch (_) {}
+        try {
+          await chrome.tabs.get(createdTab.id);
+        } catch (_) {
+          tabCleanupVerified = true;
+        }
+        await postBrowserActuationEvidence(
+          actuationId,
+          {
+            ...unavailableBrowserActuationEvidence(expectedGeneration, "browser_create_scope_unavailable"),
+            browser_online: true,
+            result: {
+              error: "browser_create_scope_unavailable",
+              phase: "pre_actuation_recheck",
+              tab_opened: true,
+              tab_closed: tabClosed,
+              tab_cleanup_verified: tabCleanupVerified,
+              message_submitted: false,
+              retry_safe: true,
+            },
+          },
+        );
+        return;
+      }
       // Do not keep the browser_actuation SSE handler waiting on the content
       // script. ChatGPT submission itself needs one content -> service-worker
       // MAIN-world request; holding this parent sendMessage open while that
@@ -5435,6 +5865,8 @@ async function handleBrowserActuation(command) {
           operation,
           expected_generation: expectedGeneration,
           params: createParams,
+          expectedAccountRef: accountRefCreate,
+          expectedSpaceRef: spaceRefCreate || null,
         },
       }, BROWSER_CREATE_CONTENT_TIMEOUT_MS).then(async (response) => {
         const hasEvidence = response?.evidence && typeof response.evidence === "object";
@@ -5527,6 +5959,14 @@ async function handleBrowserActuation(command) {
       return;
     }
     let targetOpen = browserSessionTargets.get(sessionRefOpen);
+    if (targetOpen && (
+      targetOpen.observationGeneration !== expectedGeneration
+      || targetOpen.provider !== providerOpen
+      || !scopeMatchesTarget(targetOpen.tabId, providerOpen, expectedGeneration, targetOpen.accountRef)
+    )) {
+      browserSessionTargets.delete(sessionRefOpen);
+      targetOpen = null;
+    }
     let observedGenerationOpen = expectedGeneration;
     const canonicalInfoOpen = canonicalUrl
       ? browserConversationInfo(providerOpen, canonicalUrl)
@@ -5544,7 +5984,7 @@ async function handleBrowserActuation(command) {
         return;
       }
       const existing = await findBrowserSessionTargetByCanonicalIdentity(
-        providerOpen, canonicalUrl, expectedGeneration,
+        providerOpen, canonicalUrl, expectedGeneration, { sessionRef: sessionRefOpen },
       );
       if (existing.ambiguous) {
         await postBrowserActuationEvidence(
@@ -5557,7 +5997,42 @@ async function handleBrowserActuation(command) {
         );
         return;
       }
-      targetOpen = existing.target;
+      targetOpen = existing.target
+        ? await verifyCanonicalCandidateForSession(
+            existing.target, sessionRefOpen, providerOpen, expectedGeneration,
+          )
+        : null;
+      if (!targetOpen) {
+        const recoveredBeforeCreate = await recoverBrowserSessionTarget(
+          sessionRefOpen,
+          expectedGeneration,
+          providerOpen,
+        );
+        observedGenerationOpen = recoveredBeforeCreate.observedGeneration;
+        if (recoveredBeforeCreate.ambiguous) {
+          await postBrowserActuationEvidence(
+            actuationId,
+            unavailableBrowserActuationEvidence(
+              expectedGeneration,
+              "browser_open_target_ambiguous",
+              observedGenerationOpen,
+            ),
+          );
+          return;
+        }
+        targetOpen = recoveredBeforeCreate.target;
+      }
+      if (!targetOpen && existing.target) {
+        await postBrowserActuationEvidence(
+          actuationId,
+          unavailableBrowserActuationEvidence(
+            expectedGeneration,
+            "browser_open_account_mismatch",
+            observedGenerationOpen,
+          ),
+        );
+        return;
+      }
       if (!targetOpen) {
         let createdTab = null;
         try {
@@ -5656,9 +6131,11 @@ async function handleBrowserActuation(command) {
     let tabOpen = null;
     try { tabOpen = await chrome.tabs.get(targetOpen.tabId); } catch (_) {}
     let liveOpen = browserConversationInfo(providerOpen, tabOpen?.url || "");
-    if (!tabOpen || liveOpen?.conversation_id !== targetOpen.conversationId) {
-      // Stale target (the tab navigated away or closed). Drop it and re-resolve
-      // once through the existing exact recovery; only an exact live match on
+    if (!tabOpen
+        || liveOpen?.conversation_id !== targetOpen.conversationId
+        || !scopeMatchesTarget(targetOpen.tabId, providerOpen, expectedGeneration, targetOpen.accountRef)) {
+      // Stale target (the tab navigated away, closed, or switched accounts). Drop it and
+      // re-resolve once through the existing exact recovery; only an exact live match on
       // the same generation proceeds, anything else stays unavailable.
       browserSessionTargets.delete(sessionRefOpen);
       const repaired = await recoverBrowserSessionTarget(sessionRefOpen, expectedGeneration, providerOpen)
@@ -5672,13 +6149,16 @@ async function handleBrowserActuation(command) {
       if (repairedTab
           && repairedTarget.observationGeneration === expectedGeneration
           && repairedTarget.provider === providerOpen
-          && repairedLive?.conversation_id === repairedTarget.conversationId) {
+          && repairedLive?.conversation_id === repairedTarget.conversationId
+          && scopeMatchesTarget(repairedTarget.tabId, providerOpen, expectedGeneration, repairedTarget.accountRef)) {
         targetOpen = repairedTarget;
         tabOpen = repairedTab;
         liveOpen = repairedLive;
+      } else {
+        targetOpen = null;
       }
     }
-    if (!tabOpen || liveOpen?.conversation_id !== targetOpen.conversationId) {
+    if (!targetOpen || !tabOpen || liveOpen?.conversation_id !== targetOpen.conversationId) {
       browserSessionTargets.delete(sessionRefOpen);
       await postBrowserActuationEvidence(
         actuationId,
@@ -5686,10 +6166,26 @@ async function handleBrowserActuation(command) {
       );
       return;
     }
+    if (!scopeMatchesTarget(targetOpen.tabId, providerOpen, expectedGeneration, targetOpen.accountRef)) {
+      browserSessionTargets.delete(sessionRefOpen);
+      await postBrowserActuationEvidence(
+        actuationId,
+        unavailableBrowserActuationEvidence(expectedGeneration, "browser_open_account_mismatch"),
+      );
+      return;
+    }
     try {
       await chrome.tabs.update(targetOpen.tabId, { active: true, autoDiscardable: false });
       await protectBoundTab(targetOpen.tabId);
     } catch (_) {}
+    if (!scopeMatchesTarget(targetOpen.tabId, providerOpen, expectedGeneration, targetOpen.accountRef)) {
+      browserSessionTargets.delete(sessionRefOpen);
+      await postBrowserActuationEvidence(
+        actuationId,
+        unavailableBrowserActuationEvidence(expectedGeneration, "browser_open_account_mismatch"),
+      );
+      return;
+    }
     try {
       const response = await sendChatGptTabMessage(targetOpen.tabId, {
         type: "h2w_browser_actuation",
@@ -5699,6 +6195,7 @@ async function handleBrowserActuation(command) {
           expected_generation: expectedGeneration,
           params,
           expectedConvKey: targetOpen.convKey,
+          expectedSessionRef: sessionRefOpen,
         },
       }, 2000);
       const evidence = response?.evidence && typeof response.evidence === "object"
@@ -5723,6 +6220,10 @@ async function handleBrowserActuation(command) {
           observationGeneration: expectedGeneration,
           lastSeenAt: Date.now(),
         });
+      } else if (evidence.resource_available === false
+          && /_(?:account_mismatch|account_unavailable|identity_mismatch)$/.test(String(evidence?.result?.error || ""))
+          && browserSessionTargets.get(sessionRefOpen)?.tabId === targetOpen.tabId) {
+        browserSessionTargets.delete(sessionRefOpen);
       }
       await postBrowserActuationEvidence(actuationId, evidence);
     } catch (_) {
@@ -5777,9 +6278,11 @@ async function handleBrowserActuation(command) {
     const cachedProvider = target.provider || "chatgpt";
     const cachedLive = browserConversationInfo(cachedProvider, cachedTab?.url || "");
     const cachedTargetCurrent = target.observationGeneration === expectedGeneration
+      && (!params.provider || cachedProvider === String(params.provider))
       && Boolean(cachedTab)
       && cachedLive?.conversation_id === target.conversationId
-      && cachedLive?.convKey === target.convKey;
+      && cachedLive?.convKey === target.convKey
+      && scopeMatchesTarget(target.tabId, cachedProvider, expectedGeneration, target.accountRef);
     if (!cachedTargetCurrent) {
       browserSessionTargets.delete(sessionRef);
       target = null;
@@ -5813,6 +6316,7 @@ async function handleBrowserActuation(command) {
             providerRecovery,
             canonicalUrlRecovery,
             expectedGeneration,
+            { sessionRef },
           );
           if (existing.ambiguous) {
             await postBrowserActuationEvidence(
@@ -5825,15 +6329,23 @@ async function handleBrowserActuation(command) {
             );
             return;
           }
-            target = existing.target;
-            if (target) {
-              if (typeof isExperimentalSiteSnapshotCurrent === "function"
-                  && !isExperimentalSiteSnapshotCurrent(target.provider || providerRecovery, expSnapshots)) {
-                target = null;
-              } else {
+          if (existing.target) {
+            if (typeof isExperimentalSiteSnapshotCurrent === "function"
+                && !isExperimentalSiteSnapshotCurrent(existing.target.provider || providerRecovery, expSnapshots)) {
+              target = null;
+            } else {
+              const verifiedTarget = await verifyCanonicalCandidateForSession(
+                existing.target,
+                sessionRef,
+                providerRecovery,
+                expectedGeneration,
+              );
+              if (verifiedTarget) {
+                target = verifiedTarget;
                 browserSessionTargets.set(sessionRef, target);
               }
             }
+          }
         }
       }
     }
@@ -5846,7 +6358,7 @@ async function handleBrowserActuation(command) {
       const canonicalInfo = browserConversationInfo(providerArchive, canonicalUrl);
       if (providerArchive === "chatgpt" && canonicalInfo?.conversation_id) {
         const existing = await findBrowserSessionTargetByCanonicalIdentity(
-          providerArchive, canonicalUrl, expectedGeneration,
+          providerArchive, canonicalUrl, expectedGeneration, { sessionRef },
         );
         if (existing.ambiguous) {
           await postBrowserActuationEvidence(
@@ -5859,16 +6371,27 @@ async function handleBrowserActuation(command) {
           );
           return;
         }
-        target = existing.target;
-        if (target && operation === "herdr_mcp.browser_session.archive_status") {
+        if (existing.target && operation === "herdr_mcp.browser_session.archive_status") {
           for (const [candidateRef, candidateTarget] of browserSessionTargets.entries()) {
-            if (candidateTarget?.tabId === target.tabId
-                && candidateTarget?.convKey === target.convKey
-                && candidateTarget?.observationGeneration === expectedGeneration) {
+            if (candidateTarget?.tabId === existing.target.tabId
+                && candidateTarget?.convKey === existing.target.convKey
+                && candidateTarget?.observationGeneration === expectedGeneration
+                && scopeMatchesTarget(existing.target.tabId, providerArchive, expectedGeneration, candidateTarget.accountRef)) {
+              target = existing.target;
               actuationSessionRef = candidateRef;
               break;
             }
           }
+          if (!target) {
+            const verifiedArchiveStatusTarget = await verifyCanonicalCandidateForSession(
+              existing.target, sessionRef, providerArchive, expectedGeneration,
+            );
+            if (verifiedArchiveStatusTarget) target = verifiedArchiveStatusTarget;
+          }
+        } else if (existing.target) {
+          target = await verifyCanonicalCandidateForSession(
+            existing.target, sessionRef, providerArchive, expectedGeneration,
+          );
         }
         if (!target) {
           let createdTab = null;
@@ -5967,6 +6490,20 @@ async function handleBrowserActuation(command) {
     );
     return;
   }
+  if (!scopeMatchesTarget(target.tabId, targetProvider, expectedGeneration, target.accountRef)) {
+    browserSessionTargets.delete(sessionRef);
+    await closeTemporaryArchiveStatusTab();
+    const identityMissing = typeof tabRegistrationStates !== "undefined"
+      && tabRegistrationStates.get(target.tabId)?.identityStatus === "missing";
+    await postBrowserActuationEvidence(
+      actuationId,
+      unavailableBrowserActuationEvidence(
+        expectedGeneration,
+        identityMissing ? "browser_session_account_unavailable" : "browser_session_account_mismatch",
+      ),
+    );
+    return;
+  }
   try {
     const actuationParams = operation === "herdr_mcp.browser_session.archive_status"
         && actuationSessionRef !== sessionRef
@@ -5980,6 +6517,7 @@ async function handleBrowserActuation(command) {
         expected_generation: expectedGeneration,
         params: actuationParams,
         expectedConvKey: target.convKey,
+        expectedSessionRef: actuationSessionRef,
       },
     });
     const evidence = response?.evidence && typeof response.evidence === "object"
@@ -5995,6 +6533,11 @@ async function handleBrowserActuation(command) {
           command_accepted: true,
           resource_available: true,
         };
+    if (evidence?.resource_available === false
+        && /_(?:account_mismatch|account_unavailable|identity_mismatch)$/.test(String(evidence?.result?.error || ""))
+        && browserSessionTargets.get(sessionRef)?.tabId === target.tabId) {
+      browserSessionTargets.delete(sessionRef);
+    }
     await postBrowserActuationEvidence(actuationId, evidence);
     await closeTemporaryArchiveStatusTab();
     const archiveProjectId = live?.project_id || target.projectId || null;
@@ -11127,8 +11670,175 @@ async function performBrowserPageActionRequest(msg) {
 
 // MAIN-world rich-editor insertion shared by WebChat composer insert and
 // browser_page fill. Must stay self-contained (runs via executeScript).
-function h2wMainWorldInsertText(text, selector, append) {
+// Must stay self-contained for chrome.scripting.executeScript({ world: "MAIN" }).
+async function h2wMainWorldInsertText(text, selector, append) {
   try {
+    const identityFence = arguments.length >= 4 ? arguments[3] : null;
+    if (identityFence && typeof identityFence === "object") {
+      const site = String(identityFence.site || "").toLowerCase();
+      const expectedConvKey = typeof identityFence.expectedConvKey === "string"
+        ? identityFence.expectedConvKey.trim()
+        : "";
+      const routeKey = () => {
+        try {
+          const u = new URL(location.href);
+          const path = u.pathname.replace(/\/+$/, "") || "/";
+          if (site === "chatgpt") {
+            if (path === "/") return u.origin;
+            const normal = path.match(/^\/c\/([^/]+)$/);
+            if (normal) return /^local-chatgpt(?::|%3a)/i.test(normal[1]) ? null : `${u.origin}/c/${normal[1]}`;
+            const projConv = path.match(/^\/g\/(g-p-[^/]+)\/c\/([^/]+)$/i);
+            const projHome = path.match(/^\/g\/(g-p-[^/]+)(?:\/project)?$/i);
+            if (projConv && /^local-chatgpt(?::|%3a)/i.test(projConv[2])) return null;
+            const seg = projConv?.[1] || projHome?.[1] || null;
+            if (!seg) return null;
+            const m = seg.match(/^(g-p-[0-9a-f]{32})(?:-[^/]*)?$/i);
+            const pKey = `${u.origin}/g/${m ? m[1] : seg}`;
+            return projConv ? `${pKey}/c/${projConv[2]}` : pKey;
+          }
+          if (site === "claude") {
+            const m = path.match(/^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            return m ? `https://claude.ai/chat/${m[1].toLowerCase()}` : null;
+          }
+          if (site === "grok") {
+            const d = path.match(/^\/(c|bot)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            if (d) return `${u.origin}/${d[1].toLowerCase()}/${d[2].toLowerCase()}`;
+            const p = path.match(/^\/project\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+            const chats = u.searchParams.getAll("chat");
+            if (p && chats.length === 1 && /^[0-9a-f-]{36}$/i.test(chats[0])) {
+              return `${u.origin}/project/${p[1].toLowerCase()}?chat=${chats[0].toLowerCase()}`;
+            }
+            return null;
+          }
+          return path === "/" ? u.origin : `${u.origin}${path}`;
+        } catch (_) {
+          return null;
+        }
+      };
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+      if (identityFence.requireAccountIdentity) {
+        const expectedAcct = typeof identityFence.expectedAccountNativeIdentity === "string"
+          ? identityFence.expectedAccountNativeIdentity.trim()
+          : "";
+        if (!expectedAcct) return { ok: false, error: "account-identity-unavailable" };
+        const boundedMs = Number.isFinite(identityFence.timeoutMs) && identityFence.timeoutMs > 0
+          ? identityFence.timeoutMs
+          : 1500;
+        const readJson = async (url, headers = { accept: "application/json" }) => {
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+          let timer = null;
+          try {
+            const task = (async () => {
+              const resp = await fetch(url, {
+                method: "GET",
+                credentials: "include",
+                cache: "no-store",
+                headers,
+                ...(controller ? { signal: controller.signal } : {}),
+              });
+              if (!resp?.ok) return { ok: false, status: resp?.status || 0, body: null };
+              return { ok: true, status: resp.status || 200, body: await resp.json() };
+            })().catch(() => ({ ok: false, status: 0, body: null }));
+            if (!hasTimers) return await task;
+            return await Promise.race([
+              task,
+              new Promise((resolve) => {
+                timer = setTimeout(() => {
+                  try { controller?.abort(); } catch (_) {}
+                  resolve({ ok: false, status: 0, body: null });
+                }, boundedMs);
+              }),
+            ]);
+          } finally {
+            if (timer !== null) clearTimeout(timer);
+          }
+        };
+        const sha256Hex = async (text) => {
+          if (!text || !globalThis.crypto?.subtle) return null;
+          const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+          return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        };
+
+        let liveAcct = null;
+        if (site === "chatgpt") {
+          const readFacts = (payload) => {
+            if (!payload || typeof payload !== "object") return null;
+            const s = (v) => (typeof v === "string" ? v.trim() : "");
+            const rawEmail = payload.email || payload.user?.email || payload.account?.email || payload.email_address || null;
+            const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+            return {
+              userId: s(payload.user?.id),
+              topLevelId: s(payload.id),
+              accountId: s(payload.account?.id),
+              email: /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}$/.test(em) ? em : null,
+            };
+          };
+          const userIdOf = (facts) => (facts?.userId || (facts?.topLevelId && facts.topLevelId !== facts.accountId ? facts.topLevelId : "") || "");
+          const meRes = await readJson("/backend-api/me");
+          if (meRes.status === 429 || !meRes.ok) return { ok: false, error: "account-identity-unavailable" };
+          const sessionRes = await readJson("/api/auth/session");
+          if (sessionRes.status === 429 || !sessionRes.ok) return { ok: false, error: "account-identity-unavailable" };
+          const meFacts = readFacts(meRes.body);
+          const sessionFacts = readFacts(sessionRes.body);
+          if (!meFacts || !sessionFacts) return { ok: false, error: "account-identity-unavailable" };
+          const meUserId = userIdOf(meFacts);
+          const sessionUserId = userIdOf(sessionFacts);
+          const emailConflict = Boolean(meFacts.email && sessionFacts.email && meFacts.email !== sessionFacts.email);
+          if (emailConflict) return { ok: false, error: "account-identity-unavailable" };
+          if (meUserId && sessionUserId) {
+            if (meUserId === sessionUserId) {
+              liveAcct = meUserId;
+            } else {
+              const token = typeof sessionRes.body?.accessToken === "string" ? sessionRes.body.accessToken.trim() : "";
+              if (token && sessionFacts.email && (!meFacts.email || meFacts.email === sessionFacts.email)) {
+                const bearerRes = await readJson("/backend-api/me", { accept: "application/json", authorization: `Bearer ${token}` });
+                const bearerUserId = bearerRes.ok ? userIdOf(readFacts(bearerRes.body)) : "";
+                if (bearerUserId && bearerUserId === sessionUserId) liveAcct = sessionUserId;
+              }
+            }
+          } else if (meUserId || sessionUserId) {
+            if (meFacts.accountId && sessionFacts.accountId && meFacts.accountId === sessionFacts.accountId) {
+              liveAcct = meUserId || sessionUserId;
+            }
+          }
+        } else if (site === "claude") {
+          const res = await readJson("/api/auth/current_account");
+          const rawEmail = res.ok ? (res.body?.account?.email_address || res.body?.email_address || null) : null;
+          const em = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+          if (em && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+            const hex = await sha256Hex(em);
+            if (hex) liveAcct = `claude-account-sha256:${hex}`;
+          }
+          if (!liveAcct) {
+            try {
+              const hint = String(localStorage.getItem("__qk_hint_account_uuid") || "").trim().toLowerCase();
+              const confirmed = String(localStorage.getItem("rq-cache-confirmed-account") || "").trim().toLowerCase();
+              const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+              if (uuidRe.test(hint) && uuidRe.test(confirmed) && hint === confirmed) {
+                const hex = await sha256Hex(confirmed);
+                if (hex) liveAcct = `claude-account-sha256:${hex}`;
+              }
+            } catch (_) {}
+          }
+        } else if (site === "grok") {
+          const res = await readJson("/api/auth/session");
+          const rawUid = res.ok ? (res.body?.session?.userId || res.body?.userId || null) : null;
+          const uid = typeof rawUid === "string" ? rawUid.trim().toLowerCase() : "";
+          if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uid)) {
+            const hex = await sha256Hex(uid);
+            if (hex) liveAcct = `grok-account-sha256:${hex}`;
+          }
+        }
+        if (!liveAcct) return { ok: false, error: "account-identity-unavailable" };
+        if (liveAcct !== expectedAcct) return { ok: false, error: "account-identity-mismatch" };
+      }
+      if (expectedConvKey && routeKey() !== expectedConvKey) {
+        return { ok: false, error: "session-identity-mismatch" };
+      }
+    }
     const all = [...document.querySelectorAll(selector)];
     const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
     if (!el) return { ok: false, error: "no-input" };
@@ -12781,6 +13491,43 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (!/^[a-z0-9_-]{1,64}$/.test(keyword)) { sendResponse({ ok: false, error: "bad-keyword" }); return; }
+    const scopeError = typeof mainWorldActuationScopeError === "function"
+      ? mainWorldActuationScopeError(msg, tabId)
+      : null;
+    if (scopeError) { sendResponse({ ok: false, error: scopeError }); return; }
+    const identityFence = typeof buildMainWorldIdentityFence === "function"
+      ? buildMainWorldIdentityFence(msg, tabId)
+      : null;
+    const recheckScope = async (verifyLive = true) => {
+      const currentScopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, tabId)
+        : null;
+      if (currentScopeError) return { ok: false, error: currentScopeError };
+      if (verifyLive && identityFence) {
+        if (typeof chrome?.scripting?.executeScript !== "function"
+            || typeof h2wMainWorldVerifyOrSubmit !== "function") {
+          if (identityFence.requireAccountIdentity) {
+            return { ok: false, error: "account-identity-unavailable" };
+          }
+          return { ok: true };
+        }
+        const verifyRes = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: h2wMainWorldVerifyOrSubmit,
+          args: [null, identityFence],
+        });
+        const verifyOut = verifyRes?.[0]?.result;
+        if (!verifyOut?.ok) {
+          return { ok: false, error: verifyOut?.error || "account-identity-mismatch" };
+        }
+        const postScopeError = typeof mainWorldActuationScopeError === "function"
+          ? mainWorldActuationScopeError(msg, tabId)
+          : null;
+        if (postScopeError) return { ok: false, error: postScopeError };
+      }
+      return { ok: true };
+    };
     const target = { tabId };
     const send = (method, params) => chrome.debugger.sendCommand(target, method, params);
     const typeChar = async (ch) => {
@@ -12799,16 +13546,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await chrome.debugger.attach(target, "1.3");
         attached = true;
         if (msg.mode === "clear") {
+          const selectAllCheck = await recheckScope(true);
+          if (!selectAllCheck.ok) return selectAllCheck;
           // Remove only the automation-typed search text: select all, delete.
           const selectAll = { key: "a", code: "KeyA", modifiers: 4 };
           await send("Input.dispatchKeyEvent", { type: "keyDown", commands: ["selectAll"], ...selectAll });
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...selectAll });
+          const delCheck = await recheckScope(true);
+          if (!delCheck.ok) return delCheck;
           const del = { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 };
           await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...del });
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...del });
           return { ok: true };
         }
         for (const ch of `@${keyword}`) {
+          const keyCheck = await recheckScope(true);
+          if (!keyCheck.ok) return keyCheck;
           await typeChar(ch);
           await sleep(40);
         }
@@ -12827,9 +13580,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabId = sender.tab?.id;
     const windowId = sender.tab?.windowId;
     if (!tabId || windowId == null) { sendResponse({ ok: false, error: "no-tab" }); return; }
+    const scopeError = typeof mainWorldActuationScopeError === "function"
+      ? mainWorldActuationScopeError(msg, tabId)
+      : null;
+    if (scopeError) { sendResponse({ ok: false, error: scopeError }); return; }
     Promise.resolve()
       .then(() => chrome.windows.update(windowId, { focused: true }))
-      .then(() => chrome.tabs.update(tabId, { active: true }))
+      .then(() => {
+        const postFocusScopeError = typeof mainWorldActuationScopeError === "function"
+          ? mainWorldActuationScopeError(msg, tabId)
+          : null;
+        if (postFocusScopeError) throw new Error(postFocusScopeError);
+        return chrome.tabs.update(tabId, { active: true });
+      })
       .then(() => sendResponse({ ok: true }))
       .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }));
     return true;
@@ -12862,18 +13625,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
+      const scopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, sender.tab.id)
+        : null;
+      if (scopeError) {
+        sendResponse({ ok: false, error: scopeError });
+        return;
+      }
+      const identityFence = typeof buildMainWorldIdentityFence === "function"
+        ? buildMainWorldIdentityFence(msg, sender.tab.id)
+        : null;
       const res = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id },
         world: "MAIN",
         func: h2wMainWorldInsertText,
-        args: [msg.text, msg.selector, Boolean(msg.append)],
+        args: [msg.text, msg.selector, Boolean(msg.append), identityFence],
       });
       if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
       const r = res && res[0] && res[0].result;
-      sendResponse(r || { ok: false, error: "no-result" });
+      if (!r || r.ok !== true) {
+        sendResponse(r || { ok: false, error: "no-result" });
+        return;
+      }
+      const postScopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, sender.tab.id)
+        : null;
+      if (postScopeError) {
+        sendResponse({ ok: false, error: postScopeError });
+        return;
+      }
+      sendResponse(r);
     })().catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }
@@ -12897,41 +13681,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
+      const scopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, sender.tab.id)
+        : null;
+      if (scopeError) {
+        sendResponse({ ok: false, error: scopeError });
+        return;
+      }
+      const identityFence = typeof buildMainWorldIdentityFence === "function"
+        ? buildMainWorldIdentityFence(msg, sender.tab.id)
+        : null;
       const res = await chrome.scripting.executeScript({
         target: { tabId: sender.tab.id },
         world: "MAIN",
-        func: (selector) => {
-          try {
-            const all = [...document.querySelectorAll(selector)];
-            const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
-            if (!el) return { ok: false, error: "no-input" };
-            const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-            if (!text) return { ok: false, error: "empty-input" };
-            const form = el.closest("form");
-            if (!form || typeof form.requestSubmit !== "function") {
-              return { ok: false, error: "no-submit-form" };
-            }
-            const sendButton = form.querySelector(
-              'button[data-testid="send-button"], button[data-testid="composer-send-button"], #composer-submit-button',
-            );
-            if (!sendButton
-                || sendButton.disabled
-                || sendButton.getAttribute("aria-disabled") === "true"
-                || String(sendButton.getAttribute("type") || "").toLowerCase() !== "submit") {
-              return { ok: false, error: "no-submit-button" };
-            }
-            sendButton.click();
-            return { ok: true, submitted: true };
-          } catch (e) { return { ok: false, error: String(e) }; }
-        },
-        args: [msg.selector],
+        func: h2wMainWorldVerifyOrSubmit,
+        args: [msg.selector, identityFence],
       });
       if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(expToken)) {
         sendResponse({ ok: false, error: "experimental-site-disabled" });
         return;
       }
       const r = res && res[0] && res[0].result;
-      sendResponse(r || { ok: false, error: "no-result" });
+      if (!r || r.ok !== true) {
+        sendResponse(r || { ok: false, error: "no-result" });
+        return;
+      }
+      const postScopeError = typeof mainWorldActuationScopeError === "function"
+        ? mainWorldActuationScopeError(msg, sender.tab.id)
+        : null;
+      if (postScopeError) {
+        sendResponse({ ok: false, error: postScopeError });
+        return;
+      }
+      sendResponse(r);
     })().catch((e) => sendResponse({ ok: false, error: e.message }));
     return true;
   }

@@ -41,15 +41,19 @@ function wakeHarness(ctx = {}) {
   };
   const api = new Function("ctx", `
     const ADAPTER = {
-      name: "chatgpt",
+      name: ctx.adapterName || "chatgpt",
       policy: { submitAckTimeoutMs: 4000 },
-      needsMainWorldInsert: true,
-      inputHasContent: () => ctx.inputHasContent === true,
+      needsMainWorldInsert: ctx.needsMainWorldInsert !== false,
+      inputHasContent: () => (typeof ctx.inputHasContent === "function"
+        ? ctx.inputHasContent()
+        : ctx.inputHasContent === true),
       getInputEl: () => ctx.input,
       getComposerTextWithoutAppPills: () => ctx.composerText || "",
       getSelectedComposerApps: () => ctx.selectedApps || [],
-      getConversationKey: () => ctx.convKey || "https://chatgpt.com/c/current",
-      getWatchMainWorldSelector: () => null,
+      getConversationKey: () => (typeof ctx.convKey === "function"
+        ? ctx.convKey()
+        : (ctx.convKey || "https://chatgpt.com/c/current")),
+      getWatchMainWorldSelector: () => ctx.mainWorldSelector || null,
       composerHasOnlyAppPills: () => false,
     };
     const normText = (value) => String(value || "").replace(/\\s+/g, " ").trim();
@@ -60,16 +64,26 @@ function wakeHarness(ctx = {}) {
     const currentHerdrRequiredApps = () => ctx.requiredApps || [];
     const ensureRequiredComposerApps = async () => ({ ok: true, apps: ctx.selectedApps || [] });
     const ensureTextAfterComposerAppSelection = async () => true;
-    const ensureCommitted = async () => true;
-    const clearComposer = async () => {};
+    const ensureCommitted = async (...args) => (typeof ctx.ensureCommitted === "function"
+      ? ctx.ensureCommitted(...args)
+      : true);
+    const clearComposer = async () => { ctx.clearComposerCalls = (ctx.clearComposerCalls || 0) + 1; };
     const waitForComposerIdle = async () => true;
     const composerBusyReason = () => null;
     const runtimeAlive = () => true;
-    const wait = async (ms = 0) => { ctx.now += Math.max(1, ms || 1); };
-    const isComposerGenerating = () => false;
+    const wait = async (ms = 0) => {
+      ctx.now += Math.max(1, ms || 1);
+      if (typeof ctx.onWait === "function") await ctx.onWait(ms);
+    };
+    const isComposerGenerating = () => (typeof ctx.isComposerGenerating === "function"
+      ? ctx.isComposerGenerating()
+      : false);
     const findSendButton = () => ctx.sendButton || ctx.input;
     const isSendButton = (button) => Boolean(button) && button.disabled !== true;
-    const dispatchEnterSubmit = () => { ctx.enterSubmits += 1; };
+    const dispatchEnterSubmit = () => {
+      ctx.enterSubmits += 1;
+      if (typeof ctx.onEnterSubmit === "function") ctx.onEnterSubmit();
+    };
     const submitMainWorld = async () => { ctx.mainWorldSubmits += 1; return { ok: true }; };
     const latestTurnForRole = (role) => {
       if (role !== "user") return null;
@@ -207,4 +221,166 @@ test("user never gets a second submit primitive after a permission click | Given
   assert.equal(ctx.clicks, 1, "the permission follow-up dispatches exactly one Send click");
   assert.equal(ctx.enterSubmits, 0, "an unconfirmed permission-click submit must never send Enter");
   assert.equal(ctx.mainWorldSubmits, 0);
+});
+
+function createSingleShotActuationGuard(getAccount, reasonPrefix = "browser_dispatch") {
+  return {
+    expectedSessionRef: "br_" + "a".repeat(64),
+    expectedAccountRef: "bra_a",
+    expectedGeneration: 17,
+    attempted: false,
+    identityInvalidated: false,
+    failureKind: null,
+    failureReason: null,
+    noteAttempted() { this.attempted = true; },
+    noteFailure(check) {
+      this.identityInvalidated = true;
+      this.failureKind = check?.kind || "mismatch";
+      this.failureReason = check?.reason || `${reasonPrefix}_account_mismatch`;
+    },
+    async verify() {
+      const live = getAccount();
+      if (!live) {
+        const check = { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+        this.noteFailure(check);
+        return check;
+      }
+      if (live !== "acct-A") {
+        const check = { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        this.noteFailure(check);
+        return check;
+      }
+      return { ok: true, nativeIdentity: live };
+    },
+  };
+}
+
+test("user refuses ChatGPT Enter after insert when account switches | Given ChatGPT text was inserted under account A | When the account switches to B during the post-insert wait before Enter | Then zero Enter submits run and the failure stays pre-attempt", { timeout: 10000 }, async () => {
+  let activeAccount = "acct-A";
+  let committed = false;
+  const guard = createSingleShotActuationGuard(() => activeAccount);
+  const { api, ctx } = wakeHarness({
+    composerText: "ship patch",
+    ensureCommitted: async () => {
+      committed = true;
+      return true;
+    },
+    onWait: async () => {
+      if (committed) activeAccount = "acct-B";
+    },
+    userTurn: () => null,
+  });
+
+  const result = await api.performWake({
+    template: "ship patch",
+    browserActuation: true,
+    autoAllow: false,
+    actuationGuard: guard,
+  });
+
+  assert.equal(committed, true);
+  assert.equal(ctx.enterSubmits, 0, "account switch before Enter must refuse without dispatching Enter");
+  assert.equal(ctx.clicks, 0);
+  assert.equal(ctx.mainWorldSubmits, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.attempted, false);
+  assert.equal(result.identityInvalidated, true);
+  assert.equal(result.error, "browser_dispatch_account_mismatch");
+});
+
+test("user refuses Claude Send click after insert when account switches | Given Claude text was inserted under account A | When the account switches to B before the Send click | Then zero clicks or Enters run", { timeout: 10000 }, async () => {
+  let activeAccount = "acct-A";
+  let committed = false;
+  const guard = createSingleShotActuationGuard(() => activeAccount);
+  const { api, ctx } = wakeHarness({
+    adapterName: "claude",
+    convKey: "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000",
+    composerText: "claude turn",
+    ensureCommitted: async () => {
+      committed = true;
+      return true;
+    },
+    onWait: async () => {
+      if (committed) activeAccount = "acct-B";
+    },
+  });
+
+  const result = await api.performWake({
+    template: "claude turn",
+    autoAllow: false,
+    actuationGuard: guard,
+  });
+
+  assert.equal(committed, true);
+  assert.equal(ctx.clicks, 0, "account switch before Send click must click zero times");
+  assert.equal(ctx.enterSubmits, 0);
+  assert.equal(ctx.mainWorldSubmits, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.attempted, false);
+  assert.equal(result.identityInvalidated, true);
+  assert.equal(result.error, "browser_dispatch_account_mismatch");
+});
+
+test("user keeps Grok click uncertain when account switches after Send click | Given Grok Send was clicked once under account A | When the account switches to B and the composer appears empty | Then it is never treated as success and no Enter retry runs", { timeout: 10000 }, async () => {
+  let activeAccount = "acct-A";
+  let hasContent = false;
+  const guard = createSingleShotActuationGuard(() => activeAccount);
+  const { api, ctx } = wakeHarness({
+    adapterName: "grok",
+    convKey: "https://grok.com/c/123e4567-e89b-12d3-a456-426614174000",
+    composerText: "grok turn",
+    ensureCommitted: async () => {
+      hasContent = true;
+      return true;
+    },
+    inputHasContent: () => hasContent,
+    sendButton: {
+      disabled: false,
+      click() {
+        ctx.clicks += 1;
+        activeAccount = "acct-B";
+        hasContent = false;
+      },
+    },
+  });
+
+  const result = await api.performWake({
+    template: "grok turn",
+    autoAllow: false,
+    actuationGuard: guard,
+  });
+
+  assert.equal(ctx.clicks, 1, "Send click happened once before switch");
+  assert.equal(ctx.enterSubmits, 0, "must never fall through to Enter or retry after account switch");
+  assert.equal(result.ok, false, "empty composer on account B must not be accepted as success");
+  assert.equal(result.attempted, true);
+  assert.equal(result.uncertain, true);
+  assert.equal(result.identityInvalidated, true);
+  assert.equal(result.error, "browser_dispatch_account_mismatch");
+});
+
+test("user keeps ChatGPT Enter uncertain when account switches during acknowledgement | Given Enter ran under account A | When the account switches to B before waitForSubmitAck finishes | Then the submit stays uncertain instead of succeeding", { timeout: 10000 }, async () => {
+  let activeAccount = "acct-A";
+  const guard = createSingleShotActuationGuard(() => activeAccount);
+  const { api, ctx } = wakeHarness({
+    composerText: "next turn",
+    onEnterSubmit: () => {
+      activeAccount = "acct-B";
+    },
+    userTurn: (call) => (call === 1 ? null : { innerText: "next turn" }),
+  });
+
+  const result = await api.performWake({
+    template: "next turn",
+    browserActuation: true,
+    autoAllow: false,
+    actuationGuard: guard,
+  });
+
+  assert.equal(ctx.enterSubmits, 1);
+  assert.equal(result.ok, false, "matching turn observed after account switch must not report success");
+  assert.equal(result.attempted, true);
+  assert.equal(result.uncertain, true);
+  assert.equal(result.identityInvalidated, true);
+  assert.equal(result.error, "browser_dispatch_account_mismatch");
 });
