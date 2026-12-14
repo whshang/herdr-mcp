@@ -1017,8 +1017,11 @@ mod tests {
         with_resolution_faults(|| {
             // When the `.git` walk is denied or times out, then the busy-agent
             // evidence is refused instead of being silently discarded.
+            // The walk probes the resolved directory, and macOS spells the temp
+            // dir through symlinks (`/tmp` -> `/private/tmp`), so the fault is
+            // keyed on the resolved spelling rather than on `dir` itself.
             crate::fs_security::inject_resolution_fault(
-                &dir.join(".git"),
+                &std::fs::canonicalize(&dir).unwrap().join(".git"),
                 0,
                 crate::fs_security::ResolvedPath::TimedOut,
             );
