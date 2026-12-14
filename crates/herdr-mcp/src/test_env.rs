@@ -489,6 +489,164 @@ impl Drop for TempUnixSocketGuard {
     }
 }
 
+#[cfg(unix)]
+static ARMED_TMUX_WATCHDOGS: OnceLock<
+    Mutex<std::collections::HashMap<std::path::PathBuf, (String, u32)>>,
+> = OnceLock::new();
+
+#[cfg(unix)]
+const TMUX_WATCHDOG_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+fn escape_for_tmux_run_shell_single_quoted(raw: &str) -> String {
+    // POSIX single-quote escaping, plus `#` -> `##` because `tmux run-shell`
+    // performs format expansion on the command string before passing it to `/bin/sh`.
+    //
+    // Known limit: the `#[` sequence is NOT supported. tmux reads `#[` as a
+    // style directive and keeps our escaped `##[` verbatim instead of collapsing
+    // it back to `#[`, so such a path reaches the script altered. The only
+    // consequence is a path no server matches: the generation check then fails
+    // and the watchdog exits without killing anything (no injection surface).
+    let posix_quoted = format!("'{}'", raw.replace('\'', "'\\''"));
+    posix_quoted.replace('#', "##")
+}
+
+/// Builds the detached watchdog script armed with `tmux run-shell -b`.
+///
+/// `server_gen` is the armed server generation (`<pid>_<start_time>`), and the
+/// script only kills the server when the live generation on `socket` still
+/// equals it, so a watchdog that outlives its own server can never kill a
+/// server that was restarted on the same socket path.
+#[cfg(unix)]
+pub(crate) fn build_tmux_watchdog_command(
+    tmux_bin: &Path,
+    socket: &Path,
+    server_pid: u32,
+    server_gen: &str,
+    owner_pid: u32,
+) -> String {
+    let tmux_q = escape_for_tmux_run_shell_single_quoted(&tmux_bin.to_string_lossy());
+    let sock_q = escape_for_tmux_run_shell_single_quoted(&socket.to_string_lossy());
+    format!(
+        "exec >/dev/null 2>&1; unset TMUX TMUX_PANE; while kill -0 {owner_pid} 2>/dev/null; do kill -0 {server_pid} 2>/dev/null || exit 0; sleep 1; done; cur=$({tmux_q} -N -S {sock_q} display-message -p '##{{pid}}_##{{start_time}}' 2>/dev/null); if [ \"$cur\" = \"{server_gen}\" ]; then {tmux_q} -N -S {sock_q} kill-server >/dev/null 2>&1 || true; fi; exit 0"
+    )
+}
+
+/// Arms a detached watchdog inside the tmux server running at `socket` so that
+/// if the current test process disappears abruptly (SIGKILL / timeout / Ctrl-C)
+/// without running `Drop`, the tmux server and its panes terminate on their own.
+///
+/// The watchdog is a `tmux run-shell -b` job: the script is spawned by the
+/// *server*, so it outlives the process that armed it and never inherits that
+/// process's process group or controlling terminal. Two constraints follow.
+///
+/// - It must stay POSIX `sh`. Current tmux hands run-shell to `/bin/sh`, but
+///   older tmux (this crate's floor is 3.3) runs every job through
+///   `default-shell`, which is a user's fish/csh on some machines. There the
+///   watchdog cannot run at all; arming reports that as an error rather than
+///   pretending the server is protected.
+/// - Do not kill or misconfigure an armed watchdog: it is a server job, so an
+///   abnormally terminated job (SIGTERM, script syntax error) leaves the pane in
+///   `pane_in_mode`, which would corrupt the assertions of the tests it guards.
+///
+/// The tests that exercise this end to end live with the other live-tmux
+/// fixtures (`terminal_router::tests::live_tmux_tests`), because they need a real
+/// tmux server.
+#[cfg(unix)]
+pub(crate) fn ensure_tmux_server_watchdog(tmux_bin: &Path, socket: &Path) -> Result<(), String> {
+    ensure_tmux_server_watchdog_for_pid(tmux_bin, socket, std::process::id())
+}
+
+/// Arms a detached watchdog inside the tmux server running at `socket` watching
+/// `owner_pid`. Exposed separately for tests that simulate an abruptly killed
+/// owning process.
+#[cfg(unix)]
+pub(crate) fn ensure_tmux_server_watchdog_for_pid(
+    tmux_bin: &Path,
+    socket: &Path,
+    owner_pid: u32,
+) -> Result<(), String> {
+    let mut probe_cmd = std::process::Command::new(tmux_bin);
+    probe_cmd.env_remove("TMUX").env_remove("TMUX_PANE");
+    probe_cmd
+        .arg("-N")
+        .arg("-S")
+        .arg(socket)
+        .arg("display-message")
+        .arg("-p")
+        .arg("#{pid}_#{start_time}");
+    let probe_out =
+        crate::child_process::run_bounded_output(&mut probe_cmd, TMUX_WATCHDOG_CMD_TIMEOUT, 4096)
+            .map_err(|e| format!("spawn tmux generation probe failed: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "tmux generation probe timed out after {}s",
+                    TMUX_WATCHDOG_CMD_TIMEOUT.as_secs()
+                )
+            })?;
+    if !probe_out.status.success() {
+        return Err(format!(
+            "tmux generation probe failed: {}",
+            String::from_utf8_lossy(&probe_out.stderr).trim()
+        ));
+    }
+    let server_gen = String::from_utf8_lossy(&probe_out.stdout).trim().to_owned();
+    let (pid_str, start_str) = server_gen
+        .split_once('_')
+        .ok_or_else(|| format!("unexpected tmux server generation '{server_gen}'"))?;
+    let server_pid: u32 = pid_str
+        .parse()
+        .map_err(|e| format!("invalid tmux server pid '{pid_str}': {e}"))?;
+    if start_str.is_empty() || !start_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid tmux server start_time in '{server_gen}'"));
+    }
+
+    let armed = ARMED_TMUX_WATCHDOGS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    {
+        let map = armed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.get(socket) == Some(&(server_gen.clone(), owner_pid)) {
+            return Ok(());
+        }
+    }
+
+    let script = build_tmux_watchdog_command(tmux_bin, socket, server_pid, &server_gen, owner_pid);
+    let mut arm_cmd = std::process::Command::new(tmux_bin);
+    arm_cmd.env_remove("TMUX").env_remove("TMUX_PANE");
+    arm_cmd
+        .arg("-N")
+        .arg("-S")
+        .arg(socket)
+        .arg("run-shell")
+        .arg("-b")
+        .arg(&script);
+    let arm_out = crate::child_process::run_bounded_output(
+        &mut arm_cmd,
+        TMUX_WATCHDOG_CMD_TIMEOUT,
+        16 * 1024,
+    )
+    .map_err(|e| format!("spawn tmux run-shell watchdog failed: {e}"))?
+    .ok_or_else(|| {
+        format!(
+            "tmux run-shell watchdog timed out after {}s",
+            TMUX_WATCHDOG_CMD_TIMEOUT.as_secs()
+        )
+    })?;
+    if !arm_out.status.success() {
+        return Err(format!(
+            "tmux run-shell watchdog failed: {}",
+            String::from_utf8_lossy(&arm_out.stderr).trim()
+        ));
+    }
+
+    let mut map = armed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.insert(socket.to_path_buf(), (server_gen, owner_pid));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::TempUnixSocketGuard;

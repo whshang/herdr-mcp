@@ -7290,10 +7290,15 @@ mod tests {
                 self.socket.to_string_lossy().into_owned()
             }
 
-            pub(super) fn run(&self, args: &[&str]) {
+            pub(super) fn socket(&self) -> &Path {
+                &self.socket
+            }
+
+            /// The single tmux invocation shape used by every test here;
+            /// `-f /dev/null` isolates test servers from user ~/.tmux.conf and hooks.
+            fn command(&self, args: &[&str]) -> child_process::BoundedOutput {
                 let mut cmd = Command::new(&self.tmux_bin);
                 cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-                // `-f /dev/null` isolates test servers from user ~/.tmux.conf and hooks.
                 cmd.arg("-f")
                     .arg("/dev/null")
                     .arg("-S")
@@ -7316,6 +7321,21 @@ mod tests {
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
+                out
+            }
+
+            pub(super) fn run(&self, args: &[&str]) {
+                let _ = self.command(args);
+                if matches!(args.first().copied(), Some("new-session")) {
+                    crate::test_env::ensure_tmux_server_watchdog(&self.tmux_bin, &self.socket)
+                        .expect("arm tmux server watchdog");
+                }
+            }
+
+            /// Same invocation, but returns trimmed stdout for assertions.
+            pub(super) fn stdout(&self, args: &[&str]) -> String {
+                let out = self.command(args);
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
             }
 
             fn kill_server(&self) -> Result<(), String> {
@@ -8004,6 +8024,187 @@ mod tests {
             assert_eq!(global_hook_err["runtime"], json!("tmux"));
             assert_eq!(global_hook_err["fallback_allowed"], json!(false));
         }
+
+        /// Detached session whose pane runs `exec cat`, i.e. lives until killed.
+        const ORPHAN_SESSION: [&str; 9] = [
+            "new-session",
+            "-d",
+            "-s",
+            "orphan",
+            "-x",
+            "80",
+            "-y",
+            "10",
+            "sh -c 'exec cat'",
+        ];
+
+        /// `kill -0` liveness, without depending on libc bindings.
+        fn pid_alive(pid: u32) -> bool {
+            Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+
+        /// Bounded poll: true as soon as `cond` holds, the last probe otherwise.
+        fn wait_until(seconds: u64, mut cond: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < deadline {
+                if cond() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            cond()
+        }
+
+        /// True once nothing accepts connections on the tmux control socket.
+        fn socket_refuses(socket: &Path) -> bool {
+            matches!(
+                std::os::unix::net::UnixStream::connect(socket),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+            )
+        }
+
+        /// An owner process that dies as soon as its stdin pipe closes, so a test
+        /// can simulate a caller that never runs `Drop`.
+        fn spawn_owner() -> std::process::Child {
+            Command::new("/bin/sh")
+                .args(["-c", "read -r _"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn owner process")
+        }
+
+        /// user developer | Given a live tmux test server whose detached
+        /// watchdog is armed for an owning process other than this test | When
+        /// that owning process dies without running `Drop` or `kill-server` |
+        /// Then the watchdog terminates the server and its `exec cat` pane
+        /// within a bounded deadline, without adding panes or entering
+        /// view-mode.
+        #[test]
+        fn user_test_tmux_server_dies_when_owning_process_disappears() {
+            let Some(tmux_bin) = require_live_tmux() else {
+                return;
+            };
+            let srv = TestTmuxServer::new(&tmux_bin, "wd-orphan");
+            srv.run(&ORPHAN_SESSION);
+
+            // One tmux call proves the watchdog added no pane and no view-mode.
+            let row = srv.stdout(&[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}|#{pane_pid}|#{pane_in_mode}|#{pid}",
+            ]);
+            let fields: Vec<&str> = row.split('|').collect();
+            assert_eq!(fields.len(), 4, "unexpected pane row: {row:?}");
+            assert_eq!(fields[0], "%0", "watchdog must not create panes: {row:?}");
+            assert_eq!(fields[2], "0", "watchdog must not enter view-mode: {row:?}");
+            let pane_pid: u32 = fields[1].parse().expect("valid pane_pid");
+            let server_pid: u32 = fields[3].parse().expect("valid server pid");
+
+            let mut owner = spawn_owner();
+            crate::test_env::ensure_tmux_server_watchdog_for_pid(
+                &tmux_bin,
+                srv.socket(),
+                owner.id(),
+            )
+            .expect("arm tmux server watchdog");
+            let _ = owner.kill();
+            let _ = owner.wait();
+
+            assert!(
+                wait_until(10, || {
+                    socket_refuses(srv.socket()) && !pid_alive(server_pid) && !pid_alive(pane_pid)
+                }),
+                "watchdog must kill tmux server pid={server_pid} and pane pid={pane_pid} after the owning process died"
+            );
+        }
+
+        /// user developer | Given a watchdog armed for a tmux server generation
+        /// that has since been replaced on the same socket | When its owning
+        /// process dies | Then the restarted server keeps running its pane,
+        /// because the generation check refuses to kill a server this watchdog
+        /// did not arm.
+        #[test]
+        fn user_tmux_server_given_stale_watchdog_generation_when_owner_dies_then_survives() {
+            let Some(tmux_bin) = require_live_tmux() else {
+                return;
+            };
+            let srv = TestTmuxServer::new(&tmux_bin, "wd-gen");
+            let start = |srv: &TestTmuxServer| {
+                srv.run(&ORPHAN_SESSION);
+                srv.stdout(&["display-message", "-p", "#{pid}_#{start_time}"])
+            };
+            let server_pid_of = |server_gen: &str| -> u32 {
+                server_gen
+                    .split_once('_')
+                    .expect("pid_starttime")
+                    .0
+                    .parse()
+                    .expect("pid")
+            };
+
+            let gen_a = start(&srv);
+            assert!(
+                srv.kill_server().is_ok(),
+                "fixture must restart the server on the same socket"
+            );
+            let gen_b = start(&srv);
+            assert_ne!(
+                gen_a, gen_b,
+                "the restarted server must have a fresh generation"
+            );
+            let server_b_pid = server_pid_of(&gen_b);
+
+            let mut owner = spawn_owner();
+            // tmux kills its own jobs together with the server, so a watchdog
+            // armed for generation A cannot outlive A; arm the stale generation
+            // directly to reach that branch deterministically. The trailing
+            // subshell marker is the observable proof the check ran.
+            let marker = srv
+                .socket()
+                .parent()
+                .unwrap()
+                .join("stale-generation-check");
+            let watchdog = crate::test_env::build_tmux_watchdog_command(
+                &tmux_bin,
+                srv.socket(),
+                server_b_pid,
+                &gen_a,
+                owner.id(),
+            );
+            srv.run(&[
+                "run-shell",
+                "-b",
+                &format!("( {watchdog} ); printf checked > '{}'", marker.display()),
+            ]);
+            let _ = owner.kill();
+            let _ = owner.wait();
+
+            assert!(
+                wait_until(10, || marker.exists()),
+                "the stale watchdog must finish its generation check"
+            );
+            assert!(
+                pid_alive(server_b_pid) && !socket_refuses(srv.socket()),
+                "a watchdog armed for generation '{gen_a}' must not kill restarted server pid={server_b_pid} ('{gen_b}')"
+            );
+            assert_eq!(
+                srv.stdout(&["list-panes", "-a", "-F", "#{pane_id}"]),
+                "%0",
+                "the restarted server must keep its pane"
+            );
+        }
     }
 
     // -- Slice B unified routing over mock rex endpoints -------------------
@@ -8356,8 +8557,9 @@ mod tests {
         use crate::tmux_terminal::resolve_tmux_binary;
 
         // Both backends open the default state store from process env while
-        // answering, and this test starts the tmux server itself instead of
-        // through a fixture that would hold the lock.
+        // answering, so this test must hold the crate-wide env lock. The tmux
+        // server itself comes from `TestTmuxServer`, which takes the lock for its
+        // own lifetime when the caller does not already hold it.
         let _env_guard = crate::test_env::lock_unless_owned();
 
         let Some(tmux_bin) = resolve_tmux_binary().ok() else {
@@ -8366,33 +8568,8 @@ mod tests {
         };
 
         // Isolated tmux server with one pane printing a unique marker.
-        let tag = format!("mix-{}", std::process::id());
-        let base = if std::path::Path::new("/private/tmp").is_dir() {
-            std::path::PathBuf::from("/private/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = base.join(format!("hm-mix-{}", tag));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("s.sock");
-        let run_tmux = |args: &[&str]| {
-            let mut cmd = std::process::Command::new(&tmux_bin);
-            cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-            cmd.arg("-f")
-                .arg("/dev/null")
-                .arg("-S")
-                .arg(&socket)
-                .args(args);
-            let out = cmd.output().expect("tmux command");
-            assert!(
-                out.status.success(),
-                "tmux {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run_tmux(&[
+        let tmux_srv = live_tmux_tests::TestTmuxServer::new(&tmux_bin, "mix");
+        tmux_srv.run(&[
             "new-session",
             "-d",
             "-x",
@@ -8403,36 +8580,13 @@ mod tests {
             "mixs",
             "sh",
         ]);
-        run_tmux(&[
+        tmux_srv.run(&[
             "send-keys",
             "-t",
             "mixs",
             "echo TMUX_MIX_MARKER; sleep 60",
             "Enter",
         ]);
-        struct TmuxGuard {
-            tmux_bin: std::path::PathBuf,
-            socket: std::path::PathBuf,
-            dir: std::path::PathBuf,
-        }
-        impl Drop for TmuxGuard {
-            fn drop(&mut self) {
-                let mut cmd = std::process::Command::new(&self.tmux_bin);
-                cmd.env_remove("TMUX").env_remove("TMUX_PANE");
-                let _ = cmd
-                    .arg("-N")
-                    .arg("-S")
-                    .arg(&self.socket)
-                    .arg("kill-server")
-                    .output();
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-        let _guard = TmuxGuard {
-            tmux_bin: tmux_bin.clone(),
-            socket: socket.clone(),
-            dir: dir.clone(),
-        };
 
         // Mock rex endpoint.
         let server = MockServer::start(full_behavior(CANNED_SCREEN)).await;
@@ -8441,7 +8595,7 @@ mod tests {
         let mut terminals = TerminalsConfig::default();
         terminals
             .tmux
-            .insert("dev".to_owned(), socket.to_string_lossy().into_owned());
+            .insert("dev".to_owned(), tmux_srv.socket_str());
         terminals.rex.insert("work".to_owned(), rex_socket);
 
         // Give the tmux pane a moment to print.
@@ -13631,6 +13785,10 @@ mod tests {
                 args,
                 String::from_utf8_lossy(&out.stderr)
             );
+            if matches!(args.first().copied(), Some("new-session")) {
+                crate::test_env::ensure_tmux_server_watchdog(&self.tmux_bin, &self.socket)
+                    .expect("arm tmux server watchdog");
+            }
         }
 
         fn run_no_start(&self, args: &[&str]) -> std::process::Output {
