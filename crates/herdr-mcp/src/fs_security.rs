@@ -28,6 +28,8 @@ pub(crate) enum ResolvedPath {
     Verified(PathBuf),
     NotFound,
     Denied,
+    // Only the macOS consent-gated probe can time out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     TimedOut,
 }
 
@@ -351,6 +353,8 @@ struct FileIdentity {
 /// `Unknown` is not "different": the identity layer answers through the bounded
 /// slot, so a pending consent prompt or a denial means an alias of HOME cannot
 /// be ruled out and the guard rejects instead of guessing.
+// Non-Unix targets have no device+inode pair and only ever answer `Absent`.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundedIdentity {
     Verified(FileIdentity),
@@ -362,7 +366,7 @@ enum BoundedIdentity {
 
 /// Guard-level tests compare identities directly; a path that cannot be
 /// proven to exist has no identity to compare.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn path_identity(path: &Path) -> Option<FileIdentity> {
     match bounded_identity(path) {
         BoundedIdentity::Verified(identity) => Some(identity),
@@ -397,14 +401,6 @@ fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
-}
-
-#[cfg(not(unix))]
-fn file_identity(_metadata: &std::fs::Metadata) -> Option<FileIdentity> {
-    // No portable device+inode pair here; every caller also runs the lexical
-    // and canonical-path guards, and a non-Unix path that cannot be resolved
-    // is refused rather than allowed.
-    None
 }
 
 /// Rejects HOME itself, any ancestor of HOME, and any alternate spelling of

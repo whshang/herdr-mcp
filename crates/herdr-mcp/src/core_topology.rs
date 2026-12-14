@@ -770,6 +770,7 @@ mod tests {
 
     /// A resolution fault is thread-local test state; every test clears it
     /// before and after so a failing assertion cannot leak into the next one.
+    #[cfg(unix)]
     fn with_resolution_faults(assertions: impl FnOnce()) {
         crate::fs_security::clear_resolution_faults();
         assertions();
