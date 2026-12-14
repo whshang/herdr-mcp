@@ -1183,7 +1183,11 @@ mod tests {
         use std::time::Duration;
 
         let dir = unique_dir("own-fail");
-        let sock_path = dir.join("core.sock");
+        // The socket keeps a short base: `env::temp_dir()` on macOS spends 49 of
+        // the 100 bytes `SUN_LEN` allows before the fixture name even starts,
+        // while `dir` stays the descriptive root for the state it holds.
+        let sock_path = crate::test_env::short_socket_base()
+            .join(format!("hct-own-fail-{}", std::process::id()));
         let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();

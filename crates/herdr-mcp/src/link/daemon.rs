@@ -1724,7 +1724,7 @@ mod tests {
 
         let target_dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
         let link_token = "r-revoke-test-link-secret";
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_env::short_socket_base().join(format!(
             "herdr-link-final-revocation-main-{}-{}",
             std::process::id(),
             system_now_ms()
@@ -1914,7 +1914,7 @@ mod tests {
 
         let target_dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
         let link_token = "r-revoke-timeout-link-secret";
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_env::short_socket_base().join(format!(
             "herdr-link-final-revocation-timeout-{}-{}",
             std::process::id(),
             system_now_ms()

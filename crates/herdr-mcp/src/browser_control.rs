@@ -602,7 +602,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let sequence = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir();
+        let dir = crate::test_env::short_socket_base();
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(format!(
             "herdr-browser-control-{}-{unique}-{sequence}.sock",

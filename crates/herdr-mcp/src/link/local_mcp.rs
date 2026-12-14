@@ -1732,7 +1732,7 @@ mod tests {
         crate::test_env::TempUnixSocketGuard,
     ) {
         let runtime_generation = runtime_generation.to_owned();
-        let socket = std::env::temp_dir().join(format!(
+        let socket = crate::test_env::short_socket_base().join(format!(
             "herdr-mcp-local-mcp-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()

@@ -15007,7 +15007,10 @@ mod tests {
         const TEST_NAME: &str = "terminal_router::tests::mp1_provider_inventory_projection_and_isolated_four_provider_routing";
 
         let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
-            let root = std::env::temp_dir().join(format!("mp1-child-{}", std::process::id()));
+            // This root becomes the child's `TMPDIR`, so it must stay short
+            // enough for everything the child binds inside it.
+            let root = crate::test_env::short_socket_base()
+                .join(format!("mp1-child-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -15739,7 +15742,10 @@ mod tests {
         const TEST_NAME: &str = "terminal_router::tests::mp2_legacy_tools_follow_only_runtime_backend_while_explicit_terminal_read_crosses";
 
         let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) else {
-            let root = std::env::temp_dir().join(format!("mp2-child-{}", std::process::id()));
+            // This root becomes the child's `TMPDIR`, so it must stay short
+            // enough for everything the child binds inside it.
+            let root = crate::test_env::short_socket_base()
+                .join(format!("mp2-child-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())

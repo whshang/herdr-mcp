@@ -342,7 +342,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let sequence = NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        crate::test_env::short_socket_base().join(format!(
             "herdr-mcp-events-{}-{unique}-{sequence}.sock",
             std::process::id()
         ))

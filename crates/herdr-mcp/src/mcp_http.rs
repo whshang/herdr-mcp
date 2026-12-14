@@ -5625,7 +5625,15 @@ impl IsolatedTailnetRuntimeForSyncTest {
 
         #[cfg(unix)]
         let (extension_ipc_socket, extension_ipc_task) = {
-            let socket_path = root.join("ext.sock");
+            // A socket path must stay under `SUN_LEN`; `root` carries the whole
+            // fixture label, so the socket takes the shared short base and keeps
+            // its uniqueness from the pid plus a per-process sequence.
+            static EXT_SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
+            let socket_path = crate::test_env::short_socket_base().join(format!(
+                "ext-{}-{}.sock",
+                std::process::id(),
+                EXT_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
             let (ext_listener, guard) = ExtensionIpcSocket::bind(&socket_path).await.unwrap();
             let bounded_ext =
                 BoundedExtensionIpcListener::new(ext_listener, EXTENSION_IPC_FRAME_TIMEOUT)

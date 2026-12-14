@@ -256,7 +256,10 @@ mod tests {
     /// and never opens a second one.
     #[test]
     fn user_gets_unavailable_for_silent_rex_candidate() {
-        let root = std::env::temp_dir().join(format!("mp4a-silent-{}", std::process::id()));
+        // The resolved Rex socket lands under `root/home`, and macOS spends 49
+        // of the 100 `SUN_LEN` bytes on `env::temp_dir()` alone.
+        let root = crate::test_env::short_socket_base()
+            .join(format!("mp4a-silent-{}", std::process::id()));
         let _root_guard = test_env::TempUnixSocketGuard::dir(&root);
         let _lock = test_env::lock();
         let _env = IsolatedEnv::install(&root);

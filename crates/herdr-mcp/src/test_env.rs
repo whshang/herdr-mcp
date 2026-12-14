@@ -427,8 +427,27 @@ fn write_roots_slot() -> MutexGuard<'static, Option<WriteRootsDeclaration>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The shortest base directory a test may build a Unix socket path from.
+///
+/// `env::temp_dir()` is `/var/folders/<xx>/<30 chars>/T` on macOS, which spends
+/// 49 of the 100 bytes [`TempUnixSocketGuard::file`] accepts, so a descriptive
+/// fixture name overflows `SUN_LEN` and the budget assert fires on one developer
+/// machine only. `/private/tmp` is the real directory behind `/tmp` (so it is
+/// not a symlink, which extension IPC refuses), is 12 bytes, and exists on every
+/// Unix host this crate tests on; elsewhere keep `env::temp_dir()`. Non-socket
+/// temp directories keep using `env::temp_dir()`: only paths that are bound or
+/// guarded as a socket need the short base. The function stays available on
+/// non-Unix hosts because the fixtures that own a socket path also compile there.
+pub(crate) fn short_socket_base() -> std::path::PathBuf {
+    let shared = Path::new("/private/tmp");
+    if shared.is_dir() {
+        return shared.to_path_buf();
+    }
+    std::env::temp_dir()
+}
+
 /// #1007: cleanup guard for Unix socket files that tests bind under
-/// `env::temp_dir()` or `/tmp` to stay below `SUN_LEN`.
+/// `short_socket_base()` or `/tmp` to stay below `SUN_LEN`.
 ///
 /// `Drop` removes the socket file, ignoring `NotFound` so tests that already
 /// unlink the socket themselves keep passing. `dir` removes a directory the
@@ -1427,7 +1446,7 @@ mod tests {
 
     fn short_temp_path(name: &str) -> PathBuf {
         // `/tmp` keeps sockets below SUN_LEN, exactly like the real fixtures.
-        let dir = std::env::temp_dir();
+        let dir = super::short_socket_base();
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!(
             "herdr-guard-{}-{}-{name}.sock",
@@ -1548,6 +1567,23 @@ mod tests {
             ),
         );
         assert!(clean_path_helper.is_empty(), "{clean_path_helper:?}");
+
+        // A same-file path helper built on the shared short socket base is the
+        // shape every long fixture moved to: it must stay auditable.
+        let short_base_source = |guard: &str| {
+            format!(
+                "mod tests {{\n    fn fixture_socket(name: &str) -> PathBuf {{\n        crate::test_env::short_socket_base().join(format!(\"herdr-sb-{{name}}.sock\"))\n    }}\n\n    #[test]\n    fn fixture() {{\n        let s = fixture_socket(\"x\");\n        {guard}UnixListener::bind(&s).unwrap();\n    }}\n}}\n"
+            )
+        };
+        let flagged_short_base = audit_source("short-base.rs", &short_base_source(""));
+        assert_eq!(flagged_short_base.len(), 1, "{flagged_short_base:?}");
+        let clean_short_base = audit_source(
+            "short-base-guarded.rs",
+            &short_base_source(
+                "let _g = crate::test_env::TempUnixSocketGuard::file(&s);\n        ",
+            ),
+        );
+        assert!(clean_short_base.is_empty(), "{clean_short_base:?}");
 
         // Two sockets bound in one fixture with only one guard used to pass:
         // the audit only asked whether the body mentioned a guard at all.
@@ -1770,8 +1806,9 @@ mod tests {
     }
 
     /// A socket path this fixture creates: a `/tmp/…sock` construction (not a
-    /// config JSON string, which only names one) or a `temp_dir()`-derived
-    /// `…sock` path. Multi-line `format!` calls are covered by the second arm.
+    /// config JSON string, which only names one), a `short_socket_base()`- or
+    /// `temp_dir()`-derived `…sock` path. Multi-line `format!` calls are covered
+    /// by the `format!`/`join` arms.
     fn constructs_tmp_socket_path(body: &str) -> bool {
         let literal = body.lines().any(|line| {
             line.contains(".sock")
@@ -1782,10 +1819,12 @@ mod tests {
                     || (line.contains("/tmp/")
                         && (line.contains("PathBuf::from") || line.contains(".join("))))
         });
-        literal
-            || (body.contains("temp_dir()")
+        let shared_base = |base: &str| {
+            body.contains(base)
                 && body.contains(".sock")
-                && (body.contains("format!(") || body.contains(".join(")))
+                && (body.contains("format!(") || body.contains(".join("))
+        };
+        literal || shared_base("short_socket_base()") || shared_base("temp_dir()")
     }
 
     /// Split a source file into function bodies by indentation, which is
