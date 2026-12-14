@@ -1886,7 +1886,7 @@ test(
 );
 
 test(
-  "user preserves same-account Project switching and second manual bind after MV3 service worker restart | Given an empty in-memory browserTabScopes after SW restart and a persisted account A binding | When A activates its own tab, switches to another tab of A, or binds a second workspace | Then A's binding stays intact and same-account Project switch and continuity reuse succeed",
+  "user blocks unobserved bind and unbind on A's tab after SW restart while allowing live same-account Project switching and second manual bind | Given an empty in-memory browserTabScopes after SW restart and a persisted account A binding | When content script does not answer before bind/state/unbind vs when a live content script re-registers for A | Then unobserved bind/unbind fail with identity-unobserved and hide A's binding, while live refresh lets A bind a second workspace and switch Project tabs",
   { timeout: 10_000 },
   async () => {
     const projectId = "g-p-6a89c078669481918c8eb70fdfd3d911";
@@ -1894,6 +1894,7 @@ test(
     const conv1 = `${projectKey}/c/11111111-1111-4111-8111-111111111111`;
     const conv2 = `${projectKey}/c/22222222-2222-4222-8222-222222222222`;
     let h;
+    const liveRefreshTabs = new Set();
     const tabInfos = {
       720: { convKey: conv1, url: conv1, site: "chatgpt", project_id: projectId, project_key: projectKey, conversation_id: "11111111-1111-4111-8111-111111111111", browserSessionRef: "brs_a_1" },
       721: { convKey: conv2, url: conv2, site: "chatgpt", project_id: projectId, project_key: projectKey, conversation_id: "22222222-2222-4222-8222-222222222222", browserSessionRef: "brs_a_2" },
@@ -1922,24 +1923,25 @@ test(
         721: { id: 721, url: conv2, active: false, status: "complete" },
       },
       onConversationInfo: async (tabId, opts) => {
-        // Simulate wake.js re-registering when refreshObservation: true is requested after SW restart!
-        if (opts?.refreshObservation && tabId === 721) {
+        if (opts?.refreshObservation && liveRefreshTabs.has(tabId)) {
+          const info = tabInfos[tabId];
           await h.api.dispatchRegister({
             type: "h2w_register",
             site: "chatgpt",
-            convKey: conv2,
-            url: conv2,
+            convKey: info.convKey,
+            url: info.url,
             accountNativeIdentity: "acctA",
-            registrationInstanceId: "inst-721",
+            registrationInstanceId: `inst-${tabId}`,
             documentGeneration: 1,
             registrationAttempt: 1,
-          }, { tab: { id: 721, url: conv2 }, frameId: 0, documentId: "doc-721", documentLifecycle: "active" });
+          }, { tab: { id: tabId, url: info.url }, frameId: 0, documentId: `doc-${tabId}`, documentLifecycle: "active" });
         }
         return tabInfos[tabId];
       },
     });
 
-    // 1) Activating A's own tab 720 while browserTabScopes is empty must NOT clear tabId/active_conv_key.
+    // Phase A (unobserved after SW restart, silent/failed content script on A's tab 720):
+    // 1) Activating A's own tab 720 while unobserved preserves A's existing tabId/active_conv_key.
     const bindingsBefore = h.getBindings();
     const sessionBefore = [{ storeKey: `${projectKey}::w1`, ...bindingsBefore[`${projectKey}::w1`] }];
     await h.api.adoptProjectConversationTarget(bindingsBefore, sessionBefore, tabInfos[720], 720, conv1, true);
@@ -1948,7 +1950,57 @@ test(
     assert.equal(h.getBindings()[`${projectKey}::w1`]?.active_conv_key, conv1,
       "activating A's own bound tab while unobserved must not clear active_conv_key");
 
-    // 2) Second manual bind w2 on A's bound tab 720 while unobserved must keep continuity_id and w1.tabId.
+    // 2) Account B (or unverified actor) trying h2w_bind while tab 720 remains unobserved must be refused.
+    const deniedUnobservedBind = await h.api.dispatchBind({
+      type: "h2w_bind",
+      tabId: 720,
+      workspace_id: "wB",
+      workspace_label: "wsB (wB)",
+    }, { tab: { id: 720, url: conv1 } });
+    assert.equal(deniedUnobservedBind?.ok, false,
+      "unobserved bind on A's tab must be refused instead of inferring A from sibling binding");
+    assert.equal(deniedUnobservedBind?.error, "identity-unobserved");
+    assert.equal(h.getBindings()[`${projectKey}::wB`], undefined,
+      "refused unobserved bind must not persist wB or inherit A's continuity_id");
+    assert.equal(h.getBindings()[`${projectKey}::w1`]?.tabId, 720,
+      "refused unobserved bind must leave A's existing binding intact");
+    assert.equal(h.getBindings()[`${projectKey}::w1`]?.continuity_id, "hc:persisted-A");
+
+    // 3) h2w_state and h2w_unbind while tab 720 remains unobserved must not expose or delete A's binding.
+    const unobservedState = await h.api.dispatchState(
+      { type: "h2w_state", tabId: 720 },
+      { url: "chrome-extension://test/control-center.html" },
+    );
+    assert.equal(unobservedState?.binding, null,
+      "h2w_state on unobserved tab must not expose A's owned binding");
+    assert.equal(unobservedState?.sessionBindings?.length, 0,
+      "h2w_state on unobserved tab must filter out A's owned sessionBindings");
+
+    const deniedUnobservedUnbind = await h.api.dispatchUnbind({
+      type: "h2w_unbind",
+      tabId: 720,
+      binding_key: projectKey,
+      workspace_id: "w1",
+    }, { url: "chrome-extension://test/control-center.html" });
+    assert.equal(deniedUnobservedUnbind?.ok, false,
+      "h2w_unbind on unobserved tab must refuse instead of deleting A's owned binding");
+    assert.equal(deniedUnobservedUnbind?.error, "identity-unobserved");
+    assert.ok(h.getBindings()[`${projectKey}::w1`],
+      "refused unobserved unbind must preserve A's binding");
+
+    // Phase B (live content script on A's tabs after SW restart):
+    liveRefreshTabs.add(720);
+    liveRefreshTabs.add(721);
+
+    // 4) h2w_state refreshes live observation and exposes A's binding.
+    const refreshedState = await h.api.dispatchState(
+      { type: "h2w_state", tabId: 720 },
+      { url: "chrome-extension://test/control-center.html" },
+    );
+    assert.equal(refreshedState?.binding?.workspace_id, "w1",
+      "h2w_state with live content script must refresh observation and expose A's binding");
+
+    // 5) Second manual bind w2 on A's live tab recovers via refreshObservation and reuses A's continuity_id.
     const bindW2 = await h.api.dispatchBind({
       type: "h2w_bind",
       tabId: 720,
@@ -1957,13 +2009,13 @@ test(
     }, { tab: { id: 720, url: conv1 } });
     assert.equal(bindW2?.ok, true);
     assert.equal(h.getBindings()[`${projectKey}::w2`]?.continuity_id, "hc:persisted-A",
-      "second manual bind on A's bound tab after SW restart must reuse A's continuity_id");
+      "second manual bind on A's live tab after SW restart must reuse A's continuity_id");
     assert.equal(h.getBindings()[`${projectKey}::w2`]?.browser_account_ref, "bra_acctA",
-      "second manual bind on A's bound tab must preserve A's browser_account_ref");
+      "second manual bind on A's live tab must stamp A's browser_account_ref");
     assert.equal(h.getBindings()[`${projectKey}::w1`]?.tabId, 720,
       "second manual bind on A's tab must not clear w1's tabId");
 
-    // 3) Activating A's second tab 721 via onActivated must refresh observation and switch Project target.
+    // 6) Activating A's second tab 721 via onActivated refreshes observation and switches Project target.
     h.tabsState.get(720).active = false;
     h.tabsState.get(721).active = true;
     for (const fn of h.onActivatedListeners) fn({ tabId: 721, windowId: 1 });
@@ -2189,7 +2241,7 @@ test(
   "user blocks closed unregistered tab bind and prevents slow registration from resurrecting unbound binding | Given an unregistered tab 50 that closes during h2w_bind and a bound tab 51 whose sole binding is deleted by h2w_unbind while h2w_register is paused at protectBoundTab | When both resume | Then tab 50 does not persist a binding and tab 51 does not resurrect the deleted binding",
   { timeout: 10_000 },
   async () => {
-    const conv50 = "https://chatgpt.com/c/77777777-7777-4777-8777-777777777777";
+    const conv50 = "https://chat.z.ai/c/77777777-7777-4777-8777-777777777777";
     const conv51 = "https://chatgpt.com/c/88888888-8888-4888-8888-888888888888";
     let releaseProtect50;
     let releaseProtect51;
@@ -2210,7 +2262,7 @@ test(
         51: { id: 51, url: conv51, active: true, status: "complete" },
       },
       onConversationInfo: async (tabId) => (
-        tabId === 50 ? { convKey: conv50, url: conv50, site: "chatgpt", conversation_id: "77777777-7777-4777-8777-777777777777" } : null
+        tabId === 50 ? { convKey: conv50, url: conv50, site: "z.ai", conversation_id: "77777777-7777-4777-8777-777777777777" } : null
       ),
       protectBoundTab: async (tabId) => {
         if (tabId === 50) await new Promise((r) => { releaseProtect50 = r; });

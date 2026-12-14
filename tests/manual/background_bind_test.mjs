@@ -298,8 +298,29 @@ function targetListener(tab) {
       return;
     }
     if (msg?.type === "h2w_get_convkey") {
+      const convKey = targetSeeded ? PROJECT_TARGET : null;
+      if (convKey && msg.refreshObservation === true) {
+        onMsg(
+          {
+            type: "h2w_register",
+            convKey,
+            url: tab.url,
+            site: "chatgpt",
+            accountNativeIdentity: null,
+            browserProjects: [],
+            browserCurrentProjectId: null,
+            browserCurrentProjectName: null,
+            browserSessionReservationRef: null,
+          },
+          { tab: { id: tab.id, url: tab.url } },
+          () => {
+            sendResponse({ convKey, url: tab.url, site: "chatgpt" });
+          },
+        );
+        return;
+      }
       sendResponse({
-        convKey: targetSeeded ? PROJECT_TARGET : null,
+        convKey,
         url: tab.url,
         site: "chatgpt",
       });
@@ -1083,6 +1104,26 @@ function installAutoWakeContentScript(tabId, convKey, { wakeResult = { ok: true,
     url: convKey,
     listener: (msg, _sender, sendResponse) => {
       if (msg?.type === "h2w_get_convkey") {
+        if (msg.refreshObservation === true) {
+          onMsg(
+            {
+              type: "h2w_register",
+              convKey,
+              url: convKey,
+              site: "chatgpt",
+              accountNativeIdentity: null,
+              browserProjects: [],
+              browserCurrentProjectId: null,
+              browserCurrentProjectName: null,
+              browserSessionReservationRef: null,
+            },
+            { tab: { id: tabId, url: convKey } },
+            () => {
+              sendResponse({ convKey, url: convKey, site: "chatgpt" });
+            },
+          );
+          return;
+        }
         sendResponse({ convKey, url: convKey, site: "chatgpt" });
         return;
       }
@@ -3837,6 +3878,26 @@ console.log("\n[project hard-limit handoff LLM fallback]");
     status: "complete",
     listener: (msg, _sender, sendResponse) => {
       if (msg?.type === "h2w_get_convkey") {
+        if (msg.refreshObservation === true) {
+          onMsg(
+            {
+              type: "h2w_register",
+              convKey: PROJECT_SOURCE,
+              url: PROJECT_SOURCE_URL,
+              site: "chatgpt",
+              accountNativeIdentity: null,
+              browserProjects: [],
+              browserCurrentProjectId: null,
+              browserCurrentProjectName: null,
+              browserSessionReservationRef: null,
+            },
+            { tab: { id: fallbackTabId, url: PROJECT_SOURCE_URL } },
+            () => {
+              sendResponse({ convKey: PROJECT_SOURCE, url: PROJECT_SOURCE_URL, site: "chatgpt" });
+            },
+          );
+          return;
+        }
         sendResponse({ convKey: PROJECT_SOURCE, url: PROJECT_SOURCE_URL, site: "chatgpt" });
         return;
       }
@@ -5470,13 +5531,97 @@ console.log("\n[PR2 WebChat registration ownership, binding writes, and document
     "PR2 Blocker 1 E2E: same-doc switch with failed B observation clears stale bra_A before h2w_bind",
     JSON.stringify(storage.herdrWakeBindings[`${sameDocConvB}::wSameDocB`]));
 
+  // 8) Fable re-audit Blocker (SW restart / unobserved tab): silent/navigating tab must NOT infer A from sibling binding or expose/unbind A's binding; live refresh restores A's second bind.
+  const swRestartTab = 760;
+  const swRestartConv = "https://chatgpt.com/c/pr2-sw-restart-iso";
+  const swRestartKeyA = `${swRestartConv}::wSwA`;
+  storage.herdrWakeBindings[swRestartKeyA] = {
+    convKey: swRestartConv,
+    binding_key: swRestartConv,
+    workspace_id: "wSwA",
+    workspace_label: "sw-a (wSwA)",
+    site: "chatgpt",
+    binding_scope: "conversation",
+    browser_account_ref: "bra_acct-iso-A",
+    browser_session_ref: "brs_chatgpt_bra_acct-iso-A_sw",
+    tabId: swRestartTab,
+    tabUrl: swRestartConv,
+    continuity_id: "hc:sw-restart-iso-A",
+    persistence: "explicit",
+    revision: "h2w:sw-restart-fixture",
+    created_at: Date.now() - 5000,
+    last_seen_at: Date.now() - 5000,
+  };
+  tabs.set(swRestartTab, {
+    id: swRestartTab,
+    url: swRestartConv,
+    active: true,
+    status: "complete",
+    listener: () => { throw new Error("tab-navigating"); },
+  });
+  const swUnobservedBind = await dispatchMessage({
+    type: "h2w_bind",
+    tabId: swRestartTab,
+    workspace_id: "wSwB",
+    workspace_label: "sw-b (wSwB)",
+  }, { tab: { id: swRestartTab, url: swRestartConv } });
+  ok(swUnobservedBind?.ok === false
+      && swUnobservedBind?.error === "identity-unobserved"
+      && !storage.herdrWakeBindings[`${swRestartConv}::wSwB`]
+      && storage.herdrWakeBindings[swRestartKeyA]?.tabId === swRestartTab
+      && storage.herdrWakeBindings[swRestartKeyA]?.continuity_id === "hc:sw-restart-iso-A",
+    "PR2 acc2c: unobserved bind on A's tab after SW restart refuses instead of inferring A",
+    JSON.stringify(swUnobservedBind));
+  const swUnobservedState = await dispatchMessage(
+    { type: "h2w_state", tabId: swRestartTab },
+    { url: "chrome-extension://test/control-center.html" },
+  );
+  ok(swUnobservedState?.binding == null
+      && Array.isArray(swUnobservedState?.sessionBindings)
+      && swUnobservedState.sessionBindings.length === 0,
+    "PR2 acc2c: h2w_state while unobserved hides A's owned binding",
+    JSON.stringify({ binding: swUnobservedState?.binding, sessionBindings: swUnobservedState?.sessionBindings }));
+  const swUnobservedUnbind = await dispatchMessage({
+    type: "h2w_unbind",
+    tabId: swRestartTab,
+    binding_key: swRestartConv,
+    workspace_id: "wSwA",
+  }, { url: "chrome-extension://test/control-center.html" });
+  ok(swUnobservedUnbind?.ok === false
+      && swUnobservedUnbind?.error === "identity-unobserved"
+      && Boolean(storage.herdrWakeBindings[swRestartKeyA]),
+    "PR2 acc2c: h2w_unbind while unobserved refuses and preserves A's binding",
+    JSON.stringify(swUnobservedUnbind));
+
+  // Live content script answers bounded refresh -> A's state & second manual bind succeed cleanly.
+  installContentScript(swRestartTab, swRestartConv, swRestartConv, "chatgpt", null, null, "acct-iso-A");
+  const swLiveState = await dispatchMessage(
+    { type: "h2w_state", tabId: swRestartTab },
+    { url: "chrome-extension://test/control-center.html" },
+  );
+  ok(swLiveState?.binding?.workspace_id === "wSwA",
+    "PR2 acc2c: h2w_state exposes A's binding once live content script re-registers",
+    JSON.stringify(swLiveState?.binding));
+  const swLiveBind2 = await dispatchMessage({
+    type: "h2w_bind",
+    tabId: swRestartTab,
+    workspace_id: "wSwA2",
+    workspace_label: "sw-a2 (wSwA2)",
+  }, { tab: { id: swRestartTab, url: swRestartConv } });
+  ok(swLiveBind2?.ok === true
+      && storage.herdrWakeBindings[`${swRestartConv}::wSwA2`]?.browser_account_ref === "bra_acct-iso-A"
+      && storage.herdrWakeBindings[`${swRestartConv}::wSwA2`]?.continuity_id === "hc:sw-restart-iso-A"
+      && storage.herdrWakeBindings[swRestartKeyA]?.tabId === swRestartTab,
+    "PR2 acc2c: second manual bind for same account A succeeds after live refresh",
+    JSON.stringify({ liveBind2: swLiveBind2, b2: storage.herdrWakeBindings[`${swRestartConv}::wSwA2`] }));
+
   // Clean up PR2 test state.
   for (const [k, b] of Object.entries(storage.herdrWakeBindings)) {
-    if (["wIsoA", "wIsoB", "wIsoAnon", "wProjIso", "wRootIso", "wRootIsoA", "wWatchIso", "wSameDocB"].includes(b?.workspace_id)) {
+    if (["wIsoA", "wIsoB", "wIsoAnon", "wProjIso", "wRootIso", "wRootIsoA", "wWatchIso", "wSameDocB", "wSwA", "wSwB", "wSwA2"].includes(b?.workspace_id)) {
       delete storage.herdrWakeBindings[k];
     }
   }
-  for (const id of [isoTabA, isoTabB, isoTabAnon, projTabA1, projTabA2, projTabB, rootTabB, rootTabA, watchTab, sameDocTab]) {
+  for (const id of [isoTabA, isoTabB, isoTabAnon, projTabA1, projTabA2, projTabB, rootTabB, rootTabA, watchTab, sameDocTab, swRestartTab]) {
     tabs.delete(id);
   }
   mockTaskInboxes.clear();
