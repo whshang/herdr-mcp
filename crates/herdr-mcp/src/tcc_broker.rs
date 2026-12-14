@@ -1313,7 +1313,9 @@ fn with_repo_identity(value: Value) -> Value {
     let Some(root) = crate::projects::absolute_path_field(&value, "root") else {
         return value;
     };
-    let Ok(identity) = std::fs::canonicalize(root) else {
+    let crate::fs_security::ResolvedPath::Verified(identity) =
+        crate::fs_security::resolve_bounded(root)
+    else {
         return value;
     };
     if let Some(object) = value.as_object_mut() {
@@ -1649,6 +1651,12 @@ pub(crate) fn git_status_via_stable_broker(snapshot: &Value, root: &Path) -> Res
         "max_bytes": 65_536,
     });
     if in_process_readonly_enabled() {
+        #[cfg(target_os = "macos")]
+        if crate::projects::implicit_git_probe_requires_protected_auth(snapshot, root)
+            && !crate::tcc_auth::managed_host_protected_roots_ready_cached()
+        {
+            return Err(crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE.to_owned());
+        }
         return dispatch_in_process_readonly("git", snapshot, &args)
             .map_err(BrokerError::into_message);
     }
@@ -4199,5 +4207,97 @@ mod tests {
             }
         }
         assert!(!is_in_process_broker_dispatch());
+    }
+
+    /// user queries protected Git status via in-process helper | Given
+    /// single-host mode with a protected Git repository | When
+    /// `git_status_via_stable_broker` runs without cached auth, with valid
+    /// cached auth, and when `with_repo_identity` hits a bounded resolution
+    /// timeout | Then unauthorized calls fail closed without dispatching,
+    /// authorized calls succeed, and a `repo_identity` timeout omits
+    /// `repo_identity` without blocking.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_in_process_git_status_helper_requires_cached_auth_and_bounds_repo_identity() {
+        let _env_guard = crate::test_env::lock();
+        let base = temp_dir("in-process-git-status");
+        let home = base.join("home");
+        let config_dir = home.join(".config/herdr-mcp");
+        let repo = home.join("Documents/protected-repo");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        let previous_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+
+        let now_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+        let clock = now_ms.clone();
+        let identity = crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = std::sync::Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            true,
+            config_dir,
+            None,
+            Some(crate::tcc_auth::managed_host_bundle_path(&home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            5_000,
+            std::sync::Arc::new(|| crate::tcc_auth::BoundedProbeOutcome::Granted),
+            std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::Relaxed)),
+        ));
+        let _host_guard = crate::tcc_auth::HostTccActiveGuard::activate(controller.clone());
+        let _tcc_guard = InProcessTccGuard::activate();
+        let snapshot = json!({
+            "workspaces": [{"workspace_id": "w1", "name": "test"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": repo.to_string_lossy()}],
+            "agents": [],
+        });
+
+        let denied = git_status_via_stable_broker(&snapshot, &repo)
+            .expect_err("uncached protected git_status_via_stable_broker must fail closed");
+        assert_eq!(denied, crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE);
+        assert_eq!(in_process_tcc_stats().0, 0);
+
+        assert!(controller.verify_now().ready);
+        crate::projects::invalidate_git_status_cache_all();
+        let ok = git_status_via_stable_broker(&snapshot, &repo)
+            .expect("cached auth must allow git_status_via_stable_broker");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert!(ok.get("repo_identity").is_some(), "{ok}");
+
+        crate::fs_security::clear_resolution_faults();
+        crate::fs_security::inject_resolution_fault(
+            &repo,
+            0,
+            crate::fs_security::ResolvedPath::TimedOut,
+        );
+        let bounded = with_repo_identity(json!({
+            "ok": true,
+            "root": repo.to_string_lossy(),
+        }));
+        crate::fs_security::clear_resolution_faults();
+        assert_eq!(bounded["ok"], true);
+        assert!(
+            bounded.get("repo_identity").is_none(),
+            "timed-out repo_identity resolution must be omitted without blocking: {bounded}"
+        );
+
+        unsafe {
+            match previous_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

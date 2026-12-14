@@ -3196,6 +3196,11 @@ fn admitted_tool_output(
                         });
                     }
                 }
+            } else if herdr_core.is_some()
+                && let Some(refusal) =
+                    crate::tcc_auth::check_protected_root_single_host_fs_git_request(op, &arguments)
+            {
+                refusal
             } else {
                 match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
                     Ok(fs_snapshot) => route_fs_git(op, fs_snapshot.as_ref(), &arguments),
@@ -3235,6 +3240,14 @@ fn admitted_tool_output(
                         }
                     },
                 ));
+            }
+            if herdr_core.is_some()
+                && let Some(refusal) =
+                    crate::tcc_auth::check_protected_root_single_host_fs_git_request(
+                        "fs_image", &arguments,
+                    )
+            {
+                return Ok(AdmittedToolResult::Envelope(tool_result(refusal, true)));
             }
             let fs_snapshot =
                 match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
@@ -3311,6 +3324,11 @@ fn admitted_tool_output(
                         });
                     }
                 }
+            } else if herdr_core.is_some()
+                && let Some(refusal) =
+                    crate::tcc_auth::check_protected_root_single_host_fs_git_request(op, &arguments)
+            {
+                refusal
             } else {
                 let fs_snapshot =
                     match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
@@ -3354,6 +3372,13 @@ fn admitted_tool_output(
                         });
                     }
                 }
+            } else if herdr_core.is_some()
+                && let Some(refusal) =
+                    crate::tcc_auth::check_protected_root_single_host_fs_git_request(
+                        "git", &arguments,
+                    )
+            {
+                refusal
             } else {
                 let fs_snapshot =
                     match fs_snapshot_for_backend(herdr_core, snapshot.as_ref(), context.prompt) {
@@ -18756,6 +18781,509 @@ mod tests {
         );
 
         std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    struct CoreTccFixture {
+        temp_root: std::path::PathBuf,
+        config_dir: std::path::PathBuf,
+        core_sock: std::path::PathBuf,
+        terminal_list_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server_thread: Option<std::thread::JoinHandle<()>>,
+        prev_home: Option<std::ffi::OsString>,
+        prev_broker: Option<std::ffi::OsString>,
+        prev_config_dir: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl CoreTccFixture {
+        fn start(label: &str, terminal_cwd: &std::path::Path, home: &std::path::Path) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let base = if std::path::Path::new("/private/tmp").is_dir() {
+                std::path::PathBuf::from("/private/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let temp_root = base.join(format!("htcc5-{label}-{}-{nanos}", std::process::id()));
+            let config_dir = temp_root.join("config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let temp_root = std::fs::canonicalize(&temp_root).unwrap();
+            let config_dir = std::fs::canonicalize(&config_dir).unwrap();
+            let core_sock = temp_root.join("core.sock");
+            let listener = UnixListener::bind(&core_sock).unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let terminal_list_calls = Arc::new(AtomicUsize::new(0));
+            let calls_c = terminal_list_calls.clone();
+            let cwd_str = terminal_cwd.to_string_lossy().into_owned();
+            let pid = std::process::id();
+            let server_thread = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                    break;
+                                };
+                                let id = req["id"].clone();
+                                let reply = match req["method"].as_str().unwrap_or_default() {
+                                    "hello" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "generation": 1,
+                                            "version": "0.1.23-mock",
+                                            "core": {"id": "abcdef0123456789abcdef0123456789", "name": "mock-core"},
+                                            "framed": false,
+                                            "methods": ["hello", "terminal.list"],
+                                            "features": []
+                                        }
+                                    }),
+                                    "terminal.list" => {
+                                        calls_c.fetch_add(1, Ordering::SeqCst);
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "terminals": [{
+                                                    "address": "t1",
+                                                    "state": "live",
+                                                    "cwd": cwd_str,
+                                                    "foreground": {
+                                                        "pid": pid,
+                                                        "cwd": cwd_str,
+                                                    }
+                                                }],
+                                                "hidden_finished": 0
+                                            }
+                                        })
+                                    }
+                                    _ => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {"code": -32601, "message": "method not found"}
+                                    }),
+                                };
+                                let _ = writeln!(stream, "{reply}");
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                }
+            });
+
+            let prev_home = std::env::var_os("HOME");
+            let prev_broker = std::env::var_os("HERDR_MCP_TCC_BROKER");
+            let prev_config_dir = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+            unsafe {
+                std::env::set_var("HOME", home);
+                std::env::remove_var("HERDR_MCP_TCC_BROKER");
+            }
+            Self {
+                temp_root,
+                config_dir,
+                core_sock,
+                terminal_list_calls,
+                stop,
+                server_thread: Some(server_thread),
+                prev_home,
+                prev_broker,
+                prev_config_dir,
+            }
+        }
+
+        fn call_tool(&self, name: &str, arguments: Value) -> Value {
+            let config_path = self.config_dir.join("config.json");
+            let config = crate::config::Config {
+                runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                runtime_herdr_core_socket: Some(self.core_sock.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            std::fs::write(&config_path, config.render()).unwrap();
+            let client = HerdrClient::detached();
+            let cache = EventCache::detached();
+            let exec = ExecRegistry::new(self.temp_root.join("exec")).unwrap();
+            let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+                StateStore::open(self.config_dir.join("state.sqlite")).unwrap(),
+            ));
+            let prompt = PromptRegistry::with_store_only(state_store.clone());
+            let skill = SkillService::default();
+            let backend = crate::runtime_adapter::RuntimeBackendSelection {
+                backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+                source: "test",
+                herdr_core_socket: Some(self.core_sock.clone()),
+            };
+            let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+                config_path,
+                crate::instance::InstanceId::default_instance(),
+                crate::runtime_adapter::EnvOverrides::default(),
+            );
+            let ctx = RuntimeContext {
+                client: &client,
+                cache: &cache,
+                exec: &exec,
+                prompt: &prompt,
+                skill: &skill,
+                state_store: &state_store,
+                caller_webchat_control_grants: &[],
+                caller_webchat_authorization: None,
+                caller_browser_session: None,
+                caller_page_assist_grants: &[],
+                caller_browser_on_other_device: false,
+                caller_relayed_source_turn: None,
+                caller_lease_holder_id: None,
+                caller_lease_epoch: None,
+                caller_lease_token: None,
+                local_device_id: Some("ws-tcc5-test"),
+                caller_tailnet_device_id: None,
+                browser_actuator: None,
+                browser_mutation_gate: None,
+                browser_mutation_admission: None,
+                runtime_backend: &backend,
+                admitted_config: Some(&admitted),
+                trusted_local_ipc: true,
+                caller_transport_is_relay: false,
+                wire_request_id: None,
+                request_cancellation: None,
+            };
+            handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1901,
+                    "method": "tools/call",
+                    "params": {
+                        "name": name,
+                        "arguments": arguments,
+                    }
+                }),
+                &ctx,
+            )
+            .unwrap()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for CoreTccFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&self.core_sock);
+            if let Some(handle) = self.server_thread.take() {
+                let _ = handle.join();
+            }
+            unsafe {
+                match self.prev_home.take() {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match self.prev_broker.take() {
+                    Some(v) => std::env::set_var("HERDR_MCP_TCC_BROKER", v),
+                    None => std::env::remove_var("HERDR_MCP_TCC_BROKER"),
+                }
+                match self.prev_config_dir.take() {
+                    Some(v) => std::env::set_var("HERDR_MCP_CONFIG_DIR", v),
+                    None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.temp_root);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn init_committed_repo(repo: &std::path::Path) {
+        use std::process::Command;
+        std::fs::create_dir_all(repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join("README.md"), "hello core\n").unwrap();
+        std::fs::write(repo.join("pixel.png"), [137_u8, 80, 78, 71, 13, 10, 26, 10]).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "README.md", "pixel.png"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "user.name=Test",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn temp_protected_repo(
+        label: &str,
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let base = if std::path::Path::new("/private/tmp").is_dir() {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let home_root = base.join(format!(
+            "htcc5-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = home_root.join("home");
+        let repo = home.join("Documents").join(name);
+        init_committed_repo(&repo);
+        (
+            home_root,
+            std::fs::canonicalize(&home).unwrap(),
+            std::fs::canonicalize(&repo).unwrap(),
+        )
+    }
+
+    /// user calls single-host Core fs and git tools across TCC expiry | Given
+    /// a single-host Core session with an active `HostTccController` and a
+    /// live terminal inside a protected Git repo | When auth is separately
+    /// expired before `herdr_fs_read`, `herdr_fs_image`, and `herdr_git` (with
+    /// Git cache also expired) and then expired again into `Denied` | Then
+    /// each first call renews before the Core snapshot and succeeds, and every
+    /// refusal stops before `terminal.list` with zero `terminal.list` RPCs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_single_host_core_renews_before_snapshot_on_expired_fs_and_git_and_refuses_with_zero_terminal_list()
+     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let _env_guard = crate::test_env::lock();
+        let (home_root, home, repo) = temp_protected_repo("home", "core-repo");
+
+        let fixture = CoreTccFixture::start("core-renew", &repo, &home);
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let allow_probe = Arc::new(AtomicBool::new(true));
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let probes_c = probes.clone();
+        let allow_c = allow_probe.clone();
+        let now_c = now_ms.clone();
+        let identity = crate::tcc_auth::RuntimeCodeIdentity {
+            mode: "local-self-signed".to_owned(),
+            identifier: Some("dev.herdr-mcp.host".to_owned()),
+            team: None,
+            cdhash: Some("1111111111111111111111111111111111111111".to_owned()),
+            designated_requirement: None,
+        };
+        let controller = Arc::new(crate::tcc_auth::HostTccController::with_injected(
+            true,
+            fixture.config_dir.clone(),
+            None,
+            Some(crate::tcc_auth::managed_host_bundle_path(&home)),
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "test-boot".to_owned(),
+            Some(identity),
+            5_000,
+            Arc::new(move || {
+                probes_c.fetch_add(1, Ordering::SeqCst);
+                if allow_c.load(Ordering::SeqCst) {
+                    crate::tcc_auth::BoundedProbeOutcome::Granted
+                } else {
+                    crate::tcc_auth::BoundedProbeOutcome::Denied
+                }
+            }),
+            Arc::new(move || now_c.load(Ordering::Relaxed)),
+        ));
+        let _host_guard = crate::tcc_auth::HostTccActiveGuard::activate(controller.clone());
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        assert!(controller.verify_now().ready);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        crate::projects::invalidate_git_status_cache_all();
+
+        let parse_body = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Separately expire TCC auth before `herdr_fs_read`.
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        let read_resp = fixture.call_tool(
+            "herdr_fs_read",
+            json!({"path": repo.join("README.md").to_string_lossy()}),
+        );
+        let read_body = parse_body(&read_resp);
+        assert_eq!(read_body["ok"], true, "{read_body}");
+        assert!(
+            read_body["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("hello core")
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Separately expire TCC auth before `herdr_fs_image`.
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        let img_resp = fixture.call_tool(
+            "herdr_fs_image",
+            json!({"path": repo.join("pixel.png").to_string_lossy()}),
+        );
+        assert_ne!(img_resp["result"]["isError"], json!(true), "{img_resp}");
+        assert_eq!(img_resp["result"]["content"][1]["type"], json!("image"));
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Separately expire TCC auth AND Git status cache before `herdr_git`.
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        crate::projects::advance_git_status_clock(std::time::Duration::from_secs(60));
+        assert!(!crate::tcc_auth::managed_host_protected_roots_ready_cached());
+        let git_resp = fixture.call_tool(
+            "herdr_git",
+            json!({"root": repo.to_string_lossy(), "action": "status"}),
+        );
+        let git_body = parse_body(&git_resp);
+        assert_eq!(git_body["ok"], true, "{git_body}");
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.terminal_list_calls.load(Ordering::SeqCst), 3);
+
+        // 4. Expire auth again and switch probe to Denied: all refusals happen
+        //    before the Core snapshot with zero `terminal.list` RPCs.
+        allow_probe.store(false, Ordering::SeqCst);
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let denied_read = parse_body(&fixture.call_tool(
+            "herdr_fs_read",
+            json!({"path": repo.join("README.md").to_string_lossy()}),
+        ));
+        assert_eq!(
+            denied_read["code"],
+            crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE
+        );
+        assert_eq!(denied_read["delivery_state"], "not_delivered");
+
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let denied_img_resp = fixture.call_tool(
+            "herdr_fs_image",
+            json!({"path": repo.join("pixel.png").to_string_lossy()}),
+        );
+        assert_eq!(denied_img_resp["result"]["isError"], json!(true));
+        let denied_img = parse_body(&denied_img_resp);
+        assert_eq!(
+            denied_img["code"],
+            crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE
+        );
+        assert_eq!(denied_img["delivery_state"], "not_delivered");
+
+        now_ms.fetch_add(6_000, Ordering::Relaxed);
+        let denied_git = parse_body(&fixture.call_tool(
+            "herdr_git",
+            json!({"root": repo.to_string_lossy(), "action": "status"}),
+        ));
+        assert_eq!(
+            denied_git["code"],
+            crate::tcc_auth::TCC_AUTHORIZATION_REQUIRED_CODE
+        );
+        assert_eq!(denied_git["delivery_state"], "not_delivered");
+        assert_eq!(
+            fixture.terminal_list_calls.load(Ordering::SeqCst),
+            3,
+            "refusals must happen before Core snapshot with zero terminal.list calls"
+        );
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&home_root);
+    }
+
+    /// user runs git on legacy broker or without host TCC controller | Given
+    /// no active `HostTccController` and a protected Git repo | When `git`
+    /// runs directly without broker and then through the legacy external
+    /// broker on both `route_fs_git` and Core `herdr_git` | Then neither route
+    /// is refused by the single-host TCC gate and both preserve their previous
+    /// results.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_legacy_broker_and_no_controller_git_routes_keep_previous_behavior() {
+        let _env_guard = crate::test_env::lock();
+        let (home_root, home, repo) = temp_protected_repo("legacy", "legacy-repo");
+
+        let fixture = CoreTccFixture::start("legacy-git", &repo, &home);
+        assert!(crate::tcc_auth::active_host_tcc().is_none());
+
+        let git_args = json!({"root": repo.to_string_lossy(), "action": "status"});
+        assert!(
+            crate::tcc_auth::check_protected_root_single_host_fs_git_request("git", &git_args)
+                .is_none()
+        );
+        assert!(crate::tcc_auth::check_protected_root_fs_request("git", &git_args).is_none());
+
+        let snapshot = json!({
+            "workspaces": [{"workspace_id": "w1", "worktree": {"checkout_path": repo.to_string_lossy()}}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": repo.to_string_lossy()}],
+        });
+        let direct = route_fs_git("git", &snapshot, &git_args);
+        assert_eq!(direct["ok"], true, "no-controller direct git: {direct}");
+
+        let broker_cfg = fake_broker_config(
+            &fixture.temp_root.join("broker"),
+            &json!({"ok": true, "legacy_broker": true, "root": repo.to_string_lossy()}).to_string(),
+        );
+        unsafe {
+            std::env::set_var("HERDR_MCP_TCC_BROKER", "1");
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", &broker_cfg);
+        }
+        let legacy_direct = route_fs_git("git", &snapshot, &git_args);
+        assert_eq!(legacy_direct["ok"], true, "{legacy_direct}");
+        assert_eq!(legacy_direct["legacy_broker"], true, "{legacy_direct}");
+
+        let core_resp = fixture.call_tool("herdr_git", git_args);
+        let core_body: Value =
+            serde_json::from_str(core_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(core_body["ok"], true, "{core_body}");
+        assert_eq!(core_body["legacy_broker"], true, "{core_body}");
+        assert_eq!(
+            fixture
+                .terminal_list_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&home_root);
     }
 
     #[test]
