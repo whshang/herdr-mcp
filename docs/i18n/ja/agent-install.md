@@ -27,6 +27,8 @@
 
 `herdr` がない、または Server が未起動という理由だけで止めない。<https://github.com/whshang/herdr-mcp/releases> から **Latest stable** の herdr-mcp バイナリを `PATH`（通常 `~/.local/bin/herdr-mcp`）に置き、次を実行する。
 
+> **Windows：** ダウンロードした `herdr-mcp.exe` は `PATH` 外の一時ディレクトリ（例 `%TEMP%\herdr-mcp-install\`）に置き、そこから `.\herdr-mcp.exe install` を実行してください。`.exe` を `PATH` や `%USERPROFILE%\.local\bin` に置かないでください。このディレクトリは管理対象の `herdr-mcp.cmd` / `hm.cmd` 転送エントリ専用で、より前の `PATH` ディレクトリにあるコピーが管理対象エントリを隠蔽します。ここに `.exe` を置くと PATHEXT 解決で優先され、アップグレード後も旧バージョンが応答し続けます。`service install` は管理対象ディレクトリ内のコピーだけをインストール済み世代と照合し、所有を証明できるものを名前変更して退避します。削除はしません。
+
 ```bash
 herdr-mcp --version
 herdr-mcp install

@@ -546,6 +546,14 @@ pub(crate) fn inspect_service_artifacts(
     }
 }
 
+/// Read-only legacy-CLI diagnosis for `doctor` on Windows. Named instances
+/// skip it, matching `service install`. Kept out of `doctor_status()` so its
+/// many callers do not re-scan PATH and re-hash the runtime binary.
+#[cfg(target_os = "windows")]
+pub fn user_cli_diagnosis() -> Option<crate::user_cli::UserCliDiagnosis> {
+    crate::windows_service_manager::user_cli_diagnosis()
+}
+
 /// Read-only service ownership snapshot for `doctor`. Never mutates launchd.
 pub fn doctor_status() -> Result<serde_json::Value, String> {
     #[cfg(target_os = "linux")]
