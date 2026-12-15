@@ -133,6 +133,9 @@ impl<T: LinkRuntimeTransport> LinkRunnerCore<T> {
 
     async fn projected_dedupe_kinds(&self) -> Vec<String> {
         let bound = self.runtime.runtime_info().runtime_generation;
+        // `discover_dedupe_kinds` invokes local `/mcp` (`server/discover`),
+        // traversing the shared blocking pool with a bounded ~30s timeout; a
+        // permanently hung local `/mcp` is recovered by `herdr-mcp-watchdog`.
         let kinds = self.runtime.discover_dedupe_kinds().await;
         if self.runtime.runtime_info().runtime_generation == bound {
             return kinds;

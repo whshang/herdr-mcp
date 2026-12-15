@@ -263,6 +263,8 @@ pub(crate) struct HostLinkMode {
     /// Single-owner lock shared with every socket this Link opens: the lock is
     /// released only after the last in-flight dial or socket driver is gone.
     pub(crate) owner_lock: Arc<super::ownership::LinkOwnerLock>,
+    /// Direct-recovery probe semaphore for this Link instance.
+    pub(crate) direct_recovery_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 /// Process exit status mirroring Node daemon deliberate-stop handling.
@@ -411,6 +413,10 @@ async fn run_link_daemon_with_options(
         Some(control)
     };
 
+    // Startup health probe (`server/discover` over local `/mcp`) traverses the
+    // shared blocking pool with a bounded ~30s timeout (~60s total with hello
+    // capability discovery); accepted as bounded because a permanently hung
+    // local `/mcp` is recovered by the out-of-Tokio `herdr-mcp-watchdog`.
     let initial_health = manager.get_health().await;
     if !initial_health.healthy {
         let _ = writeln!(
@@ -488,6 +494,10 @@ async fn run_link_daemon_with_options(
         .runtime_control_path
         .parent()
         .map(|dir| dir.join(super::telemetry::TELEMETRY_FILE));
+    let (dial_admission, direct_recovery_semaphore) = match host_mode {
+        Some(mode) => (mode.dial_admission, mode.direct_recovery_semaphore),
+        None => (None, super::io_loop::global_direct_recovery_semaphore()),
+    };
     let io_config = LinkIoConfig {
         edge_url,
         application_protocol: LINK_SUBPROTOCOL.to_owned(),
@@ -502,14 +512,13 @@ async fn run_link_daemon_with_options(
         telemetry_path,
         on_transport_state,
         lifetime_guard,
+        direct_recovery_semaphore,
     };
     let io = LinkIoLoop::with_connector(
         io_config,
         transport,
         runner,
-        Arc::new(super::io_loop::AdmissionGateConnector::new(
-            host_mode.and_then(|mode| mode.dial_admission),
-        )),
+        Arc::new(super::io_loop::AdmissionGateConnector::new(dial_admission)),
     );
 
     let (sync_stop_tx, sync_stop_rx) = watch::channel(*stop_rx.borrow());
@@ -1304,6 +1313,7 @@ mod tests {
                 telemetry_path: None,
                 on_transport_state: None,
                 lifetime_guard: None,
+                direct_recovery_semaphore: crate::link::io_loop::new_direct_recovery_semaphore(),
             },
             transport,
             runner,
@@ -2299,6 +2309,7 @@ mod tests {
                 generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
                 dial_admission: None,
                 owner_lock: Arc::clone(&owner_lock),
+                direct_recovery_semaphore: crate::link::io_loop::new_direct_recovery_semaphore(),
             }),
         ));
 

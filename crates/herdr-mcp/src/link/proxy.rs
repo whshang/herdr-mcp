@@ -397,10 +397,11 @@ async fn connect_proxy_tcp(
     proxy_host: &str,
     proxy_port: u16,
 ) -> Result<TcpStream, ProxyTunnelError> {
-    tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((proxy_host, proxy_port)),
-    )
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let addrs =
+            super::socket_driver::resolve_socket_addrs_off_pool(proxy_host, proxy_port).await?;
+        TcpStream::connect(&addrs[..]).await
+    })
     .await
     .map_err(|error| {
         ProxyTunnelError::ConnectFailed(io::Error::new(io::ErrorKind::TimedOut, error))
