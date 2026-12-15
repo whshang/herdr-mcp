@@ -1474,6 +1474,65 @@ async fn wait_for_handover_revocation(
     }
 }
 
+const MAX_CONCURRENT_EDGE_PROBES: usize = 1;
+
+enum OffPoolProbeOutcome {
+    Completed(Result<(), crate::link::edge_contract::EdgeContractError>),
+    Stopped,
+    Failed(String),
+}
+
+async fn run_edge_contract_probe_off_pool_with_semaphore(
+    probe_cfg: crate::link::daemon::LinkDaemonConfig,
+    stop_rx: &mut watch::Receiver<bool>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+) -> OffPoolProbeOutcome {
+    run_edge_contract_probe_off_pool_with_probe(
+        probe_cfg,
+        stop_rx,
+        semaphore,
+        probe_edge_contract_for_host,
+    )
+    .await
+}
+
+async fn run_edge_contract_probe_off_pool_with_probe<F>(
+    probe_cfg: crate::link::daemon::LinkDaemonConfig,
+    stop_rx: &mut watch::Receiver<bool>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    probe_fn: F,
+) -> OffPoolProbeOutcome
+where
+    F: FnOnce(
+            &crate::link::daemon::LinkDaemonConfig,
+        ) -> Result<(), crate::link::edge_contract::EdgeContractError>
+        + Send
+        + 'static,
+{
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return OffPoolProbeOutcome::Failed(
+            "edge_health_probe_concurrency_limit_reached".to_owned(),
+        );
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Err(error) = std::thread::Builder::new()
+        .name("herdr-link-edge-probe".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(probe_fn(&probe_cfg));
+        })
+    {
+        return OffPoolProbeOutcome::Failed(format!("edge_health_probe_spawn_failed: {error}"));
+    }
+    tokio::select! {
+        res = rx => match res {
+            Ok(result) => OffPoolProbeOutcome::Completed(result),
+            Err(_) => OffPoolProbeOutcome::Failed("edge_health_probe_panicked".to_owned()),
+        },
+        _ = wait_until_stopped(stop_rx) => OffPoolProbeOutcome::Stopped,
+    }
+}
+
 /// Wait for the Edge `/health` contract preflight to succeed when Edge is
 /// transiently unreachable (e.g. offline laptop), without falsely triggering
 /// host crash-loop escalation. Incompatible contracts still fail closed
@@ -1482,18 +1541,22 @@ async fn probe_edge_contract_until_reachable(
     cfg: &crate::link::daemon::LinkDaemonConfig,
     host_status: &Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: &mut watch::Receiver<bool>,
+    edge_probe_semaphore: &Arc<tokio::sync::Semaphore>,
 ) -> Option<TaskAttemptOutcome> {
     let mut streak = 0_u32;
     loop {
         if *stop_rx.borrow() {
             return Some(TaskAttemptOutcome::Stopped);
         }
-        let probe_cfg = cfg.clone();
-        let probe_result =
-            tokio::task::spawn_blocking(move || probe_edge_contract_for_host(&probe_cfg)).await;
-        match probe_result {
-            Ok(Ok(())) => return None,
-            Ok(Err(error)) if error.is_transport_unavailable() => {
+        match run_edge_contract_probe_off_pool_with_semaphore(
+            cfg.clone(),
+            stop_rx,
+            Arc::clone(edge_probe_semaphore),
+        )
+        .await
+        {
+            OffPoolProbeOutcome::Completed(Ok(())) => return None,
+            OffPoolProbeOutcome::Completed(Err(error)) if error.is_transport_unavailable() => {
                 let shift = streak.min(16);
                 streak = streak.saturating_add(1);
                 let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
@@ -1513,15 +1576,14 @@ async fn probe_edge_contract_until_reachable(
                     _ = wait_until_stopped(stop_rx) => return Some(TaskAttemptOutcome::Stopped),
                 }
             }
-            Ok(Err(error)) => {
+            OffPoolProbeOutcome::Completed(Err(error)) => {
                 return Some(TaskAttemptOutcome::Terminal {
                     reason: format!("edge_contract_rejected: {error}"),
                 });
             }
-            Err(join_error) => {
-                return Some(TaskAttemptOutcome::Transient {
-                    reason: format!("edge_health_probe_panicked: {join_error}"),
-                });
+            OffPoolProbeOutcome::Stopped => return Some(TaskAttemptOutcome::Stopped),
+            OffPoolProbeOutcome::Failed(reason) => {
+                return Some(TaskAttemptOutcome::Transient { reason });
             }
         }
     }
@@ -1541,6 +1603,8 @@ async fn supervise_link_task(
     #[cfg(test)] mut attempt_factory_override: Option<LinkAttemptFactory>,
 ) {
     let status_for_events = host_status.clone();
+    let edge_probe_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EDGE_PROBES));
+    let direct_recovery_semaphore = crate::link::io_loop::new_direct_recovery_semaphore();
     // Admission gate feeding the daemon's dial-time check.
     let dial_admission = {
         let probe = Arc::clone(&handover_probe);
@@ -1562,6 +1626,8 @@ async fn supervise_link_task(
             let host_generation = host_generation.clone();
             let handover_probe = Arc::clone(&handover_probe);
             let dial_admission = Arc::clone(&dial_admission);
+            let edge_probe_semaphore = Arc::clone(&edge_probe_semaphore);
+            let direct_recovery_semaphore = Arc::clone(&direct_recovery_semaphore);
             #[cfg(test)]
             let factory_cell = factory_cell.clone();
             async move {
@@ -1605,9 +1671,13 @@ async fn supervise_link_task(
                 let attempt = match attempt_from_factory {
                     Some(attempt) => attempt,
                     None => {
-                        if let Some(early) =
-                            probe_edge_contract_until_reachable(&cfg, &status, &mut parent_stop_rx)
-                                .await
+                        if let Some(early) = probe_edge_contract_until_reachable(
+                            &cfg,
+                            &status,
+                            &mut parent_stop_rx,
+                            &edge_probe_semaphore,
+                        )
+                        .await
                         {
                             return early;
                         }
@@ -1619,6 +1689,7 @@ async fn supervise_link_task(
                                 generation: host_generation.clone(),
                                 dial_admission: Some(Arc::clone(&dial_admission)),
                                 owner_lock: Arc::clone(&owner_lock),
+                                direct_recovery_semaphore,
                             }),
                         ))
                     }
@@ -2811,6 +2882,20 @@ pub(crate) mod tests {
         }
     }
 
+    fn clear_proxy_env() -> ScopedEnv {
+        ScopedEnv::apply(&[
+            ("HERDR_LINK_PROXY", None),
+            ("HTTP_PROXY", None),
+            ("http_proxy", None),
+            ("HTTPS_PROXY", None),
+            ("https_proxy", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
+        ])
+    }
+
     async fn loopback_http_json(
         port: u16,
         method: &str,
@@ -2891,6 +2976,27 @@ pub(crate) mod tests {
             ("HERDR_EDGE_URL", Some("ws://127.0.0.1:19999/ws")),
             ("HERDR_WORKSTATION_ID", Some(device_id)),
             ("HERDR_LINK_TOKEN", Some("p12-test-link-token")),
+            ("HERDR_LINK_ROUTE", None),
+            (crate::service_manager::SERVICE_LAYOUT_ENV_KEY, None),
+            ("HERDR_LINK_KEYCHAIN_SERVICE", None),
+            ("HERDR_LINK_PROXY", None),
+            ("HTTP_PROXY", None),
+            ("http_proxy", None),
+            ("HTTPS_PROXY", None),
+            ("https_proxy", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
+            ("HERDR_PUBLIC_ORIGIN", None),
+            ("HERDR_LINK_UPSTREAM_ORIGIN", None),
+            ("HERDR_RUNTIME_GENERATION", None),
+            ("HERDR_CONTRACT_HASH", None),
+            ("HERDR_CONTRACT_EPOCH", None),
+            ("HERDR_RUNTIME_CONTROL_DIR", None),
+            ("HERDR_RUNTIME_CONTROL_PATH", None),
+            ("HERDR_RUNTIME_STATUS_PATH", None),
+            ("HERDR_RUNTIME_ENDPOINT", None),
             ("HERDR_BIN", None),
             ("HERDR_EXTENSION_IPC_SOCKET", None),
             ("HERDR_MCP_RUNTIME_BACKEND", Some("tui")),
@@ -4523,5 +4629,508 @@ pub(crate) mod tests {
         let _ = server_stop_tx.send(true);
         let _ = rt.block_on(server_handle);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    async fn saturate_blocking_pool(count: usize) -> Vec<std::sync::mpsc::Sender<()>> {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..count {
+            let started_tx = started_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let _ = started_tx.send(release_tx);
+                let _ = release_rx.recv();
+            });
+        }
+        drop(started_tx);
+        let mut releases = Vec::with_capacity(count);
+        for _ in 0..count {
+            releases.push(started_rx.recv().await.unwrap());
+        }
+        releases
+    }
+
+    async fn spawn_test_local_mcp_endpoint(catalog: Vec<Value>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let catalog = catalog.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_text = String::from_utf8_lossy(&raw[..header_end]);
+                    let content_length = head_text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_length {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&raw[header_end..]);
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(json!({}));
+                    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                    let response = match method {
+                        "server/discover" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "serverInfo": {
+                                    "name": "herdr",
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                }
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": catalog },
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "unsupported" }
+                        }),
+                    };
+                    let payload = response.to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(payload.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{address}/mcp")
+    }
+
+    fn run_in_bounded_test_thread<F>(name: &'static str, timeout: Duration, body: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+                let _ = done_tx.send(outcome);
+            })
+            .expect("spawn bounded host test thread");
+        match done_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+            }
+            Ok(Err(payload)) => {
+                let _ = handle.join();
+                std::panic::resume_unwind(payload);
+            }
+            Err(err) => {
+                // Detach instead of joining so a hang regression fails instead of stalling cargo test.
+                drop(handle);
+                panic!("{name} timed out after {timeout:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn link_restart_completes_when_blocking_pool_saturated() {
+        let _env_guard = crate::test_env::lock();
+        let _proxy_env = clear_proxy_env();
+        run_in_bounded_test_thread("link-restart-saturated", Duration::from_secs(30), || {
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            let root = unique_temp_dir("herdr-link-restart-saturated");
+            let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+            let lock_dir = root.join("config");
+            fs::create_dir_all(&lock_dir).unwrap();
+
+            let probe = LegacyLinkHandoverProbe::with_launchd_probe(
+                |_label| Some(false),
+                Some(crate::link::handover::SplitLinkStopProof {
+                    captured_pid: Some(std::process::id()),
+                    pid_exited: true,
+                }),
+            );
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async {
+                use futures_util::{SinkExt, StreamExt};
+                use tokio_tungstenite::tungstenite::Message;
+                use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+                use tokio_tungstenite::tungstenite::http::HeaderValue;
+                use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
+
+                let health_hits = Arc::new(AtomicU32::new(0));
+                let ws_sessions = Arc::new(AtomicU32::new(0));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let edge_addr = listener.local_addr().unwrap();
+                let health_body = format!(
+                    "{{\"currentRuntimeContractEpoch\":{},\"currentRuntimeContractHash\":\"{}\"}}",
+                    crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+                    crate::link::daemon::PUBLIC_CONTRACT_HASH
+                );
+                let edge_server = {
+                    let health_hits = Arc::clone(&health_hits);
+                    let ws_sessions = Arc::clone(&ws_sessions);
+                    let device_id = device_id.to_owned();
+                    tokio::spawn(async move {
+                        loop {
+                            let Ok((mut stream, _)) = listener.accept().await else {
+                                return;
+                            };
+                            let health_hits = Arc::clone(&health_hits);
+                            let ws_sessions = Arc::clone(&ws_sessions);
+                            let health_body = health_body.clone();
+                            let device_id = device_id.clone();
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 512];
+                                loop {
+                                    let Ok(available) = stream.peek(&mut buf).await else {
+                                        return;
+                                    };
+                                    if available == 0 {
+                                        return;
+                                    }
+                                    if buf[..available].windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                if buf.starts_with(b"GET /health ") {
+                                    let hit = health_hits.fetch_add(1, Ordering::SeqCst);
+                                    if hit == 0 {
+                                        // Drop the first /health connection so the retry loop exercises
+                                        // TransportUnavailable backoff + recovery while blocking pool is saturated.
+                                        return;
+                                    }
+                                    let response = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        health_body.len(),
+                                        health_body
+                                    );
+                                    use tokio::io::AsyncWriteExt;
+                                    let _ = stream.write_all(response.as_bytes()).await;
+                                    return;
+                                }
+                                #[allow(clippy::result_large_err)]
+                                let callback = |_req: &Request, response: Response| {
+                                    let (parts, body) = response.into_parts();
+                                    let mut response = Response::from_parts(parts, body);
+                                    response.headers_mut().insert(
+                                        SEC_WEBSOCKET_PROTOCOL,
+                                        HeaderValue::from_static(
+                                            crate::link::socket_driver::LINK_SUBPROTOCOL,
+                                        ),
+                                    );
+                                    Ok(response)
+                                };
+                                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback)
+                                    .await
+                                else {
+                                    return;
+                                };
+                                ws_sessions.fetch_add(1, Ordering::SeqCst);
+                                while let Some(Ok(frame)) = ws.next().await {
+                                    if let Message::Text(text) = frame {
+                                        if let Ok(val) = serde_json::from_str::<Value>(&text)
+                                            && val.get("kind").and_then(Value::as_str) == Some("hello")
+                                        {
+                                            let ack = json!({
+                                                "protocol_version": 1,
+                                                "kind": "hello_ack",
+                                                "workstation_id": device_id,
+                                                "ok": true,
+                                                "server_version": "0.1.0-test",
+                                                "reconnect": false,
+                                                "resume": [],
+                                                "completed": []
+                                            });
+                                            let _ = ws.send(Message::Text(ack.to_string().into())).await;
+                                        }
+                                    } else if matches!(frame, Message::Close(_)) {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    })
+                };
+
+                let catalog = vec![json!({
+                    "name": "herdr_inspect",
+                    "description": "saturated blocking pool link test",
+                    "inputSchema": { "type": "object", "properties": {} },
+                })];
+                let contract_hash = crate::relay::contract::compute_contract_hash(&catalog).unwrap();
+                let runtime_endpoint = spawn_test_local_mcp_endpoint(catalog).await;
+
+                // Saturate all 4 Tokio blocking threads BEFORE starting supervise_link_task.
+                let blockers = saturate_blocking_pool(4).await;
+
+                let cfg = crate::link::daemon::LinkDaemonConfig {
+                    edge_url: format!("ws://127.0.0.1:{}/ws", edge_addr.port()),
+                    workstation_id: device_id.to_owned(),
+                    device_name: None,
+                    link_token: "test-link-token".to_owned(),
+                    runtime_token: "test-runtime-token".to_owned(),
+                    runtime_endpoint,
+                    runtime_generation: crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned(),
+                    runtime_version: None,
+                    contract_epoch: crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+                    contract_hash,
+                    runtime_control_path: lock_dir.join("runtime-control.json"),
+                    runtime_status_path: lock_dir.join("runtime-status.json"),
+                    runtime_control_poll_ms: 100,
+                    public_origin: None,
+                    link_upstream_origin: None,
+                    preferred_route_kind: None,
+                    ladder: None,
+                };
+
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let (escalation_tx, _escalation_rx) = watch::channel(None);
+                let status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
+                let task = tokio::spawn(supervise_link_task(
+                    cfg,
+                    40_002,
+                    lock_dir.clone(),
+                    crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned(),
+                    Arc::new(probe),
+                    RestartBudget::new(
+                        3,
+                        Duration::from_secs(60),
+                        Duration::from_millis(20),
+                        Duration::from_millis(40),
+                    ),
+                    Arc::clone(&status),
+                    stop_rx,
+                    escalation_tx,
+                    None,
+                ));
+
+                wait_until(
+                    Duration::from_secs(20),
+                    "Link must complete /health probe retry, direct loopback dial, and reach online despite 100% saturated blocking pool",
+                    || {
+                        let guard = status.read().unwrap();
+                        guard.link.state == SubsystemHealthState::Ready
+                            && guard.link.transport_state.as_deref()
+                                == Some(link_telemetry::STATE_ONLINE)
+                    },
+                )
+                .await;
+                assert!(health_hits.load(Ordering::SeqCst) >= 2);
+                assert_eq!(ws_sessions.load(Ordering::SeqCst), 1);
+
+                let _ = stop_tx.send(true);
+                task.await.unwrap();
+                edge_server.abort();
+                drop(blockers);
+            });
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn link_restart_budget_exhausts_to_exit_75_when_blocking_pool_saturated() {
+        let _env_guard = crate::test_env::lock();
+        let _proxy_env = clear_proxy_env();
+        run_in_bounded_test_thread("link-exit75-saturated", Duration::from_secs(25), || {
+            let root = unique_temp_dir("herdr-link-exit75-saturated");
+            let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+            let lock_dir = root.join("config");
+            fs::create_dir_all(&lock_dir).unwrap();
+
+            let probe = LegacyLinkHandoverProbe::with_launchd_probe(
+                |_label| Some(false),
+                Some(crate::link::handover::SplitLinkStopProof {
+                    captured_pid: Some(std::process::id()),
+                    pid_exited: true,
+                }),
+            );
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let edge_addr = listener.local_addr().unwrap();
+                let health_body = format!(
+                    "{{\"currentRuntimeContractEpoch\":{},\"currentRuntimeContractHash\":\"{}\"}}",
+                    crate::link::daemon::PUBLIC_CONTRACT_EPOCH,
+                    crate::link::daemon::PUBLIC_CONTRACT_HASH
+                );
+                let edge_server = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            return;
+                        };
+                        let health_body = health_body.clone();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut raw = Vec::new();
+                            let mut buf = [0u8; 512];
+                            loop {
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                                let Ok(n) = stream.read(&mut buf).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                raw.extend_from_slice(&buf[..n]);
+                            }
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                health_body.len(),
+                                health_body
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        });
+                    }
+                });
+
+                let catalog = vec![json!({
+                    "name": "herdr_inspect",
+                    "description": "saturated blocking pool budget exhaust test",
+                    "inputSchema": { "type": "object", "properties": {} },
+                })];
+                let contract_hash = crate::relay::contract::compute_contract_hash(&catalog).unwrap();
+                let runtime_endpoint = spawn_test_local_mcp_endpoint(catalog).await;
+
+                // Saturate all 4 Tokio blocking threads BEFORE starting supervise_link_task.
+                let blockers = saturate_blocking_pool(4).await;
+
+                // Request an unavailable initial transport so each attempt clears the Edge
+                // /health preflight and then fails transiently, advancing RestartBudget.
+                let mut cfg = host_link_config(&lock_dir, device_id);
+                cfg.edge_url = format!("ws://127.0.0.1:{}/ws", edge_addr.port());
+                cfg.runtime_endpoint = runtime_endpoint;
+                cfg.contract_hash = contract_hash;
+                cfg.preferred_route_kind = Some(crate::link::ladder::TransportRouteKind::SharedRelay);
+
+                let (_stop_tx, stop_rx) = watch::channel(false);
+                let (escalation_tx, mut escalation_rx) = watch::channel(None);
+                let status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
+                let task = tokio::spawn(supervise_link_task(
+                    cfg,
+                    40_003,
+                    lock_dir.clone(),
+                    crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned(),
+                    Arc::new(probe),
+                    RestartBudget::new(
+                        2,
+                        Duration::from_secs(60),
+                        Duration::from_millis(15),
+                        Duration::from_millis(30),
+                    ),
+                    Arc::clone(&status),
+                    stop_rx,
+                    escalation_tx,
+                    None,
+                ));
+
+                let escalation = tokio::time::timeout(Duration::from_secs(15), async {
+                    wait_for_escalation(&mut escalation_rx).await;
+                    escalation_rx.borrow().clone()
+                })
+                .await
+                .expect("Link restart budget must exhaust to exit 75 despite saturated blocking pool");
+
+                assert!(matches!(
+                    escalation,
+                    Some(HostEscalation::CrashLoop {
+                        subsystem: "link",
+                        restarts: 2,
+                        ..
+                    })
+                ));
+                task.await.unwrap();
+                edge_server.abort();
+                drop(blockers);
+            });
+
+            let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn edge_contract_probe_fails_fast_when_permit_saturated() {
+        run_in_bounded_test_thread("edge-probe-cap-test", Duration::from_secs(5), || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let test_edge_probe_sem = Arc::new(tokio::sync::Semaphore::new(1));
+                let held = Arc::clone(&test_edge_probe_sem)
+                    .try_acquire_owned()
+                    .unwrap();
+                let root = unique_temp_dir("herdr-edge-probe-cap");
+                let cfg = host_link_config(&root, "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+                let (_stop_tx, mut stop_rx) = watch::channel(false);
+                let started = Instant::now();
+                let outcome = run_edge_contract_probe_off_pool_with_probe(
+                    cfg,
+                    &mut stop_rx,
+                    Arc::clone(&test_edge_probe_sem),
+                    |_| Ok(()),
+                )
+                .await;
+                assert!(matches!(
+                    outcome,
+                    OffPoolProbeOutcome::Failed(ref reason)
+                        if reason == "edge_health_probe_concurrency_limit_reached"
+                ));
+                assert!(started.elapsed() < Duration::from_millis(50));
+                drop(held);
+                let _ = fs::remove_dir_all(&root);
+            });
+        });
     }
 }

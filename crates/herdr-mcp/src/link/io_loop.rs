@@ -58,10 +58,17 @@ pub(crate) struct LinkIoConfig {
     /// driver, so a Link owner lock is released only after the last transport of
     /// this loop is gone (`None` for an unmanaged `link run`).
     pub lifetime_guard: Option<Arc<dyn Send + Sync>>,
+    /// Per-supervisor or process-wide semaphore bounding off-pool direct-recovery
+    /// probes (`MAX_CONCURRENT_DIRECT_RECOVERY_PROBES`).
+    pub direct_recovery_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl LinkIoConfig {
     pub(crate) fn new(edge_url: impl Into<String>, link_token: impl Into<String>) -> Self {
+        #[cfg(test)]
+        let direct_recovery_semaphore = new_direct_recovery_semaphore();
+        #[cfg(not(test))]
+        let direct_recovery_semaphore = global_direct_recovery_semaphore();
         Self {
             edge_url: edge_url.into(),
             application_protocol: LINK_SUBPROTOCOL.to_owned(),
@@ -76,6 +83,7 @@ impl LinkIoConfig {
             telemetry_path: None,
             on_transport_state: None,
             lifetime_guard: None,
+            direct_recovery_semaphore,
         }
     }
 }
@@ -477,6 +485,9 @@ where
 
         let now_ms = self.now_ms();
         let hello = if matches!(event, WebSocketEvent::Opened { .. }) {
+            // `hello_message` queries local `/mcp` (`server/discover` for dedupe
+            // capabilities) with a bounded ~30s timeout; a permanently hung
+            // local `/mcp` is recovered by the out-of-Tokio `herdr-mcp-watchdog`.
             match self.runner.hello_message(now_ms).await {
                 RelayMessage::Hello(hello) => Some(hello),
                 _ => unreachable!("hello_message always returns hello"),
@@ -963,13 +974,10 @@ where
         self.direct_recovery_generation = self.direct_recovery_generation.saturating_add(1);
         let generation = self.direct_recovery_generation;
         let event_tx = self.event_tx.clone();
+        let semaphore = Arc::clone(&self.config.direct_recovery_semaphore);
         self.direct_recovery_task = Some(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(DIRECT_RECOVERY_PROBE_MS)).await;
-            let recovered = tokio::task::spawn_blocking(move || {
-                crate::worker_bootstrap::probe_workers_dev_direct(&endpoint).unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
+            let recovered = run_direct_recovery_probe_off_pool(endpoint, semaphore).await;
             let _ = event_tx.send(LoopEvent::DirectRecoveryCompleted {
                 generation,
                 recovered,
@@ -1130,6 +1138,55 @@ fn system_rng_sample() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|value| f64::from(value.subsec_nanos()) / 1_000_000_000.0)
         .unwrap_or(0.5)
+}
+
+const MAX_CONCURRENT_DIRECT_RECOVERY_PROBES: usize = 1;
+
+pub(crate) fn new_direct_recovery_semaphore() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_DIRECT_RECOVERY_PROBES,
+    ))
+}
+
+pub(crate) fn global_direct_recovery_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static GLOBAL: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    Arc::clone(GLOBAL.get_or_init(new_direct_recovery_semaphore))
+}
+
+async fn run_direct_recovery_probe_off_pool(
+    endpoint: String,
+    semaphore: Arc<tokio::sync::Semaphore>,
+) -> bool {
+    run_direct_recovery_probe_off_pool_with_probe(endpoint, semaphore, |endpoint| {
+        crate::worker_bootstrap::probe_workers_dev_direct(endpoint).unwrap_or(false)
+    })
+    .await
+}
+
+async fn run_direct_recovery_probe_off_pool_with_probe<F>(
+    endpoint: String,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    probe_fn: F,
+) -> bool
+where
+    F: FnOnce(&str) -> bool + Send + 'static,
+{
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return false;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if std::thread::Builder::new()
+        .name("herdr-link-direct-probe".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let ok = probe_fn(&endpoint);
+            let _ = tx.send(ok);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.await.unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1460,6 +1517,7 @@ mod tests {
             telemetry_path: None,
             on_transport_state: None,
             lifetime_guard: None,
+            direct_recovery_semaphore: super::new_direct_recovery_semaphore(),
         }
     }
 
@@ -2901,5 +2959,49 @@ mod tests {
             !matches!(error, SocketDriverError::AdmissionRefused(_)),
             "cleared gate must not refuse admission: {error:?}"
         );
+    }
+
+    #[test]
+    fn direct_recovery_probe_fails_fast_when_permit_saturated() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("direct-recovery-cap-test".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        let test_direct_sem = Arc::new(Semaphore::new(1));
+                        let held = Arc::clone(&test_direct_sem).try_acquire_owned().unwrap();
+                        let started = std::time::Instant::now();
+                        let recovered = super::run_direct_recovery_probe_off_pool_with_probe(
+                            "https://direct.invalid/".to_owned(),
+                            Arc::clone(&test_direct_sem),
+                            |_| true,
+                        )
+                        .await;
+                        assert!(!recovered);
+                        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+                        drop(held);
+                    });
+                }));
+                let _ = done_tx.send(outcome);
+            })
+            .expect("spawn direct recovery cap test thread");
+        match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+            }
+            Ok(Err(payload)) => {
+                let _ = handle.join();
+                std::panic::resume_unwind(payload);
+            }
+            Err(err) => {
+                drop(handle);
+                panic!("direct_recovery_probe_fails_fast_when_permit_saturated timed out: {err}");
+            }
+        }
     }
 }

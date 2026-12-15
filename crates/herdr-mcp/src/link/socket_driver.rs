@@ -23,9 +23,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
-use tokio_tungstenite::{
-    WebSocketStream, client_async_tls_with_config, connect_async_tls_with_config,
-};
+use tokio_tungstenite::{WebSocketStream, client_async_tls_with_config};
 use url::Url;
 
 use super::proxy::{
@@ -495,6 +493,82 @@ pub fn feed_socket_event(
     }
 }
 
+const MAX_CONCURRENT_DNS_RESOLVERS: usize = 4;
+
+fn global_dns_resolver_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static GLOBAL: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    Arc::clone(
+        GLOBAL.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_RESOLVERS))),
+    )
+}
+
+// Bounded to MAX_CONCURRENT_DNS_RESOLVERS concurrent OS threads; getaddrinfo
+// returns on the system resolver timeout, so permits free up; a permanently
+// hung resolver is a documented residual.
+pub(super) async fn resolve_socket_addrs_off_pool(
+    host: &str,
+    port: u16,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    resolve_socket_addrs_with_semaphore_and_resolver(
+        host,
+        port,
+        global_dns_resolver_semaphore(),
+        |host, port| {
+            use std::net::ToSocketAddrs as _;
+            (host, port).to_socket_addrs().map(|iter| iter.collect())
+        },
+    )
+    .await
+}
+
+async fn resolve_socket_addrs_with_semaphore_and_resolver<R>(
+    host: &str,
+    port: u16,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    resolver: R,
+) -> std::io::Result<Vec<std::net::SocketAddr>>
+where
+    R: FnOnce(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
+{
+    use std::net::{IpAddr, SocketAddr};
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let permit = semaphore.try_acquire_owned().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "DNS resolver concurrency limit reached",
+        )
+    })?;
+    let host_owned = trimmed.to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("herdr-link-dns".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(resolver(&host_owned, port));
+        })
+        .map_err(|error| {
+            std::io::Error::other(format!("failed to spawn DNS resolver thread: {error}"))
+        })?;
+    rx.await
+        .map_err(|_| std::io::Error::other("DNS resolver thread exited unexpectedly"))?
+}
+
+fn direct_target_host_port(edge_url: &str) -> Result<(String, u16), SocketDriverError> {
+    let parsed = Url::parse(edge_url).map_err(|_| SocketDriverError::InvalidUrl)?;
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or(SocketDriverError::InvalidUrl)?
+        .to_owned();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(SocketDriverError::InvalidUrl)?;
+    Ok((host, port))
+}
+
 /// Connect one production socket attempt with an explicit resolved proxy
 /// configuration (or direct connection when `proxy` is `None`).
 #[allow(clippy::too_many_arguments)]
@@ -518,6 +592,11 @@ pub async fn connect_socket_attempt_with_proxy(
     } else {
         None
     };
+    let direct_target = if proxy_target.is_none() {
+        Some(direct_target_host_port(edge_url)?)
+    } else {
+        None
+    };
     let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
     let (socket, response) = tokio::time::timeout(connect_timeout, async {
         if let Some((proxy, target_host, target_port)) = proxy_target {
@@ -528,7 +607,16 @@ pub async fn connect_socket_attempt_with_proxy(
                 .await
                 .map_err(|_| SocketDriverError::ConnectFailed)
         } else {
-            connect_async_tls_with_config(request, Some(config.websocket_config()), true, None)
+            let (host, port) = direct_target.ok_or(SocketDriverError::InvalidUrl)?;
+            let addrs = resolve_socket_addrs_off_pool(&host, port)
+                .await
+                .map_err(|_| SocketDriverError::ConnectFailed)?;
+            let tcp = tokio::net::TcpStream::connect(&addrs[..])
+                .await
+                .map_err(|_| SocketDriverError::ConnectFailed)?;
+            tcp.set_nodelay(true)
+                .map_err(|_| SocketDriverError::ConnectFailed)?;
+            client_async_tls_with_config(request, tcp, Some(config.websocket_config()), None)
                 .await
                 .map_err(|_| SocketDriverError::ConnectFailed)
         }
@@ -1334,5 +1422,149 @@ mod tests {
             handle.execute_action(&send).await,
             Err(SocketDriverError::CommandChannelClosed)
         );
+    }
+
+    #[test]
+    fn dns_resolver_fails_fast_when_permits_saturated() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("dns-cap-test".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        use std::sync::{Condvar, Mutex};
+
+                        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+                            super::MAX_CONCURRENT_DNS_RESOLVERS,
+                        ));
+                        let gate = Arc::new((Mutex::new(true), Condvar::new()));
+                        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+
+                        let mut waiters = Vec::with_capacity(super::MAX_CONCURRENT_DNS_RESOLVERS);
+                        for _ in 0..super::MAX_CONCURRENT_DNS_RESOLVERS {
+                            let sem = Arc::clone(&semaphore);
+                            let gate = Arc::clone(&gate);
+                            let entered_tx = entered_tx.clone();
+                            waiters.push(tokio::spawn(async move {
+                                super::resolve_socket_addrs_with_semaphore_and_resolver(
+                                    "hang.invalid",
+                                    443,
+                                    sem,
+                                    move |_host, port| {
+                                        let _ = entered_tx.send(());
+                                        let (lock, cvar) = &*gate;
+                                        let mut blocked =
+                                            lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        while *blocked {
+                                            blocked = cvar
+                                                .wait(blocked)
+                                                .unwrap_or_else(|e| e.into_inner());
+                                        }
+                                        Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
+                                    },
+                                )
+                                .await
+                            }));
+                        }
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            for _ in 0..super::MAX_CONCURRENT_DNS_RESOLVERS {
+                                entered_rx.recv().await.unwrap();
+                            }
+                        })
+                        .await
+                        .expect("all 4 blocking resolves must start");
+                        let aborted = waiters.pop().unwrap();
+                        aborted.abort();
+                        let join_err = aborted
+                            .await
+                            .expect_err("aborted DNS resolver task must finish with JoinError");
+                        assert!(join_err.is_cancelled());
+                        assert_eq!(semaphore.available_permits(), 0);
+
+                        // Hostname lookup fails immediately with WouldBlock without spawning or waiting.
+                        let started = std::time::Instant::now();
+                        let err = super::resolve_socket_addrs_with_semaphore_and_resolver(
+                            "fast.invalid",
+                            443,
+                            Arc::clone(&semaphore),
+                            |_host, port| {
+                                Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+
+                        // IP literals bypass DNS and still succeed without consuming a permit.
+                        let literal = super::resolve_socket_addrs_with_semaphore_and_resolver(
+                            "127.0.0.1",
+                            443,
+                            Arc::clone(&semaphore),
+                            |_host, _port| panic!("IP literal must bypass resolver"),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(literal.len(), 1);
+                        assert_eq!(literal[0].port(), 443);
+
+                        // Releasing the blocking resolves restores hostname resolution via injected resolver.
+                        {
+                            let (lock, cvar) = &*gate;
+                            *lock.lock().unwrap() = false;
+                            cvar.notify_all();
+                        }
+                        for waiter in waiters {
+                            let _ = waiter.await;
+                        }
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while semaphore.available_permits()
+                                != super::MAX_CONCURRENT_DNS_RESOLVERS
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("all 4 DNS permits must be released after unblocking resolvers");
+                        assert_eq!(
+                            semaphore.available_permits(),
+                            super::MAX_CONCURRENT_DNS_RESOLVERS
+                        );
+                        let resolved = super::resolve_socket_addrs_with_semaphore_and_resolver(
+                            "fast.invalid",
+                            443,
+                            semaphore,
+                            |_host, port| {
+                                Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(
+                            resolved,
+                            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+                        );
+                    });
+                }));
+                let _ = done_tx.send(outcome);
+            })
+            .expect("spawn DNS cap test thread");
+        match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {
+                let _ = handle.join();
+            }
+            Ok(Err(payload)) => {
+                let _ = handle.join();
+                std::panic::resume_unwind(payload);
+            }
+            Err(err) => {
+                drop(handle);
+                panic!("dns_resolver_fails_fast_when_permits_saturated timed out: {err}");
+            }
+        }
     }
 }
