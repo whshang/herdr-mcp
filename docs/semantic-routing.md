@@ -1,6 +1,6 @@
 # Semantic routing (`openai-chat` protocol)
 
-Last reviewed: 2026-12-08
+Last reviewed: 2026-12-15
 
 Two code paths share one set of routing semantics for semantic chat calls (`work_compactor.rs`, Goal Supervisor LLM, browser Auto LLM judge, and handoff summaries):
 
@@ -50,7 +50,7 @@ A route skipped by its own rate budget does **not** use one of those attempts: t
 - Cooldown writes keep the **later** deadline (`max(existing, new)`), and the failure streak plus deadline live in one record under one lock. Failures that complete out of order therefore cannot shorten a longer cooldown already in force: a 1s backoff recorded after a 300s credential cooldown leaves the 300s in place.
 - A route skipped by its own rate budget is **not** cooled down — the pool simply tries the next route.
 - Pool health is inspectable without changing the status contract: `semanticRouteHealthSnapshot(name)` returns `consecutive_failures` and `cooldown_remaining_ms` for one route, and the local `capability_json` reports `consecutive_failures` and `cooldown_remaining_ms` per route under `chat_routes` (with `background_consecutive_failures` and `background_cooldown_remaining_ms` for `SemanticTier::Background`). Neither ever includes a credential.
-- Background-tier chat budgets use 10s per attempt / 30s pool total locally (foreground stays 5s/12s locally), plus the hourly call cap.
+- Background-tier chat budgets use 65s per attempt / 65s pool total locally (60s Edge Worker `SEMANTIC_BACKGROUND_CHAT_BUDGET_MS` + 5s network margin; foreground stays 5s/12s locally), plus the hourly call cap.
 
 ## Rate budget
 
