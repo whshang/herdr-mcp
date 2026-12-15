@@ -2946,15 +2946,15 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
     let project_id = payload.get("project_id").and_then(Value::as_str);
     let title = payload.get("title").and_then(Value::as_str);
     let fingerprint = payload.get("fingerprint").and_then(Value::as_str);
-    // The extension continuity journal (extension/continuity-journal.js)
-    // attaches browser identity (provider/account/project) to each turn. The
-    // continuity turn storage has no free-form metadata column — only typed
-    // browser-resource refs with their own semantics — and the schema must
-    // not change here, so these fields are journal-local for now: accepted
-    // without error and intentionally not persisted.
-    let _provider = payload.get("provider").and_then(Value::as_str);
-    let _account = payload.get("account").and_then(Value::as_str);
-    let _project = payload.get("project").and_then(Value::as_str);
+    let ExtensionContinuityScopeFields {
+        session_ref,
+        provider,
+        account_ref,
+        space_ref,
+    } = match parse_extension_continuity_scope_fields(&payload) {
+        Ok(fields) => fields,
+        Err(response) => return *response,
+    };
     let continuity_id = continuity_id.to_owned();
     let conversation_id = conversation_id.to_owned();
     let message_id = message_id.to_owned();
@@ -2969,27 +2969,35 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
     // the wait and the write off the async workers like the other store routes.
     match run_business_blocking(move || {
         let appended = match state_store.lock() {
-            Ok(mut store) => match store.append_continuity_turn(ContinuityTurnInput {
-                continuity_id: &continuity_id,
-                conversation_id: &conversation_id,
-                workspace_id: workspace_id.as_deref(),
-                project_id: project_id.as_deref(),
-                title: title.as_deref(),
-                message_id: &message_id,
-                role: &role,
-                text: &text,
-                fingerprint: fingerprint.as_deref(),
-                observed_at,
-            }) {
-                Ok(inserted) => store
-                    .continuity_for_conversation(&conversation_id)
-                    .and_then(|owner| {
-                        owner
-                            .map(|owner| (inserted, owner))
-                            .ok_or_else(|| "continuity_owner_missing_after_append".to_owned())
-                    }),
-                Err(error) => Err(error),
-            },
+            Ok(mut store) => {
+                match resolve_extension_continuity_scope(
+                    &store,
+                    session_ref.as_deref(),
+                    provider.as_deref(),
+                    account_ref.as_deref(),
+                    space_ref.as_deref(),
+                ) {
+                    Ok(resolved_scope) => {
+                        let scope = resolved_scope.as_scope();
+                        store.append_continuity_turn_scoped(
+                            ContinuityTurnInput {
+                                continuity_id: &continuity_id,
+                                conversation_id: &conversation_id,
+                                workspace_id: workspace_id.as_deref(),
+                                project_id: project_id.as_deref(),
+                                title: title.as_deref(),
+                                message_id: &message_id,
+                                role: &role,
+                                text: &text,
+                                fingerprint: fingerprint.as_deref(),
+                                observed_at,
+                            },
+                            scope,
+                        )
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Err(_) => Err("continuity_store_lock_poisoned".to_owned()),
         };
         match appended {
@@ -3006,7 +3014,12 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
                 )
             }
             Err(error) => json_response(
-                if error == "continuity_binding_ambiguous" {
+                if matches!(
+                    error.as_str(),
+                    "continuity_binding_ambiguous"
+                        | "continuity_account_mismatch"
+                        | "continuity_session_unknown"
+                ) {
                     StatusCode::CONFLICT
                 } else {
                     StatusCode::BAD_REQUEST
@@ -3020,6 +3033,114 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
         Ok(res) => res.unwrap_or_else(continuity_task_failed),
         Err(_) => business_blocking_overloaded_response("/extension/continuity/turn"),
     }
+}
+
+enum ExtensionContinuityScope {
+    None,
+    Resolved(crate::state_store::ResolvedContinuityScope),
+    Explicit {
+        provider: String,
+        account_ref: String,
+        space_ref: Option<String>,
+    },
+}
+
+impl ExtensionContinuityScope {
+    fn as_scope(&self) -> Option<crate::state_store::ContinuityAccountScope<'_>> {
+        match self {
+            Self::None => None,
+            Self::Resolved(resolved) => Some(resolved.as_scope()),
+            Self::Explicit {
+                provider,
+                account_ref,
+                space_ref,
+            } => Some(crate::state_store::ContinuityAccountScope {
+                provider,
+                account_ref,
+                space_ref: space_ref.as_deref(),
+                session_ref: None,
+            }),
+        }
+    }
+
+    fn session_ref(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            Self::Resolved(resolved) => Some((
+                &resolved.provider,
+                &resolved.session_ref,
+                &resolved.account_ref,
+            )),
+            _ => None,
+        }
+    }
+}
+
+struct ExtensionContinuityScopeFields {
+    session_ref: Option<String>,
+    provider: Option<String>,
+    account_ref: Option<String>,
+    space_ref: Option<String>,
+}
+
+fn parse_extension_continuity_scope_fields(
+    payload: &Value,
+) -> Result<ExtensionContinuityScopeFields, Box<Response>> {
+    let optional = |name: &str| {
+        payload
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let session_ref = optional("session_ref");
+    let provider = optional("provider");
+    let account_ref = optional("account_ref").or_else(|| optional("account"));
+    let space_ref = optional("space_ref");
+    if session_ref.as_ref().is_some_and(|v| v.len() > 160)
+        || provider.as_ref().is_some_and(|v| v.len() > 32)
+        || account_ref.as_ref().is_some_and(|v| v.len() > 256)
+        || space_ref.as_ref().is_some_and(|v| v.len() > 256)
+    {
+        return Err(Box::new(json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"ok": false, "error": "continuity_field_too_large"}),
+        )));
+    }
+    Ok(ExtensionContinuityScopeFields {
+        session_ref,
+        provider,
+        account_ref,
+        space_ref,
+    })
+}
+
+fn resolve_extension_continuity_scope(
+    store: &crate::state_store::StateStore,
+    session_ref: Option<&str>,
+    provider: Option<&str>,
+    account_ref: Option<&str>,
+    space_ref: Option<&str>,
+) -> Result<ExtensionContinuityScope, String> {
+    if let Some(session_ref) = session_ref {
+        let Some(resolved) = store.resolve_continuity_scope_for_session(session_ref)? else {
+            return Err("continuity_session_unknown".to_owned());
+        };
+        if provider.is_some_and(|p| p != resolved.provider)
+            || account_ref.is_some_and(|a| a != resolved.account_ref)
+        {
+            return Err("continuity_account_mismatch".to_owned());
+        }
+        return Ok(ExtensionContinuityScope::Resolved(resolved));
+    }
+    if let (Some(provider), Some(account_ref)) = (provider, account_ref) {
+        return Ok(ExtensionContinuityScope::Explicit {
+            provider: provider.to_owned(),
+            account_ref: account_ref.to_owned(),
+            space_ref: space_ref.map(str::to_owned),
+        });
+    }
+    Ok(ExtensionContinuityScope::None)
 }
 
 fn continuity_task_failed(error: tokio::task::JoinError) -> Response {
@@ -3069,6 +3190,15 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
             &json!({"ok": false, "error": "continuity_field_too_large"}),
         );
     }
+    let ExtensionContinuityScopeFields {
+        session_ref,
+        provider,
+        account_ref,
+        space_ref,
+    } = match parse_extension_continuity_scope_fields(&payload) {
+        Ok(fields) => fields,
+        Err(response) => return *response,
+    };
     let requested_continuity_id = requested_continuity_id.map(str::to_owned);
     let conversation_id = conversation_id.map(str::to_owned);
     let state_store = state.state_store.clone();
@@ -3076,11 +3206,80 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
     match run_business_blocking(move || {
         let resolved = match state_store.lock() {
             Ok(store) => {
+                let resolved_scope = match resolve_extension_continuity_scope(
+                    &store,
+                    session_ref.as_deref(),
+                    provider.as_deref(),
+                    account_ref.as_deref(),
+                    space_ref.as_deref(),
+                ) {
+                    Ok(scope) => scope,
+                    Err(error)
+                        if matches!(
+                            error.as_str(),
+                            "continuity_account_mismatch" | "continuity_session_unknown"
+                        ) =>
+                    {
+                        return json_response(
+                            StatusCode::CONFLICT,
+                            &json!({"ok": false, "error": error}),
+                        );
+                    }
+                    Err(error) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &json!({"ok": false, "error": error}),
+                        );
+                    }
+                };
+                let scope = resolved_scope.as_scope();
                 let continuity_id = if let Some(continuity_id) = requested_continuity_id {
                     Some(continuity_id)
                 } else if let Some(conversation_id) = conversation_id.as_deref() {
-                    match store.continuity_for_conversation(conversation_id) {
-                        Ok(value) => value,
+                    match store.continuity_for_conversation_scoped(conversation_id, scope) {
+                        Ok(Some(value)) => Some(value),
+                        Ok(None) => {
+                            if let Some((prov, sess_ref, acct_ref)) = resolved_scope.session_ref() {
+                                let locator_matches = store
+                                    .browser_resource_locator(sess_ref)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|locator| {
+                                        locator.canonical_url == conversation_id
+                                            || crate::mcp::browser_conversation_url_ref(
+                                                &locator.canonical_url,
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|r| r.conversation_id == conversation_id)
+                                    });
+                                if locator_matches {
+                                    match store.continuity_for_provider_session_scoped(
+                                        prov,
+                                        sess_ref,
+                                        Some(acct_ref),
+                                    ) {
+                                        Ok(value) => value,
+                                        Err(error) if error == "continuity_binding_ambiguous" => {
+                                            return json_response(
+                                                StatusCode::CONFLICT,
+                                                &json!({"ok": false, "error": "continuity_ambiguous"}),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            return json_response(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                &json!({"ok": false, "error": error}),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
                         Err(error) if error == "continuity_binding_ambiguous" => {
                             return json_response(
                                 StatusCode::CONFLICT,
@@ -3098,7 +3297,7 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
                     None
                 };
                 match continuity_id {
-                    Some(continuity_id) => store.continuity_resume(&continuity_id, 1),
+                    Some(continuity_id) => store.continuity_resume_scoped(&continuity_id, 1, scope),
                     None => Ok(None),
                 }
             }
@@ -10052,6 +10251,262 @@ mod tests {
             .unwrap();
         assert_eq!(resume.turns.len(), 1);
         assert_eq!(resume.turns[0].text, "continue with identity attached");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn extension_continuity_turn_and_resolve_isolate_accounts_on_same_conversation() {
+        let root = test_root("continuity-http-account-isolation");
+        let mut extension_state = test_state(&root.join("extension"));
+        extension_state.trusted_extension_ipc = true;
+        let store = extension_state.state_store.clone();
+        let (sess_a, sess_b) = {
+            let mut guard = store.lock().unwrap();
+            let ep = guard
+                .register_browser_endpoint(crate::state_store::BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "acc7-http-profile",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(crate::state_store::BrowserProviderObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 1,
+                    capabilities_json: r#"{"operations":["session.inspect"]}"#,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let acct_a = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "http-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let acct_b = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "http-acct-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_a = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_a.resource_ref),
+                    native_identity: "http-sess-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_b = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_b.resource_ref),
+                    native_identity: "http-sess-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            (sess_a.resource_ref, sess_b.resource_ref)
+        };
+        let app = candidate_router(extension_state);
+        let post = |uri: &'static str, body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let resp_a = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/turn",
+                json!({
+                    "continuity_id": "hc:http-acct-a",
+                    "conversation_id": "shared-http-conv",
+                    "workspace_id": "w1",
+                    "session_ref": sess_a,
+                    "message_id": "msg-a",
+                    "role": "user",
+                    "text": "turn from account A",
+                    "observed_at": 1000
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let body_a: Value =
+            serde_json::from_slice(&resp_a.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body_a["continuity_id"], "hc:http-acct-a");
+
+        // Account B on the same conversation_id gets its own chain instead of canonicalizing onto A.
+        let resp_b = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/turn",
+                json!({
+                    "continuity_id": "hc:http-acct-b",
+                    "conversation_id": "shared-http-conv",
+                    "workspace_id": "w2",
+                    "session_ref": sess_b,
+                    "message_id": "msg-b",
+                    "role": "user",
+                    "text": "turn from account B",
+                    "observed_at": 1001
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b: Value =
+            serde_json::from_slice(&resp_b.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body_b["continuity_id"], "hc:http-acct-b");
+        assert_eq!(body_b["canonicalized"], false);
+
+        // Account B resolving A's continuity_id gets 404 continuity_not_found, while resolving
+        // shared-http-conv under sess_b returns hc:http-acct-b.
+        let resolve_b_forged = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "continuity_id": "hc:http-acct-a",
+                    "session_ref": sess_b
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resolve_b_forged.status(), StatusCode::NOT_FOUND);
+
+        let resolve_b_conv = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": "shared-http-conv",
+                    "session_ref": sess_b
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resolve_b_conv.status(), StatusCode::OK);
+        let resolved_b: Value = serde_json::from_slice(
+            &resolve_b_conv
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(resolved_b["continuity_id"], "hc:http-acct-b");
+
+        // Account A resolves its own chain cleanly.
+        let resolve_a_conv = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": "shared-http-conv",
+                    "session_ref": sess_a
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resolve_a_conv.status(), StatusCode::OK);
+        let resolved_a: Value = serde_json::from_slice(
+            &resolve_a_conv
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(resolved_a["continuity_id"], "hc:http-acct-a");
+
+        // Account B passing Account A's continuity_id to /turn gets 409 continuity_account_mismatch.
+        let forged_turn = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/turn",
+                json!({
+                    "continuity_id": "hc:http-acct-a",
+                    "conversation_id": "shared-http-conv",
+                    "workspace_id": "w2",
+                    "session_ref": sess_b,
+                    "message_id": "msg-b-forged",
+                    "role": "assistant",
+                    "text": "forged into A",
+                    "observed_at": 1002
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(forged_turn.status(), StatusCode::CONFLICT);
+        let forged_body: Value =
+            serde_json::from_slice(&forged_turn.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(forged_body["error"], "continuity_account_mismatch");
+
+        // Unknown session_ref fails closed on both turn and resolve with 409 continuity_session_unknown.
+        let unknown_turn = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/turn",
+                json!({
+                    "continuity_id": "hc:http-unknown",
+                    "conversation_id": "shared-http-conv",
+                    "session_ref": "brs_nonexistent",
+                    "message_id": "msg-unknown",
+                    "role": "user",
+                    "text": "unknown session",
+                    "observed_at": 1003
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_turn.status(), StatusCode::CONFLICT);
+
+        let unknown_resolve = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": "shared-http-conv",
+                    "session_ref": "brs_nonexistent"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_resolve.status(), StatusCode::CONFLICT);
+
         let _ = std::fs::remove_dir_all(root);
     }
 
