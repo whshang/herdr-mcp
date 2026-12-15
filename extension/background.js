@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.262";
+const H2W_SCRIPT_VERSION = "0.1.263";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -3571,6 +3571,221 @@ function mainWorldActuationScopeError(msg, tabId) {
   }
   return null;
 }
+
+/**
+ * Verify that an inbound settlement report comes from a tab whose current
+ * Browser Registry scope still owns the reported session and account, while
+ * allowing an original dispatch generation to settle after a page reload.
+ */
+function browserResultScopeError({ provider, sessionRef, dispatchGeneration }, sender) {
+  const normalizedProvider = provider === "claude.ai" ? "claude" : String(provider || "").trim();
+  const providerEntry = typeof getProviderEntry === "function"
+    ? getProviderEntry(normalizedProvider)
+    : null;
+  if (providerEntry?.tier === "experimental"
+      && typeof experimentalSiteEnabled === "function"
+      && !experimentalSiteEnabled(normalizedProvider)) {
+    return "experimental_site_disabled";
+  }
+  const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+  if (tabId === null) return null;
+  if (sender?.frameId !== undefined && sender.frameId !== 0) {
+    return "browser_result_session_mismatch";
+  }
+  if (typeof sender?.documentLifecycle === "string"
+      && sender.documentLifecycle.trim().toLowerCase() !== "active") {
+    return "browser_result_session_mismatch";
+  }
+  if (normalizedProvider === "z.ai" || normalizedProvider === "deepseek") {
+    return null;
+  }
+  const regState = typeof tabRegistrationStates !== "undefined"
+    ? (tabRegistrationStates.get(tabId) || null)
+    : null;
+  if (regState?.identityStatus === "missing") {
+    return "browser_result_account_unavailable";
+  }
+  const scope = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  if (regState && (!scope || !scope.accountRef)) {
+    return "browser_result_account_unavailable";
+  }
+  if (scope) {
+    if (scope.provider && scope.provider !== normalizedProvider) {
+      return "browser_result_account_mismatch";
+    }
+    if (!scope.accountRef) {
+      return "browser_result_account_unavailable";
+    }
+    if (Number.isSafeInteger(dispatchGeneration)
+        && dispatchGeneration >= 1
+        && Number.isSafeInteger(scope.observationGeneration)
+        && scope.observationGeneration < dispatchGeneration) {
+      return "browser_result_session_mismatch";
+    }
+  }
+  if (typeof browserSessionTargets !== "undefined") {
+    const mapped = browserSessionTargets.get(sessionRef) || null;
+    if (scope && !mapped) {
+      return "browser_result_session_mismatch";
+    }
+    if (mapped) {
+      if (mapped.provider && mapped.provider !== normalizedProvider) {
+        return "browser_result_session_mismatch";
+      }
+      if (mapped.tabId !== tabId) {
+        return "browser_result_session_mismatch";
+      }
+      if (mapped.accountRef) {
+        if (!scope?.accountRef) {
+          return "browser_result_account_unavailable";
+        }
+        if (mapped.accountRef !== scope.accountRef) {
+          return "browser_result_account_mismatch";
+        }
+      }
+    }
+    for (const [otherRef, otherTarget] of browserSessionTargets.entries()) {
+      if (otherRef !== sessionRef && otherTarget?.tabId === tabId) {
+        return "browser_result_session_mismatch";
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Verify that an inbound continuity backfill belongs to the sender tab's
+ * current verified account before falling back to or appending on a chain.
+ */
+function continuityBackfillScopeCheck({
+  convKey,
+  session,
+  conversationId = null,
+  sessionRef = null,
+}, sender) {
+  const pageInfo = typeof browserConversationInfoFromSupportedUrl === "function"
+    ? browserConversationInfoFromSupportedUrl(convKey)
+    : null;
+  const site = pageInfo?.site || session?.[0]?.site || null;
+  const normalizedProvider = site === "claude.ai" ? "claude" : String(site || "").trim();
+  const providerEntry = normalizedProvider && typeof getProviderEntry === "function"
+    ? getProviderEntry(normalizedProvider)
+    : null;
+  if (providerEntry?.tier === "experimental"
+      && typeof experimentalSiteEnabled === "function"
+      && !experimentalSiteEnabled(normalizedProvider)) {
+    return { ok: false, error: "experimental_site_disabled" };
+  }
+  const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+  if (tabId === null) {
+    return {
+      ok: true,
+      ownedSession: Array.isArray(session) ? session : [],
+      actorAccountRef: null,
+    };
+  }
+  if (sender?.frameId !== undefined && sender.frameId !== 0) {
+    return { ok: false, error: "continuity_sender_mismatch" };
+  }
+  if (typeof sender?.documentLifecycle === "string"
+      && sender.documentLifecycle.trim().toLowerCase() !== "active") {
+    return { ok: false, error: "continuity_sender_mismatch" };
+  }
+  const requiresAccount = Boolean(
+    normalizedProvider && normalizedProvider !== "z.ai" && normalizedProvider !== "deepseek",
+  );
+  const regState = typeof tabRegistrationStates !== "undefined"
+    ? (tabRegistrationStates.get(tabId) || null)
+    : null;
+  const identityMissing = regState?.identityStatus === "missing";
+  const scope = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(tabId) || null)
+    : null;
+  const actorAccountRef = scope?.accountRef || null;
+  if (scope?.provider && normalizedProvider && scope.provider !== normalizedProvider) {
+    return { ok: false, error: "continuity_account_mismatch" };
+  }
+  if (sessionRef && requiresAccount && typeof browserSessionTargets !== "undefined") {
+    const mapped = browserSessionTargets.get(sessionRef) || null;
+    if (scope && !mapped) {
+      return { ok: false, error: "continuity_session_mismatch" };
+    }
+    if (mapped) {
+      if (mapped.provider && normalizedProvider && mapped.provider !== normalizedProvider) {
+        return { ok: false, error: "continuity_session_mismatch" };
+      }
+      if (mapped.tabId !== tabId) {
+        return { ok: false, error: "continuity_session_mismatch" };
+      }
+      if (mapped.accountRef) {
+        if (!actorAccountRef) {
+          return { ok: false, error: "continuity_account_unavailable" };
+        }
+        if (mapped.accountRef !== actorAccountRef) {
+          return { ok: false, error: "continuity_account_mismatch" };
+        }
+      }
+    }
+    for (const [otherRef, otherTarget] of browserSessionTargets.entries()) {
+      if (otherRef !== sessionRef && otherTarget?.tabId === tabId) {
+        return { ok: false, error: "continuity_session_mismatch" };
+      }
+    }
+  }
+  if (Array.isArray(session) && session.length > 0) {
+    const ownedSession = [];
+    let mismatchCount = 0;
+    for (const binding of session) {
+      const ownership = evaluateBindingAccountOwnership(binding, actorAccountRef, {
+        confirmedMissing: identityMissing,
+      });
+      if (ownership.allowed) {
+        ownedSession.push(binding);
+      } else if (ownership.reason === "account_mismatch") {
+        mismatchCount += 1;
+      }
+    }
+    if (ownedSession.length === 0) {
+      return {
+        ok: false,
+        error: mismatchCount > 0
+          ? "continuity_account_mismatch"
+          : "continuity_account_unavailable",
+      };
+    }
+    return { ok: true, ownedSession, actorAccountRef };
+  }
+  if (requiresAccount) {
+    if (identityMissing || (regState && !actorAccountRef)) {
+      return { ok: false, error: "continuity_account_unavailable" };
+    }
+    if (typeof browserSessionTargets !== "undefined") {
+      const matchingTargets = [];
+      for (const target of browserSessionTargets.values()) {
+        if (!target) continue;
+        if (normalizedProvider && target.provider && target.provider !== normalizedProvider) continue;
+        if ((convKey && target.convKey === convKey)
+            || (conversationId && target.conversationId === conversationId)) {
+          matchingTargets.push(target);
+        }
+      }
+      if (matchingTargets.length > 0
+          && !matchingTargets.some((target) => !target.accountRef
+            || (actorAccountRef && target.accountRef === actorAccountRef))) {
+        return {
+          ok: false,
+          error: actorAccountRef
+            ? "continuity_account_mismatch"
+            : "continuity_account_unavailable",
+        };
+      }
+    }
+  }
+  return { ok: true, ownedSession: [], actorAccountRef };
+}
+
 function buildMainWorldIdentityFence(msg, tabId) {
   const expectedSessionRef = typeof msg?.expectedSessionRef === "string"
     ? msg.expectedSessionRef.trim()
@@ -15468,17 +15683,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, durable: false, error: "continuity-fields-incomplete" });
         return;
       }
+      if (typeof configReady !== "undefined") await configReady;
       let session = [];
       try {
         const bindings = await loadBindings();
         session = bindingsForConv(bindings, convKey);
       } catch (_) {}
-      const continuityIds = [...new Set(session.map((binding) => binding?.continuity_id).filter(Boolean))];
-      const primary = session[0] || null;
+      const sessionRef = typeof msg?.session_ref === "string" && msg.session_ref.trim()
+        ? msg.session_ref.trim()
+        : null;
+      const scopeCheck = typeof continuityBackfillScopeCheck === "function"
+        ? continuityBackfillScopeCheck(
+            {
+              convKey,
+              session,
+              conversationId: msg?.conversation_id || null,
+              sessionRef,
+            },
+            sender,
+          )
+        : { ok: true, ownedSession: session, actorAccountRef: null };
+      if (!scopeCheck.ok) {
+        sendResponse({ ok: false, durable: false, error: scopeCheck.error });
+        return;
+      }
+      const ownedSession = scopeCheck.ownedSession;
+      const continuityIds = [...new Set(ownedSession.map((binding) => binding?.continuity_id).filter(Boolean))];
+      const primary = ownedSession[0] || null;
       // #834: a backfill for a dispatch-bound conversation has no local panel
       // binding; journal it into the chain the Runtime already owns.
       let continuityId = continuityIds.length === 1 ? continuityIds[0] : "";
-      if (!continuityId && !continuityIds.length) {
+      if (!continuityId && !continuityIds.length && session.length === 0) {
         continuityId = String(await resolveJournalContinuityId(convKey) || "").trim();
       }
       if (!continuityId) {
@@ -15497,7 +15732,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         project_id: primary?.project_id || pageInfo?.project_id || null,
         workspace_id: primary?.workspace_id || normalizeWorkspaceId(primary) || null,
         provider: primary?.site || pageInfo?.site || null,
-        account: primary?.browser_account_ref || null,
+        account: primary?.browser_account_ref || scopeCheck.actorAccountRef || null,
         project: primary?.project_id || primary?.browser_space_ref || pageInfo?.project_id || null,
         title: primary?.workspace_label || primary?.workspace_id || null,
         userMessageId: msg?.userMessageId || null,
@@ -15530,6 +15765,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           || !assistantMessageRef
           || !assistantText) {
         sendResponse({ ok: false, skipped: true, error: "browser_result_fields_incomplete" });
+        return;
+      }
+      if (typeof configReady !== "undefined") await configReady;
+      const scopeError = typeof browserResultScopeError === "function"
+        ? browserResultScopeError({ provider, sessionRef, dispatchGeneration: generation }, sender)
+        : null;
+      if (scopeError) {
+        sendResponse({ ok: false, skipped: true, error: scopeError });
         return;
       }
       try {

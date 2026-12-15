@@ -4233,6 +4233,13 @@ impl StateStore {
         {
             return Err("browser_dispatch_result_unmatched".to_owned());
         }
+        let session_account_ref = resolve_browser_result_session_account_lineage(
+            &tx,
+            &dispatch.endpoint_ref,
+            &dispatch.provider,
+            input.session_ref,
+            dispatch.expected_generation,
+        )?;
         if let Some(existing) = dispatch.result_assistant_message_ref.as_deref() {
             if existing == input.assistant_message_ref {
                 return Ok(BrowserDispatchResultRecord {
@@ -4266,6 +4273,11 @@ impl StateStore {
                 };
 
                 if let Some((continuity_id, account_ref, space_ref)) = work_memory_scope {
+                    if let Some(bound_account_ref) = account_ref.as_deref()
+                        && bound_account_ref != session_account_ref.as_str()
+                    {
+                        return Err("browser_dispatch_result_account_mismatch".to_owned());
+                    }
                     let turn = Self::append_work_memory_turn_tx(
                         &tx,
                         WorkMemoryTurnInput {
@@ -9116,6 +9128,72 @@ fn require_browser_session_account_lineage(
         &account_ref,
         expected_generation,
     )
+}
+
+/// Resolve the account resource that currently owns `session_ref` on
+/// `(endpoint_ref, provider)` at `min_generation` or newer. Allows original
+/// dispatch generations to settle after a reload while failing closed on
+/// re-scoped, foreign, or missing account lineages.
+fn resolve_browser_result_session_account_lineage(
+    conn: &Connection,
+    endpoint_ref: &str,
+    provider: &str,
+    session_ref: &str,
+    min_generation: i64,
+) -> Result<String, String> {
+    let read_resource =
+        |resource_ref: &str| -> Result<(String, String, String, Option<String>, i64), String> {
+            conn.query_row(
+                "SELECT endpoint_ref, provider, kind, parent_ref, observation_generation
+             FROM browser_resources WHERE resource_ref = ?1",
+                [resource_ref],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| format!("cannot inspect browser settlement lineage: {error}"))?
+            .ok_or_else(|| "browser_dispatch_result_account_mismatch".to_owned())
+        };
+    let (s_endpoint, s_provider, s_kind, s_parent, s_gen) = read_resource(session_ref)?;
+    if s_endpoint != endpoint_ref
+        || s_provider != provider
+        || s_kind != "session"
+        || s_gen < min_generation
+    {
+        return Err("browser_dispatch_result_account_mismatch".to_owned());
+    }
+    let parent_ref = s_parent
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "browser_dispatch_result_account_mismatch".to_owned())?;
+    let (p_endpoint, p_provider, p_kind, p_parent, p_gen) = read_resource(&parent_ref)?;
+    if p_endpoint != endpoint_ref || p_provider != provider || p_gen < min_generation {
+        return Err("browser_dispatch_result_account_mismatch".to_owned());
+    }
+    if p_kind == "account" {
+        return Ok(parent_ref);
+    }
+    if p_kind != "space" {
+        return Err("browser_dispatch_result_account_mismatch".to_owned());
+    }
+    let account_ref = p_parent
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "browser_dispatch_result_account_mismatch".to_owned())?;
+    let (a_endpoint, a_provider, a_kind, _, a_gen) = read_resource(&account_ref)?;
+    if a_endpoint != endpoint_ref
+        || a_provider != provider
+        || a_kind != "account"
+        || a_gen < min_generation
+    {
+        return Err("browser_dispatch_result_account_mismatch".to_owned());
+    }
+    Ok(account_ref)
 }
 
 fn require_current_browser_generation(
