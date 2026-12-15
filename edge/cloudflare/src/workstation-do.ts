@@ -279,6 +279,7 @@ interface LinkAttachment {
   lastLivenessProbeAtMs?: number;
   pendingLivenessProbeSentAtMs?: number;
   consecutiveRequestTimeouts?: number;
+  acceptedAtMs?: number;
 }
 
 interface EphemeralReadRequest {
@@ -319,6 +320,9 @@ export class WorkstationDO {
   private lastLivenessProbeAtMs = 0;
   private pendingLivenessProbeSentAtMs: number | undefined;
   private consecutiveRequestTimeouts = 0;
+  private activeLinkAcceptedAtMs: number | undefined;
+  private sameIsolateHelloRan = false;
+  private readonly currentConnectionRequestIds = new Set<string>();
   /**
    * In-memory revocation fence. Set immediately on revoke so no new work is
    * admitted even if a later storage write fails. Fail-closed once set.
@@ -1218,6 +1222,7 @@ export class WorkstationDO {
         503,
       );
     }
+    this.currentConnectionRequestIds.add(entry.requestId);
     const completion = await this.awaitCompletion(entry.requestId, deadlineMs);
     return this.successfulForwardResponse(completion, req.routeDeviceId);
   }
@@ -1367,6 +1372,7 @@ export class WorkstationDO {
     }
     entry.state = "sent";
     entry.sentAtMs = now;
+    this.currentConnectionRequestIds.add(requestId);
     const completionPromise = this.awaitEphemeralRead(requestId, deadlineMs);
     if (readDedupeKey) this.inFlightReadDedupe.set(readDedupeKey, completionPromise);
     const completion = await completionPromise;
@@ -1450,6 +1456,8 @@ export class WorkstationDO {
     const read = this.ephemeralReads.get(requestId);
     if (read) {
       const now = Date.now();
+      const currentConn = this.isRequestFromCurrentConnection(requestId, read.sentAtMs);
+      this.currentConnectionRequestIds.delete(requestId);
       const err = timeoutResult({
         requestId,
         workstationId: read.workstationId,
@@ -1468,11 +1476,14 @@ export class WorkstationDO {
         };
         this.sendToActiveLink(cancel);
       }
-      await this.recordForwardedRequestOutcome("request_timeout");
+      if (currentConn) {
+        await this.recordForwardedRequestOutcome("request_timeout");
+      }
       return;
     }
     const entry = this.registry.get(requestId);
     if (!entry || entry.state === "settled") return;
+    const currentConn = this.isRequestFromCurrentConnection(requestId, entry.sentAtMs);
     const wasSent = entry.state === "sent";
     const now = Date.now();
     const err = timeoutResult({
@@ -1497,7 +1508,10 @@ export class WorkstationDO {
       this.sendToActiveLink(cancel);
     }
     if (settled) {
-      await this.recordForwardedRequestOutcome("request_timeout");
+      this.currentConnectionRequestIds.delete(requestId);
+      if (currentConn) {
+        await this.recordForwardedRequestOutcome("request_timeout");
+      }
     }
   }
 
@@ -1667,6 +1681,9 @@ export class WorkstationDO {
         ...(typeof value?.consecutiveRequestTimeouts === "number" && Number.isFinite(value.consecutiveRequestTimeouts)
           ? { consecutiveRequestTimeouts: value.consecutiveRequestTimeouts }
           : {}),
+        ...(typeof value?.acceptedAtMs === "number" && Number.isFinite(value.acceptedAtMs)
+          ? { acceptedAtMs: value.acceptedAtMs }
+          : {}),
       };
     } catch {
       return { active: false, registered: false };
@@ -1698,6 +1715,9 @@ export class WorkstationDO {
     if (attachment.consecutiveRequestTimeouts !== undefined) {
       this.consecutiveRequestTimeouts = attachment.consecutiveRequestTimeouts;
     }
+    if (attachment.acceptedAtMs !== undefined) {
+      this.activeLinkAcceptedAtMs = attachment.acceptedAtMs;
+    }
   }
 
   private persistLivenessAttachment(ws: WebSocket | undefined): void {
@@ -1706,7 +1726,8 @@ export class WorkstationDO {
     if (
       current.lastLivenessProbeAtMs === this.lastLivenessProbeAtMs &&
       current.pendingLivenessProbeSentAtMs === this.pendingLivenessProbeSentAtMs &&
-      current.consecutiveRequestTimeouts === this.consecutiveRequestTimeouts
+      current.consecutiveRequestTimeouts === this.consecutiveRequestTimeouts &&
+      current.acceptedAtMs === this.activeLinkAcceptedAtMs
     ) {
       return;
     }
@@ -1721,6 +1742,9 @@ export class WorkstationDO {
         ? { pendingLivenessProbeSentAtMs: this.pendingLivenessProbeSentAtMs }
         : {}),
       consecutiveRequestTimeouts: this.consecutiveRequestTimeouts,
+      ...(this.activeLinkAcceptedAtMs !== undefined
+        ? { acceptedAtMs: this.activeLinkAcceptedAtMs }
+        : {}),
     };
     try {
       ws.serializeAttachment(next);
@@ -1751,6 +1775,18 @@ export class WorkstationDO {
     return true;
   }
 
+  private isRequestFromCurrentConnection(requestId: string, sentAtMs: number | undefined): boolean {
+    const activeSocket = this.activeLinkSocket();
+    if (!activeSocket) return false;
+    this.syncLivenessStateFromSocket(activeSocket);
+    if (this.currentConnectionRequestIds.has(requestId)) return true;
+    if (this.sameIsolateHelloRan) return false;
+    if (this.activeLinkAcceptedAtMs !== undefined) {
+      return sentAtMs !== undefined && sentAtMs >= this.activeLinkAcceptedAtMs;
+    }
+    return sentAtMs !== undefined;
+  }
+
   private async recordForwardedRequestOutcome(
     outcome: "ok" | "request_timeout" | "other_error",
   ): Promise<void> {
@@ -1758,8 +1794,10 @@ export class WorkstationDO {
     const activeSocket = this.activeLinkSocket();
     this.syncLivenessStateFromSocket(activeSocket);
     const previousTimeouts = this.consecutiveRequestTimeouts;
+    const previousPending = this.pendingLivenessProbeSentAtMs;
     if (outcome === "ok") {
       this.consecutiveRequestTimeouts = 0;
+      this.pendingLivenessProbeSentAtMs = undefined;
       if (this.session.runtimeStatus?.health === "degraded") {
         await this.setRuntimeHealth("ok", true);
       }
@@ -1771,7 +1809,10 @@ export class WorkstationDO {
     } else {
       this.consecutiveRequestTimeouts = 0;
     }
-    if (this.consecutiveRequestTimeouts !== previousTimeouts) {
+    if (
+      this.consecutiveRequestTimeouts !== previousTimeouts ||
+      this.pendingLivenessProbeSentAtMs !== previousPending
+    ) {
       this.persistLivenessAttachment(activeSocket);
     }
   }
@@ -1970,6 +2011,9 @@ export class WorkstationDO {
     this.lastLivenessProbeAtMs = now;
     this.pendingLivenessProbeSentAtMs = now;
     this.consecutiveRequestTimeouts = 0;
+    this.activeLinkAcceptedAtMs = now;
+    this.sameIsolateHelloRan = true;
+    this.currentConnectionRequestIds.clear();
 
     // Exactly one active link per workstation.
     ws.serializeAttachment({
@@ -1984,6 +2028,7 @@ export class WorkstationDO {
       lastLivenessProbeAtMs: now,
       pendingLivenessProbeSentAtMs: now,
       consecutiveRequestTimeouts: 0,
+      acceptedAtMs: now,
     } satisfies LinkAttachment);
     for (const other of this.state.getWebSockets("link")) {
       if (other === ws) continue;
@@ -2186,6 +2231,7 @@ export class WorkstationDO {
     const requestId = msg.request_id;
     const read = this.ephemeralReads.get(requestId);
     if (read) {
+      this.currentConnectionRequestIds.delete(requestId);
       const completion: Completion = {
         status: "ok",
         result: msg.result ?? null,
@@ -2214,6 +2260,7 @@ export class WorkstationDO {
     };
     const settled = await this.persistSettlement(requestId, completion);
     if (settled) {
+      this.currentConnectionRequestIds.delete(requestId);
       await this.recordForwardedRequestOutcome("ok");
     }
     this.logger.info("ws.tool_result.settled", {
@@ -2228,6 +2275,8 @@ export class WorkstationDO {
     const mappedCode = mapLinkErrorCode(msg.code);
     const read = this.ephemeralReads.get(requestId);
     if (read) {
+      const currentConn = this.isRequestFromCurrentConnection(requestId, read.sentAtMs);
+      this.currentConnectionRequestIds.delete(requestId);
       const err: RelayErrorResult = {
         ok: false,
         code: mappedCode,
@@ -2240,9 +2289,11 @@ export class WorkstationDO {
         atMs: msg.served_at_ms ?? Date.now(),
       };
       this.settleEphemeralRead(requestId, { status: "error", error: err, servedAtMs: Date.now() });
-      await this.recordForwardedRequestOutcome(
-        mappedCode === "request_timeout" ? "request_timeout" : "other_error",
-      );
+      if (mappedCode !== "request_timeout" || currentConn) {
+        await this.recordForwardedRequestOutcome(
+          mappedCode === "request_timeout" ? "request_timeout" : "other_error",
+        );
+      }
       this.logger.info("ws.tool_error.read_settled", {
         requestId,
         code: msg.code,
@@ -2256,6 +2307,7 @@ export class WorkstationDO {
       this.logger.warn("ws.tool_error.orphan_or_stale", { requestId });
       return;
     }
+    const currentConn = this.isRequestFromCurrentConnection(requestId, entry.sentAtMs);
     const err: RelayErrorResult = {
       ok: false,
       code: mappedCode,
@@ -2269,9 +2321,12 @@ export class WorkstationDO {
     };
     const settled = await this.persistSettlement(requestId, { status: "error", error: err, servedAtMs: Date.now() });
     if (settled) {
-      await this.recordForwardedRequestOutcome(
-        mappedCode === "request_timeout" ? "request_timeout" : "other_error",
-      );
+      this.currentConnectionRequestIds.delete(requestId);
+      if (mappedCode !== "request_timeout" || currentConn) {
+        await this.recordForwardedRequestOutcome(
+          mappedCode === "request_timeout" ? "request_timeout" : "other_error",
+        );
+      }
     }
     this.logger.info("ws.tool_error.settled", {
       requestId,
@@ -2320,6 +2375,9 @@ export class WorkstationDO {
     this.lastLivenessProbeAtMs = 0;
     this.pendingLivenessProbeSentAtMs = undefined;
     this.consecutiveRequestTimeouts = 0;
+    this.activeLinkAcceptedAtMs = undefined;
+    this.sameIsolateHelloRan = false;
+    this.currentConnectionRequestIds.clear();
     // Settle ephemeral reads before any Durable Storage write. Under a
     // rows_written quota breach, session/mutation persistence may throw;
     // known reads must still resolve with zero request-ledger writes.

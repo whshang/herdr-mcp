@@ -756,15 +756,7 @@ function routeErrorResponse(
   const grantedDevices = callerBrowserDevices && callerBrowserDevices.size > 0
     ? [...callerBrowserDevices]
     : undefined;
-  const candidateIds = new Set(
-    (route.candidate_devices ?? [])
-      .map((candidate) => (typeof candidate === "string" ? candidate : candidate?.device_id))
-      .filter((deviceId): deviceId is string => typeof deviceId === "string" && deviceId.length > 0),
-  );
-  const recommendedDeviceId = route.code === "device_ambiguous"
-    && grantedDevices
-    && grantedDevices.length === 1
-    && (candidateIds.size === 0 || candidateIds.has(grantedDevices[0]))
+  const recommendedDeviceId = route.code === "device_ambiguous" && grantedDevices && grantedDevices.length === 1
     ? grantedDevices[0]
     : undefined;
   return rpcResult(id, callToolResult({

@@ -1602,12 +1602,7 @@ async function handleMcpRouter(request: Request, env: Env): Promise<Response> {
       },
       resolveDevice: async (selector, args) => {
         const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-        return resolveDeviceRouteWithContext(registry, {
-          selector,
-          args: args as Record<string, unknown> | undefined,
-          legacyWorkstationId: workstationId,
-          getWorkstationStub: (id) => env.WORKSTATION_DO.get(env.WORKSTATION_DO.idFromName(id)),
-        });
+        return resolveDeviceRouteWithContext(registry, { selector, args: args as Record<string, unknown> | undefined, legacyWorkstationId: workstationId });
       },
       logger,
     });
