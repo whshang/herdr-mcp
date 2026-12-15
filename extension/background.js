@@ -3716,6 +3716,7 @@ function continuityBackfillScopeCheck({
   session,
   conversationId = null,
   sessionRef = null,
+  claimedAccountRef = null,
 }, sender) {
   const pageInfo = typeof browserConversationInfoFromSupportedUrl === "function"
     ? browserConversationInfoFromSupportedUrl(convKey)
@@ -3761,6 +3762,17 @@ function continuityBackfillScopeCheck({
   const actorAccountRef = scope?.accountRef || null;
   const actorSpaceRef = scope?.spaceRef || null;
   const actorProvider = scope?.provider || normalizedProvider || null;
+  const claimedAcct = typeof claimedAccountRef === "string" && claimedAccountRef.trim()
+    ? claimedAccountRef.trim()
+    : null;
+  if (requiresAccount && claimedAcct) {
+    if (!actorAccountRef) {
+      return { ok: false, error: "continuity_account_unavailable" };
+    }
+    if (claimedAcct !== actorAccountRef) {
+      return { ok: false, error: "continuity_account_mismatch" };
+    }
+  }
   if (scope?.provider && normalizedProvider && scope.provider !== normalizedProvider) {
     return { ok: false, error: "continuity_account_mismatch" };
   }
@@ -11461,7 +11473,7 @@ async function handleHandoffTurnEnded(msg, sender = null) {
   const senderScope = senderTabId && typeof browserTabScopes !== "undefined"
     ? (browserTabScopes.get(senderTabId) || null)
     : null;
-  const senderAccountRef = String(msg?.account || senderScope?.accountRef || "").trim() || null;
+  const senderAccountRef = String(senderScope?.accountRef || "").trim() || null;
   const transfers = await loadHandoffTransfers();
   const candidates = Object.values(transfers)
     .filter((t) => {
@@ -16128,6 +16140,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               session,
               conversationId: msg?.conversation_id || null,
               sessionRef: requestedSessionRef,
+              claimedAccountRef: msg?.account || msg?.account_ref || null,
             },
             sender,
           )
@@ -16147,8 +16160,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const continuityIds = [...new Set(ownedSession.map((binding) => binding?.continuity_id).filter(Boolean))];
       const primary = ownedSession[0] || null;
       const pageInfo = browserConversationInfoFromSupportedUrl(convKey) || null;
+      const turnTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
       const turnProvider = scopeCheck.actorProvider || primary?.site || pageInfo?.site || null;
-      const turnAccountRef = primary?.browser_account_ref || scopeCheck.actorAccountRef || null;
+      const turnAccountRef = turnTabId !== null
+        ? (scopeCheck.actorAccountRef || null)
+        : (scopeCheck.actorAccountRef || primary?.browser_account_ref || null);
       const turnSessionRef = scopeCheck.actorSessionRef || primary?.browser_session_ref || null;
       const turnSpaceRef = scopeCheck.actorSpaceRef || primary?.browser_space_ref || primary?.project_id || pageInfo?.project_id || null;
       // #834: a dispatch/late-bound conversation keeps its durable chain in the
@@ -16217,6 +16233,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               session,
               conversationId: msg?.conversation_id || null,
               sessionRef,
+              claimedAccountRef: msg?.account || msg?.account_ref || null,
             },
             sender,
           )
@@ -16229,8 +16246,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const continuityIds = [...new Set(ownedSession.map((binding) => binding?.continuity_id).filter(Boolean))];
       const primary = ownedSession[0] || null;
       const pageInfo = browserConversationInfoFromSupportedUrl(convKey) || null;
+      const backfillTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
       const backfillProvider = scopeCheck.actorProvider || primary?.site || pageInfo?.site || null;
-      const backfillAccountRef = primary?.browser_account_ref || scopeCheck.actorAccountRef || null;
+      const backfillAccountRef = backfillTabId !== null
+        ? (scopeCheck.actorAccountRef || null)
+        : (scopeCheck.actorAccountRef || primary?.browser_account_ref || null);
       const backfillSessionRef = scopeCheck.actorSessionRef || primary?.browser_session_ref || null;
       const backfillSpaceRef = scopeCheck.actorSpaceRef || primary?.browser_space_ref || primary?.project_id || pageInfo?.project_id || null;
       // #834: a backfill for a dispatch-bound conversation has no local panel
@@ -16341,7 +16361,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Best-effort durable continuity journal: append the finalized turn so
       // the next conversation can resume from local state without a large
       // model-written HERDR_HANDOFF_V1. Never blocks turn handling on failure.
-      let continuityId = String(msg?.continuity_id || "").trim();
+      const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const explicitMsgContinuityId = String(msg?.continuity_id || "").trim();
+      let continuityId = explicitMsgContinuityId;
       let primaryBinding = null;
       let localContinuityCount = 0;
       let session = [];
@@ -16359,6 +16381,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               session,
               conversationId: msg?.conversation_id || null,
               sessionRef: requestedSessionRef,
+              claimedAccountRef: msg?.account || msg?.account_ref || null,
             },
             sender,
           )
@@ -16379,20 +16402,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           primaryBinding = ownedSession.find((binding) => !continuityId || binding?.continuity_id === continuityId)
             || ownedSession[0]
             || null;
-        } else if (!msg?.continuity_id) {
+        } else if (!explicitMsgContinuityId) {
           // Never guess when one Web conversation is accidentally associated
           // with multiple active continuity chains.
           continuityId = "";
         }
         const turnProvider = scopeCheck.actorProvider
-          || msg?.provider
           || primaryBinding?.site
+          || msg?.provider
           || browserConversationInfoFromSupportedUrl(msg?.convKey || "")?.site
           || null;
-        const turnAccountRef = msg?.account
-          || primaryBinding?.browser_account_ref
-          || scopeCheck.actorAccountRef
-          || null;
+        const turnAccountRef = senderTabId !== null
+          ? (scopeCheck.actorAccountRef || null)
+          : (scopeCheck.actorAccountRef || primaryBinding?.browser_account_ref || null);
         const turnSessionRef = scopeCheck.actorSessionRef
           || primaryBinding?.browser_session_ref
           || null;
@@ -16402,40 +16424,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           || msg?.project_id
           || primaryBinding?.project_id
           || null;
-        // #834: the finalized turn of a dispatch-bound conversation belongs to the
-        // chain the Runtime already owns, even though the extension holds no local
-        // panel binding for it. Only a conversation with no local continuity id at
-        // all and no foreign-only binding block is resolved: a conflicted one
-        // (`localContinuityCount > 1`) keeps the fail-closed behavior above instead
-        // of being journaled into a guess.
-        if (!continuityId && localContinuityCount === 0 && (session.length === 0 || ownedSession.length > 0)) {
-          continuityId = String(await resolveJournalContinuityId(msg?.convKey || "", {
+        const turnRequiresAccount = Boolean(
+          turnProvider && turnProvider !== "z.ai" && turnProvider !== "deepseek",
+        );
+        const explicitUnownedForTab = senderTabId !== null
+          && turnRequiresAccount
+          && !turnAccountRef
+          && Boolean(explicitMsgContinuityId)
+          && !ownedSession.some((binding) => binding?.continuity_id === explicitMsgContinuityId);
+        if (!explicitUnownedForTab) {
+          // #834: the finalized turn of a dispatch-bound conversation belongs to the
+          // chain the Runtime already owns, even though the extension holds no local
+          // panel binding for it. Only a conversation with no local continuity id at
+          // all and no foreign-only binding block is resolved: a conflicted one
+          // (`localContinuityCount > 1`) keeps the fail-closed behavior above instead
+          // of being journaled into a guess.
+          if (!continuityId && localContinuityCount === 0 && (session.length === 0 || ownedSession.length > 0)) {
+            continuityId = String(await resolveJournalContinuityId(msg?.convKey || "", {
+              provider: turnProvider,
+              accountRef: turnAccountRef,
+              sessionRef: turnSessionRef,
+              spaceRef: turnSpaceRef,
+            }) || "").trim();
+          }
+          await journalAppendFinalizedTurn({
+            continuityId: continuityId || null,
+            conv_key: msg?.convKey || null,
+            project_id: msg?.project_id || primaryBinding?.project_id || null,
+            workspace_id: msg?.workspace_id || primaryBinding?.workspace_id || normalizeWorkspaceId(primaryBinding) || null,
             provider: turnProvider,
-            accountRef: turnAccountRef,
-            sessionRef: turnSessionRef,
-            spaceRef: turnSpaceRef,
-          }) || "").trim();
+            account: turnAccountRef,
+            account_ref: turnAccountRef,
+            session_ref: turnSessionRef,
+            space_ref: turnSpaceRef,
+            project: msg?.project || msg?.project_id || primaryBinding?.project_id || primaryBinding?.browser_space_ref || null,
+            title: primaryBinding?.workspace_label || primaryBinding?.workspace_id || null,
+            conversation_id: msg?.conversation_id || null,
+            userText: msg?.userText || null,
+            assistantText: msg?.assistantText || null,
+            startedAt: msg?.startedAt || null,
+            nowRaw: msg?.endedAt || Date.now(),
+          });
         }
-        await journalAppendFinalizedTurn({
-          continuityId: continuityId || null,
-          conv_key: msg?.convKey || null,
-          project_id: msg?.project_id || primaryBinding?.project_id || null,
-          workspace_id: msg?.workspace_id || primaryBinding?.workspace_id || normalizeWorkspaceId(primaryBinding) || null,
-          provider: turnProvider,
-          account: turnAccountRef,
-          account_ref: turnAccountRef,
-          session_ref: turnSessionRef,
-          space_ref: turnSpaceRef,
-          project: msg?.project || msg?.project_id || primaryBinding?.project_id || primaryBinding?.browser_space_ref || null,
-          title: primaryBinding?.workspace_label || primaryBinding?.workspace_id || null,
-          conversation_id: msg?.conversation_id || null,
-          userText: msg?.userText || null,
-          assistantText: msg?.assistantText || null,
-          startedAt: msg?.startedAt || null,
-          nowRaw: msg?.endedAt || Date.now(),
-        });
       }
-      const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
       const turnEndActor = queuedInsertActorAccountRef(senderTabId);
       let queued;
       try {

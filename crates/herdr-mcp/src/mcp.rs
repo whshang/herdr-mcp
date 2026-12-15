@@ -20597,19 +20597,26 @@ mod tests {
                 .unwrap();
 
             let chain_a = "hc:acc7-a";
+            let scope_a = guard
+                .resolve_continuity_scope_for_session(&sess_a.resource_ref)
+                .unwrap()
+                .unwrap();
             guard
-                .append_continuity_turn(ContinuityTurnInput {
-                    continuity_id: chain_a,
-                    conversation_id: conv_id,
-                    workspace_id: Some("w-shared"),
-                    project_id: Some("g-p-11111111111111111111111111111111"),
-                    title: Some("Secret A title"),
-                    message_id: "msg-a-1",
-                    role: "user",
-                    text: "secret account A prompt",
-                    fingerprint: None,
-                    observed_at: 110,
-                })
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: chain_a,
+                        conversation_id: conv_id,
+                        workspace_id: Some("w-shared"),
+                        project_id: Some("g-p-11111111111111111111111111111111"),
+                        title: Some("Secret A title"),
+                        message_id: "msg-a-1",
+                        role: "user",
+                        text: "secret account A prompt",
+                        fingerprint: None,
+                        observed_at: 110,
+                    },
+                    Some(scope_a.as_scope()),
+                )
                 .unwrap();
             guard
                 .bind_work_memory(WorkMemoryBindingInput {
@@ -20994,8 +21001,9 @@ mod tests {
         assert_eq!(mixed_resume_a["checkpoint"], Value::Null);
         assert_eq!(mixed_resume_a["title"], Value::Null);
         let turns_a = mixed_resume_a["turns"].as_array().unwrap();
-        assert_eq!(turns_a.len(), 1);
-        assert_eq!(turns_a[0]["text"], "ChatGPT A owned follow-up");
+        assert_eq!(turns_a.len(), 2);
+        assert_eq!(turns_a[0]["text"], "secret account A prompt");
+        assert_eq!(turns_a[1]["text"], "ChatGPT A owned follow-up");
 
         let mixed_search_foreign = call_ctx(
             &ctx_a,

@@ -3365,6 +3365,8 @@ impl StateStore {
                 return Ok(None);
             }
             has_foreign
+                || (has_own
+                    && continuity_chain_has_unprovable_content(&self.conn, &continuity_id, scope)?)
         } else {
             false
         };
@@ -3550,14 +3552,22 @@ impl StateStore {
                 continuity_chain_has_own_evidence(&self.conn, &candidate.continuity_id, scope)?;
             let has_foreign =
                 continuity_chain_has_foreign_evidence(&self.conn, &candidate.continuity_id, scope)?;
-            if has_foreign {
-                if !has_own
-                    || !continuity_chain_has_provably_owned_turns(
+            if has_foreign && !has_own {
+                continue;
+            }
+            let is_mixed = has_foreign
+                || (has_own
+                    && continuity_chain_has_unprovable_content(
                         &self.conn,
                         &candidate.continuity_id,
                         scope,
-                    )?
-                {
+                    )?);
+            if is_mixed {
+                if !continuity_chain_has_provably_owned_turns(
+                    &self.conn,
+                    &candidate.continuity_id,
+                    scope,
+                )? {
                     continue;
                 }
                 candidate.title = None;
@@ -3688,14 +3698,22 @@ impl StateStore {
                     &candidate.continuity_id,
                     scope,
                 )?;
-                if has_foreign {
-                    if !has_own
-                        || !continuity_chain_has_provably_owned_turns(
+                if has_foreign && !has_own {
+                    continue;
+                }
+                let is_mixed = has_foreign
+                    || (has_own
+                        && continuity_chain_has_unprovable_content(
                             &self.conn,
                             &candidate.continuity_id,
                             scope,
-                        )?
-                    {
+                        )?);
+                if is_mixed {
+                    if !continuity_chain_has_provably_owned_turns(
+                        &self.conn,
+                        &candidate.continuity_id,
+                        scope,
+                    )? {
                         continue;
                     }
                     candidate.title = None;
@@ -3728,13 +3746,13 @@ impl StateStore {
                         &candidate.continuity_id,
                         candidate.title.as_deref(),
                         q,
-                        if has_foreign { Some(scope) } else { None },
+                        if is_mixed { Some(scope) } else { None },
                     )?;
                     if !matched {
                         continue;
                     }
                 }
-                basic.push((candidate, has_foreign));
+                basic.push((candidate, is_mixed));
                 if basic.len() >= bounded {
                     break;
                 }
@@ -10338,6 +10356,58 @@ fn continuity_chain_has_same_provider_foreign_account(
     .map_err(|error| format!("cannot inspect same-provider foreign continuity evidence: {error}"))
 }
 
+fn continuity_chain_has_unprovable_content(
+    conn: &Connection,
+    continuity_id: &str,
+    scope: ContinuityAccountScope<'_>,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM continuity_turns t
+            WHERE t.continuity_id = ?1
+              AND NOT (t.account_ref = ?3 AND (t.provider = ?2 OR t.provider = 'legacy'))
+        ) OR EXISTS(
+            SELECT 1 FROM continuity_evidence e
+            WHERE e.continuity_id = ?1
+              AND NOT (
+                  COALESCE(e.account_ref, '') = ?3
+                  AND (e.provider IS NULL OR e.provider = '' OR e.provider = 'legacy' OR e.provider = ?2)
+              )
+        ) OR EXISTS(
+            SELECT 1 FROM continuity_provider_bindings pb
+            WHERE pb.continuity_id = ?1
+              AND NOT (pb.provider = ?2 AND pb.account_ref = ?3)
+        ) OR EXISTS(
+            SELECT 1 FROM continuity_checkpoints cp
+            WHERE cp.continuity_id = ?1
+              AND (
+                  COALESCE(cp.through_message_id, '') = ''
+                  OR NOT EXISTS(
+                      SELECT 1 FROM continuity_turns ct
+                      WHERE ct.continuity_id = cp.continuity_id
+                        AND ct.message_id = cp.through_message_id
+                        AND ct.account_ref = ?3
+                        AND (ct.provider = ?2 OR ct.provider = 'legacy')
+                  )
+                  OR (
+                      COALESCE(cp.through_evidence_id, '') <> ''
+                      AND NOT EXISTS(
+                          SELECT 1 FROM continuity_evidence ce
+                          WHERE ce.continuity_id = cp.continuity_id
+                            AND ce.evidence_id = cp.through_evidence_id
+                            AND COALESCE(ce.account_ref, '') = ?3
+                            AND (ce.provider IS NULL OR ce.provider = '' OR ce.provider = 'legacy' OR ce.provider = ?2)
+                      )
+                  )
+              )
+        )",
+        params![continuity_id, scope.provider, scope.account_ref],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|flag| flag != 0)
+    .map_err(|error| format!("cannot inspect unprovable continuity content: {error}"))
+}
+
 fn continuity_chain_has_provably_owned_turns(
     conn: &Connection,
     continuity_id: &str,
@@ -14517,6 +14587,239 @@ mod tests {
             .unwrap();
         assert_eq!(wm_resumed.turns.len(), 3);
         let _ = scope_gemini_b;
+    }
+
+    #[test]
+    fn continuity_history_reads_treat_account_plus_legacy_turn_as_mixed_and_omit_unprovable_content()
+     {
+        let mut store = StateStore::open(":memory:").unwrap();
+        let scope_a = ContinuityAccountScope {
+            provider: "chatgpt",
+            account_ref: "bra_acct_a",
+            space_ref: None,
+            session_ref: Some("brs_a"),
+        };
+
+        // 1. Chain with Account A's turn + blank-account legacy turn + checkpoint + title.
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:a-plus-legacy",
+                    conversation_id: "conv-a-legacy",
+                    workspace_id: Some("w-a"),
+                    project_id: None,
+                    title: Some("Mixed Legacy Title"),
+                    message_id: "m-a-1",
+                    role: "user",
+                    text: "account A owned turn",
+                    fingerprint: None,
+                    observed_at: 100,
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_turns (
+                    continuity_id, conversation_id, message_id, role, text, observed_at,
+                    provider, account_ref
+                 ) VALUES ('hc:a-plus-legacy', 'conv-a-legacy', 'm-legacy-1', 'assistant', 'secret legacy blank reply', 110, 'legacy', '')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_checkpoints (
+                    continuity_id, checkpoint_id, through_message_id, summary, created_at
+                 ) VALUES ('hc:a-plus-legacy', 'ckpt-mixed', 'm-legacy-1', 'Unprovable legacy summary', 120)",
+                [],
+            )
+            .unwrap();
+
+        let resumed_mixed = store
+            .continuity_resume_scoped("hc:a-plus-legacy", 32, Some(scope_a))
+            .unwrap()
+            .expect("Account A has provable turn");
+        assert_eq!(resumed_mixed.turns.len(), 1);
+        assert_eq!(resumed_mixed.turns[0].text, "account A owned turn");
+        assert_eq!(
+            resumed_mixed.checkpoint, None,
+            "mixed account+legacy chain must omit unprovable checkpoint"
+        );
+        assert_eq!(
+            resumed_mixed.title, None,
+            "mixed account+legacy chain must omit title"
+        );
+
+        let search_legacy_kw = store
+            .continuity_search_scoped(
+                ContinuitySearchInput {
+                    query: Some("secret legacy blank"),
+                    limit: 5,
+                    ..ContinuitySearchInput::default()
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        assert!(
+            search_legacy_kw.is_empty(),
+            "searching unprovable legacy text in mixed chain must return no hit"
+        );
+
+        let search_own_kw = store
+            .continuity_search_scoped(
+                ContinuitySearchInput {
+                    query: Some("account A owned"),
+                    limit: 5,
+                    ..ContinuitySearchInput::default()
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        assert_eq!(search_own_kw.len(), 1);
+        assert_eq!(search_own_kw[0].title, None);
+        assert_eq!(search_own_kw[0].recent_assistant_excerpt, None);
+
+        let cands = store
+            .continuity_candidates_scoped(10, Some(scope_a))
+            .unwrap();
+        let cand_mixed = cands
+            .iter()
+            .find(|c| c.continuity_id == "hc:a-plus-legacy")
+            .unwrap();
+        assert_eq!(cand_mixed.title, None);
+
+        // 2. Chain with Account A's turn only + unanchored checkpoint (through_message_id IS NULL).
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:a-unanchored-ckpt",
+                    conversation_id: "conv-a-unanchored",
+                    workspace_id: Some("w-a"),
+                    project_id: None,
+                    title: Some("Unanchored Title"),
+                    message_id: "m-a-2",
+                    role: "user",
+                    text: "account A unanchored turn",
+                    fingerprint: None,
+                    observed_at: 200,
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_checkpoints (
+                    continuity_id, checkpoint_id, through_message_id, summary, created_at
+                 ) VALUES ('hc:a-unanchored-ckpt', 'ckpt-null', NULL, 'Unanchored summary', 210)",
+                [],
+            )
+            .unwrap();
+        let resumed_unanchored = store
+            .continuity_resume_scoped("hc:a-unanchored-ckpt", 32, Some(scope_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed_unanchored.turns.len(), 1);
+        assert_eq!(resumed_unanchored.checkpoint, None);
+        assert_eq!(resumed_unanchored.title, None);
+
+        // 3. Pure Account A chain with checkpoint anchored to A's message keeps title & checkpoint.
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:pure-a",
+                    conversation_id: "conv-pure-a",
+                    workspace_id: Some("w-a"),
+                    project_id: None,
+                    title: Some("Pure A Title"),
+                    message_id: "m-pure-a-1",
+                    role: "user",
+                    text: "pure account A turn",
+                    fingerprint: None,
+                    observed_at: 300,
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO continuity_checkpoints (
+                    continuity_id, checkpoint_id, through_message_id, summary, created_at
+                 ) VALUES ('hc:pure-a', 'ckpt-pure', 'm-pure-a-1', 'Pure A summary', 310)",
+                [],
+            )
+            .unwrap();
+        let resumed_pure_a = store
+            .continuity_resume_scoped("hc:pure-a", 32, Some(scope_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed_pure_a.title.as_deref(), Some("Pure A Title"));
+        assert_eq!(resumed_pure_a.checkpoint.as_deref(), Some("Pure A summary"));
+
+        // 4. Blank-account N-1 turn added later downgrades hc:pure-a to mixed for Account A.
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:pure-a",
+                    conversation_id: "conv-pure-a",
+                    workspace_id: Some("w-a"),
+                    project_id: None,
+                    title: None,
+                    message_id: "m-unscoped",
+                    role: "assistant",
+                    text: "unscoped injection",
+                    fingerprint: None,
+                    observed_at: 320,
+                },
+                None,
+            )
+            .unwrap();
+        let downgraded = store
+            .continuity_resume_scoped("hc:pure-a", 32, Some(scope_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(downgraded.turns.len(), 1);
+        assert_eq!(downgraded.turns[0].message_id, "m-pure-a-1");
+        assert_eq!(downgraded.title, None);
+        assert_eq!(downgraded.checkpoint, None);
+        let search_injected = store
+            .continuity_search_scoped(
+                ContinuitySearchInput {
+                    query: Some("unscoped injection"),
+                    limit: 5,
+                    ..ContinuitySearchInput::default()
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        assert!(search_injected.is_empty());
+
+        // 5. Pure legacy chain preserves turns + checkpoint for backward compatibility.
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO continuity_chains (continuity_id, title, status, created_at, updated_at)
+                 VALUES ('hc:pure-legacy', 'Pure Legacy Title', 'active', 400, 410);
+                 INSERT INTO continuity_turns (continuity_id, conversation_id, message_id, role, text, observed_at, provider, account_ref)
+                 VALUES ('hc:pure-legacy', 'conv-pure-legacy', 'm-leg-only', 'user', 'pure legacy turn', 405, 'legacy', '');
+                 INSERT INTO continuity_checkpoints (continuity_id, checkpoint_id, through_message_id, summary, created_at)
+                 VALUES ('hc:pure-legacy', 'ckpt-leg', 'm-leg-only', 'Pure legacy summary', 410);",
+            )
+            .unwrap();
+        let resumed_legacy = store
+            .continuity_resume_scoped("hc:pure-legacy", 32, Some(scope_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed_legacy.turns.len(), 1);
+        assert_eq!(resumed_legacy.title.as_deref(), Some("Pure Legacy Title"));
+        assert_eq!(
+            resumed_legacy.checkpoint.as_deref(),
+            Some("Pure legacy summary")
+        );
     }
 
     #[test]

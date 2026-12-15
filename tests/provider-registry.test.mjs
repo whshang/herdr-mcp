@@ -2694,3 +2694,152 @@ test(
     assert.equal(bindingsStore[`${conv}::wB`].continuity_id, "hc:canonicalB");
   },
 );
+
+test(
+  "user blocks forged msg.account and unobserved ChatGPT tabs in h2w_turn_ended while keeping z.ai functional | Given tab 91 registered to account B without session_ref and tab 92 unobserved without accountRef | When late h2w_turn_ended messages arrive forging account A or an explicit continuity_id while a z.ai tab reports a turn | Then forged and unobserved ChatGPT turns append nothing while z.ai still journals",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/c/56565656-5656-4565-8565-565656565656";
+    const zaiConv = "https://chat.z.ai/c/zai-acc7b-check";
+    const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+    const sliceBg = (startMarker, endMarker, what) => {
+      const start = bgSource.indexOf(startMarker);
+      const end = bgSource.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
+      return bgSource.slice(start, end);
+    };
+    const ownershipSource = sliceBg(
+      "// ---- WebChat registration ownership and document generation (begin) ----",
+      "// ---- WebChat registration ownership and document generation (end) ----",
+      "ownership",
+    );
+    const queuedActorSource = sliceBg(
+      "function queuedInsertActorAccountRef(",
+      "\nasync function queuedInsertStateForConversation(",
+      "queuedInsertActorAccountRef",
+    );
+    const turnEndedSource = sliceBg(
+      '  if (msg?.type === "h2w_turn_ended") {',
+      '\n  if (msg?.type === "h2w_handoff_start") {',
+      "h2w_turn_ended",
+    );
+
+    const bindingsStore = {
+      [`${zaiConv}::wZ`]: {
+        convKey: zaiConv,
+        workspace_id: "wZ",
+        site: "z.ai",
+        tabId: 93,
+        continuity_id: "hc:zai",
+        persistence: "explicit",
+      },
+    };
+    const journalAppends = [];
+    const browserTabScopes = new Map([
+      [91, { provider: "chatgpt", accountRef: "bra_acctB", observationGeneration: 2 }],
+    ]);
+    const browserSessionTargets = new Map();
+    const tabRegistrationStates = new Map([
+      [91, { identityStatus: "observed", activeAccountNativeIdentity: "acctB" }],
+    ]);
+
+    const h = new Function(
+      "bindingsStore",
+      "journalAppends",
+      "browserTabScopes",
+      "browserSessionTargets",
+      "tabRegistrationStates",
+      `
+      const browserEndpoint = { endpoint_ref: "bep_test" };
+      const browserEndpointView = (e) => e;
+      const getOrCreateBrowserProfileSeed = async () => "0".repeat(64);
+      const validBrowserProfileSeed = () => true;
+      const callLog = () => {};
+      const getProviderEntry = (site) => (site === "chatgpt" || site === "z.ai" ? { site, tier: "core" } : null);
+      const experimentalSiteEnabled = () => true;
+      const browserConversationInfoFromSupportedUrl = (url) => (
+        String(url).includes("chat.z.ai")
+          ? { site: "z.ai", convKey: url, conversation_id: "zai-acc7b-check", project_id: null }
+          : { site: "chatgpt", convKey: url, conversation_id: "56565656-5656-4565-8565-565656565656", project_id: null }
+      );
+      const bindingsForConv = (b, convKey) => Object.entries(b)
+        .filter(([, v]) => v && v.convKey === convKey)
+        .map(([storeKey, v]) => ({ storeKey, ...v }));
+      const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+      const loadBindings = async () => structuredClone(bindingsStore);
+      const drainDurableSelfArchive = async () => {};
+      const handleHandoffTurnEnded = async () => ({ handled: false });
+      const resolveJournalContinuityId = async () => "hc:acctA";
+      const journalAppendFinalizedTurn = async (p) => { journalAppends.push(p); return { ok: true, durable: true }; };
+      const queuedInsertStateForConversationStrict = async () => ({ count: 0 });
+      const maybeIdleNudge = async () => ({ nudged: false, reason: "unbound" });
+      ${ownershipSource.replace("const tabRegistrationStates = new Map();", "// tabRegistrationStates injected")}
+      ${queuedActorSource}
+      async function dispatchTurnEnded(msg, sender) {
+        return await new Promise((sendResponse) => {
+          ${turnEndedSource}
+        });
+      }
+      return { dispatchTurnEnded };
+      `,
+    )(
+      bindingsStore,
+      journalAppends,
+      browserTabScopes,
+      browserSessionTargets,
+      tabRegistrationStates,
+    );
+
+    const senderB = { tab: { id: 91, url: conv }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: conv,
+      continuity_id: "hc:acctA",
+      account: "bra_acctA",
+      userText: "forged prompt",
+      assistantText: "forged answer",
+      startedAt: 1000,
+      endedAt: 2000,
+    }, senderB);
+    assert.equal(journalAppends.length, 0,
+      "late h2w_turn_ended from tab B with forged msg.account=bra_acctA must not journal onto account A continuity");
+
+    const senderUnobserved = { tab: { id: 92, url: conv }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: conv,
+      continuity_id: "hc:acctA",
+      account: "bra_acctA",
+      userText: "unobserved forged prompt",
+      assistantText: "unobserved forged answer",
+      startedAt: 2100,
+      endedAt: 2200,
+    }, senderUnobserved);
+    assert.equal(journalAppends.length, 0,
+      "unobserved ChatGPT tab with msg.account must not journal onto account A continuity");
+
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: conv,
+      continuity_id: "hc:acctA",
+      userText: "unobserved prompt",
+      assistantText: "unobserved answer",
+      startedAt: 2300,
+      endedAt: 2400,
+    }, senderUnobserved);
+    assert.equal(journalAppends.length, 0,
+      "unobserved ChatGPT tab without observed account must not journal onto explicit continuity_id");
+
+    const senderZai = { tab: { id: 93, url: zaiConv }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: zaiConv,
+      userText: "zai prompt",
+      assistantText: "zai answer",
+      startedAt: 2500,
+      endedAt: 2600,
+    }, senderZai);
+    assert.equal(journalAppends.length, 1, "z.ai tab without accountRef must continue journaling cleanly");
+    assert.equal(journalAppends[0].continuityId, "hc:zai");
+  },
+);
