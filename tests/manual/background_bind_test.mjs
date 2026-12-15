@@ -5023,6 +5023,19 @@ console.log("\n[#834 dispatch-bound conversations journal into the Runtime-owned
     const runtimeChain = "hc:runtime-owned-834";
     mockContinuityChains.add(runtimeChain);
     mockContinuityByConversation.set(boundConversationId, runtimeChain);
+    installContentScript(646, boundConv, boundConv, "chatgpt", null, null, "acct-834");
+    tabs.get(646).active = true;
+    tabs.get(646).contentRegistered = true;
+    await dispatchMessage({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: boundConv,
+      url: boundConv,
+      accountNativeIdentity: "acct-834",
+      registrationInstanceId: "inst-834-646",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 646, url: boundConv }, frameId: 0, documentId: "doc-834-646", documentLifecycle: "active" });
     ok(!Object.values(storage.herdrWakeBindings || {}).some((b) => b?.convKey === boundConv || b?.binding_key === boundConv),
       "user's dispatch-bound conversation has no local panel binding | Given a conversation bound through agent.task.dispatch | When the extension inspects its bindings | Then no explicit HUD/panel binding exists for it",
       JSON.stringify(Object.keys(storage.herdrWakeBindings || {})));
@@ -5075,6 +5088,19 @@ console.log("\n[#834 dispatch-bound conversations journal into the Runtime-owned
     // #812 stays intact for a conversation that really has no durable chain.
     const unboundConv = "https://chatgpt.com/c/834-truly-unbound";
     const unboundConversationId = "834-truly-unbound";
+    installContentScript(647, unboundConv, unboundConv, "chatgpt", null, null, "acct-834");
+    tabs.get(647).active = true;
+    tabs.get(647).contentRegistered = true;
+    await dispatchMessage({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: unboundConv,
+      url: unboundConv,
+      accountNativeIdentity: "acct-834",
+      registrationInstanceId: "inst-834-647",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 647, url: unboundConv }, frameId: 0, documentId: "doc-834-647", documentLifecycle: "active" });
     const turnRequestsBeforeUnbound = continuityTurnRequests.length;
     let resolveUnbound;
     const unboundP = new Promise((r) => { resolveUnbound = r; });

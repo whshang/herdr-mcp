@@ -16427,12 +16427,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const turnRequiresAccount = Boolean(
           turnProvider && turnProvider !== "z.ai" && turnProvider !== "deepseek",
         );
-        const explicitUnownedForTab = senderTabId !== null
+        const unobservedAccountRequiredTab = senderTabId !== null
           && turnRequiresAccount
-          && !turnAccountRef
-          && Boolean(explicitMsgContinuityId)
-          && !ownedSession.some((binding) => binding?.continuity_id === explicitMsgContinuityId);
-        if (!explicitUnownedForTab) {
+          && !turnAccountRef;
+        if (!unobservedAccountRequiredTab) {
           // #834: the finalized turn of a dispatch-bound conversation belongs to the
           // chain the Runtime already owns, even though the extension holds no local
           // panel binding for it. Only a conversation with no local continuity id at

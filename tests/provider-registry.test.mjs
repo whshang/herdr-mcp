@@ -2843,3 +2843,198 @@ test(
     assert.equal(journalAppends[0].continuityId, "hc:zai");
   },
 );
+
+test(
+  "user blocks unobserved ChatGPT tabs without continuity_id or with accountless local bindings from resolving or writing while keeping observed ChatGPT and DeepSeek working | Given unobserved ChatGPT tabs without continuity_id or with a binding lacking browser_account_ref, an observed ChatGPT dispatch-bound tab, and a DeepSeek tab without accountRef | When h2w_turn_ended runs | Then unobserved ChatGPT tabs issue zero resolve and zero journal calls while observed ChatGPT and DeepSeek resolve and journal cleanly",
+  { timeout: 10_000 },
+  async () => {
+    const convNoBinding = "https://chatgpt.com/c/78787878-7878-4787-8787-787878787878";
+    const convLegacyBinding = "https://chatgpt.com/c/89898989-8989-4898-8898-898989898989";
+    const convObservedDispatch = "https://chatgpt.com/c/90909090-9090-4909-8909-909090909090";
+    const dsConv = "https://chat.deepseek.com/a/chat/s/ds-acc7c-check";
+
+    const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+    const sliceBg = (startMarker, endMarker, what) => {
+      const start = bgSource.indexOf(startMarker);
+      const end = bgSource.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
+      return bgSource.slice(start, end);
+    };
+    const ownershipSource = sliceBg(
+      "// ---- WebChat registration ownership and document generation (begin) ----",
+      "// ---- WebChat registration ownership and document generation (end) ----",
+      "ownership",
+    );
+    const queuedActorSource = sliceBg(
+      "function queuedInsertActorAccountRef(",
+      "\nasync function queuedInsertStateForConversation(",
+      "queuedInsertActorAccountRef",
+    );
+    const turnEndedSource = sliceBg(
+      '  if (msg?.type === "h2w_turn_ended") {',
+      '\n  if (msg?.type === "h2w_handoff_start") {',
+      "h2w_turn_ended",
+    );
+
+    const bindingsStore = {
+      [`${convLegacyBinding}::wLegacy`]: {
+        convKey: convLegacyBinding,
+        workspace_id: "wLegacy",
+        site: "chatgpt",
+        tabId: 102,
+        continuity_id: "hc:legacy-unowned",
+        persistence: "explicit",
+      },
+      [`${dsConv}::wDs`]: {
+        convKey: dsConv,
+        workspace_id: "wDs",
+        site: "deepseek",
+        tabId: 104,
+        continuity_id: "hc:deepseek",
+        persistence: "explicit",
+      },
+    };
+    const resolveCalls = [];
+    const journalAppends = [];
+    const browserTabScopes = new Map([
+      [103, { provider: "chatgpt", accountRef: "bra_acctA", observationGeneration: 3 }],
+    ]);
+    const browserSessionTargets = new Map([
+      [
+        "brs_acctA",
+        {
+          provider: "chatgpt",
+          tabId: 103,
+          convKey: convObservedDispatch,
+          conversationId: "90909090-9090-4909-8909-909090909090",
+          accountRef: "bra_acctA",
+          generation: 3,
+        },
+      ],
+    ]);
+    const tabRegistrationStates = new Map([
+      [103, { identityStatus: "observed", activeAccountNativeIdentity: "acctA" }],
+    ]);
+
+    const h = new Function(
+      "bindingsStore",
+      "resolveCalls",
+      "journalAppends",
+      "browserTabScopes",
+      "browserSessionTargets",
+      "tabRegistrationStates",
+      `
+      const browserEndpoint = { endpoint_ref: "bep_test" };
+      const browserEndpointView = (e) => e;
+      const getOrCreateBrowserProfileSeed = async () => "0".repeat(64);
+      const validBrowserProfileSeed = () => true;
+      const callLog = () => {};
+      const getProviderEntry = (site) => (
+        site === "chatgpt" || site === "deepseek" ? { site, tier: "core" } : null
+      );
+      const experimentalSiteEnabled = () => true;
+      const browserConversationInfoFromSupportedUrl = (url) => {
+        const raw = String(url || "");
+        if (raw.includes("chat.deepseek.com")) {
+          return { site: "deepseek", convKey: raw, conversation_id: "ds-acc7c-check", project_id: null };
+        }
+        return {
+          site: "chatgpt",
+          convKey: raw,
+          conversation_id: raw.split("/c/")[1] || null,
+          project_id: null,
+        };
+      };
+      const bindingsForConv = (b, convKey) => Object.entries(b)
+        .filter(([, v]) => v && v.convKey === convKey)
+        .map(([storeKey, v]) => ({ storeKey, ...v }));
+      const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+      const loadBindings = async () => structuredClone(bindingsStore);
+      const drainDurableSelfArchive = async () => {};
+      const handleHandoffTurnEnded = async () => ({ handled: false });
+      const resolveJournalContinuityId = async (convKey, scope) => {
+        resolveCalls.push({ convKey, scope });
+        return scope?.accountRef ? "hc:dispatch-acctA" : "hc:acctA-leaked";
+      };
+      const journalAppendFinalizedTurn = async (p) => { journalAppends.push(p); return { ok: true, durable: true }; };
+      const queuedInsertStateForConversationStrict = async () => ({ count: 0 });
+      const maybeIdleNudge = async () => ({ nudged: false, reason: "unbound" });
+      ${ownershipSource.replace("const tabRegistrationStates = new Map();", "// tabRegistrationStates injected")}
+      ${queuedActorSource}
+      async function dispatchTurnEnded(msg, sender) {
+        return await new Promise((sendResponse) => {
+          ${turnEndedSource}
+        });
+      }
+      return { dispatchTurnEnded };
+      `,
+    )(
+      bindingsStore,
+      resolveCalls,
+      journalAppends,
+      browserTabScopes,
+      browserSessionTargets,
+      tabRegistrationStates,
+    );
+
+    // 1. Unobserved ChatGPT tab without continuity_id or local binding must neither resolve nor append.
+    const senderNoBinding = { tab: { id: 101, url: convNoBinding }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: convNoBinding,
+      userText: "unobserved no cid prompt",
+      assistantText: "unobserved no cid answer",
+      startedAt: 1000,
+      endedAt: 1100,
+    }, senderNoBinding);
+    assert.equal(resolveCalls.length, 0,
+      "unobserved ChatGPT tab without continuity_id must not call resolveJournalContinuityId");
+    assert.equal(journalAppends.length, 0,
+      "unobserved ChatGPT tab without continuity_id must not call journalAppendFinalizedTurn");
+
+    // 2. Unobserved ChatGPT tab with local binding lacking browser_account_ref must neither resolve nor append.
+    const senderLegacyBinding = { tab: { id: 102, url: convLegacyBinding }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: convLegacyBinding,
+      userText: "unobserved legacy-binding prompt",
+      assistantText: "unobserved legacy-binding answer",
+      startedAt: 1200,
+      endedAt: 1300,
+    }, senderLegacyBinding);
+    assert.equal(resolveCalls.length, 0,
+      "unobserved ChatGPT tab with accountless binding must not resolve");
+    assert.equal(journalAppends.length, 0,
+      "unobserved ChatGPT tab with accountless binding must not append");
+
+    // 3. Observed ChatGPT tab without local binding keeps the dispatch-bound resolve + journal path.
+    const senderObserved = { tab: { id: 103, url: convObservedDispatch }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: convObservedDispatch,
+      userText: "observed dispatch prompt",
+      assistantText: "observed dispatch answer",
+      startedAt: 1400,
+      endedAt: 1500,
+    }, senderObserved);
+    assert.equal(resolveCalls.length, 1);
+    assert.equal(resolveCalls[0].scope?.accountRef, "bra_acctA");
+    assert.equal(resolveCalls[0].scope?.sessionRef, "brs_acctA");
+    assert.equal(journalAppends.length, 1);
+    assert.equal(journalAppends[0].continuityId, "hc:dispatch-acctA");
+    assert.equal(journalAppends[0].account_ref, "bra_acctA");
+
+    // 4. DeepSeek tab without accountRef keeps working normally.
+    const senderDeepSeek = { tab: { id: 104, url: dsConv }, frameId: 0, documentLifecycle: "active" };
+    await h.dispatchTurnEnded({
+      type: "h2w_turn_ended",
+      convKey: dsConv,
+      userText: "deepseek prompt",
+      assistantText: "deepseek answer",
+      startedAt: 1600,
+      endedAt: 1700,
+    }, senderDeepSeek);
+    assert.equal(journalAppends.length, 2);
+    assert.equal(journalAppends[1].continuityId, "hc:deepseek");
+  },
+);
