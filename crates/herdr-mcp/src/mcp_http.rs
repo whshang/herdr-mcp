@@ -301,6 +301,10 @@ struct AppState {
     tailnet_status: Arc<RwLock<tailnet::TailnetRuntimeStatus>>,
     /// P1-1 single-host candidate live status (`None` for standalone `candidate`).
     host_status: Option<Arc<RwLock<crate::host::HostRuntimeStatus>>>,
+    /// Monotonic count of `/mcp` JSON-RPC requests that produced a `result`.
+    mcp_success_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    dispatch_hang_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
 
 /// #768 Phase 2 slice 2b: the TUI-dependent background workers a candidate
@@ -413,6 +417,7 @@ pub(crate) struct PreparedCandidateServer {
     pub(crate) config: crate::config::Config,
     pub(crate) runtime_token: String,
     pub(crate) runtime_backend: crate::runtime_adapter::RuntimeBackendSelection,
+    pub(crate) mcp_success_count: Arc<AtomicU64>,
     #[cfg(target_os = "macos")]
     pub(crate) state_store: Arc<Mutex<StateStore>>,
     #[cfg(target_os = "macos")]
@@ -591,6 +596,7 @@ async fn prepare_candidate_server_with_store(
         )
     };
     let tailnet_status = Arc::new(RwLock::new(initial_tailnet_status));
+    let mcp_success_count = Arc::new(AtomicU64::new(0));
     let state = AppState {
         client,
         cache,
@@ -612,6 +618,9 @@ async fn prepare_candidate_server_with_store(
         admitted_config,
         tailnet_status: tailnet_status.clone(),
         host_status,
+        mcp_success_count: mcp_success_count.clone(),
+        #[cfg(test)]
+        dispatch_hang_gate: None,
     };
     let (tailnet_admission, tailnet_supervisor) = if tailnet_config.enabled
         && crate::tailnet_localapi::is_whois_platform_supported()
@@ -680,6 +689,7 @@ async fn prepare_candidate_server_with_store(
         config: loaded_config,
         runtime_token: token,
         runtime_backend,
+        mcp_success_count,
         #[cfg(target_os = "macos")]
         state_store: state.state_store,
         #[cfg(target_os = "macos")]
@@ -4619,6 +4629,29 @@ async fn delete_mcp(
     }
 }
 
+fn handle_mcp_and_record_progress(
+    state: &AppState,
+    request: &Value,
+    context: &RuntimeContext<'_>,
+) -> Option<Value> {
+    #[cfg(test)]
+    if let Some(gate) = &state.dispatch_hang_gate {
+        let (lock, cvar) = gate.as_ref();
+        let mut hung = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while *hung {
+            hung = cvar.wait(hung).unwrap_or_else(|error| error.into_inner());
+        }
+    }
+    let response = mcp::handle(request, context);
+    if response
+        .as_ref()
+        .is_some_and(|payload| payload.get("result").is_some())
+    {
+        state.mcp_success_count.fetch_add(1, Ordering::Release);
+    }
+    response
+}
+
 async fn post_mcp(
     State(state): State<AppState>,
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
@@ -4876,7 +4909,7 @@ async fn post_mcp(
             trusted_local_ipc: blocking_state.trusted_extension_ipc,
             caller_transport_is_relay,
         };
-        let response = mcp::handle(&blocking_request, &context);
+        let response = handle_mcp_and_record_progress(&blocking_state, &blocking_request, &context);
         (response, dispatch_started_ms)
     })
     .await
@@ -5886,6 +5919,9 @@ impl IsolatedTailnetRuntimeForSyncTest {
             admitted_config: crate::test_env::pinned_tui_admission(root),
             tailnet_status: tailnet_status.clone(),
             host_status: None,
+            mcp_success_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            dispatch_hang_gate: None,
         };
 
         let tailnet_private_state = TailnetPrivateState {
@@ -6007,6 +6043,46 @@ pub(crate) fn test_browser_actuation_broker(
     let broker = BrowserActuationBroker::with_durations(timeout, timeout);
     broker.note_extension_poll(Some(endpoint_ref));
     Arc::new(broker)
+}
+
+#[cfg(test)]
+pub(crate) fn test_watchdog_router(
+    root: &std::path::Path,
+    listen_port: u16,
+    token: &str,
+    hang_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+) -> (Router, Arc<AtomicU64>) {
+    runtime_started_at_ms();
+    let mcp_success_count = Arc::new(AtomicU64::new(0));
+    let state = AppState {
+        client: HerdrClient::new(root.join("missing-herdr.sock")),
+        cache: Arc::new(EventCache::detached()),
+        exec: ExecRegistry::new(root.join("exec")).unwrap(),
+        prompt: PromptRegistry::with_store(Arc::new(Mutex::new(
+            StateStore::open_in_dir(root, "state-watchdog-prompt").unwrap(),
+        ))),
+        skill: SkillService::new(),
+        state_store: Arc::new(Mutex::new(
+            StateStore::open_in_dir(root, "state-watchdog").unwrap(),
+        )),
+        sessions: SessionRegistry::default(),
+        activity: McpActivityRegistry::default(),
+        bearer_token: Arc::<[u8]>::from(token.as_bytes().to_vec()),
+        trusted_extension_ipc: false,
+        listen_port,
+        runtime_generation: Some("rust-watchdog-test".to_owned()),
+        local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+        browser_actuation: BrowserActuationBroker::default(),
+        browser_mutation_gate: Arc::new(RwLock::new(())),
+        browser_mutation_admission: Arc::new(BrowserMutationAdmission::default()),
+        runtime_backend: crate::test_env::tui_backend_selection(),
+        admitted_config: crate::test_env::pinned_tui_admission(root),
+        tailnet_status: Arc::new(RwLock::new(tailnet::TailnetRuntimeStatus::disabled())),
+        host_status: None,
+        mcp_success_count: mcp_success_count.clone(),
+        dispatch_hang_gate: hang_gate,
+    };
+    (candidate_router(state), mcp_success_count)
 }
 
 #[cfg(test)]
@@ -6358,6 +6434,8 @@ mod tests {
             admitted_config: crate::test_env::pinned_tui_admission(root),
             tailnet_status: Arc::new(RwLock::new(tailnet::TailnetRuntimeStatus::disabled())),
             host_status: None,
+            mcp_success_count: Arc::new(AtomicU64::new(0)),
+            dispatch_hang_gate: None,
         }
     }
 

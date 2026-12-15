@@ -37,10 +37,13 @@ use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::Path;
+use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 /// Bounded worker thread pool for the single-host candidate Tokio runtime
@@ -65,6 +68,12 @@ pub(crate) const DEFAULT_TASK_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// crash-loop restart budget or triggers a host-level fatal condition so the
 /// external service manager (launchd/systemd) applies process-level backoff.
 pub(crate) const HOST_EXIT_CRASH_LOOP: u8 = 75;
+
+const MCP_WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
+const MCP_WATCHDOG_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_WATCHDOG_FAILURE_THRESHOLD: u32 = 3;
+const MCP_WATCHDOG_MARKER_FILE: &str = "mcp-watchdog-exit.json";
+const MAX_WATCHDOG_RESPONSE_BYTES: usize = 64 * 1024;
 
 const LINK_SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 const SUPERVISOR_SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
@@ -858,6 +867,7 @@ where
     let paths = prepared.paths.clone();
     let config = prepared.config.clone();
     let runtime_token = prepared.runtime_token.clone();
+    let mcp_success_count = prepared.mcp_success_count.clone();
     let allow_spawn_herdr =
         should_allow_supervisor_spawn_herdr(&paths, prepared.runtime_backend.backend);
 
@@ -988,6 +998,25 @@ where
         std::process::id()
     );
 
+    let _ = initial_tcc_probe.await;
+    let watchdog_exit_armed = watchdog_exit_armed_for_service_impl(
+        std::env::var("HERDR_MCP_SERVICE_IMPL").ok().as_deref(),
+        std::env::consts::OS,
+    );
+    let watchdog = spawn_mcp_watchdog(McpWatchdogConfig {
+        bound_address,
+        bearer_token: runtime_token,
+        marker_path: paths
+            .effective_candidate_state_dir()
+            .join(MCP_WATCHDOG_MARKER_FILE),
+        interval: MCP_WATCHDOG_INTERVAL,
+        probe_timeout: MCP_WATCHDOG_PROBE_TIMEOUT,
+        failure_threshold: MCP_WATCHDOG_FAILURE_THRESHOLD,
+        mcp_success_count,
+        exit_on_trigger: watchdog_exit_armed,
+    });
+    let watchdog_stop = watchdog.stop_signal();
+
     let combined_shutdown = async move {
         let mut shutdown_rx = shutdown_rx;
         let wait_shutdown = async {
@@ -1001,10 +1030,11 @@ where
             _ = wait_shutdown => {}
             _ = wait_for_escalation(&mut escalation_rx) => {}
         }
+        signal_watchdog_stop(&watchdog_stop);
     };
 
-    let _ = initial_tcc_probe.await;
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
+    watchdog.stop_and_join();
     let _ = shutdown_tx.send(true);
     shutdown_task.abort();
 
@@ -1988,6 +2018,405 @@ fn update_status(
     if let Ok(mut guard) = status.write() {
         mutate(&mut guard);
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct McpWatchdogDiagnostic {
+    kind: String,
+    exit_code: u8,
+    exit_armed: bool,
+    pid: u32,
+    bound_address: String,
+    consecutive_failures: u32,
+    interval_ms: u64,
+    probe_timeout_ms: u64,
+    last_error: String,
+    mcp_success_count_at_window_start: u64,
+    mcp_success_count_at_exit: u64,
+    triggered_at_ms: u64,
+}
+
+struct McpWatchdogConfig {
+    bound_address: SocketAddr,
+    bearer_token: String,
+    marker_path: PathBuf,
+    interval: Duration,
+    probe_timeout: Duration,
+    failure_threshold: u32,
+    mcp_success_count: Arc<AtomicU64>,
+    exit_on_trigger: bool,
+}
+
+/// Only self-terminate with exit(75) when an external supervisor (`launchd` on
+/// macOS, `systemd --user` on Linux) is proven by `HERDR_MCP_SERVICE_IMPL` to
+/// restart the process automatically. Unsupervised deployments (Windows,
+/// Linux `rust-process-user`, foreground `host run`) emit diagnostics without
+/// killing the host.
+fn watchdog_exit_armed_for_service_impl(service_impl: Option<&str>, target_os: &str) -> bool {
+    (target_os == "macos" && service_impl == Some("rust-v1"))
+        || (target_os == "linux" && service_impl == Some("rust-systemd-user"))
+}
+
+struct McpWatchdogHandle {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl McpWatchdogHandle {
+    fn stop_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.stop)
+    }
+
+    fn stop_and_join(mut self) {
+        signal_watchdog_stop(&self.stop);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for McpWatchdogHandle {
+    fn drop(&mut self) {
+        signal_watchdog_stop(&self.stop);
+    }
+}
+
+fn signal_watchdog_stop(stop: &(Mutex<bool>, Condvar)) {
+    let (lock, cvar) = stop;
+    let mut stopped = lock.lock().unwrap_or_else(|error| error.into_inner());
+    *stopped = true;
+    cvar.notify_all();
+}
+
+fn is_watchdog_stopped(stop: &(Mutex<bool>, Condvar)) -> bool {
+    let (lock, _) = stop;
+    *lock.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn wait_watchdog_interval_or_stop(stop: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let (lock, cvar) = stop;
+    let guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, duration, |stopped| !*stopped)
+        .unwrap_or_else(|error| error.into_inner());
+    !*guard
+}
+
+fn spawn_mcp_watchdog(config: McpWatchdogConfig) -> McpWatchdogHandle {
+    spawn_mcp_watchdog_with_handler(config, |diagnostic| {
+        if diagnostic.exit_armed {
+            std::process::exit(i32::from(HOST_EXIT_CRASH_LOOP));
+        }
+    })
+}
+
+fn spawn_mcp_watchdog_with_handler<F>(config: McpWatchdogConfig, on_trigger: F) -> McpWatchdogHandle
+where
+    F: FnMut(McpWatchdogDiagnostic) + Send + 'static,
+{
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_for_thread = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("herdr-mcp-watchdog".to_owned())
+        .spawn(move || run_mcp_watchdog_loop(config, stop_for_thread, on_trigger));
+    match thread {
+        Ok(handle) => McpWatchdogHandle {
+            stop,
+            thread: Some(handle),
+        },
+        Err(error) => {
+            eprintln!("[herdr-host-watchdog] warn failed to spawn watchdog OS thread: {error}");
+            McpWatchdogHandle { stop, thread: None }
+        }
+    }
+}
+
+fn run_mcp_watchdog_loop<F>(
+    config: McpWatchdogConfig,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    mut on_trigger: F,
+) where
+    F: FnMut(McpWatchdogDiagnostic),
+{
+    if !wait_watchdog_interval_or_stop(&stop, config.interval) {
+        return;
+    }
+
+    let mut seq = 0_u64;
+    let mut failure_streak = 0_u32;
+    let mut window_start_successes = 0_u64;
+    let mut unsupervised_alerted = false;
+
+    loop {
+        if is_watchdog_stopped(&stop) {
+            return;
+        }
+        seq = seq.saturating_add(1);
+        let pre_probe_successes = config.mcp_success_count.load(Ordering::Acquire);
+        match probe_local_mcp_ping(
+            config.bound_address,
+            &config.bearer_token,
+            config.probe_timeout,
+            seq,
+        ) {
+            Ok(()) => {
+                failure_streak = 0;
+                unsupervised_alerted = false;
+            }
+            Err(error) => {
+                if is_watchdog_stopped(&stop) {
+                    return;
+                }
+                let post_probe_successes = config.mcp_success_count.load(Ordering::Acquire);
+                if failure_streak == 0 {
+                    window_start_successes = pre_probe_successes;
+                }
+                if post_probe_successes > window_start_successes {
+                    failure_streak = 0;
+                    unsupervised_alerted = false;
+                } else {
+                    failure_streak = failure_streak.saturating_add(1);
+                    if failure_streak >= config.failure_threshold {
+                        let current_successes = config.mcp_success_count.load(Ordering::Acquire);
+                        if is_watchdog_stopped(&stop) || current_successes > window_start_successes
+                        {
+                            failure_streak = 0;
+                            unsupervised_alerted = false;
+                        } else if config.exit_on_trigger || !unsupervised_alerted {
+                            let triggered_at_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+                                .unwrap_or(0);
+                            let diagnostic = McpWatchdogDiagnostic {
+                                kind: "herdr_mcp_watchdog_exit".to_owned(),
+                                exit_code: if config.exit_on_trigger {
+                                    HOST_EXIT_CRASH_LOOP
+                                } else {
+                                    0
+                                },
+                                exit_armed: config.exit_on_trigger,
+                                pid: std::process::id(),
+                                bound_address: config.bound_address.to_string(),
+                                consecutive_failures: failure_streak,
+                                interval_ms: config.interval.as_millis().min(u64::MAX as u128)
+                                    as u64,
+                                probe_timeout_ms: config
+                                    .probe_timeout
+                                    .as_millis()
+                                    .min(u64::MAX as u128)
+                                    as u64,
+                                last_error: error,
+                                mcp_success_count_at_window_start: window_start_successes,
+                                mcp_success_count_at_exit: current_successes,
+                                triggered_at_ms,
+                            };
+                            write_watchdog_diagnostic_marker(&config.marker_path, &diagnostic);
+                            if config.exit_on_trigger {
+                                eprintln!(
+                                    "[herdr-host-watchdog] error /mcp unresponsive for {} consecutive probes (last_error={}); exiting with code {} for service manager restart",
+                                    diagnostic.consecutive_failures,
+                                    diagnostic.last_error,
+                                    HOST_EXIT_CRASH_LOOP
+                                );
+                                on_trigger(diagnostic);
+                                return;
+                            }
+                            unsupervised_alerted = true;
+                            eprintln!(
+                                "[herdr-host-watchdog] error /mcp unresponsive for {} consecutive probes (last_error={}); host is unsupervised so keeping process alive and writing diagnostic marker {}",
+                                diagnostic.consecutive_failures,
+                                diagnostic.last_error,
+                                config.marker_path.display()
+                            );
+                            on_trigger(diagnostic);
+                        }
+                    }
+                }
+            }
+        }
+        if !wait_watchdog_interval_or_stop(&stop, config.interval) {
+            return;
+        }
+    }
+}
+
+fn write_watchdog_diagnostic_marker(marker_path: &Path, diagnostic: &McpWatchdogDiagnostic) {
+    if let Some(parent) = marker_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(diagnostic) else {
+        return;
+    };
+    let tmp_path = marker_path.with_extension("json.tmp");
+    if std::fs::write(&tmp_path, &bytes).is_ok() {
+        if std::fs::rename(&tmp_path, marker_path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    let _ = std::fs::write(marker_path, &bytes);
+}
+
+fn remaining_probe_budget(deadline: Instant) -> Result<Duration, String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("probe_timeout".to_owned());
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn parse_content_length(headers_raw: &str) -> Option<usize> {
+    for line in headers_raw.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            return value.trim().parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn is_chunked_encoding(headers_raw: &str) -> bool {
+    headers_raw.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0_usize;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("incomplete_chunk_header".to_owned());
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .map_err(|_| "non_utf8_chunk_size".to_owned())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len =
+            usize::from_str_radix(size_hex, 16).map_err(|_| "invalid_chunk_size".to_owned())?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            return Err("truncated_chunk_payload".to_owned());
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+}
+
+fn probe_local_mcp_ping(
+    addr: SocketAddr,
+    bearer_token: &str,
+    timeout: Duration,
+    seq: u64,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|error| format!("connect_failed: {error}"))?;
+    let expected_id = format!("watchdog-{seq}");
+    let body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": expected_id,
+        "method": "ping",
+        "params": {}
+    }))
+    .map_err(|error| format!("serialize_failed: {error}"))?;
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+
+    stream
+        .set_write_timeout(Some(remaining_probe_budget(deadline)?))
+        .map_err(|error| format!("set_write_timeout_failed: {error}"))?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("write_failed: {error}"))?;
+    stream
+        .flush()
+        .map_err(|error| format!("flush_failed: {error}"))?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0_u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+    loop {
+        let budget = remaining_probe_budget(deadline)?;
+        stream
+            .set_read_timeout(Some(budget))
+            .map_err(|error| format!("set_read_timeout_failed: {error}"))?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                if raw.len() + read > MAX_WATCHDOG_RESPONSE_BYTES {
+                    return Err("response_too_large".to_owned());
+                }
+                raw.extend_from_slice(&buf[..read]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers_raw = std::str::from_utf8(&raw[..pos])
+                        .map_err(|_| "non_utf8_headers".to_owned())?;
+                    if let Some(len) = parse_content_length(headers_raw) {
+                        expected_total = Some(end.saturating_add(len));
+                    }
+                }
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("probe_timeout".to_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("read_failed: {error}")),
+        }
+    }
+
+    let Some(body_start) = header_end else {
+        return Err("missing_http_headers".to_owned());
+    };
+    let headers_raw =
+        std::str::from_utf8(&raw[..body_start - 4]).map_err(|_| "non_utf8_headers".to_owned())?;
+    let status_line = headers_raw.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed_status_line: {status_line}"))?;
+    if status_code != 200 {
+        return Err(format!("http_{status_code}"));
+    }
+
+    let body_slice = &raw[body_start..];
+    let decoded_body = if is_chunked_encoding(headers_raw) {
+        decode_chunked_body(body_slice)?
+    } else {
+        body_slice.to_vec()
+    };
+    let payload: Value =
+        serde_json::from_slice(&decoded_body).map_err(|error| format!("invalid_json: {error}"))?;
+    if payload.get("id").and_then(Value::as_str) != Some(expected_id.as_str()) {
+        return Err("rpc_id_mismatch".to_owned());
+    }
+    if payload.get("error").is_some() || payload.get("result").is_none() {
+        return Err("rpc_error_or_missing_result".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3714,6 +4143,385 @@ pub(crate) mod tests {
         drop(opened);
         drop(lease);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_watchdog_triggers_exit_75_and_marker_when_dispatcher_hangs() {
+        let root = unique_temp_dir("herdr-mcp-watchdog-hang");
+        fs::create_dir_all(&root).unwrap();
+        let token = "watchdog-test-token";
+        let hang_gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let marker_path = root.join(MCP_WATCHDOG_MARKER_FILE);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (bound_addr, success_count, server_stop_tx, server_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (router, success_count) =
+                mcp_http::test_watchdog_router(&root, addr.port(), token, Some(hang_gate.clone()));
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            });
+            (addr, success_count, stop_tx, handle)
+        });
+
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+        let handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: bound_addr,
+                bearer_token: token.to_owned(),
+                marker_path: marker_path.clone(),
+                interval: Duration::from_millis(25),
+                probe_timeout: Duration::from_millis(80),
+                failure_threshold: 3,
+                mcp_success_count: success_count,
+                exit_on_trigger: true,
+            },
+            move |diagnostic| {
+                let _ = trigger_tx.send(diagnostic);
+            },
+        );
+
+        let diagnostic = trigger_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watchdog must trigger when dispatcher hangs for 3 probes");
+        assert_eq!(diagnostic.exit_code, HOST_EXIT_CRASH_LOOP);
+        assert!(diagnostic.exit_armed);
+        assert_eq!(diagnostic.consecutive_failures, 3);
+        assert_eq!(diagnostic.mcp_success_count_at_window_start, 0);
+        assert_eq!(diagnostic.mcp_success_count_at_exit, 0);
+        assert!(!diagnostic.last_error.is_empty());
+
+        let marker_raw = fs::read_to_string(&marker_path).expect("marker file must be written");
+        assert!(
+            !marker_raw.contains(token),
+            "marker must never contain bearer token"
+        );
+        let marker_json: McpWatchdogDiagnostic = serde_json::from_str(&marker_raw).unwrap();
+        assert_eq!(marker_json.exit_code, HOST_EXIT_CRASH_LOOP);
+        assert_eq!(marker_json.consecutive_failures, 3);
+
+        handle.stop_and_join();
+        {
+            let (lock, cvar) = &*hang_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        let _ = server_stop_tx.send(true);
+        let _ = rt.block_on(server_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_watchdog_guards_against_false_restarts_when_healthy_or_progressing_or_stopping() {
+        let root = unique_temp_dir("herdr-mcp-watchdog-guards");
+        fs::create_dir_all(&root).unwrap();
+        let token = "watchdog-guard-token";
+        let hang_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (bound_addr, success_count, server_stop_tx, server_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (router, success_count) =
+                mcp_http::test_watchdog_router(&root, addr.port(), token, Some(hang_gate.clone()));
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            });
+            (addr, success_count, stop_tx, handle)
+        });
+
+        // 1) Healthy server: multiple probe intervals pass with zero triggers and no marker.
+        let healthy_marker = root.join("healthy-marker.json");
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+        let healthy_handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: bound_addr,
+                bearer_token: token.to_owned(),
+                marker_path: healthy_marker.clone(),
+                interval: Duration::from_millis(20),
+                probe_timeout: Duration::from_millis(500),
+                failure_threshold: 3,
+                mcp_success_count: success_count.clone(),
+                exit_on_trigger: true,
+            },
+            move |diagnostic| {
+                let _ = trigger_tx.send(diagnostic);
+            },
+        );
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(
+            success_count.load(Ordering::Acquire) >= 2,
+            "healthy watchdog probes must traverse /mcp and succeed"
+        );
+        assert!(trigger_rx.try_recv().is_err());
+        assert!(!healthy_marker.exists());
+        healthy_handle.stop_and_join();
+
+        // 2) Progress guard: probes fail against an unroutable port, but another /mcp success
+        //    advances mcp_success_count within the window, preventing a false restart.
+        let unused_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let progress_marker = root.join("progress-marker.json");
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel();
+        let progress_handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: unused_addr,
+                bearer_token: token.to_owned(),
+                marker_path: progress_marker.clone(),
+                interval: Duration::from_millis(20),
+                probe_timeout: Duration::from_millis(40),
+                failure_threshold: 3,
+                mcp_success_count: success_count.clone(),
+                exit_on_trigger: true,
+            },
+            move |diagnostic| {
+                let _ = prog_tx.send(diagnostic);
+            },
+        );
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(25));
+            success_count.fetch_add(1, Ordering::Release);
+        }
+        assert!(
+            prog_rx.try_recv().is_err(),
+            "progress in window must suppress restart"
+        );
+        assert!(!progress_marker.exists());
+        progress_handle.stop_and_join();
+
+        // 3) Clean shutdown guard: stopping before threshold never triggers exit 75.
+        let shutdown_marker = root.join("shutdown-marker.json");
+        let (stop_trigger_tx, stop_trigger_rx) = std::sync::mpsc::channel();
+        let stop_handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: unused_addr,
+                bearer_token: token.to_owned(),
+                marker_path: shutdown_marker.clone(),
+                interval: Duration::from_millis(30),
+                probe_timeout: Duration::from_millis(40),
+                failure_threshold: 3,
+                mcp_success_count: Arc::new(AtomicU64::new(0)),
+                exit_on_trigger: true,
+            },
+            move |diagnostic| {
+                let _ = stop_trigger_tx.send(diagnostic);
+            },
+        );
+        std::thread::sleep(Duration::from_millis(45));
+        stop_handle.stop_and_join();
+        assert!(stop_trigger_rx.try_recv().is_err());
+        assert!(!shutdown_marker.exists());
+
+        // 4) Transient failures reset streak: 2 failures -> recovery -> 2 failures never triggers.
+        let transient_marker = root.join("transient-marker.json");
+        let (tr_tx, tr_rx) = std::sync::mpsc::channel();
+        {
+            let (lock, _) = &*hang_gate;
+            *lock.lock().unwrap() = true;
+        }
+        let transient_handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: bound_addr,
+                bearer_token: token.to_owned(),
+                marker_path: transient_marker.clone(),
+                interval: Duration::from_millis(30),
+                probe_timeout: Duration::from_millis(40),
+                failure_threshold: 3,
+                mcp_success_count: success_count.clone(),
+                exit_on_trigger: true,
+            },
+            move |diagnostic| {
+                let _ = tr_tx.send(diagnostic);
+            },
+        );
+        // Let ~2 failures occur while hung (< 3 * 70ms), then unhang so a probe succeeds,
+        // then re-hang briefly without hitting 3 consecutive failures.
+        std::thread::sleep(Duration::from_millis(120));
+        {
+            let (lock, cvar) = &*hang_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        {
+            let (lock, _) = &*hang_gate;
+            *lock.lock().unwrap() = true;
+        }
+        std::thread::sleep(Duration::from_millis(90));
+        transient_handle.stop_and_join();
+        {
+            let (lock, cvar) = &*hang_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        assert!(
+            tr_rx.try_recv().is_err(),
+            "transient failure recovery must reset streak"
+        );
+        assert!(!transient_marker.exists());
+
+        let _ = server_stop_tx.send(true);
+        let _ = rt.block_on(server_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_watchdog_exit_armed_only_for_supervised_service_impls() {
+        assert!(watchdog_exit_armed_for_service_impl(
+            Some("rust-v1"),
+            "macos"
+        ));
+        assert!(watchdog_exit_armed_for_service_impl(
+            Some("rust-systemd-user"),
+            "linux"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-process-user"),
+            "linux"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-windows-process-user"),
+            "windows"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(None, "macos"));
+        assert!(!watchdog_exit_armed_for_service_impl(None, "linux"));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-v1"),
+            "linux"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-systemd-user"),
+            "macos"
+        ));
+    }
+
+    #[test]
+    fn mcp_watchdog_unsupervised_writes_marker_and_stays_alive_when_dispatcher_hangs() {
+        let root = unique_temp_dir("herdr-mcp-watchdog-unsupervised");
+        fs::create_dir_all(&root).unwrap();
+        let token = "watchdog-unsupervised-token";
+        let hang_gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let marker_path = root.join(MCP_WATCHDOG_MARKER_FILE);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (bound_addr, success_count, server_stop_tx, server_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (router, success_count) =
+                mcp_http::test_watchdog_router(&root, addr.port(), token, Some(hang_gate.clone()));
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            });
+            (addr, success_count, stop_tx, handle)
+        });
+
+        let (alert_tx, alert_rx) = std::sync::mpsc::channel();
+        let handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: bound_addr,
+                bearer_token: token.to_owned(),
+                marker_path: marker_path.clone(),
+                interval: Duration::from_millis(20),
+                probe_timeout: Duration::from_millis(50),
+                failure_threshold: 3,
+                mcp_success_count: success_count.clone(),
+                exit_on_trigger: false,
+            },
+            move |diagnostic| {
+                let _ = alert_tx.send(diagnostic);
+            },
+        );
+
+        let diagnostic = alert_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unsupervised watchdog must still emit diagnostic on 3 failures");
+        assert!(!diagnostic.exit_armed);
+        assert_eq!(diagnostic.exit_code, 0);
+        assert_eq!(diagnostic.consecutive_failures, 3);
+
+        let marker_raw = fs::read_to_string(&marker_path).expect("marker file must be written");
+        let marker_json: McpWatchdogDiagnostic = serde_json::from_str(&marker_raw).unwrap();
+        assert!(!marker_json.exit_armed);
+        assert_eq!(marker_json.exit_code, 0);
+
+        // Watchdog stays alive across extra hung probes without duplicate alerts, then recovers on unhang.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            alert_rx.try_recv().is_err(),
+            "unsupervised watchdog must alert once per hung episode"
+        );
+        {
+            let (lock, cvar) = &*hang_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            success_count.load(Ordering::Acquire) >= 1,
+            "unsupervised watchdog stays running and probes again once recovered"
+        );
+
+        handle.stop_and_join();
+        let _ = server_stop_tx.send(true);
+        let _ = rt.block_on(server_handle);
         let _ = fs::remove_dir_all(&root);
     }
 }
