@@ -998,6 +998,11 @@ where
         std::process::id()
     );
 
+    let _ = initial_tcc_probe.await;
+    let watchdog_exit_armed = watchdog_exit_armed_for_service_impl(
+        std::env::var("HERDR_MCP_SERVICE_IMPL").ok().as_deref(),
+        std::env::consts::OS,
+    );
     let watchdog = spawn_mcp_watchdog(McpWatchdogConfig {
         bound_address,
         bearer_token: runtime_token,
@@ -1008,6 +1013,7 @@ where
         probe_timeout: MCP_WATCHDOG_PROBE_TIMEOUT,
         failure_threshold: MCP_WATCHDOG_FAILURE_THRESHOLD,
         mcp_success_count,
+        exit_on_trigger: watchdog_exit_armed,
     });
     let watchdog_stop = watchdog.stop_signal();
 
@@ -1027,7 +1033,6 @@ where
         signal_watchdog_stop(&watchdog_stop);
     };
 
-    let _ = initial_tcc_probe.await;
     let mcp_result = serve_mcp_and_track(prepared, host_status.clone(), combined_shutdown).await;
     watchdog.stop_and_join();
     let _ = shutdown_tx.send(true);
@@ -2019,6 +2024,7 @@ fn update_status(
 struct McpWatchdogDiagnostic {
     kind: String,
     exit_code: u8,
+    exit_armed: bool,
     pid: u32,
     bound_address: String,
     consecutive_failures: u32,
@@ -2038,6 +2044,17 @@ struct McpWatchdogConfig {
     probe_timeout: Duration,
     failure_threshold: u32,
     mcp_success_count: Arc<AtomicU64>,
+    exit_on_trigger: bool,
+}
+
+/// Only self-terminate with exit(75) when an external supervisor (`launchd` on
+/// macOS, `systemd --user` on Linux) is proven by `HERDR_MCP_SERVICE_IMPL` to
+/// restart the process automatically. Unsupervised deployments (Windows,
+/// Linux `rust-process-user`, foreground `host run`) emit diagnostics without
+/// killing the host.
+fn watchdog_exit_armed_for_service_impl(service_impl: Option<&str>, target_os: &str) -> bool {
+    (target_os == "macos" && service_impl == Some("rust-v1"))
+        || (target_os == "linux" && service_impl == Some("rust-systemd-user"))
 }
 
 struct McpWatchdogHandle {
@@ -2086,8 +2103,10 @@ fn wait_watchdog_interval_or_stop(stop: &(Mutex<bool>, Condvar), duration: Durat
 }
 
 fn spawn_mcp_watchdog(config: McpWatchdogConfig) -> McpWatchdogHandle {
-    spawn_mcp_watchdog_with_handler(config, |_diagnostic| {
-        std::process::exit(i32::from(HOST_EXIT_CRASH_LOOP));
+    spawn_mcp_watchdog_with_handler(config, |diagnostic| {
+        if diagnostic.exit_armed {
+            std::process::exit(i32::from(HOST_EXIT_CRASH_LOOP));
+        }
     })
 }
 
@@ -2126,6 +2145,7 @@ fn run_mcp_watchdog_loop<F>(
     let mut seq = 0_u64;
     let mut failure_streak = 0_u32;
     let mut window_start_successes = 0_u64;
+    let mut unsupervised_alerted = false;
 
     loop {
         if is_watchdog_stopped(&stop) {
@@ -2141,6 +2161,7 @@ fn run_mcp_watchdog_loop<F>(
         ) {
             Ok(()) => {
                 failure_streak = 0;
+                unsupervised_alerted = false;
             }
             Err(error) => {
                 if is_watchdog_stopped(&stop) {
@@ -2152,6 +2173,7 @@ fn run_mcp_watchdog_loop<F>(
                 }
                 if post_probe_successes > window_start_successes {
                     failure_streak = 0;
+                    unsupervised_alerted = false;
                 } else {
                     failure_streak = failure_streak.saturating_add(1);
                     if failure_streak >= config.failure_threshold {
@@ -2159,14 +2181,20 @@ fn run_mcp_watchdog_loop<F>(
                         if is_watchdog_stopped(&stop) || current_successes > window_start_successes
                         {
                             failure_streak = 0;
-                        } else {
+                            unsupervised_alerted = false;
+                        } else if config.exit_on_trigger || !unsupervised_alerted {
                             let triggered_at_ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
                                 .unwrap_or(0);
                             let diagnostic = McpWatchdogDiagnostic {
                                 kind: "herdr_mcp_watchdog_exit".to_owned(),
-                                exit_code: HOST_EXIT_CRASH_LOOP,
+                                exit_code: if config.exit_on_trigger {
+                                    HOST_EXIT_CRASH_LOOP
+                                } else {
+                                    0
+                                },
+                                exit_armed: config.exit_on_trigger,
                                 pid: std::process::id(),
                                 bound_address: config.bound_address.to_string(),
                                 consecutive_failures: failure_streak,
@@ -2183,14 +2211,24 @@ fn run_mcp_watchdog_loop<F>(
                                 triggered_at_ms,
                             };
                             write_watchdog_diagnostic_marker(&config.marker_path, &diagnostic);
+                            if config.exit_on_trigger {
+                                eprintln!(
+                                    "[herdr-host-watchdog] error /mcp unresponsive for {} consecutive probes (last_error={}); exiting with code {} for service manager restart",
+                                    diagnostic.consecutive_failures,
+                                    diagnostic.last_error,
+                                    HOST_EXIT_CRASH_LOOP
+                                );
+                                on_trigger(diagnostic);
+                                return;
+                            }
+                            unsupervised_alerted = true;
                             eprintln!(
-                                "[herdr-host-watchdog] error /mcp unresponsive for {} consecutive probes (last_error={}); exiting with code {} for service manager restart",
+                                "[herdr-host-watchdog] error /mcp unresponsive for {} consecutive probes (last_error={}); host is unsupervised so keeping process alive and writing diagnostic marker {}",
                                 diagnostic.consecutive_failures,
                                 diagnostic.last_error,
-                                HOST_EXIT_CRASH_LOOP
+                                config.marker_path.display()
                             );
                             on_trigger(diagnostic);
-                            return;
                         }
                     }
                 }
@@ -4156,6 +4194,7 @@ pub(crate) mod tests {
                 probe_timeout: Duration::from_millis(80),
                 failure_threshold: 3,
                 mcp_success_count: success_count,
+                exit_on_trigger: true,
             },
             move |diagnostic| {
                 let _ = trigger_tx.send(diagnostic);
@@ -4166,6 +4205,7 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("watchdog must trigger when dispatcher hangs for 3 probes");
         assert_eq!(diagnostic.exit_code, HOST_EXIT_CRASH_LOOP);
+        assert!(diagnostic.exit_armed);
         assert_eq!(diagnostic.consecutive_failures, 3);
         assert_eq!(diagnostic.mcp_success_count_at_window_start, 0);
         assert_eq!(diagnostic.mcp_success_count_at_exit, 0);
@@ -4240,6 +4280,7 @@ pub(crate) mod tests {
                 probe_timeout: Duration::from_millis(500),
                 failure_threshold: 3,
                 mcp_success_count: success_count.clone(),
+                exit_on_trigger: true,
             },
             move |diagnostic| {
                 let _ = trigger_tx.send(diagnostic);
@@ -4271,6 +4312,7 @@ pub(crate) mod tests {
                 probe_timeout: Duration::from_millis(40),
                 failure_threshold: 3,
                 mcp_success_count: success_count.clone(),
+                exit_on_trigger: true,
             },
             move |diagnostic| {
                 let _ = prog_tx.send(diagnostic);
@@ -4299,6 +4341,7 @@ pub(crate) mod tests {
                 probe_timeout: Duration::from_millis(40),
                 failure_threshold: 3,
                 mcp_success_count: Arc::new(AtomicU64::new(0)),
+                exit_on_trigger: true,
             },
             move |diagnostic| {
                 let _ = stop_trigger_tx.send(diagnostic);
@@ -4325,6 +4368,7 @@ pub(crate) mod tests {
                 probe_timeout: Duration::from_millis(40),
                 failure_threshold: 3,
                 mcp_success_count: success_count.clone(),
+                exit_on_trigger: true,
             },
             move |diagnostic| {
                 let _ = tr_tx.send(diagnostic);
@@ -4356,6 +4400,126 @@ pub(crate) mod tests {
         );
         assert!(!transient_marker.exists());
 
+        let _ = server_stop_tx.send(true);
+        let _ = rt.block_on(server_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_watchdog_exit_armed_only_for_supervised_service_impls() {
+        assert!(watchdog_exit_armed_for_service_impl(
+            Some("rust-v1"),
+            "macos"
+        ));
+        assert!(watchdog_exit_armed_for_service_impl(
+            Some("rust-systemd-user"),
+            "linux"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-process-user"),
+            "linux"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-windows-process-user"),
+            "windows"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(None, "macos"));
+        assert!(!watchdog_exit_armed_for_service_impl(None, "linux"));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-v1"),
+            "linux"
+        ));
+        assert!(!watchdog_exit_armed_for_service_impl(
+            Some("rust-systemd-user"),
+            "macos"
+        ));
+    }
+
+    #[test]
+    fn mcp_watchdog_unsupervised_writes_marker_and_stays_alive_when_dispatcher_hangs() {
+        let root = unique_temp_dir("herdr-mcp-watchdog-unsupervised");
+        fs::create_dir_all(&root).unwrap();
+        let token = "watchdog-unsupervised-token";
+        let hang_gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let marker_path = root.join(MCP_WATCHDOG_MARKER_FILE);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (bound_addr, success_count, server_stop_tx, server_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (router, success_count) =
+                mcp_http::test_watchdog_router(&root, addr.port(), token, Some(hang_gate.clone()));
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    while !*stop_rx.borrow() {
+                        if stop_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            });
+            (addr, success_count, stop_tx, handle)
+        });
+
+        let (alert_tx, alert_rx) = std::sync::mpsc::channel();
+        let handle = spawn_mcp_watchdog_with_handler(
+            McpWatchdogConfig {
+                bound_address: bound_addr,
+                bearer_token: token.to_owned(),
+                marker_path: marker_path.clone(),
+                interval: Duration::from_millis(20),
+                probe_timeout: Duration::from_millis(50),
+                failure_threshold: 3,
+                mcp_success_count: success_count.clone(),
+                exit_on_trigger: false,
+            },
+            move |diagnostic| {
+                let _ = alert_tx.send(diagnostic);
+            },
+        );
+
+        let diagnostic = alert_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unsupervised watchdog must still emit diagnostic on 3 failures");
+        assert!(!diagnostic.exit_armed);
+        assert_eq!(diagnostic.exit_code, 0);
+        assert_eq!(diagnostic.consecutive_failures, 3);
+
+        let marker_raw = fs::read_to_string(&marker_path).expect("marker file must be written");
+        let marker_json: McpWatchdogDiagnostic = serde_json::from_str(&marker_raw).unwrap();
+        assert!(!marker_json.exit_armed);
+        assert_eq!(marker_json.exit_code, 0);
+
+        // Watchdog stays alive across extra hung probes without duplicate alerts, then recovers on unhang.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            alert_rx.try_recv().is_err(),
+            "unsupervised watchdog must alert once per hung episode"
+        );
+        {
+            let (lock, cvar) = &*hang_gate;
+            *lock.lock().unwrap() = false;
+            cvar.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            success_count.load(Ordering::Acquire) >= 1,
+            "unsupervised watchdog stays running and probes again once recovered"
+        );
+
+        handle.stop_and_join();
         let _ = server_stop_tx.send(true);
         let _ = rt.block_on(server_handle);
         let _ = fs::remove_dir_all(&root);

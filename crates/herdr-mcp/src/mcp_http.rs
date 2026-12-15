@@ -4629,6 +4629,29 @@ async fn delete_mcp(
     }
 }
 
+fn handle_mcp_and_record_progress(
+    state: &AppState,
+    request: &Value,
+    context: &RuntimeContext<'_>,
+) -> Option<Value> {
+    #[cfg(test)]
+    if let Some(gate) = &state.dispatch_hang_gate {
+        let (lock, cvar) = gate.as_ref();
+        let mut hung = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while *hung {
+            hung = cvar.wait(hung).unwrap_or_else(|error| error.into_inner());
+        }
+    }
+    let response = mcp::handle(request, context);
+    if response
+        .as_ref()
+        .is_some_and(|payload| payload.get("result").is_some())
+    {
+        state.mcp_success_count.fetch_add(1, Ordering::Release);
+    }
+    response
+}
+
 async fn post_mcp(
     State(state): State<AppState>,
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
@@ -4886,15 +4909,7 @@ async fn post_mcp(
             trusted_local_ipc: blocking_state.trusted_extension_ipc,
             caller_transport_is_relay,
         };
-        #[cfg(test)]
-        if let Some(gate) = &blocking_state.dispatch_hang_gate {
-            let (lock, cvar) = gate.as_ref();
-            let mut hung = lock.lock().unwrap_or_else(|error| error.into_inner());
-            while *hung {
-                hung = cvar.wait(hung).unwrap_or_else(|error| error.into_inner());
-            }
-        }
-        let response = mcp::handle(&blocking_request, &context);
+        let response = handle_mcp_and_record_progress(&blocking_state, &blocking_request, &context);
         (response, dispatch_started_ms)
     })
     .await
@@ -4922,9 +4937,6 @@ async fn post_mcp(
     let Some(mut response) = response else {
         return StatusCode::ACCEPTED.into_response();
     };
-    if response.get("result").is_some() {
-        state.mcp_success_count.fetch_add(1, Ordering::Release);
-    }
     // 1.2 S0: `queue` is wire receipt → execution start, `connect` is the
     // backend admission/connect phase recorded by the executing thread, and
     // `execute` is the remaining tool body. `transport` distinguishes a direct

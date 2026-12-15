@@ -1347,7 +1347,8 @@ async fn post_tailnet_mcp(
             trusted_local_ipc: false,
             caller_transport_is_relay: false,
         };
-        let response = mcp::handle(&blocking_request, &context);
+        let response =
+            super::handle_mcp_and_record_progress(&blocking_state, &blocking_request, &context);
         (response, dispatch_started_ms)
     })
     .await
@@ -3737,6 +3738,63 @@ pub(super) mod tests {
                 .await;
             assert_eq!(status3, StatusCode::OK);
             assert_eq!(body3["id"], "disc-3");
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn tailnet_mcp_success_advances_shared_mcp_progress_counter() {
+        let root = unique_test_dir("tailnet-mcp-progress");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let harness = LiveTailnetHarness::start(&root, None, json!({})).await;
+            harness.ingest_initial_snapshot(1);
+            let token = harness.mint_token(1);
+
+            assert_eq!(
+                harness
+                    .app_state
+                    .mcp_success_count
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+
+            let (status, body) = harness
+                .post_mcp(
+                    &token,
+                    json!({"jsonrpc": "2.0", "id": "tailnet-ping-1", "method": "ping", "params": {}}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.get("result").is_some());
+            assert_eq!(
+                harness
+                    .app_state
+                    .mcp_success_count
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
+
+            // JSON-RPC error must not increment the success progress counter.
+            let (err_status, err_body) = harness
+                .post_mcp(
+                    &token,
+                    json!({"jsonrpc": "2.0", "id": "tailnet-bad-1", "method": "nonexistent/method", "params": {}}),
+                )
+                .await;
+            assert_eq!(err_status, StatusCode::OK);
+            assert!(err_body.get("error").is_some());
+            assert_eq!(
+                harness
+                    .app_state
+                    .mcp_success_count
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1
+            );
 
             let _ = std::fs::remove_dir_all(&root);
         });
