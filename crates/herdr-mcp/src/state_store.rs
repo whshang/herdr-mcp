@@ -361,6 +361,8 @@ pub struct ContinuitySearchInput<'a> {
     pub conversation_id: Option<&'a str>,
     pub query: Option<&'a str>,
     pub limit: usize,
+    pub allow_empty_project: bool,
+    pub provider_filter: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3195,6 +3197,9 @@ impl StateStore {
                 },
             }
         } else {
+            if continuity_chain_has_any_account(&tx, continuity_id)? {
+                return Err("continuity_account_scope_unavailable".to_owned());
+            }
             let (owner_count, only_owner, incoming_workspace_owner, workspace_owner_count) = tx
                 .query_row(
                     "SELECT COUNT(DISTINCT b.continuity_id),
@@ -3225,7 +3230,35 @@ impl StateStore {
                 }
                 _ => return Err("continuity_binding_ambiguous".to_owned()),
             };
+            if continuity_chain_has_any_account(&tx, &canonical_continuity_id)? {
+                return Err("continuity_account_scope_unavailable".to_owned());
+            }
             if owner_count > 1 {
+                let mut active_stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT b.continuity_id
+                         FROM continuity_bindings b
+                         JOIN continuity_chains c ON c.continuity_id = b.continuity_id
+                         WHERE b.conversation_id = ?1 AND c.status = 'active'",
+                    )
+                    .map_err(|error| {
+                        format!("cannot inspect active continuity owners before repair: {error}")
+                    })?;
+                let active_ids = active_stmt
+                    .query_map([conversation_id], |row| row.get::<_, String>(0))
+                    .map_err(|error| {
+                        format!("cannot query active continuity owners before repair: {error}")
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| {
+                        format!("cannot decode active continuity owners before repair: {error}")
+                    })?;
+                drop(active_stmt);
+                for existing_id in active_ids {
+                    if continuity_chain_has_any_account(&tx, &existing_id)? {
+                        return Err("continuity_account_scope_unavailable".to_owned());
+                    }
+                }
                 tx.execute(
                     "DELETE FROM continuity_bindings
                      WHERE conversation_id = ?1 AND continuity_id <> ?2
@@ -3614,13 +3647,18 @@ impl StateStore {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         let query = input.query.map(str::trim).filter(|value| !value.is_empty());
+        let provider_filter = input
+            .provider_filter
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let allow_empty_project = i64::from(input.allow_empty_project);
 
         let sql = if scope.is_some() {
             "SELECT c.continuity_id, c.title, c.project_id, c.status, c.updated_at,
                     c.project_ref, c.repo_id, c.work_chain_id
              FROM continuity_chains c
              WHERE c.status = 'active'
-               AND (?1 IS NULL OR c.project_id = ?1)
+               AND (?1 IS NULL OR c.project_id = ?1 OR (?6 != 0 AND ?4 IS NOT NULL AND (c.project_id IS NULL OR c.project_id = '')))
                AND (?2 IS NULL
                     OR c.repo_id = ?2
                     OR (?5 IS NOT NULL AND c.repo_id IS NULL))
@@ -3638,7 +3676,7 @@ impl StateStore {
                     c.project_ref, c.repo_id, c.work_chain_id
              FROM continuity_chains c
              WHERE c.status = 'active'
-               AND (?1 IS NULL OR c.project_id = ?1)
+               AND (?1 IS NULL OR c.project_id = ?1 OR (?6 != 0 AND ?4 IS NOT NULL AND (c.project_id IS NULL OR c.project_id = '')))
                AND (?2 IS NULL
                     OR c.repo_id = ?2
                     OR (?5 IS NOT NULL AND c.repo_id IS NULL))
@@ -3657,8 +3695,7 @@ impl StateStore {
                         WHERE tq.continuity_id = c.continuity_id
                           AND instr(lower(tq.text), lower(?5)) > 0
                     ))
-             ORDER BY c.updated_at DESC
-             LIMIT ?6"
+             ORDER BY c.updated_at DESC"
         };
 
         let mut stmt = self
@@ -3669,7 +3706,14 @@ impl StateStore {
         if let Some(scope) = scope {
             let rows = stmt
                 .query_map(
-                    params![project_id, repo_id, workspace_id, conversation_id, query],
+                    params![
+                        project_id,
+                        repo_id,
+                        workspace_id,
+                        conversation_id,
+                        query,
+                        allow_empty_project
+                    ],
                     |row| {
                         Ok(ContinuitySearchCandidate {
                             continuity_id: row.get(0)?,
@@ -3691,6 +3735,14 @@ impl StateStore {
                 let mut candidate = row.map_err(|error| {
                     format!("cannot decode continuity search candidate: {error}")
                 })?;
+                if let Some(expected_provider) = provider_filter
+                    && !self.continuity_chain_matches_url_provider(
+                        &candidate.continuity_id,
+                        expected_provider,
+                    )?
+                {
+                    continue;
+                }
                 let has_own =
                     continuity_chain_has_own_evidence(&self.conn, &candidate.continuity_id, scope)?;
                 let has_foreign = continuity_chain_has_foreign_evidence(
@@ -3758,7 +3810,6 @@ impl StateStore {
                 }
             }
         } else {
-            let limit = i64::try_from(bounded).unwrap_or(10);
             let rows = stmt
                 .query_map(
                     params![
@@ -3767,7 +3818,7 @@ impl StateStore {
                         workspace_id,
                         conversation_id,
                         query,
-                        limit
+                        allow_empty_project
                     ],
                     |row| {
                         Ok(ContinuitySearchCandidate {
@@ -3787,12 +3838,21 @@ impl StateStore {
                 )
                 .map_err(|error| format!("cannot query continuity search: {error}"))?;
             for row in rows {
-                basic.push((
-                    row.map_err(|error| {
-                        format!("cannot decode continuity search candidate: {error}")
-                    })?,
-                    false,
-                ));
+                let candidate = row.map_err(|error| {
+                    format!("cannot decode continuity search candidate: {error}")
+                })?;
+                if let Some(expected_provider) = provider_filter
+                    && !self.continuity_chain_matches_url_provider(
+                        &candidate.continuity_id,
+                        expected_provider,
+                    )?
+                {
+                    continue;
+                }
+                basic.push((candidate, false));
+                if basic.len() >= bounded {
+                    break;
+                }
             }
         }
         drop(stmt);
@@ -4012,6 +4072,11 @@ impl StateStore {
         if owner_ids.len() >= 9 {
             return Err("continuity_binding_ambiguous".to_owned());
         }
+        if owned_scope_filter.is_none()
+            && continuity_chains_have_conflicting_accounts(&self.conn, &owner_ids)?
+        {
+            return Err("continuity_binding_ambiguous".to_owned());
+        }
 
         let mut legacy_stmt = self
             .conn
@@ -4094,6 +4159,122 @@ impl StateStore {
             return Err("continuity_binding_ambiguous".to_owned());
         }
         Ok(segments.last().map(|segment| segment.0.clone()))
+    }
+
+    pub(crate) fn continuity_chain_matches_url_provider(
+        &self,
+        continuity_id: &str,
+        url_provider: &str,
+    ) -> Result<bool, String> {
+        let has_any_provider: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM continuity_provider_bindings
+                    WHERE continuity_id = ?1 AND provider <> '' AND provider <> 'legacy'
+                ) OR EXISTS(
+                    SELECT 1 FROM continuity_turns
+                    WHERE continuity_id = ?1 AND provider <> '' AND provider <> 'legacy'
+                ) OR EXISTS(
+                    SELECT 1 FROM continuity_evidence
+                    WHERE continuity_id = ?1
+                      AND COALESCE(provider, '') <> '' AND COALESCE(provider, '') <> 'legacy'
+                )",
+                [continuity_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(|error| format!("cannot inspect continuity chain provider: {error}"))?;
+        if !has_any_provider {
+            return Ok(true);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM continuity_provider_bindings
+                    WHERE continuity_id = ?1 AND provider = ?2
+                ) OR EXISTS(
+                    SELECT 1 FROM continuity_turns
+                    WHERE continuity_id = ?1 AND provider = ?2
+                ) OR EXISTS(
+                    SELECT 1 FROM continuity_evidence
+                    WHERE continuity_id = ?1 AND provider = ?2
+                )",
+                params![continuity_id, url_provider],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(|error| format!("cannot match continuity chain provider: {error}"))
+    }
+
+    pub(crate) fn continuity_chain_matches_auto_resume_evidence(
+        &self,
+        continuity_id: &str,
+        expected_provider: Option<&str>,
+        scope: Option<ContinuityAccountScope<'_>>,
+    ) -> Result<bool, String> {
+        let has_matching_provider = |provider: &str| -> Result<bool, String> {
+            if provider.is_empty() || provider == "legacy" {
+                return Ok(false);
+            }
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM continuity_provider_bindings
+                        WHERE continuity_id = ?1 AND provider = ?2
+                    ) OR EXISTS(
+                        SELECT 1 FROM continuity_turns
+                        WHERE continuity_id = ?1 AND provider = ?2
+                    ) OR EXISTS(
+                        SELECT 1 FROM continuity_evidence
+                        WHERE continuity_id = ?1 AND provider = ?2
+                    )",
+                    params![continuity_id, provider],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|flag| flag != 0)
+                .map_err(|error| format!("cannot inspect continuity provider evidence: {error}"))
+        };
+        if let Some(provider) = expected_provider {
+            if !has_matching_provider(provider)? {
+                return Ok(false);
+            }
+            if let Some(scope) = scope {
+                if scope.provider != provider {
+                    return Ok(false);
+                }
+                return continuity_chain_has_own_evidence(&self.conn, continuity_id, scope);
+            }
+            return Ok(true);
+        }
+        let has_structured_provider: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM continuity_provider_bindings
+                    WHERE continuity_id = ?1 AND provider <> '' AND provider <> 'legacy'
+                ) OR EXISTS(
+                    SELECT 1 FROM continuity_turns
+                    WHERE continuity_id = ?1 AND provider <> '' AND provider <> 'legacy'
+                ) OR EXISTS(
+                    SELECT 1 FROM continuity_evidence
+                    WHERE continuity_id = ?1
+                      AND COALESCE(provider, '') <> '' AND COALESCE(provider, '') <> 'legacy'
+                )",
+                [continuity_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(|error| {
+                format!("cannot inspect continuity structured provider evidence: {error}")
+            })?;
+        if !has_structured_provider {
+            return Ok(false);
+        }
+        if let Some(scope) = scope {
+            return continuity_chain_has_own_evidence(&self.conn, continuity_id, scope);
+        }
+        Ok(true)
     }
 
     /// #834: attach the durable continuity chain that owns one WebChat
@@ -10536,6 +10717,90 @@ fn partition_continuity_chains_for_scope(
     })
 }
 
+fn continuity_chain_has_any_account(
+    conn: &Connection,
+    continuity_id: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM continuity_provider_bindings
+            WHERE continuity_id = ?1 AND account_ref <> ''
+        ) OR EXISTS(
+            SELECT 1 FROM continuity_turns
+            WHERE continuity_id = ?1 AND account_ref <> ''
+        ) OR EXISTS(
+            SELECT 1 FROM continuity_evidence
+            WHERE continuity_id = ?1 AND COALESCE(account_ref, '') <> ''
+        )",
+        [continuity_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|flag| flag != 0)
+    .map_err(|error| format!("cannot inspect continuity chain account ownership: {error}"))
+}
+
+fn continuity_chains_have_conflicting_accounts(
+    conn: &Connection,
+    owner_ids: &[String],
+) -> Result<bool, String> {
+    if owner_ids.len() <= 1 {
+        return Ok(false);
+    }
+    let mut distinct_accounts: Vec<(String, String)> = Vec::new();
+    let mut chains_with_account = 0usize;
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT
+                CASE WHEN provider IS NULL OR provider = '' OR provider = 'legacy' THEN '' ELSE provider END,
+                account_ref
+             FROM continuity_provider_bindings
+             WHERE continuity_id = ?1 AND account_ref <> ''
+             UNION
+             SELECT DISTINCT
+                CASE WHEN provider IS NULL OR provider = '' OR provider = 'legacy' THEN '' ELSE provider END,
+                account_ref
+             FROM continuity_turns
+             WHERE continuity_id = ?1 AND account_ref <> ''
+             UNION
+             SELECT DISTINCT
+                CASE WHEN provider IS NULL OR provider = '' OR provider = 'legacy' THEN '' ELSE provider END,
+                COALESCE(account_ref, '')
+             FROM continuity_evidence
+             WHERE continuity_id = ?1 AND COALESCE(account_ref, '') <> ''",
+        )
+        .map_err(|error| format!("cannot prepare continuity account conflict check: {error}"))?;
+    for continuity_id in owner_ids {
+        let rows = stmt
+            .query_map([continuity_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| format!("cannot query continuity account conflict check: {error}"))?;
+        let mut chain_has_account = false;
+        for row in rows {
+            let (provider, account_ref) = row.map_err(|error| {
+                format!("cannot decode continuity account conflict check: {error}")
+            })?;
+            chain_has_account = true;
+            let same_account_present = distinct_accounts.iter().any(|(p, a)| {
+                a == &account_ref && (p == &provider || p.is_empty() || provider.is_empty())
+            });
+            if !same_account_present {
+                distinct_accounts.push((provider, account_ref));
+                if distinct_accounts.len() > 1 {
+                    return Ok(true);
+                }
+            }
+        }
+        if chain_has_account {
+            chains_with_account += 1;
+        }
+    }
+    if chains_with_account > 0 && chains_with_account < owner_ids.len() {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 struct BrowserResourceScopeRow {
     endpoint_ref: String,
     provider: String,
@@ -14760,22 +15025,15 @@ mod tests {
         assert_eq!(resumed_pure_a.title.as_deref(), Some("Pure A Title"));
         assert_eq!(resumed_pure_a.checkpoint.as_deref(), Some("Pure A summary"));
 
-        // 4. Blank-account N-1 turn added later downgrades hc:pure-a to mixed for Account A.
+        // 4. Blank-account N-1 turn added before PR8 downgrades hc:pure-a to mixed for Account A.
         store
-            .append_continuity_turn_scoped(
-                ContinuityTurnInput {
-                    continuity_id: "hc:pure-a",
-                    conversation_id: "conv-pure-a",
-                    workspace_id: Some("w-a"),
-                    project_id: None,
-                    title: None,
-                    message_id: "m-unscoped",
-                    role: "assistant",
-                    text: "unscoped injection",
-                    fingerprint: None,
-                    observed_at: 320,
-                },
-                None,
+            .conn
+            .execute(
+                "INSERT INTO continuity_turns (
+                    continuity_id, conversation_id, message_id, role, text, observed_at,
+                    provider, account_ref
+                 ) VALUES ('hc:pure-a', 'conv-pure-a', 'm-unscoped', 'assistant', 'unscoped injection', 320, 'legacy', '')",
+                [],
             )
             .unwrap();
         let downgraded = store
@@ -14877,6 +15135,238 @@ mod tests {
                 .unwrap_err(),
             "continuity_binding_ambiguous"
         );
+    }
+
+    #[test]
+    fn continuity_for_conversation_unscoped_fails_closed_across_distinct_accounts_with_non_overlapping_turns()
+     {
+        let mut store = StateStore::open(":memory:").unwrap();
+        let scope_a = ContinuityAccountScope {
+            provider: "chatgpt",
+            account_ref: "bra_acct_a",
+            space_ref: None,
+            session_ref: Some("brs_a"),
+        };
+        let scope_b = ContinuityAccountScope {
+            provider: "chatgpt",
+            account_ref: "bra_acct_b",
+            space_ref: None,
+            session_ref: Some("brs_b"),
+        };
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:acct-a-seg",
+                    conversation_id: "conv-shared-seg",
+                    workspace_id: Some("w1"),
+                    project_id: Some("g-p-proj1"),
+                    title: None,
+                    message_id: "msg-a-1",
+                    role: "user",
+                    text: "account A turn",
+                    fingerprint: None,
+                    observed_at: 100,
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:acct-b-seg",
+                    conversation_id: "conv-shared-seg",
+                    workspace_id: Some("w2"),
+                    project_id: Some("g-p-proj1"),
+                    title: None,
+                    message_id: "msg-b-1",
+                    role: "user",
+                    text: "account B turn",
+                    fingerprint: None,
+                    observed_at: 200,
+                },
+                Some(scope_b),
+            )
+            .unwrap();
+
+        // Unscoped lookup across distinct accounts must fail closed even when turns are
+        // non-overlapping and share a project_id.
+        assert_eq!(
+            store
+                .continuity_for_conversation_scoped("conv-shared-seg", None)
+                .unwrap_err(),
+            "continuity_binding_ambiguous"
+        );
+
+        // Same-account two-segment non-overlapping chains still resolve to the newer segment.
+        let same_store = StateStore::open(":memory:").unwrap();
+        same_store
+            .conn
+            .execute_batch(
+                "INSERT INTO continuity_chains
+                    (continuity_id, project_id, status, created_at, updated_at)
+                 VALUES
+                    ('hc:same-1', 'g-p-proj1', 'active', 90, 110),
+                    ('hc:same-2', 'g-p-proj1', 'active', 190, 210);
+                 INSERT INTO continuity_bindings
+                    (continuity_id, conversation_id, workspace_id, bound_at)
+                 VALUES
+                    ('hc:same-1', 'conv-same-seg', 'w1', 100),
+                    ('hc:same-2', 'conv-same-seg', 'w2', 200);
+                 INSERT INTO continuity_turns
+                    (continuity_id, conversation_id, message_id, role, text, observed_at, provider, account_ref)
+                 VALUES
+                    ('hc:same-1', 'conv-same-seg', 'msg-s-1', 'user', 'same account seg 1', 100, 'chatgpt', 'bra_acct_a'),
+                    ('hc:same-2', 'conv-same-seg', 'msg-s-2', 'user', 'same account seg 2', 200, 'chatgpt', 'bra_acct_a');",
+            )
+            .unwrap();
+        assert_eq!(
+            same_store
+                .continuity_for_conversation_scoped("conv-same-seg", None)
+                .unwrap(),
+            Some("hc:same-2".to_owned())
+        );
+
+        // Pure-legacy two-segment non-overlapping chains still resolve to the newer segment.
+        let legacy_store = StateStore::open(":memory:").unwrap();
+        legacy_store
+            .conn
+            .execute_batch(
+                "INSERT INTO continuity_chains
+                    (continuity_id, project_id, status, created_at, updated_at)
+                 VALUES
+                    ('hc:leg-1', 'g-p-proj1', 'active', 90, 110),
+                    ('hc:leg-2', 'g-p-proj1', 'active', 190, 210);
+                 INSERT INTO continuity_bindings
+                    (continuity_id, conversation_id, workspace_id, bound_at)
+                 VALUES
+                    ('hc:leg-1', 'conv-leg-seg', 'w1', 100),
+                    ('hc:leg-2', 'conv-leg-seg', 'w2', 200);
+                 INSERT INTO continuity_turns
+                    (continuity_id, conversation_id, message_id, role, text, observed_at)
+                 VALUES
+                    ('hc:leg-1', 'conv-leg-seg', 'm1', 'user', 'leg 1', 100),
+                    ('hc:leg-2', 'conv-leg-seg', 'm2', 'user', 'leg 2', 200);",
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_store
+                .continuity_for_conversation_scoped("conv-leg-seg", None)
+                .unwrap(),
+            Some("hc:leg-2".to_owned())
+        );
+    }
+
+    #[test]
+    fn unscoped_append_fails_closed_when_sole_active_chain_is_account_owned() {
+        let mut store = StateStore::open(":memory:").unwrap();
+        let scope_a = ContinuityAccountScope {
+            provider: "chatgpt",
+            account_ref: "bra_acct_a",
+            space_ref: None,
+            session_ref: Some("brs_a"),
+        };
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:sole-acct-a",
+                    conversation_id: "conv-sole-acct",
+                    workspace_id: Some("w1"),
+                    project_id: None,
+                    title: Some("Account A Sole Chain"),
+                    message_id: "m-acct-1",
+                    role: "user",
+                    text: "owned by A",
+                    fingerprint: None,
+                    observed_at: 100,
+                },
+                Some(scope_a),
+            )
+            .unwrap();
+
+        // Unscoped append with a fresh continuity_id must NOT adopt Account A's sole active chain.
+        assert_eq!(
+            store
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:unscoped-fresh",
+                        conversation_id: "conv-sole-acct",
+                        workspace_id: Some("w1"),
+                        project_id: None,
+                        title: None,
+                        message_id: "m-unscoped-1",
+                        role: "user",
+                        text: "unscoped write",
+                        fingerprint: None,
+                        observed_at: 200,
+                    },
+                    None,
+                )
+                .unwrap_err(),
+            "continuity_account_scope_unavailable"
+        );
+        // Unscoped append targeting Account A's continuity_id directly also fails closed.
+        assert_eq!(
+            store
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:sole-acct-a",
+                        conversation_id: "conv-sole-acct",
+                        workspace_id: Some("w1"),
+                        project_id: None,
+                        title: None,
+                        message_id: "m-unscoped-2",
+                        role: "user",
+                        text: "unscoped hijack",
+                        fingerprint: None,
+                        observed_at: 201,
+                    },
+                    None,
+                )
+                .unwrap_err(),
+            "continuity_account_scope_unavailable"
+        );
+        let resumed = store
+            .continuity_resume_scoped("hc:sole-acct-a", 16, Some(scope_a))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.turns.len(), 1);
+
+        // Pure-legacy sole active chain still canonicalizes cleanly when unscoped.
+        store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:pure-legacy-sole",
+                    conversation_id: "conv-pure-legacy",
+                    workspace_id: Some("w-leg"),
+                    project_id: None,
+                    title: None,
+                    message_id: "m-leg-1",
+                    role: "user",
+                    text: "legacy 1",
+                    fingerprint: None,
+                    observed_at: 100,
+                },
+                None,
+            )
+            .unwrap();
+        let (_, owner) = store
+            .append_continuity_turn_scoped(
+                ContinuityTurnInput {
+                    continuity_id: "hc:pure-legacy-new",
+                    conversation_id: "conv-pure-legacy",
+                    workspace_id: Some("w-leg"),
+                    project_id: None,
+                    title: None,
+                    message_id: "m-leg-2",
+                    role: "user",
+                    text: "legacy 2",
+                    fingerprint: None,
+                    observed_at: 110,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(owner, "hc:pure-legacy-sole");
     }
 
     /// user can see a stalled continuity journal | Given a state database with a

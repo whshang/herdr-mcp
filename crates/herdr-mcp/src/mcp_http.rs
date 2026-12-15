@@ -3019,6 +3019,7 @@ async fn post_extension_continuity_turn(State(state): State<AppState>, body: Byt
                     "continuity_binding_ambiguous"
                         | "continuity_account_mismatch"
                         | "continuity_session_unknown"
+                        | "continuity_account_scope_unavailable"
                 ) {
                     StatusCode::CONFLICT
                 } else {
@@ -3133,9 +3134,20 @@ fn resolve_extension_continuity_scope(
         }
         return Ok(ExtensionContinuityScope::Resolved(resolved));
     }
-    if let (Some(provider), Some(account_ref)) = (provider, account_ref) {
+    if let Some(account_ref) = account_ref {
+        let account_resource = match store.browser_resource(account_ref) {
+            Ok(value) => value,
+            Err(error) if error == "browser_resource_ref_invalid" => None,
+            Err(error) => return Err(error),
+        };
+        let Some(resource) = account_resource else {
+            return Err("continuity_account_scope_unavailable".to_owned());
+        };
+        if resource.kind != "account" || provider.is_some_and(|p| p != resource.provider) {
+            return Err("continuity_account_mismatch".to_owned());
+        }
         return Ok(ExtensionContinuityScope::Explicit {
-            provider: provider.to_owned(),
+            provider: resource.provider,
             account_ref: account_ref.to_owned(),
             space_ref: space_ref.map(str::to_owned),
         });
@@ -3217,7 +3229,9 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
                     Err(error)
                         if matches!(
                             error.as_str(),
-                            "continuity_account_mismatch" | "continuity_session_unknown"
+                            "continuity_account_mismatch"
+                                | "continuity_session_unknown"
+                                | "continuity_account_scope_unavailable"
                         ) =>
                     {
                         return json_response(
@@ -3236,25 +3250,76 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
                 let continuity_id = if let Some(continuity_id) = requested_continuity_id {
                     Some(continuity_id)
                 } else if let Some(conversation_id) = conversation_id.as_deref() {
-                    match store.continuity_for_conversation_scoped(conversation_id, scope) {
-                        Ok(Some(value)) => Some(value),
-                        Ok(None) => {
-                            if let Some((prov, sess_ref, acct_ref)) = resolved_scope.session_ref() {
-                                let locator_matches = store
-                                    .browser_resource_locator(sess_ref)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|locator| {
-                                        locator.canonical_url == conversation_id
-                                            || crate::mcp::browser_conversation_url_ref(
-                                                &locator.canonical_url,
-                                            )
-                                            .ok()
-                                            .flatten()
-                                            .is_some_and(|r| r.conversation_id == conversation_id)
-                                    });
-                                if locator_matches {
-                                    match store.continuity_for_provider_session_scoped(
+                    let (parsed_alias, identities) =
+                        crate::mcp::continuity_conversation_identities(conversation_id);
+                    if let (Some(reference), Some(s)) = (parsed_alias.as_ref(), scope)
+                        && reference.provider != s.provider
+                    {
+                        return json_response(
+                            StatusCode::NOT_FOUND,
+                            &json!({"ok": false, "error": "continuity_not_found"}),
+                        );
+                    }
+                    let mut matched_id: Option<String> = None;
+                    for identity in &identities {
+                        match store.continuity_for_conversation_scoped(identity, scope) {
+                            Ok(Some(value)) => {
+                                if let Some(reference) = parsed_alias.as_ref()
+                                    && identity == &reference.conversation_id
+                                    && !store
+                                        .continuity_chain_matches_url_provider(
+                                            &value,
+                                            reference.provider,
+                                        )
+                                        .unwrap_or(false)
+                                {
+                                    continue;
+                                }
+                                match matched_id.as_deref() {
+                                    None => matched_id = Some(value),
+                                    Some(prev) if prev == value => {}
+                                    Some(_) => {
+                                        return json_response(
+                                            StatusCode::CONFLICT,
+                                            &json!({"ok": false, "error": "continuity_ambiguous"}),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) if error == "continuity_binding_ambiguous" => {
+                                return json_response(
+                                    StatusCode::CONFLICT,
+                                    &json!({"ok": false, "error": "continuity_ambiguous"}),
+                                );
+                            }
+                            Err(error) => {
+                                return json_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &json!({"ok": false, "error": error}),
+                                );
+                            }
+                        }
+                    }
+                    if matched_id.is_none() {
+                        if let Some((prov, sess_ref, acct_ref)) = resolved_scope.session_ref() {
+                            let matched_locator = store
+                                .browser_resource_locator(sess_ref)
+                                .ok()
+                                .flatten()
+                                .filter(|locator| {
+                                    crate::mcp::browser_url_matches_locator(
+                                        conversation_id,
+                                        &locator.canonical_url,
+                                    )
+                                });
+                            if let Some(locator) = matched_locator {
+                                matched_id = match store.continuity_for_conversation_scoped(
+                                    &locator.canonical_url,
+                                    scope,
+                                ) {
+                                    Ok(Some(value)) => Some(value),
+                                    Ok(None) => match store.continuity_for_provider_session_scoped(
                                         prov,
                                         sess_ref,
                                         Some(acct_ref),
@@ -3272,27 +3337,72 @@ async fn post_extension_continuity_resolve(State(state): State<AppState>, body: 
                                                 &json!({"ok": false, "error": error}),
                                             );
                                         }
+                                    },
+                                    Err(error) if error == "continuity_binding_ambiguous" => {
+                                        return json_response(
+                                            StatusCode::CONFLICT,
+                                            &json!({"ok": false, "error": "continuity_ambiguous"}),
+                                        );
                                     }
-                                } else {
-                                    None
+                                    Err(error) => {
+                                        return json_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            &json!({"ok": false, "error": error}),
+                                        );
+                                    }
+                                };
+                            }
+                        } else if let ExtensionContinuityScope::Explicit {
+                            provider: expl_prov,
+                            account_ref: expl_acct,
+                            ..
+                        } = &resolved_scope
+                            && let Some(reference) = parsed_alias.as_ref()
+                            && reference.provider == expl_prov.as_str()
+                        {
+                            match store.browser_session_ref_for_canonical_url_for_account(
+                                &reference.canonical_url,
+                                expl_prov,
+                                expl_acct,
+                            ) {
+                                Ok(Some(sess_ref)) => {
+                                    matched_id = match store.continuity_for_provider_session_scoped(
+                                        expl_prov,
+                                        &sess_ref,
+                                        Some(expl_acct),
+                                    ) {
+                                        Ok(value) => value,
+                                        Err(error) if error == "continuity_binding_ambiguous" => {
+                                            return json_response(
+                                                StatusCode::CONFLICT,
+                                                &json!({"ok": false, "error": "continuity_ambiguous"}),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            return json_response(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                &json!({"ok": false, "error": error}),
+                                            );
+                                        }
+                                    };
                                 }
-                            } else {
-                                None
+                                Ok(None) => {}
+                                Err(error) if error == "browser_canonical_url_ambiguous" => {
+                                    return json_response(
+                                        StatusCode::CONFLICT,
+                                        &json!({"ok": false, "error": "continuity_ambiguous"}),
+                                    );
+                                }
+                                Err(error) => {
+                                    return json_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        &json!({"ok": false, "error": error}),
+                                    );
+                                }
                             }
                         }
-                        Err(error) if error == "continuity_binding_ambiguous" => {
-                            return json_response(
-                                StatusCode::CONFLICT,
-                                &json!({"ok": false, "error": "continuity_ambiguous"}),
-                            );
-                        }
-                        Err(error) => {
-                            return json_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                &json!({"ok": false, "error": error}),
-                            );
-                        }
                     }
+                    matched_id
                 } else {
                     None
                 };
@@ -10210,6 +10320,41 @@ mod tests {
         let mut extension_state = test_state(&root.join("extension"));
         extension_state.trusted_extension_ipc = true;
         let store = extension_state.state_store.clone();
+        let account_ref = {
+            let mut guard = store.lock().unwrap();
+            let ep = guard
+                .register_browser_endpoint(crate::state_store::BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "continuity-turn-browser-identity-seed",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 1200,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(crate::state_store::BrowserProviderObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 1,
+                    capabilities_json: r#"{"operations":["session.inspect"]}"#,
+                    observed_at: 1200,
+                })
+                .unwrap();
+            guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "journal-local-acct",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 1200,
+                })
+                .unwrap()
+                .resource_ref
+        };
         let app = candidate_router(extension_state);
 
         // provider/account/project from the extension continuity journal are
@@ -10229,7 +10374,7 @@ mod tests {
                     "role": "user",
                     "text": "continue with identity attached",
                     "provider": "chatgpt",
-                    "account": "br_account",
+                    "account": account_ref,
                     "project": "g-p-project",
                     "observed_at": 1300
                 })
@@ -10506,6 +10651,362 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unknown_resolve.status(), StatusCode::CONFLICT);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn extension_continuity_resolve_and_turn_reject_incomplete_scope_and_support_url_aliases()
+    {
+        let root = test_root("continuity-http-alias-and-incomplete-scope");
+        let mut extension_state = test_state(&root.join("extension"));
+        extension_state.trusted_extension_ipc = true;
+        let store = extension_state.state_store.clone();
+        let proj_id = "g-p-33333333333333333333333333333333";
+        let cgpt_conv = "conv-alias-http";
+        let cgpt_canonical = format!("https://chatgpt.com/g/{proj_id}/c/{cgpt_conv}");
+        let cgpt_vanity = format!("https://chatgpt.com/g/{proj_id}-my-slug/c/{cgpt_conv}?ref=1");
+        let gem_hex = "fedcba9876543210";
+        let gem_canonical = format!("https://gemini.google.com/app/{gem_hex}");
+        let gem_alias = format!("https://gemini.google.com/u/1/app/{gem_hex}");
+
+        let (sess_a, sess_b, sess_gem) = {
+            let mut guard = store.lock().unwrap();
+            let ep = guard
+                .register_browser_endpoint(crate::state_store::BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "acc8-http-profile",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 100,
+                })
+                .unwrap();
+            for provider in ["chatgpt", "gemini"] {
+                guard
+                    .observe_browser_provider(crate::state_store::BrowserProviderObservationInput {
+                        endpoint_ref: &ep.endpoint_ref,
+                        provider,
+                        adapter_protocol_version: 1,
+                        observation_generation: 1,
+                        capabilities_json: r#"{"operations":["session.inspect"]}"#,
+                        observed_at: 100,
+                    })
+                    .unwrap();
+            }
+            let acct_a = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "http-alias-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let acct_b = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "http-alias-acct-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_a = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_a.resource_ref),
+                    native_identity: "http-alias-sess-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_b = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_b.resource_ref),
+                    native_identity: "http-alias-sess-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_a.resource_ref, &cgpt_canonical, 1, 100)
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_b.resource_ref, &cgpt_canonical, 1, 100)
+                .unwrap();
+
+            let scope_a = guard
+                .resolve_continuity_scope_for_session(&sess_a.resource_ref)
+                .unwrap()
+                .unwrap();
+            let scope_b = guard
+                .resolve_continuity_scope_for_session(&sess_b.resource_ref)
+                .unwrap()
+                .unwrap();
+            // Bind A only under canonical URL without provider session binding so URL-alias
+            // locator fallback is tested cleanly.
+            guard
+                .append_continuity_turn_scoped(
+                    crate::state_store::ContinuityTurnInput {
+                        continuity_id: "hc:http-alias-a",
+                        conversation_id: &cgpt_canonical,
+                        workspace_id: Some("w1"),
+                        project_id: Some(proj_id),
+                        title: None,
+                        message_id: "msg-alias-a",
+                        role: "user",
+                        text: "turn A",
+                        fingerprint: None,
+                        observed_at: 1000,
+                    },
+                    Some(crate::state_store::ContinuityAccountScope {
+                        provider: "chatgpt",
+                        account_ref: &acct_a.resource_ref,
+                        space_ref: None,
+                        session_ref: None,
+                    }),
+                )
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    crate::state_store::ContinuityTurnInput {
+                        continuity_id: "hc:http-alias-b",
+                        conversation_id: &cgpt_canonical,
+                        workspace_id: Some("w2"),
+                        project_id: Some(proj_id),
+                        title: None,
+                        message_id: "msg-alias-b",
+                        role: "user",
+                        text: "turn B",
+                        fingerprint: None,
+                        observed_at: 1001,
+                    },
+                    Some(scope_b.as_scope()),
+                )
+                .unwrap();
+            let _ = scope_a;
+
+            let gem_acct = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "gemini",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "http-gem-acct",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_gem = guard
+                .observe_browser_resource(crate::state_store::BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "gemini",
+                    kind: "session",
+                    parent_ref: Some(&gem_acct.resource_ref),
+                    native_identity: "http-gem-sess",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_gem.resource_ref, &gem_canonical, 1, 100)
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    crate::state_store::ContinuityTurnInput {
+                        continuity_id: "hc:http-gem",
+                        conversation_id: &gem_canonical,
+                        workspace_id: Some("w-gem"),
+                        project_id: None,
+                        title: None,
+                        message_id: "msg-gem",
+                        role: "user",
+                        text: "turn gem",
+                        fingerprint: None,
+                        observed_at: 1002,
+                    },
+                    Some(crate::state_store::ContinuityAccountScope {
+                        provider: "gemini",
+                        account_ref: &gem_acct.resource_ref,
+                        space_ref: None,
+                        session_ref: None,
+                    }),
+                )
+                .unwrap();
+            (
+                sess_a.resource_ref,
+                sess_b.resource_ref,
+                sess_gem.resource_ref,
+            )
+        };
+        let app = candidate_router(extension_state);
+        let post = |uri: &'static str, body: Value| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // Vanity URL alias resolves to Account A's chain under sess_a.
+        let resp_cgpt = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": cgpt_vanity,
+                    "session_ref": sess_a
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_cgpt.status(), StatusCode::OK);
+        let body_cgpt: Value =
+            serde_json::from_slice(&resp_cgpt.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body_cgpt["continuity_id"], "hc:http-alias-a");
+
+        // Gemini /u/1/app/<hex16> URL alias resolves to hc:http-gem under sess_gem.
+        let resp_gem = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": gem_alias,
+                    "session_ref": sess_gem
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_gem.status(), StatusCode::OK);
+        let body_gem: Value =
+            serde_json::from_slice(&resp_gem.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body_gem["continuity_id"], "hc:http-gem");
+
+        // Incomplete account_ref without provider and not in browser_resources must fail closed (409),
+        // never silently degrade to unscoped lookup/write.
+        let incomplete_resolve = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": cgpt_canonical,
+                    "account_ref": "br_unknown_no_provider"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(incomplete_resolve.status(), StatusCode::CONFLICT);
+
+        let incomplete_turn = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/turn",
+                json!({
+                    "continuity_id": "hc:http-alias-a",
+                    "conversation_id": cgpt_canonical,
+                    "account_ref": "br_unknown_no_provider",
+                    "message_id": "msg-forged-incomplete",
+                    "role": "user",
+                    "text": "forged without provider",
+                    "observed_at": 1005
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(incomplete_turn.status(), StatusCode::CONFLICT);
+
+        // Item 4: provider given + unknown/invalid account_ref also fails closed (409).
+        let with_prov_resolve = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": cgpt_canonical,
+                    "provider": "chatgpt",
+                    "account_ref": "br_unknown_with_provider"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(with_prov_resolve.status(), StatusCode::CONFLICT);
+        let with_prov_resolve_body: Value = serde_json::from_slice(
+            &with_prov_resolve
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            with_prov_resolve_body["error"],
+            "continuity_account_scope_unavailable"
+        );
+
+        let with_prov_turn = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/turn",
+                json!({
+                    "continuity_id": "hc:http-alias-a",
+                    "conversation_id": cgpt_canonical,
+                    "provider": "chatgpt",
+                    "account_ref": "br_unknown_with_provider",
+                    "message_id": "msg-forged-with-provider",
+                    "role": "user",
+                    "text": "forged with provider",
+                    "observed_at": 1006
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(with_prov_turn.status(), StatusCode::CONFLICT);
+
+        // Item 5a: Claude URL sharing ChatGPT's conversation UUID must not return ChatGPT's chain.
+        let claude_url_same_id = "https://claude.ai/chat/10101010-2020-4303-8404-505050505050";
+        let cross_provider_scoped = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": claude_url_same_id,
+                    "session_ref": sess_a
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cross_provider_scoped.status(), StatusCode::NOT_FOUND);
+
+        let cross_provider_unscoped = app
+            .clone()
+            .oneshot(post(
+                "/extension/continuity/resolve",
+                json!({
+                    "conversation_id": claude_url_same_id
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cross_provider_unscoped.status(), StatusCode::NOT_FOUND);
+        let _ = sess_b;
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -15170,6 +15671,7 @@ mod tests {
                     "continuity_id": "hc:localjournal:",
                     "conversation_id": conversation_url,
                     "workspace_id": "w1",
+                    "session_ref": session_ref,
                     "message_id": "journal-turn-1",
                     "role": "user",
                     "text": user_text,

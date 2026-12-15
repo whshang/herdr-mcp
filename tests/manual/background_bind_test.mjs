@@ -299,14 +299,15 @@ function targetListener(tab) {
     }
     if (msg?.type === "h2w_get_convkey") {
       const convKey = targetSeeded ? PROJECT_TARGET : null;
-      if (convKey && msg.refreshObservation === true) {
+      const regConvKey = convKey || (tab.accountNativeIdentity ? PROJECT_KEY : null);
+      if (regConvKey && msg.refreshObservation === true) {
         onMsg(
           {
             type: "h2w_register",
-            convKey,
+            convKey: regConvKey,
             url: tab.url,
             site: "chatgpt",
-            accountNativeIdentity: null,
+            accountNativeIdentity: tab.accountNativeIdentity || null,
             browserProjects: [],
             browserCurrentProjectId: null,
             browserCurrentProjectName: null,
@@ -1017,6 +1018,7 @@ function installContentScript(
     id: tabId,
     url,
     contentRegistered: false,
+    accountNativeIdentity,
     listener: (msg, _sender, sendResponse) => {
       if (msg?.type === "h2w_get_convkey") {
         // Mirror the real content script: this read handshake is opaque and
@@ -2931,7 +2933,7 @@ console.log("\n[project handoff]");
   sourceProbeLooksSeeded = true;
   const manualCreateBefore = tabCreateCount;
   const manualUpdateBefore = tabUpdateCount;
-  installContentScript(401, PROJECT_SOURCE_URL, PROJECT_SOURCE);
+  installContentScript(401, PROJECT_SOURCE_URL, PROJECT_SOURCE, "chatgpt", null, null, "acct-iso-401");
   let resolveBind;
   const bindP = new Promise((r) => { resolveBind = r; });
   onMsg({
@@ -2954,6 +2956,7 @@ console.log("\n[project handoff]");
     convKey: PROJECT_SOURCE,
     url: PROJECT_SOURCE_URL,
     site: "chatgpt",
+    accountNativeIdentity: "acct-iso-401",
     browserAppKeywords: ["herdr-custom"],
   }, { tab: { id: 401, url: PROJECT_SOURCE_URL } }, (r) => resolveRegisterApp(r));
   const registeredApp = await registerAppP;
@@ -3188,7 +3191,7 @@ console.log("\n[project handoff]");
   targetProbeCount = 0;
   targetSeedCount = 0;
   seedTemplateCaptures = [];
-  installContentScript(401, PROJECT_SOURCE_URL, PROJECT_SOURCE);
+  installContentScript(401, PROJECT_SOURCE_URL, PROJECT_SOURCE, "chatgpt", null, null, "acct-iso-401");
   tabs.get(401).active = true;
   let resolveRebind;
   const rebindP = new Promise((r) => { resolveRebind = r; });
@@ -3237,7 +3240,7 @@ console.log("\n[project handoff]");
       && continuityTurnRequests.at(-1)?.continuity_id === durableContinuityId
       && continuityTurnRequests.at(-1)?.project_id === PROJECT_ID
       && continuityTurnRequests.at(-1)?.provider === "chatgpt"
-      && continuityTurnRequests.at(-1)?.account == null
+      && continuityTurnRequests.at(-1)?.account === "bra_acct-iso-401"
       && continuityTurnRequests.at(-1)?.project === PROJECT_ID
       && String(continuityTurnRequests.at(-1)?.title || "").includes("herdr-mcp")
       && continuityTurnRequests.at(-1)?.role === "user"
@@ -3322,7 +3325,7 @@ console.log("\n[project handoff]");
     "Auto-on Project handoff switches only the active conversation target");
 
   const staleSourceTabId = 406;
-  installContentScript(staleSourceTabId, PROJECT_SOURCE_URL, PROJECT_SOURCE);
+  installContentScript(staleSourceTabId, PROJECT_SOURCE_URL, PROJECT_SOURCE, "chatgpt", null, null, "acct-iso-401");
   const transferCountBeforeStaleAuto = Object.keys(storage.herdrConversationTransfers || {}).length;
   let resolveStaleAuto;
   const staleAutoP = new Promise((r) => { resolveStaleAuto = r; });
@@ -5153,16 +5156,30 @@ console.log("\n[#834 dispatch-bound conversations journal into the Runtime-owned
 
     // A Runtime that cannot answer is not evidence that the chain is missing:
     // the turn stays journaled-incomplete and nothing is invented.
+    const transportConv = "https://chatgpt.com/c/834-transport";
+    installContentScript(648, transportConv, transportConv, "chatgpt", null, null, "acct-834");
+    tabs.get(648).active = true;
+    tabs.get(648).contentRegistered = true;
+    await dispatchMessage({
+      type: "h2w_register",
+      site: "chatgpt",
+      convKey: transportConv,
+      url: transportConv,
+      accountNativeIdentity: "acct-834",
+      registrationInstanceId: "inst-834-648",
+      documentGeneration: 1,
+      registrationAttempt: 1,
+    }, { tab: { id: 648, url: transportConv }, frameId: 0, documentId: "doc-834-648", documentLifecycle: "active" });
     const transportResolveBefore = continuityResolveRequests.length;
     mockContinuityResolveTransportFails = true;
     let resolveTransport;
     const transportP = new Promise((r) => { resolveTransport = r; });
     onMsg({
       type: "h2w_turn_started",
-      convKey: "https://chatgpt.com/c/834-transport",
+      convKey: transportConv,
       startedAt: 1700000000400,
       userText: "Runtime 不可达",
-    }, { tab: { id: 648, url: "https://chatgpt.com/c/834-transport" } }, (r) => resolveTransport(r));
+    }, { tab: { id: 648, url: transportConv } }, (r) => resolveTransport(r));
     const transport = await transportP;
     ok(transport?.ok === false && transport?.error === "continuity_unbound",
       "user is never given a fabricated chain when the Runtime is unreachable",

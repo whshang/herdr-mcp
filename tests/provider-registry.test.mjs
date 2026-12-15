@@ -3038,3 +3038,838 @@ test(
     assert.equal(journalAppends[1].continuityId, "hc:deepseek");
   },
 );
+
+test(
+  "user isolates HUD, sidebar handoff state, and transfer read filters by account | Given account A has a binding and an active or recoverable handoff transfer on a shared ChatGPT conversation | When account B opens h2w_page_hud or h2w_state or queries transfer read filters on the same conversation | Then account B sees zero bindings, zero continuity_id, and zero handoff transfer or copy_prompt of account A",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/g/g-p-44444444444444444444444444444444/c/abababab-abab-4bab-8bab-abababababab";
+    const projectKey = "https://chatgpt.com/g/g-p-44444444444444444444444444444444";
+    const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+    const sliceBg = (startMarker, endMarker, what) => {
+      const start = bgSource.indexOf(startMarker);
+      const end = bgSource.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
+      return bgSource.slice(start, end);
+    };
+    const ownershipSource = sliceBg(
+      "// ---- WebChat registration ownership and document generation (begin) ----",
+      "// ---- WebChat registration ownership and document generation (end) ----",
+      "ownership",
+    );
+    const handoffHelpersSource = sliceBg(
+      "function latestTransferForConversation(",
+      "\nasync function markTransfer(",
+      "handoffHelpers",
+    );
+    const hudBranch = sliceBg(
+      '  if (msg?.type === "h2w_page_hud") {',
+      '\n  if (msg?.type === "h2w_set_config") {',
+      "h2w_page_hud",
+    );
+    const stateBranch = sliceBg(
+      '  if (msg?.type === "h2w_state") {',
+      '\n  if (msg?.type === "h2w_browser_webchat_control_set") {',
+      "h2w_state",
+    );
+
+    const bindingsStore = {
+      [`${projectKey}::wA`]: {
+        convKey: projectKey,
+        active_conv_key: conv,
+        project_id: "g-p-44444444444444444444444444444444",
+        workspace_id: "wA",
+        workspace_label: "secret-ws-A (wA)",
+        site: "chatgpt",
+        binding_scope: "project",
+        browser_account_ref: "bra_acctA",
+        browser_session_ref: "brs_acctA",
+        continuity_id: "hc:secret-acctA",
+        tabId: 81,
+        persistence: "explicit",
+      },
+    };
+    const transfersStore = {
+      hh_acctA: {
+        id: "hh_acctA",
+        continuity_id: "hc:secret-acctA",
+        site: "chatgpt",
+        status: "summary_ready",
+        source_conv_key: conv,
+        source_tab_id: 81,
+        source_account_ref: "bra_acctA",
+        source_session_ref: "brs_acctA",
+        source_bindings: [{ workspace_id: "wA" }],
+        project_id: "g-p-44444444444444444444444444444444",
+        canonical_handoff: { message: "继续 continuity_id hc:secret-acctA 秘密交接" },
+        trigger: "manual",
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      hh_failed_pkt: {
+        id: "hh_failed_pkt",
+        site: "chatgpt",
+        status: "failed",
+        error: "handoff_packet_invalid",
+        source_conv_key: conv,
+        source_account_ref: "bra_acctA",
+        created_at: 900,
+        updated_at: 900,
+      },
+      hh_failed_seed: {
+        id: "hh_failed_seed",
+        site: "chatgpt",
+        status: "failed",
+        error: "seed_not_submitted",
+        handoff_text: "legacy packet",
+        target_tab_id: 91,
+        source_conv_key: conv,
+        source_account_ref: "bra_acctA",
+        created_at: 800,
+        updated_at: 800,
+      },
+    };
+    const browserTabScopes = new Map([
+      [81, { provider: "chatgpt", accountRef: "bra_acctB", spaceRef: "g-p-44444444444444444444444444444444", observationGeneration: 2 }],
+    ]);
+    const browserSessionTargets = new Map([
+      ["brs_acctB", { provider: "chatgpt", tabId: 81, convKey: conv, conversationId: "abababab-abab-4bab-8bab-abababababab", accountRef: "bra_acctB", generation: 2 }],
+    ]);
+    const tabRegistrationStates = new Map([
+      [81, { identityStatus: "observed", activeAccountNativeIdentity: "acctB" }],
+    ]);
+
+    const h = new Function(
+      "bindingsStore",
+      "transfersStore",
+      "browserTabScopes",
+      "browserSessionTargets",
+      "tabRegistrationStates",
+      `
+      const H2W_SCRIPT_VERSION = "0.1.265";
+      const CFG = { herdrMcpUrl: "http://127.0.0.1:8772", automationMode: "project", progressTickSec: 5, progressFallbackSec: 30 };
+      const normalizeAutomationMode = (m) => m || "project";
+      const controlCenterLastState = null;
+      const controlCenterSnapshotAt = 0;
+      const reconcileBindingsWithLiveWorkspaces = async (b) => b;
+      const ensureAlive = () => {};
+      const browserEndpoint = { endpoint_ref: "bep_test" };
+      const browserEndpointView = (e) => e;
+      const getOrCreateBrowserProfileSeed = async () => "0".repeat(64);
+      const validBrowserProfileSeed = () => true;
+      const callLog = () => {};
+      const getProviderEntry = (site) => (site === "chatgpt" ? { site: "chatgpt", tier: "core" } : null);
+      const experimentalSiteEnabled = () => true;
+      const configReady = Promise.resolve();
+      const localRuntimeReachable = true;
+      const localRuntimeCheckedAt = 1000;
+      const pushWorkspaceCatalogAt = 1000;
+      const cachedPushWorkspaceCatalog = () => [{ id: "wA", label: "secret-ws-A", panes: [{ id: "wA:p1" }] }];
+      const fetchState = async () => ({ ok: true, workspaces: [{ id: "wA", label: "secret-ws-A", panes: [{ id: "wA:p1" }] }] });
+      const reconcileBindingWorkspaceLabels = async () => {};
+      const canonicalWorkspaceLabel = (b) => b?.workspace_label || b?.workspace_id || null;
+      const aggregateAgentTaskSummary = async () => ({ total: 0 });
+      const runtimeSemanticCapabilities = async () => ({ chat_available: false, chat_providers: [] });
+      const lastIdleNudgeResult = new Map();
+      const getLocale = () => "en";
+      const hudLabels = () => ({});
+      const paceIntervalSec = () => 5;
+      const bindingView = (b) => b;
+      const reconcileTabExecutionState = async () => ({ state: "foreground" });
+      const getBrowserRegistryRecoveryDiagnostics = () => null;
+      const getBrowserRouteRecoveryDiagnostics = () => null;
+      const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+      const loadBindings = async () => structuredClone(bindingsStore);
+      const saveBindings = async () => {};
+      const loadHandoffTransfers = async () => structuredClone(transfersStore);
+      const saveHandoffTransfers = async () => {};
+      const handoffStatusIsActive = (s) => ["summary_requested", "summary_ready", "target_opening", "seed_submitting", "seed_uncertain"].includes(String(s || ""));
+      const bindingDeliveryConvKey = (b) => b?.active_conv_key || b?.convKey || null;
+      const isProjectScopedBinding = (b) => b?.binding_scope === "project" || Boolean(b?.project_id);
+      const bindingRevision = () => "rev-1";
+      const directBindingsForConv = (b, convKey) => Object.entries(b)
+        .filter(([, v]) => v && v.convKey === convKey)
+        .map(([storeKey, v]) => ({ storeKey, ...v }));
+      const bindingsForPageInfo = (b, info, fallback) => {
+        const key = info?.project_key || info?.convKey || fallback;
+        return directBindingsForConv(b, key);
+      };
+      const bindingsForConv = (b, convKey) => Object.entries(b)
+        .filter(([, v]) => v && (v.convKey === convKey || v.active_conv_key === convKey || (v.project_key && String(convKey).startsWith(v.project_key))))
+        .map(([storeKey, v]) => ({ storeKey, ...v }));
+      const bindingKeyForConversationInfo = (info, fallback) => info?.project_key || info?.convKey || fallback || null;
+      const browserPageContextInfoFromSupportedUrl = (url) => {
+        if (!String(url || "").includes("chatgpt.com")) return null;
+        return {
+          site: "chatgpt",
+          convKey: ${JSON.stringify(conv)},
+          url,
+          conversation_id: "abababab-abab-4bab-8bab-abababababab",
+          project_id: "g-p-44444444444444444444444444444444",
+          project_key: ${JSON.stringify(projectKey)},
+        };
+      };
+      const browserConversationInfoFromSupportedUrl = browserPageContextInfoFromSupportedUrl;
+      const conversationInfoForTab = async () => browserPageContextInfoFromSupportedUrl(${JSON.stringify(conv)});
+      const chatGptConversationInfo = browserPageContextInfoFromSupportedUrl;
+      const handoffConversationInfo = (url) => ({
+        ...browserPageContextInfoFromSupportedUrl(url),
+        manual_handoff_available: true,
+        handoff_launch_url: ${JSON.stringify(projectKey + "/project")},
+      });
+      const jsonBridgeSiteForConversation = () => "chatgpt";
+      const automationScopeForConversation = () => ({ enabled: false, global_mode: "off", project_id: "g-p-44444444444444444444444444444444" });
+      const workingPaneMap = () => ({});
+      const chatGptHandoffDurability = async () => ({ state: "unavailable", continuity_id: null });
+      ${ownershipSource.replace("const tabRegistrationStates = new Map();", "// tabRegistrationStates injected")}
+      ${handoffHelpersSource}
+      async function dispatchHud(msg, sender) {
+        return await new Promise((sendResponse) => {
+          ${hudBranch}
+        });
+      }
+      async function dispatchState(msg, sender) {
+        return await new Promise((sendResponse) => {
+          ${stateBranch}
+        });
+      }
+      return {
+        dispatchHud,
+        dispatchState,
+        latestTransferForConversation,
+        activeTransferFromSource,
+        recoverableFailedTransferFromSource,
+        recoverableFailedSeedTransferFromSource,
+        bindingsForTransferSource,
+      };
+      `,
+    )(
+      bindingsStore,
+      transfersStore,
+      browserTabScopes,
+      browserSessionTargets,
+      tabRegistrationStates,
+    );
+
+    const hudB = await h.dispatchHud(
+      { type: "h2w_page_hud", convKey: conv },
+      { tab: { id: 81, url: conv }, frameId: 0, documentLifecycle: "active" },
+    );
+    assert.equal(hudB.bound, false, "account B HUD must not report account A bindings as bound");
+    assert.equal(hudB.continuity_id, null, "account B HUD must not expose account A continuity_id");
+    assert.equal(hudB.handoff, null, "account B HUD must not expose account A handoff or copy_prompt");
+
+    const stateB = await h.dispatchState(
+      { type: "h2w_state", tabId: 81, convKey: conv },
+      { tab: { id: 81, url: conv }, frameId: 0, documentLifecycle: "active" },
+    );
+    assert.equal(stateB.sessionBindings.length, 0);
+    assert.equal(stateB.handoff, null, "account B h2w_state must not expose account A handoff");
+
+    assert.equal(h.latestTransferForConversation(transfersStore, conv, { accountRef: "bra_acctB" }), null);
+    assert.equal(h.activeTransferFromSource(transfersStore, conv, { accountRef: "bra_acctB" }), null);
+    assert.equal(h.recoverableFailedTransferFromSource(transfersStore, conv, { accountRef: "bra_acctB" }), null);
+    assert.equal(h.recoverableFailedSeedTransferFromSource(transfersStore, conv, { accountRef: "bra_acctB" }), null);
+    assert.equal(
+      h.bindingsForTransferSource(bindingsStore, {
+        source_conv_key: conv,
+        source_account_ref: "bra_acctB",
+        source_bindings: [{ workspace_id: "wA" }],
+      }).length,
+      0,
+    );
+
+    assert.equal(h.latestTransferForConversation(transfersStore, conv, { accountRef: "bra_acctA" })?.id, "hh_acctA");
+    assert.equal(h.activeTransferFromSource(transfersStore, conv, { accountRef: "bra_acctA" })?.id, "hh_acctA");
+    assert.equal(h.recoverableFailedTransferFromSource(transfersStore, conv)?.id, "hh_failed_pkt");
+    assert.equal(h.recoverableFailedSeedTransferFromSource(transfersStore, conv)?.id, "hh_failed_seed");
+    assert.equal(h.bindingsForTransferSource(bindingsStore, transfersStore.hh_acctA).length, 1);
+  },
+);
+
+test(
+  "user blocks accountless auto-bind watches and unobserved account-required turn_started and backfill resolves while keeping z.ai and deepseek working | Given an unobserved ChatGPT tab without accountRef and a watched ChatGPT tab with missing accountRef | When noteAutoBindWatch, autoBindWatchedSession, h2w_turn_started, or h2w_continuity_backfill runs | Then zero bindings are created and zero unscoped continuity resolves or writes occur, while z.ai and deepseek continue to journal without accountRef",
+  { timeout: 10_000 },
+  async () => {
+    const conv = "https://chatgpt.com/c/67676767-6767-4676-8676-676767676767";
+    const convLegacy = "https://chatgpt.com/c/68686868-6868-4686-8686-686868686868";
+    const zaiConv = "https://chat.z.ai/c/zai-acc8-check";
+    const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+    const sliceBg = (startMarker, endMarker, what) => {
+      const start = bgSource.indexOf(startMarker);
+      const end = bgSource.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
+      return bgSource.slice(start, end);
+    };
+    const ownershipSource = sliceBg(
+      "// ---- WebChat registration ownership and document generation (begin) ----",
+      "// ---- WebChat registration ownership and document generation (end) ----",
+      "ownership",
+    );
+    const backfillCheckSource = sliceBg(
+      "function continuityBackfillScopeCheck(",
+      "\nasync function requestOwnedTabSnapshot(",
+      "continuityBackfillScopeCheck",
+    );
+    const autoBindSource = sliceBg(
+      "const AUTO_BIND_WATCH_TTL_MS =",
+      "\nasync function aggregateAgentTaskSummary(",
+      "autoBind",
+    );
+    const turnStartedSource = sliceBg(
+      '  if (msg?.type === "h2w_turn_started") {',
+      '\n  if (msg?.type === "h2w_continuity_backfill") {',
+      "h2w_turn_started",
+    );
+    const backfillSource = sliceBg(
+      '  if (msg?.type === "h2w_continuity_backfill") {',
+      '\n  if (msg?.type === "h2w_browser_result") {',
+      "h2w_continuity_backfill",
+    );
+
+    const bindingsStore = {
+      [`${convLegacy}::wLegacy`]: {
+        convKey: convLegacy,
+        workspace_id: "wLegacy",
+        site: "chatgpt",
+        tabId: 97,
+        continuity_id: "hc:legacy-with-id-no-acct",
+        persistence: "explicit",
+      },
+      [`${zaiConv}::wZ`]: {
+        convKey: zaiConv,
+        workspace_id: "wZ",
+        site: "z.ai",
+        tabId: 96,
+        continuity_id: "hc:zai-acc8",
+        persistence: "explicit",
+      },
+    };
+    const resolveCalls = [];
+    const journalAppends = [];
+    const browserTabScopes = new Map();
+    const browserSessionTargets = new Map();
+    const tabRegistrationStates = new Map();
+
+    const h = new Function(
+      "bindingsStore",
+      "resolveCalls",
+      "journalAppends",
+      "browserTabScopes",
+      "browserSessionTargets",
+      "tabRegistrationStates",
+      `
+      const AUTO_BIND_STORAGE_KEY = "herdrAutoBindState";
+      const browserEndpoint = { device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV", endpoint_ref: "bep_test" };
+      const browserEndpointView = (e) => e;
+      const getOrCreateBrowserProfileSeed = async () => "0".repeat(64);
+      const validBrowserProfileSeed = () => true;
+      const callLog = () => {};
+      const warnLog = () => {};
+      const getProviderEntry = (site) => (site === "chatgpt" || site === "z.ai" ? { site, tier: "core" } : null);
+      const experimentalSiteEnabled = () => true;
+      const configReady = Promise.resolve();
+      const postSourceTurnObserve = async () => {};
+      const sourceTurnEndpointProvenance = async () => ({});
+      const holdSourceTurnForLateSession = () => {};
+      const dropHeldSourceTurn = () => {};
+      const SOURCE_TURN_REGISTRATION_CODE = "browser_source_session_not_found";
+      const browserPageContextInfoFromSupportedUrl = (url) => (
+        String(url).includes("chat.z.ai")
+          ? { site: "z.ai", convKey: url, conversation_id: "zai-acc8-check", project_id: null }
+          : { site: "chatgpt", convKey: url, conversation_id: "67676767-6767-4676-8676-676767676767", project_id: null }
+      );
+      const browserConversationInfoFromSupportedUrl = browserPageContextInfoFromSupportedUrl;
+      const bindingsForConv = (b, convKey) => Object.entries(b)
+        .filter(([, v]) => v && v.convKey === convKey)
+        .map(([storeKey, v]) => ({ storeKey, ...v }));
+      const bindingsForPageInfo = (b, info, fallback) => bindingsForConv(b, info?.convKey || fallback);
+      const normalizeWorkspaceId = (b) => b?.workspace_id || null;
+      const loadBindings = async () => structuredClone(bindingsStore);
+      const saveBindings = async (next) => { Object.assign(bindingsStore, next); };
+      const fetchAgentTaskInbox = async () => ({ ok: true, tasks: [{ workspace_id: "wAuto", terminal: true }] });
+      const fetchStateFresh = async () => ({ ok: true, workspaces: [{ id: "wAuto", label: "Auto WS", roots: ["/tmp"] }] });
+      const buildWorkspaceBindingRecord = async (input) => ({
+        convKey: input.bindingKey,
+        workspace_id: input.workspaceId,
+        site: input.pageInfo?.site || "chatgpt",
+        continuity_id: input.continuityId,
+        persistence: input.persistence,
+      });
+      const bindingStoreKey = (c, w) => c + "::" + w;
+      const workspaceTitleWithId = ({ id }) => id;
+      const newContinuityId = () => "hc:auto-new";
+      const bindingRevision = () => "rev";
+      const reconcileProgressTimers = () => {};
+      const ensurePushStream = () => {};
+      const broadcastControlMessage = () => {};
+      const routeAgentTaskInboxWake = async () => ({ wake: true });
+      const resolveJournalContinuityId = async (convKey, scope) => {
+        resolveCalls.push({ convKey, scope });
+        return "hc:should-not-resolve";
+      };
+      const journalAppendContinuityTurn = async (p) => { journalAppends.push(p); return { ok: true, durable: true }; };
+      const journalAppendFinalizedTurn = async (p) => { journalAppends.push(p); return { ok: true, durable: true }; };
+      const chrome = {
+        storage: { session: { get: async () => ({}), set: async () => {} } },
+        tabs: { get: async (id) => ({ id, url: id === 96 ? ${JSON.stringify(zaiConv)} : ${JSON.stringify(conv)} }) },
+      };
+      ${ownershipSource.replace("const tabRegistrationStates = new Map();", "// tabRegistrationStates injected")}
+      ${backfillCheckSource}
+      ${autoBindSource}
+      async function dispatchTurnStarted(msg, sender) {
+        return await new Promise((sendResponse) => {
+          ${turnStartedSource}
+        });
+      }
+      async function dispatchBackfill(msg, sender) {
+        return await new Promise((sendResponse) => {
+          ${backfillSource}
+        });
+      }
+      return { noteAutoBindWatch, autoBindWatchedSession, dispatchTurnStarted, dispatchBackfill };
+      `,
+    )(
+      bindingsStore,
+      resolveCalls,
+      journalAppends,
+      browserTabScopes,
+      browserSessionTargets,
+      tabRegistrationStates,
+    );
+
+    const watch = await h.noteAutoBindWatch({
+      sessionRef: "brs_no_acct",
+      convKey: conv,
+      bindingKey: conv,
+      pageInfo: { site: "chatgpt", convKey: conv },
+      tabId: 95,
+      tabUrl: conv,
+      generation: 1,
+      accountRef: null,
+      site: "chatgpt",
+    });
+    assert.equal(watch, null, "accountless ChatGPT auto-bind watch must not be created");
+
+    const boundWithoutAccount = await h.autoBindWatchedSession({
+      browser_session_ref: "brs_no_acct",
+      convKey: conv,
+      binding_key: conv,
+      pageInfo: { site: "chatgpt", convKey: conv },
+      tabId: 95,
+      tabUrl: conv,
+      generation: 1,
+      account_ref: null,
+      site: "chatgpt",
+    });
+    assert.equal(boundWithoutAccount, null, "accountless ChatGPT watch must not auto-bind");
+    assert.equal(bindingsStore[`${conv}::wAuto`], undefined);
+
+    const unobservedSender = { tab: { id: 95, url: conv }, frameId: 0, documentLifecycle: "active" };
+    const startedRes = await h.dispatchTurnStarted({
+      type: "h2w_turn_started",
+      convKey: conv,
+      userText: "unobserved turn started",
+      startedAt: 1000,
+    }, unobservedSender);
+    assert.equal(startedRes?.ok, false);
+    assert.equal(resolveCalls.length, 0,
+      "unobserved ChatGPT h2w_turn_started must not call resolveJournalContinuityId without accountRef");
+
+    const backfillRes = await h.dispatchBackfill({
+      type: "h2w_continuity_backfill",
+      convKey: conv,
+      userText: "unobserved backfill user",
+      assistantText: "unobserved backfill assistant",
+    }, unobservedSender);
+    assert.equal(backfillRes?.ok, false);
+    assert.equal(resolveCalls.length, 0,
+      "unobserved ChatGPT h2w_continuity_backfill must not call resolveJournalContinuityId without accountRef");
+    assert.equal(journalAppends.length, 0);
+
+    // Legacy binding holding continuity_id without browser_account_ref must also block unobserved writes.
+    const legacyUnobservedSender = { tab: { id: 97, url: convLegacy }, frameId: 0, documentLifecycle: "active" };
+    const legacyStarted = await h.dispatchTurnStarted({
+      type: "h2w_turn_started",
+      convKey: convLegacy,
+      userText: "unobserved legacy turn started",
+      startedAt: 1050,
+    }, legacyUnobservedSender);
+    assert.equal(legacyStarted?.ok, false);
+    assert.equal(legacyStarted?.error, "continuity_account_unavailable");
+    const legacyBackfill = await h.dispatchBackfill({
+      type: "h2w_continuity_backfill",
+      convKey: convLegacy,
+      userText: "unobserved legacy backfill",
+      assistantText: "unobserved legacy reply",
+    }, legacyUnobservedSender);
+    assert.equal(legacyBackfill?.ok, false);
+    assert.equal(legacyBackfill?.error, "continuity_account_unavailable");
+    assert.equal(journalAppends.length, 0);
+
+    // z.ai without accountRef continues journaling cleanly.
+    const zaiRes = await h.dispatchTurnStarted({
+      type: "h2w_turn_started",
+      convKey: zaiConv,
+      userText: "zai turn started",
+      startedAt: 1100,
+    }, { tab: { id: 96, url: zaiConv }, frameId: 0, documentLifecycle: "active" });
+    assert.equal(zaiRes?.ok, true);
+    assert.equal(journalAppends.length, 1);
+    assert.equal(journalAppends[0].continuityId, "hc:zai-acc8");
+  },
+);
+
+test(
+  "user blocks cross-account handoff seed insert and submit in wake.js while preserving main behavior without expectedAccountRef | Given a handoff transfer with source_account_ref vs one without | When seedHandoffIntoTarget dispatches h2w_handoff_seed into wake.js on an account-B, unobserved, mid-flight-switching, or accountless page | Then mismatched, unobserved, and switched pages never insert or submit and mark the transfer failed while accountless transfers keep main commit behavior",
+  { timeout: 10_000 },
+  async () => {
+    const projectId = "g-p-66666666666666666666666666666666";
+    const conv = `https://chatgpt.com/g/${projectId}/c/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee`;
+    const bgSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+    const wakeSource = readFileSync(new URL("../extension/content/wake.js", import.meta.url), "utf8");
+    const sliceFrom = (source, startMarker, endMarker, what) => {
+      const start = source.indexOf(startMarker);
+      const end = source.indexOf(endMarker, start);
+      assert.ok(start >= 0 && end > start, `${what} must remain extractable`);
+      return source.slice(start, end);
+    };
+    const seedHandoffSource = sliceFrom(
+      bgSource,
+      "async function seedHandoffIntoTarget(",
+      "\nfunction manualChatGptProjectHandoff(",
+      "seedHandoffIntoTarget",
+    );
+    const guardUtilsSource = sliceFrom(
+      wakeSource,
+      "  function activeActuationGuard() {",
+      "\n  function mainWorldCommitted(",
+      "activeActuationGuardUtils",
+    );
+    const performWakeSource = sliceFrom(
+      wakeSource,
+      "  async function performWake(data) {",
+      "\n  // ---- Delivery confirmation on SpeaksJSON sites ----",
+      "performWake",
+    );
+    const handoffSeedBranch = sliceFrom(
+      wakeSource,
+      '      if (msg?.type === "h2w_handoff_seed") {',
+      '\n      if (msg?.type === "h2w_handoff_probe") {',
+      "h2w_handoff_seed",
+    );
+
+    const state = {
+      liveIdentity: "acctB",
+      registeredAccountRef: "bra_acctB",
+      registeredNative: "acctB",
+      registerResult: null,
+      switchOnComposerIdle: false,
+      clearRegisteredOnSubmit: false,
+      switchLiveAfterSubmit: false,
+      stats: {
+        seedMsgs: [],
+        probeCalls: 0,
+        registerCalls: [],
+        insertMainCalls: [],
+        submitMainCalls: [],
+        fillCalls: 0,
+        sendCalls: 0,
+        commits: [],
+      },
+    };
+    const transfersStore = {
+      ht_acctB: {
+        id: "ht_acctB",
+        site: "chatgpt",
+        trigger: "automatic",
+        source_account_ref: "bra_acctA",
+        handoff_text: "handoff body B",
+        status: "target_opening",
+      },
+      ht_unobs: {
+        id: "ht_unobs",
+        site: "chatgpt",
+        trigger: "automatic",
+        source_account_ref: "bra_acctA",
+        handoff_text: "handoff body unobs",
+        status: "target_opening",
+      },
+      ht_switch: {
+        id: "ht_switch",
+        site: "chatgpt",
+        trigger: "automatic",
+        source_account_ref: "bra_acctA",
+        handoff_text: "handoff body switch",
+        status: "target_opening",
+      },
+      ht_no_acct: {
+        id: "ht_no_acct",
+        site: "chatgpt",
+        trigger: "automatic",
+        handoff_text: "handoff body no acct",
+        status: "target_opening",
+      },
+      ht_sw_restart: {
+        id: "ht_sw_restart",
+        site: "chatgpt",
+        trigger: "automatic",
+        source_account_ref: "bra_acctA",
+        handoff_text: "handoff body sw restart",
+        status: "target_opening",
+      },
+      ht_route_rereg: {
+        id: "ht_route_rereg",
+        site: "chatgpt",
+        trigger: "automatic",
+        source_account_ref: "bra_acctA",
+        handoff_text: "handoff body route rereg",
+        status: "target_opening",
+      },
+      ht_post_submit_switch: {
+        id: "ht_post_submit_switch",
+        site: "chatgpt",
+        trigger: "automatic",
+        source_account_ref: "bra_acctA",
+        handoff_text: "handoff body post submit switch",
+        status: "target_opening",
+      },
+    };
+
+    const h = new Function(
+      "state",
+      "transfersStore",
+      `
+      const loadHandoffTransfers = async () => structuredClone(transfersStore);
+      const markTransfer = async (id, patch) => { transfersStore[id] = { ...transfersStore[id], ...patch }; return transfersStore[id]; };
+      const durableChainWindow = async () => ({ durable: false, turn_count: 0 });
+      const prepareCanonicalBrowserHandoff = async () => ({ ok: false });
+      const buildHandoffSeed = ({ packet }) => packet;
+      const localizedText = () => "{handoff}";
+      const automationRuntimeGate = async () => ({ ok: true });
+      const manualChatGptProjectHandoff = () => false;
+      const probeHandoffTargetSeed = async () => { state.stats.probeCalls += 1; return null; };
+      const handoffSeedFailureIsDeliveryUncertain = () => false;
+      const commitHandoffTransfer = async (id, convKey, tabId) => {
+        state.stats.commits.push({ id, convKey, tabId });
+        transfersStore[id].status = "committed";
+        return { ok: true, id, targetConvKey: convKey, targetTabId: tabId };
+      };
+      const sendHandoffTabMessage = async (_tabId, _site, msg) => {
+        state.stats.seedMsgs.push(msg);
+        return await dispatchHandoffSeed(msg);
+      };
+      ${seedHandoffSource}
+
+      // ---- Wake-side context for h2w_handoff_seed + performWake ----
+      const ADAPTER = {
+        name: "chatgpt",
+        needsMainWorldInsert: true,
+        getConversationKey: () => ${JSON.stringify(conv)},
+        getWatchMainWorldSelector: () => "div[contenteditable='true']",
+        getInputEl: () => ({ style: {}, innerText: "", textContent: "" }),
+        inputHasContent: () => false,
+        fillInput: () => { state.stats.fillCalls += 1; },
+        send: () => { state.stats.sendCalls += 1; return true; },
+        getAccountObservation: async () => ({ nativeIdentity: state.liveIdentity }),
+        getSelectedComposerApps: () => [],
+        composerHasOnlyAppPills: () => false,
+      };
+      const chrome = {
+        runtime: {
+          lastError: null,
+          sendMessage(msg, cb) {
+            if (msg?.type === "h2w_insert_main") state.stats.insertMainCalls.push(msg);
+            if (msg?.type === "h2w_submit_main") state.stats.submitMainCalls.push(msg);
+            cb?.({ ok: true });
+          },
+        },
+      };
+      let registeredBrowserAccountRef = state.registeredAccountRef;
+      let registeredAccountNativeIdentity = state.registeredNative;
+      let registeredBrowserSessionRef = null;
+      let registeredBrowserGeneration = 1;
+      let wakeInFlight = false;
+      let activeWakeSiteEpoch = null;
+      let uncertainSubmitWakeNorm = null;
+      let lastWakeNorm = null;
+      let lastWakeAt = 0;
+      let conversationHealth = {};
+      const CONVERSATION_HEALTH = { markReplyWaiting: (c) => c };
+      const markConversationState = () => {};
+      const currentExperimentalSiteEpoch = () => 1;
+      const runtimeAlive = () => true;
+      const isExperimentalSiteEpochCurrent = (ep) => ep === 1;
+      const isWakeSiteRequestCurrent = () => true;
+      const ensureConversationHealth = async () => {};
+      const currentHerdrRequiredApps = () => [];
+      const normalizeHerdrMentionAlias = (a) => String(a || "");
+      const normText = (s) => String(s || "").trim();
+      const wait = async () => {};
+      const waitForComposerIdle = async () => {
+        if (state.switchOnComposerIdle) {
+          state.liveIdentity = "acctB";
+        }
+        return true;
+      };
+      const composerBusyReason = () => null;
+      const startPermissionWatch = () => {};
+      const noteWakeResult = () => {};
+      const clearUncertainSubmit = () => {};
+      const noteUncertainSubmit = () => {};
+      const clearComposer = async () => {};
+      const ensureCommitted = async (text) => {
+        const check = await verifyActiveActuationGuard();
+        if (!check.ok) return false;
+        const r = await insertMainWorld(text, ADAPTER.getWatchMainWorldSelector());
+        return Boolean(r?.ok);
+      };
+      const submitChatGptOnce = async (opts = {}) => {
+        const guard = opts.actuationGuard || null;
+        if (guard) {
+          const c = await guard.verify();
+          if (!c.ok) return { ok: false, attempted: false, identityInvalidated: true, error: c.reason };
+          guard.noteAttempted();
+        }
+        await submitMainWorld(ADAPTER.getWatchMainWorldSelector());
+        if (state.clearRegisteredOnSubmit) {
+          registeredBrowserAccountRef = null;
+          registeredAccountNativeIdentity = null;
+        }
+        if (state.switchLiveAfterSubmit) {
+          state.liveIdentity = "acctB";
+        }
+        if (guard) {
+          const postCheck = await guard.verify();
+          if (!postCheck.ok) {
+            return {
+              ok: false,
+              attempted: true,
+              uncertain: true,
+              identityInvalidated: true,
+              error: postCheck.reason,
+            };
+          }
+        }
+        return { ok: true, attempted: true };
+      };
+      const resetRegistrationOnAccountSwitch = (nextIdentity) => {
+        registeredBrowserAccountRef = null;
+        registeredAccountNativeIdentity = null;
+        state.liveIdentity = nextIdentity ?? state.liveIdentity;
+      };
+      const registerCurrentConversation = async (reason, options) => {
+        state.stats.registerCalls.push({ reason, options: options || null, insertsBefore: state.stats.insertMainCalls.length });
+        if (state.registerResult) {
+          registeredBrowserAccountRef = state.registerResult.accountRef;
+          registeredAccountNativeIdentity = state.registerResult.nativeIdentity;
+        } else if (state.registerResult === null) {
+          registeredBrowserAccountRef = null;
+          registeredAccountNativeIdentity = null;
+        }
+        return state.registerResult || null;
+      };
+      const waitForHandoffTarget = async () => ({ seedConfirmed: true, targetConvKey: ${JSON.stringify(conv + "-target")} });
+      ${guardUtilsSource}
+      ${performWakeSource}
+      async function dispatchHandoffSeed(msg) {
+        registeredBrowserAccountRef = state.registeredAccountRef;
+        registeredAccountNativeIdentity = state.registeredNative;
+        return await new Promise((sendResponse) => {
+          ${handoffSeedBranch}
+        });
+      }
+      return { seedHandoffIntoTarget };
+      `,
+    )(state, transfersStore);
+
+    // 1. Account-B page blocks before any insert/submit/probe and marks transfer failed.
+    const resB = await h.seedHandoffIntoTarget("ht_acctB", 201);
+    assert.equal(state.stats.seedMsgs[0]?.expectedAccountRef, "bra_acctA");
+    assert.equal(resB?.ok, false);
+    assert.equal(resB?.error, "handoff_account_mismatch");
+    assert.equal(transfersStore.ht_acctB.status, "failed");
+    assert.equal(transfersStore.ht_acctB.error, "handoff_account_mismatch");
+    assert.equal(state.stats.insertMainCalls.length, 0);
+    assert.equal(state.stats.submitMainCalls.length, 0);
+    assert.equal(state.stats.fillCalls, 0);
+    assert.equal(state.stats.sendCalls, 0);
+    assert.equal(state.stats.probeCalls, 0);
+
+    // 2. Unobserved page (registration gives no accountRef) fails closed with zero page side effects.
+    state.registeredAccountRef = null;
+    state.registeredNative = null;
+    state.liveIdentity = null;
+    state.registerResult = null;
+    const resUnobs = await h.seedHandoffIntoTarget("ht_unobs", 202);
+    assert.equal(resUnobs?.ok, false);
+    assert.equal(resUnobs?.error, "handoff_account_unavailable");
+    assert.equal(transfersStore.ht_unobs.status, "failed");
+    assert.equal(transfersStore.ht_unobs.error, "handoff_account_unavailable");
+    assert.equal(state.stats.insertMainCalls.length, 0);
+    assert.equal(state.stats.submitMainCalls.length, 0);
+    assert.equal(state.stats.probeCalls, 0);
+
+    // 3. Mid-flight switch from A -> B before insertion aborts inside performWake with attempted: false.
+    state.registeredAccountRef = "bra_acctA";
+    state.registeredNative = "acctA";
+    state.liveIdentity = "acctA";
+    state.registerResult = { accountRef: "bra_acctA", nativeIdentity: "acctA" };
+    state.switchOnComposerIdle = true;
+    const resSwitch = await h.seedHandoffIntoTarget("ht_switch", 203);
+    assert.equal(resSwitch?.ok, false);
+    assert.equal(resSwitch?.error, "handoff_account_mismatch");
+    assert.equal(transfersStore.ht_switch.status, "failed");
+    assert.equal(state.stats.insertMainCalls.length, 0);
+    assert.equal(state.stats.submitMainCalls.length, 0);
+    assert.equal(state.stats.probeCalls, 0);
+
+    // 4. Transfer without source_account_ref omits expectedAccountRef and commits with main behavior.
+    state.switchOnComposerIdle = false;
+    state.registeredAccountRef = "bra_acctB";
+    state.registeredNative = "acctB";
+    state.liveIdentity = "acctB";
+    const resNoAcct = await h.seedHandoffIntoTarget("ht_no_acct", 204);
+    assert.equal(state.stats.seedMsgs.at(-1)?.expectedAccountRef, undefined);
+    assert.equal(resNoAcct?.ok, true);
+    assert.equal(transfersStore.ht_no_acct.status, "committed");
+    assert.equal(state.stats.insertMainCalls.length, 1);
+    assert.equal(state.stats.submitMainCalls.length, 1);
+
+    // 5. BLOCK 3: cached account A across MV3 SW restart still runs refreshObservation registration before insert.
+    state.registeredAccountRef = "bra_acctA";
+    state.registeredNative = "acctA";
+    state.liveIdentity = "acctA";
+    state.registerResult = { accountRef: "bra_acctA", nativeIdentity: "acctA" };
+    const regBeforeSwRestart = state.stats.registerCalls.length;
+    const insertsBeforeSwRestart = state.stats.insertMainCalls.length;
+    const resSwRestart = await h.seedHandoffIntoTarget("ht_sw_restart", 205);
+    assert.equal(resSwRestart?.ok, true);
+    assert.equal(transfersStore.ht_sw_restart.status, "committed");
+    assert.ok(state.stats.registerCalls.length > regBeforeSwRestart);
+    assert.equal(state.stats.registerCalls.at(-1)?.reason, "handoff-identity-check");
+    assert.equal(state.stats.registerCalls.at(-1)?.options?.refreshObservation, true);
+    assert.equal(state.stats.registerCalls.at(-1)?.insertsBefore, insertsBeforeSwRestart);
+
+    // 6. BLOCK 2: same-account route re-registration (/project -> /c/<id>) nulling registered* during submit keeps ok.
+    state.clearRegisteredOnSubmit = true;
+    state.switchLiveAfterSubmit = false;
+    const resRouteRereg = await h.seedHandoffIntoTarget("ht_route_rereg", 206);
+    assert.equal(resRouteRereg?.ok, true);
+    assert.equal(transfersStore.ht_route_rereg.status, "committed");
+
+    // 7. BLOCK 1: post-submit A -> B switch (attempted: true, identityInvalidated: true) -> seed_uncertain, no probe.
+    state.clearRegisteredOnSubmit = false;
+    state.switchLiveAfterSubmit = true;
+    const probesBeforePostSubmit = state.stats.probeCalls;
+    const commitsBeforePostSubmit = state.stats.commits.length;
+    const resPostSubmitSwitch = await h.seedHandoffIntoTarget("ht_post_submit_switch", 207);
+    assert.equal(resPostSubmitSwitch?.ok, false);
+    assert.equal(resPostSubmitSwitch?.error, "seed_delivery_uncertain");
+    assert.equal(transfersStore.ht_post_submit_switch.status, "seed_uncertain");
+    assert.equal(transfersStore.ht_post_submit_switch.target_tab_id, 207);
+    assert.equal(transfersStore.ht_post_submit_switch.error, "seed_delivery_uncertain:handoff_account_mismatch");
+    assert.equal(state.stats.probeCalls, probesBeforePostSubmit);
+    assert.equal(state.stats.commits.length, commitsBeforePostSubmit);
+  },
+);
