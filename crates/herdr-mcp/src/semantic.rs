@@ -13,10 +13,19 @@ use url::Url;
 
 const CHAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const CHAT_POOL_BUDGET: Duration = Duration::from_secs(12);
+/// Edge Worker background chat pool budget (`SEMANTIC_BACKGROUND_CHAT_BUDGET_MS`
+/// in `edge/cloudflare/src/semantic-proxy.ts`). Keep both files in sync so the
+/// client neither aborts while the Worker is still finishing nor outlives it.
+const EDGE_BACKGROUND_CHAT_BUDGET: Duration = Duration::from_secs(60);
+/// Network round-trip margin added on top of `EDGE_BACKGROUND_CHAT_BUDGET` so a
+/// legitimate near-deadline Edge response arrives before the client times out.
+const EDGE_BACKGROUND_NETWORK_MARGIN: Duration = Duration::from_secs(5);
 /// Background callers (summaries, digests, memory compaction) are not latency
-/// sensitive, so they get a far larger allowance than interactive calls.
-const BACKGROUND_CHAT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
-const BACKGROUND_CHAT_POOL_BUDGET: Duration = Duration::from_secs(30);
+/// sensitive, so they get a budget aligned with the Edge Worker's background
+/// pool budget plus network margin.
+const BACKGROUND_CHAT_ATTEMPT_TIMEOUT: Duration =
+    EDGE_BACKGROUND_CHAT_BUDGET.saturating_add(EDGE_BACKGROUND_NETWORK_MARGIN);
+const BACKGROUND_CHAT_POOL_BUDGET: Duration = BACKGROUND_CHAT_ATTEMPT_TIMEOUT;
 /// Rolling one-hour cap on background chat calls so an automation loop cannot
 /// drain provider quota that interactive callers depend on.
 const BACKGROUND_CHAT_HOURLY_CAP: usize = 120;
@@ -837,8 +846,9 @@ impl SemanticService {
         !self.chat_providers.is_empty()
     }
 
-    /// Background-tier chat: 10s per route attempt, 30s total, separate
-    /// cooldown state, and subject to the hourly background call cap.
+    /// Background-tier chat: 65s per route attempt and pool total (60s Edge Worker
+    /// background budget plus 5s network margin), separate cooldown state, and
+    /// subject to the hourly background call cap.
     pub fn chat_background(
         &self,
         messages: &[SemanticChatMessage],
@@ -2210,21 +2220,105 @@ mod tests {
         clear_route_pool_state();
     }
 
+    /// user caller | Given foreground and background semantic tiers | When
+    /// chat budgets and capability metadata are inspected | Then foreground
+    /// stays at 5s/12s while background aligns with the 60s Edge budget plus 5s
+    /// network margin (65s) under its own `background:` cooldown scope.
     #[test]
     fn background_tier_gets_long_budget_and_its_own_cooldown_scope() {
+        let _guard = crate::test_env::lock();
+        clear_route_pool_state();
+
         let foreground = SemanticTier::Foreground.chat_budget(Duration::from_secs(600));
         assert_eq!(foreground.attempt, CHAT_ATTEMPT_TIMEOUT);
         assert_eq!(foreground.total, CHAT_POOL_BUDGET);
         assert_eq!(foreground.cooldown_scope, "");
 
         let background = SemanticTier::Background.chat_budget(Duration::from_secs(600));
-        assert_eq!(background.attempt, Duration::from_secs(10));
-        assert_eq!(background.total, Duration::from_secs(30));
+        assert_eq!(
+            background.attempt,
+            EDGE_BACKGROUND_CHAT_BUDGET + EDGE_BACKGROUND_NETWORK_MARGIN
+        );
+        assert_eq!(background.attempt, Duration::from_secs(65));
+        assert_eq!(background.total, Duration::from_secs(65));
         assert_eq!(background.cooldown_scope, "background:");
 
         let capped = SemanticTier::Background.chat_budget(Duration::from_secs(20));
-        assert_eq!(capped.attempt, Duration::from_secs(10));
+        assert_eq!(capped.attempt, Duration::from_secs(20));
         assert_eq!(capped.total, Duration::from_secs(20));
+
+        let capability = SemanticService::test_empty().capability_json();
+        assert_eq!(capability["background_chat"]["attempt_timeout_ms"], 65_000);
+        assert_eq!(capability["background_chat"]["total_budget_ms"], 65_000);
+
+        struct RecordingChatProvider {
+            recorded: std::sync::Arc<Mutex<Vec<Duration>>>,
+        }
+
+        impl SemanticChatProvider for RecordingChatProvider {
+            fn id(&self) -> &str {
+                "recording-route"
+            }
+
+            fn protocol(&self) -> &'static str {
+                "openai-chat"
+            }
+
+            fn chat_with_options(
+                &self,
+                _messages: &[SemanticChatMessage],
+                timeout: Duration,
+                _options: &SemanticChatOptions,
+            ) -> Result<SemanticChatResponse, SemanticError> {
+                self.recorded.lock().unwrap().push(timeout);
+                Ok(SemanticChatResponse {
+                    provider: "recording-route".to_owned(),
+                    model: None,
+                    content: "ok".to_owned(),
+                    usage: None,
+                })
+            }
+        }
+
+        let recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let service = SemanticService {
+            chat_providers: vec![Box::new(RecordingChatProvider {
+                recorded: recorded.clone(),
+            })],
+            retired_routes: Vec::new(),
+        };
+
+        service
+            .chat_background(&chat_messages(), SemanticChatOptions::default())
+            .unwrap();
+        service
+            .chat_with_options(
+                &chat_messages(),
+                Duration::from_secs(600),
+                &SemanticChatOptions::default(),
+            )
+            .unwrap();
+
+        let timeouts = recorded.lock().unwrap();
+        assert_eq!(timeouts.len(), 2);
+        assert!(
+            timeouts[0] > EDGE_BACKGROUND_CHAT_BUDGET
+                && timeouts[0] <= BACKGROUND_CHAT_ATTEMPT_TIMEOUT,
+            "unexpected background timeout: {:?}",
+            timeouts[0]
+        );
+        assert!(
+            timeouts[0] >= Duration::from_secs(64),
+            "background timeout unexpectedly truncated: {:?}",
+            timeouts[0]
+        );
+        assert!(
+            timeouts[1] <= CHAT_ATTEMPT_TIMEOUT,
+            "unexpected foreground timeout: {:?}",
+            timeouts[1]
+        );
+
+        clear_route_pool_state();
     }
 
     #[test]
