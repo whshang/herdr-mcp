@@ -363,9 +363,13 @@ test("user keeps a long cooldown when failures complete out of order | Given a c
   }, async () => {
     // Two requests are in flight on the same route before either failure is
     // recorded, so their completions can arrive in either order.
+    // Register both arrival waits before starting the requests: a request
+    // can reach the provider before this line runs, and an arrival signalled
+    // with no registered waiter would leave the wait pending forever.
+    const arrived = Promise.all([arrivedAt(0), arrivedAt(1)]);
     const firstRequest = handleSemanticProxy(chatRequest(BODY), env);
     const secondRequest = handleSemanticProxy(chatRequest(BODY), env);
-    await Promise.all([arrivedAt(0), arrivedAt(1)]);
+    await arrived;
 
     // The credential failure lands first and earns the fixed 300s cooldown.
     deferreds[0](credential());
