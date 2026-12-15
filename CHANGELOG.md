@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.3 — 2026-12-15
+
+> 完整升级指引与已知问题见 [docs/releases/v1.5.3.md](docs/releases/v1.5.3.md)。本补丁基于 v1.5.2，业务库 schema、更新库 schema 与运行时契约 epoch 不变。
+
+- **修复 macOS 单宿主所有者身份解析：** 迁移为单宿主后独立 Link 启动项已移除，所有者身份解析改从已校验布局的单宿主启动项核对显式 Link 覆盖项并复用本地已注册设备的字段与凭据读取；注册信息不全、凭据缺失或存在身份冲突时本地直接拒绝。
+- **对齐后台语义对话超时预算至 Edge 60s 池预算：** `SemanticTier::Background` 客户端单次尝试与总池预算由 `10s / 30s` 调整为 `65s / 65s`（`60s` Edge Worker 后台池预算 + `5s` 网络余量），避免 `work_compactor` 等后台摘要请求过早触发 `edge_proxy_timeout`；前台预算（`5s / 12s`）不变。
+
 ## v1.5.2 — 2026-12-14
 
 > 完整升级指引与已知问题见 [docs/releases/v1.5.2.md](docs/releases/v1.5.2.md)。本补丁基于 v1.5.1，业务库 schema、更新库 schema 与运行时契约 epoch 不变。
