@@ -208,3 +208,19 @@ test("device routing selects one routable device and preserves legacy fallback o
     routing_reason: "legacy_default_device",
   });
 });
+
+test("user sees degraded health in device list | Given an online device with runtimeHealth degraded | When listing devices | Then device list surfaces health degraded", async () => {
+  const devices = [
+    { device_id: DEV_A, workstation_id: "ws-a", name: "macbook", authorization: "active", scheduling: "enabled", enrolled_at_ms: 100 },
+    { device_id: DEV_B, workstation_id: "ws-b", name: "build-linux", authorization: "active", scheduling: "enabled", enrolled_at_ms: 200 },
+  ];
+  const statuses = new Map([
+    ["ws-a", { online: true, connected: true, runtimeHealth: "degraded", activeRequests: 0 }],
+    ["ws-b", { online: true, connected: true, runtimeHealth: "ok", activeRequests: 0 }],
+  ]);
+  const getStub = (id) => ({ fetch: async () => response(statuses.get(id)) });
+
+  const listed = await listPublicDevices(registryWith(devices), getStub);
+  assert.equal(listed.find((d) => d.device_id === DEV_A)?.health, "degraded");
+  assert.equal(listed.find((d) => d.device_id === DEV_B)?.health, "ok");
+});
