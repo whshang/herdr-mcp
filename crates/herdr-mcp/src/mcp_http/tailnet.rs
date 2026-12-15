@@ -1949,6 +1949,8 @@ pub(super) mod tests {
             admitted_config: crate::test_env::pinned_tui_admission(root),
             tailnet_status: Arc::new(RwLock::new(TailnetRuntimeStatus::disabled())),
             host_status: None,
+            mcp_success_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dispatch_hang_gate: None,
         }
     }
 
