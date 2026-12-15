@@ -52,6 +52,9 @@ import {
   MAX_LINK_REQUEST_TIMEOUT_MS,
   HEARTBEAT_PERSIST_THROTTLE_MS,
   EDGE_STATUS_REPLY_INTERVAL_MS,
+  LIVENESS_PROBE_INTERVAL_MS,
+  LIVENESS_PROBE_TIMEOUT_MS,
+  PASSIVE_TIMEOUT_DEGRADE_THRESHOLD,
 } from "./limits.js";
 import { checkArgsBudget, parseJsonFrame, readBodyBounded } from "./payload.js";
 import {
@@ -273,6 +276,9 @@ interface LinkAttachment {
    */
   contractEpoch?: number;
   capabilities?: string[];
+  lastLivenessProbeAtMs?: number;
+  pendingLivenessProbeSentAtMs?: number;
+  consecutiveRequestTimeouts?: number;
 }
 
 interface EphemeralReadRequest {
@@ -309,6 +315,10 @@ export class WorkstationDO {
   private initPromise: Promise<void> | undefined;
   private lastSeenPersistedAtMs = 0;
   private lastEdgeStatusReplyAtMs = 0;
+  private livenessHydrated = false;
+  private lastLivenessProbeAtMs = 0;
+  private pendingLivenessProbeSentAtMs: number | undefined;
+  private consecutiveRequestTimeouts = 0;
   /**
    * In-memory revocation fence. Set immediately on revoke so no new work is
    * admitted even if a later storage write fails. Fail-closed once set.
@@ -512,7 +522,9 @@ export class WorkstationDO {
 
   private async handleStatus(): Promise<Response> {
     const now = Date.now();
-    const hasActiveLink = this.state.getWebSockets("link").some((ws) => this.isActiveLink(ws));
+    const activeSocket = this.activeLinkSocket();
+    const hasActiveLink = activeSocket !== undefined;
+    this.syncLivenessStateFromSocket(activeSocket);
     // Fail closed: a revoked device, or a device whose session is offline
     // (cold start, post-revoke, expired presence), is never reported online.
     const revoked = this.revoked;
@@ -525,9 +537,14 @@ export class WorkstationDO {
       activeRequests: this.registry.activeCount() + this.ephemeralReads.size,
       edgeVersion: this.env.EDGE_VERSION ?? "0.1.0-dev",
     });
+    const probeTimedOut =
+      hasActiveLink &&
+      this.pendingLivenessProbeSentAtMs !== undefined &&
+      now - this.pendingLivenessProbeSentAtMs >= LIVENESS_PROBE_TIMEOUT_MS;
+    const runtimeHealth = probeTimedOut ? "degraded" : payload.runtimeHealth;
     const connected = !revoked && payload.connected;
     const status = revoked ? "offline" : payload.status;
-    return this.json({ ...payload, online, connected, status });
+    return this.json({ ...payload, runtimeHealth, online, connected, status });
   }
 
   // ------------------------------------------------- internal revoke
@@ -1451,6 +1468,7 @@ export class WorkstationDO {
         };
         this.sendToActiveLink(cancel);
       }
+      await this.recordForwardedRequestOutcome("request_timeout");
       return;
     }
     const entry = this.registry.get(requestId);
@@ -1463,7 +1481,7 @@ export class WorkstationDO {
       atMs: now,
       opClass: entry.opClass,
     });
-    await this.persistSettlement(requestId, { status: "error", error: err, servedAtMs: now });
+    const settled = await this.persistSettlement(requestId, { status: "error", error: err, servedAtMs: now });
     // The normal in-memory deadline timer must propagate cancellation too.
     // Otherwise the Edge waiter is settled while Link/local HTTP work keeps
     // running until its own longer timeout and continues occupying runtime
@@ -1477,6 +1495,9 @@ export class WorkstationDO {
         reason: "deadline exceeded",
       };
       this.sendToActiveLink(cancel);
+    }
+    if (settled) {
+      await this.recordForwardedRequestOutcome("request_timeout");
     }
   }
 
@@ -1637,6 +1658,15 @@ export class WorkstationDO {
         ...(typeof value?.bootId === "string" ? { bootId: value.bootId } : {}),
         ...(typeof value?.contractEpoch === "number" ? { contractEpoch: value.contractEpoch } : {}),
         ...(Array.isArray(value?.capabilities) ? { capabilities: value.capabilities.filter((entry): entry is string => typeof entry === "string") } : {}),
+        ...(typeof value?.lastLivenessProbeAtMs === "number" && Number.isFinite(value.lastLivenessProbeAtMs)
+          ? { lastLivenessProbeAtMs: value.lastLivenessProbeAtMs }
+          : {}),
+        ...(typeof value?.pendingLivenessProbeSentAtMs === "number" && Number.isFinite(value.pendingLivenessProbeSentAtMs)
+          ? { pendingLivenessProbeSentAtMs: value.pendingLivenessProbeSentAtMs }
+          : {}),
+        ...(typeof value?.consecutiveRequestTimeouts === "number" && Number.isFinite(value.consecutiveRequestTimeouts)
+          ? { consecutiveRequestTimeouts: value.consecutiveRequestTimeouts }
+          : {}),
       };
     } catch {
       return { active: false, registered: false };
@@ -1646,6 +1676,104 @@ export class WorkstationDO {
   private isActiveLink(ws: WebSocket): boolean {
     const attachment = this.readLinkAttachment(ws);
     return attachment.active && attachment.registered;
+  }
+
+  private activeLinkSocket(): WebSocket | undefined {
+    for (const ws of this.state.getWebSockets("link")) {
+      if (this.isActiveLink(ws)) return ws;
+    }
+    return undefined;
+  }
+
+  private syncLivenessStateFromSocket(ws: WebSocket | undefined): void {
+    if (this.livenessHydrated || !ws) return;
+    this.livenessHydrated = true;
+    const attachment = this.readLinkAttachment(ws);
+    if (attachment.lastLivenessProbeAtMs !== undefined) {
+      this.lastLivenessProbeAtMs = attachment.lastLivenessProbeAtMs;
+    }
+    if (attachment.pendingLivenessProbeSentAtMs !== undefined) {
+      this.pendingLivenessProbeSentAtMs = attachment.pendingLivenessProbeSentAtMs;
+    }
+    if (attachment.consecutiveRequestTimeouts !== undefined) {
+      this.consecutiveRequestTimeouts = attachment.consecutiveRequestTimeouts;
+    }
+  }
+
+  private persistLivenessAttachment(ws: WebSocket | undefined): void {
+    if (!ws || typeof ws.serializeAttachment !== "function") return;
+    const current = this.readLinkAttachment(ws);
+    if (
+      current.lastLivenessProbeAtMs === this.lastLivenessProbeAtMs &&
+      current.pendingLivenessProbeSentAtMs === this.pendingLivenessProbeSentAtMs &&
+      current.consecutiveRequestTimeouts === this.consecutiveRequestTimeouts
+    ) {
+      return;
+    }
+    const next: LinkAttachment = {
+      active: current.active,
+      registered: current.registered,
+      ...(current.bootId !== undefined ? { bootId: current.bootId } : {}),
+      ...(current.contractEpoch !== undefined ? { contractEpoch: current.contractEpoch } : {}),
+      ...(current.capabilities !== undefined ? { capabilities: current.capabilities } : {}),
+      lastLivenessProbeAtMs: this.lastLivenessProbeAtMs,
+      ...(this.pendingLivenessProbeSentAtMs !== undefined
+        ? { pendingLivenessProbeSentAtMs: this.pendingLivenessProbeSentAtMs }
+        : {}),
+      consecutiveRequestTimeouts: this.consecutiveRequestTimeouts,
+    };
+    try {
+      ws.serializeAttachment(next);
+    } catch {
+      /* test fake sockets may omit or reject attachment writes */
+    }
+  }
+
+  private async setRuntimeHealth(health: "ok" | "degraded", persist: boolean): Promise<boolean> {
+    if (!this.session) return false;
+    const previousHealth = this.session.runtimeStatus?.health;
+    if (previousHealth === health) return false;
+    this.session.runtimeStatus = {
+      ...(this.session.runtimeStatus ?? {}),
+      health,
+    };
+    if (persist) {
+      try {
+        await this.state.storage.put(KEY_SESSION, serializeSession(this.session));
+      } catch (persistErr) {
+        this.logger.warn("ws.health.session_persist_failed", {
+          workstationId: this.session.workstationId,
+          health,
+          reason: persistErr instanceof Error ? persistErr.message : "storage_put_failed",
+        });
+      }
+    }
+    return true;
+  }
+
+  private async recordForwardedRequestOutcome(
+    outcome: "ok" | "request_timeout" | "other_error",
+  ): Promise<void> {
+    if (!this.session) return;
+    const activeSocket = this.activeLinkSocket();
+    this.syncLivenessStateFromSocket(activeSocket);
+    const previousTimeouts = this.consecutiveRequestTimeouts;
+    if (outcome === "ok") {
+      this.consecutiveRequestTimeouts = 0;
+      if (this.session.runtimeStatus?.health === "degraded") {
+        await this.setRuntimeHealth("ok", true);
+      }
+    } else if (outcome === "request_timeout") {
+      this.consecutiveRequestTimeouts += 1;
+      if (this.consecutiveRequestTimeouts >= PASSIVE_TIMEOUT_DEGRADE_THRESHOLD) {
+        await this.setRuntimeHealth("degraded", true);
+      }
+    } else {
+      this.consecutiveRequestTimeouts = 0;
+    }
+    if (this.consecutiveRequestTimeouts !== previousTimeouts) {
+      this.persistLivenessAttachment(activeSocket);
+    }
   }
 
   private sendToSocket(ws: WebSocket, message: RelayMessage): boolean {
@@ -1790,7 +1918,7 @@ export class WorkstationDO {
         await this.handleHeartbeat(msg, ws);
         break;
       case "status":
-        await this.handleLinkStatus(msg);
+        await this.handleLinkStatus(msg, ws);
         break;
       case "tool_result":
         await this.handleToolResult(msg);
@@ -1837,6 +1965,12 @@ export class WorkstationDO {
       return;
     }
 
+    const now = Date.now();
+    this.livenessHydrated = true;
+    this.lastLivenessProbeAtMs = now;
+    this.pendingLivenessProbeSentAtMs = now;
+    this.consecutiveRequestTimeouts = 0;
+
     // Exactly one active link per workstation.
     ws.serializeAttachment({
       active: true,
@@ -1847,6 +1981,9 @@ export class WorkstationDO {
       // never inherit them.
       ...(typeof hello.runtime?.contract_epoch === "number" ? { contractEpoch: hello.runtime.contract_epoch } : {}),
       ...(Array.isArray(hello.capabilities) ? { capabilities: [...hello.capabilities] } : {}),
+      lastLivenessProbeAtMs: now,
+      pendingLivenessProbeSentAtMs: now,
+      consecutiveRequestTimeouts: 0,
     } satisfies LinkAttachment);
     for (const other of this.state.getWebSockets("link")) {
       if (other === ws) continue;
@@ -1855,7 +1992,6 @@ export class WorkstationDO {
     }
     this.notifyLinkAvailable();
 
-    const now = Date.now();
     const previousDisconnectedAtMs = this.session?.disconnectedAtMs;
     const previousLastRecoveredAtMs = this.session?.lastRecoveredAtMs;
     const previousLastReconnectDurationMs = this.session?.lastReconnectDurationMs;
@@ -1928,18 +2064,43 @@ export class WorkstationDO {
 
   private async handleHeartbeat(msg: HeartbeatMessage, ws: WebSocket): Promise<void> {
     const now = Date.now();
+    this.syncLivenessStateFromSocket(ws);
     let runtimeChanged = false;
+    let healthChanged = false;
     let persisted = false;
     let statusReplied = false;
     if (this.session) {
       this.session.lastSeenAtMs = now;
-      runtimeChanged = applyRuntimeStatusGlimpse(this.session, msg.runtime, true);
-      if (runtimeChanged || now - this.lastSeenPersistedAtMs >= HEARTBEAT_PERSIST_THROTTLE_MS) {
+      runtimeChanged = applyRuntimeStatusGlimpse(this.session, msg.runtime);
+      if (
+        this.pendingLivenessProbeSentAtMs !== undefined &&
+        now - this.pendingLivenessProbeSentAtMs >= LIVENESS_PROBE_TIMEOUT_MS
+      ) {
+        healthChanged = await this.setRuntimeHealth("degraded", false);
+        this.pendingLivenessProbeSentAtMs = undefined;
+      }
+      const probeDue =
+        this.pendingLivenessProbeSentAtMs === undefined &&
+        now - this.lastLivenessProbeAtMs >= LIVENESS_PROBE_INTERVAL_MS;
+      if (runtimeChanged || healthChanged || now - this.lastSeenPersistedAtMs >= HEARTBEAT_PERSIST_THROTTLE_MS) {
         this.lastSeenPersistedAtMs = now;
         await this.state.storage.put(KEY_SESSION, serializeSession(this.session));
         persisted = true;
       }
-      if (runtimeChanged || now - this.lastEdgeStatusReplyAtMs >= EDGE_STATUS_REPLY_INTERVAL_MS) {
+      if (probeDue) {
+        this.lastLivenessProbeAtMs = now;
+        this.pendingLivenessProbeSentAtMs = now;
+        this.lastEdgeStatusReplyAtMs = now;
+        statusReplied = true;
+        const probe: StatusMessage = {
+          protocol_version: RELAY_PROTOCOL_VERSION,
+          kind: "status",
+          workstation_id: this.workstationId(),
+          query: true,
+          sent_at_ms: now,
+        };
+        this.sendToSocket(ws, probe);
+      } else if (runtimeChanged || now - this.lastEdgeStatusReplyAtMs >= EDGE_STATUS_REPLY_INTERVAL_MS) {
         this.lastEdgeStatusReplyAtMs = now;
         statusReplied = true;
         const edgeSeen: StatusMessage = {
@@ -1951,39 +2112,59 @@ export class WorkstationDO {
         };
         this.sendToSocket(ws, edgeSeen);
       }
+      this.persistLivenessAttachment(ws);
     }
-    if (runtimeChanged || persisted || statusReplied) {
+    if (runtimeChanged || healthChanged || persisted || statusReplied) {
       this.logger.info("ws.heartbeat", {
         workstationId: this.session?.workstationId,
         bootId: msg.boot_id,
         runtimeChanged,
+        healthChanged,
         persisted,
         statusReplied,
       });
     }
   }
 
-  private async handleLinkStatus(msg: StatusMessage): Promise<void> {
+  private async handleLinkStatus(msg: StatusMessage, ws: WebSocket): Promise<void> {
     if (!this.session) return;
+    this.syncLivenessStateFromSocket(ws);
+    this.pendingLivenessProbeSentAtMs = undefined;
     const previous = this.session.runtimeStatus;
     const previousRuntimeVersion = previous?.runtimeVersion;
     const previousRuntimeGeneration = previous?.runtimeGeneration;
     const previousHerdProtocolVersion = previous?.herdProtocolVersion;
     const previousHealth = previous?.health;
-    // Workstation status report: update runtime info from the link.
-    if (msg.runtime) {
-      this.session.runtimeStatus = {
-        runtimeVersion: msg.runtime.runtime_version ?? undefined,
-        runtimeGeneration: msg.runtime.runtime_generation ?? undefined,
-        herdProtocolVersion: msg.runtime.herdr_protocol ?? undefined,
-        health: msg.healthy === false ? "degraded" : "ok",
-      };
+    const nextHealth: "ok" | "degraded" | undefined =
+      msg.healthy === false ? "degraded" : msg.healthy === true ? "ok" : previousHealth;
+    if (nextHealth === "ok") {
+      this.consecutiveRequestTimeouts = 0;
     }
-    if (msg.runtime_generation !== undefined) {
-      this.session.runtimeStatus = {
-        ...this.session.runtimeStatus,
-        runtimeGeneration: msg.runtime_generation ?? undefined,
-      };
+    this.persistLivenessAttachment(ws);
+    // Workstation status report: update runtime info from the link.
+    const nextRuntimeStatus = {
+      ...(previous ?? {}),
+      ...(msg.runtime
+        ? {
+            runtimeVersion: msg.runtime.runtime_version ?? undefined,
+            runtimeGeneration: msg.runtime.runtime_generation ?? undefined,
+            herdProtocolVersion: msg.runtime.herdr_protocol ?? undefined,
+          }
+        : {}),
+      ...(msg.runtime_generation !== undefined
+        ? {
+            runtimeGeneration: msg.runtime_generation ?? undefined,
+          }
+        : {}),
+      ...(nextHealth !== undefined ? { health: nextHealth } : {}),
+    };
+    if (
+      nextRuntimeStatus.runtimeVersion !== undefined ||
+      nextRuntimeStatus.runtimeGeneration !== undefined ||
+      nextRuntimeStatus.herdProtocolVersion !== undefined ||
+      nextRuntimeStatus.health !== undefined
+    ) {
+      this.session.runtimeStatus = nextRuntimeStatus;
     }
     const current = this.session.runtimeStatus;
     const runtimeChanged =
@@ -2012,6 +2193,7 @@ export class WorkstationDO {
         runtimeGeneration: msg.runtime_generation ?? undefined,
       };
       this.settleEphemeralRead(requestId, completion);
+      await this.recordForwardedRequestOutcome("ok");
       this.logger.info("ws.tool_result.read_settled", {
         requestId,
         workstationId: read.workstationId,
@@ -2030,7 +2212,10 @@ export class WorkstationDO {
       servedAtMs: msg.served_at_ms,
       runtimeGeneration: msg.runtime_generation ?? undefined,
     };
-    await this.persistSettlement(requestId, completion);
+    const settled = await this.persistSettlement(requestId, completion);
+    if (settled) {
+      await this.recordForwardedRequestOutcome("ok");
+    }
     this.logger.info("ws.tool_result.settled", {
       requestId,
       workstationId: entry.workstationId,
@@ -2040,11 +2225,12 @@ export class WorkstationDO {
 
   private async handleToolError(msg: ToolErrorMessage): Promise<void> {
     const requestId = msg.request_id;
+    const mappedCode = mapLinkErrorCode(msg.code);
     const read = this.ephemeralReads.get(requestId);
     if (read) {
       const err: RelayErrorResult = {
         ok: false,
-        code: mapLinkErrorCode(msg.code),
+        code: mappedCode,
         retryable: msg.retryable,
         message: msg.message,
         details: msg.details,
@@ -2054,6 +2240,9 @@ export class WorkstationDO {
         atMs: msg.served_at_ms ?? Date.now(),
       };
       this.settleEphemeralRead(requestId, { status: "error", error: err, servedAtMs: Date.now() });
+      await this.recordForwardedRequestOutcome(
+        mappedCode === "request_timeout" ? "request_timeout" : "other_error",
+      );
       this.logger.info("ws.tool_error.read_settled", {
         requestId,
         code: msg.code,
@@ -2069,7 +2258,7 @@ export class WorkstationDO {
     }
     const err: RelayErrorResult = {
       ok: false,
-      code: mapLinkErrorCode(msg.code),
+      code: mappedCode,
       retryable: msg.retryable,
       message: msg.message,
       details: msg.details,
@@ -2078,7 +2267,12 @@ export class WorkstationDO {
       workstationId: entry.workstationId,
       atMs: msg.served_at_ms ?? Date.now(),
     };
-    await this.persistSettlement(requestId, { status: "error", error: err, servedAtMs: Date.now() });
+    const settled = await this.persistSettlement(requestId, { status: "error", error: err, servedAtMs: Date.now() });
+    if (settled) {
+      await this.recordForwardedRequestOutcome(
+        mappedCode === "request_timeout" ? "request_timeout" : "other_error",
+      );
+    }
     this.logger.info("ws.tool_error.settled", {
       requestId,
       code: msg.code,
@@ -2122,6 +2316,10 @@ export class WorkstationDO {
   /** Unified drop path: mark offline, classify in-flight, resolve caches. */
   private async handleLinkGone(event: string, fields: Record<string, unknown>): Promise<void> {
     const now = Date.now();
+    this.livenessHydrated = false;
+    this.lastLivenessProbeAtMs = 0;
+    this.pendingLivenessProbeSentAtMs = undefined;
+    this.consecutiveRequestTimeouts = 0;
     // Settle ephemeral reads before any Durable Storage write. Under a
     // rows_written quota breach, session/mutation persistence may throw;
     // known reads must still resolve with zero request-ledger writes.

@@ -74,6 +74,16 @@ export const HEARTBEAT_PERSIST_THROTTLE_MS = 300_000; // 5 min
  */
 export const EDGE_STATUS_REPLY_INTERVAL_MS = 25_000;
 
+/**
+ * Real-path liveness probe cadence (`status query=true` over the active Link
+ * WebSocket). Link >= 1.5.0 answers by probing local `/mcp` with a 10s timeout.
+ */
+export const LIVENESS_PROBE_INTERVAL_MS = 60_000;
+/** Margin above Link's 10s local `/mcp` probe timeout before marking degraded. */
+export const LIVENESS_PROBE_TIMEOUT_MS = 15_000;
+/** Passive signal: consecutive forwarded `request_timeout` settlements before degraded. */
+export const PASSIVE_TIMEOUT_DEGRADE_THRESHOLD = 2;
+
 /** Frame payload bound — well below the 32 MiB DO limit. */
 export const DEFAULT_MAX_FRAME_BYTES = 1_048_576; // 1 MiB
 

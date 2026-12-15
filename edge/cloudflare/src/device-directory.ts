@@ -682,6 +682,7 @@ export interface DeviceRouteContext {
   selector?: string;
   args?: Record<string, unknown>;
   legacyWorkstationId: string;
+  getWorkstationStub?: (workstationId: string) => FetchStub;
 }
 
 export async function resolveDeviceRouteWithContext(
@@ -791,10 +792,32 @@ export async function resolveDeviceRouteWithContext(
     };
   }
   if (routable.length > 1) {
+    let candidates = routable;
+    if (ctx.getWorkstationStub) {
+      const getStub = ctx.getWorkstationStub;
+      const statuses = await Promise.all(
+        routable.map((device) => readStatus(getStub(device.workstation_id))),
+      );
+      const healthyCandidates = routable.filter((_, index) => statuses[index]?.runtimeHealth !== "degraded");
+      if (healthyCandidates.length === 1) {
+        const selected = healthyCandidates[0];
+        return {
+          ok: true,
+          device_id: selected.device_id,
+          device_name: selected.name,
+          workstation_id: selected.workstation_id,
+          routing_reason: "single_available_device",
+          ...(Number.isSafeInteger(selected.updated_at_ms) ? { execution_fence: executionFenceForDevice(selected) } : {}),
+        };
+      }
+      if (healthyCandidates.length > 1) {
+        candidates = healthyCandidates;
+      }
+    }
     return {
       ok: false,
       code: "device_ambiguous",
-      candidate_devices: routable.map((device) => ({ device_id: device.device_id, name: device.name })),
+      candidate_devices: candidates.map((device) => ({ device_id: device.device_id, name: device.name })),
     };
   }
   if (devices.length === 1) return unavailableReason(devices[0]);

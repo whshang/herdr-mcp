@@ -5,6 +5,7 @@ import {
   ensureLegacyDeviceRegistration,
   listPublicDevices,
   resolveDeviceRoute,
+  resolveDeviceRouteWithContext,
 } from "../dist/device-directory.js";
 
 const DEV_A = "dev_01J9Z6P8G2K4M6N8Q0RSTVWXYZ";
@@ -207,4 +208,73 @@ test("device routing selects one routable device and preserves legacy fallback o
     workstation_id: "prod-real-runtime",
     routing_reason: "legacy_default_device",
   });
+});
+
+test("user sees degraded health in device list and routing avoids degraded devices | Given two online devices where one has runtimeHealth degraded | When listing devices and resolving an implicit multi-device route | Then device list reports degraded, implicit routing selects the healthy device, and explicit selection still targets the degraded device", async () => {
+  const devices = [
+    { device_id: DEV_A, workstation_id: "ws-a", name: "macbook", authorization: "active", scheduling: "enabled", enrolled_at_ms: 100 },
+    { device_id: DEV_B, workstation_id: "ws-b", name: "build-linux", authorization: "active", scheduling: "enabled", enrolled_at_ms: 200 },
+  ];
+  const statuses = new Map([
+    ["ws-a", { online: true, connected: true, runtimeHealth: "degraded", activeRequests: 0 }],
+    ["ws-b", { online: true, connected: true, runtimeHealth: "ok", activeRequests: 0 }],
+  ]);
+  const getStub = (id) => ({ fetch: async () => response(statuses.get(id)) });
+
+  const listed = await listPublicDevices(registryWith(devices), getStub);
+  assert.equal(listed.find((d) => d.device_id === DEV_A)?.health, "degraded");
+  assert.equal(listed.find((d) => d.device_id === DEV_B)?.health, "ok");
+
+  // Implicit multi-device routing avoids the degraded device and selects the single healthy one.
+  assert.deepEqual(
+    await resolveDeviceRouteWithContext(registryWith(devices), {
+      legacyWorkstationId: "legacy",
+      getWorkstationStub: getStub,
+    }),
+    {
+      ok: true,
+      device_id: DEV_B,
+      device_name: "build-linux",
+      workstation_id: "ws-b",
+      routing_reason: "single_available_device",
+    },
+  );
+
+  // Explicit selector still routes to the named device.
+  assert.deepEqual(
+    await resolveDeviceRouteWithContext(registryWith(devices), {
+      selector: DEV_A,
+      legacyWorkstationId: "legacy",
+      getWorkstationStub: getStub,
+    }),
+    {
+      ok: true,
+      device_id: DEV_A,
+      device_name: "macbook",
+      workstation_id: "ws-a",
+      routing_reason: "explicit_device",
+    },
+  );
+
+  // With 3 routable devices (1 degraded, 2 healthy), device_ambiguous excludes the degraded device.
+  const DEV_C = "dev_01J9Z6P8G2K4M6N8Q0RSTVWXZZ";
+  const threeDevices = [
+    ...devices,
+    { device_id: DEV_C, workstation_id: "ws-c", name: "studio", authorization: "active", scheduling: "enabled", enrolled_at_ms: 300 },
+  ];
+  statuses.set("ws-c", { online: true, connected: true, runtimeHealth: "ok", activeRequests: 0 });
+  assert.deepEqual(
+    await resolveDeviceRouteWithContext(registryWith(threeDevices), {
+      legacyWorkstationId: "legacy",
+      getWorkstationStub: getStub,
+    }),
+    {
+      ok: false,
+      code: "device_ambiguous",
+      candidate_devices: [
+        { device_id: DEV_B, name: "build-linux" },
+        { device_id: DEV_C, name: "studio" },
+      ],
+    },
+  );
 });
