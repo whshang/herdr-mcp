@@ -2398,6 +2398,14 @@ pub(super) fn installed_service_layout(
     config_dir: &Path,
     instance: &InstanceId,
 ) -> Option<ServiceLayout> {
+    installed_service_descriptor(home, config_dir, instance)?.layout
+}
+
+fn installed_service_descriptor(
+    home: &Path,
+    config_dir: &Path,
+    instance: &InstanceId,
+) -> Option<ServiceDescriptor> {
     let placeholder = config_dir.join("runtime/current/herdr-mcp");
     let paths = ServicePaths::for_values(
         instance.clone(),
@@ -2408,9 +2416,29 @@ pub(super) fn installed_service_layout(
         config_dir.join("herdr.sock"),
     );
     let bytes = read_optional_bounded(&paths.plist, 256 * 1024).ok()??;
-    describe_service(Some(&bytes), &paths)
-        .ok()
-        .and_then(|descriptor| descriptor.layout)
+    describe_service(Some(&bytes), &paths).ok()
+}
+
+/// Read only the Link identity overrides from the same plist that proved the layout.
+pub(crate) fn single_host_link_overrides(
+    home: &Path,
+    paths: &RuntimePaths,
+) -> Option<BTreeMap<String, String>> {
+    let mut service = installed_service_descriptor(home, &paths.config_dir, &paths.instance)?;
+    if !service.layout?.is_single_host() {
+        return None;
+    }
+    service.env.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "HERDR_WORKSTATION_ID"
+                | "HERDR_LINK_KEYCHAIN_SERVICE"
+                | "HERDR_PUBLIC_ORIGIN"
+                | "HERDR_LINK_UPSTREAM_ORIGIN"
+                | "HERDR_EDGE_URL"
+        )
+    });
+    Some(service.env)
 }
 
 pub(super) fn doctor_runtime_token() -> Result<Option<String>, String> {
