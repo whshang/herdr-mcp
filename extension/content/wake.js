@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.263";
+const H2W_CONTENT_VERSION = "0.1.264";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -5479,6 +5479,74 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (msg?.type === "h2w_snapshot_turn") {
         void (async () => {
+          const currentConvKey = typeof ADAPTER?.getConversationKey === "function"
+            ? ADAPTER.getConversationKey()
+            : null;
+          const blockedSnapshot = (error) => ({
+            ok: false,
+            blocked: true,
+            error: error || "snapshot_account_mismatch",
+            convKey: currentConvKey,
+            userText: "",
+            assistantText: "",
+            generating: false,
+            turnInProgress: false,
+            substantive: false,
+            endedAt: Date.now(),
+            serverOk: false,
+            serverFinished: null,
+            serverMessageId: null,
+            serverCurrentNodeRole: "",
+            transcript: "",
+            pressureState: null,
+            handoffBlocked: false,
+            handoffBlockReason: null,
+          });
+          const verifySnapshotScope = async () => {
+            if (typeof isExperimentalSiteActive === "function" && !isExperimentalSiteActive()) {
+              return { ok: false, reason: "experimental_site_disabled" };
+            }
+            const expectedConvKey = typeof msg?.expectedConvKey === "string" && msg.expectedConvKey.trim()
+              ? msg.expectedConvKey.trim()
+              : null;
+            if (expectedConvKey && currentConvKey !== expectedConvKey) {
+              return { ok: false, reason: "snapshot_conversation_mismatch" };
+            }
+            const expectedSessionRef = typeof msg?.expectedSessionRef === "string" && msg.expectedSessionRef.trim()
+              ? msg.expectedSessionRef.trim()
+              : null;
+            const currentSessionRef = typeof registeredBrowserSessionRef === "string" && registeredBrowserSessionRef
+              ? registeredBrowserSessionRef
+              : null;
+            if (expectedSessionRef && currentSessionRef !== expectedSessionRef) {
+              return { ok: false, reason: "snapshot_session_mismatch" };
+            }
+            const hasIdentityReader = typeof ADAPTER?.getAccountObservation === "function"
+              || typeof ADAPTER?.getAccountNativeIdentity === "function";
+            const shouldVerifyAccount = typeof verifyBrowserSettlementAccount === "function"
+              && hasIdentityReader
+              && (Boolean(expectedSessionRef)
+                || Boolean(msg?.expectedAccountRef)
+                || Boolean(currentSessionRef)
+                || (typeof registeredAccountNativeIdentity !== "undefined" && Boolean(registeredAccountNativeIdentity)));
+            if (shouldVerifyAccount) {
+              const check = await verifyBrowserSettlementAccount({
+                sessionRef: expectedSessionRef || currentSessionRef,
+                registrationGeneration: Number.isSafeInteger(registeredBrowserGeneration)
+                  ? registeredBrowserGeneration
+                  : null,
+                convKey: expectedConvKey || currentConvKey,
+                requireSessionRef: Boolean(expectedSessionRef),
+              });
+              if (!check.ok) return check;
+            }
+            return { ok: true };
+          };
+          const preScope = await verifySnapshotScope();
+          if (!preScope.ok) {
+            sendResponse(blockedSnapshot(preScope.reason));
+            return;
+          }
           const domAssistantText = lastMessageByRole("assistant");
           const domUserText = lastMessageByRole("user");
           const domGenerating = isComposerGenerating();
@@ -5487,6 +5555,11 @@ function normalizeHerdrMentionAlias(value) {
             ? await fetchChatGptConversationSnapshot()
             : { ok: false };
           const pressure = CONTEXT_PRESSURE ? await updateContextPressure() : null;
+          const postScope = await verifySnapshotScope();
+          if (!postScope.ok) {
+            sendResponse(blockedSnapshot(postScope.reason));
+            return;
+          }
           const visibleLimit = visibleConversationLimitSignal();
           const serverAssistantCurrent = Boolean(server?.ok && server.currentNodeRole === "assistant");
           const serverUserCurrent = Boolean(server?.ok && server.currentNodeRole === "user");
@@ -5502,6 +5575,10 @@ function normalizeHerdrMentionAlias(value) {
             ? String(server.userText)
             : domUserText;
           sendResponse({
+            ok: true,
+            session_ref: typeof registeredBrowserSessionRef === "string" && registeredBrowserSessionRef
+              ? registeredBrowserSessionRef
+              : null,
             convKey: ADAPTER.getConversationKey(),
             userText,
             assistantText,
@@ -8914,37 +8991,67 @@ function normalizeHerdrMentionAlias(value) {
       if (turnKey === lastReportedTurnKey) return false;
       if (!serverConfirmed && endedAt - lastReportedEnd < 3000) return false;
       if (!serverConfirmed && isTurnInProgress()) return false;
+      const baselineSessionRef = typeof registeredBrowserSessionRef === "string" && registeredBrowserSessionRef
+        ? registeredBrowserSessionRef
+        : null;
+      const baselineGeneration = Number.isSafeInteger(registeredBrowserGeneration)
+        ? registeredBrowserGeneration
+        : null;
+      const baselineConvKey = typeof ADAPTER?.getConversationKey === "function"
+        ? ADAPTER.getConversationKey()
+        : null;
+      const baselineConversationId = typeof chatGptConversationId === "function"
+        ? (chatGptConversationId() || null)
+        : null;
       lastReportedEnd = endedAt;
       lastReportedTurnKey = turnKey;
       markObservedTurnEnded(endedAt);
       const effectiveUserText = normText(userText || pendingUserTextHint() || lastMessageByRole("user"));
       const payload = {
         type: "h2w_turn_ended",
-        convKey: ADAPTER.getConversationKey(),
+        convKey: baselineConvKey,
+        ...(baselineConversationId ? { conversation_id: baselineConversationId } : {}),
+        ...(baselineSessionRef ? { session_ref: baselineSessionRef } : {}),
         startedAt: startedAt || submitAt,
         endedAt,
         userText: effectiveUserText,
         assistantText: normalizedAssistant,
       };
-      console.log("[h2w] turn ended; updating continuity pressure and asking idle-nudge check");
-      // Reuse the just-settled user/assistant turn instead of rescanning the
-      // full conversation DOM; the full-history scan still runs on route change.
-      void updateContextPressureFromSettledTurns(
-        effectiveUserText,
-        normalizedAssistant,
-        serverConfirmed
-          ? { userEl: null, assistantEl: null }
-          : { userEl: latestTurnForRole("user"), assistantEl: latestTurnForRole("assistant") },
-      ).then((pressure) => {
-        if (pressure) paintPageHud({ continuity: pressure });
-      });
-      paintPageHud({ pending: true });
-      void maybeCaptureChatGptTurnImages();
-      sendBg(payload).then((r) => {
-        console.log("[h2w] idle-nudge result:", r);
-        hudPending = false;
-        void refreshPageHud();
-      });
+      void (async function dispatchVerifiedTurnEnded() {
+        if (typeof verifyBrowserSettlementAccount === "function"
+            && (baselineSessionRef || (typeof registeredAccountNativeIdentity !== "undefined" && registeredAccountNativeIdentity))
+            && (typeof ADAPTER?.getAccountObservation === "function" || typeof ADAPTER?.getAccountNativeIdentity === "function")) {
+          const check = await verifyBrowserSettlementAccount({
+            sessionRef: baselineSessionRef,
+            registrationGeneration: baselineGeneration,
+            convKey: baselineConvKey,
+            requireSessionRef: Boolean(baselineSessionRef),
+          });
+          if (!check.ok) {
+            hudPending = false;
+            return;
+          }
+        }
+        console.log("[h2w] turn ended; updating continuity pressure and asking idle-nudge check");
+        // Reuse the just-settled user/assistant turn instead of rescanning the
+        // full conversation DOM; the full-history scan still runs on route change.
+        void updateContextPressureFromSettledTurns(
+          effectiveUserText,
+          normalizedAssistant,
+          serverConfirmed
+            ? { userEl: null, assistantEl: null }
+            : { userEl: latestTurnForRole("user"), assistantEl: latestTurnForRole("assistant") },
+        ).then((pressure) => {
+          if (pressure) paintPageHud({ continuity: pressure });
+        });
+        paintPageHud({ pending: true });
+        void maybeCaptureChatGptTurnImages();
+        sendBg(payload).then((r) => {
+          console.log("[h2w] idle-nudge result:", r);
+          hudPending = false;
+          void refreshPageHud();
+        });
+      })();
       return true;
     };
 
@@ -9051,9 +9158,13 @@ function normalizeHerdrMentionAlias(value) {
       }
       if (confirmedPendingUser && journalKey !== lastStartedJournalKey) {
         lastStartedJournalKey = journalKey;
+        const sessionRef = typeof registeredBrowserSessionRef === "string" && registeredBrowserSessionRef
+          ? registeredBrowserSessionRef
+          : null;
         void sendBg({
           type: "h2w_turn_started",
           convKey: ADAPTER.getConversationKey(),
+          ...(sessionRef ? { session_ref: sessionRef } : {}),
           startedAt: submitAt,
           userText: currentUser.sourceTurnText || currentUserText,
         });

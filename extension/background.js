@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.263";
+const H2W_SCRIPT_VERSION = "0.1.264";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -1796,11 +1796,15 @@ async function saveBindings(b) {
   try { await chrome.storage.local.set({ herdrWakeBindings: b }); } catch (e) {}
 }
 
-async function adoptContinuityOwner(convKey, previousId, canonicalId) {
+async function adoptContinuityOwner(convKey, previousId, canonicalId, { accountRef = null } = {}) {
   if (!convKey || !previousId || !canonicalId || previousId === canonicalId) return false;
   const bindings = await loadBindings();
   let changed = false;
   for (const binding of bindingsForConv(bindings, convKey)) {
+    if (typeof evaluateBindingAccountOwnership === "function"
+        && !evaluateBindingAccountOwnership(binding, accountRef).allowed) {
+      continue;
+    }
     if (binding?.continuity_id !== previousId || !binding?.storeKey || !bindings[binding.storeKey]) continue;
     bindings[binding.storeKey] = { ...bindings[binding.storeKey], continuity_id: canonicalId };
     changed = true;
@@ -2632,7 +2636,14 @@ function dropHeldSourceTurn(tabId, convKey) {
   heldSourceTurns.delete(heldSourceTurnKey(tabId, convKey));
 }
 
-function holdSourceTurnForLateSession({ tabId, convKey, userText, observedAt }) {
+function holdSourceTurnForLateSession({
+  tabId,
+  convKey,
+  userText,
+  observedAt,
+  accountRef = null,
+  provider = null,
+}) {
   const now = Date.now();
   pruneExpiredHeldSourceTurns(now);
   const key = heldSourceTurnKey(tabId, convKey);
@@ -2644,6 +2655,8 @@ function holdSourceTurnForLateSession({ tabId, convKey, userText, observedAt }) 
     convKey,
     userText,
     observedAt,
+    accountRef: String(accountRef || "").trim() || null,
+    provider: String(provider || "").trim() || null,
     expiresAt: now + SOURCE_TURN_HOLD_TTL_MS,
   });
   while (heldSourceTurns.size > SOURCE_TURN_HOLD_MAX) {
@@ -2655,16 +2668,39 @@ function holdSourceTurnForLateSession({ tabId, convKey, userText, observedAt }) 
 // session has been registered. The payload is the original evidence unchanged
 // (canonical URL, trimmed text, submit time), so this stays the same idempotent
 // per-session upsert the Runtime dedupes; nothing is ever sent to ChatGPT.
-async function replayHeldSourceTurn({ tabId, convKey }) {
+async function replayHeldSourceTurn({ tabId, convKey, accountRef = null, provider = null }) {
   if (!convKey) return null;
   pruneExpiredHeldSourceTurns();
+  const actorTabId = Number.isInteger(tabId) ? tabId : null;
+  const actorAccountRef = String(accountRef || "").trim() || null;
+  const actorProvider = String(provider || "").trim() || null;
+  const heldMatchesActor = (candidate) => {
+    if (!candidate || candidate.convKey !== convKey) return false;
+    if (candidate.provider && actorProvider && candidate.provider !== actorProvider) return false;
+    if (candidate.accountRef) {
+      return Boolean(actorAccountRef && candidate.accountRef === actorAccountRef);
+    }
+    if (actorAccountRef && Number.isInteger(candidate.tabId) && actorTabId !== null && candidate.tabId !== actorTabId) {
+      return false;
+    }
+    if (actorAccountRef && candidate.tabId === null) {
+      return false;
+    }
+    return true;
+  };
   const key = heldSourceTurnKey(tabId, convKey);
-  let heldKey = heldSourceTurns.has(key) ? key : null;
+  let heldKey = heldSourceTurns.has(key) && heldMatchesActor(heldSourceTurns.get(key)) ? key : null;
   if (!heldKey) {
     // A turn can arrive from a tab the service worker cannot attribute; the
-    // canonical conversation URL is then the exact identity to replay against.
+    // canonical conversation URL is then the exact identity to replay against,
+    // provided neither tab identity nor account identity conflicts.
     for (const [candidateKey, candidate] of heldSourceTurns) {
-      if (candidate?.convKey === convKey) { heldKey = candidateKey; break; }
+      if (!heldMatchesActor(candidate)) continue;
+      if (Number.isInteger(candidate?.tabId) && actorTabId !== null && candidate.tabId !== actorTabId) {
+        continue;
+      }
+      heldKey = candidateKey;
+      break;
     }
   }
   if (!heldKey) return null;
@@ -3655,6 +3691,22 @@ function browserResultScopeError({ provider, sessionRef, dispatchGeneration }, s
   return null;
 }
 
+function registeredSessionRefForTab(tabId, { provider = null, accountRef = null } = {}) {
+  if (!Number.isInteger(tabId) || tabId <= 0 || typeof browserSessionTargets === "undefined") {
+    return null;
+  }
+  const normalizedProvider = provider === "claude.ai" ? "claude" : (String(provider || "").trim() || null);
+  const expectedAccountRef = String(accountRef || "").trim() || null;
+  const matches = [];
+  for (const [sessionRef, target] of browserSessionTargets.entries()) {
+    if (!target || target.tabId !== tabId) continue;
+    if (normalizedProvider && target.provider && target.provider !== normalizedProvider) continue;
+    if (expectedAccountRef && target.accountRef && target.accountRef !== expectedAccountRef) continue;
+    matches.push(sessionRef);
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
 /**
  * Verify that an inbound continuity backfill belongs to the sender tab's
  * current verified account before falling back to or appending on a chain.
@@ -3664,6 +3716,7 @@ function continuityBackfillScopeCheck({
   session,
   conversationId = null,
   sessionRef = null,
+  claimedAccountRef = null,
 }, sender) {
   const pageInfo = typeof browserConversationInfoFromSupportedUrl === "function"
     ? browserConversationInfoFromSupportedUrl(convKey)
@@ -3684,6 +3737,9 @@ function continuityBackfillScopeCheck({
       ok: true,
       ownedSession: Array.isArray(session) ? session : [],
       actorAccountRef: null,
+      actorSessionRef: null,
+      actorSpaceRef: null,
+      actorProvider: normalizedProvider || null,
     };
   }
   if (sender?.frameId !== undefined && sender.frameId !== 0) {
@@ -3704,6 +3760,19 @@ function continuityBackfillScopeCheck({
     ? (browserTabScopes.get(tabId) || null)
     : null;
   const actorAccountRef = scope?.accountRef || null;
+  const actorSpaceRef = scope?.spaceRef || null;
+  const actorProvider = scope?.provider || normalizedProvider || null;
+  const claimedAcct = typeof claimedAccountRef === "string" && claimedAccountRef.trim()
+    ? claimedAccountRef.trim()
+    : null;
+  if (requiresAccount && claimedAcct) {
+    if (!actorAccountRef) {
+      return { ok: false, error: "continuity_account_unavailable" };
+    }
+    if (claimedAcct !== actorAccountRef) {
+      return { ok: false, error: "continuity_account_mismatch" };
+    }
+  }
   if (scope?.provider && normalizedProvider && scope.provider !== normalizedProvider) {
     return { ok: false, error: "continuity_account_mismatch" };
   }
@@ -3734,6 +3803,10 @@ function continuityBackfillScopeCheck({
       }
     }
   }
+  const actorSessionRef = sessionRef || registeredSessionRefForTab(tabId, {
+    provider: actorProvider,
+    accountRef: actorAccountRef,
+  });
   if (Array.isArray(session) && session.length > 0) {
     const ownedSession = [];
     let mismatchCount = 0;
@@ -3755,7 +3828,14 @@ function continuityBackfillScopeCheck({
           : "continuity_account_unavailable",
       };
     }
-    return { ok: true, ownedSession, actorAccountRef };
+    return {
+      ok: true,
+      ownedSession,
+      actorAccountRef,
+      actorSessionRef,
+      actorSpaceRef,
+      actorProvider,
+    };
   }
   if (requiresAccount) {
     if (identityMissing || (regState && !actorAccountRef)) {
@@ -3783,7 +3863,141 @@ function continuityBackfillScopeCheck({
       }
     }
   }
-  return { ok: true, ownedSession: [], actorAccountRef };
+  return {
+    ok: true,
+    ownedSession: [],
+    actorAccountRef,
+    actorSessionRef,
+    actorSpaceRef,
+    actorProvider,
+  };
+}
+
+async function requestOwnedTabSnapshot({
+  tabId,
+  site = "chatgpt",
+  convKey = null,
+  expectedAccountRef = null,
+  expectedSessionRef = null,
+  sendMessage = null,
+  message = null,
+} = {}) {
+  const numericTabId = Number(tabId);
+  if (!Number.isInteger(numericTabId) || numericTabId <= 0) {
+    return { ok: false, blocked: true, error: "tab_unavailable", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+  }
+  const rawSite = String(site || "").trim();
+  const normalizedProvider = rawSite === "claude.ai" ? "claude" : (rawSite || null);
+  const requiresAccount = Boolean(
+    normalizedProvider && normalizedProvider !== "z.ai" && normalizedProvider !== "deepseek",
+  );
+  const scopeBefore = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(numericTabId) || null)
+    : null;
+  const regBefore = typeof tabRegistrationStates !== "undefined"
+    ? (tabRegistrationStates.get(numericTabId) || null)
+    : null;
+  const liveAccountBefore = String(scopeBefore?.accountRef || "").trim() || null;
+  const expectedAcct = String(expectedAccountRef || "").trim() || null;
+  const expectedSess = String(expectedSessionRef || "").trim() || null;
+  if (scopeBefore?.provider && normalizedProvider && scopeBefore.provider !== normalizedProvider) {
+    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+  }
+  if (requiresAccount) {
+    if (expectedAcct) {
+      if (regBefore?.identityStatus === "missing" || !liveAccountBefore || liveAccountBefore !== expectedAcct) {
+        return {
+          ok: false,
+          blocked: true,
+          error: liveAccountBefore && liveAccountBefore !== expectedAcct
+            ? "continuity_account_mismatch"
+            : "continuity_account_unavailable",
+          generating: false,
+          turnInProgress: false,
+          assistantText: "",
+          userText: "",
+          transcript: "",
+        };
+      }
+    } else if (regBefore?.identityStatus === "missing" && liveAccountBefore) {
+      return { ok: false, blocked: true, error: "continuity_account_unavailable", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    }
+  }
+  if (expectedSess && typeof browserSessionTargets !== "undefined") {
+    const mapped = browserSessionTargets.get(expectedSess) || null;
+    if (!mapped
+        || mapped.tabId !== numericTabId
+        || (mapped.accountRef && liveAccountBefore && mapped.accountRef !== liveAccountBefore)
+        || (mapped.accountRef && expectedAcct && mapped.accountRef !== expectedAcct)) {
+      return { ok: false, blocked: true, error: "continuity_session_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    }
+  }
+  const effectiveAccountRef = expectedAcct || liveAccountBefore || null;
+  const effectiveSessionRef = expectedSess || registeredSessionRefForTab(numericTabId, {
+    provider: normalizedProvider,
+    accountRef: effectiveAccountRef,
+  });
+  const baselineGeneration = Number.isInteger(scopeBefore?.observationGeneration)
+    ? scopeBefore.observationGeneration
+    : null;
+  const expectedAccountNativeIdentity = String(regBefore?.activeAccountNativeIdentity || "").trim() || null;
+  const payload = {
+    type: "h2w_snapshot_turn",
+    ...(convKey ? { expectedConvKey: convKey } : {}),
+    ...(effectiveSessionRef ? { expectedSessionRef: effectiveSessionRef } : {}),
+    ...(effectiveAccountRef ? { expectedAccountRef: effectiveAccountRef } : {}),
+    ...(expectedAccountNativeIdentity ? { expectedAccountNativeIdentity } : {}),
+    ...(message && typeof message === "object" ? message : {}),
+  };
+  let snap = null;
+  try {
+    if (typeof sendMessage === "function") {
+      snap = await sendMessage(payload);
+    } else if (rawSite && typeof sendHandoffTabMessage === "function") {
+      snap = await sendHandoffTabMessage(numericTabId, rawSite, payload);
+    } else if (typeof chrome !== "undefined" && chrome?.tabs?.sendMessage) {
+      snap = await chrome.tabs.sendMessage(numericTabId, payload);
+    }
+  } catch (error) {
+    return { ok: false, blocked: false, error: error?.message || "snapshot_failed", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+  }
+  const scopeAfter = typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(numericTabId) || null)
+    : null;
+  const regAfter = typeof tabRegistrationStates !== "undefined"
+    ? (tabRegistrationStates.get(numericTabId) || null)
+    : null;
+  const liveAccountAfter = String(scopeAfter?.accountRef || "").trim() || null;
+  if (expectedAcct && (!liveAccountAfter || liveAccountAfter !== expectedAcct || regAfter?.identityStatus === "missing")) {
+    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+  }
+  if (liveAccountBefore && liveAccountAfter !== liveAccountBefore) {
+    return { ok: false, blocked: true, error: "continuity_account_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+  }
+  if (baselineGeneration !== null
+      && Number.isInteger(scopeAfter?.observationGeneration)
+      && scopeAfter.observationGeneration !== baselineGeneration) {
+    return { ok: false, blocked: true, error: "continuity_generation_changed", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+  }
+  if (expectedSess && typeof browserSessionTargets !== "undefined") {
+    const mappedAfter = browserSessionTargets.get(expectedSess) || null;
+    if (!mappedAfter || mappedAfter.tabId !== numericTabId) {
+      return { ok: false, blocked: true, error: "continuity_session_mismatch", generating: false, turnInProgress: false, assistantText: "", userText: "", transcript: "" };
+    }
+  }
+  if (!snap || snap.blocked === true || snap.ok === false) {
+    return {
+      ok: false,
+      blocked: true,
+      error: snap?.error || "snapshot_blocked",
+      generating: false,
+      turnInProgress: false,
+      assistantText: "",
+      userText: "",
+      transcript: "",
+    };
+  }
+  return snap;
 }
 
 function buildMainWorldIdentityFence(msg, tabId) {
@@ -4659,13 +4873,17 @@ async function journalAppendContinuityTurn(payload) {
     await saveContinuityCache({ ...cache, pending: { ...pending, [continuityId]: rows } });
   } catch (_) {}
 
+  const accountRef = String(payload?.account_ref || payload?.account || "").trim() || null;
   const ack = await journalPostTurnToRust({
     continuity_id: continuityId,
     conversation_id: conversationId,
     workspace_id: payload?.workspace_id || null,
     project_id: payload?.project_id || null,
     provider: payload?.provider || null,
-    account: payload?.account || null,
+    account: payload?.account || accountRef || null,
+    account_ref: accountRef,
+    session_ref: payload?.session_ref || null,
+    space_ref: payload?.space_ref || null,
     project: payload?.project || null,
     title: payload?.title || null,
     message_id: messageId,
@@ -4677,7 +4895,7 @@ async function journalAppendContinuityTurn(payload) {
   if (ack.ok && ack.durable) {
     const canonicalId = String(ack?.continuity_id || "").trim();
     if (canonicalId && canonicalId !== continuityId) {
-      await adoptContinuityOwner(convKey, continuityId, canonicalId).catch(() => false);
+      await adoptContinuityOwner(convKey, continuityId, canonicalId, { accountRef }).catch(() => false);
     }
     // Rust is the source of truth; drop the pending retry once acknowledged.
     try {
@@ -4721,9 +4939,15 @@ async function journalAppendFinalizedTurn(payload) {
  * or missing live resolve. Any resolve failure (404, 5xx, transport) returns
  * durable:false. New ChatGPT handoffs fail closed on that result; only already-existing legacy transfers and provider-specific legacy contracts may continue through HERDR_HANDOFF_V1 recovery. Unknown or ambiguous chains fail closed.
  */
-async function durableChainWindow(continuityIdRaw) {
+async function durableChainWindow(continuityIdRaw, scope = {}) {
   const continuityId = String(continuityIdRaw || "").trim();
   if (!continuityId) return null;
+
+  const body = { continuity_id: continuityId };
+  if (scope?.provider) body.provider = String(scope.provider).trim();
+  if (scope?.accountRef || scope?.account_ref) body.account_ref = String(scope.accountRef || scope.account_ref).trim();
+  if (scope?.sessionRef || scope?.session_ref) body.session_ref = String(scope.sessionRef || scope.session_ref).trim();
+  if (scope?.spaceRef || scope?.space_ref) body.space_ref = String(scope.spaceRef || scope.space_ref).trim();
 
   // Live authoritative resolve before any ID-only seed is allowed.
   let liveOk = false;
@@ -4731,7 +4955,7 @@ async function durableChainWindow(continuityIdRaw) {
     const response = await localHerdrFetch(continuityResolveUrl(), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ continuity_id: continuityId }),
+      body: JSON.stringify(body),
       nativeTimeoutMs: CONTINUITY_IPCC_TIMEOUT_MS,
     });
     if (response.ok) {
@@ -4760,14 +4984,19 @@ async function durableChainWindow(continuityIdRaw) {
   };
 }
 
-async function durableChainForConversation(conversationIdRaw) {
+async function durableChainForConversation(conversationIdRaw, scope = {}) {
   const conversationId = String(conversationIdRaw || "").trim();
   if (!conversationId) return null;
+  const body = { conversation_id: conversationId };
+  if (scope?.provider) body.provider = String(scope.provider).trim();
+  if (scope?.accountRef || scope?.account_ref) body.account_ref = String(scope.accountRef || scope.account_ref).trim();
+  if (scope?.sessionRef || scope?.session_ref) body.session_ref = String(scope.sessionRef || scope.session_ref).trim();
+  if (scope?.spaceRef || scope?.space_ref) body.space_ref = String(scope.spaceRef || scope.space_ref).trim();
   try {
     const response = await localHerdrFetch(continuityResolveUrl(), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ conversation_id: conversationId }),
+      body: JSON.stringify(body),
       nativeTimeoutMs: CONTINUITY_IPCC_TIMEOUT_MS,
     });
     const parsed = response.ok ? await response.json().catch(() => null) : null;
@@ -4864,7 +5093,24 @@ async function resolveContinuityAvailability(body, timeoutMs = HANDOFF_DURABILIT
 // round, leaving the chain without turns and 接力 still unavailable.
 const JOURNAL_CONTINUITY_TTL_MS = 60_000;
 const JOURNAL_CONTINUITY_CACHE_MAX = 32;
-const journalContinuityCache = new Map(); // conversation identity -> { at, continuity_id }
+const journalContinuityCache = new Map(); // scoped conversation identity -> { at, continuity_id }
+
+function continuityResolveScopeFields(scope = {}) {
+  const rawProvider = String(scope?.provider || "").trim();
+  const provider = rawProvider === "claude.ai" ? "claude" : rawProvider;
+  const accountRef = String(scope?.accountRef || scope?.account_ref || "").trim();
+  const sessionRef = String(scope?.sessionRef || scope?.session_ref || "").trim();
+  const spaceRef = String(scope?.spaceRef || scope?.space_ref || "").trim();
+  const fields = {};
+  if (provider) fields.provider = provider;
+  if (accountRef) fields.account_ref = accountRef;
+  if (sessionRef) fields.session_ref = sessionRef;
+  if (spaceRef) fields.space_ref = spaceRef;
+  return {
+    fields,
+    cacheScopeKey: `${provider}::${accountRef}::${sessionRef}::${spaceRef}`,
+  };
+}
 
 function rememberJournalContinuity(identity, continuityId) {
   if (!identity || !continuityId) return;
@@ -4881,25 +5127,31 @@ function rememberJournalContinuity(identity, continuityId) {
  * more than two identities (provider conversation id, then canonical URL), and
  * never a Runtime-reachability change — a journal lookup is not a health probe.
  */
-async function resolveJournalContinuityId(convKeyRaw) {
+async function resolveJournalContinuityId(convKeyRaw, scope = {}) {
   const convKey = String(convKeyRaw || "").trim();
   if (!convKey) return null;
-  const conversationId = String(
-    browserConversationInfoFromSupportedUrl(convKey)?.conversation_id || "",
-  ).trim();
+  const convInfo = browserConversationInfoFromSupportedUrl(convKey);
+  const conversationId = String(convInfo?.conversation_id || "").trim();
   const identities = [conversationId, convKey]
     .filter((value, index, all) => value && all.indexOf(value) === index);
   if (!identities.length) return null;
-  const cached = journalContinuityCache.get(identities[0]);
+  const { fields: scopeFields, cacheScopeKey } = continuityResolveScopeFields({
+    provider: scope?.provider || convInfo?.site || "",
+    accountRef: scope?.accountRef || scope?.account_ref || "",
+    sessionRef: scope?.sessionRef || scope?.session_ref || "",
+    spaceRef: scope?.spaceRef || scope?.space_ref || convInfo?.project_id || "",
+  });
+  const cacheKey = `${identities[0]}::${cacheScopeKey}`;
+  const cached = journalContinuityCache.get(cacheKey);
   if (cached) {
     const age = Date.now() - Number(cached.at || 0);
     // A backwards system-clock jump must expire the entry instead of pinning it.
     if (age >= 0 && age < JOURNAL_CONTINUITY_TTL_MS) return cached.continuity_id;
   }
   for (const identity of identities) {
-    const probe = await resolveContinuityAvailability({ conversation_id: identity });
+    const probe = await resolveContinuityAvailability({ conversation_id: identity, ...scopeFields });
     if (probe.state === "ready" && probe.continuity_id) {
-      rememberJournalContinuity(identities[0], probe.continuity_id);
+      rememberJournalContinuity(cacheKey, probe.continuity_id);
       return probe.continuity_id;
     }
     // A transport/5xx/timeout answer is not evidence that the chain is missing,
@@ -4917,11 +5169,34 @@ async function resolveJournalContinuityId(convKeyRaw) {
  * Any non-definitive answer (timeout/transport/5xx/unknown) is cached briefly and
  * reported as "unknown" instead of "unavailable".
  */
-async function chatGptHandoffDurability(convInfo, session) {
+async function chatGptHandoffDurability(convInfo, session, scope = {}) {
   const conversationId = String(convInfo?.conversation_id || "").trim();
   const continuityId = String((session || []).map((b) => b?.continuity_id).find(Boolean) || "").trim();
   if (!conversationId && !continuityId) return { state: "unknown", continuity_id: null };
-  const key = `${conversationId}::${continuityId}`;
+  const inferredProvider = scope?.provider
+    || convInfo?.site
+    || (session || []).map((b) => b?.site).find(Boolean)
+    || "";
+  const inferredAccountRef = scope?.accountRef
+    || scope?.account_ref
+    || (session || []).map((b) => b?.browser_account_ref).find(Boolean)
+    || "";
+  const inferredSessionRef = scope?.sessionRef
+    || scope?.session_ref
+    || (session || []).map((b) => b?.browser_session_ref).find(Boolean)
+    || "";
+  const inferredSpaceRef = scope?.spaceRef
+    || scope?.space_ref
+    || convInfo?.project_id
+    || (session || []).map((b) => b?.browser_space_ref).find(Boolean)
+    || "";
+  const { fields: scopeFields, cacheScopeKey } = continuityResolveScopeFields({
+    provider: inferredProvider,
+    accountRef: inferredAccountRef,
+    sessionRef: inferredSessionRef,
+    spaceRef: inferredSpaceRef,
+  });
+  const key = `${conversationId}::${continuityId}::${cacheScopeKey}`;
   const now = Date.now();
   const cached = handoffDurabilityCache.get(key);
   if (cached) {
@@ -4931,8 +5206,8 @@ async function chatGptHandoffDurability(convInfo, session) {
     if (age >= 0 && age < ttl) return cached;
   }
   const bodies = [];
-  if (conversationId) bodies.push({ conversation_id: conversationId });
-  if (continuityId) bodies.push({ continuity_id: continuityId });
+  if (conversationId) bodies.push({ conversation_id: conversationId, ...scopeFields });
+  if (continuityId) bodies.push({ continuity_id: continuityId, ...scopeFields });
   const results = await Promise.all(bodies.map((body) => resolveContinuityAvailability(body)));
   const ready = results.find((result) => result.state === "ready" && result.continuity_id) || null;
   const state = ready
@@ -4955,31 +5230,51 @@ async function chatGptHandoffDurability(convInfo, session) {
   return row;
 }
 
-async function prepareCanonicalBrowserHandoff({ transferId, continuityId, sourceUrl } = {}) {
-  const params = {
+async function prepareCanonicalBrowserHandoff({
+  transferId,
+  continuityId,
+  sourceUrl,
+  sourceSessionRef = null,
+} = {}) {
+  const normalizedSessionRef = String(sourceSessionRef || "").trim();
+  const baseParams = {
     continuity_id: String(continuityId || "").trim(),
     source_url: String(sourceUrl || "").trim(),
     handoff_id: String(transferId || "").trim(),
   };
-  const call = await jsonBridgeRpc(CFG.herdrMcpUrl, "tools/call", {
-    name: "herdr_call",
-    arguments: {
-      method: "herdr_mcp.browser_handoff.prepare",
-      params: JSON.stringify(params),
-    },
-  }, 10_000);
-  if (!call?.ok) return { ok: false, error: call?.error || "canonical_handoff_unavailable" };
-  const content = Array.isArray(call.result?.content) ? call.result.content : [];
-  const text = content
-    .filter((item) => item?.type === "text")
-    .map((item) => String(item.text || ""))
-    .join("\n");
-  let parsed = null;
-  try { parsed = JSON.parse(text); } catch (_) {}
-  if (!parsed?.ok || !parsed?.handoff?.message) {
-    return { ok: false, error: parsed?.code || parsed?.error || "canonical_handoff_unavailable" };
+  const invokePrepare = async (params) => {
+    const call = await jsonBridgeRpc(CFG.herdrMcpUrl, "tools/call", {
+      name: "herdr_call",
+      arguments: {
+        method: "herdr_mcp.browser_handoff.prepare",
+        params: JSON.stringify(params),
+      },
+    }, 10_000);
+    if (!call?.ok) return { ok: false, error: call?.error || "canonical_handoff_unavailable" };
+    const content = Array.isArray(call.result?.content) ? call.result.content : [];
+    const text = content
+      .filter((item) => item?.type === "text")
+      .map((item) => String(item.text || ""))
+      .join("\n");
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (_) {}
+    if (!parsed?.ok || !parsed?.handoff?.message) {
+      return {
+        ok: false,
+        code: parsed?.code || null,
+        error: parsed?.code || parsed?.error || "canonical_handoff_unavailable",
+      };
+    }
+    return parsed;
+  };
+  if (normalizedSessionRef) {
+    const withSession = await invokePrepare({ ...baseParams, source_session_ref: normalizedSessionRef });
+    if (withSession?.ok || (withSession?.code !== "browser_handoff_params_invalid"
+        && withSession?.error !== "browser_handoff_params_invalid")) {
+      return withSession;
+    }
   }
-  return parsed;
+  return await invokePrepare(baseParams);
 }
 
 function latestTransferForConversation(transfers, convKey) {
@@ -7377,15 +7672,22 @@ async function onPushSettled(storeKey, data) {
     if (normalizeWorkspaceId(rawB) !== ws) continue;
     // Agent-settle is the WAIT_EXTERNAL wake-up: only meaningful when this
     // session already holds an authoritative Work Memory locator from the wait.
-    if (!supervisorCarry(bindingDeliveryConvKey(rawB) || storeKey)?.locator) continue;
-    const owned = await runGoalSupervisor(bindingDeliveryConvKey(rawB) || storeKey, {
+    const bindingAccountRef = typeof bindingOwningAccountRef === "function"
+      ? bindingOwningAccountRef(rawB)
+      : (rawB?.browser_account_ref || null);
+    const bindingConvKey = bindingDeliveryConvKey(rawB) || storeKey;
+    const waitCarry = supervisorCarry(bindingConvKey, bindingAccountRef);
+    if (!waitCarry?.locator) continue;
+    const owned = await runGoalSupervisor(bindingConvKey, {
       type: "agent_settled",
       status: String(d.status || ""),
       previous_status: prior,
       agent: settledAgent,
       workspace: ws,
     }, {
-      locator: supervisorCarry(bindingDeliveryConvKey(rawB) || storeKey)?.locator,
+      locator: waitCarry?.locator,
+      accountRef: bindingAccountRef,
+      turn: { senderTabId: Number.isInteger(rawB?.tabId) ? rawB.tabId : null },
     });
     if (owned) callLog(`supervisor woken on agent settled ${ws} -> ${d.status}`);
   }
@@ -8146,9 +8448,13 @@ async function summarizeHandoffWithFallbackLlm(transferId, { snapshot = null, re
 
   let sourceSnapshot = snapshot;
   if (!sourceSnapshot && transfer.source_tab_id && await tabStillExists(transfer.source_tab_id)) {
-    try {
-      sourceSnapshot = await sendHandoffTabMessage(transfer.source_tab_id, transfer.site || "chatgpt", { type: "h2w_snapshot_turn" });
-    } catch (_) {}
+    sourceSnapshot = await requestOwnedTabSnapshot({
+      tabId: transfer.source_tab_id,
+      site: transfer.site || "chatgpt",
+      convKey: transfer.source_conv_key || null,
+      expectedAccountRef: transfer.source_account_ref || null,
+      expectedSessionRef: transfer.source_session_ref || null,
+    });
   }
   const transcript = transcriptBeforeSubmittedHandoff(sourceSnapshot?.transcript, transfer.id);
   if (!transcript) return { ok: false, error: "handoff_fallback_transcript_unavailable" };
@@ -8219,10 +8525,13 @@ async function handleTimedHandoffSummaryFallback(transferId) {
   const transfers = await loadHandoffTransfers();
   const transfer = transfers[transferId];
   if (!transfer || transfer.status !== "summary_requested") return;
-  let snapshot = null;
-  try {
-    snapshot = await sendHandoffTabMessage(transfer.source_tab_id, transfer.site || "chatgpt", { type: "h2w_snapshot_turn" });
-  } catch (_) {}
+  const snapshot = await requestOwnedTabSnapshot({
+    tabId: transfer.source_tab_id,
+    site: transfer.site || "chatgpt",
+    convKey: transfer.source_conv_key || null,
+    expectedAccountRef: transfer.source_account_ref || null,
+    expectedSessionRef: transfer.source_session_ref || null,
+  });
   const recovered = extractHandoffPacket(snapshot?.assistantText, transfer.id);
   if (recovered) {
     const ready = await markTransfer(transfer.id, {
@@ -8295,7 +8604,14 @@ async function retryIdleNudge(convKey, { scheduleRetry = true } = {}) {
   }
   let payload = lastTurnEndedPayload.get(convKey);
   try {
-    const snap = await chrome.tabs.sendMessage(primary.tabId, { type: "h2w_snapshot_turn" });
+    const snap = await requestOwnedTabSnapshot({
+      tabId: primary.tabId,
+      site: primary.site || browserConversationInfoFromSupportedUrl(convKey)?.site || "chatgpt",
+      convKey,
+      expectedAccountRef: bindingOwningAccountRef(primary) || null,
+      expectedSessionRef: primary.browser_session_ref || null,
+      sendMessage: (m) => chrome.tabs.sendMessage(primary.tabId, m),
+    });
     if (snap?.assistantText) {
       payload = {
         convKey: snap.convKey || convKey,
@@ -8343,19 +8659,26 @@ async function retryIdleNudge(convKey, { scheduleRetry = true } = {}) {
 
 const SUPERVISOR_SESSION_MAX = 24;
 const CONTEXT_PRESSURE_BY_CONV_KEY = "h2wContextPressureByConv";
-const supCarry = new Map(); // convKey -> { at, checkpointRevision, locator, ledger }
+const supCarry = new Map(); // scoped `${convKey}::${accountRef}` -> { at, checkpointRevision, locator, ledger }
 
-function supervisorCarry(convKey) {
-  return supCarry.get(convKey) || null;
+function supervisorCarryKey(convKey, accountRef = null) {
+  const key = String(convKey || "").trim();
+  const acct = String(accountRef || "").trim();
+  return `${key}::${acct}`;
+}
+
+function supervisorCarry(convKey, accountRef = null) {
+  return supCarry.get(supervisorCarryKey(convKey, accountRef)) || null;
 }
 
 function rememberSupervisorCarry(convKey, entry) {
   if (!convKey) return;
-  supCarry.set(convKey, { at: Date.now(), ...entry });
+  const key = supervisorCarryKey(convKey, entry?.accountRef || null);
+  supCarry.set(key, { at: Date.now(), ...entry });
   if (supCarry.size > SUPERVISOR_SESSION_MAX) {
     const oldest = [...supCarry.entries()].sort((a, b) => a[1].at - b[1].at)
       .slice(0, supCarry.size - SUPERVISOR_SESSION_MAX);
-    for (const [key] of oldest) supCarry.delete(key);
+    for (const [oldKey] of oldest) supCarry.delete(oldKey);
   }
 }
 
@@ -8386,9 +8709,39 @@ async function supervisorCallHerdr(method, params, timeoutMs = 15_000) {
 async function resolveAuthoritativeWorkMemory(binding, conversationId, projectId) {
   const expectedContinuityId = String(binding?.continuity_id || "").trim();
   if (!expectedContinuityId) return { ok: false, reason: "no_continuity_id" };
-  const params = { project_id: projectId || null, conversation_id: conversationId || null, limit: 2 };
-  try {
+  const tabId = Number.isInteger(binding?.tabId) ? binding.tabId : null;
+  if (tabId && typeof browserTabScopes !== "undefined") {
+    const scope = browserTabScopes.get(tabId) || null;
+    const regState = typeof tabRegistrationStates !== "undefined"
+      ? (tabRegistrationStates.get(tabId) || null)
+      : null;
+    const ownerAccountRef = String(binding?.browser_account_ref || "").trim();
+    const liveAccountRef = String(scope?.accountRef || "").trim();
+    if (ownerAccountRef && regState?.identityStatus === "missing") {
+      return { ok: false, reason: "account_unavailable" };
+    }
+    if (ownerAccountRef && liveAccountRef && ownerAccountRef !== liveAccountRef) {
+      return { ok: false, reason: "account_mismatch" };
+    }
+  }
+  const sessionRef = String(
+    binding?.browser_session_ref
+    || (tabId && typeof registeredSessionRefForTab === "function"
+      ? registeredSessionRefForTab(tabId, { accountRef: binding?.browser_account_ref || null })
+      : "")
+    || "",
+  ).trim();
+  const baseParams = { project_id: projectId || null, conversation_id: conversationId || null, limit: 2 };
+  const invokeSearch = async (params) => {
     const out = await supervisorCallHerdr("continuity.search", params);
+    if (!out?.ok && params.session_ref
+        && (out?.code === "continuity_search_params_invalid" || out?.error === "continuity_search_params_invalid")) {
+      return await supervisorCallHerdr("continuity.search", baseParams);
+    }
+    return out;
+  };
+  try {
+    const out = await invokeSearch(sessionRef ? { ...baseParams, session_ref: sessionRef } : baseParams);
     if (!out?.ok || out.resolution !== "unique_exact") {
       return { ok: false, reason: out?.resolution === "none" ? "no_chain" : "not_unique" };
     }
@@ -8666,8 +9019,24 @@ async function runGoalSupervisor(convKey, boundaryEvent, options = {}) {
   if (!semanticCapabilities.chat_available) return { owned: false, status: "llm_not_configured" };
 
   const bindings = await loadBindings();
-  const primary = primaryBindingForConv(bindings, convKey);
+  const senderTabId = Number.isInteger(options?.turn?.senderTabId) && options.turn.senderTabId > 0
+    ? options.turn.senderTabId
+    : null;
+  const convBindings = bindingsForConv(bindings, convKey);
+  const actorBindings = senderTabId && typeof filterBindingsForTabActor === "function"
+    ? filterBindingsForTabActor(convBindings, senderTabId)
+    : convBindings;
+  const primary = actorBindings[0] || null;
   if (!primary) return { owned: false, status: "unbound" };
+  const actorScope = senderTabId && typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(senderTabId) || null)
+    : null;
+  const accountRef = String(
+    options.accountRef
+    || actorScope?.accountRef
+    || (typeof bindingOwningAccountRef === "function" ? bindingOwningAccountRef(primary) : primary?.browser_account_ref)
+    || "",
+  ).trim() || null;
 
   const turn = options.turn || {};
   const authoredTurns = [];
@@ -8681,20 +9050,20 @@ async function runGoalSupervisor(convKey, boundaryEvent, options = {}) {
   // boundary derived ledger (no cross-boundary goal recovery). A locator already
   // carried on this convKey (e.g. set during a WAIT_EXTERNAL turn) is reused so
   // an agent-settle reentry can resume the same goal without re-searching.
-  const carry = supervisorCarry(convKey);
+  const carry = supervisorCarry(convKey, accountRef);
   const locatorHint = options.locator || carry?.locator || null;
   const search = locatorHint
     ? { ok: true, locator: locatorHint, continuity_id: primary?.continuity_id || null }
     : await resolveAuthoritativeWorkMemory(
-      primary,
+      { ...primary, ...(senderTabId ? { tabId: senderTabId } : {}) },
       String(turn.conversationId || "").trim(),
       String(turn.projectId || "").trim(),
     );
   let authoritative = null;
   if (search.ok) {
-    // Keep the locator keyed by convKey on this session so an agent-settle
+    // Keep the locator keyed by convKey+accountRef on this session so an agent-settle
     // reentry can resume the same goal without re-searching.
-    rememberSupervisorCarry(convKey, { locator: search.locator, continuity_id: search.continuity_id });
+    rememberSupervisorCarry(convKey, { accountRef, locator: search.locator, continuity_id: search.continuity_id });
     authoritative = await authoritativeGoalAndRevision(search.locator);
   }
 
@@ -8740,7 +9109,7 @@ async function runGoalSupervisor(convKey, boundaryEvent, options = {}) {
     runtime: projection.runtime,
     adapter,
     now: Date.now(),
-    carry: supervisorCarry(convKey),
+    carry: supervisorCarry(convKey, accountRef),
   });
 
   // Persist the goal section back into the authoritative Work Memory
@@ -8759,13 +9128,13 @@ async function runGoalSupervisor(convKey, boundaryEvent, options = {}) {
         throughMessageId: assistantMessageId || null,
       });
       if (write.ok) {
-        rememberSupervisorCarry(convKey, { locator: search.locator, checkpointRevision: write.revision });
+        rememberSupervisorCarry(convKey, { accountRef, locator: search.locator, checkpointRevision: write.revision });
       } else if (write.classified?.kind === "revision_conflict") {
         // Re-resume for the authoritative latest revision and reconcile rather
         // than overwriting (never last-write-wins).
         if (search.ok) {
           const fresh = await authoritativeGoalAndRevision(search.locator);
-          if (fresh.ok) rememberSupervisorCarry(convKey, { locator: search.locator, checkpointRevision: fresh.checkpoint_revision });
+          if (fresh.ok) rememberSupervisorCarry(convKey, { accountRef, locator: search.locator, checkpointRevision: fresh.checkpoint_revision });
         }
       } else if (write.classified?.kind === "turn_missing" || write.classified?.kind === "evidence_missing") {
         // The anchor is not yet acked by Rust; fail closed, reconcile on a later boundary.
@@ -8934,7 +9303,14 @@ async function maybeIdleNudgeInner(msg) {
 
   if (b.tabId) {
     try {
-      const snap = await chrome.tabs.sendMessage(b.tabId, { type: "h2w_snapshot_turn" });
+      const snap = await requestOwnedTabSnapshot({
+        tabId: b.tabId,
+        site: b.site || browserConversationInfoFromSupportedUrl(convKey)?.site || "chatgpt",
+        convKey,
+        expectedAccountRef: queueAccountRef || null,
+        expectedSessionRef: b.browser_session_ref || null,
+        sendMessage: (m) => chrome.tabs.sendMessage(b.tabId, m),
+      });
       if (snap?.generating || snap?.turnInProgress) {
         scheduleIdleNudgeRetry(convKey, 5000);
         return rememberIdleNudge(convKey, { nudged: false, reason: "still_generating" });
@@ -8980,12 +9356,14 @@ async function maybeIdleNudgeInner(msg) {
   // supervisor is not configured, or the conversation is not bound, the legacy
   // path is preserved unchanged.
   const supervisor = await runGoalSupervisor(convKey, { type: "turn_settled" }, {
+    accountRef: queueAccountRef || null,
     turn: {
       userText,
       assistantText,
       startedAt: msg.startedAt,
       conversationId: msg.conversation_id,
       projectId: msg.project_id,
+      senderTabId,
     },
   });
   if (supervisor.owned) {
@@ -10317,8 +10695,14 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
   // Prefer the durable continuity journal. New ChatGPT handoffs reach this path with
   // durable state only; handoff_text is retained solely so already-existing legacy
   // transfers and provider-specific legacy contracts can finish recovery.
+  const transferScope = {
+    provider: transfer?.source_provider || transfer?.site || null,
+    accountRef: transfer?.source_account_ref || null,
+    sessionRef: transfer?.source_session_ref || null,
+    spaceRef: transfer?.source_space_ref || transfer?.project_id || null,
+  };
   const durable = transfer?.continuity_id
-    ? await durableChainWindow(transfer.continuity_id)
+    ? await durableChainWindow(transfer.continuity_id, transferScope)
     : null;
   const durableAvailable = Boolean(durable?.durable && durable?.turn_count > 0);
   if (!durableAvailable && !transfer?.handoff_text) {
@@ -10336,6 +10720,7 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
       transferId,
       continuityId: transfer.continuity_id,
       sourceUrl: transfer.source_url,
+      sourceSessionRef: transfer.source_session_ref || null,
     });
     if (!prepared?.ok) {
       return { ok: false, error: prepared?.error || "canonical_handoff_unavailable" };
@@ -10445,7 +10830,12 @@ async function launchHandoffTarget(transferId) {
   // immediately before navigation so a stale browser ACK can never authorize an
   // ID-only cutover after state.db was replaced or reset.
   const durable = !transfer?.handoff_text && transfer?.continuity_id
-    ? await durableChainWindow(transfer.continuity_id)
+    ? await durableChainWindow(transfer.continuity_id, {
+      provider: transfer?.source_provider || transfer?.site || null,
+      accountRef: transfer?.source_account_ref || null,
+      sessionRef: transfer?.source_session_ref || null,
+      spaceRef: transfer?.source_space_ref || transfer?.project_id || null,
+    })
     : null;
   const continuityReady = Boolean(durable?.durable && durable?.turn_count > 0);
   if ((!transfer?.handoff_text && !continuityReady) || !launchUrl) {
@@ -10606,8 +10996,13 @@ async function acceptImmediateHandoffSummary(transfer, result) {
 async function recoverExistingHandoffPacket(transfer) {
   const tabId = transfer?.source_tab_id;
   if (!tabId || !(await tabStillExists(tabId))) return null;
-  let snapshot = null;
-  try { snapshot = await sendHandoffTabMessage(tabId, transfer.site || "chatgpt", { type: "h2w_snapshot_turn" }); } catch (_) {}
+  const snapshot = await requestOwnedTabSnapshot({
+    tabId,
+    site: transfer.site || "chatgpt",
+    convKey: transfer.source_conv_key || null,
+    expectedAccountRef: transfer.source_account_ref || null,
+    expectedSessionRef: transfer.source_session_ref || null,
+  });
   const packet = extractHandoffPacket(snapshot?.assistantText, transfer.id);
   if (!packet) return null;
   const ready = await markTransfer(transfer.id, {
@@ -10627,8 +11022,13 @@ async function resumeSummaryRequested(transfer) {
     return { ok: false, error: "source_tab_missing", handoff: handoffView(failed) };
   }
 
-  let snapshot = null;
-  try { snapshot = await sendHandoffTabMessage(tabId, transfer.site || "chatgpt", { type: "h2w_snapshot_turn" }); } catch (_) {}
+  const snapshot = await requestOwnedTabSnapshot({
+    tabId,
+    site: transfer.site || "chatgpt",
+    convKey: transfer.source_conv_key || null,
+    expectedAccountRef: transfer.source_account_ref || null,
+    expectedSessionRef: transfer.source_session_ref || null,
+  });
   const recoveredPacket = extractHandoffPacket(snapshot?.assistantText, transfer.id);
   if (recoveredPacket) {
     const ready = await markTransfer(transfer.id, {
@@ -10797,7 +11197,30 @@ async function startHandoffForTab(tabId, trigger = "manual") {
     }
   }
   const bindings = await loadBindings();
-  const session = bindingsForConv(bindings, convInfo.convKey);
+  const rawSession = bindingsForConv(bindings, convInfo.convKey);
+  const scopeCheck = continuityBackfillScopeCheck(
+    {
+      convKey: convInfo.convKey,
+      session: rawSession,
+      conversationId: convInfo.conversation_id || null,
+      sessionRef: null,
+    },
+    { tab: { id: tabId }, frameId: 0, documentLifecycle: "active" },
+  );
+  if (!scopeCheck.ok) {
+    const error = convInfo.site === "chatgpt"
+        && rawSession.length === 0
+        && scopeCheck.error === "continuity_account_unavailable"
+      ? "continuity_unavailable"
+      : scopeCheck.error;
+    return {
+      ok: false,
+      error,
+      source_preserved: true,
+      source_url: liveInfo?.url || null,
+    };
+  }
+  const session = scopeCheck.ownedSession;
   if (trigger !== "manual") {
     const projectBindings = session.filter((binding) => isProjectScopedBinding(binding));
     if (projectBindings.length) {
@@ -10880,12 +11303,32 @@ async function startHandoffForTab(tabId, trigger = "manual") {
   const now = Date.now();
   const transferId = newTransferId(now);
   let continuityId = chainIds[0] || null;
+  const handoffAccountRef = scopeCheck.actorAccountRef
+    || session.map(bindingOwningAccountRef).find(Boolean)
+    || queuedInsertActorAccountRef(tabId).accountRef
+    || null;
+  const handoffSessionRef = scopeCheck.actorSessionRef
+    || session.map((b) => b?.browser_session_ref).find(Boolean)
+    || null;
+  const handoffSpaceRef = scopeCheck.actorSpaceRef
+    || convInfo.project_id
+    || session.map((b) => b?.browser_space_ref).find(Boolean)
+    || null;
+  const handoffProvider = scopeCheck.actorProvider
+    || (convInfo.site === "claude.ai" ? "claude" : convInfo.site)
+    || null;
+  const handoffScope = {
+    provider: handoffProvider,
+    accountRef: handoffAccountRef,
+    sessionRef: handoffSessionRef,
+    spaceRef: handoffSpaceRef,
+  };
   // Durable continuity is checked before touching the source conversation. When
   // Rust already owns this chain, rollover needs only the stable continuity_id;
   // do not spend another source turn generating HERDR_HANDOFF_V1.
-  let durable = continuityId ? await durableChainWindow(continuityId) : null;
+  let durable = continuityId ? await durableChainWindow(continuityId, handoffScope) : null;
   if ((!durable?.durable || !durable?.turn_count) && convInfo.conversation_id) {
-    const resolved = await durableChainForConversation(convInfo.conversation_id);
+    const resolved = await durableChainForConversation(convInfo.conversation_id, handoffScope);
     if (resolved?.durable && resolved?.continuity_id) {
       continuityId = resolved.continuity_id;
       durable = resolved;
@@ -10902,6 +11345,7 @@ async function startHandoffForTab(tabId, trigger = "manual") {
       transferId,
       continuityId,
       sourceUrl: liveInfo?.url,
+      sourceSessionRef: handoffSessionRef,
     });
     if (!canonicalHandoff?.ok) {
       return {
@@ -10915,12 +11359,16 @@ async function startHandoffForTab(tabId, trigger = "manual") {
   let sourceAssistantFp = null;
   let sourceSnapshot = null;
   if (!durableAvailable) {
-    try {
-      sourceSnapshot = await sendHandoffTabMessage(tabId, convInfo.site, { type: "h2w_snapshot_turn" });
-      if (String(sourceSnapshot?.assistantText || "").trim()) {
-        sourceAssistantFp = assistantNudgeFingerprint(sourceSnapshot.assistantText);
-      }
-    } catch (_) {}
+    sourceSnapshot = await requestOwnedTabSnapshot({
+      tabId,
+      site: convInfo.site,
+      convKey: convInfo.convKey,
+      expectedAccountRef: handoffAccountRef,
+      expectedSessionRef: handoffSessionRef,
+    });
+    if (String(sourceSnapshot?.assistantText || "").trim()) {
+      sourceAssistantFp = assistantNudgeFingerprint(sourceSnapshot.assistantText);
+    }
   }
   const row = {
     version: 1,
@@ -10930,9 +11378,10 @@ async function startHandoffForTab(tabId, trigger = "manual") {
     status: durableAvailable ? "summary_ready" : "summary_requested",
     source_conv_key: convInfo.convKey,
     source_tab_id: tabId,
-    source_account_ref: session.map(bindingOwningAccountRef).find(Boolean)
-      || queuedInsertActorAccountRef(tabId).accountRef
-      || null,
+    source_account_ref: handoffAccountRef,
+    source_session_ref: handoffSessionRef,
+    source_space_ref: handoffSpaceRef,
+    source_provider: handoffProvider,
     source_url: liveInfo?.url || null,
     project_id: convInfo.project_id,
     project_key: convInfo.project_key,
@@ -11017,12 +11466,23 @@ async function startHandoffForTab(tabId, trigger = "manual") {
   return accepted;
 }
 
-async function handleHandoffTurnEnded(msg) {
+async function handleHandoffTurnEnded(msg, sender = null) {
   const convKey = String(msg?.convKey || "").trim();
   if (!convKey) return { handled: false };
+  const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+  const senderScope = senderTabId && typeof browserTabScopes !== "undefined"
+    ? (browserTabScopes.get(senderTabId) || null)
+    : null;
+  const senderAccountRef = String(senderScope?.accountRef || "").trim() || null;
   const transfers = await loadHandoffTransfers();
   const candidates = Object.values(transfers)
-    .filter((t) => t?.source_conv_key === convKey && t.status === "summary_requested")
+    .filter((t) => {
+      if (t?.source_conv_key !== convKey || t.status !== "summary_requested") return false;
+      if (t.source_account_ref) {
+        return Boolean(senderAccountRef && t.source_account_ref === senderAccountRef);
+      }
+      return true;
+    })
     .sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
   const transfer = candidates[0];
   if (!transfer) return { handled: false };
@@ -14204,6 +14664,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await replayHeldSourceTurn({
           tabId: sender.tab.id,
           convKey: browserPageInfo?.convKey || pageInfo?.convKey || String(msg.convKey || ""),
+          accountRef: browserObservation?.accountRef || null,
+          provider: browserObservation?.provider || null,
         });
         if (!isTabRegistrationClaimCurrent(registrationClaim)) { rejectStale(); return; }
       }
@@ -14783,7 +15245,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           && String(convInfo?.site || "") === "chatgpt"
           && transferView?.can_resume !== true) {
         try {
-          const durability = await chatGptHandoffDurability(convInfo, session);
+          const hudTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+          const hudTabScope = hudTabId && typeof browserTabScopes !== "undefined"
+            ? (browserTabScopes.get(hudTabId) || null)
+            : null;
+          const hudSession = hudTabId && typeof filterBindingsForTabActor === "function"
+            ? filterBindingsForTabActor(session, hudTabId)
+            : session;
+          const hudAccountRef = hudTabScope?.accountRef
+            || (hudSession || []).map((b) => b?.browser_account_ref).find(Boolean)
+            || null;
+          const hudProvider = hudTabScope?.provider || convInfo?.site || null;
+          const hudScope = {
+            provider: hudProvider,
+            accountRef: hudAccountRef,
+            sessionRef: hudTabId
+              ? registeredSessionRefForTab(hudTabId, { provider: hudProvider, accountRef: hudAccountRef })
+              : null,
+            spaceRef: hudTabScope?.spaceRef || convInfo?.project_id || null,
+          };
+          const durability = await chatGptHandoffDurability(convInfo, hudSession, hudScope);
           if (durability?.state === "unavailable") handoffUnavailableReason = "continuity_unavailable";
         } catch (_) {}
       }
@@ -15567,11 +16048,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: "continuity-fields-incomplete" });
         return;
       }
+      const requestedSessionRef = typeof msg?.session_ref === "string" && msg.session_ref.trim()
+        ? msg.session_ref.trim()
+        : null;
       // The submit time is captured once so the initial attempt, every retry and
       // any late replay re-report the identical evidence: the Runtime dedupes a
       // source turn by canonical URL plus this exact timestamp.
       const observedAt = msg?.startedAt || Date.now();
       const holdTabId = Number.isInteger(sender.tab?.id) ? sender.tab.id : null;
+      const holdScope = holdTabId !== null && typeof browserTabScopes !== "undefined"
+        ? (browserTabScopes.get(holdTabId) || null)
+        : null;
       // #734: the initial attempt, both bounded retries and any late replay go
       // through one payload builder, so the observing endpoint is offered only
       // while the Runtime accepts it and the legacy four-field payload is used
@@ -15623,7 +16110,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             // content script's provider readback proves the chat, which lags
             // the first send by minutes in live evidence (#771). Hold the turn
             // for a bounded window and replay it when registration lands.
-            holdSourceTurnForLateSession({ tabId: holdTabId, convKey, userText, observedAt });
+            holdSourceTurnForLateSession({
+              tabId: holdTabId,
+              convKey,
+              userText,
+              observedAt,
+              accountRef: holdScope?.accountRef || null,
+              provider: holdScope?.provider || null,
+            });
           })();
         } else {
           // A non-registration rejection is never retried, so this is the only
@@ -15633,20 +16127,58 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           warnLog("source_turn.observe failed:", code);
         }
       }
+      if (typeof configReady !== "undefined") await configReady;
       let session = [];
       try {
         const bindings = await loadBindings();
         session = bindingsForConv(bindings, convKey);
       } catch (_) {}
-      const continuityIds = [...new Set(session.map((binding) => binding?.continuity_id).filter(Boolean))];
-      const primary = session[0] || null;
+      const scopeCheck = typeof continuityBackfillScopeCheck === "function"
+        ? continuityBackfillScopeCheck(
+            {
+              convKey,
+              session,
+              conversationId: msg?.conversation_id || null,
+              sessionRef: requestedSessionRef,
+              claimedAccountRef: msg?.account || msg?.account_ref || null,
+            },
+            sender,
+          )
+        : {
+            ok: true,
+            ownedSession: session,
+            actorAccountRef: null,
+            actorSessionRef: requestedSessionRef,
+            actorSpaceRef: null,
+            actorProvider: null,
+          };
+      if (!scopeCheck.ok) {
+        sendResponse({ ok: false, error: scopeCheck.error });
+        return;
+      }
+      const ownedSession = scopeCheck.ownedSession;
+      const continuityIds = [...new Set(ownedSession.map((binding) => binding?.continuity_id).filter(Boolean))];
+      const primary = ownedSession[0] || null;
+      const pageInfo = browserConversationInfoFromSupportedUrl(convKey) || null;
+      const turnTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const turnProvider = scopeCheck.actorProvider || primary?.site || pageInfo?.site || null;
+      const turnAccountRef = turnTabId !== null
+        ? (scopeCheck.actorAccountRef || null)
+        : (scopeCheck.actorAccountRef || primary?.browser_account_ref || null);
+      const turnSessionRef = scopeCheck.actorSessionRef || primary?.browser_session_ref || null;
+      const turnSpaceRef = scopeCheck.actorSpaceRef || primary?.browser_space_ref || primary?.project_id || pageInfo?.project_id || null;
       // #834: a dispatch/late-bound conversation keeps its durable chain in the
       // Runtime, not in a local panel binding. Resolve that owner first, so the
       // #812 `continuity_unbound` answer now describes only a conversation with
       // no durable chain at all instead of every dispatched conversation.
       let continuityId = continuityIds.length === 1 ? continuityIds[0] : "";
       if (!continuityId && !continuityIds.length) {
-        continuityId = String(await resolveJournalContinuityId(convKey) || "").trim();
+        continuityId = String(await resolveJournalContinuityId(convKey, {
+          provider: turnProvider,
+          accountRef: turnAccountRef,
+          sessionRef: turnSessionRef,
+          spaceRef: turnSpaceRef,
+        }) || "").trim();
       }
       if (!continuityId) {
         sendResponse({
@@ -15655,15 +16187,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      const pageInfo = browserConversationInfoFromSupportedUrl(convKey) || null;
       const result = await journalAppendContinuityTurn({
         continuityId,
         conv_key: convKey,
         conversation_id: msg?.conversation_id || null,
         workspace_id: primary?.workspace_id || normalizeWorkspaceId(primary) || null,
         project_id: primary?.project_id || pageInfo?.project_id || null,
-        provider: primary?.site || pageInfo?.site || null,
-        account: primary?.browser_account_ref || null,
+        provider: turnProvider,
+        account: turnAccountRef,
+        account_ref: turnAccountRef,
+        session_ref: turnSessionRef,
+        space_ref: turnSpaceRef,
         project: primary?.project_id || primary?.browser_space_ref || pageInfo?.project_id || null,
         title: primary?.workspace_label || primary?.workspace_id || null,
         role: "user",
@@ -15699,10 +16233,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               session,
               conversationId: msg?.conversation_id || null,
               sessionRef,
+              claimedAccountRef: msg?.account || msg?.account_ref || null,
             },
             sender,
           )
-        : { ok: true, ownedSession: session, actorAccountRef: null };
+        : { ok: true, ownedSession: session, actorAccountRef: null, actorSessionRef: sessionRef, actorSpaceRef: null, actorProvider: null };
       if (!scopeCheck.ok) {
         sendResponse({ ok: false, durable: false, error: scopeCheck.error });
         return;
@@ -15710,11 +16245,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const ownedSession = scopeCheck.ownedSession;
       const continuityIds = [...new Set(ownedSession.map((binding) => binding?.continuity_id).filter(Boolean))];
       const primary = ownedSession[0] || null;
+      const pageInfo = browserConversationInfoFromSupportedUrl(convKey) || null;
+      const backfillTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const backfillProvider = scopeCheck.actorProvider || primary?.site || pageInfo?.site || null;
+      const backfillAccountRef = backfillTabId !== null
+        ? (scopeCheck.actorAccountRef || null)
+        : (scopeCheck.actorAccountRef || primary?.browser_account_ref || null);
+      const backfillSessionRef = scopeCheck.actorSessionRef || primary?.browser_session_ref || null;
+      const backfillSpaceRef = scopeCheck.actorSpaceRef || primary?.browser_space_ref || primary?.project_id || pageInfo?.project_id || null;
       // #834: a backfill for a dispatch-bound conversation has no local panel
       // binding; journal it into the chain the Runtime already owns.
       let continuityId = continuityIds.length === 1 ? continuityIds[0] : "";
       if (!continuityId && !continuityIds.length && session.length === 0) {
-        continuityId = String(await resolveJournalContinuityId(convKey) || "").trim();
+        continuityId = String(await resolveJournalContinuityId(convKey, {
+          provider: backfillProvider,
+          accountRef: backfillAccountRef,
+          sessionRef: backfillSessionRef,
+          spaceRef: backfillSpaceRef,
+        }) || "").trim();
       }
       if (!continuityId) {
         sendResponse({
@@ -15724,15 +16272,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      const pageInfo = browserConversationInfoFromSupportedUrl(convKey) || null;
       const result = await journalAppendFinalizedTurn({
         continuityId,
         conv_key: convKey,
         conversation_id: msg?.conversation_id || null,
         project_id: primary?.project_id || pageInfo?.project_id || null,
         workspace_id: primary?.workspace_id || normalizeWorkspaceId(primary) || null,
-        provider: primary?.site || pageInfo?.site || null,
-        account: primary?.browser_account_ref || scopeCheck.actorAccountRef || null,
+        provider: backfillProvider,
+        account: backfillAccountRef,
+        account_ref: backfillAccountRef,
+        session_ref: backfillSessionRef,
+        space_ref: backfillSpaceRef,
         project: primary?.project_id || primary?.browser_space_ref || pageInfo?.project_id || null,
         title: primary?.workspace_label || primary?.workspace_id || null,
         userMessageId: msg?.userMessageId || null,
@@ -15803,7 +16353,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } catch (error) {
         callLog("durable self-archive turn-end drain failed:", error?.message || String(error));
       }
-      const handoff = await handleHandoffTurnEnded(msg);
+      const handoff = await handleHandoffTurnEnded(msg, sender);
       if (handoff.handled) {
         sendResponse(handoff);
         return;
@@ -15811,47 +16361,110 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Best-effort durable continuity journal: append the finalized turn so
       // the next conversation can resume from local state without a large
       // model-written HERDR_HANDOFF_V1. Never blocks turn handling on failure.
-      let continuityId = String(msg?.continuity_id || "").trim();
+      const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const explicitMsgContinuityId = String(msg?.continuity_id || "").trim();
+      let continuityId = explicitMsgContinuityId;
       let primaryBinding = null;
       let localContinuityCount = 0;
+      let session = [];
       try {
         const bindings = await loadBindings();
-        const session = bindingsForConv(bindings, msg?.convKey || "");
-        const continuityIds = [...new Set(session.map((binding) => binding?.continuity_id).filter(Boolean))];
+        session = bindingsForConv(bindings, msg?.convKey || "");
+      } catch (_) {}
+      const requestedSessionRef = typeof msg?.session_ref === "string" && msg.session_ref.trim()
+        ? msg.session_ref.trim()
+        : null;
+      const scopeCheck = typeof continuityBackfillScopeCheck === "function"
+        ? continuityBackfillScopeCheck(
+            {
+              convKey: msg?.convKey || "",
+              session,
+              conversationId: msg?.conversation_id || null,
+              sessionRef: requestedSessionRef,
+              claimedAccountRef: msg?.account || msg?.account_ref || null,
+            },
+            sender,
+          )
+        : {
+            ok: true,
+            ownedSession: session,
+            actorAccountRef: null,
+            actorSessionRef: requestedSessionRef,
+            actorSpaceRef: null,
+            actorProvider: null,
+          };
+      if (scopeCheck.ok) {
+        const ownedSession = scopeCheck.ownedSession;
+        const continuityIds = [...new Set(ownedSession.map((binding) => binding?.continuity_id).filter(Boolean))];
         localContinuityCount = continuityIds.length;
         if (!continuityId && continuityIds.length === 1) continuityId = continuityIds[0];
         if (continuityIds.length <= 1) {
-          primaryBinding = session.find((binding) => !continuityId || binding?.continuity_id === continuityId) || session[0] || null;
-        } else if (!msg?.continuity_id) {
+          primaryBinding = ownedSession.find((binding) => !continuityId || binding?.continuity_id === continuityId)
+            || ownedSession[0]
+            || null;
+        } else if (!explicitMsgContinuityId) {
           // Never guess when one Web conversation is accidentally associated
           // with multiple active continuity chains.
           continuityId = "";
         }
-      } catch (_) {}
-      // #834: the finalized turn of a dispatch-bound conversation belongs to the
-      // chain the Runtime already owns, even though the extension holds no local
-      // panel binding for it. Only a conversation with no local continuity id at
-      // all is resolved: a conflicted one (`localContinuityCount > 1`) keeps the
-      // fail-closed behavior above instead of being journaled into a guess.
-      if (!continuityId && localContinuityCount === 0) {
-        continuityId = String(await resolveJournalContinuityId(msg?.convKey || "") || "").trim();
+        const turnProvider = scopeCheck.actorProvider
+          || primaryBinding?.site
+          || msg?.provider
+          || browserConversationInfoFromSupportedUrl(msg?.convKey || "")?.site
+          || null;
+        const turnAccountRef = senderTabId !== null
+          ? (scopeCheck.actorAccountRef || null)
+          : (scopeCheck.actorAccountRef || primaryBinding?.browser_account_ref || null);
+        const turnSessionRef = scopeCheck.actorSessionRef
+          || primaryBinding?.browser_session_ref
+          || null;
+        const turnSpaceRef = scopeCheck.actorSpaceRef
+          || primaryBinding?.browser_space_ref
+          || msg?.project
+          || msg?.project_id
+          || primaryBinding?.project_id
+          || null;
+        const turnRequiresAccount = Boolean(
+          turnProvider && turnProvider !== "z.ai" && turnProvider !== "deepseek",
+        );
+        const unobservedAccountRequiredTab = senderTabId !== null
+          && turnRequiresAccount
+          && !turnAccountRef;
+        if (!unobservedAccountRequiredTab) {
+          // #834: the finalized turn of a dispatch-bound conversation belongs to the
+          // chain the Runtime already owns, even though the extension holds no local
+          // panel binding for it. Only a conversation with no local continuity id at
+          // all and no foreign-only binding block is resolved: a conflicted one
+          // (`localContinuityCount > 1`) keeps the fail-closed behavior above instead
+          // of being journaled into a guess.
+          if (!continuityId && localContinuityCount === 0 && (session.length === 0 || ownedSession.length > 0)) {
+            continuityId = String(await resolveJournalContinuityId(msg?.convKey || "", {
+              provider: turnProvider,
+              accountRef: turnAccountRef,
+              sessionRef: turnSessionRef,
+              spaceRef: turnSpaceRef,
+            }) || "").trim();
+          }
+          await journalAppendFinalizedTurn({
+            continuityId: continuityId || null,
+            conv_key: msg?.convKey || null,
+            project_id: msg?.project_id || primaryBinding?.project_id || null,
+            workspace_id: msg?.workspace_id || primaryBinding?.workspace_id || normalizeWorkspaceId(primaryBinding) || null,
+            provider: turnProvider,
+            account: turnAccountRef,
+            account_ref: turnAccountRef,
+            session_ref: turnSessionRef,
+            space_ref: turnSpaceRef,
+            project: msg?.project || msg?.project_id || primaryBinding?.project_id || primaryBinding?.browser_space_ref || null,
+            title: primaryBinding?.workspace_label || primaryBinding?.workspace_id || null,
+            conversation_id: msg?.conversation_id || null,
+            userText: msg?.userText || null,
+            assistantText: msg?.assistantText || null,
+            startedAt: msg?.startedAt || null,
+            nowRaw: msg?.endedAt || Date.now(),
+          });
+        }
       }
-      await journalAppendFinalizedTurn({
-        continuityId: continuityId || null,
-        conv_key: msg?.convKey || null,
-        project_id: msg?.project_id || primaryBinding?.project_id || null,
-        workspace_id: msg?.workspace_id || primaryBinding?.workspace_id || normalizeWorkspaceId(primaryBinding) || null,
-        provider: msg?.provider || primaryBinding?.site || browserConversationInfoFromSupportedUrl(msg?.convKey || "")?.site || null,
-        account: msg?.account || primaryBinding?.browser_account_ref || null,
-        project: msg?.project || msg?.project_id || primaryBinding?.project_id || primaryBinding?.browser_space_ref || null,
-        title: primaryBinding?.workspace_label || primaryBinding?.workspace_id || null,
-        conversation_id: msg?.conversation_id || null,
-        userText: msg?.userText || null,
-        assistantText: msg?.assistantText || null,
-        startedAt: msg?.startedAt || null,
-        nowRaw: msg?.endedAt || Date.now(),
-      });
-      const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
       const turnEndActor = queuedInsertActorAccountRef(senderTabId);
       let queued;
       try {

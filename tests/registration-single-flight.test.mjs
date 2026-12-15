@@ -1154,3 +1154,150 @@ test(
     await flush(10);
   },
 );
+
+test(
+  "user blocks cross-account snapshot turn reads and turn-ended emissions in wake.js | Given wake.js registered to account A on conv A | When live account switches to account B or expectedSessionRef mismatches during h2w_snapshot_turn or reportTurnEnded | Then h2w_snapshot_turn fails closed with empty content without settling and reportTurnEnded emits zero h2w_turn_ended",
+  { timeout: 10_000 },
+  async () => {
+    const snapshotStart = wakeSource.indexOf('      if (msg?.type === "h2w_snapshot_turn") {');
+    const snapshotEnd = wakeSource.indexOf('      if (msg?.type === "h2w_handoff_prompt") {', snapshotStart);
+    assert.ok(snapshotStart >= 0 && snapshotEnd > snapshotStart, "h2w_snapshot_turn must remain extractable");
+    const snapshotBlock = wakeSource.slice(snapshotStart, snapshotEnd);
+
+    const settlementSource = sliceSource(
+      "  function settlementRequiresAccountIdentity()",
+      "\n  // Recover only an existing proven assignment",
+      "settlement verification",
+    );
+
+    const reportTurnEndedStart = wakeSource.indexOf("    const reportTurnEnded = (");
+    const reportTurnEndedEnd = wakeSource.indexOf("\n    const serverSnapshotMatchesPendingTurn =", reportTurnEndedStart);
+    assert.ok(reportTurnEndedStart >= 0 && reportTurnEndedEnd > reportTurnEndedStart, "reportTurnEnded must remain extractable");
+    const reportTurnEndedBlock = wakeSource.slice(reportTurnEndedStart, reportTurnEndedEnd);
+
+    const buildWakeHarness = (initialLiveAccount = "acct-A") => {
+      let liveAccount = initialLiveAccount;
+      const sent = [];
+      const settlements = [];
+      const resets = [];
+      const api = new Function(
+        "getLiveAccount",
+        "sent",
+        "settlements",
+        "resets",
+        `
+        let registeredConvKey = "https://chatgpt.com/c/conv-wake-acc7";
+        let registeredBrowserSessionRef = "br_sess_A";
+        let registeredBrowserGeneration = 7;
+        let registeredAccountNativeIdentity = "acct-A";
+        let startedAt = 1000;
+        let lastReportedTurnKey = "";
+        let lastReportedEnd = 0;
+        let hudPending = false;
+        const CONTEXT_PRESSURE = false;
+        const ADAPTER = {
+          name: "chatgpt",
+          getConversationKey: () => "https://chatgpt.com/c/conv-wake-acc7",
+          getAccountObservation: async () => ({ nativeIdentity: getLiveAccount() }),
+          getAccountNativeIdentity: async () => getLiveAccount(),
+        };
+        const resetRegistrationOnAccountSwitch = (next) => {
+          resets.push(next);
+          registeredBrowserSessionRef = null;
+          registeredBrowserGeneration = null;
+          registeredAccountNativeIdentity = null;
+          registeredConvKey = null;
+        };
+        const isExperimentalSiteActive = () => true;
+        const lastMessageByRole = (role) => (role === "assistant" ? "secret assistant text" : "secret user text");
+        const isComposerGenerating = () => false;
+        const isTurnInProgress = () => false;
+        const fetchChatGptConversationSnapshot = async () => ({
+          ok: true,
+          currentNodeRole: "assistant",
+          finished: true,
+          userText: "secret user text",
+          text: "secret assistant text",
+          messageId: "m-assistant-1",
+          transcript: [{ role: "assistant", text: "secret assistant text" }],
+        });
+        const updateContextPressure = async () => null;
+        const visibleConversationLimitSignal = () => false;
+        const reportBrowserResultSettlement = async (s) => { settlements.push(s); return true; };
+        const looksLikeSubstantiveReply = (t) => Boolean(String(t || "").trim());
+        const domConversationTranscript = () => [{ role: "assistant", text: "secret assistant text" }];
+        const hasPendingReply = () => true;
+        const syncPendingSubmitAnchor = () => 1000;
+        const assistantSignature = (t) => String(t || "").slice(0, 20);
+        const markObservedTurnEnded = () => {};
+        const normText = (t) => String(t || "").trim();
+        const pendingUserTextHint = () => "secret user text";
+        const updateContextPressureFromSettledTurns = async () => null;
+        const latestTurnForRole = () => null;
+        const paintPageHud = () => {};
+        const maybeCaptureChatGptTurnImages = async () => {};
+        const refreshPageHud = async () => {};
+        const sendBg = async (payload) => { sent.push(payload); return { ok: true }; };
+        ${settlementSource}
+        ${reportTurnEndedBlock}
+        async function runSnapshotTurn(msg = { type: "h2w_snapshot_turn" }) {
+          let out = null;
+          let done;
+          const p = new Promise((r) => { done = r; });
+          const sendResponse = (res) => { out = res; done(res); };
+          (() => {
+            ${snapshotBlock}
+          })();
+          await p;
+          return out;
+        }
+        return {
+          runSnapshotTurn,
+          reportTurnEnded,
+          setSessionRef(v) { registeredBrowserSessionRef = v; },
+        };
+        `,
+      )(() => liveAccount, sent, settlements, resets);
+      return {
+        api,
+        sent,
+        settlements,
+        resets,
+        setLiveAccount(v) { liveAccount = v; },
+      };
+    };
+
+    // 1. Account B on h2w_snapshot_turn must fail closed with empty content and zero settlement.
+    const hB = buildWakeHarness("acct-B");
+    const snapB = await hB.api.runSnapshotTurn({ type: "h2w_snapshot_turn", expectedSessionRef: "br_sess_A" });
+    assert.equal(snapB?.ok, false, "account B h2w_snapshot_turn must fail closed");
+    assert.equal(snapB?.blocked, true);
+    assert.equal(snapB?.assistantText, "", "blocked snapshot must not leak assistantText");
+    assert.equal(snapB?.userText, "", "blocked snapshot must not leak userText");
+    assert.equal(hB.settlements.length, 0);
+
+    // 2. Account A with mismatched expectedSessionRef must fail closed.
+    const hMismatch = buildWakeHarness("acct-A");
+    const snapMismatch = await hMismatch.api.runSnapshotTurn({
+      type: "h2w_snapshot_turn",
+      expectedSessionRef: "br_sess_OTHER",
+    });
+    assert.equal(snapMismatch?.ok, false);
+    assert.equal(snapMismatch?.blocked, true);
+    assert.equal(snapMismatch?.assistantText, "");
+
+    // 3. Account A matching session succeeds and tags session_ref.
+    const hA = buildWakeHarness("acct-A");
+    const snapA = await hA.api.runSnapshotTurn({ type: "h2w_snapshot_turn", expectedSessionRef: "br_sess_A" });
+    assert.equal(snapA?.ok, true);
+    assert.equal(snapA?.assistantText, "secret assistant text");
+    assert.equal(snapA?.session_ref, "br_sess_A");
+
+    // 4. Account B on reportTurnEnded must not emit h2w_turn_ended.
+    const hTurnB = buildWakeHarness("acct-B");
+    hTurnB.api.reportTurnEnded("account B final reply", 5000, { userText: "prompt" });
+    await flush(20);
+    assert.equal(hTurnB.sent.filter((m) => m?.type === "h2w_turn_ended").length, 0,
+      "reportTurnEnded under account B must not emit h2w_turn_ended");
+  },
+);
