@@ -6000,12 +6000,58 @@ fn resolve_owner_link_identity(
     if paths.instance.is_named() {
         return resolve_enrolled_device_identity(paths, config);
     }
-    let plist_env = production_link_environment_if_present()?
+    let home = env::var_os("HOME").ok_or("HOME is required to locate the production Link plist")?;
+    resolve_default_owner_identity(
+        Path::new(&home),
+        paths,
+        config,
+        crate::credential_store::load,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_default_owner_identity(
+    home: &Path,
+    paths: &RuntimePaths,
+    config: &Config,
+    load: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> Result<FleetLinkIdentity, String> {
+    if let Some(host) = crate::service_manager::single_host_link_overrides(home, paths) {
+        // A migrated host may carry explicit Link settings. Never blend them
+        // with a different enrollment or recover missing fields from a sidecar.
+        let (device, service, origin) = resolve_fleet_link_fields(config, None)?;
+        let upstream = config.link_upstream_origin().unwrap_or(&origin);
+        let field = |key: &str| host.get(key).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let public = field("HERDR_PUBLIC_ORIGIN")
+            .map(normalize_edge_origin)
+            .transpose()?;
+        let link = field("HERDR_LINK_UPSTREAM_ORIGIN")
+            .map(normalize_edge_origin)
+            .transpose()?;
+        let ws = field("HERDR_EDGE_URL")
+            .map(origin_from_ws_url)
+            .transpose()?;
+        if field("HERDR_WORKSTATION_ID").is_some_and(|id| id != device)
+            || field("HERDR_LINK_KEYCHAIN_SERVICE").is_some_and(|name| name != service)
+            || public.is_some_and(|url| url != origin)
+            || link.is_some_and(|url| url != upstream)
+            || ws.is_some_and(|url| url != upstream && url != origin)
+            || production_link_environment_in(home)?.is_some()
+        {
+            return Err("single-host Link identity conflicts with local enrollment".to_owned());
+        }
+        let identity = load_enrolled_device_identity((device, service, origin), load)?;
+        if identity.credential.trim().is_empty() {
+            return Err("single-host device credential is empty".to_owned());
+        }
+        return Ok(identity);
+    }
+    let plist_env = production_link_environment_in(home)?
         .ok_or_else(|| "owner authority requires the production Herdr Link identity".to_owned())?;
     let (workstation_id, credential_service, edge_origin) =
         resolve_owner_link_fields(config, &plist_env)?;
     let account = current_account()?;
-    let credential = crate::credential_store::load(&credential_service, &account)
+    let credential = load(&credential_service, &account)
         .map_err(|error| format!("owner credential is unavailable: {error}"))?;
     Ok(FleetLinkIdentity {
         edge_origin,
@@ -6041,16 +6087,21 @@ fn resolve_enrolled_device_identity(
     } else {
         None
     };
-    let (workstation_id, credential_service, edge_origin) =
-        resolve_fleet_link_fields(config, plist_env.as_ref())?;
+    let fields = resolve_fleet_link_fields(config, plist_env.as_ref())?;
+    load_enrolled_device_identity(fields, crate::credential_store::load)
+}
+
+#[cfg(target_os = "macos")]
+fn load_enrolled_device_identity(
+    (workstation_id, credential_service, edge_origin): (String, String, String),
+    load: impl FnOnce(&str, &str) -> Result<String, String>,
+) -> Result<FleetLinkIdentity, String> {
     let account = current_account()?;
-    let credential =
-        crate::credential_store::load(&credential_service, &account).map_err(|error| {
-            enrolled_device_required_error(&format!(
-                "the enrolled device credential is unavailable: {error}"
-            ))
-        })?;
-    let _ = paths;
+    let credential = load(&credential_service, &account).map_err(|error| {
+        enrolled_device_required_error(&format!(
+            "the enrolled device credential is unavailable: {error}"
+        ))
+    })?;
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
@@ -6108,10 +6159,14 @@ fn production_link_environment_if_present()
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is required to locate the production Link plist".to_owned())?;
-    let path = home
-        .join("Library")
-        .join("LaunchAgents")
-        .join(format!("{LINK_PROD_LABEL}.plist"));
+    production_link_environment_in(&home)
+}
+
+#[cfg(target_os = "macos")]
+fn production_link_environment_in(
+    home: &Path,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    let path = crate::link::ownership::launch_agent_plist_path(home, LINK_PROD_LABEL);
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -7178,6 +7233,99 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("device missing"));
         assert!(error.contains("owner missing"));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_owner_host(check: impl FnOnce(&Path, &RuntimePaths, &Config)) {
+        let home = env::temp_dir().join(format!("owner-host-{}", getrandom::u64().unwrap()));
+        let config_dir = home.join(".config/herdr-mcp");
+        let paths = RuntimePaths {
+            instance: InstanceId::default_instance(),
+            config_file: config_dir.join("config.json"),
+            config_dir,
+            dev_state_dir: home.join("dev"),
+            herdr_socket: None,
+        };
+        let agents = home.join("Library/LaunchAgents");
+        fs::create_dir_all(&agents).unwrap();
+        let _cleanup = crate::test_env::TempUnixSocketGuard::dir(&home);
+        let server = json!({
+            "Label": paths.instance.service_label(),
+            "ProgramArguments": [paths.config_dir.join("runtime/current/herdr-mcp"), "host", "run"],
+            "EnvironmentVariables": {
+                "HERDR_MCP_SERVICE_IMPL": "rust-v1",
+                "HERDR_MCP_SERVICE_LAYOUT": "single_host_v1",
+                "HERDR_WORKSTATION_ID": LOCAL_CONTEXT_DEVICE,
+                "HERDR_EDGE_URL": "wss://upstream.example/ws",
+            }
+        });
+        plist::to_file_xml(agents.join("dev.herdr-mcp.server.plist"), &server).unwrap();
+        let mut config = Config::default();
+        config.set_edge_device_id(LOCAL_CONTEXT_DEVICE).unwrap();
+        config
+            .set_edge_public_origin("https://edge.example")
+            .unwrap();
+        config
+            .set_edge_link_upstream_origin("https://upstream.example")
+            .unwrap();
+        check(&home, &paths, &config);
+    }
+
+    /// user owner | Given an enrolled single host without a Link plist | When resolving owner authority | Then the device credential and public origin are used
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_owner_given_single_host_when_resolving_then_uses_enrolled_identity() {
+        with_owner_host(|home, paths, config| {
+            let identity = resolve_default_owner_identity(home, paths, config, |service, _| {
+                assert_eq!(service, format!("herdr-edge-link-{LOCAL_CONTEXT_DEVICE}"));
+                Ok("fixture-credential".to_owned())
+            })
+            .unwrap();
+            assert_eq!(identity.workstation_id, LOCAL_CONTEXT_DEVICE);
+            assert_eq!(identity.edge_origin, "https://edge.example");
+            assert_eq!(identity.credential, "fixture-credential");
+        });
+    }
+
+    /// user owner | Given incomplete or conflicting identity evidence | When resolving owner authority | Then the request is refused locally
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_owner_given_single_host_when_identity_is_unproven_then_refuses() {
+        with_owner_host(|home, paths, config| {
+            let error = resolve_default_owner_identity(home, paths, config, |_, _| {
+                Err("missing".to_owned())
+            })
+            .err()
+            .unwrap();
+            assert!(error.contains("credential is unavailable"));
+            let mut other = config.clone();
+            other
+                .set_edge_device_id(LOCAL_CONTEXT_OTHER_DEVICE)
+                .unwrap();
+            let error = resolve_default_owner_identity(home, paths, &other, |_, _| unreachable!())
+                .err()
+                .unwrap();
+            assert!(error.contains("conflicts"));
+
+            let mut incomplete = config.clone();
+            incomplete.edge_public_origin = None;
+            assert!(
+                resolve_default_owner_identity(home, paths, &incomplete, |_, _| unreachable!())
+                    .is_err()
+            );
+
+            let server = home.join("Library/LaunchAgents/dev.herdr-mcp.server.plist");
+            let split = json!({
+                "Label": paths.instance.service_label(),
+                "ProgramArguments": [paths.config_dir.join("runtime/current/herdr-mcp"), "candidate"],
+                "EnvironmentVariables": { "HERDR_MCP_SERVICE_IMPL": "rust-v1" }
+            });
+            plist::to_file_xml(server, &split).unwrap();
+            let error = resolve_default_owner_identity(home, paths, config, |_, _| unreachable!())
+                .err()
+                .unwrap();
+            assert!(error.contains("requires the production Herdr Link identity"));
+        });
     }
 
     #[test]
