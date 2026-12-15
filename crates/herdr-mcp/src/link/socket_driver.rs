@@ -1477,7 +1477,13 @@ mod tests {
                         })
                         .await
                         .expect("all 4 blocking resolves must start");
-                        waiters.pop().unwrap().abort();
+                        let aborted = waiters.pop().unwrap();
+                        aborted.abort();
+                        let join_err = aborted
+                            .await
+                            .expect_err("aborted DNS resolver task must finish with JoinError");
+                        assert!(join_err.is_cancelled());
+                        assert_eq!(semaphore.available_permits(), 0);
 
                         // Hostname lookup fails immediately with WouldBlock without spawning or waiting.
                         let started = std::time::Instant::now();
@@ -1515,6 +1521,19 @@ mod tests {
                         for waiter in waiters {
                             let _ = waiter.await;
                         }
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while semaphore.available_permits()
+                                != super::MAX_CONCURRENT_DNS_RESOLVERS
+                            {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("all 4 DNS permits must be released after unblocking resolvers");
+                        assert_eq!(
+                            semaphore.available_permits(),
+                            super::MAX_CONCURRENT_DNS_RESOLVERS
+                        );
                         let resolved = super::resolve_socket_addrs_with_semaphore_and_resolver(
                             "fast.invalid",
                             443,

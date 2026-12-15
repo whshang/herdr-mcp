@@ -2882,6 +2882,20 @@ pub(crate) mod tests {
         }
     }
 
+    fn clear_proxy_env() -> ScopedEnv {
+        ScopedEnv::apply(&[
+            ("HERDR_LINK_PROXY", None),
+            ("HTTP_PROXY", None),
+            ("http_proxy", None),
+            ("HTTPS_PROXY", None),
+            ("https_proxy", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
+        ])
+    }
+
     async fn loopback_http_json(
         port: u16,
         method: &str,
@@ -2966,6 +2980,14 @@ pub(crate) mod tests {
             (crate::service_manager::SERVICE_LAYOUT_ENV_KEY, None),
             ("HERDR_LINK_KEYCHAIN_SERVICE", None),
             ("HERDR_LINK_PROXY", None),
+            ("HTTP_PROXY", None),
+            ("http_proxy", None),
+            ("HTTPS_PROXY", None),
+            ("https_proxy", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
             ("HERDR_PUBLIC_ORIGIN", None),
             ("HERDR_LINK_UPSTREAM_ORIGIN", None),
             ("HERDR_RUNTIME_GENERATION", None),
@@ -4742,6 +4764,8 @@ pub(crate) mod tests {
 
     #[test]
     fn link_restart_completes_when_blocking_pool_saturated() {
+        let _env_guard = crate::test_env::lock();
+        let _proxy_env = clear_proxy_env();
         run_in_bounded_test_thread("link-restart-saturated", Duration::from_secs(30), || {
             use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -4881,7 +4905,7 @@ pub(crate) mod tests {
                 let blockers = saturate_blocking_pool(4).await;
 
                 let cfg = crate::link::daemon::LinkDaemonConfig {
-                    edge_url: format!("ws://localhost:{}/ws", edge_addr.port()),
+                    edge_url: format!("ws://127.0.0.1:{}/ws", edge_addr.port()),
                     workstation_id: device_id.to_owned(),
                     device_name: None,
                     link_token: "test-link-token".to_owned(),
@@ -4923,7 +4947,7 @@ pub(crate) mod tests {
 
                 wait_until(
                     Duration::from_secs(20),
-                    "Link must complete /health probe retry, DNS dial, and reach online despite 100% saturated blocking pool",
+                    "Link must complete /health probe retry, direct loopback dial, and reach online despite 100% saturated blocking pool",
                     || {
                         let guard = status.read().unwrap();
                         guard.link.state == SubsystemHealthState::Ready
@@ -4947,6 +4971,8 @@ pub(crate) mod tests {
 
     #[test]
     fn link_restart_budget_exhausts_to_exit_75_when_blocking_pool_saturated() {
+        let _env_guard = crate::test_env::lock();
+        let _proxy_env = clear_proxy_env();
         run_in_bounded_test_thread("link-exit75-saturated", Duration::from_secs(25), || {
             let root = unique_temp_dir("herdr-link-exit75-saturated");
             let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
