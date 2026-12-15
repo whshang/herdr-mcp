@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.264";
+const H2W_CONTENT_VERSION = "0.1.265";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -5216,6 +5216,7 @@ function normalizeHerdrMentionAlias(value) {
   // never the provider account's raw native identity.
   let registeredConvKey = null;
   let registeredBrowserSessionRef = null;
+  let registeredBrowserAccountRef = null;
   // #624: ChatGPT generates its auto-title after the first assistant reply, so
   // the title projected during session creation gets overwritten. Keep the
   // projected target and the outcome of the single bounded reapply so the
@@ -5661,6 +5662,203 @@ function normalizeHerdrMentionAlias(value) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
             return;
           }
+          const expectedAccountRef = typeof msg?.expectedAccountRef === "string" && msg.expectedAccountRef.trim()
+            ? msg.expectedAccountRef.trim()
+            : null;
+          const hasAdapterIdentity = typeof ADAPTER.getAccountObservation === "function"
+            || typeof ADAPTER.getAccountNativeIdentity === "function";
+          let handoffGuard = null;
+          if (expectedAccountRef && hasAdapterIdentity) {
+            const readLiveHandoffIdentity = async (timeoutMs = 1500) => {
+              let timer = null;
+              try {
+                const readPromise = typeof ADAPTER.getAccountObservation === "function"
+                  ? Promise.resolve(ADAPTER.getAccountObservation()).then((obs) => (
+                    typeof obs?.nativeIdentity === "string" && obs.nativeIdentity.trim()
+                      ? obs.nativeIdentity.trim()
+                      : null
+                  ))
+                  : Promise.resolve(ADAPTER.getAccountNativeIdentity()).then((val) => (
+                    typeof val === "string" && val.trim() ? val.trim() : null
+                  ));
+                return await Promise.race([
+                  readPromise.catch(() => null),
+                  new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(null), timeoutMs);
+                    timer?.unref?.();
+                  }),
+                ]);
+              } finally {
+                if (timer !== null) clearTimeout(timer);
+              }
+            };
+            const runBoundedHandoffRegister = async (timeoutMs = 4000) => {
+              if (typeof registerCurrentConversation !== "function" || !ADAPTER.getConversationKey()) return null;
+              let timer = null;
+              try {
+                return await Promise.race([
+                  registerCurrentConversation("handoff-identity-check", { refreshObservation: true }).catch(() => null),
+                  new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(null), timeoutMs);
+                    timer?.unref?.();
+                  }),
+                ]);
+              } finally {
+                if (timer !== null) clearTimeout(timer);
+              }
+            };
+            if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+              const liveProbe = await readLiveHandoffIdentity(1500);
+              if (!isCurrent()) {
+                sendResponse({ ok: false, error: "experimental-site-disabled" });
+                return;
+              }
+              if (!liveProbe) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+                sendResponse({
+                  ok: false,
+                  attempted: false,
+                  identityInvalidated: true,
+                  site: ADAPTER.name,
+                  error: "handoff_account_unavailable",
+                });
+                return;
+              }
+              if (registeredAccountNativeIdentity && liveProbe === registeredAccountNativeIdentity) {
+                sendResponse({
+                  ok: false,
+                  attempted: false,
+                  identityInvalidated: true,
+                  site: ADAPTER.name,
+                  error: "handoff_account_mismatch",
+                });
+                return;
+              }
+              if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveProbe);
+              await runBoundedHandoffRegister();
+            } else {
+              await runBoundedHandoffRegister();
+            }
+            if (!isCurrent()) {
+              sendResponse({ ok: false, error: "experimental-site-disabled" });
+              return;
+            }
+            if (!registeredBrowserAccountRef || !registeredAccountNativeIdentity) {
+              sendResponse({
+                ok: false,
+                attempted: false,
+                identityInvalidated: true,
+                site: ADAPTER.name,
+                error: "handoff_account_unavailable",
+              });
+              return;
+            }
+            if (registeredBrowserAccountRef !== expectedAccountRef) {
+              sendResponse({
+                ok: false,
+                attempted: false,
+                identityInvalidated: true,
+                site: ADAPTER.name,
+                error: "handoff_account_mismatch",
+              });
+              return;
+            }
+            const handoffBaselineAccount = registeredAccountNativeIdentity;
+            handoffGuard = {
+              expectedAccountRef,
+              getExpectedAccountNativeIdentity() {
+                return handoffBaselineAccount || registeredAccountNativeIdentity || null;
+              },
+              attempted: false,
+              identityInvalidated: false,
+              failureKind: null,
+              failureReason: null,
+              noteAttempted() { this.attempted = true; },
+              noteFailure(check) {
+                this.identityInvalidated = true;
+                this.failureKind = check?.kind || "mismatch";
+                this.failureReason = check?.reason || "handoff_account_mismatch";
+              },
+              async verify() {
+                if (this.identityInvalidated) {
+                  return {
+                    ok: false,
+                    kind: this.failureKind || "mismatch",
+                    reason: this.failureReason || "handoff_account_mismatch",
+                  };
+                }
+                if (!isCurrent()) {
+                  const fail = { ok: false, kind: "disabled", reason: "experimental-site-disabled" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (!handoffBaselineAccount) {
+                  const fail = { ok: false, kind: "unavailable", reason: "handoff_account_unavailable" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (registeredAccountNativeIdentity && registeredAccountNativeIdentity !== handoffBaselineAccount) {
+                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                const liveIdentity = await readLiveHandoffIdentity(1500);
+                if (!isCurrent()) {
+                  const fail = { ok: false, kind: "disabled", reason: "experimental-site-disabled" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (!liveIdentity) {
+                  if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+                  const fail = { ok: false, kind: "unavailable", reason: "handoff_account_unavailable" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (liveIdentity !== handoffBaselineAccount) {
+                  if (typeof resetRegistrationOnAccountSwitch === "function") {
+                    resetRegistrationOnAccountSwitch(liveIdentity);
+                  }
+                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                if (registeredAccountNativeIdentity && registeredAccountNativeIdentity !== liveIdentity) {
+                  if (typeof resetRegistrationOnAccountSwitch === "function") {
+                    resetRegistrationOnAccountSwitch(liveIdentity);
+                  }
+                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+                  this.noteFailure(fail);
+                  return fail;
+                }
+                return { ok: true, nativeIdentity: liveIdentity };
+              },
+            };
+            const preHandoffIdentity = await handoffGuard.verify();
+            if (!isCurrent()) {
+              sendResponse({ ok: false, error: "experimental-site-disabled" });
+              return;
+            }
+            if (!preHandoffIdentity.ok) {
+              sendResponse({
+                ok: false,
+                attempted: false,
+                identityInvalidated: true,
+                site: ADAPTER.name,
+                error: preHandoffIdentity.reason || "handoff_account_mismatch",
+              });
+              return;
+            }
+          }
           await ensureConversationHealth();
           if (!isCurrent()) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
@@ -5670,6 +5868,7 @@ function normalizeHerdrMentionAlias(value) {
             template: msg.template || "",
             autoAllow: false,
             handoff: true,
+            ...(handoffGuard ? { actuationGuard: handoffGuard } : {}),
             requiredApps: Array.isArray(msg.requiredApps) ? msg.requiredApps : currentHerdrRequiredApps(),
             _siteEpoch: siteEpoch,
           });
@@ -6314,6 +6513,7 @@ function normalizeHerdrMentionAlias(value) {
   function invalidateLocalRegistration({ clearConvKey = true } = {}) {
     if (clearConvKey) registeredConvKey = null;
     registeredBrowserSessionRef = null;
+    registeredBrowserAccountRef = null;
     registeredBrowserGeneration = null;
     registeredHerdrAppKeyword = null;
     registeredConversationBound = false;
@@ -6552,6 +6752,7 @@ function normalizeHerdrMentionAlias(value) {
         if (registeredConvKey === convKey) {
           registeredConvKey = null;
           registeredBrowserSessionRef = null;
+          registeredBrowserAccountRef = null;
           registeredBrowserGeneration = null;
           registeredHerdrAppKeyword = null;
           registeredConversationBound = false;
@@ -6641,6 +6842,10 @@ function normalizeHerdrMentionAlias(value) {
       registeredBrowserSessionRef = typeof response?.browser_session_ref === "string"
         && response.browser_session_ref
         ? response.browser_session_ref
+        : null;
+      registeredBrowserAccountRef = typeof response?.browser_account_ref === "string"
+        && response.browser_account_ref
+        ? response.browser_account_ref
         : null;
       registeredBrowserGeneration = Number.isSafeInteger(response?.browser_generation)
         && response.browser_generation > 0

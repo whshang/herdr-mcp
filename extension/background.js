@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.264";
+const H2W_SCRIPT_VERSION = "0.1.265";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -4226,6 +4226,10 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
     return { ok: true, submitted: true };
   } catch (e) { return { ok: false, error: String(e) }; }
 }
+function siteRequiresAccountIdentity(site) {
+  const normalized = site === "claude.ai" ? "claude" : String(site || "").trim();
+  return Boolean(normalized && normalized !== "z.ai" && normalized !== "deepseek");
+}
 // ---- WebChat registration ownership and document generation (end) ----
 
 async function observeBrowserConversation({
@@ -5277,25 +5281,51 @@ async function prepareCanonicalBrowserHandoff({
   return await invokePrepare(baseParams);
 }
 
-function latestTransferForConversation(transfers, convKey) {
+function latestTransferForConversation(transfers, convKey, options = {}) {
   let best = null;
   for (const row of Object.values(transfers || {})) {
     if (!row || (row.source_conv_key !== convKey && row.target_conv_key !== convKey)) continue;
+    if (!transferOwnedByAccount(row, options)) continue;
     if (!best || Number(row.updated_at || row.created_at || 0) > Number(best.updated_at || best.created_at || 0)) best = row;
   }
   return best;
 }
 
-function activeTransferFromSource(transfers, convKey) {
+function transferOwnedByAccount(row, options = {}) {
+  if (!row) return false;
+  if (!options || !Object.prototype.hasOwnProperty.call(options, "accountRef") || options.accountRef === undefined) {
+    return true;
+  }
+  const ownerAccountRef = typeof row.source_account_ref === "string" && row.source_account_ref.trim()
+    ? row.source_account_ref.trim()
+    : null;
+  const actorAccountRef = typeof options.accountRef === "string" && options.accountRef.trim()
+    ? options.accountRef.trim()
+    : null;
+  if (ownerAccountRef) {
+    return Boolean(actorAccountRef && ownerAccountRef === actorAccountRef);
+  }
+  if (actorAccountRef) {
+    const rowSite = row.source_provider || row.site || null;
+    if (typeof siteRequiresAccountIdentity === "function" && siteRequiresAccountIdentity(rowSite)) {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+function activeTransferFromSource(transfers, convKey, options = {}) {
   let best = null;
   for (const row of Object.values(transfers || {})) {
     if (!row || row.source_conv_key !== convKey || !handoffStatusIsActive(row.status)) continue;
+    if (!transferOwnedByAccount(row, options)) continue;
     if (!best || Number(row.updated_at || row.created_at || 0) > Number(best.updated_at || best.created_at || 0)) best = row;
   }
   return best;
 }
 
-function recoverableFailedTransferFromSource(transfers, convKey) {
+function recoverableFailedTransferFromSource(transfers, convKey, options = {}) {
   let best = null;
   for (const row of Object.values(transfers || {})) {
     if (
@@ -5303,13 +5333,14 @@ function recoverableFailedTransferFromSource(transfers, convKey) {
       || row.source_conv_key !== convKey
       || row.status !== "failed"
       || row.error !== "handoff_packet_invalid"
+      || !transferOwnedByAccount(row, options)
     ) continue;
     if (!best || Number(row.updated_at || row.created_at || 0) > Number(best.updated_at || best.created_at || 0)) best = row;
   }
   return best;
 }
 
-function recoverableFailedSeedTransferFromSource(transfers, convKey) {
+function recoverableFailedSeedTransferFromSource(transfers, convKey, options = {}) {
   let best = null;
   for (const row of Object.values(transfers || {})) {
     if (
@@ -5319,6 +5350,7 @@ function recoverableFailedSeedTransferFromSource(transfers, convKey) {
       || !row.handoff_text
       || !row.target_tab_id
       || !["insert-failed", "submit-failed", "seed_not_submitted"].includes(String(row.error || ""))
+      || !transferOwnedByAccount(row, options)
     ) continue;
     if (!best || Number(row.updated_at || row.created_at || 0) > Number(best.updated_at || best.created_at || 0)) best = row;
   }
@@ -5368,12 +5400,20 @@ function transferSourceSnapshot(sessionBindings) {
 
 function bindingsForTransferSource(bindings, transfer) {
   const expectedIds = (transfer?.source_bindings || []).map((b) => b.workspace_id).filter(Boolean);
-  const direct = directBindingsForConv(bindings, transfer?.source_conv_key || "");
+  const transferAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
+  const filterOwned = (rows) => (
+    transferAccountRef && typeof evaluateBindingAccountOwnership === "function"
+      ? rows.filter((b) => evaluateBindingAccountOwnership(b, transferAccountRef, { confirmedMissing: true }).allowed)
+      : rows
+  );
+  const direct = filterOwned(directBindingsForConv(bindings, transfer?.source_conv_key || ""));
   if (sameWorkspaceSet(
     direct.map((b) => b.workspace_id || normalizeWorkspaceId(b)),
     expectedIds,
   )) return direct;
-  return bindingsForConv(bindings, transfer?.source_conv_key || "");
+  return filterOwned(bindingsForConv(bindings, transfer?.source_conv_key || ""));
 }
 
 async function markTransfer(transferId, patch) {
@@ -8094,6 +8134,13 @@ async function noteAutoBindWatch({ sessionRef, convKey, bindingKey, pageInfo, ta
   const conversationKey = String(convKey || "").trim();
   const id = Number(tabId);
   if (!key || !conversationKey || !Number.isSafeInteger(id) || id <= 0) return null;
+  const watchSite = site || pageInfo?.site || null;
+  const normalizedAccountRef = typeof accountRef === "string" && accountRef.trim() ? accountRef.trim() : null;
+  if (typeof siteRequiresAccountIdentity === "function"
+      && siteRequiresAccountIdentity(watchSite)
+      && !normalizedAccountRef) {
+    return null;
+  }
   await ensureAutoBindStateLoaded();
   const previous = autoBindWatches.get(key);
   const sameObservation = previous
@@ -8164,6 +8211,16 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
   const watchAccountRef = typeof watch?.account_ref === "string" && watch.account_ref.trim()
     ? watch.account_ref.trim()
     : null;
+  const watchSite = watch?.site
+    || watch?.pageInfo?.site
+    || browserPageContextInfoFromSupportedUrl(tab.url)?.site
+    || null;
+  if (typeof siteRequiresAccountIdentity === "function"
+      && siteRequiresAccountIdentity(watchSite)
+      && !watchAccountRef) {
+    await forgetAutoBindWatch(sessionRef, "account-missing");
+    return null;
+  }
   const scopeBefore = browserTabScopes.get(watch.tabId) || null;
   const targetBefore = browserSessionTargets.get(sessionRef) || null;
   if (watchAccountRef) {
@@ -8211,7 +8268,7 @@ async function autoBindWatchedSession(watch, reason = "refresh") {
     const storeKey = bindingStoreKey(watch.binding_key || watch.convKey, workspaceId);
     if (bindings[storeKey] || pendingRecords.some((item) => item.storeKey === storeKey)) continue;
     const sibling = bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey)
-      .filter((entry) => evaluateBindingAccountOwnership(entry, watchAccountRef || scope?.accountRef || null).allowed);
+      .filter((entry) => evaluateBindingAccountOwnership(entry, watchAccountRef || scope?.accountRef || null, { confirmedMissing: true }).allowed);
     const record = await buildWorkspaceBindingRecord({
       pageInfo: watch.pageInfo,
       bindingKey: watch.binding_key || watch.convKey,
@@ -8279,12 +8336,19 @@ async function refreshAutoBindWatches(reason = "push", { force = false } = {}) {
       result.checked += 1;
       result.created += bound?.created?.length || 0;
       if (bound?.terminal) {
-        const bindings = await loadBindings();
-        for (const entry of bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey)) {
-          if (!entry?.browser_session_ref || entry.browser_session_ref !== sessionRef) continue;
-          if (!evaluateBindingAccountOwnership(entry, watch.account_ref || null).allowed) continue;
-          const wake = await routeAgentTaskInboxWake(entry, { wakeKind: "round" });
-          if (wake?.wake) callLog(`own task wake: conv=${watch.convKey} ws=${normalizeWorkspaceId(entry)}`);
+        const wakeSite = watch.site || watch.pageInfo?.site || null;
+        const wakeActorRef = typeof browserTabScopes !== "undefined"
+          ? (browserTabScopes.get(watch.tabId)?.accountRef || null)
+          : null;
+        if (!siteRequiresAccountIdentity(wakeSite)
+            || (watch.account_ref && wakeActorRef === watch.account_ref)) {
+          const bindings = await loadBindings();
+          for (const entry of bindingsForPageInfo(bindings, watch.pageInfo, watch.binding_key || watch.convKey)) {
+            if (!entry?.browser_session_ref || entry.browser_session_ref !== sessionRef) continue;
+            if (!evaluateBindingAccountOwnership(entry, watch.account_ref || null, { confirmedMissing: true }).allowed) continue;
+            const wake = await routeAgentTaskInboxWake(entry, { wakeKind: "round" });
+            if (wake?.wake) callLog(`own task wake: conv=${watch.convKey} ws=${normalizeWorkspaceId(entry)}`);
+          }
         }
       }
       if (bound?.created?.length) {
@@ -8871,7 +8935,14 @@ async function supervisorRuntimeProjection(convKey, binding, extra = {}) {
   const agentRunning = Object.keys(workingPaneMap(binding) || {}).length > 0 || agentStatus === "working";
   let handoffActive = false;
   try {
-    handoffActive = Boolean(activeTransferFromSource(await loadHandoffTransfers(), bindingDeliveryConvKey(binding) || convKey));
+    const bindingAccountRef = typeof bindingOwningAccountRef === "function"
+      ? bindingOwningAccountRef(binding)
+      : (binding?.browser_account_ref || null);
+    handoffActive = Boolean(activeTransferFromSource(
+      await loadHandoffTransfers(),
+      bindingDeliveryConvKey(binding) || convKey,
+      bindingAccountRef ? { accountRef: bindingAccountRef, confirmedMissing: true } : {},
+    ));
   } catch (_) {
     handoffActive = false;
   }
@@ -9681,7 +9752,14 @@ async function routeWakeAttempt(b, extra, template = CFG.wakeTemplate || default
   if (typeof isExperimentalSiteTokenCurrent === "function" && !isExperimentalSiteTokenCurrent(routeExpToken)) {
     return { ok: false, reason: "experimental-site-disabled", error: "experimental-site-disabled" };
   }
-  if (activeTransferFromSource(handoffs, bindingDeliveryConvKey(b) || b?.convKey || "")) {
+  const routeBindingAccountRef = typeof bindingOwningAccountRef === "function"
+    ? bindingOwningAccountRef(b)
+    : (b?.browser_account_ref || null);
+  if (activeTransferFromSource(
+    handoffs,
+    bindingDeliveryConvKey(b) || b?.convKey || "",
+    routeBindingAccountRef ? { accountRef: routeBindingAccountRef, confirmedMissing: true } : {},
+  )) {
     return { ok: false, reason: "handoff_active" };
   }
   const isLlmNudge = [
@@ -10763,18 +10841,35 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
       return { ok: false, error: "target_composer_timeout" };
     }
   }
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
   let result;
   try {
     result = await sendHandoffTabMessage(targetTabId, transfer.site || "chatgpt", {
       type: "h2w_handoff_seed",
       transferId,
       template: seed,
+      ...(expectedAccountRef ? { expectedAccountRef } : {}),
     });
   } catch (e) {
     await markTransfer(transferId, { status: "seed_uncertain", error: `seed_delivery_unknown:${e.message}` });
     return { ok: false, error: "seed_delivery_unknown" };
   }
   if (!result?.ok) {
+    if (result?.identityInvalidated === true) {
+      const error = result?.error || "handoff_account_mismatch";
+      if (result?.attempted === false) {
+        await markTransfer(transferId, { status: "failed", error });
+        return { ok: false, error };
+      }
+      await markTransfer(transferId, {
+        status: "seed_uncertain",
+        target_tab_id: targetTabId,
+        error: `seed_delivery_uncertain:${error}`,
+      });
+      return { ok: false, error: "seed_delivery_uncertain" };
+    }
     const error = result?.error || result?.blocked || "seed_not_submitted";
     // ChatGPT's controlled editor can report an insertion/submit false-negative
     // after the user message has already materialized and the route has acquired
@@ -15201,10 +15296,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // finishes, so do not return a partially localized payload.
       await configReady;
       const convKey = String(msg.convKey || "").trim();
+      const hudTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const hudTabScope = hudTabId !== null && typeof browserTabScopes !== "undefined"
+        ? (browserTabScopes.get(hudTabId) || null)
+        : null;
+      const hudIdentityState = hudTabId !== null && typeof getTabIdentityStatus === "function"
+        ? getTabIdentityStatus(hudTabId)
+        : (hudTabScope?.accountRef ? "verified" : "unobserved");
+      const hudConfirmedMissing = hudIdentityState === "missing" || hudIdentityState === "switching";
       const bindings = await loadBindings();
-      const session = convKey ? bindingsForConv(bindings, convKey) : [];
+      const rawSession = convKey ? bindingsForConv(bindings, convKey) : [];
+      const session = hudTabId !== null && typeof filterBindingsForTabActor === "function"
+        ? filterBindingsForTabActor(rawSession, hudTabId)
+        : rawSession;
       const transfers = await loadHandoffTransfers();
-      const transfer = convKey ? latestTransferForConversation(transfers, convKey) : null;
+      const transfer = convKey
+        ? latestTransferForConversation(
+            transfers,
+            convKey,
+            hudTabId !== null
+              ? { accountRef: hudTabScope?.accountRef || null, confirmedMissing: hudConfirmedMissing }
+              : {},
+          )
+        : null;
       const transferView = handoffView(transfer, convKey);
       const convInfo = convKey ? handoffConversationInfo(convKey, jsonBridgeSiteForConversation(convKey)) : null;
       const automation = automationScopeForConversation(convKey);
@@ -15245,27 +15359,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           && String(convInfo?.site || "") === "chatgpt"
           && transferView?.can_resume !== true) {
         try {
-          const hudTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
-          const hudTabScope = hudTabId && typeof browserTabScopes !== "undefined"
-            ? (browserTabScopes.get(hudTabId) || null)
-            : null;
-          const hudSession = hudTabId && typeof filterBindingsForTabActor === "function"
-            ? filterBindingsForTabActor(session, hudTabId)
-            : session;
-          const hudAccountRef = hudTabScope?.accountRef
-            || (hudSession || []).map((b) => b?.browser_account_ref).find(Boolean)
-            || null;
-          const hudProvider = hudTabScope?.provider || convInfo?.site || null;
-          const hudScope = {
-            provider: hudProvider,
-            accountRef: hudAccountRef,
-            sessionRef: hudTabId
-              ? registeredSessionRefForTab(hudTabId, { provider: hudProvider, accountRef: hudAccountRef })
-              : null,
-            spaceRef: hudTabScope?.spaceRef || convInfo?.project_id || null,
-          };
-          const durability = await chatGptHandoffDurability(convInfo, hudSession, hudScope);
-          if (durability?.state === "unavailable") handoffUnavailableReason = "continuity_unavailable";
+          if (rawSession.length > 0 && session.length === 0) {
+            handoffUnavailableReason = "continuity_unavailable";
+          } else {
+            const hudAccountRef = hudTabScope?.accountRef
+              || (session || []).map((b) => b?.browser_account_ref).find(Boolean)
+              || null;
+            const hudProvider = hudTabScope?.provider || convInfo?.site || null;
+            const hudScope = {
+              provider: hudProvider,
+              accountRef: hudAccountRef,
+              sessionRef: hudTabId !== null
+                ? registeredSessionRefForTab(hudTabId, { provider: hudProvider, accountRef: hudAccountRef })
+                : null,
+              spaceRef: hudTabScope?.spaceRef || convInfo?.project_id || null,
+            };
+            const durability = await chatGptHandoffDurability(convInfo, session, hudScope);
+            if (durability?.state === "unavailable") handoffUnavailableReason = "continuity_unavailable";
+          }
         } catch (_) {}
       }
       sendResponse({
@@ -15538,8 +15649,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const idleNudgeLast = convInfo?.convKey
         ? (lastIdleNudgeResult.get(convInfo.convKey) || null)
         : null;
+      const stateTabId = Number.isInteger(msg.tabId) ? msg.tabId : null;
+      const stateTabScope = stateTabId !== null && typeof browserTabScopes !== "undefined"
+        ? (browserTabScopes.get(stateTabId) || null)
+        : null;
+      const stateIdentityState = stateTabId !== null && typeof getTabIdentityStatus === "function"
+        ? getTabIdentityStatus(stateTabId)
+        : (stateTabScope?.accountRef ? "verified" : "unobserved");
+      const stateConfirmedMissing = stateIdentityState === "missing" || stateIdentityState === "switching";
       const transfers = await loadHandoffTransfers();
-      const transfer = convInfo?.convKey ? latestTransferForConversation(transfers, convInfo.convKey) : null;
+      const transfer = convInfo?.convKey
+        ? latestTransferForConversation(
+            transfers,
+            convInfo.convKey,
+            stateTabId !== null
+              ? { accountRef: stateTabScope?.accountRef || null, confirmedMissing: stateConfirmedMissing }
+              : {},
+          )
+        : null;
       const automation = automationScopeForConversation(convInfo?.convKey || "");
       const semanticCapabilities = await runtimeSemanticCapabilities();
       sendResponse({
@@ -16171,6 +16298,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Runtime, not in a local panel binding. Resolve that owner first, so the
       // #812 `continuity_unbound` answer now describes only a conversation with
       // no durable chain at all instead of every dispatched conversation.
+      const turnRequiresAccount = typeof siteRequiresAccountIdentity === "function"
+        ? siteRequiresAccountIdentity(turnProvider)
+        : Boolean(turnProvider && turnProvider !== "z.ai" && turnProvider !== "deepseek");
+      const unobservedAccountRequiredTab = turnTabId !== null
+        && turnRequiresAccount
+        && !turnAccountRef;
+      if (unobservedAccountRequiredTab) {
+        sendResponse({ ok: false, error: "continuity_account_unavailable" });
+        return;
+      }
       let continuityId = continuityIds.length === 1 ? continuityIds[0] : "";
       if (!continuityId && !continuityIds.length) {
         continuityId = String(await resolveJournalContinuityId(convKey, {
@@ -16255,6 +16392,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const backfillSpaceRef = scopeCheck.actorSpaceRef || primary?.browser_space_ref || primary?.project_id || pageInfo?.project_id || null;
       // #834: a backfill for a dispatch-bound conversation has no local panel
       // binding; journal it into the chain the Runtime already owns.
+      const backfillRequiresAccount = typeof siteRequiresAccountIdentity === "function"
+        ? siteRequiresAccountIdentity(backfillProvider)
+        : Boolean(backfillProvider && backfillProvider !== "z.ai" && backfillProvider !== "deepseek");
+      const unobservedAccountRequiredTab = backfillTabId !== null
+        && backfillRequiresAccount
+        && !backfillAccountRef;
+      if (unobservedAccountRequiredTab) {
+        sendResponse({ ok: false, durable: false, error: "continuity_account_unavailable" });
+        return;
+      }
       let continuityId = continuityIds.length === 1 ? continuityIds[0] : "";
       if (!continuityId && !continuityIds.length && session.length === 0) {
         continuityId = String(await resolveJournalContinuityId(convKey, {

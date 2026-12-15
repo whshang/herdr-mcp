@@ -2814,7 +2814,13 @@ fn admitted_tool_output(
             ) {
                 orchestration_lease_call(context, method, &params, &arguments)
             } else if method == BROWSER_SOURCE_RESOLVE_METHOD {
-                browser_source_resolve(context.state_store, &params, context.trusted_local_ipc)
+                browser_source_resolve_with_caller(
+                    context.state_store,
+                    &params,
+                    context.trusted_local_ipc,
+                    context.caller_webchat_authorization,
+                    context.caller_browser_session,
+                )
             } else if method == BROWSER_HANDOFF_PREPARE_METHOD {
                 browser_handoff_prepare_with_caller(
                     context.state_store,
@@ -5730,6 +5736,258 @@ fn pickup_resolve_root(
     })
 }
 
+pub(crate) fn continuity_conversation_identities(
+    raw: &str,
+) -> (Option<BrowserConversationUrlRef>, Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, Vec::new());
+    }
+    let parsed = browser_conversation_url_ref(trimmed).ok().flatten();
+    let mut identities = Vec::new();
+    if let Some(reference) = parsed.as_ref() {
+        identities.push(reference.conversation_id.clone());
+        if !identities.contains(&reference.canonical_url) {
+            identities.push(reference.canonical_url.clone());
+        }
+        if !identities.iter().any(|item| item == trimmed) {
+            identities.push(trimmed.to_owned());
+        }
+    } else {
+        identities.push(trimmed.to_owned());
+    }
+    (parsed, identities)
+}
+
+pub(crate) fn browser_url_matches_locator(raw_or_id: &str, locator_canonical_url: &str) -> bool {
+    let trimmed = raw_or_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if locator_canonical_url == trimmed {
+        return true;
+    }
+    let Some(locator) = browser_conversation_url_ref(locator_canonical_url)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    if locator.conversation_id == trimmed {
+        return true;
+    }
+    browser_conversation_url_ref(trimmed)
+        .ok()
+        .flatten()
+        .is_some_and(|req| {
+            req.provider == locator.provider
+                && req.conversation_id == locator.conversation_id
+                && req.canonical_url == locator.canonical_url
+        })
+}
+
+fn continuity_turn_matches_source_identity(
+    turn_conversation_id: &str,
+    source: &BrowserConversationUrlRef,
+) -> bool {
+    if turn_conversation_id == source.conversation_id
+        || turn_conversation_id == source.canonical_url
+    {
+        return true;
+    }
+    browser_conversation_url_ref(turn_conversation_id)
+        .ok()
+        .flatten()
+        .is_some_and(|parsed| {
+            parsed.provider == source.provider
+                && parsed.conversation_id == source.conversation_id
+                && parsed.canonical_url == source.canonical_url
+        })
+}
+
+fn continuity_lookup_by_identities(
+    store: &StateStore,
+    identities: &[String],
+    scope: Option<crate::state_store::ContinuityAccountScope<'_>>,
+    expected_provider: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut matched: Option<String> = None;
+    for identity in identities {
+        if let Some(found) = store.continuity_for_conversation_scoped(identity, scope)? {
+            if let Some(url_provider) = expected_provider
+                && !store.continuity_chain_matches_url_provider(&found, url_provider)?
+            {
+                continue;
+            }
+            match matched.as_deref() {
+                None => matched = Some(found),
+                Some(prev) if prev == found => {}
+                Some(_) => return Err("continuity_binding_ambiguous".to_owned()),
+            }
+        }
+    }
+    Ok(matched)
+}
+
+fn resolve_continuity_for_session_scope(
+    store: &StateStore,
+    resolved: &crate::state_store::ResolvedContinuityScope,
+) -> Result<Option<String>, String> {
+    let scope = Some(resolved.as_scope());
+    if let Some(found) = store.continuity_for_provider_session_scoped(
+        &resolved.provider,
+        &resolved.session_ref,
+        Some(&resolved.account_ref),
+    )? {
+        return Ok(Some(found));
+    }
+    if let Some(found) = store.continuity_for_conversation_scoped(&resolved.session_ref, scope)? {
+        return Ok(Some(found));
+    }
+    if let Some(locator) = store.browser_resource_locator(&resolved.session_ref)? {
+        let (_, identities) = continuity_conversation_identities(&locator.canonical_url);
+        return continuity_lookup_by_identities(store, &identities, scope, None);
+    }
+    Ok(None)
+}
+
+fn resolve_continuity_scope_from_bare_id_or_url(
+    store: &StateStore,
+    caller_scope: Option<&crate::state_store::ResolvedContinuityScope>,
+    canonical_url: Option<&str>,
+    bare_id: Option<&str>,
+) -> Result<Option<crate::state_store::ResolvedContinuityScope>, String> {
+    if let Some(scope) = caller_scope {
+        return Ok(Some(scope.clone()));
+    }
+    if let Some(url) = canonical_url {
+        match store
+            .browser_session_ref_for_canonical_url_for_adapters(url, &webchat_adapter_providers())
+        {
+            Ok(Some(session_ref)) => {
+                let Some(resolved) = store.resolve_continuity_scope_for_session(&session_ref)?
+                else {
+                    return Err("continuity_account_scope_unavailable".to_owned());
+                };
+                return Ok(Some(resolved));
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(candidate) = bare_id {
+        let resource = match store.browser_resource(candidate) {
+            Ok(value) => value,
+            Err(error) if error == "browser_resource_ref_invalid" => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(resource) = resource
+            && resource.kind == "session"
+        {
+            let Some(resolved) = store.resolve_continuity_scope_for_session(candidate)? else {
+                return Err("continuity_account_scope_unavailable".to_owned());
+            };
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
+fn continuity_resolve_conversation_identity(
+    store: &StateStore,
+    conversation_id: &str,
+    conversation_url: Option<&str>,
+    effective_scope: Option<&crate::state_store::ResolvedContinuityScope>,
+) -> Result<Option<String>, String> {
+    let scope = effective_scope.map(crate::state_store::ResolvedContinuityScope::as_scope);
+    let (parsed, identities) =
+        continuity_conversation_identities(conversation_url.unwrap_or(conversation_id));
+    if let (Some(r), Some(s)) = (parsed.as_ref(), effective_scope)
+        && r.provider != s.provider
+    {
+        return Ok(None);
+    }
+    if let Some(value) = continuity_lookup_by_identities(
+        store,
+        &identities,
+        scope,
+        parsed.as_ref().map(|r| r.provider),
+    )? {
+        return Ok(Some(value));
+    }
+    if let Some(url) =
+        conversation_url.or_else(|| parsed.as_ref().map(|r| r.canonical_url.as_str()))
+    {
+        let canonical_url = parsed.as_ref().map_or(url, |r| r.canonical_url.as_str());
+        let url_provider = parsed.as_ref().map(|r| r.provider).or_else(|| {
+            browser_conversation_url_ref(url)
+                .ok()
+                .flatten()
+                .map(|r| r.provider)
+        });
+        let session_ref = if let Some(s) = effective_scope {
+            if url_provider == Some(s.provider.as_str()) {
+                match store.browser_session_ref_for_canonical_url_for_account(
+                    canonical_url,
+                    &s.provider,
+                    &s.account_ref,
+                )? {
+                    Some(found) => Some(found),
+                    None => store
+                        .browser_resource_locator(&s.session_ref)?
+                        .filter(|loc| browser_url_matches_locator(url, &loc.canonical_url))
+                        .map(|_| s.session_ref.clone()),
+                }
+            } else {
+                None
+            }
+        } else {
+            store.browser_session_ref_for_canonical_url_for_adapters(
+                canonical_url,
+                &webchat_adapter_providers(),
+            )?
+        };
+        if let Some(session_ref) = session_ref {
+            let provider = store
+                .browser_resource(&session_ref)
+                .ok()
+                .flatten()
+                .map(|resource| resource.provider);
+            if let Some(provider) = provider
+                && let Some(value) = store.continuity_for_provider_session_scoped(
+                    &provider,
+                    &session_ref,
+                    effective_scope.map(|s| s.account_ref.as_str()),
+                )?
+            {
+                return Ok(Some(value));
+            }
+        }
+    } else if let Some(s) = effective_scope {
+        if let Some(locator) = store.browser_resource_locator(&s.session_ref)?
+            && browser_url_matches_locator(conversation_id, &locator.canonical_url)
+        {
+            let (_, loc_identities) = continuity_conversation_identities(&locator.canonical_url);
+            if let Some(value) =
+                continuity_lookup_by_identities(store, &loc_identities, scope, None)?
+            {
+                return Ok(Some(value));
+            }
+            if let Some(value) = store.continuity_for_provider_session_scoped(
+                &s.provider,
+                &s.session_ref,
+                Some(&s.account_ref),
+            )? {
+                return Ok(Some(value));
+            }
+        }
+        if conversation_id == s.session_ref {
+            return resolve_continuity_for_session_scope(store, s);
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_continuity_caller_scope(
     store: &StateStore,
     caller_authorization: Option<&BrowserCallerAuthorization>,
@@ -5847,104 +6105,92 @@ fn continuity_call_with_caller(
             let selector_count = usize::from(explicit_id.is_some())
                 + usize::from(conversation_url.is_some())
                 + usize::from(conversation_id.is_some());
-            if selector_count == 0 && project_id.is_none() {
+            if selector_count == 0 && project_id.is_none() && explicit_session_ref.is_none() {
                 return json!({"ok": false, "code": "continuity_id_or_url_required"});
             }
-            if selector_count != 1 || (project_id.is_some() && conversation_id.is_none()) {
+            if selector_count > 1
+                || (selector_count == 0 && (project_id.is_some() || explicit_session_ref.is_none()))
+                || (project_id.is_some() && conversation_id.is_none())
+            {
                 return json!({
                     "ok": false,
                     "code": "continuity_resume_params_invalid",
-                    "message": "pass exactly one of continuity_id, conversation_url, or conversation_id; project_id is only valid with conversation_id"
+                    "message": "pass exactly one of continuity_id, conversation_url, conversation_id, or session_ref; project_id is only valid with conversation_id"
                 });
             }
-            let resolve_identity = |conversation_id: &str,
-                                    project_id: Option<&str>,
-                                    conversation_url: Option<&str>|
-             -> Result<Option<String>, String> {
-                match store.continuity_for_conversation_scoped(conversation_id, scope) {
-                    Ok(Some(value)) => Ok(Some(value)),
-                    Ok(None) => {
-                        if let Some(conversation_url) = conversation_url {
-                            let session_ref = if let Some(s) = scope {
-                                let url_provider = browser_conversation_url_ref(conversation_url)
-                                    .ok()
-                                    .flatten()
-                                    .map(|reference| reference.provider);
-                                if url_provider == Some(s.provider) {
-                                    store.browser_session_ref_for_canonical_url_for_account(
-                                        conversation_url,
-                                        s.provider,
-                                        s.account_ref,
-                                    )?
-                                } else {
-                                    None
-                                }
-                            } else {
-                                store.browser_session_ref_for_canonical_url_for_adapters(
-                                    conversation_url,
-                                    &webchat_adapter_providers(),
-                                )?
-                            };
-                            if let Some(session_ref) = session_ref {
-                                // Resolve the session's ACTUAL provider from the
-                                // resource row: claude/grok URLs must not be read
-                                // through a ChatGPT continuity binding. A resource
-                                // row that cannot be read or has no provider keeps
-                                // the historical no-match path.
-                                let provider = store
-                                    .browser_resource(&session_ref)
-                                    .ok()
-                                    .flatten()
-                                    .map(|resource| resource.provider);
-                                if let Some(provider) = provider
-                                    && let Some(value) = store
-                                        .continuity_for_provider_session_scoped(
-                                            &provider,
-                                            &session_ref,
-                                            scope.map(|s| s.account_ref),
-                                        )?
-                                {
-                                    return Ok(Some(value));
-                                }
-                            }
-                        }
-                        let Some(project_id) = project_id else {
-                            return Ok(None);
-                        };
-                        let records = store.continuity_search_scoped(
-                            ContinuitySearchInput {
-                                project_id: Some(project_id),
-                                repo_id: None,
-                                workspace_id: None,
-                                conversation_id: None,
-                                query: None,
-                                limit: 2,
-                            },
-                            scope,
-                        )?;
-                        match records.as_slice() {
-                            // Project-only evidence is confirmation/search context,
-                            // not a stable exact conversation or browser identity, so it
-                            // must never auto-select a chain even when only one active
-                            // chain exists. Leave the caller to confirm via search.
-                            [] => Ok(None),
-                            [_] => Ok(None),
-                            _ => Err("continuity_binding_ambiguous".to_owned()),
-                        }
+            let resolve_identity =
+                |conversation_id: &str,
+                 project_id: Option<&str>,
+                 conversation_url: Option<&str>,
+                 effective_resolved: Option<&crate::state_store::ResolvedContinuityScope>|
+                 -> Result<Option<String>, String> {
+                    if let Some(value) = continuity_resolve_conversation_identity(
+                        &store,
+                        conversation_id,
+                        conversation_url,
+                        effective_resolved,
+                    )? {
+                        return Ok(Some(value));
                     }
-                    Err(error) => Err(error),
-                }
-            };
+                    let Some(project_id) = project_id else {
+                        return Ok(None);
+                    };
+                    let effective_scope = effective_resolved
+                        .map(crate::state_store::ResolvedContinuityScope::as_scope);
+                    let records = store.continuity_search_scoped(
+                        ContinuitySearchInput {
+                            project_id: Some(project_id),
+                            repo_id: None,
+                            workspace_id: None,
+                            conversation_id: None,
+                            query: None,
+                            limit: 2,
+                            allow_empty_project: false,
+                            provider_filter: conversation_url
+                                .and_then(|url| browser_conversation_url_ref(url).ok().flatten())
+                                .map(|r| r.provider),
+                        },
+                        effective_scope,
+                    )?;
+                    match records.as_slice() {
+                        // Project-only evidence is confirmation/search context,
+                        // not a stable exact conversation or browser identity, so it
+                        // must never auto-select a chain even when only one active
+                        // chain exists. Leave the caller to confirm via search.
+                        [] => Ok(None),
+                        [_] => Ok(None),
+                        _ => Err("continuity_binding_ambiguous".to_owned()),
+                    }
+                };
+            let mut effective_resolved_scope = resolved_scope.clone();
             let continuity_id = if let Some(value) = explicit_id {
                 value.to_owned()
             } else if let Some(raw_url) = conversation_url {
                 let Some(reference) = browser_conversation_url_ref(raw_url).ok().flatten() else {
                     return json!({"ok": false, "code": "continuity_resume_params_invalid", "message": "conversation_url must be a registered WebChat conversation URL"});
                 };
+                effective_resolved_scope = match resolve_continuity_scope_from_bare_id_or_url(
+                    &store,
+                    resolved_scope.as_ref(),
+                    Some(&reference.canonical_url),
+                    None,
+                ) {
+                    Ok(value) => value,
+                    Err(error) if error == "browser_canonical_url_ambiguous" => {
+                        return json!({"ok": false, "code": "continuity_ambiguous", "conversation_url": raw_url});
+                    }
+                    Err(error) if error == "continuity_account_scope_unavailable" => {
+                        return json!({"ok": false, "code": "continuity_account_scope_unavailable", "conversation_url": raw_url});
+                    }
+                    Err(error) => {
+                        return json!({"ok": false, "code": "continuity_read_failed", "message": error});
+                    }
+                };
                 match resolve_identity(
                     &reference.conversation_id,
                     reference.project_id.as_deref(),
-                    Some(&reference.canonical_url),
+                    Some(raw_url),
+                    effective_resolved_scope.as_ref(),
                 ) {
                     Ok(Some(value)) => value,
                     Ok(None) => {
@@ -5961,22 +6207,86 @@ fn continuity_call_with_caller(
                     }
                 }
             } else if let Some(conversation_id) = conversation_id {
-                match resolve_identity(conversation_id, project_id, None) {
+                let parsed_alias = browser_conversation_url_ref(conversation_id).ok().flatten();
+                effective_resolved_scope = match resolve_continuity_scope_from_bare_id_or_url(
+                    &store,
+                    resolved_scope.as_ref(),
+                    parsed_alias.as_ref().map(|r| r.canonical_url.as_str()),
+                    Some(conversation_id),
+                ) {
+                    Ok(value) => value,
+                    Err(error) if error == "browser_canonical_url_ambiguous" => {
+                        return json!({"ok": false, "code": "continuity_ambiguous", "conversation_id": conversation_id});
+                    }
+                    Err(error) if error == "continuity_account_scope_unavailable" => {
+                        return json!({"ok": false, "code": "continuity_account_scope_unavailable", "conversation_id": conversation_id});
+                    }
+                    Err(error) => {
+                        return json!({"ok": false, "code": "continuity_read_failed", "message": error});
+                    }
+                };
+                let resolved_conv = parsed_alias
+                    .as_ref()
+                    .map_or(conversation_id, |r| r.conversation_id.as_str());
+                if let (Some(explicit_proj), Some(url_proj)) = (
+                    project_id,
+                    parsed_alias.as_ref().and_then(|r| r.project_id.as_deref()),
+                ) && explicit_proj != url_proj
+                {
+                    return json!({
+                        "ok": false,
+                        "code": "continuity_resume_params_invalid",
+                        "message": "project_id conflicts with conversation_id URL",
+                    });
+                }
+                let resolved_proj = project_id
+                    .or_else(|| parsed_alias.as_ref().and_then(|r| r.project_id.as_deref()));
+                let resolved_url = parsed_alias.as_ref().map(|_| conversation_id);
+                match resolve_identity(
+                    resolved_conv,
+                    resolved_proj,
+                    resolved_url,
+                    effective_resolved_scope.as_ref(),
+                ) {
                     Ok(Some(value)) => value,
                     Ok(None) => {
                         return json!({"ok": false, "code": "continuity_not_found", "conversation_id": conversation_id});
                     }
-                    Err(error) if error == "continuity_binding_ambiguous" => {
+                    Err(error)
+                        if matches!(
+                            error.as_str(),
+                            "continuity_binding_ambiguous" | "browser_canonical_url_ambiguous"
+                        ) =>
+                    {
                         return json!({"ok": false, "code": "continuity_ambiguous", "conversation_id": conversation_id});
                     }
                     Err(error) => {
                         return json!({"ok": false, "code": "continuity_read_failed", "message": error});
                     }
                 }
+            } else if let Some(session_scope) = resolved_scope.as_ref() {
+                match resolve_continuity_for_session_scope(&store, session_scope) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        return json!({"ok": false, "code": "continuity_not_found", "session_ref": session_scope.session_ref});
+                    }
+                    Err(error) if error == "continuity_binding_ambiguous" => {
+                        return json!({"ok": false, "code": "continuity_ambiguous", "session_ref": session_scope.session_ref});
+                    }
+                    Err(error) => {
+                        return json!({"ok": false, "code": "continuity_read_failed", "message": error});
+                    }
+                }
             } else {
-                unreachable!("selector_count guarantees one continuity selector")
+                unreachable!(
+                    "selector_count or explicit_session_ref guarantees one continuity selector"
+                )
             };
-            match store.continuity_resume_scoped(&continuity_id, 32, scope) {
+            let final_scope = effective_resolved_scope
+                .as_ref()
+                .map(crate::state_store::ResolvedContinuityScope::as_scope)
+                .or(scope);
+            match store.continuity_resume_scoped(&continuity_id, 32, final_scope) {
                 Ok(Some(record)) => {
                     let turns = record
                         .turns
@@ -6103,9 +6413,14 @@ fn continuity_call_with_caller(
                 Ok(value) => value,
                 Err(error) => return error,
             };
-            let (url_conversation_id, url_project_id) = match conversation_url {
+            let (url_conversation_id, url_project_id, parsed_canonical_url) = match conversation_url
+            {
                 Some(raw) => match browser_conversation_url_ref(raw).ok().flatten() {
-                    Some(reference) => (Some(reference.conversation_id), reference.project_id),
+                    Some(reference) => (
+                        Some(reference.conversation_id),
+                        reference.project_id,
+                        Some(reference.canonical_url),
+                    ),
                     None => {
                         return json!({
                             "ok": false,
@@ -6114,7 +6429,13 @@ fn continuity_call_with_caller(
                         });
                     }
                 },
-                None => (None, None),
+                None => (None, None, None),
+            };
+            let explicit_conv_url_ref = if conversation_url.is_none() {
+                explicit_conversation_id
+                    .and_then(|raw| browser_conversation_url_ref(raw).ok().flatten())
+            } else {
+                None
             };
             if explicit_conversation_id
                 .is_some_and(|value| Some(value) != url_conversation_id.as_deref())
@@ -6126,8 +6447,13 @@ fn continuity_call_with_caller(
                     "message": "conversation_id conflicts with conversation_url",
                 });
             }
-            if explicit_project_id.is_some_and(|value| Some(value) != url_project_id.as_deref())
-                && url_project_id.is_some()
+            let effective_url_project_id = url_project_id.as_deref().or_else(|| {
+                explicit_conv_url_ref
+                    .as_ref()
+                    .and_then(|r| r.project_id.as_deref())
+            });
+            if explicit_project_id.is_some_and(|value| Some(value) != effective_url_project_id)
+                && effective_url_project_id.is_some()
             {
                 return json!({
                     "ok": false,
@@ -6135,9 +6461,59 @@ fn continuity_call_with_caller(
                     "message": "project_id conflicts with conversation_url",
                 });
             }
-            let project_id_owned = explicit_project_id.map(str::to_owned).or(url_project_id);
-            let conversation_id_owned = explicit_conversation_id
+            let raw_url_alias = conversation_url
+                .or_else(|| explicit_conv_url_ref.as_ref().and(explicit_conversation_id));
+            let url_provider = conversation_url
+                .and_then(|url| browser_conversation_url_ref(url).ok().flatten())
+                .map(|r| r.provider)
+                .or_else(|| explicit_conv_url_ref.as_ref().map(|r| r.provider));
+            let effective_canonical_url = parsed_canonical_url.or_else(|| {
+                explicit_conv_url_ref
+                    .as_ref()
+                    .map(|r| r.canonical_url.clone())
+            });
+            let effective_resolved_scope = match resolve_continuity_scope_from_bare_id_or_url(
+                &store,
+                resolved_scope.as_ref(),
+                effective_canonical_url.as_deref(),
+                explicit_conversation_id,
+            ) {
+                Ok(value) => value,
+                Err(error) if error == "browser_canonical_url_ambiguous" => {
+                    return json!({"ok": false, "code": "continuity_ambiguous"});
+                }
+                Err(error) if error == "continuity_account_scope_unavailable" => {
+                    return json!({"ok": false, "code": "continuity_account_scope_unavailable"});
+                }
+                Err(error) => {
+                    return json!({"ok": false, "code": "continuity_search_failed", "message": error});
+                }
+            };
+            let scope = effective_resolved_scope
+                .as_ref()
+                .map(crate::state_store::ResolvedContinuityScope::as_scope)
+                .or(scope);
+            if let (Some(u_prov), Some(s)) = (url_provider, scope)
+                && u_prov != s.provider
+            {
+                return json!({
+                    "ok": true,
+                    "resolution": "none",
+                    "candidates": [],
+                });
+            }
+            let project_id_owned = explicit_project_id
                 .map(str::to_owned)
+                .or(url_project_id)
+                .or_else(|| {
+                    explicit_conv_url_ref
+                        .as_ref()
+                        .and_then(|r| r.project_id.clone())
+                });
+            let conversation_id_owned = explicit_conv_url_ref
+                .as_ref()
+                .map(|r| r.conversation_id.clone())
+                .or_else(|| explicit_conversation_id.map(str::to_owned))
                 .or(url_conversation_id);
             let project_id = project_id_owned.as_deref();
             let conversation_id = conversation_id_owned.as_deref();
@@ -6173,21 +6549,94 @@ fn continuity_call_with_caller(
             if query.is_some() {
                 common_match_reasons.push("query");
             }
-            match store.continuity_search_scoped(
-                ContinuitySearchInput {
-                    project_id,
-                    repo_id,
-                    workspace_id,
-                    conversation_id,
-                    query,
-                    limit,
-                },
-                scope,
-            ) {
+            let mut alias_identities: Vec<&str> = Vec::new();
+            for candidate in [
+                conversation_id,
+                effective_canonical_url.as_deref(),
+                raw_url_alias,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !alias_identities.contains(&candidate) {
+                    alias_identities.push(candidate);
+                }
+            }
+            let search_aliases = |identities: &[&str],
+                                  project_filter: Option<&str>,
+                                  query_arg: Option<&str>,
+                                  row_limit: usize|
+             -> Result<
+                Vec<crate::state_store::ContinuitySearchCandidate>,
+                String,
+            > {
+                let mut seen: Vec<crate::state_store::ContinuitySearchCandidate> = Vec::new();
+                for alias in identities {
+                    let allow_empty_project = project_filter.is_some_and(|expected_proj| {
+                        browser_conversation_url_ref(alias)
+                            .ok()
+                            .flatten()
+                            .and_then(|reference| reference.project_id)
+                            .as_deref()
+                            == Some(expected_proj)
+                    });
+                    let rows = store.continuity_search_scoped(
+                        ContinuitySearchInput {
+                            project_id: project_filter,
+                            repo_id,
+                            workspace_id,
+                            conversation_id: Some(*alias),
+                            query: query_arg,
+                            limit: row_limit,
+                            allow_empty_project,
+                            provider_filter: url_provider,
+                        },
+                        scope,
+                    )?;
+                    for row in rows {
+                        if let Some(existing) = seen
+                            .iter_mut()
+                            .find(|item| item.continuity_id == row.continuity_id)
+                        {
+                            if row.updated_at > existing.updated_at {
+                                *existing = row;
+                            }
+                        } else {
+                            seen.push(row);
+                        }
+                    }
+                }
+                seen.sort_by(|left, right| {
+                    right
+                        .updated_at
+                        .cmp(&left.updated_at)
+                        .then_with(|| left.continuity_id.cmp(&right.continuity_id))
+                });
+                seen.truncate(row_limit);
+                Ok(seen)
+            };
+            let initial_records = if alias_identities.is_empty() {
+                store.continuity_search_scoped(
+                    ContinuitySearchInput {
+                        project_id,
+                        repo_id,
+                        workspace_id,
+                        conversation_id: None,
+                        query,
+                        limit,
+                        allow_empty_project: false,
+                        provider_filter: url_provider,
+                    },
+                    scope,
+                )
+            } else {
+                search_aliases(&alias_identities, project_id, query, limit)
+            };
+            match initial_records {
                 Ok(mut records) => {
                     let mut project_fallback = false;
                     if records.is_empty()
-                        && conversation_url.is_some()
+                        && (conversation_url.is_some() || explicit_conv_url_ref.is_some())
                         && conversation_id.is_some()
                         && project_id.is_some()
                         && workspace_id.is_none()
@@ -6200,6 +6649,8 @@ fn continuity_call_with_caller(
                                 conversation_id: None,
                                 query,
                                 limit,
+                                allow_empty_project: false,
+                                provider_filter: url_provider,
                             },
                             scope,
                         ) {
@@ -6210,22 +6661,24 @@ fn continuity_call_with_caller(
                         };
                         project_fallback = !records.is_empty();
                     }
-                    let identity_match = if exact_identity_hint {
-                        store.continuity_search_scoped(
-                            ContinuitySearchInput {
-                                project_id,
-                                repo_id,
-                                workspace_id,
-                                conversation_id: if project_fallback {
-                                    None
-                                } else {
-                                    conversation_id
+                    let identity_match = if exact_identity_hint && !project_fallback {
+                        if !alias_identities.is_empty() {
+                            search_aliases(&alias_identities, None, None, 2)
+                        } else {
+                            store.continuity_search_scoped(
+                                ContinuitySearchInput {
+                                    project_id,
+                                    repo_id,
+                                    workspace_id,
+                                    conversation_id: None,
+                                    query: None,
+                                    limit: 2,
+                                    allow_empty_project: false,
+                                    provider_filter: url_provider,
                                 },
-                                query: None,
-                                limit: 2,
-                            },
-                            scope,
-                        )
+                                scope,
+                            )
+                        }
                     } else {
                         Ok(Vec::new())
                     };
@@ -6235,9 +6688,42 @@ fn continuity_call_with_caller(
                             return json!({"ok": false, "code": "continuity_search_failed", "message": error});
                         }
                     };
-                    let auto_resume_safe = records.len() == 1
+                    let requested_provider = url_provider.or(scope.map(|s| s.provider));
+                    let auto_resume_safe = if exact_identity_hint
+                        && !project_fallback
+                        && records.len() == 1
                         && identity_match.len() == 1
-                        && records[0].continuity_id == identity_match[0].continuity_id;
+                        && records[0].continuity_id == identity_match[0].continuity_id
+                    {
+                        let candidate = &records[0];
+                        let used_empty_project_relaxation = project_id.is_some()
+                            && candidate
+                                .project_id
+                                .as_deref()
+                                .map(str::trim)
+                                .is_none_or(str::is_empty);
+                        if used_empty_project_relaxation {
+                            false
+                        } else if requested_provider.is_some()
+                            || conversation_id.is_some()
+                            || project_id.is_some()
+                        {
+                            match store.continuity_chain_matches_auto_resume_evidence(
+                                &candidate.continuity_id,
+                                requested_provider,
+                                scope,
+                            ) {
+                                Ok(matched) => matched,
+                                Err(error) => {
+                                    return json!({"ok": false, "code": "continuity_search_failed", "message": error});
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
                     let resolution = if records.is_empty() {
                         "none"
                     } else if auto_resume_safe {
@@ -6338,21 +6824,60 @@ fn continuity_call_with_caller(
                 Ok(scope) => scope,
                 Err(code) => return json!({"ok": false, "code": code}),
             };
-            let scope = resolved_scope
-                .as_ref()
-                .map(crate::state_store::ResolvedContinuityScope::as_scope);
-            let Some(conversation_id) = params
+            let raw_conversation_id = params
                 .get("conversation_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
-            else {
+                .filter(|value| !value.is_empty());
+            let Some(conversation_id) = raw_conversation_id else {
+                if let Some(session_scope) = resolved_scope.as_ref() {
+                    return match resolve_continuity_for_session_scope(&store, session_scope) {
+                        Ok(Some(continuity_id)) => {
+                            json!({"ok": true, "continuity_id": continuity_id})
+                        }
+                        Ok(None) => json!({"ok": false, "code": "continuity_not_found"}),
+                        Err(error) if error == "continuity_binding_ambiguous" => {
+                            json!({"ok": false, "code": "continuity_ambiguous"})
+                        }
+                        Err(error) => {
+                            json!({"ok": false, "code": "continuity_resolve_failed", "message": error})
+                        }
+                    };
+                }
                 return json!({"ok": false, "code": "conversation_id_required"});
             };
-            match store.continuity_for_conversation_scoped(conversation_id, scope) {
+            let parsed_alias = browser_conversation_url_ref(conversation_id).ok().flatten();
+            let effective_resolved_scope = match resolve_continuity_scope_from_bare_id_or_url(
+                &store,
+                resolved_scope.as_ref(),
+                parsed_alias.as_ref().map(|r| r.canonical_url.as_str()),
+                Some(conversation_id),
+            ) {
+                Ok(value) => value,
+                Err(error) if error == "browser_canonical_url_ambiguous" => {
+                    return json!({"ok": false, "code": "continuity_ambiguous"});
+                }
+                Err(error) if error == "continuity_account_scope_unavailable" => {
+                    return json!({"ok": false, "code": "continuity_account_scope_unavailable"});
+                }
+                Err(error) => {
+                    return json!({"ok": false, "code": "continuity_resolve_failed", "message": error});
+                }
+            };
+            match continuity_resolve_conversation_identity(
+                &store,
+                conversation_id,
+                parsed_alias.as_ref().map(|_| conversation_id),
+                effective_resolved_scope.as_ref(),
+            ) {
                 Ok(Some(continuity_id)) => json!({"ok": true, "continuity_id": continuity_id}),
                 Ok(None) => json!({"ok": false, "code": "continuity_not_found"}),
-                Err(error) if error == "continuity_binding_ambiguous" => {
+                Err(error)
+                    if matches!(
+                        error.as_str(),
+                        "continuity_binding_ambiguous" | "browser_canonical_url_ambiguous"
+                    ) =>
+                {
                     json!({"ok": false, "code": "continuity_ambiguous"})
                 }
                 Err(error) => {
@@ -10113,9 +10638,19 @@ fn browser_session_create_public_delivery_evidence(
     Value::Object(public)
 }
 
+#[cfg(test)]
 fn browser_session_create_params_from_source(
     store: &StateStore,
     params: &Value,
+) -> Result<Option<(Value, String)>, Value> {
+    browser_session_create_params_from_source_with_caller(store, params, None, None)
+}
+
+fn browser_session_create_params_from_source_with_caller(
+    store: &StateStore,
+    params: &Value,
+    caller_authorization: Option<&BrowserCallerAuthorization>,
+    caller_browser_session: Option<&BrowserCallerSessionIdentity>,
 ) -> Result<Option<(Value, String)>, Value> {
     let Some(source_url) = params.get("source_url") else {
         return Ok(None);
@@ -10180,8 +10715,71 @@ fn browser_session_create_params_from_source(
         ),
         None => None,
     };
-    let route =
-        browser_source_route(store, source_url, source_session_ref).map_err(browser_store_error)?;
+    let resolved_scope = if caller_authorization.is_some() || caller_browser_session.is_some() {
+        Some(
+            resolve_continuity_caller_scope(
+                store,
+                caller_authorization,
+                caller_browser_session,
+                source_session_ref,
+            )
+            .map_err(|error| {
+                if error == "continuity_account_mismatch" {
+                    browser_store_error("browser_source_scope_mismatch".to_owned())
+                } else {
+                    browser_store_error(error)
+                }
+            })?
+            .ok_or_else(|| browser_store_error("browser_source_scope_mismatch".to_owned()))?,
+        )
+    } else {
+        None
+    };
+    let route = if let Some(resolved_scope) = resolved_scope.as_ref() {
+        let source = browser_conversation_url_ref(source_url)
+            .ok()
+            .flatten()
+            .ok_or_else(|| browser_store_error("browser_source_url_invalid".to_owned()))?;
+        match browser_source_route(store, source_url, Some(&resolved_scope.session_ref)) {
+            Ok(route) if route.account_ref == resolved_scope.account_ref => route,
+            Ok(_) => {
+                return Err(browser_store_error(
+                    "browser_source_scope_mismatch".to_owned(),
+                ));
+            }
+            Err(error)
+                if error == "browser_source_scope_mismatch" && source_session_ref.is_none() =>
+            {
+                if resolved_scope.provider == source.provider {
+                    let matched_session_ref = store
+                        .browser_session_ref_for_canonical_url_for_account(
+                            &source.canonical_url,
+                            &resolved_scope.provider,
+                            &resolved_scope.account_ref,
+                        )
+                        .map_err(browser_store_error)?
+                        .ok_or_else(|| {
+                            browser_store_error("browser_source_session_not_found".to_owned())
+                        })?;
+                    let route = browser_source_route(store, source_url, Some(&matched_session_ref))
+                        .map_err(browser_store_error)?;
+                    if route.account_ref != resolved_scope.account_ref {
+                        return Err(browser_store_error(
+                            "browser_source_scope_mismatch".to_owned(),
+                        ));
+                    }
+                    route
+                } else {
+                    return Err(browser_store_error(
+                        "browser_source_scope_mismatch".to_owned(),
+                    ));
+                }
+            }
+            Err(error) => return Err(browser_store_error(error)),
+        }
+    } else {
+        browser_source_route(store, source_url, source_session_ref).map_err(browser_store_error)?
+    };
     if route.provider != "chatgpt" {
         return Err(json!({
             "ok": false,
@@ -10296,22 +10894,11 @@ fn browser_source_route(
         .ok()
         .flatten()
         .ok_or_else(|| "browser_source_url_invalid".to_owned())?;
-    // ChatGPT renders project-scoped conversation URLs with a display-name
-    // suffix (`/g/g-p-<hex>-name/c/<uuid>`) while the registry stores the
-    // canonical form (`/g/g-p-<hex>/c/<uuid>`). Reconstruct the canonical URL
-    // from the parsed identity so the locator lookup matches the registered
-    // session regardless of which URL variant the caller supplied. The
-    // conversation/project identity itself is unchanged; the locator still
-    // rejects all duplicate canonical URLs without an explicit session ref.
-    let canonical_url = match &source.project_id {
-        Some(project_id) => {
-            format!(
-                "https://chatgpt.com/g/{}/c/{}",
-                project_id, source.conversation_id
-            )
-        }
-        None => format!("https://chatgpt.com/c/{}", source.conversation_id),
-    };
+    // Every registered WebChat adapter normalizes its URL shape into
+    // `source.canonical_url` (stripping ChatGPT vanity suffixes, `/u/<N>/`
+    // account prefixes, and query/fragment noise while keeping exact origin
+    // and Grok `?chat=` params).
+    let canonical_url = source.canonical_url;
     let session_ref = if let Some(selected) = selected_session_ref {
         // An explicit observed ref selects the intended account when the URL
         // exists in multiple browser profiles. The locator must be the same
@@ -10387,10 +10974,21 @@ fn browser_source_route(
     })
 }
 
+#[cfg(test)]
 fn browser_source_resolve(
     store: &std::sync::Arc<std::sync::Mutex<StateStore>>,
     params: &Value,
     trusted_local_ipc: bool,
+) -> Value {
+    browser_source_resolve_with_caller(store, params, trusted_local_ipc, None, None)
+}
+
+fn browser_source_resolve_with_caller(
+    store: &std::sync::Arc<std::sync::Mutex<StateStore>>,
+    params: &Value,
+    trusted_local_ipc: bool,
+    caller_authorization: Option<&BrowserCallerAuthorization>,
+    caller_browser_session: Option<&BrowserCallerSessionIdentity>,
 ) -> Value {
     if !trusted_local_ipc {
         return json!({"ok": false, "code": "trusted_local_ipc_required"});
@@ -10408,7 +11006,57 @@ fn browser_source_resolve(
     let Ok(store) = store.lock() else {
         return json!({"ok": false, "code": "browser_operation_store_unavailable"});
     };
-    match browser_source_route(&store, source_url, None) {
+    let resolved_scope = if caller_authorization.is_some() || caller_browser_session.is_some() {
+        match resolve_continuity_caller_scope(
+            &store,
+            caller_authorization,
+            caller_browser_session,
+            None,
+        ) {
+            Ok(Some(scope)) => Some(scope),
+            Ok(None) => return browser_store_error("browser_source_scope_mismatch".to_owned()),
+            Err(error) => return browser_store_error(error),
+        }
+    } else {
+        None
+    };
+    let route_result = if let Some(resolved_scope) = resolved_scope.as_ref() {
+        let Some(source) = browser_conversation_url_ref(source_url).ok().flatten() else {
+            return browser_store_error("browser_source_url_invalid".to_owned());
+        };
+        match browser_source_route(&store, source_url, Some(&resolved_scope.session_ref)) {
+            Ok(route) if route.account_ref == resolved_scope.account_ref => Ok(route),
+            Ok(_) => Err("browser_source_scope_mismatch".to_owned()),
+            Err(error) if error == "browser_source_scope_mismatch" => {
+                if resolved_scope.provider == source.provider {
+                    match store.browser_session_ref_for_canonical_url_for_account(
+                        &source.canonical_url,
+                        &resolved_scope.provider,
+                        &resolved_scope.account_ref,
+                    ) {
+                        Ok(Some(matched_session_ref)) => {
+                            browser_source_route(&store, source_url, Some(&matched_session_ref))
+                                .and_then(|route| {
+                                    if route.account_ref == resolved_scope.account_ref {
+                                        Ok(route)
+                                    } else {
+                                        Err("browser_source_scope_mismatch".to_owned())
+                                    }
+                                })
+                        }
+                        Ok(None) => Err("browser_source_session_not_found".to_owned()),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Err("browser_source_scope_mismatch".to_owned())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        browser_source_route(&store, source_url, None)
+    };
+    match route_result {
         Ok(route) => json!({
             "ok": true,
             "route": {
@@ -10446,11 +11094,11 @@ const BROWSER_HANDOFF_SOURCE_TURN_WINDOW: usize = 64;
 /// that has already continued into a third conversation.
 fn browser_handoff_replayed_source_identity(
     turns: &[crate::state_store::ContinuityTurnRecord],
-    source_conversation_id: &str,
+    source: &BrowserConversationUrlRef,
     source_route_session_ref: Option<&str>,
 ) -> Option<(bool, usize)> {
     let target_conversation_id = turns.last()?.conversation_id.as_str();
-    if target_conversation_id == source_conversation_id
+    if continuity_turn_matches_source_identity(target_conversation_id, source)
         || Some(target_conversation_id) == source_route_session_ref
     {
         return None;
@@ -10460,7 +11108,7 @@ fn browser_handoff_replayed_source_identity(
         .rposition(|turn| turn.conversation_id != target_conversation_id)
         .map(|index| index + 1)?;
     let predecessor = turns.get(tail_start.checked_sub(1)?)?;
-    if predecessor.conversation_id == source_conversation_id {
+    if continuity_turn_matches_source_identity(&predecessor.conversation_id, source) {
         Some((true, tail_start))
     } else if Some(predecessor.conversation_id.as_str()) == source_route_session_ref {
         Some((false, tail_start))
@@ -10509,7 +11157,6 @@ fn browser_handoff_prepare_with_caller(
         Some(reference) => reference,
         None => return json!({"ok": false, "code": "browser_handoff_source_url_invalid"}),
     };
-    let source_conversation_id = source.conversation_id.clone();
     let source_project_id = source.project_id.clone();
     let source_provider = source.provider;
     let requested_objective = match browser_optional_string(params, "objective", 1024) {
@@ -10566,7 +11213,7 @@ fn browser_handoff_prepare_with_caller(
         // Read a bounded history instead of only the newest turn: a replayed
         // same-key handoff must be able to see the source turn that precedes the
         // target conversation's seed turn (#1.1 same-key replay).
-        let record = match store.continuity_resume_scoped(
+        let mut record = match store.continuity_resume_scoped(
             continuity_id,
             BROWSER_HANDOFF_SOURCE_TURN_WINDOW,
             scope,
@@ -10589,7 +11236,10 @@ fn browser_handoff_prepare_with_caller(
             match browser_source_route(&store, source_url, Some(&resolved_scope.session_ref)) {
                 Ok(route) if route.account_ref == resolved_scope.account_ref => Ok(route),
                 Ok(_) => Err("browser_source_scope_mismatch".to_owned()),
-                Err(error) if error == "browser_source_scope_mismatch" => {
+                Err(error)
+                    if error == "browser_source_scope_mismatch"
+                        && requested_source_session_ref.is_none() =>
+                {
                     if resolved_scope.provider == source_provider {
                         match store.browser_session_ref_for_canonical_url_for_account(
                             &source.canonical_url,
@@ -10618,6 +11268,25 @@ fn browser_handoff_prepare_with_caller(
         } else {
             browser_source_route(&store, source_url, None)
         };
+        if resolved_scope.is_none()
+            && let Ok(ref route) = route_result
+        {
+            let route_scope = crate::state_store::ContinuityAccountScope {
+                provider: &route.provider,
+                account_ref: &route.account_ref,
+                space_ref: route.space_ref.as_deref(),
+                session_ref: Some(&route.session_ref),
+            };
+            record = match store.continuity_resume_scoped(
+                continuity_id,
+                BROWSER_HANDOFF_SOURCE_TURN_WINDOW,
+                Some(route_scope),
+            ) {
+                Ok(Some(scoped_record)) => scoped_record,
+                Ok(None) => return json!({"ok": false, "code": "continuity_not_found"}),
+                Err(error) => return browser_store_error(error),
+            };
+        }
         let (route, route_error, route_session_ref) = match route_result {
             Ok(route) => {
                 let route_session_ref = route.session_ref.clone();
@@ -10643,8 +11312,8 @@ fn browser_handoff_prepare_with_caller(
         .turns
         .last()
         .map(|turn| turn.conversation_id.as_str());
-    let mut matches_native_conversation =
-        latest_source_ref == Some(source_conversation_id.as_str());
+    let mut matches_native_conversation = latest_source_ref
+        .is_some_and(|conv| continuity_turn_matches_source_identity(conv, &source));
     let matches_registered_session = source_route_session_ref
         .as_deref()
         .is_some_and(|session_ref| latest_source_ref == Some(session_ref));
@@ -10657,7 +11326,7 @@ fn browser_handoff_prepare_with_caller(
     if !matches_native_conversation && !matches_registered_session {
         match browser_handoff_replayed_source_identity(
             &record.turns,
-            &source_conversation_id,
+            &source,
             source_route_session_ref.as_deref(),
         ) {
             Some((is_native_source, tail_start)) => {
@@ -11905,7 +12574,12 @@ fn browser_operation_call_with_controls(
                 return json!({"ok": false, "code": "browser_operation_store_unavailable"});
             };
             let (value, source_session_ref) =
-                match browser_session_create_params_from_source(&store_guard, params) {
+                match browser_session_create_params_from_source_with_caller(
+                    &store_guard,
+                    params,
+                    controls.caller_authorization,
+                    controls.caller_browser_session,
+                ) {
                     Ok(Some(value)) => value,
                     Ok(None) => unreachable!(),
                     Err(error) => return error,
@@ -21029,6 +21703,1715 @@ mod tests {
         assert_eq!(wm_resume["turns"].as_array().unwrap().len(), 3);
 
         let _ = std::fs::remove_dir_all(temp_exec);
+    }
+
+    #[test]
+    fn account_scoped_resume_bare_ids_url_aliases_and_source_route_across_sites() {
+        use crate::state_store::{
+            BrowserEndpointRegistrationInput, BrowserProviderObservationInput,
+            BrowserResourceObservationInput, ContinuityAccountScope, ContinuityAttachInput,
+            ContinuityTurnInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let proj_id = "g-p-22222222222222222222222222222222";
+        let shared_conv = "acc8-shared-conv";
+        let shared_url = format!("https://chatgpt.com/g/{proj_id}/c/{shared_conv}");
+        let vanity_url =
+            format!("https://chatgpt.com/g/{proj_id}-my-project/c/{shared_conv}?foo=1");
+        let gem_hex = "0a1b2c3d4e5f6789";
+        let gem_canonical = format!("https://gemini.google.com/app/{gem_hex}");
+        let gem_alias = format!("https://gemini.google.com/u/2/app/{gem_hex}?hl=en");
+        let claude_uuid = "11111111-2222-4333-8444-555555555555";
+        let claude_url = format!("https://claude.ai/chat/{claude_uuid}");
+        let grok_pid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let grok_cid = "99999999-8888-4777-8666-555555555555";
+        let grok_url = format!("https://grok.com/project/{grok_pid}?chat={grok_cid}&ref=1");
+        let grok_canonical = format!("https://grok.com/project/{grok_pid}?chat={grok_cid}");
+
+        let (
+            ep_ref,
+            sess_a,
+            _sess_b,
+            chain_a,
+            chain_b,
+            sess_gem_a,
+            chain_gem_a,
+            sess_claude_a,
+            chain_claude_a,
+            sess_grok_a,
+            chain_grok_a,
+            orphan_sess,
+            orphan_url,
+            unique_a_url,
+        ) = {
+            let mut guard = store.lock().unwrap();
+            let ep = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "acc8-mcp-profile",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 100,
+                })
+                .unwrap();
+            for provider in ["chatgpt", "gemini", "claude", "grok"] {
+                guard
+                    .observe_browser_provider(BrowserProviderObservationInput {
+                        endpoint_ref: &ep.endpoint_ref,
+                        provider,
+                        adapter_protocol_version: 1,
+                        observation_generation: 1,
+                        capabilities_json:
+                            r#"{"operations":["session.inspect","session.create","composer.submit"]}"#,
+                        observed_at: 100,
+                    })
+                    .unwrap();
+            }
+            let acct_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acc8-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let acct_b = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acc8-acct-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_a.resource_ref),
+                    native_identity: "acc8-sess-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_b = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_b.resource_ref),
+                    native_identity: "acc8-sess-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_a_unique = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_a.resource_ref),
+                    native_identity: "acc8-sess-a-unique",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_a.resource_ref, &shared_url, 1, 100)
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_b.resource_ref, &shared_url, 1, 100)
+                .unwrap();
+            let unique_a_url = format!("https://chatgpt.com/g/{proj_id}/c/acc8-unique-a-conv");
+            guard
+                .upsert_browser_resource_locator(&sess_a_unique.resource_ref, &unique_a_url, 1, 100)
+                .unwrap();
+            guard
+                .bind_browser_caller_session(
+                    "principal-a",
+                    "chatgpt",
+                    "opaque-acc8-a",
+                    &sess_a.resource_ref,
+                    100,
+                )
+                .unwrap();
+            guard
+                .bind_browser_caller_session(
+                    "principal-b",
+                    "chatgpt",
+                    "opaque-acc8-b",
+                    &sess_b.resource_ref,
+                    100,
+                )
+                .unwrap();
+
+            let scope_a = guard
+                .resolve_continuity_scope_for_session(&sess_a.resource_ref)
+                .unwrap()
+                .unwrap();
+            let scope_b = guard
+                .resolve_continuity_scope_for_session(&sess_b.resource_ref)
+                .unwrap()
+                .unwrap();
+            let attach_a = guard
+                .attach_continuity_for_conversation(ContinuityAttachInput {
+                    conversation_id: shared_conv,
+                    conversation_aliases: &[&shared_url],
+                    provider: Some("chatgpt"),
+                    account_ref: Some(&acct_a.resource_ref),
+                    space_ref: None,
+                    session_ref: Some(&sess_a.resource_ref),
+                    workspace_id: Some("w-acc8-a"),
+                    project_id: Some(proj_id),
+                    title: Some("Chain A"),
+                    observed_at: 110,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: &attach_a.continuity_id,
+                        conversation_id: &shared_url,
+                        workspace_id: Some("w-acc8-a"),
+                        project_id: Some(proj_id),
+                        title: Some("Chain A"),
+                        message_id: "msg-acc8-a-1",
+                        role: "user",
+                        text: "hello from A canonical",
+                        fingerprint: None,
+                        observed_at: 111,
+                    },
+                    Some(scope_a.as_scope()),
+                )
+                .unwrap();
+            let attach_b = guard
+                .attach_continuity_for_conversation(ContinuityAttachInput {
+                    conversation_id: shared_conv,
+                    conversation_aliases: &[&shared_url],
+                    provider: Some("chatgpt"),
+                    account_ref: Some(&acct_b.resource_ref),
+                    space_ref: None,
+                    session_ref: Some(&sess_b.resource_ref),
+                    workspace_id: Some("w-acc8-b"),
+                    project_id: Some(proj_id),
+                    title: Some("Chain B"),
+                    observed_at: 120,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: &attach_b.continuity_id,
+                        conversation_id: shared_conv,
+                        workspace_id: Some("w-acc8-b"),
+                        project_id: Some(proj_id),
+                        title: Some("Chain B"),
+                        message_id: "msg-acc8-b-1",
+                        role: "user",
+                        text: "hello from B",
+                        fingerprint: None,
+                        observed_at: 121,
+                    },
+                    Some(scope_b.as_scope()),
+                )
+                .unwrap();
+
+            // Gemini A & B on the same URL, with A's binding recorded only under gem_canonical
+            // (and a separate chain without provider binding so URL alias lookup is exercised).
+            let gem_acct_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "gemini",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "gem-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let gem_acct_b = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "gemini",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "gem-acct-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_gem_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "gemini",
+                    kind: "session",
+                    parent_ref: Some(&gem_acct_a.resource_ref),
+                    native_identity: "gem-sess-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_gem_b = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "gemini",
+                    kind: "session",
+                    parent_ref: Some(&gem_acct_b.resource_ref),
+                    native_identity: "gem-sess-b",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_gem_a.resource_ref, &gem_canonical, 1, 100)
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_gem_b.resource_ref, &gem_canonical, 1, 100)
+                .unwrap();
+            let scope_gem_a = guard
+                .resolve_continuity_scope_for_session(&sess_gem_a.resource_ref)
+                .unwrap()
+                .unwrap();
+            let scope_gem_b = guard
+                .resolve_continuity_scope_for_session(&sess_gem_b.resource_ref)
+                .unwrap()
+                .unwrap();
+            let chain_gem_a = "hc:acc8-gem-a";
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: chain_gem_a,
+                        conversation_id: &gem_canonical,
+                        workspace_id: Some("w-gem-a"),
+                        project_id: None,
+                        title: Some("Gemini A"),
+                        message_id: "msg-gem-a-1",
+                        role: "user",
+                        text: "gemini A prompt",
+                        fingerprint: None,
+                        observed_at: 130,
+                    },
+                    Some(ContinuityAccountScope {
+                        provider: "gemini",
+                        account_ref: &gem_acct_a.resource_ref,
+                        space_ref: None,
+                        session_ref: None,
+                    }),
+                )
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:acc8-gem-b",
+                        conversation_id: &gem_canonical,
+                        workspace_id: Some("w-gem-b"),
+                        project_id: None,
+                        title: Some("Gemini B"),
+                        message_id: "msg-gem-b-1",
+                        role: "user",
+                        text: "gemini B prompt",
+                        fingerprint: None,
+                        observed_at: 131,
+                    },
+                    Some(scope_gem_b.as_scope()),
+                )
+                .unwrap();
+            let _ = scope_gem_a;
+
+            // Claude + Grok registered sessions for multi-site source route / handoff alias checks.
+            let claude_acct = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "claude",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "claude-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_claude_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "claude",
+                    kind: "session",
+                    parent_ref: Some(&claude_acct.resource_ref),
+                    native_identity: "claude-sess-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_claude_a.resource_ref, &claude_url, 1, 100)
+                .unwrap();
+            let attach_claude = guard
+                .attach_continuity_for_conversation(ContinuityAttachInput {
+                    conversation_id: claude_uuid,
+                    conversation_aliases: &[&claude_url],
+                    provider: Some("claude"),
+                    account_ref: Some(&claude_acct.resource_ref),
+                    space_ref: None,
+                    session_ref: Some(&sess_claude_a.resource_ref),
+                    workspace_id: Some("w-claude-a"),
+                    project_id: None,
+                    title: Some("Claude A"),
+                    observed_at: 140,
+                })
+                .unwrap();
+            let scope_claude = guard
+                .resolve_continuity_scope_for_session(&sess_claude_a.resource_ref)
+                .unwrap()
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: &attach_claude.continuity_id,
+                        conversation_id: claude_uuid,
+                        workspace_id: Some("w-claude-a"),
+                        project_id: None,
+                        title: Some("Claude A"),
+                        message_id: "msg-claude-a-1",
+                        role: "user",
+                        text: "claude turn",
+                        fingerprint: None,
+                        observed_at: 141,
+                    },
+                    Some(scope_claude.as_scope()),
+                )
+                .unwrap();
+
+            let grok_acct = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "grok",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "grok-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_grok_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "grok",
+                    kind: "session",
+                    parent_ref: Some(&grok_acct.resource_ref),
+                    native_identity: "grok-sess-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_grok_a.resource_ref, &grok_canonical, 1, 100)
+                .unwrap();
+            let attach_grok = guard
+                .attach_continuity_for_conversation(ContinuityAttachInput {
+                    conversation_id: grok_cid,
+                    conversation_aliases: &[&grok_canonical],
+                    provider: Some("grok"),
+                    account_ref: Some(&grok_acct.resource_ref),
+                    space_ref: None,
+                    session_ref: Some(&sess_grok_a.resource_ref),
+                    workspace_id: Some("w-grok-a"),
+                    project_id: Some(grok_pid),
+                    title: Some("Grok A"),
+                    observed_at: 150,
+                })
+                .unwrap();
+            let scope_grok = guard
+                .resolve_continuity_scope_for_session(&sess_grok_a.resource_ref)
+                .unwrap()
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: &attach_grok.continuity_id,
+                        conversation_id: &grok_canonical,
+                        workspace_id: Some("w-grok-a"),
+                        project_id: Some(grok_pid),
+                        title: Some("Grok A"),
+                        message_id: "msg-grok-a-1",
+                        role: "user",
+                        text: "grok turn",
+                        fingerprint: None,
+                        observed_at: 151,
+                    },
+                    Some(scope_grok.as_scope()),
+                )
+                .unwrap();
+
+            // Stale-lineage session (space at gen 1 while account advanced to gen 2) observing
+            // orphan_url has unprovable account scope and must fail closed.
+            let orphan_ep = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "acc8-orphan-profile",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &orphan_ep.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 1,
+                    capabilities_json: r#"{"operations":["session.inspect"]}"#,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let orphan_acct = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &orphan_ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "orphan-acct",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let orphan_space = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &orphan_ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "space",
+                    parent_ref: Some(&orphan_acct.resource_ref),
+                    native_identity: "orphan-space",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let orphan_sess = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &orphan_ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&orphan_space.resource_ref),
+                    native_identity: "orphan-sess",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let orphan_url = "https://chatgpt.com/c/acc8-orphan-conv";
+            guard
+                .upsert_browser_resource_locator(&orphan_sess.resource_ref, orphan_url, 1, 100)
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &orphan_ep.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 2,
+                    capabilities_json: r#"{"operations":["session.inspect"]}"#,
+                    observed_at: 155,
+                })
+                .unwrap();
+            guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &orphan_ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "orphan-acct",
+                    display_label: None,
+                    observation_generation: 2,
+                    observed_at: 155,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:acc8-orphan",
+                    conversation_id: "acc8-orphan-conv",
+                    workspace_id: Some("w-orphan"),
+                    project_id: None,
+                    title: Some("Orphan"),
+                    message_id: "msg-orphan-1",
+                    role: "user",
+                    text: "orphan turn",
+                    fingerprint: None,
+                    observed_at: 160,
+                })
+                .unwrap();
+
+            (
+                ep.endpoint_ref,
+                sess_a.resource_ref,
+                sess_b.resource_ref,
+                attach_a.continuity_id,
+                attach_b.continuity_id,
+                sess_gem_a.resource_ref,
+                chain_gem_a.to_owned(),
+                sess_claude_a.resource_ref,
+                attach_claude.continuity_id,
+                sess_grok_a.resource_ref,
+                attach_grok.continuity_id,
+                orphan_sess.resource_ref,
+                orphan_url.to_owned(),
+                unique_a_url,
+            )
+        };
+
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let temp_exec = std::env::temp_dir().join(format!("herdr-acc8-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_exec);
+        std::fs::create_dir_all(&temp_exec).unwrap();
+        let exec = ExecRegistry::new(temp_exec.clone()).unwrap();
+        let prompt = PromptRegistry::with_store_only(store.clone());
+        let skill = SkillService::default();
+        let config_path = temp_exec.join("config.json");
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let auth_b = BrowserCallerAuthorization {
+            principal_ref: "principal-b".to_owned(),
+            connector_id: "conn-b".to_owned(),
+            grant_generation: 1,
+        };
+        let sess_ident_b = BrowserCallerSessionIdentity {
+            provider: "chatgpt".to_owned(),
+            opaque_session_id: "opaque-acc8-b".to_owned(),
+        };
+        let grant_b = BrowserCallerGrant {
+            device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            endpoint_ref: ep_ref,
+            provider: "chatgpt".to_owned(),
+            account_ref: String::new(),
+        };
+        let ctx_b = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &store,
+            caller_webchat_control_grants: std::slice::from_ref(&grant_b),
+            caller_webchat_authorization: Some(&auth_b),
+            caller_browser_session: Some(&sess_ident_b),
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let call_ctx = |ctx: &RuntimeContext<'_>, method: &str, params: Value| -> Value {
+            let resp = handle(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "method": method,
+                            "params": params.to_string(),
+                        }
+                    }
+                }),
+                ctx,
+            )
+            .unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap()
+        };
+
+        // 1. Bare session_ref only in continuity.resume.
+        let bare_sess_resume =
+            continuity_call(&store, "continuity.resume", &json!({"session_ref": sess_a}));
+        assert_eq!(bare_sess_resume["ok"], true, "{bare_sess_resume}");
+        assert_eq!(bare_sess_resume["continuity_id"], chain_a);
+
+        // Account B calling continuity.resume with session_ref of A fails closed.
+        let b_with_sess_a = call_ctx(&ctx_b, "continuity.resume", json!({"session_ref": sess_a}));
+        assert_eq!(b_with_sess_a["ok"], false, "{b_with_sess_a}");
+        assert_eq!(b_with_sess_a["code"], "continuity_account_mismatch");
+
+        // Orphaned session_ref or URL without provable account fails closed.
+        let orphan_sess_res = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"session_ref": orphan_sess}),
+        );
+        assert_eq!(orphan_sess_res["ok"], false, "{orphan_sess_res}");
+        assert_eq!(
+            orphan_sess_res["code"],
+            "continuity_account_scope_unavailable"
+        );
+        let orphan_url_res = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_url": orphan_url}),
+        );
+        assert_eq!(orphan_url_res["ok"], false, "{orphan_url_res}");
+        assert_eq!(
+            orphan_url_res["code"],
+            "continuity_account_scope_unavailable"
+        );
+
+        // 2. Gemini /u/2/app/... URL alias, bare hex16 id, and continuity.resolve URL alias.
+        let gem_alias_res = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_url": gem_alias, "session_ref": sess_gem_a}),
+        );
+        assert_eq!(gem_alias_res["ok"], true, "{gem_alias_res}");
+        assert_eq!(gem_alias_res["continuity_id"], chain_gem_a);
+
+        let gem_bare_res = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_id": gem_hex, "session_ref": sess_gem_a}),
+        );
+        assert_eq!(gem_bare_res["ok"], true, "{gem_bare_res}");
+        assert_eq!(gem_bare_res["continuity_id"], chain_gem_a);
+
+        let gem_resolve_alias = continuity_call(
+            &store,
+            "continuity.resolve",
+            &json!({"conversation_id": gem_alias, "session_ref": sess_gem_a}),
+        );
+        assert_eq!(gem_resolve_alias["ok"], true, "{gem_resolve_alias}");
+        assert_eq!(gem_resolve_alias["continuity_id"], chain_gem_a);
+
+        // Claude & Grok source route + handoff prepare + ChatGPT vanity URL alias when turn used canonical URL.
+        let claude_handoff = browser_handoff_prepare(
+            &store,
+            &json!({
+                "continuity_id": chain_claude_a,
+                "source_url": claude_url,
+                "source_session_ref": sess_claude_a,
+            }),
+        );
+        assert_eq!(claude_handoff["ok"], true, "{claude_handoff}");
+        assert_eq!(claude_handoff["source_route"]["session_ref"], sess_claude_a);
+
+        let grok_handoff = browser_handoff_prepare(
+            &store,
+            &json!({
+                "continuity_id": chain_grok_a,
+                "source_url": grok_url,
+                "source_session_ref": sess_grok_a,
+            }),
+        );
+        assert_eq!(grok_handoff["ok"], true, "{grok_handoff}");
+        assert_eq!(grok_handoff["source_route"]["session_ref"], sess_grok_a);
+
+        let cgpt_vanity_handoff = browser_handoff_prepare(
+            &store,
+            &json!({
+                "continuity_id": chain_a,
+                "source_url": vanity_url,
+                "source_session_ref": sess_a,
+            }),
+        );
+        assert_eq!(cgpt_vanity_handoff["ok"], true, "{cgpt_vanity_handoff}");
+        assert_eq!(cgpt_vanity_handoff["source_route"]["session_ref"], sess_a);
+
+        // 3. Unscoped continuity.search Project fallback with uniquely registered conversation_url
+        // must scope to Account A and never leak Account B's chain in the same Project.
+        let search_fallback_a = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({"conversation_url": unique_a_url}),
+        );
+        assert_eq!(search_fallback_a["ok"], true, "{search_fallback_a}");
+        let fallback_ids = search_fallback_a["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["continuity_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(fallback_ids, vec![chain_a.clone()]);
+
+        // 4. Unscoped browser_handoff.prepare must not splice Account B's chain onto Account A's source_url.
+        let spliced = browser_handoff_prepare(
+            &store,
+            &json!({"continuity_id": chain_b, "source_url": unique_a_url}),
+        );
+        assert_eq!(spliced["ok"], false, "{spliced}");
+        assert_eq!(spliced["code"], "continuity_not_found");
+
+        // 5. WebChat caller browser_session.create with source_url belonging to Account A must fail closed.
+        let cross_create = call_ctx(
+            &ctx_b,
+            "herdr_mcp.browser_session.create",
+            json!({
+                "source_url": unique_a_url,
+                "message": "cross account hijack",
+                "idempotency_key": "acc8-cross-create-1",
+            }),
+        );
+        assert_eq!(cross_create["ok"], false, "{cross_create}");
+        assert!(
+            matches!(
+                cross_create["code"].as_str(),
+                Some("browser_source_session_not_found" | "browser_source_scope_mismatch")
+            ),
+            "cross-account browser_session.create must fail closed: {cross_create}"
+        );
+
+        let _ = std::fs::remove_dir_all(temp_exec);
+    }
+
+    #[test]
+    fn raw_url_aliases_provider_conflicts_and_contradictory_source_session_ref_enforced() {
+        use crate::state_store::{
+            BrowserEndpointRegistrationInput, BrowserProviderObservationInput,
+            BrowserResourceObservationInput, ContinuityTurnInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let shared_uuid = "12121212-3434-4567-8901-abcdefabcdef";
+        let proj_a = "g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let proj_b = "g-p-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let raw_vanity = format!("https://chatgpt.com/g/{proj_a}-vanity/c/raw-alias-conv?foo=1");
+        let cgpt_same_uuid_url = format!("https://chatgpt.com/c/{shared_uuid}");
+        let claude_same_uuid_url = format!("https://claude.ai/chat/{shared_uuid}");
+        let url_1 = format!("https://chatgpt.com/g/{proj_a}/c/sess-split-1");
+        let url_2 = format!("https://chatgpt.com/g/{proj_a}/c/sess-split-2");
+
+        let (ep_ref, sess_1, _sess_2) = {
+            let mut guard = store.lock().unwrap();
+            // Item 3: pure legacy chain stored ONLY under the raw vanity URL alias.
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:raw-vanity-legacy",
+                    conversation_id: &raw_vanity,
+                    workspace_id: Some("w-raw"),
+                    project_id: Some(proj_a),
+                    title: Some("Raw Vanity Legacy"),
+                    message_id: "msg-raw-1",
+                    role: "user",
+                    text: "stored under raw vanity alias",
+                    fingerprint: None,
+                    observed_at: 100,
+                })
+                .unwrap();
+
+            let ep = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "acc8b-mcp-profile",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 1,
+                    capabilities_json:
+                        r#"{"operations":["session.inspect","session.create","composer.submit"]}"#,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let acct_a = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acc8b-acct-a",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_1 = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_a.resource_ref),
+                    native_identity: "acc8b-sess-1",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let sess_2 = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &ep.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&acct_a.resource_ref),
+                    native_identity: "acc8b-sess-2",
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_1.resource_ref, &url_1, 1, 100)
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&sess_2.resource_ref, &url_2, 1, 100)
+                .unwrap();
+            guard
+                .bind_browser_caller_session(
+                    "principal-acc8b-a",
+                    "chatgpt",
+                    "opaque-acc8b-a",
+                    &sess_1.resource_ref,
+                    100,
+                )
+                .unwrap();
+            let scope_a = guard
+                .resolve_continuity_scope_for_session(&sess_1.resource_ref)
+                .unwrap()
+                .unwrap();
+            // Item 5a: ChatGPT chain sharing a bare UUID with a Claude URL.
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:cgpt-uuid",
+                        conversation_id: shared_uuid,
+                        workspace_id: Some("w-uuid"),
+                        project_id: Some(proj_b),
+                        title: Some("ChatGPT UUID Chain"),
+                        message_id: "msg-uuid-1",
+                        role: "user",
+                        text: "chatgpt secret",
+                        fingerprint: None,
+                        observed_at: 110,
+                    },
+                    Some(scope_a.as_scope()),
+                )
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:split-2",
+                        conversation_id: "sess-split-2",
+                        workspace_id: Some("w-split-2"),
+                        project_id: Some(proj_a),
+                        title: Some("Split 2"),
+                        message_id: "msg-split-2",
+                        role: "user",
+                        text: "split two turn",
+                        fingerprint: None,
+                        observed_at: 120,
+                    },
+                    Some(scope_a.as_scope()),
+                )
+                .unwrap();
+            (ep.endpoint_ref, sess_1.resource_ref, sess_2.resource_ref)
+        };
+
+        // Item 3 checks: raw vanity URL stored only as raw_vanity is resolved across resume/search/resolve.
+        let resume_raw_id = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_id": raw_vanity}),
+        );
+        assert_eq!(resume_raw_id["ok"], true, "{resume_raw_id}");
+        assert_eq!(resume_raw_id["continuity_id"], "hc:raw-vanity-legacy");
+
+        let resume_raw_url = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_url": raw_vanity}),
+        );
+        assert_eq!(resume_raw_url["ok"], true, "{resume_raw_url}");
+        assert_eq!(resume_raw_url["continuity_id"], "hc:raw-vanity-legacy");
+
+        let resolve_raw = continuity_call(
+            &store,
+            "continuity.resolve",
+            &json!({"conversation_id": raw_vanity}),
+        );
+        assert_eq!(resolve_raw["ok"], true, "{resolve_raw}");
+        assert_eq!(resolve_raw["continuity_id"], "hc:raw-vanity-legacy");
+
+        let search_raw = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({"conversation_id": raw_vanity}),
+        );
+        assert_eq!(search_raw["ok"], true, "{search_raw}");
+        assert_eq!(
+            search_raw["candidates"][0]["continuity_id"],
+            "hc:raw-vanity-legacy"
+        );
+
+        // Item 5a checks: claude URL sharing ChatGPT's UUID must NOT resolve/search/resume ChatGPT's chain.
+        assert_eq!(
+            continuity_call(
+                &store,
+                "continuity.resume",
+                &json!({"conversation_id": cgpt_same_uuid_url})
+            )["continuity_id"],
+            "hc:cgpt-uuid"
+        );
+        let resume_cross_prov = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({"conversation_url": claude_same_uuid_url}),
+        );
+        assert_eq!(resume_cross_prov["ok"], false, "{resume_cross_prov}");
+        assert_eq!(resume_cross_prov["code"], "continuity_not_found");
+
+        let resolve_cross_prov = continuity_call(
+            &store,
+            "continuity.resolve",
+            &json!({"conversation_id": claude_same_uuid_url}),
+        );
+        assert_eq!(resolve_cross_prov["ok"], false, "{resolve_cross_prov}");
+        assert_eq!(resolve_cross_prov["code"], "continuity_not_found");
+
+        let search_cross_prov = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({"conversation_url": claude_same_uuid_url}),
+        );
+        assert_eq!(search_cross_prov["ok"], true, "{search_cross_prov}");
+        assert_eq!(search_cross_prov["candidates"].as_array().unwrap().len(), 0);
+
+        // Item 5b checks: project_id conflicting with project embedded in conversation_id URL fails closed.
+        let search_proj_conflict = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_id": url_1,
+                "project_id": proj_b,
+            }),
+        );
+        assert_eq!(search_proj_conflict["ok"], false, "{search_proj_conflict}");
+        assert_eq!(
+            search_proj_conflict["code"],
+            "continuity_search_params_invalid"
+        );
+
+        // Item 6 checks: explicit source_session_ref contradicting source_url must reject (not reselect).
+        let temp_exec =
+            std::env::temp_dir().join(format!("herdr-acc8b-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_exec);
+        std::fs::create_dir_all(&temp_exec).unwrap();
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(temp_exec.clone()).unwrap();
+        let prompt = PromptRegistry::with_store_only(store.clone());
+        let skill = SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            temp_exec.join("config.json"),
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let auth_a = BrowserCallerAuthorization {
+            principal_ref: "principal-acc8b-a".to_owned(),
+            connector_id: "conn-acc8b-a".to_owned(),
+            grant_generation: 1,
+        };
+        let sess_ident_a = BrowserCallerSessionIdentity {
+            provider: "chatgpt".to_owned(),
+            opaque_session_id: "opaque-acc8b-a".to_owned(),
+        };
+        let grant_a = BrowserCallerGrant {
+            device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            endpoint_ref: ep_ref,
+            provider: "chatgpt".to_owned(),
+            account_ref: String::new(),
+        };
+        let ctx_a = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &store,
+            caller_webchat_control_grants: std::slice::from_ref(&grant_a),
+            caller_webchat_authorization: Some(&auth_a),
+            caller_browser_session: Some(&sess_ident_a),
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let resp = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {
+                        "method": "herdr_mcp.browser_session.create",
+                        "params": json!({
+                            "source_url": url_2,
+                            "source_session_ref": sess_1,
+                            "message": "contradictory source session",
+                            "idempotency_key": "acc8b-contradict-1",
+                        }).to_string(),
+                    }
+                }
+            }),
+            &ctx_a,
+        )
+        .unwrap();
+        let create_contradict: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(create_contradict["ok"], false, "{create_contradict}");
+        assert_eq!(create_contradict["code"], "browser_source_scope_mismatch");
+
+        let handoff_contradict = browser_handoff_prepare_with_caller(
+            &store,
+            &json!({
+                "continuity_id": "hc:split-2",
+                "source_url": url_2,
+                "source_session_ref": sess_1,
+            }),
+            Some(&auth_a),
+            Some(&sess_ident_a),
+        );
+        assert_eq!(handoff_contradict["ok"], true, "{handoff_contradict}");
+        assert_eq!(handoff_contradict["source_route"], Value::Null);
+        assert_eq!(
+            handoff_contradict["source_route_error"],
+            "browser_source_scope_mismatch"
+        );
+
+        let _ = std::fs::remove_dir_all(temp_exec);
+    }
+
+    #[test]
+    fn continuity_search_matches_empty_project_raw_urls_and_marks_alias_split_ambiguous() {
+        use crate::state_store::ContinuityTurnInput;
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let proj = "g-p-cccccccccccccccccccccccccccccccc";
+        let legacy_raw_url = format!("https://chatgpt.com/g/{proj}-legacy/c/legacy-empty-proj?s=1");
+        let split_uuid = "abab1212-3434-4567-8901-cdcdcdcdcdcd";
+        let split_raw_url = format!("https://chatgpt.com/g/{proj}-split/c/{split_uuid}?ref=legacy");
+
+        {
+            let mut guard = store.lock().unwrap();
+            // Chain stored ONLY under raw vanity URL with empty/NULL project_id.
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:legacy-empty-proj",
+                    conversation_id: &legacy_raw_url,
+                    workspace_id: Some("w-empty-proj"),
+                    project_id: None,
+                    title: Some("Legacy Empty Project Chain"),
+                    message_id: "msg-empty-1",
+                    role: "user",
+                    text: "legacy vanity url without project_id",
+                    fingerprint: None,
+                    observed_at: 100,
+                })
+                .unwrap();
+
+            // Multi-alias split: bare UUID -> chain 1, raw URL alias -> different chain 2.
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:split-bare",
+                    conversation_id: split_uuid,
+                    workspace_id: Some("w-split-1"),
+                    project_id: Some(proj),
+                    title: Some("Bare Hit"),
+                    message_id: "msg-split-bare-1",
+                    role: "user",
+                    text: "unique bare keyword only",
+                    fingerprint: None,
+                    observed_at: 200,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:split-alias",
+                    conversation_id: &split_raw_url,
+                    workspace_id: Some("w-split-2"),
+                    project_id: None,
+                    title: Some("Alias Hit"),
+                    message_id: "msg-split-alias-1",
+                    role: "user",
+                    text: "different alias text",
+                    fingerprint: None,
+                    observed_at: 210,
+                })
+                .unwrap();
+        }
+
+        // Empty-project legacy chain without structured provider evidence must remain
+        // listed as a candidate for confirmation rather than auto-resume safe.
+        let search_empty_proj = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({"conversation_url": legacy_raw_url}),
+        );
+        assert_eq!(search_empty_proj["ok"], true, "{search_empty_proj}");
+        assert_eq!(search_empty_proj["resolution"], "confirmation_required");
+        assert_eq!(search_empty_proj["auto_resume_safe"], false);
+        assert_eq!(
+            search_empty_proj["candidates"][0]["continuity_id"],
+            "hc:legacy-empty-proj"
+        );
+
+        // Multi-alias split where bare UUID hits hc:split-bare and raw alias hits hc:split-alias
+        // must report confirmation_required and auto_resume_safe=false even when query narrows records to 1.
+        let search_split = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_id": split_raw_url,
+                "query": "unique bare keyword"
+            }),
+        );
+        assert_eq!(search_split["ok"], true, "{search_split}");
+        assert_eq!(search_split["resolution"], "confirmation_required");
+        assert_eq!(search_split["auto_resume_safe"], false);
+    }
+
+    #[test]
+    fn unscoped_project_fallback_and_uniqueness_recheck_filter_cross_provider_chains() {
+        use crate::state_store::{ContinuityAccountScope, ContinuityTurnInput};
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let shared_proj = "g-p-dddddddddddddddddddddddddddddddd";
+        let unseen_cgpt_url = format!("https://chatgpt.com/g/{shared_proj}/c/unseen-cgpt-conv");
+
+        {
+            let mut guard = store.lock().unwrap();
+            // Store an account-scoped Grok chain sharing the project_id string (sole chain in project).
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:grok-only-in-project",
+                        conversation_id: "grok-conv-1",
+                        workspace_id: Some("w-grok"),
+                        project_id: Some(shared_proj),
+                        title: Some("Grok Project Chain"),
+                        message_id: "msg-grok-p1",
+                        role: "user",
+                        text: "grok project work",
+                        fingerprint: None,
+                        observed_at: 100,
+                    },
+                    Some(ContinuityAccountScope {
+                        provider: "grok",
+                        account_ref: "bra_grok_1",
+                        space_ref: None,
+                        session_ref: Some("brs_grok_1"),
+                    }),
+                )
+                .unwrap();
+        }
+
+        // Unscoped continuity.search for an unseen ChatGPT URL in shared_proj must NOT fall back
+        // to the cross-provider Grok chain or mark it auto_resume_safe=true.
+        let search_unseen = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({"conversation_url": unseen_cgpt_url}),
+        );
+        assert_eq!(search_unseen["ok"], true, "{search_unseen}");
+        assert_eq!(search_unseen["resolution"], "none");
+        assert_eq!(search_unseen["auto_resume_safe"], false);
+        assert_eq!(search_unseen["candidates"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn continuity_search_enforces_auto_resume_safety_empty_project_url_only_and_pre_limit_provider_filter()
+     {
+        use crate::state_store::{ContinuityAccountScope, ContinuityTurnInput};
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let proj_a = "g-p-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let proj_b = "g-p-ffffffffffffffffffffffffffffffff";
+        let proj_c = "g-p-12121212121212121212121212121212";
+        let proj_d = "g-p-34343434343434343434343434343434";
+        let conv_split = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let split_raw_url = format!("https://chatgpt.com/g/{proj_a}-slug/c/{conv_split}?x=1");
+        let legacy_raw_url =
+            format!("https://chatgpt.com/g/{proj_b}-vanity/c/dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+        let bare_only_raw_url =
+            format!("https://chatgpt.com/g/{proj_a}-vanity/c/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+
+        {
+            let mut guard = store.lock().unwrap();
+
+            // Case A1a: bare ID + raw URL hit empty-project legacy chains; keyword hits 3rd project chain.
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:a1a-bare",
+                    conversation_id: conv_split,
+                    workspace_id: Some("w-a1a-1"),
+                    project_id: None,
+                    title: Some("Bare split legacy"),
+                    message_id: "m-a1a-1",
+                    role: "user",
+                    text: "alpha text",
+                    fingerprint: None,
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:a1a-raw",
+                    conversation_id: &split_raw_url,
+                    workspace_id: Some("w-a1a-2"),
+                    project_id: None,
+                    title: Some("Raw split legacy"),
+                    message_id: "m-a1a-2",
+                    role: "user",
+                    text: "beta text",
+                    fingerprint: None,
+                    observed_at: 110,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:a1a-fallback",
+                        conversation_id: "other-in-proj-a",
+                        workspace_id: Some("w-a1a-3"),
+                        project_id: Some(proj_a),
+                        title: Some("Fallback target"),
+                        message_id: "m-a1a-3",
+                        role: "user",
+                        text: "unique keyword fallback",
+                        fingerprint: None,
+                        observed_at: 120,
+                    },
+                    Some(ContinuityAccountScope {
+                        provider: "chatgpt",
+                        account_ref: "bra_a1a",
+                        space_ref: Some(proj_a),
+                        session_ref: Some("brs_a1a"),
+                    }),
+                )
+                .unwrap();
+
+            // Case A1b: proj_b has an explicit ChatGPT chain AND a legacy chain storing a ChatGPT raw URL.
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:a1b-cgpt",
+                        conversation_id: "cgpt-proj-b-1",
+                        workspace_id: Some("w-a1b-1"),
+                        project_id: Some(proj_b),
+                        title: Some("Explicit ChatGPT"),
+                        message_id: "m-a1b-1",
+                        role: "user",
+                        text: "chatgpt work",
+                        fingerprint: None,
+                        observed_at: 200,
+                    },
+                    Some(ContinuityAccountScope {
+                        provider: "chatgpt",
+                        account_ref: "bra_a1b",
+                        space_ref: Some(proj_b),
+                        session_ref: Some("brs_a1b"),
+                    }),
+                )
+                .unwrap();
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:a1b-legacy-raw",
+                    conversation_id: &legacy_raw_url,
+                    workspace_id: Some("w-a1b-2"),
+                    project_id: Some(proj_b),
+                    title: Some("Legacy raw URL"),
+                    message_id: "m-a1b-2",
+                    role: "user",
+                    text: "legacy work",
+                    fingerprint: None,
+                    observed_at: 210,
+                })
+                .unwrap();
+
+            // Case A2: empty-project legacy chain bound to bare "bare-x" and proj_a raw URL.
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:a2-bare-legacy",
+                    conversation_id: "bare-x",
+                    workspace_id: Some("w-a2"),
+                    project_id: None,
+                    title: Some("Bare-x legacy"),
+                    message_id: "m-a2-1",
+                    role: "user",
+                    text: "bare x work",
+                    fingerprint: None,
+                    observed_at: 300,
+                })
+                .unwrap();
+            guard
+                .append_continuity_turn(ContinuityTurnInput {
+                    continuity_id: "hc:a2-bare-legacy",
+                    conversation_id: &bare_only_raw_url,
+                    workspace_id: Some("w-a2"),
+                    project_id: None,
+                    title: None,
+                    message_id: "m-a2-2",
+                    role: "user",
+                    text: "bare x raw alias",
+                    fingerprint: None,
+                    observed_at: 305,
+                })
+                .unwrap();
+
+            // Case A3: proj_d has 12 newer Grok chains and 2 older ChatGPT chains.
+            for idx in 0..2 {
+                let cid = format!("hc:a3-cgpt-{idx}");
+                let conv = format!("a3-cgpt-conv-{idx}");
+                let mid = format!("m-a3-cgpt-{idx}");
+                let sess = format!("brs_a3_cgpt_{idx}");
+                guard
+                    .append_continuity_turn_scoped(
+                        ContinuityTurnInput {
+                            continuity_id: &cid,
+                            conversation_id: &conv,
+                            workspace_id: Some("w-a3"),
+                            project_id: Some(proj_d),
+                            title: Some("ChatGPT Older"),
+                            message_id: &mid,
+                            role: "user",
+                            text: "chatgpt candidate",
+                            fingerprint: None,
+                            observed_at: 400 + idx,
+                        },
+                        Some(ContinuityAccountScope {
+                            provider: "chatgpt",
+                            account_ref: "bra_a3_cgpt",
+                            space_ref: Some(proj_d),
+                            session_ref: Some(&sess),
+                        }),
+                    )
+                    .unwrap();
+            }
+            for idx in 0..12 {
+                let cid = format!("hc:a3-grok-{idx}");
+                let conv = format!("a3-grok-conv-{idx}");
+                let mid = format!("m-a3-grok-{idx}");
+                let sess = format!("brs_a3_grok_{idx}");
+                guard
+                    .append_continuity_turn_scoped(
+                        ContinuityTurnInput {
+                            continuity_id: &cid,
+                            conversation_id: &conv,
+                            workspace_id: Some("w-a3"),
+                            project_id: Some(proj_d),
+                            title: Some("Grok Newer"),
+                            message_id: &mid,
+                            role: "user",
+                            text: "grok decoy",
+                            fingerprint: None,
+                            observed_at: 500 + idx,
+                        },
+                        Some(ContinuityAccountScope {
+                            provider: "grok",
+                            account_ref: "bra_a3_grok",
+                            space_ref: None,
+                            session_ref: Some(&sess),
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+
+        // A1a: fallback hit with keyword after split aliases must NOT be auto_resume_safe=true.
+        let res_a1a = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_url": split_raw_url,
+                "query": "unique keyword fallback",
+            }),
+        );
+        assert_eq!(res_a1a["ok"], true, "{res_a1a}");
+        assert_eq!(res_a1a["resolution"], "confirmation_required");
+        assert_eq!(res_a1a["auto_resume_safe"], false);
+        assert_eq!(res_a1a["candidates"][0]["continuity_id"], "hc:a1a-fallback");
+
+        // A1b: cross-provider Claude URL fallback excludes explicit ChatGPT chain and keeps legacy
+        // non-provider chain as confirmation_required / auto_resume_safe=false.
+        let claude_unseen = "https://claude.ai/chat/ffffffff-ffff-4fff-8fff-ffffffffffff";
+        let res_a1b = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_url": claude_unseen,
+                "project_id": proj_b,
+            }),
+        );
+        assert_eq!(res_a1b["ok"], true, "{res_a1b}");
+        assert_ne!(res_a1b["resolution"], "unique_exact");
+        assert_eq!(res_a1b["auto_resume_safe"], false);
+        let a1b_ids: Vec<&str> = res_a1b["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["continuity_id"].as_str())
+            .collect();
+        assert!(!a1b_ids.contains(&"hc:a1b-cgpt"));
+        assert_eq!(a1b_ids, vec!["hc:a1b-legacy-raw"]);
+
+        // A2: bare ID + explicit project_id does NOT relax to empty-project legacy chains.
+        let res_a2 = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_id": "bare-x",
+                "project_id": proj_c,
+            }),
+        );
+        assert_eq!(res_a2["ok"], true, "{res_a2}");
+        assert_eq!(res_a2["resolution"], "none");
+        assert_eq!(res_a2["auto_resume_safe"], false);
+        assert_eq!(res_a2["candidates"].as_array().unwrap().len(), 0);
+
+        // A3: provider filtering before limit surfaces both older ChatGPT chains behind 12 Grok chains.
+        let cgpt_unseen_proj_d =
+            format!("https://chatgpt.com/g/{proj_d}/c/11111111-2222-4333-8444-555555555555");
+        let res_a3 = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_url": cgpt_unseen_proj_d,
+                "limit": 5,
+            }),
+        );
+        assert_eq!(res_a3["ok"], true, "{res_a3}");
+        assert_eq!(res_a3["resolution"], "confirmation_required");
+        assert_eq!(res_a3["auto_resume_safe"], false);
+        let a3_ids: Vec<&str> = res_a3["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["continuity_id"].as_str())
+            .collect();
+        assert_eq!(a3_ids, vec!["hc:a3-cgpt-1", "hc:a3-cgpt-0"]);
+    }
+
+    #[test]
+    fn continuity_search_recheck_detects_bare_empty_project_alias_conflict_with_project_url_chain()
+    {
+        use crate::state_store::{
+            BrowserEndpointRegistrationInput, BrowserProviderObservationInput,
+            BrowserResourceObservationInput, ContinuityAccountScope, ContinuityTurnInput,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let store = Arc::new(Mutex::new(StateStore::open(":memory:").unwrap()));
+        let proj = "g-p-56565656565656565656565656565656";
+        let conv_id = "12121212-3434-4565-8787-989898989898";
+        let raw_proj_url = format!("https://chatgpt.com/g/{proj}-vanity/c/{conv_id}");
+
+        let sess_ref = {
+            let mut guard = store.lock().unwrap();
+            let endpoint = guard
+                .register_browser_endpoint(BrowserEndpointRegistrationInput {
+                    device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    profile_seed: "acc8e-alias-conflict-seed",
+                    browser_family: "ego",
+                    extension_version: "0.1.264",
+                    observed_at: 100,
+                })
+                .unwrap();
+            guard
+                .observe_browser_provider(BrowserProviderObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    adapter_protocol_version: 1,
+                    observation_generation: 1,
+                    capabilities_json:
+                        r#"{"operations":["session.inspect","session.create","composer.submit"]}"#,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let account = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "account",
+                    parent_ref: None,
+                    native_identity: "acct-conflict",
+                    display_label: Some("acct@conflict"),
+                    observation_generation: 1,
+                    observed_at: 100,
+                })
+                .unwrap();
+            let account_ref = account.resource_ref;
+            let scope = ContinuityAccountScope {
+                provider: "chatgpt",
+                account_ref: &account_ref,
+                space_ref: None,
+                session_ref: Some("brs_conflict_placeholder"),
+            };
+
+            // Chain A: same account + provider, bare id only, project_id: None.
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:conflict-bare-empty",
+                        conversation_id: conv_id,
+                        workspace_id: Some("w-conflict"),
+                        project_id: None,
+                        title: Some("Bare Empty Project"),
+                        message_id: "m-conflict-a",
+                        role: "user",
+                        text: "chain A bare empty project",
+                        fingerprint: None,
+                        observed_at: 200,
+                    },
+                    Some(scope),
+                )
+                .unwrap();
+
+            // Chain B: same account + provider, raw project URL with project_id: Some(proj).
+            let session = guard
+                .observe_browser_resource(BrowserResourceObservationInput {
+                    endpoint_ref: &endpoint.endpoint_ref,
+                    provider: "chatgpt",
+                    kind: "session",
+                    parent_ref: Some(&account_ref),
+                    native_identity: conv_id,
+                    display_label: None,
+                    observation_generation: 1,
+                    observed_at: 210,
+                })
+                .unwrap();
+            guard
+                .upsert_browser_resource_locator(&session.resource_ref, &raw_proj_url, 1, 210)
+                .unwrap();
+            let scope_b = ContinuityAccountScope {
+                provider: "chatgpt",
+                account_ref: &account_ref,
+                space_ref: Some(proj),
+                session_ref: Some(&session.resource_ref),
+            };
+            guard
+                .append_continuity_turn_scoped(
+                    ContinuityTurnInput {
+                        continuity_id: "hc:conflict-raw-proj",
+                        conversation_id: &raw_proj_url,
+                        workspace_id: Some("w-conflict"),
+                        project_id: Some(proj),
+                        title: Some("Raw Project URL"),
+                        message_id: "m-conflict-b",
+                        role: "user",
+                        text: "chain B raw project url",
+                        fingerprint: None,
+                        observed_at: 220,
+                    },
+                    Some(scope_b),
+                )
+                .unwrap();
+            session.resource_ref
+        };
+
+        // Unscoped continuity.search on raw_proj_url must detect bare-id Chain A during recheck
+        // and refuse unique_exact (consistent with continuity.resume -> continuity_ambiguous).
+        let unscoped = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({"conversation_url": raw_proj_url}),
+        );
+        assert_eq!(unscoped["ok"], true, "{unscoped}");
+        assert_eq!(unscoped["resolution"], "confirmation_required");
+        assert_eq!(unscoped["auto_resume_safe"], false);
+        assert_eq!(
+            unscoped["candidates"][0]["continuity_id"],
+            "hc:conflict-raw-proj"
+        );
+
+        let scoped = continuity_call(
+            &store,
+            "continuity.search",
+            &json!({
+                "conversation_url": raw_proj_url,
+                "session_ref": sess_ref,
+            }),
+        );
+        assert_eq!(scoped["ok"], true, "{scoped}");
+        assert_eq!(scoped["resolution"], "confirmation_required");
+        assert_eq!(scoped["auto_resume_safe"], false);
+        assert_eq!(
+            scoped["candidates"][0]["continuity_id"],
+            "hc:conflict-raw-proj"
+        );
+
+        let resumed = continuity_call(
+            &store,
+            "continuity.resume",
+            &json!({
+                "conversation_url": raw_proj_url,
+                "session_ref": sess_ref,
+            }),
+        );
+        assert_eq!(resumed["ok"], false, "{resumed}");
+        assert_eq!(resumed["code"], "continuity_ambiguous");
     }
 
     #[test]
