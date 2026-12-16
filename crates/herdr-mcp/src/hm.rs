@@ -3949,10 +3949,83 @@ fn promote_search_capability_refusal(raw: Value) -> Value {
     })
 }
 
+/// Collects `hello.methods` from a `herdr_methods` payload and determines
+/// whether the evidence is unfiltered and complete for `core_endpoint_capabilities_json`.
+fn collect_core_schema_hello_methods(raw: &mut Value, query_str: &str) -> (BTreeSet<String>, bool) {
+    let mut complete_evidence = query_str.is_empty()
+        && raw.get("truncated").and_then(Value::as_bool) != Some(true)
+        && raw.get("incomplete").and_then(Value::as_bool) != Some(true)
+        && raw
+            .get("query")
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
+    let expected_count = raw.get("count").map(Value::as_u64);
+    let mut hello_methods = BTreeSet::new();
+
+    if let Some(methods) = raw.get_mut("methods").and_then(Value::as_array_mut) {
+        if let Some(count_opt) = expected_count
+            && count_opt != Some(methods.len() as u64)
+        {
+            complete_evidence = false;
+        }
+        for entry in methods.iter_mut() {
+            if !entry.is_object() {
+                complete_evidence = false;
+                continue;
+            }
+            let source = entry
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let method_name = entry
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let is_core_route = entry.get("route").and_then(Value::as_str) == Some("herdr_core");
+            if source == "herdr_core_hello" {
+                if method_name.trim().is_empty() {
+                    complete_evidence = false;
+                } else {
+                    hello_methods.insert(method_name);
+                }
+                if entry.get("forwardable").and_then(Value::as_bool) == Some(false)
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert(
+                        "refusal_reason".to_owned(),
+                        json!("not on herdr_call read-only forwarding allowlist"),
+                    );
+                }
+            } else {
+                if is_core_route {
+                    complete_evidence = false;
+                }
+                if let Some((capability, reason)) =
+                    runtime_adapter::herdr_core_local_method_refusal(&method_name)
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert("status".to_owned(), json!("unsupported"));
+                    obj.insert("required_capability".to_owned(), json!(capability));
+                    obj.insert("refusal_reason".to_owned(), json!(reason));
+                }
+            }
+        }
+    } else {
+        complete_evidence = false;
+    }
+
+    if hello_methods.is_empty() {
+        complete_evidence = false;
+    }
+
+    (hello_methods, complete_evidence)
+}
+
 /// `hm schema [query]`
 ///
 /// Reuses `runtime_adapter::herdr_core_methods`, `RuntimeCapabilities::from_herdr_core_methods`,
-/// `runtime_adapter::herdr_core_local_method_refusal`, and `core_terminal::capabilities_json`
+/// `runtime_adapter::herdr_core_local_method_refusal`, and `terminal_router::core_endpoint_capabilities_json`
 /// to return an admitted backend projection (never blindly mirroring `hello.methods`).
 fn handle_schema(
     rest: &[String],
@@ -4054,39 +4127,8 @@ fn handle_schema(
 
     // Reconstruct the negotiated Core hello method set (when unfiltered) or
     // compute admitted local refusal reasons and terminal capability projection.
-    let mut hello_methods = BTreeSet::new();
-    if let Some(methods) = raw.get_mut("methods").and_then(Value::as_array_mut) {
-        for entry in methods.iter_mut() {
-            let source = entry
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let method_name = entry
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if source == "herdr_core_hello" {
-                hello_methods.insert(method_name.clone());
-                if entry.get("forwardable").and_then(Value::as_bool) == Some(false)
-                    && let Some(obj) = entry.as_object_mut()
-                {
-                    obj.insert(
-                        "refusal_reason".to_owned(),
-                        json!("not on herdr_call read-only forwarding allowlist"),
-                    );
-                }
-            } else if let Some((capability, reason)) =
-                runtime_adapter::herdr_core_local_method_refusal(&method_name)
-                && let Some(obj) = entry.as_object_mut()
-            {
-                obj.insert("status".to_owned(), json!("unsupported"));
-                obj.insert("required_capability".to_owned(), json!(capability));
-                obj.insert("refusal_reason".to_owned(), json!(reason));
-            }
-        }
-    }
+    let (hello_methods, has_complete_hello_methods) =
+        collect_core_schema_hello_methods(&mut raw, query_str);
 
     let endpoint_identity = raw
         .get("herdr_core")
@@ -4113,7 +4155,10 @@ fn handle_schema(
         obj.insert("query".to_owned(), json!(query_str));
         obj.insert(
             "terminal_capabilities".to_owned(),
-            core_terminal::capabilities_json(),
+            terminal_router::core_endpoint_capabilities_json(
+                !mutation::readonly_mode(),
+                has_complete_hello_methods.then_some(&hello_methods),
+            ),
         );
         if let Some(caps) = capabilities {
             obj.insert("runtime_capabilities".to_owned(), caps);
@@ -9464,39 +9509,11 @@ fn handle_remote_schema(
     }
 
     let is_core_schema = raw.get("herdr_core").is_some_and(Value::is_object);
-    let mut hello_methods = BTreeSet::new();
-    if is_core_schema && let Some(methods) = raw.get_mut("methods").and_then(Value::as_array_mut) {
-        for entry in methods.iter_mut() {
-            let source = entry
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let method_name = entry
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if source == "herdr_core_hello" {
-                hello_methods.insert(method_name.clone());
-                if entry.get("forwardable").and_then(Value::as_bool) == Some(false)
-                    && let Some(obj) = entry.as_object_mut()
-                {
-                    obj.insert(
-                        "refusal_reason".to_owned(),
-                        json!("not on herdr_call read-only forwarding allowlist"),
-                    );
-                }
-            } else if let Some((capability, reason)) =
-                runtime_adapter::herdr_core_local_method_refusal(&method_name)
-                && let Some(obj) = entry.as_object_mut()
-            {
-                obj.insert("status".to_owned(), json!("unsupported"));
-                obj.insert("required_capability".to_owned(), json!(capability));
-                obj.insert("refusal_reason".to_owned(), json!(reason));
-            }
-        }
-    }
+    let (hello_methods, has_complete_hello_methods) = if is_core_schema {
+        collect_core_schema_hello_methods(&mut raw, query_str)
+    } else {
+        (BTreeSet::new(), false)
+    };
 
     let endpoint_identity = raw
         .get("herdr_core")
@@ -9521,7 +9538,10 @@ fn handle_remote_schema(
             obj.insert("endpoint_generation".to_owned(), endpoint_generation);
             obj.insert(
                 "terminal_capabilities".to_owned(),
-                core_terminal::capabilities_json(),
+                terminal_router::core_endpoint_capabilities_json(
+                    false,
+                    has_complete_hello_methods.then_some(&hello_methods),
+                ),
             );
             if let Some(caps) = capabilities {
                 obj.insert("runtime_capabilities".to_owned(), caps);
@@ -9937,6 +9957,7 @@ pub(crate) mod tests {
             pub layout_doc: Value,
             pub next_seq: u64,
             pub drop_on_method: Option<String>,
+            pub timeout_on_method: Option<String>,
             pub read_replies: std::collections::VecDeque<String>,
             pub recorded_sends: Vec<Value>,
             pub recorded_keys: Vec<Value>,
@@ -10060,22 +10081,37 @@ pub(crate) mod tests {
                             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
                             let snapshot = state_bg.lock().unwrap().clone();
+                            let timeout_match =
+                                write_bg.lock().unwrap().timeout_on_method.as_deref()
+                                    == Some(method);
                             let reply = if method == "hello" {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "generation": crate::runtime_adapter::HERDR_CORE_PROTOCOL_GENERATION,
-                                        "version": "0.1.25",
-                                        "framed": false,
-                                        "core": {
-                                            "id": snapshot.core_id,
-                                            "name": "fake-core",
-                                        },
-                                        "methods": snapshot.methods,
-                                        "features": ["osc7501"],
-                                    }
-                                })
+                                if timeout_match {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": "simulated timeout on hello",
+                                            "data": { "kind": "timeout" },
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "generation": crate::runtime_adapter::HERDR_CORE_PROTOCOL_GENERATION,
+                                            "version": "0.1.25",
+                                            "framed": false,
+                                            "core": {
+                                                "id": snapshot.core_id,
+                                                "name": "fake-core",
+                                            },
+                                            "methods": snapshot.methods,
+                                            "features": ["osc7501"],
+                                        }
+                                    })
+                                }
                             } else {
                                 business_bg.fetch_add(1, Ordering::SeqCst);
                                 match method {
@@ -10098,6 +10134,15 @@ pub(crate) mod tests {
                                     break;
                                 }
                                 match method {
+                                    _ if timeout_match => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": format!("simulated timeout on {method}"),
+                                            "data": { "kind": "timeout" },
+                                        }
+                                    }),
                                     "templates.list"
                                         if write_bg.lock().unwrap().templates_hold_partial =>
                                     {
@@ -10729,6 +10774,13 @@ pub(crate) mod tests {
         assert!(search_ep_text.stdout.contains("needle-hit here"));
 
         // 6. `hm schema` (JSON + text): admitted projection with blocked local methods + refusal reasons.
+        let rpcs_before_schema = server.business_rpc_count();
+        const DIRECT_READS: &[&str] = &["list", "get", "read"];
+        const DIRECT_WRITES: &[&str] = &["run", "send", "keys", "kill", "rm", "put"];
+        const NON_DIRECT_READS: &[&str] = &["search", "wait", "events"];
+        const ALL_WRITES: &[&str] = &["run", "send", "keys", "kill", "rm", "put", "label", "exec"];
+        const LEGACY_UNSUPPORTED: &[&str] = &["send_keys", "send_text", "dispatch_agent"];
+
         let schema_json = execute_with_context(&args(&["schema"]), false, &ctx);
         assert_eq!(schema_json.exit_code, exit_code::OK);
         assert_eq!(schema_json.payload["runtime"], json!("herdr-core"));
@@ -10751,11 +10803,96 @@ pub(crate) mod tests {
                 && m["blocked_on_backend"] == json!(true)
                 && m["refusal_reason"].as_str().is_some()
         }));
+        assert_schema_caps(
+            "local.unfiltered",
+            &schema_json.payload["data"]["terminal_capabilities"],
+            &[
+                (DIRECT_READS, "supported"),
+                (DIRECT_WRITES, "unsupported"),
+                (NON_DIRECT_READS, "supported"),
+                (&["label", "exec"], "supported"),
+                (LEGACY_UNSUPPORTED, "unsupported"),
+            ],
+        );
+        assert_eq!(
+            schema_json.payload["data"]["runtime_capabilities"]["terminal_list"],
+            json!(true)
+        );
+        assert_eq!(
+            schema_json.payload["data"]["runtime_capabilities"]["terminal_send"],
+            json!(false)
+        );
         assert!(!schema_json.stdout.contains(&sock_str));
 
         let schema_text = execute_with_context(&args(&["schema", "terminal"]), true, &ctx);
         assert_eq!(schema_text.exit_code, exit_code::OK);
         assert!(schema_text.stdout.contains("terminal.list"));
+        assert_schema_caps(
+            "local.filtered",
+            &schema_text.payload["data"]["terminal_capabilities"],
+            &[
+                (DIRECT_READS, "unknown"),
+                (DIRECT_WRITES, "unknown"),
+                (NON_DIRECT_READS, "supported"),
+                (&["label", "exec"], "supported"),
+                (LEGACY_UNSUPPORTED, "unsupported"),
+            ],
+        );
+        assert!(
+            schema_text.payload["data"]
+                .get("runtime_capabilities")
+                .is_none()
+        );
+
+        // Local readonly honors HERDR_MCP_READONLY=1 across advertised & omitted writes;
+        // filtered queries keep unverified direct reads as "unknown".
+        {
+            let _ro = crate::test_env::readonly(true);
+            server.state.lock().unwrap().methods = [
+                "server.status",
+                "terminal.list",
+                "terminal.get",
+                "terminal.run",
+                "terminal.send",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            for (lbl, argv, list_get_state, read_state) in [
+                (
+                    "local.ro.unfiltered",
+                    &["schema"][..],
+                    "supported",
+                    "unsupported",
+                ),
+                (
+                    "local.ro.filtered",
+                    &["schema", "terminal"][..],
+                    "unknown",
+                    "unknown",
+                ),
+            ] {
+                let resp = execute_with_context(&args(argv), false, &ctx);
+                assert_eq!(resp.exit_code, exit_code::OK, "{lbl}");
+                assert_schema_caps(
+                    lbl,
+                    &resp.payload["data"]["terminal_capabilities"],
+                    &[
+                        (&["list", "get"], list_get_state),
+                        (&["read"], read_state),
+                        (ALL_WRITES, "unavailable"),
+                        (NON_DIRECT_READS, "supported"),
+                        (LEGACY_UNSUPPORTED, "unsupported"),
+                    ],
+                );
+            }
+        }
+        server.state.lock().unwrap().methods = full_readonly_methods();
+        assert_eq!(
+            server.business_rpc_count(),
+            rpcs_before_schema,
+            "hm schema must not issue extra Core business RPCs"
+        );
 
         // 7. `hm status` (JSON + text): reachable Core, unknown Link never claimed ready, no socket path.
         let status_json = execute_with_context(&args(&["status"]), false, &ctx);
@@ -12899,6 +13036,19 @@ for cmd in cmds:
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
+    fn assert_schema_caps(label: &str, caps: &Value, expected: &[(&[&str], &str)]) {
+        for (verbs, want) in expected {
+            for verb in *verbs {
+                assert_eq!(
+                    caps[*verb],
+                    json!(*want),
+                    "{label}: capability {verb} mismatch in {caps}"
+                );
+            }
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn fake_remote_tool_mcp_response(body: &str, remote_dev: &str) -> (u16, Value) {
         let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
         let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -13096,6 +13246,8 @@ for cmd in cmds:
             fake_remote_tool_mcp_response(body, REMOTE_DEV)
         });
         let peer_addr = fake_peer.addr.clone();
+        let methods_override: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let methods_override_bg = Arc::clone(&methods_override);
         let fake_edge =
             FakeHttpRouteServer::start(move |method, path, body| match (method, path) {
                 ("GET", "/devices") => (
@@ -13141,7 +13293,24 @@ for cmd in cmds:
                         }
                     }),
                 ),
-                ("POST", "/mcp") => fake_remote_tool_mcp_response(body, REMOTE_DEV),
+                ("POST", "/mcp") => {
+                    let req: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                    if req.pointer("/params/name").and_then(Value::as_str) == Some("herdr_methods")
+                        && let Some(custom) = methods_override_bg.lock().unwrap().clone()
+                    {
+                        let text = serde_json::to_string(&custom).unwrap();
+                        (
+                            200,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req.get("id").cloned().unwrap_or(Value::Null),
+                                "result": {"content": [{"type": "text", "text": text}]}
+                            }),
+                        )
+                    } else {
+                        fake_remote_tool_mcp_response(body, REMOTE_DEV)
+                    }
+                }
                 _ => (404, json!({"ok": false, "code": "not_found"})),
             });
 
@@ -13267,6 +13436,115 @@ for cmd in cmds:
         assert!(read_text.stdout.contains("peer-laptop"));
         assert!(read_text.stdout.contains("route=tailnet_direct"));
         assert!(read_text.stdout.contains("remote-output-line-1"));
+
+        // Remote schema capability projection stays read-only regardless of open local config,
+        // and treats filtered or incomplete payloads as "unknown" for direct read verbs.
+        let edge_mcp_before_schema = fake_edge.mcp_call_count();
+        let core_meta = json!({
+            "core_id": "core-remote-1",
+            "target_ref": "unix:900:1:2:core-remote-1"
+        });
+        let hello_entry = |m: &str| json!({"method": m, "source": "herdr_core_hello", "route": "herdr_core", "forwardable": true});
+        let remote_writes: &[&str] = &["run", "send", "keys", "kill", "rm", "put", "label", "exec"];
+        let remote_nondir: &[&str] = &["search", "wait", "events"];
+        let remote_legacy: &[&str] = &["send_keys", "send_text", "dispatch_agent"];
+
+        let remote_methods: Vec<Value> = [
+            "server.status",
+            "terminal.list",
+            "terminal.get",
+            "terminal.run",
+            "terminal.send",
+        ]
+        .into_iter()
+        .map(hello_entry)
+        .collect();
+        *methods_override.lock().unwrap() = Some(json!({
+            "ok": true,
+            "runtime": "herdr-core",
+            "herdr_core": core_meta,
+            "methods": remote_methods,
+        }));
+        let remote_unfiltered =
+            execute_with_context(&args(&["--on", "peer-laptop", "schema"]), false, &edge_ctx);
+        assert_eq!(remote_unfiltered.exit_code, exit_code::OK);
+        assert_schema_caps(
+            "remote.unfiltered",
+            &remote_unfiltered.payload["data"]["terminal_capabilities"],
+            &[
+                (&["list", "get"], "supported"),
+                (&["read"], "unsupported"),
+                (remote_writes, "unavailable"),
+                (remote_nondir, "supported"),
+                (remote_legacy, "unsupported"),
+            ],
+        );
+        assert_eq!(
+            remote_unfiltered.payload["data"]["runtime_capabilities"]["terminal_get"],
+            json!(true)
+        );
+        assert_eq!(
+            remote_unfiltered.payload["data"]["runtime_capabilities"]["terminal_send"],
+            json!(true)
+        );
+
+        let remote_filtered = execute_with_context(
+            &args(&["--on", "peer-laptop", "schema", "terminal"]),
+            false,
+            &edge_ctx,
+        );
+        assert_eq!(remote_filtered.exit_code, exit_code::OK);
+        assert_schema_caps(
+            "remote.filtered",
+            &remote_filtered.payload["data"]["terminal_capabilities"],
+            &[
+                (&["list", "get", "read"], "unknown"),
+                (remote_writes, "unavailable"),
+                (remote_nondir, "supported"),
+                (remote_legacy, "unsupported"),
+            ],
+        );
+        assert!(
+            remote_filtered.payload["data"]
+                .get("runtime_capabilities")
+                .is_none()
+        );
+
+        for (lbl, incomplete_payload) in [
+            (
+                "remote.missing_methods",
+                json!({"ok": true, "runtime": "herdr-core", "herdr_core": core_meta}),
+            ),
+            (
+                "remote.empty_methods",
+                json!({"ok": true, "runtime": "herdr-core", "herdr_core": core_meta, "methods": []}),
+            ),
+            (
+                "remote.truncated",
+                json!({"ok": true, "runtime": "herdr-core", "truncated": true, "herdr_core": core_meta, "methods": [hello_entry("terminal.list")]}),
+            ),
+        ] {
+            *methods_override.lock().unwrap() = Some(incomplete_payload);
+            let remote_inc =
+                execute_with_context(&args(&["--on", "peer-laptop", "schema"]), false, &edge_ctx);
+            assert_eq!(remote_inc.exit_code, exit_code::OK, "{lbl}");
+            assert_schema_caps(
+                lbl,
+                &remote_inc.payload["data"]["terminal_capabilities"],
+                &[
+                    (&["list", "get", "read"], "unknown"),
+                    (remote_writes, "unavailable"),
+                    (remote_nondir, "supported"),
+                    (remote_legacy, "unsupported"),
+                ],
+            );
+        }
+        *methods_override.lock().unwrap() = None;
+        assert_eq!(
+            fake_edge.mcp_call_count(),
+            edge_mcp_before_schema + 5,
+            "remote hm schema must issue one herdr_methods request per call"
+        );
 
         // Both direct peer AND Edge /mcp were exercised, while local Core saw ZERO RPCs.
         assert!(fake_peer.mcp_call_count() >= 6);
