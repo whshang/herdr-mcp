@@ -185,7 +185,14 @@ function emitPushEvent(event, data) {
 const mcpRequestBodies = [];
 const nativeBatchRequests = [];
 let failNextBrowserEndpointRegistration = true;
-let pendingSourceTurnObserveFailures = [];
+const pendingSourceTurnObserveFailuresByConv = new Map();
+let heldSourceTurnObserveLatch = null; // { canonicalUrl, release }
+function setSourceTurnObserveFailures(canonicalUrl, codes = []) {
+  if (!canonicalUrl) return;
+  const list = Array.isArray(codes) ? codes.filter(Boolean) : [];
+  if (list.length > 0) pendingSourceTurnObserveFailuresByConv.set(canonicalUrl, [...list]);
+  else pendingSourceTurnObserveFailuresByConv.delete(canonicalUrl);
+}
 // Simulates a Runtime that predates endpoint-scoped observe (#734): its registry
 // allow-list rejects the provenance keys instead of resolving the turn.
 let rejectSourceTurnProvenance = false;
@@ -565,27 +572,48 @@ globalThis.chrome = {
           });
           return;
         }
-        if (body.operation === "source_turn.observe" && pendingSourceTurnObserveFailures.length > 0) {
-          const code = pendingSourceTurnObserveFailures.shift();
-          callback({
+        if (body.operation === "source_turn.observe") {
+          const latch = heldSourceTurnObserveLatch;
+          const deliverObserve = (reply) => {
+            if (latch && latch.canonicalUrl === body.canonical_url && !latch.release) {
+              let released = false;
+              latch.release = () => { if (!released) { released = true; callback(reply); } };
+              return;
+            }
+            callback(reply);
+          };
+          const convFailures = pendingSourceTurnObserveFailuresByConv.get(body.canonical_url);
+          if (Array.isArray(convFailures) && convFailures.length > 0) {
+            const code = convFailures.shift();
+            if (convFailures.length === 0) pendingSourceTurnObserveFailuresByConv.delete(body.canonical_url);
+            deliverObserve({
+              ok: true,
+              transport: "ipc",
+              status: 200,
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ok: false, code }),
+            });
+            return;
+          }
+          if (rejectSourceTurnProvenance
+              && (Object.prototype.hasOwnProperty.call(body, "profile_seed")
+                || Object.prototype.hasOwnProperty.call(body, "endpoint_ref"))) {
+            // The pre-#734 runtime allow-list is exactly the legacy four fields.
+            deliverObserve({
+              ok: true,
+              transport: "ipc",
+              status: 400,
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ ok: false, code: "browser_registry_params_invalid" }),
+            });
+            return;
+          }
+          deliverObserve({
             ok: true,
             transport: "ipc",
             status: 200,
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ ok: false, code }),
-          });
-          return;
-        }
-        if (body.operation === "source_turn.observe" && rejectSourceTurnProvenance
-            && (Object.prototype.hasOwnProperty.call(body, "profile_seed")
-              || Object.prototype.hasOwnProperty.call(body, "endpoint_ref"))) {
-          // The pre-#734 runtime allow-list is exactly the legacy four fields.
-          callback({
-            ok: true,
-            transport: "ipc",
-            status: 400,
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ ok: false, code: "browser_registry_params_invalid" }),
+            body: JSON.stringify({ ok: true }),
           });
           return;
         }
@@ -797,12 +825,20 @@ globalThis.chrome = {
             queueMicrotask(() => {
               if (disconnected) return;
               if (err) {
+                disconnected = true;
                 globalThis.chrome.runtime.lastError = { message: err };
                 for (const fn of disconnectListeners) fn();
                 globalThis.chrome.runtime.lastError = null;
                 return;
               }
-              for (const fn of messageListeners) fn(response);
+              const correlated = message?.type !== "stream"
+                && typeof message?.request_id === "string"
+                && message.request_id.length > 0
+                && response && typeof response === "object"
+                && !Object.prototype.hasOwnProperty.call(response, "request_id")
+                ? { ...response, request_id: message.request_id }
+                : response;
+              for (const fn of messageListeners) fn(correlated);
             });
           });
         },
@@ -4604,10 +4640,10 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
   );
   const retryConv = "https://chatgpt.com/c/source-turn-retry-race";
   const startedAt = Date.now() - 10;
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(retryConv, [
     "browser_source_session_not_found",
     "browser_source_session_not_found",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: retryConv,
@@ -4634,7 +4670,7 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
 
   const settledConv = "https://chatgpt.com/c/source-turn-retry-settled";
   const settledAt = Date.now();
-  pendingSourceTurnObserveFailures = ["browser_source_session_not_found"];
+  setSourceTurnObserveFailures(settledConv, ["browser_source_session_not_found"]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: settledConv,
@@ -4652,10 +4688,10 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
   // third attempt: only the registration code may continue the schedule.
   const failClosedConv = "https://chatgpt.com/c/source-turn-retry-fail-closed";
   const failClosedAt = Date.now();
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(failClosedConv, [
     "browser_source_session_not_found",
     "browser_canonical_url_ambiguous",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: failClosedConv,
@@ -4678,7 +4714,7 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
   const realWarn = console.warn;
   console.warn = (...args) => { warnings.push(args.join(" ")); };
   try {
-    pendingSourceTurnObserveFailures = ["browser_canonical_url_ambiguous"];
+    setSourceTurnObserveFailures(warnedConv, ["browser_canonical_url_ambiguous"]);
     await dispatchMessage({
       type: "h2w_turn_started",
       convKey: warnedConv,
@@ -4782,11 +4818,11 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
   const lateConv = `https://chatgpt.com/c/${lateConvId}`;
   const lateTabId = 640;
   const lateStartedAt = Date.now() - 7;
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(lateConv, [
     "browser_source_session_not_found",
     "browser_source_session_not_found",
     "browser_source_session_not_found",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: lateConv,
@@ -4835,10 +4871,10 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
   // final, so registering the same conversation afterwards replays nothing.
   const fencedConv = "https://chatgpt.com/c/source-turn-late-bind-fenced";
   const fencedTabId = 641;
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(fencedConv, [
     "browser_source_session_not_found",
     "browser_canonical_url_ambiguous",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: fencedConv,
@@ -4858,11 +4894,11 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
   // (or hours) later against a conversation the user has since left.
   const expiredConv = "https://chatgpt.com/c/source-turn-late-bind-expired";
   const expiredTabId = 642;
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(expiredConv, [
     "browser_source_session_not_found",
     "browser_source_session_not_found",
     "browser_source_session_not_found",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: expiredConv,
@@ -4889,11 +4925,11 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
   const newestConv = "https://chatgpt.com/c/source-turn-late-bind-newest";
   const newestTabId = 643;
   const newestStartedAt = Date.now();
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(newestConv, [
     "browser_source_session_not_found",
     "browser_source_session_not_found",
     "browser_source_session_not_found",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: newestConv,
@@ -4903,11 +4939,11 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
   ok(await waitForTest(() => observesFor(newestConv).length >= 3, 12000),
     "user's first held turn is replaced by a newer submit at most once",
     JSON.stringify(observesFor(newestConv)));
-  pendingSourceTurnObserveFailures = [
+  setSourceTurnObserveFailures(newestConv, [
     "browser_source_session_not_found",
     "browser_source_session_not_found",
     "browser_source_session_not_found",
-  ];
+  ]);
   await dispatchMessage({
     type: "h2w_turn_started",
     convKey: newestConv,
@@ -4962,11 +4998,11 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
   const realReplayWarn = console.warn;
   console.warn = (...args) => { replayWarnings.push(args.join(" ")); };
   try {
-    pendingSourceTurnObserveFailures = [
+    setSourceTurnObserveFailures(legacyReplayConv, [
       "browser_source_session_not_found",
       "browser_source_session_not_found",
       "browser_source_session_not_found",
-    ];
+    ]);
     await dispatchMessage({
       type: "h2w_turn_started",
       convKey: legacyReplayConv,
@@ -5005,9 +5041,69 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
   } finally {
     console.warn = realReplayWarn;
     rejectSourceTurnProvenance = false;
-    pendingSourceTurnObserveFailures = [];
+    pendingSourceTurnObserveFailuresByConv.clear();
   }
   await sleep(50);
+}
+
+console.log("\n[Control-port request_id correlation and per-conversation observe failure isolation]");
+{
+  const observesFor = (conv) => browserRegistryRequests.filter((r) => r.operation === "source_turn.observe" && r.canonical_url === conv);
+  const delayedConv = "https://chatgpt.com/c/source-turn-delayed-correlation";
+  const concurrentConvId = "source-turn-concurrent-register";
+  const concurrentConv = `https://chatgpt.com/c/${concurrentConvId}`;
+  const concurrentTabId = 649;
+  const scopedTargetConv = "https://chatgpt.com/c/source-turn-scoped-failure-target";
+  const latch = { canonicalUrl: delayedConv, release: null };
+  const warnings = [];
+  const observeWarnings = () => warnings.filter((line) => line.includes("source_turn.observe failed:"));
+  const realWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(" ")); };
+  try {
+    setSourceTurnObserveFailures(scopedTargetConv, ["browser_canonical_url_ambiguous"]);
+    heldSourceTurnObserveLatch = latch;
+    let resolveDelayedStart;
+    const delayedStartP = new Promise((resolve) => { resolveDelayedStart = resolve; });
+    onMsg(
+      { type: "h2w_turn_started", convKey: delayedConv, userText: "延迟回包不串扰且不吞掉其他会话失败码", startedAt: Date.now() },
+      {},
+      (response) => resolveDelayedStart(response),
+    );
+    const held = await waitForTest(() => typeof latch.release === "function", 2000);
+    ok(held, "delayed source_turn.observe is held in flight on the shared control port");
+    const concurrentReg = await dispatchMessage({
+      type: "h2w_register", site: "chatgpt", convKey: concurrentConv, url: concurrentConv,
+      accountNativeIdentity: "chatgpt-concurrent-correlation-account",
+    }, { tab: { id: concurrentTabId, url: concurrentConv } });
+    ok(concurrentReg?.browser_session_ref === `brs_chatgpt_${concurrentConvId}`,
+      "concurrent registration succeeds out of order while observe reply is delayed",
+      JSON.stringify(concurrentReg));
+    if (typeof latch.release === "function") latch.release();
+    let delayedStartTimer = null;
+    const delayedStart = await Promise.race([
+      delayedStartP,
+      new Promise((resolve) => { delayedStartTimer = setTimeout(() => resolve(undefined), 1000); }),
+    ]);
+    clearTimeout(delayedStartTimer);
+    ok(delayedStart !== undefined
+        && observesFor(delayedConv).length === 1
+        && observeWarnings().length === 0,
+      "delayed observe correlates by request_id without stealing another conversation's failure",
+      JSON.stringify({ delayedStart, observes: observesFor(delayedConv), warnings }));
+    const scopedStart = await dispatchMessage({ type: "h2w_turn_started", convKey: scopedTargetConv, userText: "目标会话应收到自己的失败码", startedAt: Date.now() });
+    ok(scopedStart !== undefined
+        && observesFor(scopedTargetConv).length === 1
+        && observeWarnings().length === 1
+        && observeWarnings()[0].includes("browser_canonical_url_ambiguous"),
+      "target conversation still receives its own scoped failure after an unrelated observe",
+      JSON.stringify({ scopedStart, observes: observesFor(scopedTargetConv), warnings }));
+  } finally {
+    latch.release?.();
+    heldSourceTurnObserveLatch = null;
+    pendingSourceTurnObserveFailuresByConv.clear();
+    tabs.delete(concurrentTabId);
+    console.warn = realWarn;
+  }
 }
 
 console.log("\n[#834 dispatch-bound conversations journal into the Runtime-owned chain]");
