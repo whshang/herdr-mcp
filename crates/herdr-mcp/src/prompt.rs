@@ -8295,6 +8295,13 @@ pub fn run_with_caller_and_core_context(
                 spawn_invalid("spawn.cwd is required for core:<template>"),
             );
         };
+        if readonly || !owned_paths.is_empty() {
+            let reason = "core:<template> spawn does not support dispatch worktree audit";
+            let audit = audit_unavailable(readonly, &owned_paths, Path::new(spawn_cwd), reason);
+            let mut failure = spawn_audit_failure(None, audit);
+            failure["message"] = json!(format!("{reason}; refused before spawn"));
+            return finish_spawn_failure(registry, idempotency_key, &fingerprint, task_id, failure);
+        }
         let mut dispatch_text = text.to_owned();
         let turn_for_report = runtime_turn_id(task_id, "dispatch");
         if inject_task_identity {
@@ -22965,6 +22972,52 @@ mod tests {
             },
         );
         registry.set_core_socket_for_test(sock);
+
+        for (key, readonly, owned_paths) in [
+            ("k-launch-audit-ro", true, json!([])),
+            ("k-launch-audit-owned", false, json!(["src/prompt.rs"])),
+        ] {
+            let args = json!({
+                "spawn": {"kind": "core:reviewer", "cwd": env_guard.allowed},
+                "text": "audit constrained launch",
+                "idempotency_key": key,
+                "readonly": readonly,
+                "owned_paths": owned_paths,
+            });
+            let first = run(&tui_client, &registry, &args);
+            let repeat = run(&tui_client, &registry, &args);
+            for res in [&first, &repeat] {
+                assert_eq!(res["ok"], json!(false), "{res}");
+                assert_eq!(res["code"], json!("dispatch_audit_unavailable"), "{res}");
+                assert_eq!(res["failed_step"], json!("audit"), "{res}");
+                assert_eq!(res["delivery_state"], json!("not_delivered"), "{res}");
+                assert_eq!(res["submitted"], json!(false), "{res}");
+                assert_eq!(res["audit"]["result"], json!("unavailable"), "{res}");
+                assert_eq!(res["audit"]["readonly"], json!(readonly), "{res}");
+                assert_eq!(res["audit"]["owned_paths"], owned_paths, "{res}");
+                assert!(res.get("spawn").is_none(), "{res}");
+                assert!(res.get("idempotent_replay").is_none(), "{res}");
+                assert!(
+                    !res["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("after spawn creation"),
+                    "{res}"
+                );
+            }
+            assert!(first["dispatch_id"].is_string(), "{first}");
+            assert_eq!(first["task_id"], first["dispatch_id"], "{first}");
+            assert_eq!(repeat["dispatch_id"], first["dispatch_id"], "{repeat}");
+            assert_eq!(repeat["task_id"], first["task_id"], "{repeat}");
+        }
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "zero Core RPCs on refusal"
+        );
+        assert!(
+            registry.list_tasks(10).unwrap().is_empty(),
+            "zero tasks on refusal"
+        );
 
         let spawned = run(
             &tui_client,

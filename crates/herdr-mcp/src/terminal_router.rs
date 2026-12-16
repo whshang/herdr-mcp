@@ -707,6 +707,7 @@ pub(crate) fn project_terminal_providers_summary(
             .cmp(provider_kind_str(b.0))
             .then_with(|| a.1.cmp(&b.1))
     });
+    let writes_allowed = TerminalReadAccess::LoopbackUnrestricted.writes_allowed();
     providers.extend(
         rows.into_iter()
             .map(|(kind, instance, enabled, write_opt_in)| {
@@ -715,7 +716,7 @@ pub(crate) fn project_terminal_providers_summary(
                     "instance": instance,
                     "enabled": enabled,
                     "write_opt_in": write_opt_in,
-                    "capabilities": provider_capabilities_json(kind, enabled, write_opt_in),
+                    "capabilities": provider_capabilities_json(kind, enabled, write_opt_in && writes_allowed),
                     "delivery_state_max": provider_delivery_state_max_json(kind),
                 })
             }),
@@ -17869,6 +17870,30 @@ mod tests {
         assert_eq!(opted_in_tmux["write_opt_in"], json!(true));
         assert_eq!(opted_in_tmux["capabilities"]["send"], json!("supported"));
         assert_eq!(opted_in_tmux["capabilities"]["keys"], json!("supported"));
+        {
+            let _ro = crate::test_env::readonly(true);
+            let readonly = project_terminal_providers_summary(
+                Some(&admitted),
+                crate::config::RuntimeBackend::Tui,
+            );
+            let providers = readonly.as_array().unwrap();
+            for (kind, unsupported) in [
+                ("herdr-core", "dispatch_agent"),
+                ("tui", "label"),
+                ("tmux", "rm"),
+            ] {
+                let row = providers.iter().find(|p| p["kind"] == json!(kind)).unwrap();
+                assert_eq!(row["enabled"], json!(true), "{row}");
+                assert_eq!(row["write_opt_in"], json!(true), "{row}");
+                assert_eq!(row["capabilities"]["send"], json!("unavailable"), "{row}");
+                assert_eq!(row["capabilities"]["read"], json!("supported"), "{row}");
+                assert_eq!(
+                    row["capabilities"][unsupported],
+                    json!("unsupported"),
+                    "{row}"
+                );
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
