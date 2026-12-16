@@ -340,20 +340,136 @@ fn capability_state(
     }
 }
 
+#[derive(Clone, Copy)]
+enum CoreMethodEvidence<'a> {
+    /// Non-live static capability summary, or disabled / confirmed-offline
+    /// Core endpoint where `available` decides `"supported"` vs `"unavailable"`.
+    Static,
+    /// Complete negotiated `hello.methods` from a live Core session on the
+    /// current connection: missing required direct RPC method => `"unsupported"`;
+    /// otherwise `"supported"` when `available`, or `"unknown"` when a probe
+    /// timed out after `hello`.
+    Negotiated(&'a BTreeSet<String>),
+    /// Core direct RPC methods were not verified (for example, an unverified
+    /// probe timeout `deadline_exceeded` / `core_timeout`, or a live call
+    /// lacking negotiated method evidence): policy-allowed direct Core verbs
+    /// project as `"unknown"`, while static unsupported, readonly-blocked
+    /// writes, and non-direct verbs keep their base state.
+    Unverified,
+}
+
+fn is_unverified_core_probe_timeout(reason: Option<&str>) -> bool {
+    matches!(reason, Some("deadline_exceeded" | "core_timeout"))
+}
+
+fn is_unverified_provider_probe_timeout(kind: TerminalBackendKind, reason: Option<&str>) -> bool {
+    matches!(
+        kind,
+        TerminalBackendKind::Tui | TerminalBackendKind::Rex | TerminalBackendKind::Tmux
+    ) && reason.is_some_and(|code| tmux_terminal::timeout_flags(code).0)
+}
+
+fn core_capability_state(
+    desc: &TerminalVerbDescriptor,
+    available: bool,
+    write_enabled: bool,
+    evidence: CoreMethodEvidence<'_>,
+) -> &'static str {
+    let base = capability_state(desc, TerminalBackendKind::Core, available, write_enabled);
+    if !desc.is_supported(TerminalBackendKind::Core)
+        || (matches!(
+            desc.support(TerminalBackendKind::Core),
+            VerbSupport::Write(_)
+        ) && !write_enabled)
+    {
+        return base;
+    }
+    let Some(required) = core_terminal::direct_required_rpc_methods(desc.verb) else {
+        return base;
+    };
+    match evidence {
+        CoreMethodEvidence::Static => base,
+        CoreMethodEvidence::Unverified => "unknown",
+        CoreMethodEvidence::Negotiated(methods) => {
+            if !required.iter().all(|method| methods.contains(*method)) {
+                "unsupported"
+            } else if available {
+                "supported"
+            } else {
+                "unknown"
+            }
+        }
+    }
+}
+
 fn provider_capabilities_json(
     kind: TerminalBackendKind,
     available: bool,
     write_enabled: bool,
 ) -> Value {
+    provider_capabilities_json_with_evidence(
+        kind,
+        available,
+        write_enabled,
+        CoreMethodEvidence::Static,
+        false,
+    )
+}
+
+fn provider_capabilities_json_with_evidence(
+    kind: TerminalBackendKind,
+    available: bool,
+    write_enabled: bool,
+    core_evidence: CoreMethodEvidence<'_>,
+    unverified_timeout: bool,
+) -> Value {
     let map: Map<String, Value> = TERMINAL_VERB_DESCRIPTORS
         .iter()
         .filter(|desc| desc.support(kind) != VerbSupport::Undeclared)
         .map(|desc| {
-            let state = capability_state(desc, kind, available, write_enabled);
+            let state = if kind == TerminalBackendKind::Core {
+                core_capability_state(desc, available, write_enabled, core_evidence)
+            } else if !available && unverified_timeout {
+                match capability_state(desc, kind, true, write_enabled) {
+                    "supported" => "unknown",
+                    other => other,
+                }
+            } else {
+                capability_state(desc, kind, available, write_enabled)
+            };
             (desc.verb.to_owned(), json!(state))
         })
         .collect();
     Value::Object(map)
+}
+
+/// Endpoint-scoped capability projection for a single Core endpoint
+/// (`terminal.list` `endpoints[]` / `terminals[]`, `terminal.get`, and
+/// `hm schema`). Preserves Core's legacy `send_keys`/`send_text` keys while
+/// routing every descriptor verb through `core_capability_state`
+/// (`hello.methods` + write policy).
+pub(crate) fn core_endpoint_capabilities_json(
+    write_enabled: bool,
+    hello_methods: Option<&BTreeSet<String>>,
+) -> Value {
+    let evidence = match hello_methods {
+        Some(methods) => CoreMethodEvidence::Negotiated(methods),
+        None => CoreMethodEvidence::Unverified,
+    };
+    let mut capabilities = core_terminal::capabilities_json();
+    let Some(map) = capabilities.as_object_mut() else {
+        return capabilities;
+    };
+    for desc in TERMINAL_VERB_DESCRIPTORS {
+        if desc.support(TerminalBackendKind::Core) == VerbSupport::Undeclared {
+            continue;
+        }
+        map.insert(
+            desc.verb.to_owned(),
+            json!(core_capability_state(desc, true, write_enabled, evidence)),
+        );
+    }
+    capabilities
 }
 
 /// Endpoint-scoped capability projection for a single tmux endpoint
@@ -381,6 +497,66 @@ fn tmux_endpoint_capabilities_json(write_opt_in: bool) -> Value {
                 write_opt_in
             ));
         }
+    }
+    capabilities
+}
+
+/// Endpoint-scoped capability policy projection for a single backend
+/// (`terminal.list` `endpoints[]` / `terminals[]` and `terminal.get`).
+/// Preserves the backend's exact key set, legacy aliases, and any existing
+/// static `"unsupported"` entries while routing the remaining
+/// descriptor-backed keys through `capability_state` so `writes_allowed` is
+/// honored.
+fn endpoint_capabilities_policy_json(
+    kind: TerminalBackendKind,
+    mut capabilities: Value,
+    write_enabled: bool,
+) -> Value {
+    let Some(map) = capabilities.as_object_mut() else {
+        return capabilities;
+    };
+    for desc in TERMINAL_VERB_DESCRIPTORS {
+        if desc.support(kind) == VerbSupport::Undeclared {
+            continue;
+        }
+        if let Some(state) = map.get_mut(desc.verb) {
+            if state.as_str() == Some("unsupported") {
+                continue;
+            }
+            *state = json!(capability_state(desc, kind, true, write_enabled));
+        }
+    }
+    capabilities
+}
+
+/// Endpoint-scoped capability projection for the built-in TUI endpoint
+/// (`terminal.list` `endpoints[]` / `terminals[]` and `terminal.get`).
+fn tui_endpoint_capabilities_json(write_enabled: bool) -> Value {
+    endpoint_capabilities_policy_json(
+        TerminalBackendKind::Tui,
+        tui_terminal::capabilities_json(),
+        write_enabled,
+    )
+}
+
+/// Endpoint-scoped capability projection for a single Rex endpoint
+/// (`terminal.list` `endpoints[]` / `terminals[]` and `terminal.get`).
+/// Preserves Rex's exact writable shape, unsupported keys, and legacy
+/// `send_keys`/`send_text` keys; when writes are disabled, legacy `send_text`
+/// mirrors `send` without enabling any new operation.
+fn rex_endpoint_capabilities_json(write_enabled: bool) -> Value {
+    let mut capabilities = endpoint_capabilities_policy_json(
+        TerminalBackendKind::Rex,
+        rex_terminal::capabilities_json(),
+        write_enabled,
+    );
+    if !write_enabled
+        && let Some(map) = capabilities.as_object_mut()
+        && let Some(send_state) = map.get("send").cloned()
+        && let Some(send_text) = map.get_mut("send_text")
+        && send_text.as_str() != Some("unsupported")
+    {
+        *send_text = send_state;
     }
     capabilities
 }
@@ -574,6 +750,7 @@ fn pty_provider_rows() -> Vec<Value> {
             ),
         }
         inventory.into_json(
+            &TerminalsConfig::default(),
             &CoreEndpointConfig::Disabled,
             &TuiEndpointConfig::Disabled,
             TerminalReadAccess::LoopbackUnrestricted,
@@ -609,7 +786,7 @@ struct ProviderEntry {
     detected: Option<bool>,
     reason: Option<String>,
     generation: Option<String>,
-    write_enabled: bool,
+    core_hello_methods: Option<BTreeSet<String>>,
 }
 
 struct ProviderInventory(Vec<ProviderEntry>);
@@ -626,25 +803,16 @@ impl ProviderInventory {
         endpoint_identity: Option<String>,
         generation: Option<String>,
     ) {
-        self.0.push(ProviderEntry {
-            kind,
-            instance: instance.to_owned(),
-            endpoint_identity,
-            enabled: true,
-            detected: Some(true),
-            reason: None,
-            generation,
-            write_enabled: true,
-        });
+        self.ok_with_core_methods(kind, instance, endpoint_identity, generation, None);
     }
 
-    fn ok_with_write(
+    fn ok_with_core_methods(
         &mut self,
         kind: TerminalBackendKind,
         instance: &str,
         endpoint_identity: Option<String>,
         generation: Option<String>,
-        write_enabled: bool,
+        core_hello_methods: Option<BTreeSet<String>>,
     ) {
         self.0.push(ProviderEntry {
             kind,
@@ -654,7 +822,7 @@ impl ProviderInventory {
             detected: Some(true),
             reason: None,
             generation,
-            write_enabled,
+            core_hello_methods,
         });
     }
 
@@ -666,6 +834,18 @@ impl ProviderInventory {
         detected: Option<bool>,
         reason: &str,
     ) {
+        self.err_with_core_methods(kind, instance, endpoint_identity, detected, reason, None);
+    }
+
+    fn err_with_core_methods(
+        &mut self,
+        kind: TerminalBackendKind,
+        instance: &str,
+        endpoint_identity: Option<String>,
+        detected: Option<bool>,
+        reason: &str,
+        core_hello_methods: Option<BTreeSet<String>>,
+    ) {
         self.0.push(ProviderEntry {
             kind,
             instance: instance.to_owned(),
@@ -674,12 +854,13 @@ impl ProviderInventory {
             detected,
             reason: Some(reason.to_owned()),
             generation: None,
-            write_enabled: true,
+            core_hello_methods,
         });
     }
 
     fn into_json(
         mut self,
+        terminals: &TerminalsConfig,
         core_config: &CoreEndpointConfig,
         tui_config: &TuiEndpointConfig,
         access: TerminalReadAccess<'_>,
@@ -708,7 +889,7 @@ impl ProviderInventory {
                         detected: None,
                         reason: Some("provider_disabled".to_owned()),
                         generation: None,
-                        write_enabled: true,
+                        core_hello_methods: None,
                     });
                 }
             }
@@ -723,6 +904,24 @@ impl ProviderInventory {
             .into_iter()
             .map(|e| {
                 let available = e.enabled && e.reason.is_none();
+                let write_enabled = writes_allowed
+                    && (e.kind != TerminalBackendKind::Tmux
+                        || terminals.tmux_write_opt_in.contains(&e.instance));
+                let unverified_timeout = !available
+                    && e.enabled
+                    && is_unverified_provider_probe_timeout(e.kind, e.reason.as_deref());
+                let core_evidence = if e.kind != TerminalBackendKind::Core {
+                    CoreMethodEvidence::Static
+                } else if available
+                    || (e.enabled && is_unverified_core_probe_timeout(e.reason.as_deref()))
+                {
+                    match e.core_hello_methods.as_ref() {
+                        Some(methods) => CoreMethodEvidence::Negotiated(methods),
+                        None => CoreMethodEvidence::Unverified,
+                    }
+                } else {
+                    CoreMethodEvidence::Static
+                };
                 let mut obj = json!({
                     "kind": provider_kind_str(e.kind),
                     "instance": e.instance,
@@ -731,7 +930,13 @@ impl ProviderInventory {
                     "available": available,
                     "reason": e.reason,
                     "generation": e.generation,
-                    "capabilities": provider_capabilities_json(e.kind, available, e.write_enabled && writes_allowed),
+                    "capabilities": provider_capabilities_json_with_evidence(
+                        e.kind,
+                        available,
+                        write_enabled,
+                        core_evidence,
+                        unverified_timeout,
+                    ),
                 });
                 // A PTY row reports its delivery limits only while the provider is
                 // actually available; every other provider always reports them.
@@ -3522,9 +3727,10 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
-                obj.entry("capabilities".to_owned()).or_insert_with(|| {
-                    provider_capabilities_json(TerminalBackendKind::Core, true, write_enabled)
-                });
+                obj.insert(
+                    "capabilities".to_owned(),
+                    core_endpoint_capabilities_json(write_enabled, resolved.hello_methods.as_ref()),
+                );
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -3579,9 +3785,10 @@ fn handle_get_with_options(
                     "previous_endpoint_generation".to_owned(),
                     json!(resolved.previous_endpoint_generation),
                 );
-                obj.entry("capabilities".to_owned()).or_insert_with(|| {
-                    provider_capabilities_json(TerminalBackendKind::Tui, true, write_enabled)
-                });
+                obj.insert(
+                    "capabilities".to_owned(),
+                    tui_endpoint_capabilities_json(write_enabled),
+                );
             }
             if let Err(err) = project_managed_label(method, &mut projected) {
                 return err;
@@ -3654,9 +3861,10 @@ fn handle_get_with_options(
             );
             if projected.get("ok") == Some(&json!(true)) {
                 if let Some(obj) = projected.as_object_mut() {
-                    obj.entry("capabilities".to_owned()).or_insert_with(|| {
-                        provider_capabilities_json(TerminalBackendKind::Rex, true, write_enabled)
-                    });
+                    obj.insert(
+                        "capabilities".to_owned(),
+                        rex_endpoint_capabilities_json(write_enabled),
+                    );
                 }
                 if let Err(err) = project_managed_label(method, &mut projected) {
                     return err;
@@ -4410,7 +4618,12 @@ fn params_without_machine(object: &Map<String, Value>) -> Value {
 /// are inventoried too (they are real objects on the endpoint) but flagged
 /// `is_terminal: false`; identity keys mirror the tmux contract.
 #[cfg(unix)]
-fn flatten_rex_list_entries(value: &mut Value, alias: &str, socket_path: &str) -> Vec<Value> {
+fn flatten_rex_list_entries(
+    value: &mut Value,
+    alias: &str,
+    socket_path: &str,
+    capabilities: &Value,
+) -> Vec<Value> {
     let hashed_identity = rex_terminal::hashed_endpoint_identity(socket_path);
     let endpoint_generation = value["endpoint_generation_string"]
         .as_str()
@@ -4452,7 +4665,7 @@ fn flatten_rex_list_entries(value: &mut Value, alias: &str, socket_path: &str) -
                 "is_terminal": block["is_terminal"],
                 "creator_name": block.get("creator_name").cloned().unwrap_or(Value::Null),
                 "nesting": block["nesting"],
-                "capabilities": rex_terminal::capabilities_json(),
+                "capabilities": capabilities.clone(),
             }));
         }
     }
@@ -4581,6 +4794,7 @@ fn handle_list_with_builtins_and_options(
     }
     if selected_endpoints.is_empty() {
         let providers = ProviderInventory::new(2).into_json(
+            terminals,
             core_config,
             tui_config,
             access,
@@ -4632,8 +4846,13 @@ fn handle_list_with_builtins_and_options(
                             pv.err(K::Tmux, alias, id, Some(false), err.code);
                         }
                     }
-                    let providers =
-                        pv.into_json(core_config, tui_config, access, backend_instance.as_deref());
+                    let providers = pv.into_json(
+                        terminals,
+                        core_config,
+                        tui_config,
+                        access,
+                        backend_instance.as_deref(),
+                    );
                     let mut resp = err.into_json(method);
                     if let Some(obj) = resp.as_object_mut() {
                         obj.insert("providers".to_owned(), Value::Array(providers));
@@ -4709,13 +4928,7 @@ fn handle_list_with_builtins_and_options(
                             .collect();
                         let id = Some(probe.endpoint_identity.clone());
                         let g = Some(probe.endpoint_generation.clone());
-                        pv.ok_with_write(
-                            K::Tmux,
-                            &probe.alias,
-                            id,
-                            g,
-                            terminals.tmux_write_opt_in.contains(*alias),
-                        );
+                        pv.ok(K::Tmux, &probe.alias, id, g);
                         endpoint_summaries.push(json!({
                             "ok": true,
                             "backend_kind": "tmux",
@@ -4805,7 +5018,17 @@ fn handle_list_with_builtins_and_options(
                                     };
                                 let id = Some(listed.info.endpoint_identity.clone());
                                 let g = Some(listed.info.endpoint_generation.clone());
-                                pv.ok(K::Core, CORE_BUILTIN_ALIAS, id, g);
+                                let core_caps = core_endpoint_capabilities_json(
+                                    access.writes_allowed(),
+                                    listed.hello_methods.as_ref(),
+                                );
+                                pv.ok_with_core_methods(
+                                    K::Core,
+                                    CORE_BUILTIN_ALIAS,
+                                    id,
+                                    g,
+                                    listed.hello_methods,
+                                );
                                 endpoint_summaries.push(json!({
                                     "ok": true,
                                     "backend_kind": "core",
@@ -4819,18 +5042,31 @@ fn handle_list_with_builtins_and_options(
                                     "total_count": endpoint_total_count,
                                     "hidden_finished": endpoint_hidden_finished,
                                     "truncated": endpoint_truncated,
-                                    "capabilities": core_terminal::capabilities_json(),
+                                    "capabilities": core_caps.clone(),
                                 }));
                                 for record in visible_records {
-                                    all_panes.push(record.to_list_json(&listed.info));
+                                    let mut item = record.to_list_json(&listed.info);
+                                    if let Some(obj) = item.as_object_mut() {
+                                        obj.insert("capabilities".to_owned(), core_caps.clone());
+                                    }
+                                    all_panes.push(item);
                                 }
                             }
                             Err(err) => {
+                                let hello_methods = err.hello_methods;
+                                let err = err.error;
                                 if err.code == "deadline_exceeded" {
                                     deadline_exceeded = true;
                                 }
                                 partial_failures += 1;
-                                pv.err(K::Core, CORE_BUILTIN_ALIAS, None, None, &err.code);
+                                pv.err_with_core_methods(
+                                    K::Core,
+                                    CORE_BUILTIN_ALIAS,
+                                    None,
+                                    None,
+                                    &err.code,
+                                    hello_methods,
+                                );
                                 endpoint_summaries.push(json!({
                                     "ok": false,
                                     "backend_kind": "core",
@@ -4898,6 +5134,8 @@ fn handle_list_with_builtins_and_options(
                                     .collect();
                                 let id = Some(listed.info.endpoint_identity.clone());
                                 let g = listed.info.endpoint_generation.clone();
+                                let tui_caps =
+                                    tui_endpoint_capabilities_json(access.writes_allowed());
                                 pv.ok(K::Tui, TUI_BUILTIN_ALIAS, id, g);
                                 endpoint_summaries.push(json!({
                                     "ok": true,
@@ -4909,10 +5147,14 @@ fn handle_list_with_builtins_and_options(
                                     "tui_version": listed.info.version,
                                     "protocol_version": listed.info.protocol,
                                     "pane_count": visible_panes.len(),
-                                    "capabilities": tui_terminal::capabilities_json(),
+                                    "capabilities": tui_caps.clone(),
                                 }));
                                 for record in visible_panes {
-                                    all_panes.push(record.to_list_json(&listed.info));
+                                    let mut item = record.to_list_json(&listed.info);
+                                    if let Some(obj) = item.as_object_mut() {
+                                        obj.insert("capabilities".to_owned(), tui_caps.clone());
+                                    }
+                                    all_panes.push(item);
                                 }
                             }
                             Err(err) => {
@@ -5026,8 +5268,9 @@ fn handle_list_with_builtins_and_options(
                 let id = Some(rex_terminal::hashed_endpoint_identity(&socket_path));
                 match outcome {
                     Ok(mut value) => {
+                        let rex_caps = rex_endpoint_capabilities_json(access.writes_allowed());
                         let entries: Vec<Value> =
-                            flatten_rex_list_entries(&mut value, &alias, &socket_path)
+                            flatten_rex_list_entries(&mut value, &alias, &socket_path, &rex_caps)
                                 .into_iter()
                                 .filter(|entry| {
                                     entry
@@ -5048,7 +5291,7 @@ fn handle_list_with_builtins_and_options(
                             "endpoint_identity": rex_terminal::hashed_endpoint_identity(&socket_path),
                             "endpoint_generation": value["endpoint_generation_string"],
                             "block_count": entries.len(),
-                            "capabilities": value["capabilities"],
+                            "capabilities": rex_caps,
                         }));
                         all_panes.extend(entries);
                     }
@@ -5103,7 +5346,13 @@ fn handle_list_with_builtins_and_options(
         }));
     }
 
-    let providers = pv.into_json(core_config, tui_config, access, backend_instance.as_deref());
+    let providers = pv.into_json(
+        terminals,
+        core_config,
+        tui_config,
+        access,
+        backend_instance.as_deref(),
+    );
 
     // If a single explicit endpoint was requested and failed, fail closed at the top level.
     if backend_instance.is_some() && partial_failures == endpoint_summaries.len() {
@@ -15051,6 +15300,20 @@ mod tests {
             "fixture state dir and exported HERDR_MCP_STATE_DIR must agree"
         );
         let fx = Mp1Providers::launch_mp1_in(root.join("sockets")).await;
+        // `mp1` validates four-provider inventory and routing with all Core RPC
+        // methods advertised (just as tmux enables `tmux_write_opt_in`).
+        fx.core.state.lock().expect("core state").methods.extend(
+            [
+                "terminal.run",
+                "terminal.send",
+                "terminal.keys",
+                "terminal.kill",
+                "terminal.rm",
+                "terminal.put",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         let terminals = fx.terminals();
 
         // 1. Bare terminal.list aggregates all four providers and projects provider inventory.
@@ -15374,6 +15637,84 @@ mod tests {
         );
         assert_eq!(by_ref["ok"], json!(true), "{by_ref}");
         assert_eq!(by_ref["target"], json!("core:t7"), "{by_ref}");
+
+        // 5. Rex endpoint summary, terminal rows, and `get` preserve the writable
+        //    shape and honor readonly / remote read-only write restrictions
+        //    (including legacy `send_text` mirroring `send` when writes are off).
+        let rex_rw = rex_terminal::capabilities_json();
+        let rex_ep = listed["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .iter()
+            .find(|ep| ep["backend_kind"] == json!("rex"))
+            .expect("rex endpoint summary");
+        assert_eq!(rex_ep["capabilities"], rex_rw, "{rex_ep}");
+        for row in listed_terminals
+            .iter()
+            .filter(|row| row["backend_kind"] == json!("rex"))
+        {
+            assert_eq!(row["capabilities"], rex_rw, "{row}");
+        }
+        let mut rex_ro = rex_rw.clone();
+        for verb in [
+            "run",
+            "send",
+            "keys",
+            "kill",
+            "label",
+            "put",
+            "exec",
+            "send_text",
+        ] {
+            rex_ro[verb] = json!("unavailable");
+        }
+        let mut remote_terminals = terminals.clone();
+        remote_terminals.remote_read_allowlist.insert(
+            "rx1".to_owned(),
+            crate::config::TerminalRemoteReadGrant {
+                objects: vec!["*".to_owned()],
+            },
+        );
+        let rex_allow = RemoteTerminalAllowlist::from_config(&remote_terminals).unwrap();
+        for (lbl, is_ro, acc) in [
+            ("ro", true, TerminalReadAccess::LoopbackUnrestricted),
+            (
+                "remote",
+                false,
+                TerminalReadAccess::RemoteAllowlist(&rex_allow),
+            ),
+        ] {
+            let _ro = is_ro.then(|| crate::test_env::readonly(true));
+            let call = |method, params| {
+                terminal_readonly_call_with_access_and_options(
+                    &remote_terminals,
+                    &fx.core_cfg,
+                    &fx.tui_cfg,
+                    acc,
+                    method,
+                    &params,
+                    Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                    Some(&fx.tmux_wrapper),
+                    None,
+                )
+            };
+            let list_resp = call(TERMINAL_LIST_METHOD, json!({"backend_instance": "rx1"}));
+            assert_eq!(list_resp["ok"], json!(true), "{lbl}: {list_resp}");
+            assert_eq!(
+                list_resp["endpoints"][0]["capabilities"], rex_ro,
+                "{lbl}: {list_resp}"
+            );
+            let rows = list_resp["terminals"]
+                .as_array()
+                .expect("rex terminals array");
+            assert!(!rows.is_empty(), "{lbl}: {list_resp}");
+            for row in rows {
+                assert_eq!(row["capabilities"], rex_ro, "{lbl}: {row}");
+            }
+            let get_resp = call(TERMINAL_GET_METHOD, json!({"target": &rex_target}));
+            assert_eq!(get_resp["ok"], json!(true), "{lbl}: {get_resp}");
+            assert_eq!(get_resp["capabilities"], rex_ro, "{lbl}: {get_resp}");
+        }
 
         // The parent asserts on this marker: it proves the child ran the
         // scenario instead of being filtered out.
@@ -21785,5 +22126,623 @@ mod tests {
             assert_eq!(removed["ok"], json!(true), "{removed}");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[cfg(unix)]
+    mod r16_core_cap {
+        use super::*;
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, sample_t7_terminal,
+            temp_socket_dir,
+        };
+        use std::path::PathBuf;
+
+        pub(super) const DR: &[&str] = &["list", "get", "read"];
+        pub(super) const DW: &[&str] = &["run", "send", "keys", "kill", "rm", "put"];
+        pub(super) const NO_RM: &[&str] =
+            &["list", "get", "read", "run", "send", "keys", "kill", "put"];
+        pub(super) const CR: &[&str] = &["search", "wait", "events"];
+        pub(super) const CW: &[&str] = &["label", "exec"];
+        pub(super) const CA: &[&str] = &["search", "wait", "events", "label", "exec"];
+        pub(super) const LOOP: TerminalReadAccess<'static> =
+            TerminalReadAccess::LoopbackUnrestricted;
+
+        pub(super) struct Fx {
+            pub fake: Option<FakeCoreServer>,
+            sock_guard: Option<crate::test_env::TempUnixSocketGuard>,
+            state_env: Option<RestoreEnvVar>,
+            _env_guard: crate::test_env::TestEnvGuard,
+            pub root: PathBuf,
+            pub core_cfg: CoreEndpointConfig,
+        }
+
+        impl Drop for Fx {
+            fn drop(&mut self) {
+                self.fake.take();
+                self.sock_guard.take();
+                self.state_env.take();
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn methods_omitting(omit: &[&str]) -> Vec<String> {
+            let mut m = full_readonly_methods();
+            m.extend(DW.iter().map(|v| format!("terminal.{v}")));
+            m.retain(|x| !omit.contains(&x.as_str()));
+            m
+        }
+
+        impl Fx {
+            pub(super) fn start(prefix: &str, omit: &[&str]) -> Self {
+                let env_guard = crate::test_env::lock();
+                let root = temp_socket_dir(prefix);
+                let core_sock = root.join("core.sock");
+                let state_dir = root.join("state");
+                std::fs::create_dir_all(&state_dir).unwrap();
+                let st = FakeCoreState {
+                    core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    methods: methods_omitting(omit),
+                    terminals: vec![sample_t7_terminal(1_796_354_951_470)],
+                    hidden_finished: 0,
+                    screen_by_addr: vec![],
+                };
+                Self {
+                    fake: Some(FakeCoreServer::start(&core_sock, st)),
+                    sock_guard: Some(crate::test_env::TempUnixSocketGuard::file(&core_sock)),
+                    state_env: Some(RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir)),
+                    _env_guard: env_guard,
+                    root,
+                    core_cfg: CoreEndpointConfig::Configured(core_sock),
+                }
+            }
+
+            pub(super) fn rpcs(&self) -> usize {
+                self.fake.as_ref().unwrap().business_rpc_count()
+            }
+
+            pub(super) fn set_methods(&self, methods: &[&str]) {
+                let list = methods.iter().map(|s| (*s).to_owned()).collect();
+                self.fake.as_ref().unwrap().state.lock().unwrap().methods = list;
+            }
+
+            pub(super) fn set_omitting(&self, omit: &[&str]) {
+                self.fake.as_ref().unwrap().state.lock().unwrap().methods = methods_omitting(omit);
+            }
+
+            pub(super) fn set_timeout(&self, method: Option<&str>) {
+                let mut w = self.fake.as_ref().unwrap().write.lock().unwrap();
+                w.timeout_on_method = method.map(str::to_owned);
+            }
+
+            pub(super) fn list(&self, params: Value, exp: bool) -> Value {
+                list_core(&self.core_cfg, params, dl(exp))
+            }
+
+            pub(super) fn call(
+                &self,
+                cfg: &TerminalsConfig,
+                access: TerminalReadAccess<'_>,
+                method: &str,
+                exp: bool,
+            ) -> Value {
+                let params = if method == TERMINAL_GET_METHOD {
+                    json!({"target": "core:t7"})
+                } else {
+                    cp()
+                };
+                terminal_readonly_call_with_access_and_deadline(
+                    cfg,
+                    &self.core_cfg,
+                    &TuiEndpointConfig::Disabled,
+                    access,
+                    method,
+                    &params,
+                    dl(exp),
+                )
+            }
+        }
+
+        pub(super) fn dl(exp: bool) -> Instant {
+            let d = Duration::from_secs(1);
+            if exp {
+                Instant::now() - d
+            } else {
+                Instant::now() + TERMINAL_OVERALL_DEADLINE
+            }
+        }
+
+        pub(super) fn cp() -> Value {
+            json!({"backend_instance": "core"})
+        }
+
+        pub(super) fn list_core(cfg: &CoreEndpointConfig, params: Value, dl: Instant) -> Value {
+            let t = TerminalsConfig::default();
+            terminal_readonly_list_for_cli(
+                &t,
+                cfg,
+                &TuiEndpointConfig::Disabled,
+                &params,
+                None,
+                dl,
+                None,
+            )
+        }
+
+        pub(super) fn ck_caps(lbl: &str, caps: &Value, exp: &[(&[&str], &str)], legacy: bool) {
+            for (verbs, state) in exp {
+                for v in *verbs {
+                    assert_eq!(caps[*v], json!(*state), "{lbl}.{v}: {caps}");
+                }
+            }
+            assert_eq!(
+                caps["dispatch_agent"],
+                json!("unsupported"),
+                "{lbl}: {caps}"
+            );
+            for k in ["send_keys", "send_text"] {
+                if legacy {
+                    assert_eq!(caps[k], json!("unsupported"), "{lbl}.{k}: {caps}");
+                } else {
+                    assert!(caps.get(k).is_none(), "{lbl}.{k}: {caps}");
+                }
+            }
+        }
+
+        pub(super) fn ck_surf(lbl: &str, listed: &Value, exp: &[(&[&str], &str)]) {
+            for (k, legacy) in [
+                ("providers", false),
+                ("endpoints", true),
+                ("terminals", true),
+            ] {
+                ck_caps(
+                    &format!("{lbl}.{k}[]"),
+                    &listed[k][0]["capabilities"],
+                    exp,
+                    legacy,
+                );
+            }
+        }
+
+        pub(super) fn ck_err(lbl: &str, resp: &Value, reason: &str, dir: &[(&[&str], &str)]) {
+            let row = resp["providers"]
+                .as_array()
+                .and_then(|r| r.iter().find(|x| x["kind"] == json!("herdr-core")))
+                .unwrap();
+            assert_eq!(
+                (&row["available"], &row["reason"]),
+                (&json!(false), &json!(reason)),
+                "{lbl}: {row}"
+            );
+            let mut exp = dir.to_vec();
+            exp.push((CA, "unavailable"));
+            ck_caps(lbl, &row["capabilities"], &exp, false);
+        }
+
+        pub(super) fn ck_unavail(lbl: &str, resp: &Value, reason: &str, r: &str, w: &str) {
+            ck_err(lbl, resp, reason, &[(DR, r), (DW, w)]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r16_core_capability_evidence_live_list_get_and_timeout_unknown() {
+        use r16_core_cap::*;
+        let fx = Fx::start("r16corecap1", &["terminal.rm"]);
+        let terminals = TerminalsConfig::default();
+
+        // 1. Live terminal.list omitting terminal.rm => rm="unsupported", zero extra probes.
+        let listed = fx.list(cp(), false);
+        assert_eq!((&listed["ok"], fx.rpcs()), (&json!(true), 1), "{listed}");
+        ck_surf(
+            "no_rm",
+            &listed,
+            &[
+                (&["rm"], "unsupported"),
+                (NO_RM, "supported"),
+                (CA, "supported"),
+            ],
+        );
+
+        // 2. Live terminal.get reuses same-connection hello.methods.
+        let got = fx.call(&terminals, LOOP, TERMINAL_GET_METHOD, false);
+        assert_eq!((&got["ok"], fx.rpcs()), (&json!(true), 2), "{got}");
+        ck_caps(
+            "get",
+            &got["capabilities"],
+            &[
+                (&["rm"], "unsupported"),
+                (&["kill", "list", "get"], "supported"),
+            ],
+            true,
+        );
+
+        // 3. Missing terminal.get precondition marks get-dependent direct verbs "unsupported".
+        fx.set_methods(&["terminal.list", "terminal.rm", "terminal.run"]);
+        let no_get = fx.list(cp(), false);
+        assert_eq!((&no_get["ok"], fx.rpcs()), (&json!(true), 3), "{no_get}");
+        let need_get = &["get", "read", "send", "keys", "kill", "rm", "put"];
+        ck_surf(
+            "no_get",
+            &no_get,
+            &[
+                (need_get, "unsupported"),
+                (&["list", "run"], "supported"),
+                (CA, "supported"),
+            ],
+        );
+
+        // 4. Deterministic expired deadline => zero new RPCs, direct="unknown", composite="unavailable".
+        for (lbl, params, bare) in [
+            ("expired.explicit", cp(), false),
+            ("expired.bare", json!({}), true),
+        ] {
+            let exp = fx.list(params, true);
+            assert_eq!(fx.rpcs(), 3);
+            assert_eq!(
+                (&exp["ok"], &exp["deadline_exceeded"], &exp["incomplete"]),
+                (&json!(bare), &json!(true), &json!(true)),
+                "{lbl}: {exp}"
+            );
+            if bare {
+                assert_eq!(exp["partial_failures"], json!(1));
+            } else {
+                assert_eq!(
+                    (&exp["code"], &exp["endpoints"][0]["code"]),
+                    (&json!("deadline_exceeded"), &json!("deadline_exceeded"))
+                );
+            }
+            ck_unavail(lbl, &exp, "deadline_exceeded", "unknown", "unknown");
+        }
+
+        // 5. Confirmed offline, unconfigured, and disabled Core stay "unavailable".
+        let off = CoreEndpointConfig::Configured(fx.root.join("missing-core.sock"));
+        let uncfg = CoreEndpointConfig::Unconfigured("no core".to_owned());
+        for (lbl, cfg, params, reason) in [
+            ("offline", off, cp(), "herdr_core_unreachable"),
+            (
+                "unconfigured",
+                uncfg,
+                json!({}),
+                "herdr_core_socket_unconfigured",
+            ),
+            (
+                "disabled",
+                CoreEndpointConfig::Disabled,
+                json!({}),
+                "provider_disabled",
+            ),
+        ] {
+            let resp = list_core(&cfg, params, dl(false));
+            if lbl == "offline" {
+                assert_eq!(
+                    (&resp["ok"], &resp["code"]),
+                    (&json!(false), &json!("herdr_core_unreachable"))
+                );
+            }
+            ck_unavail(lbl, &resp, reason, "unavailable", "unavailable");
+        }
+
+        // 6. Standalone static summaries remain unchanged.
+        for (lbl, avail, st) in [
+            ("static.up", true, "supported"),
+            ("static.down", false, "unavailable"),
+        ] {
+            let caps = provider_capabilities_json(TerminalBackendKind::Core, avail, true);
+            ck_caps(lbl, &caps, &[(DR, st), (DW, st), (CA, st)], false);
+        }
+        let st = core_terminal::capabilities_json();
+        assert_eq!(
+            (&st["rm"], &st["dispatch_agent"]),
+            (&json!("supported"), &json!("unsupported"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r16_core_capability_evidence_policy_and_readonly() {
+        use r16_core_cap::*;
+        let fx = Fx::start("r16corecap2", &[]);
+        let mut terminals = TerminalsConfig::default();
+        let ro_caps = &[
+            (DR, "supported"),
+            (CR, "supported"),
+            (DW, "unavailable"),
+            (CW, "unavailable"),
+        ];
+        let check_ro =
+            |lbl: &str, cfg: &TerminalsConfig, access: TerminalReadAccess<'_>, base: usize| {
+                let listed = fx.call(cfg, access, TERMINAL_LIST_METHOD, false);
+                let got = fx.call(cfg, access, TERMINAL_GET_METHOD, false);
+                assert_eq!(
+                    (&listed["ok"], &got["ok"], fx.rpcs()),
+                    (&json!(true), &json!(true), base + 2)
+                );
+                ck_surf(lbl, &listed, ro_caps);
+                ck_caps(&format!("{lbl}.get"), &got["capabilities"], ro_caps, true);
+            };
+
+        // 1. HERDR_MCP_READONLY=1 suppresses writes; timeout leaves only read direct verbs "unknown".
+        {
+            let _ro = crate::test_env::readonly(true);
+            check_ro("ro", &terminals, LOOP, 0);
+            fx.set_omitting(&["terminal.read"]);
+            let got_no_read = fx.call(&terminals, LOOP, TERMINAL_GET_METHOD, false);
+            assert_eq!((&got_no_read["ok"], fx.rpcs()), (&json!(true), 3));
+            let ro_no_read = &[
+                (&["list", "get"][..], "supported"),
+                (&["read"], "unsupported"),
+                (CR, "supported"),
+                (DW, "unavailable"),
+                (CW, "unavailable"),
+            ];
+            ck_caps("ro.no_read", &got_no_read["capabilities"], ro_no_read, true);
+            let exp_ro = fx.list(cp(), true);
+            assert_eq!(fx.rpcs(), 3);
+            ck_unavail(
+                "ro.expired",
+                &exp_ro,
+                "deadline_exceeded",
+                "unknown",
+                "unavailable",
+            );
+        }
+
+        // 2. RemoteAllowlist suppresses writes even with full Core hello.methods and on timeout.
+        fx.set_omitting(&[]);
+        let grant = crate::config::TerminalRemoteReadGrant {
+            objects: vec!["t7".to_owned()],
+        };
+        terminals
+            .remote_read_allowlist
+            .insert("core".to_owned(), grant);
+        let allowlist = RemoteTerminalAllowlist::from_config(&terminals).unwrap();
+        let access = TerminalReadAccess::RemoteAllowlist(&allowlist);
+        check_ro("remote", &terminals, access, 3);
+        let exp_remote = fx.call(&terminals, access, TERMINAL_LIST_METHOD, true);
+        assert_eq!(fx.rpcs(), 5);
+        ck_unavail(
+            "remote.expired",
+            &exp_remote,
+            "deadline_exceeded",
+            "unknown",
+            "unavailable",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r16_core_capability_evidence_post_hello_list_timeout() {
+        use r16_core_cap::*;
+        let fx = Fx::start("r16corecap3", &["terminal.rm"]);
+        fx.set_timeout(Some("terminal.list"));
+
+        // 1. Successful hello followed by timed-out terminal.list preserves missing terminal.rm
+        //    as "unsupported" on that exact connection, while advertised direct verbs are "unknown".
+        let no_rm = [(&["rm"][..], "unsupported"), (NO_RM, "unknown")];
+        for (lbl, params, bare, rpcs) in [
+            ("post_hello.explicit", cp(), false, 1),
+            ("post_hello.bare", json!({}), true, 2),
+        ] {
+            let resp = fx.list(params, false);
+            assert_eq!(
+                (&resp["ok"], fx.rpcs()),
+                (&json!(bare), rpcs),
+                "{lbl}: {resp}"
+            );
+            if bare {
+                assert_eq!(
+                    (&resp["partial_failures"], &resp["incomplete"]),
+                    (&json!(1), &json!(true))
+                );
+            } else {
+                assert_eq!(resp["code"], json!("core_timeout"), "{resp}");
+            }
+            ck_err(lbl, &resp, "core_timeout", &no_rm);
+        }
+
+        // 2. Readonly restriction takes precedence over missing terminal.rm; missing terminal.read stays "unsupported".
+        fx.set_omitting(&["terminal.read", "terminal.rm"]);
+        {
+            let _ro = crate::test_env::readonly(true);
+            let ro = fx.list(cp(), false);
+            assert_eq!(
+                (&ro["ok"], &ro["code"], fx.rpcs()),
+                (&json!(false), &json!("core_timeout"), 3),
+                "{ro}"
+            );
+            ck_err(
+                "post_hello.ro",
+                &ro,
+                "core_timeout",
+                &[
+                    (&["read"], "unsupported"),
+                    (&["list", "get"], "unknown"),
+                    (DW, "unavailable"),
+                ],
+            );
+        }
+
+        // 3. Pre-hello timeout on the next call (same fixture, zero cross-call caching) stays "unknown".
+        fx.set_timeout(Some("hello"));
+        let pre = fx.list(cp(), false);
+        assert_eq!(
+            (&pre["ok"], &pre["code"], fx.rpcs()),
+            (&json!(false), &json!("core_timeout"), 3),
+            "{pre}"
+        );
+        ck_unavail(
+            "pre_hello.no_cache",
+            &pre,
+            "core_timeout",
+            "unknown",
+            "unknown",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_endpoint_capabilities_honor_writes_allowed() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-cap-ro");
+        let sock = root.join("tui.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &root);
+        let st = FakeTuiState {
+            panes: vec![sample_tui_pane("t1")],
+            read_text_by_pane: vec![],
+        };
+        let fake = FakeTuiServer::start(&sock, st);
+        let tui = TuiEndpointConfig::Configured(sock);
+        let grant = json!({"remote_read_allowlist": {"tui": {"objects": ["w1:p1"]}}});
+        let cfg: TerminalsConfig = serde_json::from_value(grant).unwrap();
+        let allow = RemoteTerminalAllowlist::from_config(&cfg).unwrap();
+        let rw = tui_terminal::capabilities_json();
+        let mut ro = rw.clone();
+        (ro["exec"], ro["dispatch_agent"]) = (json!("unavailable"), json!("unavailable"));
+        let f = terminal_readonly_call_with_access_and_deadline;
+        let dl = r16_core_cap::dl(false);
+        use TerminalReadAccess::*;
+        for (lbl, is_ro, acc, want) in [
+            ("rw", false, LoopbackUnrestricted, &rw),
+            ("ro", true, LoopbackUnrestricted, &ro),
+            ("remote", false, RemoteAllowlist(&allow), &ro),
+        ] {
+            let _ro = is_ro.then(|| crate::test_env::readonly(true));
+            let c = |m, p| f(&cfg, &CoreEndpointConfig::Disabled, &tui, acc, m, &p, dl);
+            let l = c(TERMINAL_LIST_METHOD, json!({"backend_instance": "tui"}));
+            let g = c(TERMINAL_GET_METHOD, json!({"target": "tui:w1:p1"}));
+            for s in [&l["endpoints"][0], &l["terminals"][0], &g] {
+                assert_eq!(&s["capabilities"], want, "{lbl}: {s}");
+            }
+        }
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r16_tui_rex_tmux_provider_timeout_capabilities_unknown() {
+        use crate::config::TerminalRemoteReadGrant as Grant;
+        use TerminalBackendKind as K;
+        use r16_core_cap::{LOOP, ck_unavail, dl};
+
+        let fx = Mp1Providers::launch_mp1("r16-provider-timeout").await;
+        let mut t = fx.terminals();
+        let sock = fx.tmux_sock.to_string_lossy().into_owned();
+        t.tmux.insert("tm_ro".into(), sock);
+        let before = fx.counts();
+        let (d, u, n) = ("deadline_exceeded", "unknown", "unavailable");
+
+        fn ck(resp: &Value, k: K, inst: &str, rsn: &str, r: &str, w: &str) {
+            let row = resp["providers"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|x| x["instance"] == inst))
+                .unwrap_or_else(|| panic!("missing '{inst}' in {resp}"));
+            assert_eq!(row["kind"], provider_kind_str(k));
+            assert_eq!(row["available"], false);
+            assert_eq!(row["reason"], rsn);
+            for desc in TERMINAL_VERB_DESCRIPTORS {
+                let want = match desc.support(k) {
+                    VerbSupport::Undeclared => continue,
+                    VerbSupport::Unsupported => "unsupported",
+                    VerbSupport::Read => r,
+                    VerbSupport::Write(_) => w,
+                };
+                assert_eq!(row["capabilities"][desc.verb], want, "{inst}.{}", desc.verb);
+            }
+        }
+
+        let call = |cfg: &TerminalsConfig, core: &CoreEndpointConfig, access, params: Value| {
+            let resp = handle_list_with_builtins_and_options(
+                cfg,
+                core,
+                &fx.tui_cfg,
+                access,
+                &params,
+                None,
+                dl(true),
+                resolve_tmux_binary,
+                Some(&fx.tmux_wrapper),
+                false,
+            );
+            assert_eq!(fx.counts(), before);
+            resp
+        };
+
+        let rows = [
+            (K::Tui, "tui", u),
+            (K::Rex, "rx1", u),
+            (K::Tmux, "tm1", u),
+            (K::Tmux, "tm_ro", n),
+        ];
+        // Bare & explicit-instance expired deadlines (tui/rex/core + opposing tmux opt-in).
+        let bare = call(&t, &fx.core_cfg, LOOP, json!({}));
+        assert!(
+            bare["ok"] == true && bare["incomplete"] == true && bare["deadline_exceeded"] == true
+        );
+        assert_eq!(bare["partial_failures"], 5);
+        ck_unavail("core", &bare, d, u, u);
+        for (k, inst, w) in rows {
+            ck(&bare, k, inst, d, u, w);
+            let exp = call(&t, &fx.core_cfg, LOOP, json!({"backend_instance": inst}));
+            assert!(exp["ok"] == false && exp["code"] == d);
+            assert!(exp["incomplete"] == true && exp["deadline_exceeded"] == true);
+            ck(&exp, k, inst, d, u, w);
+        }
+
+        // Readonly env and RemoteAllowlist keep writes "unavailable" across all four providers.
+        let ro = {
+            let _ro = crate::test_env::readonly(true);
+            call(&t, &fx.core_cfg, LOOP, json!({}))
+        };
+        let mut rt = t.clone();
+        for (a, o) in [
+            ("tui", "w1:p1"),
+            ("rx1", "session:s1/block:b1"),
+            ("tm1", "%0"),
+            ("tm_ro", "%0"),
+        ] {
+            let objects = vec![o.into()];
+            rt.remote_read_allowlist.insert(a.into(), Grant { objects });
+        }
+        let allow = RemoteTerminalAllowlist::from_config(&rt).unwrap();
+        let (dis_c, dis_t) = (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled);
+        let rem = call(
+            &allow.project_terminals(&rt),
+            &dis_c,
+            TerminalReadAccess::RemoteAllowlist(&allow),
+            json!({}),
+        );
+        for resp in [ro, rem] {
+            for (k, inst, _) in rows {
+                ck(&resp, k, inst, d, u, n);
+            }
+        }
+
+        // Probe-error timeouts, offline/PTY non-reclassification, static unsupported, disabled tui.
+        let cfg = TerminalsConfig {
+            tmux_write_opt_in: ["tm_opt".into(), "tm_off".into()].into(),
+            ..Default::default()
+        };
+        let cases = [
+            (K::Tmux, "tm_opt", "tmux_timeout", u, u),
+            (K::Tmux, "tm_no", "tmux_timeout", u, n),
+            (K::Tui, "tui", "tui_timeout", u, u),
+            (K::Tmux, "tm_off", "socket_not_found", n, n),
+            (K::Rex, "rx_off", "endpoint_unavailable", n, n),
+            (K::Pty, "pty", d, n, n),
+        ];
+        let mut pv = ProviderInventory::new(cases.len());
+        for (k, inst, reason, _, _) in cases {
+            pv.err(k, inst, None, None, reason);
+        }
+        let pv_json = |p: ProviderInventory| json!({"providers": p.into_json(&cfg, &dis_c, &dis_t, LOOP, None)});
+        let probe = pv_json(pv);
+        for (k, inst, reason, r, w) in cases {
+            ck(&probe, k, inst, reason, r, w);
+        }
+        let off = pv_json(ProviderInventory::new(0));
+        ck(&off, K::Tui, "tui", "provider_disabled", n, n);
     }
 }

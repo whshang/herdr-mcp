@@ -2700,12 +2700,48 @@ pub fn herdr_core_explicit_readonly_call(
     herdr_core_explicit_call_with_deadline(selection, admitted_core_client, method, params, None)
 }
 
+pub(crate) fn herdr_core_explicit_readonly_call_with_hello_methods(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&HerdrCoreClient>,
+    method: &str,
+    params: &Value,
+) -> (Value, Option<BTreeSet<String>>) {
+    let mut negotiated_methods = None;
+    let resp = herdr_core_explicit_call_with_deadline_inner(
+        selection,
+        admitted_core_client,
+        method,
+        params,
+        None,
+        Some(&mut negotiated_methods),
+    );
+    (resp, negotiated_methods)
+}
+
 pub(crate) fn herdr_core_explicit_call_with_deadline(
     selection: &RuntimeBackendSelection,
     admitted_core_client: Option<&HerdrCoreClient>,
     method: &str,
     params: &Value,
     deadline: Option<Instant>,
+) -> Value {
+    herdr_core_explicit_call_with_deadline_inner(
+        selection,
+        admitted_core_client,
+        method,
+        params,
+        deadline,
+        None,
+    )
+}
+
+fn herdr_core_explicit_call_with_deadline_inner(
+    selection: &RuntimeBackendSelection,
+    admitted_core_client: Option<&HerdrCoreClient>,
+    method: &str,
+    params: &Value,
+    deadline: Option<Instant>,
+    negotiated_methods_out: Option<&mut Option<BTreeSet<String>>>,
 ) -> Value {
     let _ = deadline;
     match method {
@@ -2876,6 +2912,9 @@ pub(crate) fn herdr_core_explicit_call_with_deadline(
                 call_timeout,
                 false,
                 |hello, peer_pid, stream| {
+                    if let Some(slot) = negotiated_methods_out {
+                        *slot = Some(hello.methods.clone());
+                    }
                     hc_require_method(&hello, "terminal.list")
                         .map_err(HcSessionFailure::pre_business)?;
                     let mut rpc_params = Map::new();
@@ -3007,6 +3046,9 @@ pub(crate) fn herdr_core_explicit_call_with_deadline(
                         call_timeout,
                     )
                     .map_err(HcSessionFailure::business_transport)?;
+                    if let Some(slot) = negotiated_methods_out {
+                        *slot = Some(hello.methods);
+                    }
                     Ok(json!({
                         "ok": true,
                         "runtime": "herdr-core",
