@@ -64,7 +64,8 @@ use crate::progressive_skills::{
 use crate::runtime_adapter::{
     HC_TERMINAL_SEND_MAX_BYTES, HC_TERMINALS_LIST_MAX_ITEMS, HERDR_CORE_PROTOCOL_GENERATION,
     RuntimeBackend, RuntimeBackendSelection, herdr_core_explicit_call_with_deadline,
-    herdr_core_explicit_readonly_call, parse_hello_result, validate_core_spawn_cwd,
+    herdr_core_explicit_readonly_call, herdr_core_explicit_readonly_call_with_hello_methods,
+    parse_hello_result, validate_core_spawn_cwd,
 };
 use crate::state_store::{OperationLedgerInput, StateStore};
 use crate::tmux_terminal::{
@@ -183,6 +184,25 @@ pub(crate) fn capabilities_json() -> Value {
     })
 }
 
+/// Direct Core RPC methods required by each Core terminal verb (including
+/// unconditional preconditions such as `terminal.get`). Composite verbs
+/// (`search`, `wait`, `events`, `label`, `exec`) and static unsupported
+/// verbs (`dispatch_agent`) return `None`.
+pub(crate) fn direct_required_rpc_methods(verb: &str) -> Option<&'static [&'static str]> {
+    match verb {
+        "list" => Some(&["terminal.list"]),
+        "get" => Some(&["terminal.get"]),
+        "read" => Some(&["terminal.get", "terminal.read"]),
+        "run" => Some(&["terminal.run"]),
+        "send" => Some(&["terminal.get", "terminal.send"]),
+        "keys" => Some(&["terminal.get", "terminal.keys"]),
+        "kill" => Some(&["terminal.get", "terminal.kill"]),
+        "rm" => Some(&["terminal.get", "terminal.rm"]),
+        "put" => Some(&["terminal.get", "terminal.put"]),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct CoreEndpointInfo {
     pub(crate) endpoint_identity: String,
@@ -271,10 +291,17 @@ impl CoreTerminalRecord {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct CoreListResult {
     pub(crate) info: CoreEndpointInfo,
+    pub(crate) hello_methods: Option<BTreeSet<String>>,
     pub(crate) terminals: Vec<CoreTerminalRecord>,
     pub(crate) total_count: usize,
     pub(crate) truncated: bool,
     pub(crate) hidden_finished: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct CoreListError {
+    pub(crate) error: CoreError,
+    pub(crate) hello_methods: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -289,6 +316,7 @@ pub(crate) struct ParsedCoreTerminalRef {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct ResolvedCoreTarget {
     pub(crate) info: CoreEndpointInfo,
+    pub(crate) hello_methods: Option<BTreeSet<String>>,
     pub(crate) record: CoreTerminalRecord,
     pub(crate) endpoint_generation_changed: bool,
     pub(crate) previous_endpoint_generation: Option<String>,
@@ -644,7 +672,7 @@ pub(crate) fn list_endpoint(
     socket_path: &Path,
     deadline: Instant,
 ) -> Result<CoreListResult, CoreError> {
-    list_endpoint_with_all(socket_path, None, deadline)
+    list_endpoint_with_all(socket_path, None, deadline).map_err(|err| err.error)
 }
 
 /// Lists terminals from the built-in local Core endpoint (metadata only, no body),
@@ -653,11 +681,15 @@ pub(crate) fn list_endpoint_with_all(
     socket_path: &Path,
     all: Option<bool>,
     deadline: Instant,
-) -> Result<CoreListResult, CoreError> {
+) -> Result<CoreListResult, CoreListError> {
+    let map_err_none = |error: CoreError| CoreListError {
+        error,
+        hello_methods: None,
+    };
     if Instant::now() >= deadline {
-        return Err(CoreError::deadline_exceeded(
+        return Err(map_err_none(CoreError::deadline_exceeded(
             "overall terminal.list deadline exceeded before contacting the core endpoint",
-        ));
+        )));
     }
     let selection = core_selection(socket_path);
     let mut params = Map::new();
@@ -665,28 +697,31 @@ pub(crate) fn list_endpoint_with_all(
     if let Some(all) = all {
         params.insert("all".to_owned(), json!(all));
     }
-    let resp = herdr_core_explicit_readonly_call(
+    let (resp, hello_methods) = herdr_core_explicit_readonly_call_with_hello_methods(
         &selection,
         None,
         CORE_TERMINALS_LIST_METHOD,
         &Value::Object(params),
     );
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(map_core_rpc_error(&resp, socket_path, deadline));
+        return Err(CoreListError {
+            error: map_core_rpc_error(&resp, socket_path, deadline),
+            hello_methods,
+        });
     }
-    let info = extract_endpoint_info(&resp)?;
+    let info = extract_endpoint_info(&resp).map_err(map_err_none)?;
     let raw_terminals = resp
         .get("terminals")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            CoreError::new(
+            map_err_none(CoreError::new(
                 "parse_error",
                 "herdr-core terminal.list missing terminals[]",
-            )
+            ))
         })?;
     let mut terminals = Vec::with_capacity(raw_terminals.len());
     for entry in raw_terminals {
-        terminals.push(parse_terminal_record(entry)?);
+        terminals.push(parse_terminal_record(entry).map_err(map_err_none)?);
     }
     let total_count = resp
         .get("total_count")
@@ -703,6 +738,7 @@ pub(crate) fn list_endpoint_with_all(
         .unwrap_or(0);
     Ok(CoreListResult {
         info,
+        hello_methods,
         terminals,
         total_count,
         truncated,
@@ -781,7 +817,7 @@ pub(crate) fn resolve_single_terminal(
     }
 
     let selection = core_selection(socket_path);
-    let resp = herdr_core_explicit_readonly_call(
+    let (resp, hello_methods) = herdr_core_explicit_readonly_call_with_hello_methods(
         &selection,
         None,
         CORE_TERMINALS_GET_METHOD,
@@ -831,6 +867,7 @@ pub(crate) fn resolve_single_terminal(
 
     Ok(ResolvedCoreTarget {
         info,
+        hello_methods,
         record,
         endpoint_generation_changed,
         previous_endpoint_generation,
