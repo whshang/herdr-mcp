@@ -2112,6 +2112,10 @@ pub(super) mod joined {
                 }
                 "precheck_stock_then_chmod_0111_binary" => Some(Box::new(move || {
                     fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o111)).unwrap();
+                    assert_eq!(
+                        fs::read(&installed_bin).unwrap_err().kind(),
+                        std::io::ErrorKind::PermissionDenied
+                    );
                 })),
                 _ => None,
             };
@@ -7949,7 +7953,7 @@ pub(super) mod joined {
     }
 
     #[test]
-    fn legacy_worker_production_bridge_accepts_1_5_1_and_refuses_non_1_5_or_mismatch() {
+    fn legacy_worker_production_bridge_accepts_1_5_1_and_1_6_0_but_refuses_invalid_targets() {
         let _guard = crate::test_env::lock();
 
         // 1. Valid 1.5.1 and 1.6.0 manifests + qualification + job are bridged end-to-end (exit 75).

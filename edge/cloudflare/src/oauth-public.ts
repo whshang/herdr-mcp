@@ -60,6 +60,7 @@ import type {
   OAuthCodeRecord,
   OAuthConnectorRecord,
   OAuthConnectorGrantRecord,
+  OAuthFailureReason,
 } from "./oauth-store-do.js";
 import { MCP_SERVER_VERSION } from "./version.js";
 
@@ -184,6 +185,7 @@ export interface OAuthPublicStore {
   issueTokens(input: TokenIssueInput): Promise<IssuedTokenPair | null>;
   issueAutomationAccess(input: Omit<TokenIssueInput, "refresh_ttl_sec" | "connector_id" | "grant_generation">): Promise<IssuedAccessToken | null>;
   exchangeRefresh(input: RefreshExchangeInput): Promise<IssuedTokenPair | null>;
+  recordTokenExchangeFailure?(codeHash: string, reason: OAuthFailureReason, nowMs: number): Promise<void>;
 }
 
 export interface OAuthPublicOptions {
@@ -909,7 +911,188 @@ async function resolveCimdClient(
   };
 }
 
-/** Resolve DCR clients plus URL-based Client ID Metadata Documents (CIMD). */
+function validateRegistrationRedirectUri(rawUri: string, allowLoopbackHttp: boolean): boolean {
+  if (!rawUri || rawUri.includes("*") || /\s/.test(rawUri)) return false;
+  for (let i = 0; i < rawUri.length; i += 1) {
+    const code = rawUri.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUri);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  if (parsed.protocol === "https:") {
+    return Boolean(parsed.hostname);
+  }
+  if (allowLoopbackHttp && parsed.protocol === "http:") {
+    return parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
+  }
+  return false;
+}
+
+function decodeFormUrlComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, "%20"));
+  } catch {
+    return null;
+  }
+}
+
+type ExtractedClientCredentials =
+  | {
+      ok: true;
+      clientId: string;
+      secret: string;
+      method: "basic" | "post" | "assertion" | "none";
+      hasBasic: boolean;
+      assertion: string;
+      assertionType: string;
+    }
+  | {
+      ok: false;
+      hasBasic: boolean;
+      oauthError: "invalid_request" | "invalid_client";
+      description: string;
+      failureReason: OAuthFailureReason;
+    };
+
+function extractClientCredentials(
+  request: Request,
+  first: (key: string) => string,
+  maxParamBytes: number,
+): ExtractedClientCredentials {
+  const bodyClientId = first("client_id");
+  const bodySecret = first("client_secret");
+  const assertion = first("client_assertion");
+  const assertionType = first("client_assertion_type");
+  const rawAuth = (request.headers.get("authorization") ?? "").trim();
+  const hasBasic = /^basic(?:$|\s)/i.test(rawAuth);
+
+  if (hasBasic) {
+    const match = /^basic\s+([A-Za-z0-9+/=]+)$/i.exec(rawAuth);
+    if (!match) {
+      return {
+        ok: false,
+        hasBasic: true,
+        oauthError: "invalid_client",
+        description: "malformed HTTP Basic authorization header",
+        failureReason: "invalid_client",
+      };
+    }
+    let decoded: string;
+    try {
+      decoded = atob(match[1]);
+    } catch {
+      return {
+        ok: false,
+        hasBasic: true,
+        oauthError: "invalid_client",
+        description: "malformed HTTP Basic authorization header",
+        failureReason: "invalid_client",
+      };
+    }
+    const colon = decoded.indexOf(":");
+    if (colon < 0) {
+      return {
+        ok: false,
+        hasBasic: true,
+        oauthError: "invalid_client",
+        description: "malformed HTTP Basic credentials",
+        failureReason: "invalid_client",
+      };
+    }
+    const basicClientId = decodeFormUrlComponent(decoded.slice(0, colon));
+    const basicSecret = decodeFormUrlComponent(decoded.slice(colon + 1));
+    if (
+      basicClientId === null ||
+      basicSecret === null ||
+      !basicClientId ||
+      basicClientId.length > maxParamBytes ||
+      basicSecret.length > maxParamBytes
+    ) {
+      return {
+        ok: false,
+        hasBasic: true,
+        oauthError: "invalid_client",
+        description: "invalid HTTP Basic client credentials",
+        failureReason: "invalid_client",
+      };
+    }
+    // RFC 6749 §2.3: clients MUST NOT use more than one authentication method.
+    if (bodySecret !== "" || assertion !== "") {
+      return {
+        ok: false,
+        hasBasic: true,
+        oauthError: "invalid_request",
+        description: "multiple client authentication methods are not allowed",
+        failureReason: "client_auth_method_mismatch",
+      };
+    }
+    if (bodyClientId !== "" && bodyClientId !== basicClientId) {
+      return {
+        ok: false,
+        hasBasic: true,
+        oauthError: "invalid_request",
+        description: "conflicting client_id between HTTP Basic and request body",
+        failureReason: "invalid_client",
+      };
+    }
+    return {
+      ok: true,
+      clientId: basicClientId,
+      secret: basicSecret,
+      method: "basic",
+      hasBasic: true,
+      assertion: "",
+      assertionType: "",
+    };
+  }
+
+  if (assertion !== "" && bodySecret !== "") {
+    return {
+      ok: false,
+      hasBasic: false,
+      oauthError: "invalid_request",
+      description: "multiple client authentication methods are not allowed",
+      failureReason: "client_auth_method_mismatch",
+    };
+  }
+
+  if (bodyClientId.length > maxParamBytes || bodySecret.length > maxParamBytes) {
+    return {
+      ok: false,
+      hasBasic: false,
+      oauthError: "invalid_client",
+      description: "client credential exceeds maximum size",
+      failureReason: "invalid_client",
+    };
+  }
+
+  return {
+    ok: true,
+    clientId: bodyClientId,
+    secret: bodySecret,
+    method: assertion !== "" ? "assertion" : bodySecret !== "" ? "post" : "none",
+    hasBasic: false,
+    assertion,
+    assertionType,
+  };
+}
+
+function normalizeRequestedScope(scopeParam: string): { ok: true; scope: string } | { ok: false } {
+  const trimmed = scopeParam.trim();
+  if (!trimmed) return { ok: true, scope: OAUTH_SCOPE };
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0 || tokens.some((token) => token !== OAUTH_SCOPE)) {
+    return { ok: false };
+  }
+  return { ok: true, scope: OAUTH_SCOPE };
+}
+
+/** Resolve DCR / managed clients plus URL-based Client ID Metadata Documents (CIMD). */
 async function resolveClient(
   clientId: string,
   store: OAuthPublicStore,
@@ -918,7 +1101,10 @@ async function resolveClient(
   maxParamBytes: number,
 ): Promise<OAuthClientRecord | null> {
   const existing = await store.getClient(clientId);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.status === "revoked") return null;
+    return existing;
+  }
 
   // Preserve ChatGPT's established private_key_jwt flow without an extra
   // metadata fetch; its redirect URI remains constrained by the allowlist.
@@ -937,14 +1123,53 @@ async function resolveClient(
   return resolveCimdClient(clientId, fetchFn, nowSec, maxParamBytes);
 }
 
-async function authenticateClient(
+async function verifyClientSecretAuth(
   client: OAuthClientRecord,
-  presentedSecret: string,
-): Promise<boolean> {
-  if (client.token_endpoint_auth_method === "none") return true;
-  if (!presentedSecret || !client.client_secret_hash) return false;
-  const hash = await sha256Hex(presentedSecret);
-  return timingSafeStringEqual(client.client_secret_hash, hash);
+  creds: Extract<ExtractedClientCredentials, { ok: true }>,
+): Promise<{ ok: true } | { ok: false; description: string; failureReason: OAuthFailureReason }> {
+  if (client.token_endpoint_auth_method === "none") {
+    if (creds.method !== "none") {
+      return {
+        ok: false,
+        description: "public client registered with auth_method 'none' must not present a client_secret",
+        failureReason: "client_auth_method_mismatch",
+      };
+    }
+    return { ok: true };
+  }
+  if (client.token_endpoint_auth_method === "client_secret_basic") {
+    if (creds.method !== "basic") {
+      return {
+        ok: false,
+        description: "client requires HTTP Basic authentication (client_secret_basic)",
+        failureReason: "client_auth_method_mismatch",
+      };
+    }
+  } else if (client.token_endpoint_auth_method === "client_secret_post") {
+    if (creds.method !== "post") {
+      return {
+        ok: false,
+        description: "client requires form/body secret authentication (client_secret_post)",
+        failureReason: "client_auth_method_mismatch",
+      };
+    }
+  }
+  if (!creds.secret || !client.client_secret_hash) {
+    return {
+      ok: false,
+      description: "client authentication failed",
+      failureReason: "invalid_client_secret",
+    };
+  }
+  const hash = await sha256Hex(creds.secret);
+  if (!timingSafeStringEqual(client.client_secret_hash, hash)) {
+    return {
+      ok: false,
+      description: "client authentication failed",
+      failureReason: "invalid_client_secret",
+    };
+  }
+  return { ok: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -973,8 +1198,23 @@ function tokenError(
   error: string,
   description: string,
   status = 400,
+  extraHeaders: Record<string, string> = {},
 ): Response {
-  return ctx.json({ error, error_description: description }, status, { "cache-control": "no-store" });
+  return ctx.json(
+    { error, error_description: description },
+    status,
+    { "cache-control": "no-store", "pragma": "no-cache", ...extraHeaders },
+  );
+}
+
+function invalidClientResponse(
+  ctx: HandlerCtx,
+  description: string,
+  hasBasic: boolean,
+): Response {
+  return hasBasic
+    ? tokenError(ctx, "invalid_client", description, 401, { "www-authenticate": 'Basic realm="oauth"' })
+    : tokenError(ctx, "invalid_client", description, 400);
 }
 
 /** Unexpected store/issuance failure — never leaks internal response details. */
@@ -1003,14 +1243,40 @@ async function handleRegister(request: Request, ctx: HandlerCtx): Promise<Respon
   if (redirectUris.length === 0) {
     return tokenError(ctx, "invalid_client_metadata", "redirect_uris is required");
   }
+  for (const uri of redirectUris) {
+    if (!validateRegistrationRedirectUri(uri, true)) {
+      return tokenError(
+        ctx,
+        "invalid_client_metadata",
+        "redirect_uris must be exact HTTPS URLs (or RFC 8252 127.0.0.1/[::1] loopback) with no fragments, credentials, or wildcards",
+      );
+    }
+  }
   const requestedGrants = Array.isArray(body["grant_types"])
     ? (body["grant_types"] as unknown[]).filter((g): g is string => typeof g === "string")
     : ["authorization_code", "refresh_token"];
   const grantTypes = requestedGrants.filter(
     (g) => g === "authorization_code" || g === "refresh_token",
   );
-  const authMethod: "none" | "client_secret_post" =
-    body["token_endpoint_auth_method"] === "client_secret_post" ? "client_secret_post" : "none";
+  const rawAuthMethod = body["token_endpoint_auth_method"];
+  if (
+    rawAuthMethod !== undefined &&
+    rawAuthMethod !== "none" &&
+    rawAuthMethod !== "client_secret_post" &&
+    rawAuthMethod !== "client_secret_basic"
+  ) {
+    return tokenError(
+      ctx,
+      "invalid_client_metadata",
+      "token_endpoint_auth_method must be none, client_secret_post, or client_secret_basic",
+    );
+  }
+  const authMethod: "none" | "client_secret_post" | "client_secret_basic" =
+    rawAuthMethod === "client_secret_post"
+      ? "client_secret_post"
+      : rawAuthMethod === "client_secret_basic"
+        ? "client_secret_basic"
+        : "none";
   const scope =
     typeof body["scope"] === "string" && body["scope"] !== "" && body["scope"].length <= ctx.maxParamBytes
       ? body["scope"]
@@ -1292,7 +1558,7 @@ async function handleAuthorizePoll(url: URL, ctx: HandlerCtx): Promise<Response>
   return ctx.json({ status: "approved", redirect: location }, 200, { "cache-control": "no-store" });
 }
 
-/** RFC 6749 token endpoint: authorization_code + refresh_token (rotating). */
+/** RFC 6749 token endpoint: authorization_code + refresh_token (rotating) + client_credentials. */
 async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response> {
   const bodyResult = await readRequestBody(request, ctx.maxBodyBytes);
   if (!bodyResult.ok) {
@@ -1305,24 +1571,32 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
   }
   const body = bodyResult.value;
   const first = (k: string): string => firstOf(body[k]);
-  let clientId = first("client_id");
-  let presentedSecret = first("client_secret");
   const grantType = first("grant_type");
+  const nowMs = ctx.nowMs();
+  const nowSec = Math.floor(nowMs / 1000);
+  const rawCodeForDiag = grantType === "authorization_code" ? first("code") : "";
+  const codeHashForDiagPromise =
+    rawCodeForDiag && rawCodeForDiag.length <= ctx.maxParamBytes
+      ? hashOpaqueToken(rawCodeForDiag)
+      : null;
 
-  // RFC 6749 §2.3.1 HTTP Basic client authentication fallback.
-  const authHeader = request.headers.get("authorization") ?? "";
-  if (authHeader.startsWith("Basic ")) {
+  const recordDiagFailure = async (reason: OAuthFailureReason): Promise<void> => {
+    if (!codeHashForDiagPromise || !ctx.store.recordTokenExchangeFailure) return;
     try {
-      const decoded = atob(authHeader.slice(6).trim());
-      const idx = decoded.indexOf(":");
-      if (idx >= 0) {
-        if (!clientId) clientId = decodeURIComponent(decoded.slice(0, idx));
-        if (!presentedSecret) presentedSecret = decodeURIComponent(decoded.slice(idx + 1));
-      }
+      await ctx.store.recordTokenExchangeFailure(await codeHashForDiagPromise, reason, nowMs);
     } catch {
-      /* malformed Basic header — ignore */
+      // Diagnostic recording is best-effort and never masks OAuth responses.
     }
+  };
+
+  const creds = extractClientCredentials(request, first, ctx.maxParamBytes);
+  if (!creds.ok) {
+    await recordDiagFailure(creds.failureReason);
+    return creds.oauthError === "invalid_client"
+      ? invalidClientResponse(ctx, creds.description, creds.hasBasic)
+      : tokenError(ctx, "invalid_request", creds.description, 400);
   }
+  const clientId = creds.clientId;
 
   const requestedResource = first("resource") ?? "";
   let resource = normalizeResource(ctx.identity, requestedResource);
@@ -1337,34 +1611,36 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
     }
   }
   if (!resource) {
+    await recordDiagFailure("resource_mismatch");
     return tokenError(
       ctx,
       "invalid_target",
       `resource must be ${ctx.identity.issuer} or ${ctx.identity.resource}`,
     );
   }
-  const nowMs = ctx.nowMs();
-  const nowSec = Math.floor(nowMs / 1000);
+
   const client = clientId ? await resolveClient(clientId, ctx.store, nowSec, ctx.fetchFn, ctx.maxParamBytes) : null;
   if (!clientId || !client) {
-    return tokenError(ctx, "invalid_client", "unknown client_id");
+    await recordDiagFailure("invalid_client");
+    return invalidClientResponse(ctx, "unknown client_id", creds.hasBasic);
   }
 
   // CIMD private_key_jwt (OpenAI): verify client_assertion against ChatGPT JWKS.
-  const assertion = first("client_assertion");
-  const assertionType = first("client_assertion_type");
-  if (assertion) {
-    if (assertionType && assertionType !== JWT_BEARER) {
-      return tokenError(ctx, "invalid_client", "unsupported client_assertion_type");
+  if (creds.method === "assertion") {
+    if (creds.assertionType && creds.assertionType !== JWT_BEARER) {
+      await recordDiagFailure("client_auth_method_mismatch");
+      return invalidClientResponse(ctx, "unsupported client_assertion_type", false);
     }
-    if ((assertion.length > ctx.maxParamBytes || clientId.length > ctx.maxParamBytes)) {
-      return tokenError(ctx, "invalid_client", "client_assertion too large");
+    if (creds.assertion.length > ctx.maxParamBytes || clientId.length > ctx.maxParamBytes) {
+      await recordDiagFailure("invalid_client");
+      return invalidClientResponse(ctx, "client_assertion too large", false);
     }
     if (!isChatgptOAuthClientId(clientId)) {
-      return tokenError(ctx, "invalid_client", "client_assertion requires CIMD client_id");
+      await recordDiagFailure("client_auth_method_mismatch");
+      return invalidClientResponse(ctx, "client_assertion requires CIMD client_id", false);
     }
     const verdict = await verifyChatgptPrivateKeyJwt(
-      assertion,
+      creds.assertion,
       clientId,
       ctx.identity.issuer,
       nowSec,
@@ -1374,22 +1650,29 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
         : [],
     );
     if (!verdict.ok) {
-      return tokenError(ctx, "invalid_client", "client_assertion verification failed");
+      await recordDiagFailure("invalid_client_secret");
+      return invalidClientResponse(ctx, "client_assertion verification failed", false);
     }
-  } else if (!(await authenticateClient(client, presentedSecret))) {
-    return tokenError(ctx, "invalid_client", "client authentication failed");
+  } else {
+    const secretVerdict = await verifyClientSecretAuth(client, creds);
+    if (!secretVerdict.ok) {
+      await recordDiagFailure(secretVerdict.failureReason);
+      return invalidClientResponse(ctx, secretVerdict.description, creds.hasBasic);
+    }
   }
 
+  const tokenHeaders = { "cache-control": "no-store", "pragma": "no-cache" };
+
   if (grantType === "client_credentials") {
-    const scopeParam = first("scope");
+    const scopeCheck = normalizeRequestedScope(first("scope"));
     if (!client.grant_types.includes("client_credentials")) {
       return tokenError(ctx, "unauthorized_client", "client_credentials is not enabled for this client");
     }
-    if (client.token_endpoint_auth_method !== "client_secret_post" || assertion) {
-      return tokenError(ctx, "invalid_client", "automation clients require client_secret authentication");
+    if (client.token_endpoint_auth_method !== "client_secret_post" || creds.method === "assertion") {
+      return invalidClientResponse(ctx, "automation clients require client_secret authentication", creds.hasBasic);
     }
-    if (scopeParam && scopeParam !== OAUTH_SCOPE) {
-      return tokenError(ctx, "invalid_scope", `unsupported scope '${scopeParam}'`);
+    if (!scopeCheck.ok) {
+      return tokenError(ctx, "invalid_scope", `unsupported scope '${first("scope")}'`);
     }
     const token = await ctx.store.issueAutomationAccess({
       client_id: clientId,
@@ -1398,23 +1681,32 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
       access_ttl_sec: Math.min(ctx.accessTtlSec, AUTOMATION_ACCESS_TTL_S),
     });
     if (!token) return tokenError(ctx, "invalid_grant", "automation client is revoked or not authorized");
-    return ctx.json(token, 200, { "cache-control": "no-store" });
+    return ctx.json(token, 200, tokenHeaders);
   }
 
   if (grantType === "authorization_code") {
+    if (!client.grant_types.includes("authorization_code")) {
+      await recordDiagFailure("invalid_client");
+      return tokenError(ctx, "unauthorized_client", "client does not support authorization_code");
+    }
     const code = first("code");
     const redirectUri = first("redirect_uri");
     const codeVerifier = first("code_verifier");
     const scopeParam = first("scope");
-    if (scopeParam && scopeParam !== OAUTH_SCOPE) {
+    const scopeCheck = normalizeRequestedScope(scopeParam);
+    if (!scopeCheck.ok) {
+      await recordDiagFailure("scope_not_supported");
       return tokenError(ctx, "invalid_scope", `unsupported scope '${scopeParam}'`);
     }
-    if (!code) {
+    if (!code || code.length > ctx.maxParamBytes) {
       return tokenError(ctx, "invalid_grant", "code is required");
     }
-    const codeHash = await hashOpaqueToken(code);
+    const codeHash = await (codeHashForDiagPromise ?? hashOpaqueToken(code));
     const consumed = await ctx.store.consumeCode(codeHash, nowMs); // one-use: consumed before validation
     if (!consumed.ok) {
+      await recordDiagFailure(
+        consumed.code === "expired" ? "authorization_code_expired" : "authorization_code_consumed",
+      );
       return tokenError(
         ctx,
         "invalid_grant",
@@ -1423,21 +1715,31 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
     }
     const entry = consumed.record;
     if (nowMs > entry.expires_at) {
+      await recordDiagFailure("authorization_code_expired");
       return tokenError(ctx, "invalid_grant", "authorization code expired");
     }
     if (!timingSafeStringEqual(entry.client_id, clientId)) {
+      await recordDiagFailure("invalid_client");
       return tokenError(ctx, "invalid_grant", "code was issued to a different client");
     }
     if (!timingSafeStringEqual(entry.redirect_uri, redirectUri)) {
+      await recordDiagFailure("redirect_uri_mismatch");
       return tokenError(ctx, "invalid_grant", "redirect_uri mismatch");
     }
     if (!timingSafeStringEqual(entry.resource, resource)) {
+      await recordDiagFailure("resource_mismatch");
       return tokenError(ctx, "invalid_target", "resource mismatch");
     }
+    if (!codeVerifier) {
+      await recordDiagFailure("pkce_verifier_missing");
+      return tokenError(ctx, "invalid_grant", "PKCE verification failed");
+    }
     if (!(await verifyPkceS256(codeVerifier, entry.code_challenge))) {
+      await recordDiagFailure("pkce_verification_failed");
       return tokenError(ctx, "invalid_grant", "PKCE verification failed");
     }
     if (!entry.connector_id || !entry.grant_generation) {
+      await recordDiagFailure("token_issue_failed");
       return tokenError(ctx, "invalid_grant", "authorization code is missing Connector grant identity");
     }
     const pair = await ctx.store.issueTokens({
@@ -1449,11 +1751,18 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
       access_ttl_sec: ctx.accessTtlSec,
       refresh_ttl_sec: ctx.refreshTtlSec,
     });
-    if (!pair) return tokenError(ctx, "server_error", "token issuance failed");
-    return ctx.json(pair, 200, { "cache-control": "no-store" });
+    if (!pair) {
+      const conn = await ctx.store.getConnector(entry.connector_id);
+      await recordDiagFailure(conn?.status === "revoked" ? "grant_revoked" : "token_issue_failed");
+      return tokenError(ctx, "server_error", "token issuance failed");
+    }
+    return ctx.json(pair, 200, tokenHeaders);
   }
 
   if (grantType === "refresh_token") {
+    if (!client.grant_types.includes("refresh_token")) {
+      return tokenError(ctx, "unauthorized_client", "client does not support refresh_token");
+    }
     const rt = first("refresh_token");
     if (!rt) {
       return tokenError(ctx, "invalid_grant", "refresh_token is required");
@@ -1473,7 +1782,7 @@ async function handleToken(request: Request, ctx: HandlerCtx): Promise<Response>
     if (!pair) {
       return tokenError(ctx, "invalid_grant", "unknown, expired or already-used refresh_token");
     }
-    return ctx.json(pair, 200, { "cache-control": "no-store" });
+    return ctx.json(pair, 200, tokenHeaders);
   }
 
   return tokenError(ctx, "unsupported_grant_type", `unsupported grant_type '${grantType}'`);
@@ -1495,7 +1804,21 @@ async function handleRevoke(request: Request, ctx: HandlerCtx): Promise<Response
 
   const first = (k: string): string => firstOf(bodyResult.value[k]);
   const token = first("token");
-  const clientId = first("client_id");
+  const creds = extractClientCredentials(request, first, ctx.maxParamBytes);
+  if (!creds.ok) {
+    return creds.oauthError === "invalid_client"
+      ? ctx.json(
+          { error: "invalid_client", error_description: creds.description },
+          401,
+          { "cache-control": "no-store", ...(creds.hasBasic ? { "www-authenticate": 'Basic realm="oauth"' } : {}) },
+        )
+      : ctx.json(
+          { error: "invalid_request", error_description: creds.description },
+          400,
+          { "cache-control": "no-store" },
+        );
+  }
+  const clientId = creds.clientId;
   if (!token || !clientId || token.length > 16384 || clientId.length > ctx.maxParamBytes) {
     return ctx.json(
       { error: "invalid_request", error_description: "token and client_id are required" },
@@ -1504,35 +1827,42 @@ async function handleRevoke(request: Request, ctx: HandlerCtx): Promise<Response
     );
   }
 
-  if (clientId) {
-    const nowSec = Math.floor(ctx.nowMs() / 1000);
-    const client = await resolveClient(clientId, ctx.store, nowSec, ctx.fetchFn, ctx.maxParamBytes);
-    if (!client) {
+  const nowSec = Math.floor(ctx.nowMs() / 1000);
+  const client = await resolveClient(clientId, ctx.store, nowSec, ctx.fetchFn, ctx.maxParamBytes);
+  if (!client) {
+    return ctx.json(
+      { error: "invalid_client" },
+      401,
+      { "cache-control": "no-store", ...(creds.hasBasic ? { "www-authenticate": 'Basic realm="oauth"' } : {}) },
+    );
+  }
+  if (creds.method === "assertion") {
+    if (
+      (creds.assertionType && creds.assertionType !== JWT_BEARER) ||
+      !isChatgptOAuthClientId(clientId) ||
+      creds.assertion.length > ctx.maxParamBytes
+    ) {
       return ctx.json({ error: "invalid_client" }, 401, { "cache-control": "no-store" });
     }
-    const assertion = first("client_assertion");
-    const assertionType = first("client_assertion_type");
-    if (assertion) {
-      if (
-        (assertionType && assertionType !== JWT_BEARER) ||
-        !isChatgptOAuthClientId(clientId) ||
-        assertion.length > ctx.maxParamBytes
-      ) {
-        return ctx.json({ error: "invalid_client" }, 401, { "cache-control": "no-store" });
-      }
-      const verdict = await verifyChatgptPrivateKeyJwt(
-        assertion,
-        clientId,
-        ctx.identity.issuer,
-        nowSec,
-        ctx.fetchFn,
-        [`${ctx.identity.issuer}/oauth/revoke`],
-      );
-      if (!verdict.ok) {
-        return ctx.json({ error: "invalid_client" }, 401, { "cache-control": "no-store" });
-      }
-    } else if (!(await authenticateClient(client, first("client_secret")))) {
+    const verdict = await verifyChatgptPrivateKeyJwt(
+      creds.assertion,
+      clientId,
+      ctx.identity.issuer,
+      nowSec,
+      ctx.fetchFn,
+      [`${ctx.identity.issuer}/oauth/revoke`],
+    );
+    if (!verdict.ok) {
       return ctx.json({ error: "invalid_client" }, 401, { "cache-control": "no-store" });
+    }
+  } else {
+    const secretVerdict = await verifyClientSecretAuth(client, creds);
+    if (!secretVerdict.ok) {
+      return ctx.json(
+        { error: "invalid_client" },
+        401,
+        { "cache-control": "no-store", ...(creds.hasBasic ? { "www-authenticate": 'Basic realm="oauth"' } : {}) },
+      );
     }
   }
 
@@ -1910,6 +2240,13 @@ export function createOAuthPublicStore(stub: DoStub): OAuthPublicStore {
         ...(input.legacy_resource ? { legacy_resource: input.legacy_resource } : {}),
       });
       return tokenPair(resp);
+    },
+    async recordTokenExchangeFailure(codeHash, reason, nowMs) {
+      await internal("/internal/oauth/token/observe-failure", {
+        code_hash: codeHash,
+        reason,
+        now_ms: nowMs,
+      });
     },
   };
 }

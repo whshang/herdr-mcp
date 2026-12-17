@@ -226,6 +226,32 @@ pub enum WorkerCommand {
     ConnectorList {
         include_all: bool,
     },
+    ConnectorInspect {
+        target_id: String,
+        json: bool,
+    },
+    ConnectorClientCreate {
+        name: String,
+        redirect_uris: Vec<String>,
+        token_auth: String,
+        json: bool,
+    },
+    ConnectorClientList {
+        include_all: bool,
+        json: bool,
+    },
+    ConnectorClientInspect {
+        client_id: String,
+        json: bool,
+    },
+    ConnectorClientRotate {
+        client_id: String,
+        json: bool,
+    },
+    ConnectorClientRevokeManaged {
+        client_id: String,
+        json: bool,
+    },
     ConnectorRevoke {
         connector_id: String,
     },
@@ -2056,6 +2082,8 @@ fn parse_connector(args: &[String]) -> Result<Command, String> {
             }),
             _ => Err("connector list accepts only --all or --help".to_owned()),
         },
+        Some("inspect") => parse_connector_inspect(&args[1..]),
+        Some("client") => parse_connector_client(&args[1..]),
         Some("approve") => {
             let [request_id] = &args[1..] else {
                 return Err("connector approve requires exactly one approval request id; the 6-digit code is entered interactively".to_owned());
@@ -2196,12 +2224,332 @@ fn parse_connector(args: &[String]) -> Result<Command, String> {
         }
         Some("prune-stale") => parse_connector_prune_stale(&args[1..]),
         Some(value) => Err(format!(
-            "unknown connector command '{value}' (expected list, approve, cancel, revoke, prune-stale, revoke-client, label, webchat-control, planner-control, or page-assist)"
+            "unknown connector command '{value}' (expected list, inspect, approve, cancel, revoke, prune-stale, client, revoke-client, label, webchat-control, planner-control, or page-assist)"
         )),
         None => {
-            Err("connector requires list, approve, cancel, revoke, prune-stale, revoke-client, label, webchat-control, planner-control, or page-assist".to_owned())
+            Err("connector requires list, inspect, approve, cancel, revoke, prune-stale, client, revoke-client, label, webchat-control, planner-control, or page-assist".to_owned())
         }
     }
+}
+
+fn parse_connector_inspect(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help {
+            section: HelpSection::Connector,
+        });
+    }
+    let usage = "connector inspect requires: <connector-id|approval-request-id> [--json]";
+    let mut target_id: Option<String> = None;
+    let mut json = false;
+    for arg in args {
+        if arg == "--json" {
+            if json {
+                return Err(usage.to_owned());
+            }
+            json = true;
+        } else if arg.starts_with('-') || target_id.is_some() {
+            return Err(usage.to_owned());
+        } else {
+            target_id = Some(arg.clone());
+        }
+    }
+    let Some(target) = target_id else {
+        return Err(usage.to_owned());
+    };
+    let valid = if target.starts_with("conn_") {
+        validate_connector_id(&target).is_ok()
+    } else {
+        valid_connector_approval_request_id(&target)
+    };
+    if !valid {
+        return Err(
+            "connector inspect requires a valid conn_ connector id or approval request id"
+                .to_owned(),
+        );
+    }
+    Ok(Command::Worker(WorkerCommand::ConnectorInspect {
+        target_id: target,
+        json,
+    }))
+}
+
+fn validate_managed_https_redirect_uri(raw: &str) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.contains('*')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(
+            "connector client create: --redirect-uri must be an exact HTTPS URL without wildcards"
+                .to_owned(),
+        );
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| {
+        "connector client create: --redirect-uri must be a valid HTTPS URL".to_owned()
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().unwrap_or("").is_empty()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "connector client create: --redirect-uri must use https:// with no fragment or embedded credentials"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_oauth_client_selector(raw: &str, command_label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 256
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("{command_label} requires a valid client id"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_connector_client(args: &[String]) -> Result<Command, String> {
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h") => Ok(Command::Help {
+            section: HelpSection::Connector,
+        }),
+        Some("create") => parse_connector_client_create(&args[1..]),
+        Some("list") => {
+            if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok(Command::Help {
+                    section: HelpSection::Connector,
+                });
+            }
+            let mut include_all = false;
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--all" if !include_all => include_all = true,
+                    "--json" if !json => json = true,
+                    _ => {
+                        return Err(
+                            "connector client list accepts only [--all] [--json] or --help"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            Ok(Command::Worker(WorkerCommand::ConnectorClientList {
+                include_all,
+                json,
+            }))
+        }
+        Some("inspect") => {
+            if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok(Command::Help {
+                    section: HelpSection::Connector,
+                });
+            }
+            let usage = "connector client inspect requires: <client-id> [--json]";
+            let mut client_id: Option<String> = None;
+            let mut json = false;
+            for arg in &args[1..] {
+                if arg == "--json" {
+                    if json {
+                        return Err(usage.to_owned());
+                    }
+                    json = true;
+                } else if arg.starts_with('-') || client_id.is_some() {
+                    return Err(usage.to_owned());
+                } else {
+                    client_id = Some(validate_oauth_client_selector(
+                        arg,
+                        "connector client inspect",
+                    )?);
+                }
+            }
+            let Some(client_id) = client_id else {
+                return Err(usage.to_owned());
+            };
+            Ok(Command::Worker(WorkerCommand::ConnectorClientInspect {
+                client_id,
+                json,
+            }))
+        }
+        Some("rotate") => {
+            if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok(Command::Help {
+                    section: HelpSection::Connector,
+                });
+            }
+            let usage = "connector client rotate requires: <client-id> --confirm [--json]";
+            let mut client_id: Option<String> = None;
+            let mut confirm = false;
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--confirm" if !confirm => confirm = true,
+                    "--json" if !json => json = true,
+                    _ if arg.starts_with('-') || client_id.is_some() => {
+                        return Err(usage.to_owned());
+                    }
+                    _ => {
+                        client_id = Some(validate_oauth_client_selector(
+                            arg,
+                            "connector client rotate",
+                        )?);
+                    }
+                }
+            }
+            let Some(client_id) = client_id else {
+                return Err(usage.to_owned());
+            };
+            if !confirm {
+                return Err(
+                    "connector client rotate requires --confirm because the previous secret is invalidated immediately"
+                        .to_owned(),
+                );
+            }
+            Ok(Command::Worker(WorkerCommand::ConnectorClientRotate {
+                client_id,
+                json,
+            }))
+        }
+        Some("revoke") => {
+            if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok(Command::Help {
+                    section: HelpSection::Connector,
+                });
+            }
+            let usage = "connector client revoke requires: <client-id> --confirm [--json]";
+            let mut client_id: Option<String> = None;
+            let mut confirm = false;
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--confirm" if !confirm => confirm = true,
+                    "--json" if !json => json = true,
+                    _ if arg.starts_with('-') || client_id.is_some() => {
+                        return Err(usage.to_owned());
+                    }
+                    _ => {
+                        client_id = Some(validate_oauth_client_selector(
+                            arg,
+                            "connector client revoke",
+                        )?);
+                    }
+                }
+            }
+            let Some(client_id) = client_id else {
+                return Err(usage.to_owned());
+            };
+            if !confirm {
+                return Err(
+                    "connector client revoke requires --confirm because all credentials for that client are invalidated immediately"
+                        .to_owned(),
+                );
+            }
+            Ok(Command::Worker(
+                WorkerCommand::ConnectorClientRevokeManaged { client_id, json },
+            ))
+        }
+        Some(other) => Err(format!(
+            "unknown connector client command '{other}' (expected create, list, inspect, rotate, or revoke)"
+        )),
+        None => {
+            Err("connector client requires create, list, inspect, rotate, or revoke".to_owned())
+        }
+    }
+}
+
+fn parse_connector_client_create(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help {
+            section: HelpSection::Connector,
+        });
+    }
+    let usage = "connector client create requires: --name NAME --redirect-uri HTTPS_URL [--redirect-uri HTTPS_URL ...] [--token-auth client_secret_post|client_secret_basic] [--json]";
+    let mut name: Option<String> = None;
+    let mut redirect_uris: Vec<String> = Vec::new();
+    let mut token_auth: Option<String> = None;
+    let mut json = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--name" => {
+                if name.is_some() {
+                    return Err("connector client create accepts --name only once".to_owned());
+                }
+                let raw = args.get(idx + 1).ok_or_else(|| usage.to_owned())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 256
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(
+                        "connector client create requires a non-empty --name (at most 256 bytes, no control characters)"
+                            .to_owned(),
+                    );
+                }
+                name = Some(trimmed.to_owned());
+                idx += 2;
+            }
+            "--redirect-uri" => {
+                let raw = args.get(idx + 1).ok_or_else(|| usage.to_owned())?;
+                validate_managed_https_redirect_uri(raw)?;
+                if !redirect_uris.iter().any(|existing| existing == raw) {
+                    if redirect_uris.len() >= 16 {
+                        return Err(
+                            "connector client create accepts at most 16 --redirect-uri entries"
+                                .to_owned(),
+                        );
+                    }
+                    redirect_uris.push(raw.clone());
+                }
+                idx += 2;
+            }
+            "--token-auth" => {
+                if token_auth.is_some() {
+                    return Err("connector client create accepts --token-auth only once".to_owned());
+                }
+                let raw = args.get(idx + 1).ok_or_else(|| usage.to_owned())?;
+                if raw != "client_secret_post" && raw != "client_secret_basic" {
+                    return Err(
+                        "connector client create: --token-auth must be client_secret_post or client_secret_basic"
+                            .to_owned(),
+                    );
+                }
+                token_auth = Some(raw.clone());
+                idx += 2;
+            }
+            "--json" => {
+                if json {
+                    return Err(usage.to_owned());
+                }
+                json = true;
+                idx += 1;
+            }
+            other => {
+                return Err(format!(
+                    "connector client create: unexpected argument '{other}' ({usage})"
+                ));
+            }
+        }
+    }
+    let Some(name) = name else {
+        return Err(usage.to_owned());
+    };
+    if redirect_uris.is_empty() {
+        return Err(usage.to_owned());
+    }
+    Ok(Command::Worker(WorkerCommand::ConnectorClientCreate {
+        name,
+        redirect_uris,
+        token_auth: token_auth.unwrap_or_else(|| "client_secret_post".to_owned()),
+        json,
+    }))
 }
 
 fn parse_connector_prune_stale(args: &[String]) -> Result<Command, String> {
@@ -3652,8 +4000,11 @@ User path:\n\
   herdr-mcp worker update  (existing fleet; release-matched in-place Edge reconcile)\n\
   herdr-mcp device list  (non-secret enrolled-device inventory; worker list is an alias)\n\
   herdr-mcp connector list  (enrolled-device credential; non-secret connector inventory)\n\
+  herdr-mcp connector inspect <connector-id|approval-request-id> [--json]  (redacted OAuth & MCP stage checklist without secrets)\n\
   herdr-mcp connector approve <approval-request-id>  (macOS/Linux/Windows enrolled device; reads the 6-digit code interactively, never argv)\n\
   herdr-mcp connector revoke <connector-id> --confirm  (connector ids begin with conn_)\n\
+  herdr-mcp connector client create --name NAME --redirect-uri HTTPS_URL [--redirect-uri HTTPS_URL ...] [--token-auth client_secret_post|client_secret_basic] [--json]  (registers a fleet-managed OAuth 2.0 client; secret is shown once)\n\
+  herdr-mcp connector client <list [--all]|inspect <client-id>|rotate <client-id> --confirm|revoke <client-id> --confirm> [--json]\n\
   herdr-mcp connector revoke-client <client-id> --confirm  (legacy client/grant kill switch)\n\
   herdr-mcp connector planner-control list | <approve|revoke> <request-id> --confirm  (enrolled owner device)\n\
   herdr-mcp connector label <connector-id> <platform-account> | <connector-id> --clear  (requires Edge connector-label support; otherwise fails connector_label_requires_edge_support)\n\
@@ -3795,7 +4146,7 @@ commands require an enrolled-device credential.\n\n\
 pub fn connector_help() -> &'static str {
     "Herdr MCP connector management (OAuth connectors registered against the fleet)\n\n\
 All of these require the credential of a device already enrolled in the fleet;\nthere is no WebChat delegated admin path. Secrets are never echoed or written\nto argv.\n\n\
-  herdr-mcp connector list [--all]\n      Lists current/actionable Connector state by default. --all also includes\n      revoked Connector instances and legacy client/grant tombstones retained\n      for audit and credential fencing.\n\n  herdr-mcp connector approve <approval-request-id>\n      Approves a pending owner/approver request. Reads the 6-digit code as visible terminal input\n      (or one stdin line) and never from argv.\n\n  herdr-mcp connector cancel <approval-request-id>\n      Cancels a pending or approved-but-never-used request so the OAuth flow can be restarted.\n      Refuses cancellation after credentials have been issued.\n\n  herdr-mcp connector revoke <connector-id> --confirm\n      Revokes only that Connector instance and its attributed credentials.\n\n  herdr-mcp connector revoke-client <client-id> --confirm\n      Client-level kill switch: revokes every Connector/grant for that OAuth client\n      and invalidates its issued access/refresh credentials.\n\n\
+  herdr-mcp connector list [--all]\n      Lists current/actionable Connector state by default. --all also includes\n      revoked Connector instances and legacy client/grant tombstones retained\n      for audit and credential fencing.\n\n  herdr-mcp connector inspect <connector-id|approval-request-id> [--json]\n      Shows the non-secret 8-stage OAuth/MCP checklist, redacted failure reason,\n      and next operator action for a Connector or pending approval request.\n\n  herdr-mcp connector client create --name NAME --redirect-uri HTTPS_URL [--redirect-uri HTTPS_URL ...] [--token-auth client_secret_post|client_secret_basic] [--json]\n      Registers a fleet-managed OAuth 2.0 authorization_code + PKCE S256 client\n      (for example Gemini Enterprise / Vertex AI Search). Does not grant device\n      access by itself; owner approval is still required. Secret is shown once.\n\n  herdr-mcp connector client list [--all] [--json]\n      Lists fleet-managed OAuth clients without exposing client secrets.\n\n  herdr-mcp connector client inspect <client-id> [--json]\n      Shows non-secret OAuth client configuration and attributed Connectors.\n\n  herdr-mcp connector client rotate <client-id> --confirm [--json]\n      Rotates a fleet-managed OAuth client secret immediately (shown once).\n\n  herdr-mcp connector client revoke <client-id> --confirm [--json]\n      Revokes an OAuth client and all attributed Connectors and active tokens.\n\n  herdr-mcp connector approve <approval-request-id>\n      Approves a pending owner/approver request. Reads the 6-digit code as visible terminal input\n      (or one stdin line) and never from argv.\n\n  herdr-mcp connector cancel <approval-request-id>\n      Cancels a pending or approved-but-never-used request so the OAuth flow can be restarted.\n      Refuses cancellation after credentials have been issued.\n\n  herdr-mcp connector revoke <connector-id> --confirm\n      Revokes only that Connector instance and its attributed credentials.\n\n  herdr-mcp connector revoke-client <client-id> --confirm\n      Client-level kill switch: revokes every Connector/grant for that OAuth client\n      and invalidates its issued access/refresh credentials.\n\n\
   herdr-mcp connector label <connector-id> <platform-account>\n      Sets the display label `<platform>-<email>`. It does not change grants.\n      `--clear` removes the label. `connector_id` stays the grant principal.\n      Needs an Edge with the connector-label route; otherwise the command\n      fails with connector_label_requires_edge_support and writes nothing.\n\n\
   herdr-mcp connector webchat-control <allow|deny> ... --confirm\n      Provider-scoped grant for one endpoint. A platform-account label may\n      replace the connector id when it matches exactly one active connector.\n      The endpoint ref must be concrete: a wildcard endpoint is refused.\n\n\
   herdr-mcp connector webchat-control <allow-device|deny-device> <selector> <device-id> --confirm\n      Device-wide grant. Needs an Edge with device-scope support; otherwise the\n      command fails with device_grant_requires_edge_support and writes nothing.\n      Once that Edge is deployed the requester must be an owner device and the\n      target a non-revoked device in the same fleet.\n\n\
@@ -6946,6 +7297,172 @@ mod tests {
         assert!(help.contains("provider `*`"));
         assert!(help.contains("herdr-mcp connector page-assist orphans"));
         assert!(help.contains("herdr-mcp connector prune-stale"));
+        assert!(help.contains("herdr-mcp connector client create"));
+        assert!(help.contains("herdr-mcp connector inspect <connector-id|approval-request-id>"));
+    }
+
+    #[test]
+    fn parses_connector_client_lifecycle_and_inspect_commands() {
+        let google_cb = "https://vertexaisearch.cloud.google.com/oauth-redirect";
+        let extra_cb = "https://example.com/oauth/callback?tenant=team";
+        assert_eq!(
+            parse(args(&[
+                "connector",
+                "client",
+                "create",
+                "--name",
+                "gemini-team",
+                "--redirect-uri",
+                google_cb,
+                "--redirect-uri",
+                extra_cb,
+                "--redirect-uri",
+                google_cb,
+                "--token-auth",
+                "client_secret_basic",
+                "--json",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::ConnectorClientCreate {
+                name: "gemini-team".to_owned(),
+                redirect_uris: vec![google_cb.to_owned(), extra_cb.to_owned()],
+                token_auth: "client_secret_basic".to_owned(),
+                json: true,
+            })
+        );
+        for invalid_uri in [
+            "http://example.com/oauth/callback",
+            "https://example.com/oauth/callback#frag",
+            "https://user:pass@example.com/oauth/callback",
+            "https://*.example.com/oauth/callback",
+            "https://example.com/oauth/*",
+        ] {
+            assert!(
+                parse(args(&[
+                    "connector",
+                    "client",
+                    "create",
+                    "--name",
+                    "gemini-team",
+                    "--redirect-uri",
+                    invalid_uri,
+                ]))
+                .is_err(),
+                "expected invalid redirect_uri {invalid_uri} to fail"
+            );
+        }
+        assert!(
+            parse(args(&[
+                "connector",
+                "client",
+                "create",
+                "--name",
+                "gemini-team",
+                "--redirect-uri",
+                google_cb,
+                "--token-auth",
+                "none",
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            parse(args(&["connector", "client", "list", "--all", "--json"]))
+                .unwrap()
+                .command,
+            Command::Worker(WorkerCommand::ConnectorClientList {
+                include_all: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "connector",
+                "client",
+                "inspect",
+                "ocl_1234567890abcdef",
+                "--json"
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::ConnectorClientInspect {
+                client_id: "ocl_1234567890abcdef".to_owned(),
+                json: true,
+            })
+        );
+        assert!(
+            parse(args(&[
+                "connector",
+                "client",
+                "rotate",
+                "ocl_1234567890abcdef"
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            parse(args(&[
+                "connector",
+                "client",
+                "rotate",
+                "ocl_1234567890abcdef",
+                "--confirm",
+                "--json",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::ConnectorClientRotate {
+                client_id: "ocl_1234567890abcdef".to_owned(),
+                json: true,
+            })
+        );
+        assert!(
+            parse(args(&[
+                "connector",
+                "client",
+                "revoke",
+                "ocl_1234567890abcdef"
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            parse(args(&[
+                "connector",
+                "client",
+                "revoke",
+                "ocl_1234567890abcdef",
+                "--confirm",
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::ConnectorClientRevokeManaged {
+                client_id: "ocl_1234567890abcdef".to_owned(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "connector",
+                "inspect",
+                "conn_1234567890abcdef",
+                "--json"
+            ]))
+            .unwrap()
+            .command,
+            Command::Worker(WorkerCommand::ConnectorInspect {
+                target_id: "conn_1234567890abcdef".to_owned(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(args(&["connector", "inspect", "req_approval_12345"]))
+                .unwrap()
+                .command,
+            Command::Worker(WorkerCommand::ConnectorInspect {
+                target_id: "req_approval_12345".to_owned(),
+                json: false,
+            })
+        );
+        assert!(parse(args(&["connector", "inspect", "conn_short"])).is_err());
     }
 
     #[test]

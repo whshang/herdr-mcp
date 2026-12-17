@@ -594,6 +594,9 @@ fn worker_command_requires_supported_workstation(command: &WorkerCommand) -> boo
         command,
         WorkerCommand::List
             | WorkerCommand::ConnectorList { .. }
+            | WorkerCommand::ConnectorInspect { .. }
+            | WorkerCommand::ConnectorClientList { .. }
+            | WorkerCommand::ConnectorClientInspect { .. }
             | WorkerCommand::ConnectorPruneStale { confirm: false, .. }
             | WorkerCommand::AutomationList
     )
@@ -709,6 +712,27 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
         }
         WorkerCommand::ConnectorCancel { request_id } => cancel_connector(&paths, &request_id),
         WorkerCommand::ConnectorList { include_all } => list_connectors(&paths, include_all),
+        WorkerCommand::ConnectorInspect { target_id, json } => {
+            inspect_connector_stage(&paths, &target_id, json)
+        }
+        WorkerCommand::ConnectorClientCreate {
+            name,
+            redirect_uris,
+            token_auth,
+            json,
+        } => create_managed_oauth_client(&paths, &name, &redirect_uris, &token_auth, json),
+        WorkerCommand::ConnectorClientList { include_all, json } => {
+            list_managed_oauth_clients(&paths, include_all, json)
+        }
+        WorkerCommand::ConnectorClientInspect { client_id, json } => {
+            inspect_managed_oauth_client(&paths, &client_id, json)
+        }
+        WorkerCommand::ConnectorClientRotate { client_id, json } => {
+            rotate_managed_oauth_client(&paths, &client_id, json)
+        }
+        WorkerCommand::ConnectorClientRevokeManaged { client_id, json } => {
+            revoke_managed_oauth_client(&paths, &client_id, json)
+        }
         WorkerCommand::ConnectorRevoke { connector_id } => revoke_connector(&paths, &connector_id),
         WorkerCommand::ConnectorPruneStale { confirm, idle_days } => {
             prune_stale_connectors(&paths, confirm, idle_days)
@@ -4071,6 +4095,9 @@ fn resolve_connector_selector(
 /// operator believing it did. These fixed codes name the real cause.
 const DEVICE_GRANT_REQUIRES_EDGE_SUPPORT: &str = "device_grant_requires_edge_support";
 const CONNECTOR_LABEL_REQUIRES_EDGE_SUPPORT: &str = "connector_label_requires_edge_support";
+const OAUTH_CLIENT_MANAGEMENT_REQUIRES_EDGE_SUPPORT: &str =
+    "oauth_client_management_requires_edge_support";
+const CONNECTOR_INSPECT_REQUIRES_EDGE_SUPPORT: &str = "connector_inspect_requires_edge_support";
 
 /// Statuses a Worker uses when it does not implement the requested route or
 /// request body: 400 for an unknown body key (`scope`, `platform_account`),
@@ -4480,6 +4507,771 @@ fn prune_stale_connectors(
         }))
         .map_err(|error| format!("cannot encode connector prune-stale result: {error}"))?
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn oauth_client_route_missing_on_edge(status: u16, code: Option<&str>) -> bool {
+    matches!(status, 405 | 501) || (status == 404 && code == Some("not_found"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn connector_inspect_unsupported_on_edge(status: u16, code: Option<&str>, target_id: &str) -> bool {
+    matches!(status, 405 | 501)
+        || (status == 404 && code == Some("not_found"))
+        || (status == 400 && code == Some("bad_request") && target_id.starts_with("conn_"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn parse_oauth_client_management_response(
+    response: Response,
+    operation: &str,
+) -> Result<Value, String> {
+    let status = response.status();
+    let payload: Value = response
+        .json()
+        .map_err(|_| format!("{operation} returned non-JSON HTTP {status}"))?;
+    let code = payload.get("code").and_then(Value::as_str);
+    if oauth_client_route_missing_on_edge(status.as_u16(), code) {
+        return Err(OAUTH_CLIENT_MANAGEMENT_REQUIRES_EDGE_SUPPORT.to_owned());
+    }
+    if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let resolved_code = code.unwrap_or("remote_error");
+        return Err(format!(
+            "{operation} failed with HTTP {status} code={resolved_code}"
+        ));
+    }
+    Ok(payload)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn parse_connector_inspect_response(
+    response: Response,
+    operation: &str,
+    target_id: &str,
+) -> Result<Value, String> {
+    let status = response.status();
+    let payload: Value = response
+        .json()
+        .map_err(|_| format!("{operation} returned non-JSON HTTP {status}"))?;
+    let code = payload.get("code").and_then(Value::as_str);
+    if connector_inspect_unsupported_on_edge(status.as_u16(), code, target_id) {
+        return Err(CONNECTOR_INSPECT_REQUIRES_EDGE_SUPPORT.to_owned());
+    }
+    if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let resolved_code = code.unwrap_or("remote_error");
+        return Err(format!(
+            "{operation} failed with HTTP {status} code={resolved_code}"
+        ));
+    }
+    Ok(payload)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn format_connector_client_create_json(payload: &Value) -> Result<Value, String> {
+    let client_id = required_string(payload, "client_id")?;
+    let client_secret = required_string(payload, "client_secret")?;
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&client_id)
+        .to_owned();
+    let token_auth = payload
+        .get("token_endpoint_auth_method")
+        .and_then(Value::as_str)
+        .unwrap_or("client_secret_post")
+        .to_owned();
+    let authorization_url = required_string(payload, "authorization_endpoint")?;
+    let token_url = required_string(payload, "token_endpoint")?;
+    let server_url = required_string(payload, "mcp_url")?;
+    let redirect_uris = payload
+        .get("redirect_uris")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let use_basic = token_auth == "client_secret_basic";
+    Ok(json!({
+        "ok": true,
+        "action": "connector_client_create",
+        "client_name": name,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "secret_display": "one_time",
+        "server_url": server_url,
+        "authorization_url": authorization_url,
+        "authorization_url_parameters": "",
+        "token_url": token_url,
+        "scope": "mcp",
+        "pkce_required": "S256",
+        "enable_pkce_support": true,
+        "token_endpoint_auth_method": token_auth,
+        "use_http_basic_authentication": use_basic,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "redirect_uris": redirect_uris,
+        "next_steps": [
+            "Configure your MCP client using the fields above without committing client_secret to files or Git.",
+            "Click Verify or Connect in the client admin console.",
+            "Approve the request from an enrolled workstation with: herdr-mcp connector approve <approval-request-id>",
+        ],
+        "commands": {
+            "inspect_client": format!("herdr-mcp connector client inspect {client_id}"),
+            "inspect_connector": "herdr-mcp connector inspect <connector-id-or-request-id>",
+            "rotate_secret": format!("herdr-mcp connector client rotate {client_id} --confirm"),
+            "revoke_client": format!("herdr-mcp connector client revoke {client_id} --confirm"),
+        }
+    }))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn format_connector_client_create_human(payload: &Value) -> Result<String, String> {
+    let normalized = format_connector_client_create_json(payload)?;
+    let name = required_string(&normalized, "client_name")?;
+    let client_id = required_string(&normalized, "client_id")?;
+    let client_secret = required_string(&normalized, "client_secret")?;
+    let server_url = required_string(&normalized, "server_url")?;
+    let authorization_url = required_string(&normalized, "authorization_url")?;
+    let token_url = required_string(&normalized, "token_url")?;
+    let token_auth = required_string(&normalized, "token_endpoint_auth_method")?;
+    let use_basic = if normalized
+        .get("use_http_basic_authentication")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "Yes"
+    } else {
+        "No"
+    };
+    let mut lines = vec![
+        format!("Client name: {name}"),
+        format!("Client ID: {client_id}"),
+        format!("Client secret: {client_secret}"),
+        "Secret policy: shown once (never stored in logs, files, or inspect output)".to_owned(),
+        String::new(),
+        format!("Server URL: {server_url}"),
+        format!("Authorization URL: {authorization_url}"),
+        "Authorization URL Parameters: leave empty".to_owned(),
+        format!("Token URL: {token_url}"),
+        "Scopes: mcp".to_owned(),
+        "Enable PKCE Support: Yes (S256 required)".to_owned(),
+        format!("Token Authentication Method: {token_auth}"),
+        format!("Use HTTP Basic Authentication: {use_basic}"),
+        String::new(),
+        "Redirect URI:".to_owned(),
+    ];
+    if let Some(items) = normalized.get("redirect_uris").and_then(Value::as_array) {
+        for uri in items.iter().filter_map(Value::as_str) {
+            lines.push(format!("  {uri}"));
+        }
+    }
+    lines.extend([
+        String::new(),
+        "Next:".to_owned(),
+        "1. Configure your MCP client with the fields above.".to_owned(),
+        "2. Click Verify or Connect to start OAuth authorization.".to_owned(),
+        "3. Approve the request from an enrolled device: herdr-mcp connector approve <approval-request-id>".to_owned(),
+        "4. Inspect stage progress: herdr-mcp connector inspect <connector-id-or-request-id>".to_owned(),
+        "5. Rotate or revoke when needed:".to_owned(),
+        format!("   herdr-mcp connector client rotate {client_id} --confirm"),
+        format!("   herdr-mcp connector client revoke {client_id} --confirm"),
+    ]);
+    Ok(lines.join("\n"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn format_connector_client_list_human(payload: &Value) -> String {
+    let Some(clients) = payload.get("clients").and_then(Value::as_array) else {
+        return "Managed OAuth clients: 0".to_owned();
+    };
+    if clients.is_empty() {
+        return "Managed OAuth clients: 0".to_owned();
+    }
+    let mut lines = vec![format!("Managed OAuth clients: {}", clients.len())];
+    for item in clients {
+        let client_id = item
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(client_id);
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let auth_method = item
+            .get("token_endpoint_auth_method")
+            .and_then(Value::as_str)
+            .unwrap_or("client_secret_post");
+        let active_connectors = item
+            .get("active_connectors")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let redirects = item
+            .get("redirect_uris")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {name} ({client_id}) status={status} auth={auth_method} active_connectors={active_connectors} redirect_uris=[{redirects}]"
+        ));
+    }
+    lines.join("\n")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn format_connector_client_inspect_human(payload: &Value) -> String {
+    let client = payload.get("client").unwrap_or(payload);
+    let client_id = client
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let name = client
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(client_id);
+    let kind = client
+        .get("client_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let status = client
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let auth_method = client
+        .get("token_endpoint_auth_method")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let scope = client.get("scope").and_then(Value::as_str).unwrap_or("mcp");
+    let rotatable = if client
+        .get("secret_rotatable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "yes"
+    } else {
+        "no"
+    };
+    let active_connectors = client
+        .get("active_connectors")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let active_access = client
+        .get("active_access_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let active_refresh = client
+        .get("active_refresh_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let redirects = client
+        .get("redirect_uris")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let mut lines = vec![
+        format!("Client name: {name}"),
+        format!("Client ID: {client_id}"),
+        format!("Client kind: {kind}"),
+        format!("Status: {status}"),
+        format!("Secret rotatable: {rotatable}"),
+        format!("Token authentication: {auth_method}"),
+        format!("Scope: {scope}"),
+        format!("Redirect URIs: {redirects}"),
+        format!(
+            "Active connectors: {active_connectors} (access_tokens={active_access}, refresh_tokens={active_refresh})"
+        ),
+    ];
+    if let Some(connectors) = payload.get("connectors").and_then(Value::as_array)
+        && !connectors.is_empty()
+    {
+        lines.push("Attributed connectors:".to_owned());
+        for conn in connectors {
+            let conn_id = conn
+                .get("connector_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let conn_status = conn
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let issued = conn
+                .get("token_issue_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let failure = conn
+                .get("last_failure")
+                .and_then(|f| f.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            lines.push(format!(
+                    "  - {conn_id} status={conn_status} token_issue_count={issued} last_failure={failure}"
+                ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn format_connector_client_rotate_human(payload: &Value) -> Result<String, String> {
+    let client_id = required_string(payload, "client_id")?;
+    let secret = required_string(payload, "client_secret")?;
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&client_id);
+    let auth_method = payload
+        .get("token_endpoint_auth_method")
+        .and_then(Value::as_str)
+        .unwrap_or("client_secret_post");
+    let use_basic = if auth_method == "client_secret_basic" {
+        "Yes"
+    } else {
+        "No"
+    };
+    Ok([
+        format!("Client name: {name}"),
+        format!("Client ID: {client_id}"),
+        format!("New client secret: {secret}"),
+        "Secret policy: shown once (previous client secret invalidated immediately)".to_owned(),
+        format!("Token Authentication Method: {auth_method}"),
+        format!("Use HTTP Basic Authentication: {use_basic}"),
+    ]
+    .join("\n"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn format_connector_inspect_human(payload: &Value) -> String {
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("connector");
+    let client_id = payload
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let client_label = payload
+        .get("client_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(client_id);
+    let connector_id = payload
+        .get("connector_id")
+        .and_then(Value::as_str)
+        .unwrap_or("not_created");
+    let request_id = payload
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    let status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let stages = payload.get("stages");
+    let stage = |name: &str| -> &str {
+        stages
+            .and_then(|obj| obj.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or("not_observed")
+    };
+    let approval_display = if stage("approved") == "observed" {
+        "approved"
+    } else if kind == "approval_request" && status == "pending" {
+        "pending"
+    } else if kind == "approval_request" {
+        status
+    } else {
+        stage("approved")
+    };
+    let code_display = if stage("authorization_code_issued") == "observed" {
+        "issued"
+    } else {
+        "not_observed"
+    };
+    let exchange_display = if stage("token_exchange_received") == "observed" {
+        "received"
+    } else {
+        "not_observed"
+    };
+    let token_count = payload
+        .get("token_issue_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let token_issued_display = if stage("token_issued") == "observed" {
+        format!("yes (count={token_count})")
+    } else {
+        "no".to_owned()
+    };
+    let mcp_init_display = if stage("mcp_initialized") == "observed" {
+        "yes"
+    } else {
+        "not_observed"
+    };
+    let first_tool_display = stage("first_tool_call");
+    let failure_display = match payload.get("last_failure").and_then(Value::as_object) {
+        Some(f) => {
+            let reason = f.get("reason").and_then(Value::as_str).unwrap_or("unknown");
+            let fail_stage = f
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or("token_exchange");
+            format!("{reason} (stage={fail_stage})")
+        }
+        None => "none_observed".to_owned(),
+    };
+    let next_action = payload
+        .get("recommended_next_action")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    [
+        format!("Client: {client_label} ({client_id})"),
+        format!("Connector ID: {connector_id}"),
+        format!("Approval request ID: {request_id}"),
+        format!("Status: {status}"),
+        format!("Client registered: {}", stage("client_registered")),
+        format!("Approval: {approval_display}"),
+        format!("Authorization code: {code_display}"),
+        format!("Token exchange: {exchange_display}"),
+        format!("Token issued: {token_issued_display}"),
+        format!("Last failure: {failure_display}"),
+        format!("MCP initialized: {mcp_init_display}"),
+        format!("First tool call: {first_tool_display}"),
+        format!("Next action: {next_action}"),
+    ]
+    .join("\n")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn inspect_connector_stage(
+    _paths: &RuntimePaths,
+    _target_id: &str,
+    _json_output: bool,
+) -> Result<ExitCode, String> {
+    Err(
+        "connector inspection is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn inspect_connector_stage(
+    paths: &RuntimePaths,
+    target_id: &str,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let identity = resolve_fleet_link_identity(paths, &config)?;
+    let mut headers = bearer_headers(&identity.credential)?;
+    headers.insert(
+        "x-herdr-workstation",
+        HeaderValue::from_str(&identity.workstation_id)
+            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
+    );
+    let body = if target_id.starts_with("conn_") {
+        json!({ "target_id": target_id, "connector_id": target_id })
+    } else {
+        json!({ "target_id": target_id, "request_id": target_id })
+    };
+    let response = client_for_origin(&identity.edge_origin)?
+        .post(endpoint(&identity.edge_origin, "/connectors/inspect")?)
+        .headers(headers)
+        .json(&body)
+        .send()
+        .map_err(|error| format!("cannot inspect Connector: {error}"))?;
+    let payload = parse_connector_inspect_response(response, "connector inspect", target_id)?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|error| format!("cannot encode connector inspect result: {error}"))?
+        );
+    } else {
+        println!("{}", format_connector_inspect_human(&payload));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn create_managed_oauth_client(
+    _paths: &RuntimePaths,
+    _name: &str,
+    _redirect_uris: &[String],
+    _token_auth: &str,
+    _json_output: bool,
+) -> Result<ExitCode, String> {
+    Err(
+        "OAuth client registration is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn create_managed_oauth_client(
+    paths: &RuntimePaths,
+    name: &str,
+    redirect_uris: &[String],
+    token_auth: &str,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let identity = resolve_fleet_link_identity(paths, &config)?;
+    let mut headers = bearer_headers(&identity.credential)?;
+    headers.insert(
+        "x-herdr-workstation",
+        HeaderValue::from_str(&identity.workstation_id)
+            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
+    );
+    let response = client_for_origin(&identity.edge_origin)?
+        .post(endpoint(&identity.edge_origin, "/connectors/clients")?)
+        .headers(headers)
+        .json(&json!({
+            "name": name,
+            "redirect_uris": redirect_uris,
+            "token_endpoint_auth_method": token_auth,
+        }))
+        .send()
+        .map_err(|error| format!("cannot create managed OAuth client: {error}"))?;
+    let payload =
+        parse_oauth_client_management_response(response, "managed OAuth client creation")?;
+    if json_output {
+        let formatted = format_connector_client_create_json(&payload)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&formatted)
+                .map_err(|error| format!("cannot encode managed OAuth client result: {error}"))?
+        );
+    } else {
+        println!("{}", format_connector_client_create_human(&payload)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn list_managed_oauth_clients(
+    _paths: &RuntimePaths,
+    _include_all: bool,
+    _json_output: bool,
+) -> Result<ExitCode, String> {
+    Err(
+        "OAuth client inventory is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn list_managed_oauth_clients(
+    paths: &RuntimePaths,
+    include_all: bool,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let identity = resolve_fleet_link_identity(paths, &config)?;
+    let mut headers = bearer_headers(&identity.credential)?;
+    headers.insert(
+        "x-herdr-workstation",
+        HeaderValue::from_str(&identity.workstation_id)
+            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
+    );
+    let mut url = endpoint(&identity.edge_origin, "/connectors/clients")?;
+    if include_all {
+        url.set_query(Some("all=1"));
+    }
+    let response = client_for_origin(&identity.edge_origin)?
+        .get(url)
+        .headers(headers)
+        .send()
+        .map_err(|error| format!("cannot list managed OAuth clients: {error}"))?;
+    let payload =
+        parse_oauth_client_management_response(response, "managed OAuth client inventory")?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|error| format!(
+                "cannot encode managed OAuth client inventory: {error}"
+            ))?
+        );
+    } else {
+        println!("{}", format_connector_client_list_human(&payload));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn inspect_managed_oauth_client(
+    _paths: &RuntimePaths,
+    _client_id: &str,
+    _json_output: bool,
+) -> Result<ExitCode, String> {
+    Err(
+        "OAuth client inspection is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn inspect_managed_oauth_client(
+    paths: &RuntimePaths,
+    client_id: &str,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let identity = resolve_fleet_link_identity(paths, &config)?;
+    let mut headers = bearer_headers(&identity.credential)?;
+    headers.insert(
+        "x-herdr-workstation",
+        HeaderValue::from_str(&identity.workstation_id)
+            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
+    );
+    let response = client_for_origin(&identity.edge_origin)?
+        .post(endpoint(
+            &identity.edge_origin,
+            "/connectors/clients/inspect",
+        )?)
+        .headers(headers)
+        .json(&json!({ "client_id": client_id }))
+        .send()
+        .map_err(|error| format!("cannot inspect managed OAuth client: {error}"))?;
+    let payload =
+        parse_oauth_client_management_response(response, "managed OAuth client inspection")?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|error| format!(
+                "cannot encode managed OAuth client inspection: {error}"
+            ))?
+        );
+    } else {
+        println!("{}", format_connector_client_inspect_human(&payload));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn rotate_managed_oauth_client(
+    _paths: &RuntimePaths,
+    _client_id: &str,
+    _json_output: bool,
+) -> Result<ExitCode, String> {
+    Err(
+        "OAuth client rotation is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn rotate_managed_oauth_client(
+    paths: &RuntimePaths,
+    client_id: &str,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let identity = resolve_fleet_link_identity(paths, &config)?;
+    let mut headers = bearer_headers(&identity.credential)?;
+    headers.insert(
+        "x-herdr-workstation",
+        HeaderValue::from_str(&identity.workstation_id)
+            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
+    );
+    let response = client_for_origin(&identity.edge_origin)?
+        .post(endpoint(
+            &identity.edge_origin,
+            "/connectors/clients/rotate",
+        )?)
+        .headers(headers)
+        .json(&json!({ "client_id": client_id }))
+        .send()
+        .map_err(|error| format!("cannot rotate managed OAuth client: {error}"))?;
+    let payload =
+        parse_oauth_client_management_response(response, "managed OAuth client secret rotation")?;
+    let client_id_out = required_string(&payload, "client_id")?;
+    let client_secret_out = required_string(&payload, "client_secret")?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "connector_client_rotate",
+                "client_id": client_id_out,
+                "client_name": payload.get("name").cloned().unwrap_or(Value::Null),
+                "client_secret": client_secret_out,
+                "token_endpoint_auth_method": payload.get("token_endpoint_auth_method").cloned().unwrap_or(Value::String("client_secret_post".to_owned())),
+                "rotated_at_ms": payload.get("rotated_at_ms").cloned().unwrap_or(Value::Null),
+                "secret_display": "one_time",
+            }))
+            .map_err(|error| format!("cannot encode managed OAuth client rotation: {error}"))?
+        );
+    } else {
+        println!("{}", format_connector_client_rotate_human(&payload)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn revoke_managed_oauth_client(
+    _paths: &RuntimePaths,
+    _client_id: &str,
+    _json_output: bool,
+) -> Result<ExitCode, String> {
+    Err(
+        "OAuth client revocation is supported on macOS, Linux, and Windows enrolled devices; this platform has no supported enrolled-device credential backend"
+            .to_owned(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn revoke_managed_oauth_client(
+    paths: &RuntimePaths,
+    client_id: &str,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let identity = resolve_fleet_link_identity(paths, &config)?;
+    let mut headers = bearer_headers(&identity.credential)?;
+    headers.insert(
+        "x-herdr-workstation",
+        HeaderValue::from_str(&identity.workstation_id)
+            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
+    );
+    let response = client_for_origin(&identity.edge_origin)?
+        .post(endpoint(
+            &identity.edge_origin,
+            "/connectors/clients/revoke",
+        )?)
+        .headers(headers)
+        .json(&json!({ "client_id": client_id }))
+        .send()
+        .map_err(|error| format!("cannot revoke managed OAuth client: {error}"))?;
+    let payload =
+        parse_oauth_client_management_response(response, "managed OAuth client revocation")?;
+    let resolved_id = payload
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or(client_id);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|error| format!(
+                "cannot encode managed OAuth client revocation: {error}"
+            ))?
+        );
+    } else {
+        let connectors_revoked = payload
+            .get("connectors_revoked")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        println!(
+            "Revoked OAuth client {resolved_id} (attributed_connectors_revoked={connectors_revoked})"
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -7056,6 +7848,87 @@ mod tests {
             CONNECTOR_LABEL_REQUIRES_EDGE_SUPPORT,
             "connector_label_requires_edge_support"
         );
+        assert!(oauth_client_route_missing_on_edge(404, Some("not_found")));
+        assert!(!oauth_client_route_missing_on_edge(
+            404,
+            Some("oauth_client_not_found")
+        ));
+        assert!(!oauth_client_route_missing_on_edge(
+            409,
+            Some("unmanaged_dcr_client")
+        ));
+        assert!(connector_inspect_unsupported_on_edge(
+            400,
+            Some("bad_request"),
+            "conn_1234567890abcdef"
+        ));
+        assert!(!connector_inspect_unsupported_on_edge(
+            404,
+            Some("connector_not_found"),
+            "conn_1234567890abcdef"
+        ));
+    }
+
+    #[test]
+    fn managed_oauth_client_and_stage_inspect_formatters_preserve_redaction_and_copy_ready_fields()
+    {
+        let create_payload = json!({
+            "ok": true,
+            "client_id": "ocl_testclient12345",
+            "client_secret": "herdr_ocl_supersecretvalue",
+            "name": "gemini-team",
+            "redirect_uris": ["https://vertexaisearch.cloud.google.com/oauth-redirect"],
+            "token_endpoint_auth_method": "client_secret_basic",
+            "authorization_endpoint": "https://herdr-mcp.example.com/oauth/authorize",
+            "token_endpoint": "https://herdr-mcp.example.com/oauth/token",
+            "mcp_url": "https://herdr-mcp.example.com/mcp",
+        });
+        let create_human = format_connector_client_create_human(&create_payload).unwrap();
+        assert!(create_human.contains("Client name: gemini-team"));
+        assert!(create_human.contains("Client ID: ocl_testclient12345"));
+        assert!(create_human.contains("Client secret: herdr_ocl_supersecretvalue"));
+        assert!(create_human.contains("Authorization URL Parameters: leave empty"));
+        assert!(create_human.contains("Enable PKCE Support: Yes (S256 required)"));
+        assert!(create_human.contains("Use HTTP Basic Authentication: Yes"));
+
+        let inspect_payload = json!({
+            "ok": true,
+            "kind": "connector",
+            "connector_id": "conn_testconnector123",
+            "request_id": "req_12345",
+            "client_id": "ocl_testclient12345",
+            "client_name": "gemini-team",
+            "status": "active",
+            "token_issue_count": 0,
+            "stages": {
+                "client_registered": "observed",
+                "approval_pending": "observed",
+                "approved": "observed",
+                "authorization_code_issued": "observed",
+                "token_exchange_received": "observed",
+                "token_issued": "not_observed",
+                "mcp_initialized": "not_observed",
+                "first_tool_call": "not_observed"
+            },
+            "last_failure": {
+                "stage": "token_exchange",
+                "reason": "client_auth_method_mismatch",
+                "at_ms": 1700000000000_u64
+            },
+            "recommended_next_action": "Align HTTP Basic vs POST body authentication with the registered client auth method."
+        });
+        let inspect_human = format_connector_inspect_human(&inspect_payload);
+        assert!(inspect_human.contains("Client: gemini-team (ocl_testclient12345)"));
+        assert!(inspect_human.contains("Approval: approved"));
+        assert!(inspect_human.contains("Authorization code: issued"));
+        assert!(inspect_human.contains("Token exchange: received"));
+        assert!(inspect_human.contains("Token issued: no"));
+        assert!(
+            inspect_human
+                .contains("Last failure: client_auth_method_mismatch (stage=token_exchange)")
+        );
+        assert!(inspect_human.contains("MCP initialized: not_observed"));
+        assert!(!inspect_human.contains("herdr_ocl_supersecretvalue"));
     }
 
     #[test]

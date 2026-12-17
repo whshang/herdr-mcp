@@ -34,3 +34,4 @@ Current active WIP is limited to unresolved work: the 1.1 Browser Adapter Platfo
 - Active #626 grant-migration design (permission surface, still in design): [`626-grant-migration-design.md`](626-grant-migration-design.md).
 - Archived 1.2 herdr-core (`hc`) adapter probe (#767), input for the runtime-adapter decision (#768): [`../history/architecture/herdr-core-probe.md`](../history/architecture/herdr-core-probe.md).
 - Active browser-extension package/Store work: [`browser-extension-development-and-store-release.md`](browser-extension-development-and-store-release.md). Historical pre-1.0 Store rollout detail lives under [`../history/architecture/browser-extension-development-and-store-release-20260829.md`](../history/architecture/browser-extension-development-and-store-release-20260829.md).
+- Active v1.6 third-party OAuth 2.0 compatibility and client management design: [`v1.6-oauth-client-management.md`](v1.6-oauth-client-management.md).

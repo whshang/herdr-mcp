@@ -331,17 +331,33 @@ fn operational_root_status(
     };
     let guard = HomeGuard::new(home);
     let root = &project.root;
-    if !root.is_absolute() || guard.rejects_lexically(root) || denied_secret_path(root) {
+    if !root.is_absolute()
+        || guard.rejects_lexically(root)
+        || denied_secret_path(root)
+        || guard.ancestor_check == HomeGuardCheck::Rejected
+    {
         return ProjectRootValidation::Unvalidated;
     }
-    // The identity layer keeps working whenever paths resolve. When it cannot
-    // (the delegated case: a protected parent the rotating runtime may not
-    // traverse), the broker's own verification is the proof — exactly as
-    // before — while every non-delegated root still fails closed.
-    match guard.identity_check(root) {
+    // During an ancestor timeout only an inaccessible candidate can rely on
+    // the broker. A known identity still needs the full ancestor comparison.
+    let (candidate, first_real) = bounded_identity(root);
+    // A later metadata timeout cannot erase an already resolved HOME alias.
+    if first_real
+        .as_deref()
+        .is_some_and(|real| guard.rejects_lexically(real) || denied_secret_path(real))
+    {
+        return ProjectRootValidation::Unvalidated;
+    }
+    let delegated = tcc_delegated_root(home, root)
+        && (guard.ancestor_check == HomeGuardCheck::Allowed
+            || matches!(
+                candidate,
+                BoundedIdentity::Unknown | BoundedIdentity::TimedOut
+            ));
+    match guard.identity_check(candidate) {
         HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
         HomeGuardCheck::Allowed => {}
-        HomeGuardCheck::Indeterminate if !tcc_delegated_root(home, root) => {
+        HomeGuardCheck::Indeterminate if !delegated => {
             return if cfg!(target_os = "macos") {
                 ProjectRootValidation::Indeterminate
             } else {
@@ -358,7 +374,7 @@ fn operational_root_status(
             if !real.is_dir() || guard.rejects_lexically(&real) || denied_secret_path(&real) {
                 return ProjectRootValidation::Unvalidated;
             }
-            match guard.identity_check(&real) {
+            match guard.identity_check(bounded_identity(&real).0) {
                 HomeGuardCheck::Allowed => Some(real),
                 HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
                 HomeGuardCheck::Indeterminate => {
@@ -377,7 +393,7 @@ fn operational_root_status(
         // pre-existing protected-root command preflight already uses. That
         // delegation proof is kept for every unresolvable state, so it survives
         // a timeout; every other unresolvable path is refused.
-        _ if tcc_delegated_root(home, root) => None,
+        _ if delegated => None,
         ResolvedPath::Denied if !cfg!(target_os = "macos") => {
             return ProjectRootValidation::Unvalidated;
         }
@@ -440,7 +456,9 @@ enum BoundedIdentity {
     Verified(FileIdentity),
     /// The path is proven not to exist, so it is no alias of HOME.
     Absent,
-    /// Resolution or stat was denied or timed out; identity is unknowable.
+    /// The bounded resolver exhausted its budget.
+    TimedOut,
+    /// Resolution or stat failed without proving absence.
     Unknown,
 }
 
@@ -448,43 +466,57 @@ enum BoundedIdentity {
 /// proven to exist has no identity to compare.
 #[cfg(all(test, unix))]
 fn path_identity(path: &Path) -> Option<FileIdentity> {
-    match bounded_identity(path) {
+    match bounded_identity(path).0 {
         BoundedIdentity::Verified(identity) => Some(identity),
-        BoundedIdentity::Absent | BoundedIdentity::Unknown => None,
+        BoundedIdentity::Absent | BoundedIdentity::Unknown | BoundedIdentity::TimedOut => None,
     }
 }
 
 /// Identity of `path`, following symlinks, resolved without parking the caller.
 #[cfg(unix)]
-fn identity_from_resolved(resolved: ResolvedPath) -> (BoundedIdentity, Option<PathBuf>) {
+fn identity_from_resolved(
+    resolved: ResolvedPath,
+    home: Option<&Path>,
+) -> (BoundedIdentity, Option<PathBuf>) {
     match resolved {
         ResolvedPath::Verified(real) => {
-            let identity = std::fs::metadata(&real)
+            #[cfg(target_os = "macos")]
+            let Some(metadata) = crate::macos_permissions::bounded_resolved_metadata(&real, home)
+            else {
+                return (BoundedIdentity::TimedOut, Some(real));
+            };
+            #[cfg(not(target_os = "macos"))]
+            let metadata = {
+                let _ = home;
+                std::fs::metadata(&real)
+            };
+            let identity = metadata
                 .ok()
                 .and_then(|metadata| file_identity(&metadata))
                 .map_or(BoundedIdentity::Unknown, BoundedIdentity::Verified);
             (identity, Some(real))
         }
         ResolvedPath::NotFound => (BoundedIdentity::Absent, None),
-        ResolvedPath::Denied | ResolvedPath::TimedOut => (BoundedIdentity::Unknown, None),
+        ResolvedPath::Denied => (BoundedIdentity::Unknown, None),
+        ResolvedPath::TimedOut => (BoundedIdentity::TimedOut, None),
     }
 }
 
 #[cfg(unix)]
-fn bounded_identity(path: &Path) -> BoundedIdentity {
-    identity_from_resolved(resolve_bounded(path)).0
+fn bounded_identity(path: &Path) -> (BoundedIdentity, Option<PathBuf>) {
+    identity_from_resolved(resolve_bounded(path), home_dir().as_deref())
 }
 
 #[cfg(unix)]
 fn bounded_home_ancestor_identity(path: &Path, home: &Path) -> (BoundedIdentity, Option<PathBuf>) {
-    identity_from_resolved(resolve_home_ancestor_bounded(path, home))
+    identity_from_resolved(resolve_home_ancestor_bounded(path, home), Some(home))
 }
 
 #[cfg(not(unix))]
-fn bounded_identity(_path: &Path) -> BoundedIdentity {
+fn bounded_identity(_path: &Path) -> (BoundedIdentity, Option<PathBuf>) {
     // No portable device+inode pair here; the lexical and canonical-path layers
     // decide exactly as before.
-    BoundedIdentity::Absent
+    (BoundedIdentity::Absent, None)
 }
 
 #[cfg(not(unix))]
@@ -517,10 +549,8 @@ fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
 struct HomeGuard {
     spellings: Vec<PathBuf>,
     identities: std::collections::BTreeSet<FileIdentity>,
-    /// A HOME ancestor's identity could not be read, so an identified candidate
-    /// cannot be compared against it and must be rejected instead of treated as
-    /// a different directory.
-    incomplete_identity: bool,
+    /// A denial takes precedence over a timeout in either ancestor chain.
+    ancestor_check: HomeGuardCheck,
 }
 
 impl HomeGuard {
@@ -534,7 +564,17 @@ impl HomeGuard {
             spellings.push(primary);
         }
         let mut identities = std::collections::BTreeSet::new();
-        let mut incomplete_identity = false;
+        let mut ancestor_check = HomeGuardCheck::Allowed;
+        let mut record_ancestor = |identity| match identity {
+            BoundedIdentity::Verified(identity) => {
+                identities.insert(identity);
+            }
+            BoundedIdentity::Unknown => ancestor_check = HomeGuardCheck::Rejected,
+            BoundedIdentity::TimedOut if ancestor_check == HomeGuardCheck::Allowed => {
+                ancestor_check = HomeGuardCheck::Indeterminate;
+            }
+            BoundedIdentity::Absent | BoundedIdentity::TimedOut => {}
+        };
         let mut resolved_home = None;
         for ancestor in home.ancestors() {
             let (identity, real) = bounded_home_ancestor_identity(ancestor, home);
@@ -544,13 +584,7 @@ impl HomeGuard {
             {
                 resolved_home = Some(real);
             }
-            match identity {
-                BoundedIdentity::Verified(identity) => {
-                    identities.insert(identity);
-                }
-                BoundedIdentity::Absent => {}
-                BoundedIdentity::Unknown => incomplete_identity = true,
-            }
+            record_ancestor(identity);
         }
         if let Some(real_home) = resolved_home {
             spellings.push(real_home.clone());
@@ -561,19 +595,13 @@ impl HomeGuard {
                 if home.ancestors().any(|seen| seen == ancestor) {
                     continue;
                 }
-                match bounded_home_ancestor_identity(ancestor, &real_home).0 {
-                    BoundedIdentity::Verified(identity) => {
-                        identities.insert(identity);
-                    }
-                    BoundedIdentity::Absent => {}
-                    BoundedIdentity::Unknown => incomplete_identity = true,
-                }
+                record_ancestor(bounded_home_ancestor_identity(ancestor, &real_home).0);
             }
         }
         Self {
             spellings,
             identities,
-            incomplete_identity,
+            ancestor_check,
         }
     }
 
@@ -581,7 +609,10 @@ impl HomeGuard {
     fn rejects(&self, candidate: &Path) -> bool {
         // Fail closed: an unknowable identity may be an alias of HOME.
         self.rejects_lexically(candidate)
-            || !matches!(self.identity_check(candidate), HomeGuardCheck::Allowed)
+            || !matches!(
+                self.identity_check(bounded_identity(candidate).0),
+                HomeGuardCheck::Allowed
+            )
     }
 
     /// Layer 1: HOME itself, its ancestors, and firmlink spellings.
@@ -599,16 +630,13 @@ impl HomeGuard {
 
     /// Layer 2: stable identity. `Indeterminate` means the identity is
     /// unknowable, which is not the same answer as "a different directory".
-    fn identity_check(&self, candidate: &Path) -> HomeGuardCheck {
-        match bounded_identity(candidate) {
-            BoundedIdentity::Verified(identity) => {
-                if self.identities.contains(&identity) || self.incomplete_identity {
-                    HomeGuardCheck::Rejected
-                } else {
-                    HomeGuardCheck::Allowed
-                }
+    fn identity_check(&self, candidate: BoundedIdentity) -> HomeGuardCheck {
+        match candidate {
+            BoundedIdentity::Verified(identity) if self.identities.contains(&identity) => {
+                HomeGuardCheck::Rejected
             }
-            BoundedIdentity::Unknown => HomeGuardCheck::Indeterminate,
+            BoundedIdentity::Verified(_) => self.ancestor_check,
+            BoundedIdentity::Unknown | BoundedIdentity::TimedOut => HomeGuardCheck::Indeterminate,
             BoundedIdentity::Absent => HomeGuardCheck::Allowed,
         }
     }
@@ -2084,8 +2112,8 @@ mod tests {
         });
 
         with_resolution_faults(|| {
-            // When a HOME ancestor's identity cannot be read, then an
-            // identified candidate cannot be compared and is refused.
+            // A timeout still refuses the root. Only macOS distinguishes it
+            // from a proven rejection to prevent fallback to a parent scope.
             inject_resolution_fault(&home, 0, ResolvedPath::TimedOut);
             assert!(
                 !operational_root_eligible(&project, Some(&home)),
@@ -2093,8 +2121,62 @@ mod tests {
             );
             assert_eq!(
                 operational_root_status(&project, Some(&home)),
-                ProjectRootValidation::Unvalidated,
-                "incomplete HOME identity set with a verified candidate maps to Rejected/Unvalidated, not Indeterminate"
+                if cfg!(target_os = "macos") {
+                    ProjectRootValidation::Indeterminate
+                } else {
+                    ProjectRootValidation::Unvalidated
+                }
+            );
+            inject_resolution_fault(&parent, 0, ResolvedPath::Denied);
+            assert_eq!(
+                operational_root_status(&project, Some(&home)),
+                ProjectRootValidation::Unvalidated
+            );
+        });
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_home_ancestor_timeout_preserves_only_inaccessible_root_delegation() {
+        // Given a known HOME alias and a real project under Documents.
+        let parent = plain_parent("ancestor-timeout", &["home/Documents/project"]);
+        let home = parent.join("home");
+        let alias = parent.join("alias");
+        let project = vcs_less_project(&home.join("Documents/project"));
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        with_resolution_faults(|| {
+            // When an ancestor times out, the verified project remains indeterminate.
+            inject_resolution_fault(&parent, 0, ResolvedPath::TimedOut);
+            // Then neither a known alias nor a missing root can be delegated.
+            for root in [alias, home.join("Documents/missing")] {
+                assert_eq!(
+                    operational_root_status(&vcs_less_project(&root), Some(&home)),
+                    ProjectRootValidation::Unvalidated
+                );
+            }
+            assert_eq!(
+                operational_root_status(&project, Some(&home)),
+                ProjectRootValidation::Indeterminate
+            );
+            // The first realpath proved a HOME alias before the metadata budget expired.
+            let protected_alias = home.join("Documents/alias");
+            inject_resolution_fault(&protected_alias, 0, ResolvedPath::Verified(home.clone()));
+            crate::macos_permissions::with_probe_deadline(std::time::Instant::now(), || {
+                assert_eq!(
+                    operational_root_status(&vcs_less_project(&protected_alias), Some(&home)),
+                    ProjectRootValidation::Unvalidated
+                );
+            });
+            assert_eq!(resolution_count(&protected_alias), 1);
+            // When only the broker can resolve the project, then delegation survives
+            // a timeout but never a definite ancestor denial.
+            inject_resolution_fault(&project.root, 0, ResolvedPath::Denied);
+            assert!(operational_root_eligible(&project, Some(&home)));
+            inject_resolution_fault(&parent, 0, ResolvedPath::Denied);
+            assert_eq!(
+                operational_root_status(&project, Some(&home)),
+                ProjectRootValidation::Unvalidated
             );
         });
         fs::remove_dir_all(parent).unwrap();
@@ -2220,6 +2302,15 @@ mod tests {
         symlink(&docs_dir, &docs_home_link).unwrap();
 
         let _release = crate::macos_permissions::park_path_probe();
+        // Given realpath already succeeded, When the slot is parked,
+        // Then external HOME metadata must time out without touching the volume.
+        for external in ["/Volumes", "/Network", "/System/Volumes/Data/Volumes"] {
+            let home = Path::new(external);
+            assert_eq!(
+                identity_from_resolved(ResolvedPath::Verified(home.to_owned()), Some(home)).0,
+                BoundedIdentity::TimedOut
+            );
+        }
         assert!(operational_root_eligible(
             &vcs_less_project(&ordinary_proj),
             Some(&home_link)
@@ -2232,10 +2323,10 @@ mod tests {
             &vcs_less_project(&sub_dir),
             Some(&home_link)
         ));
-        assert!(!operational_root_eligible(
-            &vcs_less_project(&ordinary_proj),
-            Some(&docs_home_link)
-        ));
+        assert_eq!(
+            operational_root_status(&vcs_less_project(&ordinary_proj), Some(&docs_home_link)),
+            ProjectRootValidation::Indeterminate
+        );
 
         fs::remove_dir_all(parent).unwrap();
     }

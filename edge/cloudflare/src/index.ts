@@ -304,16 +304,151 @@ export default {
       const fleetAdmin = await authenticateFleetAdmin(request, env);
       if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "fleet_admin_required" }, 401);
       const parsed = await readBodyBounded(request, 8 * 1024);
-      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.request_id !== "string") {
+      const rawTarget =
+        parsed.ok && isRecord(parsed.value)
+          ? typeof parsed.value.target_id === "string"
+            ? parsed.value.target_id
+            : typeof parsed.value.connector_id === "string"
+              ? parsed.value.connector_id
+              : typeof parsed.value.request_id === "string"
+                ? parsed.value.request_id
+                : null
+          : null;
+      if (!parsed.ok || rawTarget === null) {
         const code = parsed.ok ? "bad_request" : parsed.code;
         return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
       }
-      const requestId = parsed.value.request_id.trim();
-      if (!requestId || requestId.length > 256) return noStoreJsonResponse({ ok: false, code: "invalid_connector_approval" }, 400);
-      const result = await inspectConnectorRequest(env, requestId);
+      const targetId = rawTarget.trim();
+      if (!targetId || targetId.length > 256) {
+        return noStoreJsonResponse({ ok: false, code: "invalid_connector_approval" }, 400);
+      }
+      const response = await oauthInternal(env, "/internal/oauth/connector/inspect", {
+        target_id: targetId,
+        now_ms: Date.now(),
+      });
+      const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!response.ok || !payload || payload.ok !== true) {
+        return noStoreJsonResponse(
+          { ok: false, code: typeof payload?.code === "string" ? payload.code : "connector_not_found" },
+          response.status === 400 ? 400 : 404,
+        );
+      }
+      return noStoreJsonResponse(payload);
+    }
+
+    // ---- Managed third-party OAuth 2.0 Authorization Code clients (Gemini Team, enterprise MCP platforms).
+    if (request.method === "GET" && url.pathname === "/connectors/clients") {
+      const fleetAdmin = await authenticateFleetAdmin(request, env);
+      if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "fleet_admin_required" }, 401);
+      const includeRevoked = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+      const response = await oauthInternal(env, "/internal/oauth/managed-client/list", {
+        include_revoked: includeRevoked,
+      });
+      const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      return response.ok && payload
+        ? noStoreJsonResponse(payload)
+        : noStoreJsonResponse({ ok: false, code: "oauth_client_inventory_unavailable" }, 503);
+    }
+
+    if (request.method === "POST" && url.pathname === "/connectors/clients") {
+      const fleetAdmin = await authenticateFleetAdmin(request, env);
+      if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "fleet_admin_required" }, 401);
+      const parsed = await readBodyBounded(request, 16 * 1024);
+      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.name !== "string") {
+        const code = parsed.ok ? "bad_request" : parsed.code;
+        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      }
+      const name = parsed.value.name.trim();
+      if (!name || name.length > 256 || Array.from(name).some((ch) => ch.charCodeAt(0) <= 0x1f || ch.charCodeAt(0) === 0x7f)) {
+        return noStoreJsonResponse({ ok: false, code: "invalid_oauth_client_name" }, 400);
+      }
+      const rawRedirects = Array.isArray(parsed.value.redirect_uris) ? parsed.value.redirect_uris : [];
+      if (rawRedirects.length === 0 || rawRedirects.length > 16) {
+        return noStoreJsonResponse({ ok: false, code: "invalid_redirect_uri" }, 400);
+      }
+      const redirectUris: string[] = [];
+      for (const item of rawRedirects) {
+        if (typeof item !== "string" || !isValidManagedHttpsRedirectUri(item)) {
+          return noStoreJsonResponse({ ok: false, code: "invalid_redirect_uri" }, 400);
+        }
+        if (!redirectUris.includes(item)) redirectUris.push(item);
+      }
+      const authMethodRaw = parsed.value.token_endpoint_auth_method ?? "client_secret_post";
+      if (authMethodRaw !== "client_secret_post" && authMethodRaw !== "client_secret_basic") {
+        return noStoreJsonResponse({ ok: false, code: "invalid_token_auth_method" }, 400);
+      }
+      const result = await createManagedOAuthClient(env, {
+        name,
+        redirectUris,
+        tokenEndpointAuthMethod: authMethodRaw,
+        createdBy: fleetAdmin,
+      });
+      return result.ok
+        ? noStoreJsonResponse(result, 201)
+        : noStoreJsonResponse({ ok: false, code: result.code }, result.code === "oauth_not_configured" ? 503 : 409);
+    }
+
+    if (request.method === "POST" && url.pathname === "/connectors/clients/inspect") {
+      const fleetAdmin = await authenticateFleetAdmin(request, env);
+      if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "fleet_admin_required" }, 401);
+      const parsed = await readBodyBounded(request, 8 * 1024);
+      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.client_id !== "string") {
+        const code = parsed.ok ? "bad_request" : parsed.code;
+        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      }
+      const clientId = parsed.value.client_id.trim();
+      if (!clientId || clientId.length > 256) return noStoreJsonResponse({ ok: false, code: "invalid_client_id" }, 400);
+      const response = await oauthInternal(env, "/internal/oauth/managed-client/inspect", { client_id: clientId });
+      const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      return response.ok && payload
+        ? noStoreJsonResponse(payload)
+        : noStoreJsonResponse(
+            { ok: false, code: typeof payload?.code === "string" ? payload.code : "oauth_client_not_found" },
+            response.status === 404 ? 404 : response.status === 409 ? 409 : 400,
+          );
+    }
+
+    if (request.method === "POST" && url.pathname === "/connectors/clients/rotate") {
+      const fleetAdmin = await authenticateFleetAdmin(request, env);
+      if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "fleet_admin_required" }, 401);
+      const parsed = await readBodyBounded(request, 8 * 1024);
+      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.client_id !== "string") {
+        const code = parsed.ok ? "bad_request" : parsed.code;
+        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      }
+      const clientId = parsed.value.client_id.trim();
+      if (!clientId || clientId.length > 256) return noStoreJsonResponse({ ok: false, code: "invalid_client_id" }, 400);
+      const result = await rotateManagedOAuthClient(env, clientId, fleetAdmin);
       return result.ok
         ? noStoreJsonResponse(result)
-        : noStoreJsonResponse({ ok: false, code: result.code }, 404);
+        : noStoreJsonResponse(
+            { ok: false, code: result.code },
+            result.code === "oauth_client_not_found" ? 404 : 409,
+          );
+    }
+
+    if (request.method === "POST" && url.pathname === "/connectors/clients/revoke") {
+      const fleetAdmin = await authenticateFleetAdmin(request, env);
+      if (!fleetAdmin) return noStoreJsonResponse({ ok: false, code: "fleet_admin_required" }, 401);
+      const parsed = await readBodyBounded(request, 8 * 1024);
+      if (!parsed.ok || !isRecord(parsed.value) || typeof parsed.value.client_id !== "string") {
+        const code = parsed.ok ? "bad_request" : parsed.code;
+        return noStoreJsonResponse({ ok: false, code }, !parsed.ok && parsed.code === "payload_too_large" ? 413 : 400);
+      }
+      const clientId = parsed.value.client_id.trim();
+      if (!clientId || clientId.length > 256) return noStoreJsonResponse({ ok: false, code: "invalid_client_id" }, 400);
+      const response = await oauthInternal(env, "/internal/oauth/managed-client/revoke", {
+        client_id: clientId,
+        revoked_by: fleetAdmin,
+        now_ms: Date.now(),
+      });
+      const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      return response.ok && payload
+        ? noStoreJsonResponse({ ok: true, action: "oauth_client_revoke", ...payload })
+        : noStoreJsonResponse(
+            { ok: false, code: typeof payload?.code === "string" ? payload.code : "oauth_client_not_found" },
+            response.status === 404 ? 404 : 409,
+          );
     }
 
     if (request.method === "POST" && url.pathname === "/connectors/approve") {
@@ -1409,7 +1544,20 @@ async function handleMcpRouter(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 204, headers: mcpCorsHeaders() });
   }
 
-  const devAuth = await authenticateEdgeMcpRequest(request, env);
+  const preParsedBody =
+    request.method === "POST" && isMcpPath && request.headers.has("authorization")
+      ? await readBodyBounded(request.clone(), limits.maxFrameBytes)
+      : null;
+  const observedMcpStage: "mcp_initialized" | "first_tool_call" | undefined =
+    preParsedBody?.ok && isRecord(preParsedBody.value)
+      ? preParsedBody.value.method === "initialize"
+        ? "mcp_initialized"
+        : preParsedBody.value.method === "tools/call"
+          ? "first_tool_call"
+          : undefined
+      : undefined;
+
+  const devAuth = await authenticateEdgeMcpRequest(request, env, observedMcpStage);
   // #1094 P0-b: an enrolled device's own credential may also use /mcp (the
   // same-machine stdio shim fast path). It mints a bound `device:<id>`
   // principal — never fleet admin, never force takeover — so a stolen device
@@ -1434,7 +1582,7 @@ async function handleMcpRouter(request: Request, env: Env): Promise<Response> {
     return withMcpCors(createSessionlessMcpProbeResponse({ signal: request.signal }));
   }
   if (request.method === "POST" && isMcpPath) {
-    const parsed = await readBodyBounded(request, limits.maxFrameBytes);
+    const parsed = preParsedBody ?? await readBodyBounded(request, limits.maxFrameBytes);
     if (!parsed.ok) {
       return withMcpCors(jsonResponse(
         { ok: false, code: parsed.code, retryable: false, reason: parsed.reason },
@@ -1739,7 +1887,11 @@ async function handleOAuthAdmin(request: Request, env: Env): Promise<Response> {
   return jsonResponse({ ok: false, code: "not_found" }, 404);
 }
 
-async function verifyEdgeAccessToken(env: Env, token: string): Promise<{
+async function verifyEdgeAccessToken(
+  env: Env,
+  token: string,
+  mcpStage?: "mcp_initialized" | "first_tool_call",
+): Promise<{
   ok: boolean;
   clientId?: string;
   connectorId?: string;
@@ -1749,12 +1901,18 @@ async function verifyEdgeAccessToken(env: Env, token: string): Promise<{
   webchatControlGrants?: readonly AuthWebChatControlGrant[];
   pageAssistGrants?: readonly AuthPageAssistGrant[];
   platformAccount?: string | null;
+  mcpInitialized?: boolean;
+  firstToolCall?: boolean;
 }> {
   const stub = env.OAUTH_STORE_DO.get(env.OAUTH_STORE_DO.idFromName("oauth-v1"));
   const response = await stub.fetch(new Request("https://oauth.internal/internal/oauth/access/verify", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token, now_sec: Math.floor(Date.now() / 1000) }),
+    body: JSON.stringify({
+      token,
+      now_sec: Math.floor(Date.now() / 1000),
+      ...(mcpStage ? { mcp_stage: mcpStage } : {}),
+    }),
   }));
   if (!response.ok) return { ok: false };
   const payload = await response.json() as Record<string, unknown>;
@@ -1805,6 +1963,8 @@ async function verifyEdgeAccessToken(env: Env, token: string): Promise<{
     ...(webchatControlGrants.length > 0 ? { webchatControlGrants } : {}),
     ...(pageAssistGrants.length > 0 ? { pageAssistGrants } : {}),
     platformAccount,
+    mcpInitialized: payload.mcp_initialized === true,
+    firstToolCall: payload.first_tool_call === true,
   };
 }
 
@@ -1831,9 +1991,13 @@ function isDevicePrincipalDeniedMcpCall(body: unknown): boolean {
   return DEVICE_PRINCIPAL_DENIED_METHODS.has(args.method);
 }
 
-async function authenticateEdgeMcpRequest(request: Request, env: Env) {
+async function authenticateEdgeMcpRequest(
+  request: Request,
+  env: Env,
+  mcpStage?: "mcp_initialized" | "first_tool_call",
+) {
   return authenticateMcpRequest(request, env, {
-    verifyEdgeToken: (token) => verifyEdgeAccessToken(env, token),
+    verifyEdgeToken: (token) => verifyEdgeAccessToken(env, token, mcpStage),
     verifyLegacyClient: (clientId) => verifyLegacyOAuthClientGrantFence(env, clientId),
   });
 }
@@ -2329,6 +2493,133 @@ async function cancelConnectorRequest(
   } | null;
   if (!response.ok) return { ok: false, code: payload?.code ?? "connector_cancel_failed" };
   return { ok: true, connector_deleted: payload?.connector_deleted === true };
+}
+
+function isValidManagedHttpsRedirectUri(rawUri: string): boolean {
+  if (!rawUri || rawUri.length > 2048 || rawUri.includes("*") || /\s/.test(rawUri)) return false;
+  for (let i = 0; i < rawUri.length; i += 1) {
+    const code = rawUri.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUri);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === "https:" && Boolean(parsed.hostname) && !parsed.username && !parsed.password && !parsed.hash;
+}
+
+async function sha256HexString(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function createManagedOAuthClient(
+  env: Env,
+  input: {
+    name: string;
+    redirectUris: string[];
+    tokenEndpointAuthMethod: "client_secret_post" | "client_secret_basic";
+    createdBy: string;
+  },
+): Promise<
+  | {
+      ok: true;
+      action: "oauth_client_create";
+      client_id: string;
+      client_secret: string;
+      name: string;
+      redirect_uris: string[];
+      token_endpoint_auth_method: "client_secret_post" | "client_secret_basic";
+      grant_types: ["authorization_code", "refresh_token"];
+      scope: "mcp";
+      pkce_required: "S256";
+      authorization_endpoint: string;
+      token_endpoint: string;
+      mcp_url: string;
+      secret_display: "one_time";
+    }
+  | { ok: false; code: string }
+> {
+  if (!env.OAUTH_ISSUER) return { ok: false, code: "oauth_not_configured" };
+  const identity = createOAuthIdentity(env.OAUTH_ISSUER);
+  const clientId = `ocl_${randomBase64UrlToken().slice(0, 22)}`;
+  const clientSecret = `herdr_ocl_${randomBase64UrlToken()}`;
+  const response = await oauthInternal(env, "/internal/oauth/managed-client/create", {
+    client_id: clientId,
+    client_secret_hash: await sha256HexString(clientSecret),
+    client_name: input.name,
+    redirect_uris: input.redirectUris,
+    token_endpoint_auth_method: input.tokenEndpointAuthMethod,
+    created_by: input.createdBy,
+    now_ms: Date.now(),
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => null)) as { code?: string } | null;
+    return { ok: false, code: payload?.code ?? "oauth_client_create_failed" };
+  }
+  return {
+    ok: true,
+    action: "oauth_client_create",
+    client_id: clientId,
+    client_secret: clientSecret,
+    name: input.name,
+    redirect_uris: input.redirectUris,
+    token_endpoint_auth_method: input.tokenEndpointAuthMethod,
+    grant_types: ["authorization_code", "refresh_token"],
+    scope: "mcp",
+    pkce_required: "S256",
+    authorization_endpoint: `${identity.issuer}/oauth/authorize`,
+    token_endpoint: `${identity.issuer}/oauth/token`,
+    mcp_url: identity.resource,
+    secret_display: "one_time",
+  };
+}
+
+async function rotateManagedOAuthClient(
+  env: Env,
+  clientId: string,
+  rotatedBy: string,
+): Promise<
+  | {
+      ok: true;
+      action: "oauth_client_rotate";
+      client_id: string;
+      client_secret: string;
+      name: string | null;
+      token_endpoint_auth_method: string | null;
+      rotated_at_ms: number;
+      secret_display: "one_time";
+    }
+  | { ok: false; code: string }
+> {
+  const clientSecret = `herdr_ocl_${randomBase64UrlToken()}`;
+  const nowMs = Date.now();
+  const response = await oauthInternal(env, "/internal/oauth/managed-client/rotate", {
+    client_id: clientId,
+    client_secret_hash: await sha256HexString(clientSecret),
+    rotated_by: rotatedBy,
+    now_ms: nowMs,
+  });
+  const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!response.ok || !payload || payload.ok !== true) {
+    return { ok: false, code: typeof payload?.code === "string" ? payload.code : "oauth_client_rotate_failed" };
+  }
+  return {
+    ok: true,
+    action: "oauth_client_rotate",
+    client_id: clientId,
+    client_secret: clientSecret,
+    name: typeof payload.name === "string" ? payload.name : null,
+    token_endpoint_auth_method:
+      typeof payload.token_endpoint_auth_method === "string" ? payload.token_endpoint_auth_method : null,
+    rotated_at_ms: typeof payload.rotated_at_ms === "number" ? payload.rotated_at_ms : nowMs,
+    secret_display: "one_time",
+  };
 }
 
 async function inspectConnectorRequest(
