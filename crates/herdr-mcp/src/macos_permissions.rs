@@ -325,6 +325,10 @@ fn ordinary_real_path_with_home(
     // folder component, and return the verified HOME to avoid re-probing it.
     let verified_home =
         if path != home && path_has_any_component(path, &ORDINARY_EXCLUDED_HOME_FOLDERS) {
+            // An ordinary candidate says nothing about the volume hosting HOME.
+            if is_potentially_tcc_path_lexical(home, home) {
+                return None;
+            }
             match no_follow_path(home) {
                 Some(BoundedRealPath::Resolved(real_home)) => Some(real_home),
                 _ => return None,
@@ -360,18 +364,23 @@ fn fd_getpath(fd: std::os::fd::RawFd) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn no_follow_path(path: &Path) -> Option<BoundedRealPath> {
-    use std::os::fd::AsRawFd;
+fn open_nofollow_event_only(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     // Darwin checks every component in one lookup. A separate lstat walk
     // followed by realpath would follow a swapped ancestor. O_EVTONLY avoids
     // opening devices or waiting for a FIFO writer.
-    let file = match std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_EVTONLY)
         .open(path)
-    {
+}
+
+#[cfg(target_os = "macos")]
+fn no_follow_path(path: &Path) -> Option<BoundedRealPath> {
+    use std::os::fd::AsRawFd;
+
+    let file = match open_nofollow_event_only(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Some(BoundedRealPath::NotFound),
         Err(_) => return None,
@@ -932,31 +941,115 @@ fn run_exclusive_probe_bounded<T: Send + 'static>(
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn bounded_resolved_metadata(
+    real: &Path,
+    home: Option<&Path>,
+) -> Option<std::io::Result<std::fs::Metadata>> {
+    let budget = bounded_probe_budget()?;
+    if home.is_some_and(|home| is_ordinary_ancestor_candidate(real, home)) {
+        return Some(open_nofollow_event_only(real).and_then(|file| file.metadata()));
+    }
+    // Realpath has released the slot. Stat on a remote volume can stall too.
+    let real = real.to_path_buf();
+    run_exclusive_probe_bounded(&PROTECTED_PROBE_SLOT, budget, move || {
+        std::fs::metadata(real)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn read_git_marker(real: &Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Git caps gitfiles at 1 MiB. Refuse a swapped symlink or special file,
+    // and never interpret an oversized marker as a truncated gitdir.
+    const MAX_GITFILE_BYTES: u64 = 1024 * 1024;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(real)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Ok(None);
+    }
+    if !metadata.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut content = String::new();
+    file.take(MAX_GITFILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_GITFILE_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(Some(content))
+}
+
+#[cfg(target_os = "macos")]
+fn git_marker_needs_protected_transport(path: &Path, home: &Path) -> bool {
+    let marker = path.join(".git");
+    // Regular checkouts stay usable even while a consent probe is parked.
+    let ordinary = is_ordinary_ancestor_candidate(&marker, home);
+    if ordinary && open_ordinary_dir_nofollow(&marker).is_some() {
+        return false;
+    }
+    let real = match bounded_real_path(&marker) {
+        BoundedRealPath::Resolved(real) => real,
+        BoundedRealPath::NotFound => return false,
+        BoundedRealPath::Failed | BoundedRealPath::TimedOut => return true,
+    };
+    if check_resolved_user_path_for_home(&real, home, None) != ProtectedPathCheck::Ordinary {
+        return true;
+    }
+    let Some(budget) = bounded_probe_budget() else {
+        return true;
+    };
+    let ordinary = ordinary && real == marker;
+    let result = if ordinary {
+        Some(read_git_marker(&marker))
+    } else {
+        run_exclusive_probe_bounded(&PROTECTED_PROBE_SLOT, budget, move || {
+            read_git_marker(&real)
+        })
+    };
+    let content = match result {
+        Some(Ok(Some(content))) => content,
+        Some(Ok(None)) => return false,
+        Some(Err(_)) | None => return true,
+    };
+    let Some(raw) = content.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    // O_NOFOLLOW_ANY proved the checkout prefix. Only consume leading parents
+    // there: a later `..` may follow an unresolved symlink in the gitdir.
+    let mut base = path;
+    let mut target = Path::new(raw);
+    if ordinary {
+        while let Ok(rest) = target.strip_prefix("..") {
+            base = base.parent().unwrap_or(base);
+            target = rest;
+        }
+    }
+    is_protected_user_path_for_home(&base.join(target), home)
+}
+
 /// Whether commands started from a project root need a TCC-authorized
 /// transport because either the checkout itself or a linked worktree's Git
 /// metadata lives under Documents/Desktop/Downloads.
 pub(crate) fn project_path_needs_protected_transport(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        if is_protected_user_path(path) {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
             return true;
-        }
-        let Ok(content) = std::fs::read_to_string(path.join(".git")) else {
-            return false;
         };
-        let Some(raw) = content.trim().strip_prefix("gitdir:").map(str::trim) else {
-            return false;
-        };
-        if raw.is_empty() {
-            return false;
-        }
-        let git_dir = PathBuf::from(raw);
-        let git_dir = if git_dir.is_absolute() {
-            git_dir
-        } else {
-            path.join(git_dir)
-        };
-        is_protected_user_path(&git_dir)
+        let deadline = std::time::Instant::now() + PROTECTED_REALPATH_BUDGET;
+        with_probe_deadline(deadline, || {
+            is_protected_user_path_for_home(path, &home)
+                || git_marker_needs_protected_transport(path, &home)
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -2853,6 +2946,60 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn user_ordinary_git_markers_preserve_gitdir_routing_and_refuse_protected_aliases() {
+        use std::os::unix::fs::symlink;
+
+        // Given both an idle slot and a parked slot isolated in a child process.
+        const CHILD: &str = "HERDR_TEST_GIT_MARKER_PARKED";
+        let parked = std::env::var_os(CHILD).is_some();
+        if !parked {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let _guard = crate::test_env::lock();
+        let _release = parked.then(park_path_probe);
+        let base = temp_dir("ordinary-git-marker").canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        let marker = checkout.join(".git");
+        let git_dir = base.join("metadata");
+        // When Git uses a directory or an ordinary gitfile.
+        // Then both stay local even during a consent prompt.
+        fs::create_dir_all(&marker).unwrap();
+        assert!(!project_path_needs_protected_transport(&checkout));
+        fs::remove_dir(&marker).unwrap();
+        fs::create_dir(&git_dir).unwrap();
+        for target in [Path::new("../metadata"), git_dir.as_path()] {
+            fs::write(&marker, format!("gitdir: {}\n", target.display())).unwrap();
+            assert!(!project_path_needs_protected_transport(&checkout));
+        }
+        // When a symlink precedes a parent step, then it cannot be erased lexically.
+        fs::create_dir_all(base.join("Documents/sub")).unwrap();
+        fs::create_dir(base.join("Documents/metadata")).unwrap();
+        fs::create_dir(checkout.join("metadata")).unwrap();
+        symlink("../Documents/sub", checkout.join("alias")).unwrap();
+        fs::write(&marker, "gitdir: alias/../metadata\n").unwrap();
+        assert!(git_marker_needs_protected_transport(&checkout, &base));
+        fs::remove_file(&marker).unwrap();
+        fs::write(base.join("Documents/file"), "gitdir: ../metadata\n").unwrap();
+        symlink("../Documents/file", &marker).unwrap();
+        assert!(git_marker_needs_protected_transport(&checkout, &base));
+        fs::remove_file(&marker).unwrap();
+        symlink("../Documents", &marker).unwrap();
+        assert!(git_marker_needs_protected_transport(&checkout, &base));
+        fs::remove_file(&marker).unwrap();
+        symlink(".git", &marker).unwrap();
+        assert!(project_path_needs_protected_transport(&checkout));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn linked_worktree_with_protected_git_metadata_uses_protected_transport() {
         let base = temp_dir("protected-linked-worktree");
         let checkout = base.join("checkout");
@@ -3133,6 +3280,14 @@ mod tests {
         ));
 
         // Genuine ordinary paths still resolve synchronously via O_NOFOLLOW_ANY.
+        for external_home in ["/Volumes", "/Network", "/System/Volumes/Data/Volumes"] {
+            let external_home = Path::new(external_home);
+            assert!(ordinary_real_path_for_home(&docs, external_home).is_none());
+            assert_eq!(
+                ordinary_real_path_for_home(&ordinary, external_home),
+                Some(BoundedRealPath::Resolved(ordinary.clone()))
+            );
+        }
         assert_eq!(
             ordinary_real_path_for_home(&ordinary, &home),
             Some(BoundedRealPath::Resolved(ordinary.clone()))
