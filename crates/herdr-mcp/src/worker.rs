@@ -3502,6 +3502,33 @@ fn connector_service_ready(status: &Value) -> bool {
         && status.get("healthy").and_then(Value::as_bool) == Some(true)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn connector_service_is_single_host(status: &Value) -> bool {
+    status
+        .get("layout")
+        .and_then(Value::as_str)
+        .and_then(crate::service_manager::ServiceLayout::parse)
+        .is_some_and(crate::service_manager::ServiceLayout::is_single_host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn connector_herdr_not_ready_message(language: Locale, single_host: bool) -> String {
+    if single_host {
+        language.text(
+            "local Herdr server is not ready; check `herdr-mcp doctor` and `herdr-mcp service status`, then retry this approval command",
+            "本机 Herdr server 未就绪；请检查 `herdr-mcp doctor` 和 `herdr-mcp service status`，确认后再重试批准命令",
+            "ローカル Herdr server が準備できていません。`herdr-mcp doctor` と `herdr-mcp service status` を確認してから承認コマンドを再試行してください",
+        )
+    } else {
+        language.text(
+            "local Herdr server is not ready; run `herdr-mcp herdr-supervisor start`, verify `herdr-mcp herdr-supervisor status`, then retry this approval command",
+            "本机 Herdr server 未就绪；请运行 `herdr-mcp herdr-supervisor start`，用 `herdr-mcp herdr-supervisor status` 确认后再重试批准命令",
+            "ローカル Herdr server が準備できていません。`herdr-mcp herdr-supervisor start` を実行し、`herdr-mcp herdr-supervisor status` で確認してから承認コマンドを再試行してください",
+        )
+    }
+    .to_owned()
+}
+
 #[cfg(target_os = "macos")]
 fn ensure_connector_local_runtime_ready(language: Locale) -> Result<(), String> {
     let service = crate::service_manager::doctor_status()?;
@@ -3512,12 +3539,11 @@ fn ensure_connector_local_runtime_ready(language: Locale) -> Result<(), String> 
             "ローカル herdr-mcp サービスが準備できていません。`herdr-mcp service start` を実行し、`herdr-mcp service status` で確認してから承認コマンドを再試行してください",
         ).to_owned());
     }
-    if !crate::herdr_supervisor::connector_ready()? {
-        return Err(language.text(
-            "local Herdr server is not ready; run `herdr-mcp herdr-supervisor start`, verify `herdr-mcp herdr-supervisor status`, then retry this approval command",
-            "本机 Herdr server 未就绪；请运行 `herdr-mcp herdr-supervisor start`，用 `herdr-mcp herdr-supervisor status` 确认后再重试批准命令",
-            "ローカル Herdr server が準備できていません。`herdr-mcp herdr-supervisor start` を実行し、`herdr-mcp herdr-supervisor status` で確認してから承認コマンドを再試行してください",
-        ).to_owned());
+    if !crate::herdr_supervisor::connector_ready(&service)? {
+        return Err(connector_herdr_not_ready_message(
+            language,
+            connector_service_is_single_host(&service),
+        ));
     }
     Ok(())
 }
@@ -8999,6 +9025,34 @@ mod tests {
             json!({"ok": true}),
         ] {
             assert!(!connector_service_ready(&status));
+        }
+    }
+
+    #[test]
+    fn connector_herdr_not_ready_hint_matches_service_layout() {
+        for layout in ["single_host_v1", "single_host_app_v1"] {
+            assert!(connector_service_is_single_host(
+                &json!({ "layout": layout })
+            ));
+        }
+        for status in [
+            json!({ "layout": "split_candidate_v1" }),
+            json!({ "layout": Value::Null }),
+            json!({ "layout": "unknown_layout" }),
+            json!({}),
+        ] {
+            assert!(!connector_service_is_single_host(&status));
+        }
+
+        for locale in [Locale::En, Locale::ZhCn, Locale::Ja] {
+            let single = connector_herdr_not_ready_message(locale, true);
+            assert!(single.contains("herdr-mcp doctor"));
+            assert!(single.contains("herdr-mcp service status"));
+            assert!(!single.contains("herdr-supervisor"));
+
+            let split = connector_herdr_not_ready_message(locale, false);
+            assert!(split.contains("herdr-mcp herdr-supervisor start"));
+            assert!(split.contains("herdr-mcp herdr-supervisor status"));
         }
     }
 

@@ -2383,6 +2383,61 @@ pub(super) fn doctor_status() -> Result<Value, String> {
     status(&paths)
 }
 
+pub(crate) fn single_host_supervisor_ready(service_status: &Value) -> Result<bool, String> {
+    let paths = ServicePaths::discover()?;
+    Ok(single_host_supervisor_ready_with(
+        &paths.service_label,
+        paths.port,
+        service_status,
+        launchd_service_pid,
+        fetch_health_payload,
+    ))
+}
+
+fn single_host_supervisor_ready_with<Pid, FetchHealth>(
+    service_label: &str,
+    port: u16,
+    service_status: &Value,
+    service_pid: Pid,
+    fetch_health: FetchHealth,
+) -> bool
+where
+    Pid: FnOnce(&str) -> Option<u64>,
+    FetchHealth: FnOnce(u16) -> Option<Value>,
+{
+    if service_status.get("ok").and_then(Value::as_bool) != Some(true)
+        || service_status.get("loaded").and_then(Value::as_bool) != Some(true)
+        || service_status.get("healthy").and_then(Value::as_bool) != Some(true)
+    {
+        return false;
+    }
+    if !service_status
+        .get("layout")
+        .and_then(Value::as_str)
+        .and_then(ServiceLayout::parse)
+        .is_some_and(ServiceLayout::is_single_host)
+    {
+        return false;
+    }
+    if service_status.get("label").and_then(Value::as_str) != Some(service_label) {
+        return false;
+    }
+    let Some(generation) = service_status
+        .get("generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let Some(pid) = service_pid(service_label) else {
+        return false;
+    };
+    let Some(health) = fetch_health(port) else {
+        return false;
+    };
+    single_host_supervisor_health_matches(&health, generation, pid)
+}
+
 pub(super) fn inspect_service_artifacts(
     home: &Path,
     config_dir: &Path,
@@ -4473,6 +4528,14 @@ fn host_health_matches(health: &Value, generation: &str, pid: u64) -> bool {
             Some(false) => link["state"] == "absent",
             None => false,
         }
+}
+
+fn single_host_supervisor_health_matches(health: &Value, generation: &str, pid: u64) -> bool {
+    let supervisor = &health["single_host"]["subsystems"]["supervisor"];
+    host_health_matches(health, generation, pid)
+        && supervisor["running"].as_bool() == Some(true)
+        && supervisor["state"].as_str() == Some("ready")
+        && supervisor["crash_loop"].as_bool() != Some(true)
 }
 
 fn wait_for_generation_health(
@@ -6969,5 +7032,173 @@ mod tests {
         };
         drop(second);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_host_supervisor_ready_checks_both_layouts_and_rejects_unhealthy() {
+        let base_health = |pid: u64, generation: &str| {
+            json!({
+                "ok": true,
+                "runtime_generation": generation,
+                "single_host": {
+                    "mode": "single_host",
+                    "pid": pid,
+                    "supervision": { "crash_loop": false },
+                    "subsystems": {
+                        "mcp": { "state": "ready" },
+                        "supervisor": {
+                            "state": "ready",
+                            "running": true,
+                            "crash_loop": false
+                        },
+                        "tcc": { "running": true },
+                        "link": { "configured": false, "state": "absent" }
+                    }
+                }
+            })
+        };
+
+        for layout in ["single_host_v1", "single_host_app_v1"] {
+            let status = json!({
+                "ok": true,
+                "loaded": true,
+                "healthy": true,
+                "label": SERVICE_LABEL,
+                "layout": layout,
+                "generation": "gen-1",
+            });
+            assert!(single_host_supervisor_ready_with(
+                SERVICE_LABEL,
+                DEFAULT_PORT,
+                &status,
+                |_| Some(4242),
+                |_| Some(base_health(4242, "gen-1")),
+            ));
+        }
+
+        let valid_status = json!({
+            "ok": true,
+            "loaded": true,
+            "healthy": true,
+            "label": SERVICE_LABEL,
+            "layout": "single_host_v1",
+            "generation": "gen-1",
+        });
+
+        for bad_status in [
+            json!({
+                "ok": true, "loaded": true, "healthy": true,
+                "label": SERVICE_LABEL, "layout": "split_candidate_v1", "generation": "gen-1",
+            }),
+            json!({
+                "ok": true, "loaded": true, "healthy": true,
+                "label": SERVICE_LABEL, "generation": "gen-1",
+            }),
+            json!({
+                "ok": true, "loaded": true, "healthy": true,
+                "label": "dev.herdr-mcp.other", "layout": "single_host_v1", "generation": "gen-1",
+            }),
+            json!({
+                "ok": true, "loaded": true, "healthy": true,
+                "label": SERVICE_LABEL, "layout": "single_host_v1",
+            }),
+            json!({
+                "ok": true, "loaded": true, "healthy": true,
+                "label": SERVICE_LABEL, "layout": "single_host_v1", "generation": "",
+            }),
+            json!({
+                "ok": false, "loaded": true, "healthy": true,
+                "label": SERVICE_LABEL, "layout": "single_host_v1", "generation": "gen-1",
+            }),
+        ] {
+            assert!(!single_host_supervisor_ready_with(
+                SERVICE_LABEL,
+                DEFAULT_PORT,
+                &bad_status,
+                |_| Some(4242),
+                |_| Some(base_health(4242, "gen-1")),
+            ));
+        }
+
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| None,
+            |_| Some(base_health(4242, "gen-1")),
+        ));
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| None,
+        ));
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| Some(base_health(9999, "gen-1")),
+        ));
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| Some(base_health(4242, "gen-other")),
+        ));
+
+        let mut crash_loop = base_health(4242, "gen-1");
+        crash_loop["single_host"]["supervision"]["crash_loop"] = json!(true);
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| Some(crash_loop),
+        ));
+
+        let mut mcp_degraded = base_health(4242, "gen-1");
+        mcp_degraded["single_host"]["subsystems"]["mcp"]["state"] = json!("degraded");
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| Some(mcp_degraded),
+        ));
+
+        let mut sup_not_running = base_health(4242, "gen-1");
+        sup_not_running["single_host"]["subsystems"]["supervisor"]["running"] = json!(false);
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| Some(sup_not_running),
+        ));
+
+        for bad_state in ["absent", "degraded"] {
+            let mut sup_bad_state = base_health(4242, "gen-1");
+            sup_bad_state["single_host"]["subsystems"]["supervisor"]["state"] = json!(bad_state);
+            assert!(!single_host_supervisor_ready_with(
+                SERVICE_LABEL,
+                DEFAULT_PORT,
+                &valid_status,
+                |_| Some(4242),
+                |_| Some(sup_bad_state),
+            ));
+        }
+
+        let mut sup_crash_loop = base_health(4242, "gen-1");
+        sup_crash_loop["single_host"]["subsystems"]["supervisor"]["crash_loop"] = json!(true);
+        assert!(!single_host_supervisor_ready_with(
+            SERVICE_LABEL,
+            DEFAULT_PORT,
+            &valid_status,
+            |_| Some(4242),
+            |_| Some(sup_crash_loop),
+        ));
     }
 }
