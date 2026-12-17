@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT = path.join(__dirname, "..", "..", "extension");
@@ -101,6 +102,91 @@ let forceComposerTimeout = false;
 const realDateNow = Date.now.bind(Date);
 let testClockOffsetMs = 0;
 Date.now = () => realDateNow() + testClockOffsetMs;
+const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout, realSetImmediate = globalThis.setImmediate, baselineDateNow = Date.now;
+const scopedClockStorage = new AsyncLocalStorage(), fakeTimerHandles = new Map();
+const SCOPED_CLOCK_MAX_DRAIN_CALLBACKS = 1000;
+
+function createScopedClock() {
+  let now = realDateNow(), nextSeq = 0;
+  const timers = new Map();
+  const flush = () => new Promise((resolve) => realSetImmediate(resolve));
+  const cancel = (h) => {
+    const e = timers.get(h);
+    if (e) { e.cancelled = true; timers.delete(h); fakeTimerHandles.delete(h); }
+  };
+  const drain = async (target, stop = null) => {
+    let executed = 0;
+    await flush();
+    if (stop?.()) return true;
+    while (true) {
+      let next = null;
+      for (const e of timers.values()) {
+        if (!e.cancelled && e.dueAt <= target && (!next || e.dueAt < next.dueAt || (e.dueAt === next.dueAt && e.seq < next.seq))) next = e;
+      }
+      if (!next) break;
+      if (++executed > SCOPED_CLOCK_MAX_DRAIN_CALLBACKS) {
+        throw new Error(`scoped clock drain callback budget exceeded (${SCOPED_CLOCK_MAX_DRAIN_CALLBACKS}) at now=${now} target=${target} pending=${timers.size}`);
+      }
+      timers.delete(next.handle);
+      fakeTimerHandles.delete(next.handle);
+      if (!next.cancelled) { next.cancelled = true; now = next.dueAt; next.fn(...next.args); }
+      await flush();
+      if (stop?.()) return true;
+    }
+    now = target;
+    await flush();
+    return stop ? Boolean(stop()) : true;
+  };
+  return {
+    now: () => now,
+    pendingCount: () => timers.size,
+    schedule(fn, delay, args) {
+      if (typeof fn !== "function") throw new TypeError("Scoped timer callback must be a function");
+      const d = Number(delay), ms = Number.isFinite(d) && d > 0 ? d : 0, seq = ++nextSeq;
+      const handle = { __scopedTimerId: seq };
+      timers.set(handle, { handle, dueAt: now + ms, seq, fn, args, cancelled: false });
+      fakeTimerHandles.set(handle, cancel);
+      return handle;
+    },
+    cancel,
+    advance(ms) {
+      const d = Number(ms);
+      if (!Number.isFinite(d) || d < 0) throw new RangeError(`invalid advance: ${ms}`);
+      return drain(now + d);
+    },
+    waitFor: (predicate, timeoutMs = 5000) => drain(now + Math.max(0, Number(timeoutMs) || 0), predicate),
+    dispose() { const n = timers.size; for (const h of timers.keys()) fakeTimerHandles.delete(h); timers.clear(); return n; },
+  };
+}
+
+async function withScopedClock(fn) {
+  if (scopedClockStorage.getStore()) throw new Error("nested scoped clock");
+  const clock = createScopedClock();
+  const outerOffset = testClockOffsetMs;
+  const prev = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now };
+  globalThis.setTimeout = (cb, delay, ...args) => {
+    const active = scopedClockStorage.getStore();
+    return active ? active.schedule(cb, delay, args) : realSetTimeout(cb, delay, ...args);
+  };
+  globalThis.clearTimeout = (handle) => {
+    const cancel = fakeTimerHandles.get(handle);
+    return cancel ? cancel(handle) : realClearTimeout(handle);
+  };
+  Date.now = () => {
+    const active = scopedClockStorage.getStore();
+    return active ? active.now() + testClockOffsetMs : realDateNow() + outerOffset;
+  };
+  try {
+    return await scopedClockStorage.run(clock, () => fn(clock));
+  } finally {
+    const leaked = clock.dispose();
+    testClockOffsetMs = outerOffset;
+    globalThis.setTimeout = prev.setTimeout;
+    globalThis.clearTimeout = prev.clearTimeout;
+    Date.now = prev.now;
+    ok(leaked === 0, "scoped clock leaves no leaked pending timers on exit", `leaked=${leaked}`);
+  }
+}
 let mockStateWorkspaces = [];
 let mockLocalRuntimeAvailable = true;
 let nativePushStateRequests = 0;
@@ -822,7 +908,7 @@ globalThis.chrome = {
           }
           globalThis.chrome.runtime.sendNativeMessage("dev.herdr.mcp", message, (response) => {
             const err = globalThis.chrome.runtime.lastError?.message || null;
-            queueMicrotask(() => {
+            queueMicrotask(() => scopedClockStorage.exit(() => {
               if (disconnected) return;
               if (err) {
                 disconnected = true;
@@ -839,13 +925,13 @@ globalThis.chrome = {
                 ? { ...response, request_id: message.request_id }
                 : response;
               for (const fn of messageListeners) fn(correlated);
-            });
+            }));
           });
         },
         disconnect() {
           if (disconnected) return;
           disconnected = true;
-          for (const fn of disconnectListeners) fn();
+          scopedClockStorage.exit(() => { for (const fn of disconnectListeners) fn(); });
         },
       };
     },
@@ -912,12 +998,18 @@ globalThis.chrome = {
       const t = tabs.get(tabId);
       if (!t?.listener) throw new Error(`no content script in tab ${tabId}`);
       sentMessages.push({ tabId, msg });
-      let resp;
-      let sync = false;
+      let resp, settled = false, timer = null;
       await new Promise((resolve) => {
-        t.listener(msg, { tab: { id: tabId } }, (r) => { resp = r; sync = true; resolve(); });
+        const done = (r) => {
+          if (settled) return;
+          settled = true;
+          resp = r;
+          if (timer !== null) { realClearTimeout(timer); timer = null; }
+          resolve();
+        };
+        t.listener(msg, { tab: { id: tabId } }, done);
         // Resolve immediately for synchronous sendResponse, otherwise time out.
-        setTimeout(resolve, 200);
+        if (!settled) timer = realSetTimeout(() => { timer = null; done(undefined); }, 200);
       });
       return resp;
     },
@@ -1424,14 +1516,15 @@ ok(hudPanelReopen?.ok === true
 
 function dispatchMessage(msg, sender = {}) {
   return new Promise((resolve) => {
-    let settled = false;
+    let settled = false, timer = null;
     const done = (value) => {
       if (settled) return;
       settled = true;
+      if (timer !== null) { realClearTimeout(timer); timer = null; }
       resolve(value);
     };
     onMsg(msg, sender, done);
-    setTimeout(() => done(undefined), 1000);
+    if (!settled) timer = realSetTimeout(() => { timer = null; done(undefined); }, 1000);
   });
 }
 
@@ -4633,12 +4726,93 @@ console.log("\n[owned child task auto binding]");
   mockStateWorkspaces = [];
   testClockOffsetMs -= 5000;
 }
-console.log("\n[Source-turn observe retry covers the fresh-conversation registration race]");
+console.log("\n[Scoped deterministic clock contract]");
 {
+  const order = [];
+  let unrelatedFired = false, unrelatedHandle = null;
+  await withScopedClock(async (clock) => {
+    const t0 = clock.now(), baseNow = Date.now(), baseOffset = testClockOffsetMs;
+    order.push(`now0:${baseNow - (t0 + testClockOffsetMs)}`);
+    const realBeforeOffset = realDateNow();
+    testClockOffsetMs += 1234;
+    const exitNowWhileOffset = scopedClockStorage.exit(() => Date.now());
+    const realAfterOffset = realDateNow();
+    order.push(`off:${Date.now() - baseNow}`);
+    testClockOffsetMs -= 1234;
+    ok(exitNowWhileOffset >= realBeforeOffset + baseOffset && exitNowWhileOffset <= realAfterOffset + baseOffset,
+      "scoped testClockOffsetMs mutation stays isolated from unrelated async contexts",
+      `exitNow=${exitNowWhileOffset} range=[${realBeforeOffset + baseOffset},${realAfterOffset + baseOffset}]`);
+    let dHandle = null;
+    setTimeout(() => {
+      order.push(`A@${clock.now() - t0}`);
+      clearTimeout(dHandle);
+      void Promise.resolve().then(() => Promise.resolve()).then(() => setTimeout(() => order.push(`E@${clock.now() - t0}`), 50));
+    }, 100);
+    const bHandle = setTimeout(() => order.push("B"), 100);
+    setTimeout(() => order.push(`C@${clock.now() - t0}`), 100);
+    dHandle = setTimeout(() => order.push("D"), 200);
+    clearTimeout(bHandle);
+    scopedClockStorage.exit(() => { unrelatedHandle = setTimeout(() => { unrelatedFired = true; }, 10); });
+    ok(typeof unrelatedHandle?.hasRef === "function" && unrelatedHandle.hasRef() === true && typeof dHandle?.hasRef === "undefined",
+      "scoped exit delegates synchronously to a native Timeout handle");
+    ok(!fakeTimerHandles.has(unrelatedHandle) && clock.pendingCount() === 3,
+      "native timer handle is absent from fake timer registry and queue", `count=${clock.pendingCount()}`);
+    clock.cancel(unrelatedHandle);
+    ok(unrelatedHandle.hasRef() === true && clock.pendingCount() === 3,
+      "virtual clock.cancel cannot capture or cancel a native timer handle");
+    unrelatedHandle.unref();
+    ok(unrelatedHandle.hasRef() === false, "native timer handle retains live unref/hasRef semantics");
+    clearTimeout(unrelatedHandle);
+    ok(clock.pendingCount() === 3, "clearTimeout on native handle leaves scoped fake queue intact", `count=${clock.pendingCount()}`);
+    await clock.advance(300);
+    order.push(`end@${Date.now() - baseNow}`);
+    const realBeforeExit = realDateNow();
+    const exitNowAfterAdvance = scopedClockStorage.exit(() => Date.now());
+    const realAfterExit = realDateNow();
+    ok(exitNowAfterAdvance >= realBeforeExit + baseOffset && exitNowAfterAdvance <= realAfterExit + baseOffset,
+      "virtual clock advance stays isolated from unrelated Date.now()",
+      `exitNow=${exitNowAfterAdvance} range=[${realBeforeExit + baseOffset},${realAfterExit + baseOffset}]`);
+    ok(unrelatedFired === false && clock.pendingCount() === 0, "scoped clock advance drains fake timers without firing cancelled native timer");
+  });
+  ok(order.join(",") === "now0:0,off:1234,A@100,C@100,E@150,end@300",
+    "scoped clock preserves FIFO order, cancellation, nested async timers, and Date.now sync", order.join(","));
+  await withScopedClock(async (clock) => {
+    let spinCount = 0, spinHandle = null, overflowErr = null, pendingOnAbort = -1;
+    const spin = () => {
+      spinCount += 1;
+      spinHandle = setTimeout(spin, 0);
+    };
+    spinHandle = setTimeout(spin, 0);
+    try {
+      await clock.advance(0);
+    } catch (err) {
+      overflowErr = err;
+      pendingOnAbort = clock.pendingCount();
+    } finally {
+      if (spinHandle !== null) {
+        clearTimeout(spinHandle);
+        spinHandle = null;
+      }
+    }
+    ok(overflowErr instanceof Error && /callback budget exceeded/i.test(overflowErr.message),
+      "scoped clock drain aborts recursive zero-delay timers with a clear budget error",
+      String(overflowErr));
+    ok(spinCount === SCOPED_CLOCK_MAX_DRAIN_CALLBACKS && pendingOnAbort === 1 && clock.pendingCount() === 0 && fakeTimerHandles.size === 0,
+      "scoped clock aborts at the exact per-drain budget and cleans up the aborted pending timer",
+      `spinCount=${spinCount} pendingOnAbort=${pendingOnAbort} pendingAfterCleanup=${clock.pendingCount()} handles=${fakeTimerHandles.size}`);
+  });
+  ok(globalThis.setTimeout === realSetTimeout && globalThis.clearTimeout === realClearTimeout && Date.now === baselineDateNow,
+    "withScopedClock restores global timers and Date.now in finally");
+}
+
+console.log("\n[Source-turn observe retry covers the fresh-conversation registration race]");
+await withScopedClock(async (clock) => {
   const observesFor = (conv) => browserRegistryRequests.filter(
     (request) => request.operation === "source_turn.observe" && request.canonical_url === conv,
   );
   const retryConv = "https://chatgpt.com/c/source-turn-retry-race";
+  const retryT0 = clock.now();
+  const retryDeadline = retryT0 + 12000;
   const startedAt = Date.now() - 10;
   setSourceTurnObserveFailures(retryConv, [
     "browser_source_session_not_found",
@@ -4650,9 +4824,20 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
     userText: "  确认当前用户回合  ",
     startedAt,
   });
-  ok(await waitForTest(() => observesFor(retryConv).length >= 3, 12000),
+  ok(await clock.waitFor(() => observesFor(retryConv).length >= 2, Math.max(0, retryDeadline - clock.now())),
+    "first bounded retry fires for a fresh-conversation source turn",
+    JSON.stringify(observesFor(retryConv)));
+  const firstRetryElapsed = clock.now() - retryT0;
+  ok(firstRetryElapsed === 1500 && observesFor(retryConv).length === 2,
+    "first retry lands at +1500ms",
+    `elapsed=${firstRetryElapsed} count=${observesFor(retryConv).length}`);
+  ok(await clock.waitFor(() => observesFor(retryConv).length >= 3, Math.max(0, retryDeadline - clock.now())),
     "user retries a fresh-conversation source turn | Given the first source_turn.observe fails with browser_source_session_not_found | When the turn-started handler runs the bounded retry schedule | Then all attempts replay the exact trimmed turn evidence",
     JSON.stringify(observesFor(retryConv)));
+  const secondRetryElapsed = clock.now() - retryT0;
+  ok(secondRetryElapsed === 4500,
+    "second retry lands +3000ms later (+4500ms total)",
+    `elapsed=${secondRetryElapsed}`);
   const attempts = observesFor(retryConv);
   ok(attempts.length === 3,
     "the retry schedule makes exactly one initial attempt plus two bounded retries");
@@ -4663,12 +4848,13 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
   ok(attempts.every((attempt) => attempt.user_text === "确认当前用户回合"
       && attempt.observed_at === startedAt),
     "every retry replays the same trimmed text and original submit time");
-  await new Promise((resolve) => setTimeout(resolve, 3500));
+  await clock.advance(3500);
   ok(observesFor(retryConv).length === 3,
     "the retry stops after the bounded schedule instead of polling",
     JSON.stringify(observesFor(retryConv)));
 
   const settledConv = "https://chatgpt.com/c/source-turn-retry-settled";
+  const settledT0 = clock.now();
   const settledAt = Date.now();
   setSourceTurnObserveFailures(settledConv, ["browser_source_session_not_found"]);
   await dispatchMessage({
@@ -4677,12 +4863,17 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
     userText: "第二个回合",
     startedAt: settledAt,
   });
-  ok(await waitForTest(() => observesFor(settledConv).length >= 2, 8000),
+  ok(await clock.waitFor(() => observesFor(settledConv).length >= 2, 8000),
     "user recovers a turn whose session registered late | Given the first observe fails once | When the first retry succeeds | Then the observe stops at two attempts",
     JSON.stringify(observesFor(settledConv)));
+  ok(clock.now() - settledT0 === 1500, "settled recovery lands on first 1500ms retry", `elapsed=${clock.now() - settledT0}`);
   ok(observesFor(settledConv).length === 2
       && observesFor(settledConv).every((attempt) => attempt.observed_at === settledAt),
     "the recovered retry replays the original turn evidence exactly");
+  await clock.advance(3500);
+  ok(observesFor(settledConv).length === 2,
+    "settled recovery schedules no further retry after the first retry succeeds",
+    JSON.stringify(observesFor(settledConv)));
 
   // A registration miss followed by a different failure must not issue the
   // third attempt: only the registration code may continue the schedule.
@@ -4698,10 +4889,10 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
     userText: "歧义后停止",
     startedAt: failClosedAt,
   });
-  ok(await waitForTest(() => observesFor(failClosedConv).length >= 2, 8000),
+  ok(await clock.waitFor(() => observesFor(failClosedConv).length >= 2, 8000),
     "user keeps an ambiguous observe fail-closed | Given the first observe misses registration and the retry reports an ambiguous canonical URL | When the retry schedule inspects the failure code | Then exactly two attempts are made",
     JSON.stringify(observesFor(failClosedConv)));
-  await new Promise((resolve) => setTimeout(resolve, 4000));
+  await clock.advance(4000);
   ok(observesFor(failClosedConv).length === 2,
     "a non-registration failure stops the retry schedule instead of issuing the third attempt",
     JSON.stringify(observesFor(failClosedConv)));
@@ -4721,7 +4912,7 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
       userText: warnedUserText,
       startedAt: Date.now(),
     });
-    ok(await waitForTest(
+    ok(await clock.waitFor(
       () => warnings.some((line) => line.includes("browser_canonical_url_ambiguous")),
       4000,
     ),
@@ -4730,14 +4921,14 @@ console.log("\n[Source-turn observe retry covers the fresh-conversation registra
   } finally {
     console.warn = realWarn;
   }
-  await new Promise((resolve) => setTimeout(resolve, 3500));
+  await clock.advance(3500);
   ok(observesFor(warnedConv).length === 1,
     "the warned failure is not replayed: an ambiguous source turn makes exactly one observe attempt",
     JSON.stringify(observesFor(warnedConv)));
   ok(!warnings.some((line) => line.includes(warnedConv) || line.includes(warnedUserText)),
     "the warn line carries the typed code only, never the conversation URL or the captured user text",
     JSON.stringify(warnings));
-}
+});
 
 
 console.log("\n[Source-turn observe keeps the older Runtime working (N-1)]");
@@ -4799,8 +4990,8 @@ console.log("\n[Source-turn observe keeps the older Runtime working (N-1)]");
 }
 
 console.log("\n[Late registration holds and replays the first source turn (#786)]");
-{
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+await withScopedClock(async (clock) => {
+  const sleep = (ms) => clock.advance(ms);
   const observesFor = (conv) => browserRegistryRequests.filter(
     (request) => request.operation === "source_turn.observe" && request.canonical_url === conv,
   );
@@ -4829,7 +5020,7 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "  新会话的第一条消息  ",
     startedAt: lateStartedAt,
   }, { tab: { id: lateTabId, url: lateConv } });
-  ok(await waitForTest(() => observesFor(lateConv).length >= 3, 12000),
+  ok(await clock.waitFor(() => observesFor(lateConv).length >= 3, 12000),
     "user's first turn survives a registration that lands after the retry window | Given the initial observe and both bounded retries miss the conversation session | When the bounded schedule is exhausted | Then the exact turn is held in memory instead of dropped",
     JSON.stringify(observesFor(lateConv)));
   const heldAttempts = observesFor(lateConv).length;
@@ -4881,7 +5072,7 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "歧义不保留",
     startedAt: Date.now(),
   }, { tab: { id: fencedTabId, url: fencedConv } });
-  ok(await waitForTest(() => observesFor(fencedConv).length >= 2, 8000),
+  ok(await clock.waitFor(() => observesFor(fencedConv).length >= 2, 8000),
     "user keeps an ambiguous turn fail-closed | Given the first observe misses registration and the retry reports an ambiguous canonical URL | When the retry schedule inspects the failure code | Then the turn is not held",
     JSON.stringify(observesFor(fencedConv)));
   await sleep(500);
@@ -4905,7 +5096,7 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "过期的第一回合",
     startedAt: Date.now(),
   }, { tab: { id: expiredTabId, url: expiredConv } });
-  ok(await waitForTest(() => observesFor(expiredConv).length >= 3, 12000),
+  ok(await clock.waitFor(() => observesFor(expiredConv).length >= 3, 12000),
     "user's held turn is bounded in time | Given a source turn held for a conversation that has not registered yet | When the bounded retry schedule is exhausted | Then the turn is held for the fixed window",
     JSON.stringify(observesFor(expiredConv)));
   const expiredHeldAttempts = observesFor(expiredConv).length;
@@ -4936,7 +5127,7 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "第一条",
     startedAt: newestStartedAt,
   }, { tab: { id: newestTabId, url: newestConv } });
-  ok(await waitForTest(() => observesFor(newestConv).length >= 3, 12000),
+  ok(await clock.waitFor(() => observesFor(newestConv).length >= 3, 12000),
     "user's first held turn is replaced by a newer submit at most once",
     JSON.stringify(observesFor(newestConv)));
   setSourceTurnObserveFailures(newestConv, [
@@ -4950,7 +5141,7 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
     userText: "第二条",
     startedAt: newestStartedAt + 1,
   }, { tab: { id: newestTabId, url: newestConv } });
-  ok(await waitForTest(() => observesFor(newestConv).length >= 6, 12000),
+  ok(await clock.waitFor(() => observesFor(newestConv).length >= 6, 12000),
     "user's newer turn is held too while the conversation stays unregistered",
     JSON.stringify(observesFor(newestConv)));
   const newestHeldAttempts = observesFor(newestConv).length;
@@ -4978,11 +5169,11 @@ console.log("\n[Late registration holds and replays the first source turn (#786)
       "user gets no browser session for a provisional id | Given a refused provisional registration | When the background inspects the registry traffic | Then no session observation was sent",
       JSON.stringify(browserRegistryRequests.slice(beforeProvisional)));
   }
-}
+});
 
 console.log("\n[Held source turn replays with the legacy payload on a Runtime without provenance support]");
-{
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+await withScopedClock(async (clock) => {
+  const sleep = (ms) => clock.advance(ms);
   const observesFor = (conv) => browserRegistryRequests.filter(
     (request) => request.operation === "source_turn.observe" && request.canonical_url === conv,
   );
@@ -5009,7 +5200,7 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
       userText: `  ${legacyReplayUserText}  `,
       startedAt: legacyReplayStartedAt,
     }, { tab: { id: legacyReplayTabId, url: legacyReplayConv } });
-    ok(await waitForTest(() => observesFor(legacyReplayConv).length >= 3, 12000),
+    ok(await clock.waitFor(() => observesFor(legacyReplayConv).length >= 3, 12000),
       "user's first turn is held on a Runtime without endpoint provenance | Given the registration lags and the Runtime rejects the provenance keys | When the bounded observe attempts miss the session | Then the exact turn is held instead of dropped",
       JSON.stringify(observesFor(legacyReplayConv)));
     const attemptsBeforeReplay = observesFor(legacyReplayConv).length;
@@ -5023,7 +5214,7 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
     ok(registered?.browser_session_ref === `brs_chatgpt_${legacyReplayConvId}`,
       "user sees the late conversation register",
       JSON.stringify(registered));
-    ok(await waitForTest(() => observesFor(legacyReplayConv).length > attemptsBeforeReplay, 8000),
+    ok(await clock.waitFor(() => observesFor(legacyReplayConv).length > attemptsBeforeReplay, 8000),
       "user's held turn is replayed once the session registers",
       JSON.stringify(observesFor(legacyReplayConv)));
     const replayRequests = observesFor(legacyReplayConv).slice(attemptsBeforeReplay);
@@ -5044,7 +5235,7 @@ console.log("\n[Held source turn replays with the legacy payload on a Runtime wi
     pendingSourceTurnObserveFailuresByConv.clear();
   }
   await sleep(50);
-}
+});
 
 console.log("\n[Control-port request_id correlation and per-conversation observe failure isolation]");
 {
