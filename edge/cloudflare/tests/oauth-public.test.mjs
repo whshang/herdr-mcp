@@ -293,8 +293,8 @@ test("metadata document is RFC8414 OAuth (no OIDC-only claims)", async () => {
   assert.equal(doc.token_endpoint, `${ISSUER}/oauth/token`);
   assert.equal(doc.revocation_endpoint, `${ISSUER}/oauth/revoke`);
   assert.deepEqual(doc.scopes_supported, ["mcp"]);
-  assert.deepEqual(doc.token_endpoint_auth_methods_supported, ["none", "private_key_jwt", "client_secret_post"]);
-  assert.deepEqual(doc.revocation_endpoint_auth_methods_supported, ["none", "private_key_jwt", "client_secret_post"]);
+  assert.deepEqual(doc.token_endpoint_auth_methods_supported, ["none", "private_key_jwt", "client_secret_post", "client_secret_basic"]);
+  assert.deepEqual(doc.revocation_endpoint_auth_methods_supported, ["none", "private_key_jwt", "client_secret_post", "client_secret_basic"]);
   assert.equal(doc.authorization_response_iss_parameter_supported, true);
   assert.equal(doc.client_id_metadata_document_supported, true);
   assert.equal("userinfo_endpoint" in doc, false);
@@ -850,7 +850,7 @@ test("authorization_code: code issued to client A rejected when exchanged by kno
 
 test("token: HTTP Basic fallback authenticates when form fields absent", async () => {
   const opts = makeOptions();
-  const { client_id, client_secret } = await registerClient(opts);
+  const { client_id, client_secret } = await registerClient(opts, { token_endpoint_auth_method: "client_secret_basic" });
   const { code, verifier } = await makeAuthCode(opts, client_id);
   const basic = btoa(`${client_id}:${client_secret}`);
   const params = new URLSearchParams({

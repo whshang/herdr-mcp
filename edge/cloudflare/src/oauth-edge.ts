@@ -98,8 +98,8 @@ export function oauthEdgeMetadata(identity: OAuthEdgeIdentity): Record<string, u
     scopes_supported: [OAUTH_SCOPE],
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
-    token_endpoint_auth_methods_supported: ["none", "private_key_jwt", "client_secret_post"],
-    revocation_endpoint_auth_methods_supported: ["none", "private_key_jwt", "client_secret_post"],
+    token_endpoint_auth_methods_supported: ["none", "private_key_jwt", "client_secret_post", "client_secret_basic"],
+    revocation_endpoint_auth_methods_supported: ["none", "private_key_jwt", "client_secret_post", "client_secret_basic"],
     code_challenge_methods_supported: ["S256"],
     authorization_response_iss_parameter_supported: true, // RFC 9207 §4.2
     client_id_metadata_document_supported: true, // OpenAI ChatGPT CIMD

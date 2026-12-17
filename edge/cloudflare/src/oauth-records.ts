@@ -12,14 +12,53 @@
 
 const MAX_STRING = 4096;
 
+export const OAUTH_FAILURE_REASONS = [
+  "invalid_client",
+  "client_auth_method_mismatch",
+  "invalid_client_secret",
+  "authorization_code_expired",
+  "authorization_code_consumed",
+  "redirect_uri_mismatch",
+  "pkce_verifier_missing",
+  "pkce_verification_failed",
+  "resource_mismatch",
+  "scope_not_supported",
+  "grant_revoked",
+  "token_issue_failed",
+] as const;
+
+export type OAuthFailureReason = (typeof OAUTH_FAILURE_REASONS)[number];
+
+export interface OAuthLastFailureRecord {
+  stage: "token_exchange";
+  reason: OAuthFailureReason;
+  at_ms: number;
+}
+
+export interface OAuthCodeDiagnosticRecord {
+  connector_id: string;
+  client_id: string;
+  grant_generation: number;
+  issued_at_ms: number;
+  expires_at_ms: number;
+}
+
 export interface OAuthClientRecord {
   client_secret_hash: string | null;
   redirect_uris: string[];
-  token_endpoint_auth_method: "none" | "client_secret_post";
+  token_endpoint_auth_method: "none" | "client_secret_post" | "client_secret_basic";
   grant_types: string[];
   scope: string;
   client_name?: string;
   issued_at: number;
+  client_kind?: "dcr" | "managed";
+  status?: "active" | "revoked";
+  created_by?: string;
+  created_at_ms?: number;
+  last_rotated_at_ms?: number;
+  last_rotated_by?: string;
+  revoked_at_ms?: number;
+  revoked_by?: string;
 }
 
 export interface OAuthTokenRecord {
@@ -80,8 +119,14 @@ export interface OAuthConnectorRecord {
    * Grants stay bound to `connector_id` and `grant_generation`.
    */
   platform_account?: string;
+  request_id?: string;
   approved_at_ms: number;
   approved_by: string;
+  authorization_code_issued_at_ms?: number;
+  token_exchange_received_at_ms?: number;
+  mcp_initialized_at_ms?: number;
+  first_tool_call_at_ms?: number;
+  last_oauth_failure?: OAuthLastFailureRecord;
   last_used_at_ms?: number;
   last_token_issued_at_ms?: number;
   token_issue_count?: number;
@@ -173,7 +218,12 @@ export function normalizeOAuthClient(value: unknown): OAuthClientRecord | null {
     if (!boundedString(uri, 4096)) return null;
     redirect_uris.push(uri);
   }
-  const method = value.token_endpoint_auth_method === "client_secret_post" ? "client_secret_post" : "none";
+  const method: "none" | "client_secret_post" | "client_secret_basic" =
+    value.token_endpoint_auth_method === "client_secret_post"
+      ? "client_secret_post"
+      : value.token_endpoint_auth_method === "client_secret_basic"
+        ? "client_secret_basic"
+        : "none";
   const grantsRaw = value.grant_types;
   const grant_types = Array.isArray(grantsRaw)
     ? grantsRaw.filter((item): item is string => typeof item === "string" && item.length <= 128).slice(0, 16)
@@ -183,6 +233,14 @@ export function normalizeOAuthClient(value: unknown): OAuthClientRecord | null {
   if (!(secretHash === null || (typeof secretHash === "string" && secretHash.length <= 256))) return null;
   const issuedAt = finiteEpoch(value.issued_at) ? value.issued_at : Math.floor(Date.now() / 1000);
   const clientName = typeof value.client_name === "string" && value.client_name.length <= 512 ? value.client_name : undefined;
+  const clientKind = value.client_kind === "managed" || value.client_kind === "dcr" ? value.client_kind : undefined;
+  const status = value.status === "active" || value.status === "revoked" ? value.status : undefined;
+  const createdBy = boundedString(value.created_by, 4096) ? value.created_by : undefined;
+  const createdAt = finiteEpoch(value.created_at_ms) ? (value.created_at_ms as number) : undefined;
+  const lastRotatedAt = finiteEpoch(value.last_rotated_at_ms) ? (value.last_rotated_at_ms as number) : undefined;
+  const lastRotatedBy = boundedString(value.last_rotated_by, 4096) ? value.last_rotated_by : undefined;
+  const revokedAt = finiteEpoch(value.revoked_at_ms) ? (value.revoked_at_ms as number) : undefined;
+  const revokedBy = boundedString(value.revoked_by, 4096) ? value.revoked_by : undefined;
   return {
     client_secret_hash: secretHash,
     redirect_uris,
@@ -191,6 +249,14 @@ export function normalizeOAuthClient(value: unknown): OAuthClientRecord | null {
     scope,
     ...(clientName !== undefined ? { client_name: clientName } : {}),
     issued_at: issuedAt,
+    ...(clientKind !== undefined ? { client_kind: clientKind } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(createdBy !== undefined ? { created_by: createdBy } : {}),
+    ...(createdAt !== undefined ? { created_at_ms: createdAt } : {}),
+    ...(lastRotatedAt !== undefined ? { last_rotated_at_ms: lastRotatedAt } : {}),
+    ...(lastRotatedBy !== undefined ? { last_rotated_by: lastRotatedBy } : {}),
+    ...(revokedAt !== undefined ? { revoked_at_ms: revokedAt } : {}),
+    ...(revokedBy !== undefined ? { revoked_by: revokedBy } : {}),
   };
 }
 
@@ -297,6 +363,20 @@ export function normalizeConnector(value: unknown): OAuthConnectorRecord | null 
   const tokenIssueCount = Number.isSafeInteger(value.token_issue_count) && (value.token_issue_count as number) >= 0
     ? value.token_issue_count as number
     : undefined;
+  const requestId = boundedString(value.request_id, 256) ? value.request_id : undefined;
+  const authCodeIssuedAt = finiteEpoch(value.authorization_code_issued_at_ms)
+    ? (value.authorization_code_issued_at_ms as number)
+    : undefined;
+  const tokenExchangeReceivedAt = finiteEpoch(value.token_exchange_received_at_ms)
+    ? (value.token_exchange_received_at_ms as number)
+    : undefined;
+  const mcpInitializedAt = finiteEpoch(value.mcp_initialized_at_ms)
+    ? (value.mcp_initialized_at_ms as number)
+    : undefined;
+  const firstToolCallAt = finiteEpoch(value.first_tool_call_at_ms)
+    ? (value.first_tool_call_at_ms as number)
+    : undefined;
+  const lastOAuthFailure = normalizeOAuthFailure(value.last_oauth_failure) ?? undefined;
   const revokedAt = finiteEpoch(value.revoked_at_ms) ? value.revoked_at_ms as number : undefined;
   const revokedBy = boundedString(value.revoked_by, 4096) ? value.revoked_by : undefined;
   const revocationReason = boundedString(value.revocation_reason, 256) ? value.revocation_reason : undefined;
@@ -311,16 +391,56 @@ export function normalizeConnector(value: unknown): OAuthConnectorRecord | null 
     redirect_uri: value.redirect_uri,
     auth_source: value.auth_source,
     grant_generation: value.grant_generation as number,
+    ...(requestId ? { request_id: requestId } : {}),
     approved_at_ms: value.approved_at_ms,
     approved_by: value.approved_by,
     ...(alias ? { alias } : {}),
     ...(platformAccount ? { platform_account: platformAccount } : {}),
+    ...(authCodeIssuedAt !== undefined ? { authorization_code_issued_at_ms: authCodeIssuedAt } : {}),
+    ...(tokenExchangeReceivedAt !== undefined ? { token_exchange_received_at_ms: tokenExchangeReceivedAt } : {}),
+    ...(mcpInitializedAt !== undefined ? { mcp_initialized_at_ms: mcpInitializedAt } : {}),
+    ...(firstToolCallAt !== undefined ? { first_tool_call_at_ms: firstToolCallAt } : {}),
+    ...(lastOAuthFailure !== undefined ? { last_oauth_failure: lastOAuthFailure } : {}),
     ...(lastUsedAt !== undefined ? { last_used_at_ms: lastUsedAt } : {}),
     ...(lastTokenIssuedAt !== undefined ? { last_token_issued_at_ms: lastTokenIssuedAt } : {}),
     ...(tokenIssueCount !== undefined ? { token_issue_count: tokenIssueCount } : {}),
     ...(revokedAt !== undefined ? { revoked_at_ms: revokedAt } : {}),
     ...(revokedBy !== undefined ? { revoked_by: revokedBy } : {}),
     ...(revocationReason !== undefined ? { revocation_reason: revocationReason } : {}),
+  };
+}
+
+export function normalizeOAuthFailure(value: unknown): OAuthLastFailureRecord | null {
+  if (!record(value)) return null;
+  if (value.stage !== "token_exchange") return null;
+  if (typeof value.reason !== "string" || !(OAUTH_FAILURE_REASONS as readonly string[]).includes(value.reason)) {
+    return null;
+  }
+  if (!finiteEpoch(value.at_ms)) return null;
+  return {
+    stage: "token_exchange",
+    reason: value.reason as OAuthFailureReason,
+    at_ms: value.at_ms as number,
+  };
+}
+
+export function normalizeOAuthCodeDiagnostic(
+  value: unknown,
+  nowMs = Date.now(),
+): OAuthCodeDiagnosticRecord | null {
+  if (!record(value)) return null;
+  if (typeof value.connector_id !== "string" || !/^conn_[A-Za-z0-9_-]{8,128}$/.test(value.connector_id)) return null;
+  if (!boundedString(value.client_id, 4096)) return null;
+  if (!Number.isSafeInteger(value.grant_generation) || (value.grant_generation as number) <= 0) return null;
+  if (!finiteEpoch(value.issued_at_ms) || !finiteEpoch(value.expires_at_ms) || (value.expires_at_ms as number) <= nowMs) {
+    return null;
+  }
+  return {
+    connector_id: value.connector_id,
+    client_id: value.client_id,
+    grant_generation: value.grant_generation as number,
+    issued_at_ms: value.issued_at_ms as number,
+    expires_at_ms: value.expires_at_ms as number,
   };
 }
 

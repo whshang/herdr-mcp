@@ -38,6 +38,8 @@ export type McpAuthResult =
       webchatControlGrants?: readonly AuthWebChatControlGrant[];
       pageAssistGrants?: readonly AuthPageAssistGrant[];
       platformAccount?: string | null;
+      mcpInitialized?: boolean;
+      firstToolCall?: boolean;
     }
   | { ok: false; code: "mcp_auth_failed" };
 
@@ -50,6 +52,8 @@ export interface OAuthMcpAuthDeps {
     principalType?: string;
     deviceId?: string;
     platformAccount?: string | null;
+    mcpInitialized?: boolean;
+    firstToolCall?: boolean;
     webchatControlGrants?: readonly AuthWebChatControlGrant[];
     pageAssistGrants?: readonly AuthPageAssistGrant[];
   }>;
@@ -202,6 +206,8 @@ export async function authenticateMcpRequest(
             ? { connectorId: edge.connectorId, grantGeneration: edge.grantGeneration }
             : {}),
           ...(edge.platformAccount ? { platformAccount: edge.platformAccount } : {}),
+          ...(edge.mcpInitialized !== undefined ? { mcpInitialized: edge.mcpInitialized } : {}),
+          ...(edge.firstToolCall !== undefined ? { firstToolCall: edge.firstToolCall } : {}),
           ...(edge.principalType ? { principalType: edge.principalType } : {}),
           ...(edge.deviceId ? { deviceId: edge.deviceId } : {}),
           ...(edge.webchatControlGrants ? { webchatControlGrants: edge.webchatControlGrants } : {}),

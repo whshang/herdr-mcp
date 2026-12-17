@@ -247,7 +247,7 @@ fn general_help(l: Locale) -> String {
     ));
     out.push_str(l.text("", "用户常用命令：\n", "ユーザー向けコマンド：\n"));
     out.push_str(
-        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
+        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector inspect <connector-id|approval-request-id> [--json]\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp connector client <create|list|inspect|rotate|revoke> ...\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
     );
     out.push_str(l.text(
         "  herdr-mcp update cleanup-major-backup [--confirm]  Archive a major-upgrade backup; --confirm relinquishes an active rollback point\n  herdr-mcp update repair  Archive a newer incompatible update store\n",
@@ -311,12 +311,12 @@ fn worker_help(l: Locale) -> String {
 
 fn connector_help(l: Locale) -> String {
     format!(
-        "Herdr MCP — {}\n\n{}\n\n  herdr-mcp connector list [--all]\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector cancel <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp connector prune-stale [--dry-run | --confirm] [--idle-days <days>]\n  herdr-mcp connector revoke-client <client-id> --confirm\n  herdr-mcp connector label <connector-id> <platform-account> | <connector-id> --clear\n  herdr-mcp connector planner-control list | <approve|revoke> <request-id> --confirm\n  herdr-mcp connector webchat-control <allow|deny> <connector-id> <device-id> <endpoint-ref> <provider> [<account-ref>] --confirm\n  herdr-mcp connector webchat-control <allow-device|deny-device> <connector-id-or-platform-account> <device-id> --confirm\n  herdr-mcp connector page-assist <allow|deny> <connector-id> <device-id> <endpoint-ref> --confirm\n  herdr-mcp connector page-assist orphans [--device-id <device-id>]\n  herdr-mcp connector page-assist migrate --from <old-id> --to <new-id> [--confirm]\n",
+        "Herdr MCP — {}\n\n{}\n\n  herdr-mcp connector list [--all]\n  herdr-mcp connector inspect <connector-id|approval-request-id> [--json]\n  herdr-mcp connector client create --name NAME --redirect-uri HTTPS_URL [--redirect-uri HTTPS_URL ...] [--token-auth client_secret_post|client_secret_basic] [--json]\n  herdr-mcp connector client list [--all] [--json]\n  herdr-mcp connector client inspect <client-id> [--json]\n  herdr-mcp connector client rotate <client-id> --confirm [--json]\n  herdr-mcp connector client revoke <client-id> --confirm [--json]\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector cancel <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp connector prune-stale [--dry-run | --confirm] [--idle-days <days>]\n  herdr-mcp connector revoke-client <client-id> --confirm\n  herdr-mcp connector label <connector-id> <platform-account> | <connector-id> --clear\n  herdr-mcp connector planner-control list | <approve|revoke> <request-id> --confirm\n  herdr-mcp connector webchat-control <allow|deny> <connector-id> <device-id> <endpoint-ref> <provider> [<account-ref>] --confirm\n  herdr-mcp connector webchat-control <allow-device|deny-device> <connector-id-or-platform-account> <device-id> --confirm\n  herdr-mcp connector page-assist <allow|deny> <connector-id> <device-id> <endpoint-ref> --confirm\n  herdr-mcp connector page-assist orphans [--device-id <device-id>]\n  herdr-mcp connector page-assist migrate --from <old-id> --to <new-id> [--confirm]\n",
         l.text("", "Connector 管理", "コネクター管理"),
         l.text(
             "",
-            "这些命令需要已注册设备凭据。审批码从终端/stdin 读取。--all 包含 revoked 审计记录；revoke-client 会使该 OAuth client 的全部授权失效。page-assist allow 同时在转发时为该端点派生 provider `*` 的 webchat-control 授权，page-assist deny 会一并撤销。",
-            "登録済みデバイスの認証情報が必要です。承認コードは端末/stdin から読み取ります。--all は revoked の監査記録も含み、revoke-client はその OAuth client の全認可を無効化します。page-assist allow は転送時にそのエンドポイントの provider `*` webchat-control 認可も派生し、deny で両方取り消します。",
+            "这些命令需要已注册设备凭据。client create 仅注册受管 OAuth 2.0 客户端（密钥仅在 create/rotate 时显示一次），实际设备访问仍需人工审批；inspect 输出脱敏授权与 MCP 阶段诊断。审批码从终端/stdin 读取。--all 包含 revoked 审计记录；client revoke / revoke-client 会使该 OAuth client 的全部授权失效。page-assist allow 同时在转发时为该端点派生 provider `*` 的 webchat-control 授权，page-assist deny 会一并撤销。",
+            "登録済みデバイスの認証情報が必要です。client create は管理対象 OAuth 2.0 クライアントの登録のみを行い（シークレットは create/rotate 時に一度だけ表示）、実際のアクセスには承認が必要です。inspect は秘匿情報を含まない認可・MCP 段階診断を表示します。承認コードは端末/stdin から読み取ります。--all は revoked の監査記録も含み、client revoke / revoke-client はその OAuth client の全認可を無効化します。page-assist allow は転送時にそのエンドポイントの provider `*` webchat-control 認可も派生し、deny で両方取り消します。",
         )
     )
 }
@@ -517,6 +517,14 @@ mod tests {
         assert!(ja.contains(
             "herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff>"
         ));
+        for section_locale in [Locale::En, Locale::ZhCn, Locale::Ja] {
+            let conn_help = help(HelpSection::Connector, section_locale);
+            assert!(conn_help.contains("herdr-mcp connector client create"));
+            assert!(
+                conn_help
+                    .contains("herdr-mcp connector inspect <connector-id|approval-request-id>")
+            );
+        }
     }
 
     #[test]

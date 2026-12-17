@@ -22,9 +22,11 @@ import {
   finiteEpoch,
   normalizeConnector,
   normalizeConnectorGrant,
+  OAUTH_FAILURE_REASONS,
   normalizeOAuthApproval,
   normalizeOAuthClient,
   normalizeOAuthCode,
+  normalizeOAuthCodeDiagnostic,
   normalizeOAuthToken,
   normalizePlatformAccount,
   normalizePageAssistGrants,
@@ -34,9 +36,12 @@ import {
 import type {
   OAuthApprovalRecord,
   OAuthClientRecord,
+  OAuthCodeDiagnosticRecord,
   OAuthCodeRecord,
   OAuthConnectorGrantRecord,
   OAuthConnectorRecord,
+  OAuthFailureReason,
+  OAuthLastFailureRecord,
   OAuthPageAssistGrant,
   OAuthTokenRecord,
   OAuthWebChatControlGrant,
@@ -52,9 +57,12 @@ const WEBCHAT_CONTROL_PROVIDER_SCOPE_ACCOUNT = "*";
 export type {
   OAuthApprovalRecord,
   OAuthClientRecord,
+  OAuthCodeDiagnosticRecord,
   OAuthCodeRecord,
   OAuthConnectorGrantRecord,
   OAuthConnectorRecord,
+  OAuthFailureReason,
+  OAuthLastFailureRecord,
   OAuthPageAssistGrant,
   OAuthTokenRecord,
   OAuthWebChatControlGrant,
@@ -65,9 +73,114 @@ const CLIENT_PREFIX = "client:";
 const ACCESS_PREFIX = "access:";
 const REFRESH_PREFIX = "refresh:";
 const CODE_PREFIX = "code:";
+const CODE_DIAG_PREFIX = "code-diag:";
 const APPROVAL_PREFIX = "approval:";
 const GRANT_PREFIX = "grant:";
 const CONNECTOR_PREFIX = "connector:";
+const CODE_DIAG_TTL_MS = 15 * 60_000;
+const MAX_CODE_DIAG_ENTRIES = 256;
+const CONNECTOR_DIAGNOSTIC_RETENTION_MS = 24 * 60 * 60_000;
+
+function shouldDeleteExpiredUnusedConnector(
+  connector: OAuthConnectorRecord | null,
+  nowMs: number,
+): boolean {
+  if (!connector || (connector.token_issue_count ?? 0) !== 0) return false;
+  const hasStageEvidence =
+    connector.authorization_code_issued_at_ms !== undefined ||
+    connector.last_oauth_failure !== undefined;
+  if (!hasStageEvidence) return true;
+  return nowMs - connector.approved_at_ms >= CONNECTOR_DIAGNOSTIC_RETENTION_MS;
+}
+
+function nextActionForFailure(reason: OAuthFailureReason | null | undefined): string | null {
+  switch (reason) {
+    case "pkce_verifier_missing":
+      return "Enable PKCE (S256) in your MCP client so token exchange sends code_verifier.";
+    case "pkce_verification_failed":
+      return "Check PKCE S256 settings in your MCP client; code_verifier did not match the authorize challenge.";
+    case "client_auth_method_mismatch":
+      return "Match the client's HTTP Basic vs POST-body authentication toggle to its registered token_endpoint_auth_method.";
+    case "invalid_client_secret":
+      return "Verify the Client Secret in your MCP client or rotate it via 'herdr-mcp connector client rotate <client-id> --confirm'.";
+    case "invalid_client":
+      return "Verify the Client ID and ensure the OAuth client has not been revoked.";
+    case "redirect_uri_mismatch":
+      return "Ensure the MCP client sends the exact registered Redirect URI during token exchange.";
+    case "authorization_code_expired":
+      return "Authorization code expired before token exchange; start a fresh Verify attempt and approve promptly.";
+    case "authorization_code_consumed":
+      return "Authorization code was already used once; start a fresh Verify attempt instead of replaying the callback.";
+    case "resource_mismatch":
+      return "Leave resource empty or set it to the canonical MCP Server URL.";
+    case "scope_not_supported":
+      return "Configure OAuth Scopes to 'mcp'.";
+    case "grant_revoked":
+      return "This Connector or OAuth client was revoked; re-authorize with an active client.";
+    case "token_issue_failed":
+      return "Edge failed to mint tokens; check Edge OAuth signing configuration and retry.";
+    default:
+      return null;
+  }
+}
+
+function buildConnectorStageReport(
+  connector: OAuthConnectorRecord,
+  clientExists: boolean,
+): {
+  stages: Record<string, "observed" | "failed" | "not_observed">;
+  stage_timestamps: Record<string, number | null>;
+  recommended_next_action: string | null;
+} {
+  const tokenIssued = (connector.token_issue_count ?? 0) > 0;
+  const codeIssued = tokenIssued || connector.authorization_code_issued_at_ms !== undefined;
+  const exchangeReceived =
+    tokenIssued ||
+    connector.token_exchange_received_at_ms !== undefined ||
+    connector.last_oauth_failure !== undefined;
+  const tokenStage: "observed" | "failed" | "not_observed" = tokenIssued
+    ? "observed"
+    : connector.last_oauth_failure
+      ? "failed"
+      : "not_observed";
+  const mcpInitialized = connector.mcp_initialized_at_ms !== undefined;
+  const firstToolCall = connector.first_tool_call_at_ms !== undefined;
+
+  let nextAction: string | null = null;
+  if (connector.status === "revoked") {
+    nextAction = "Connector is revoked; initiate a new OAuth authorization if access is still needed.";
+  } else if (!codeIssued) {
+    nextAction = "Owner approved, but authorization code redirect was not observed; keep the browser approval tab open until it redirects.";
+  } else if (!exchangeReceived) {
+    nextAction = "Authorization code was issued, but no /oauth/token exchange was observed at Edge; check client callback handling or Cloudflare/network reachability.";
+  } else if (!tokenIssued) {
+    nextAction = nextActionForFailure(connector.last_oauth_failure?.reason) ?? "Token exchange failed; start a fresh Verify attempt.";
+  } else if (!mcpInitialized) {
+    nextAction = "OAuth token was issued, but no MCP 'initialize' call has been observed on POST /mcp yet.";
+  }
+
+  return {
+    stages: {
+      client_registered: clientExists ? "observed" : "not_observed",
+      approval_pending: "observed",
+      approved: "observed",
+      authorization_code_issued: codeIssued ? "observed" : "not_observed",
+      token_exchange_received: exchangeReceived ? "observed" : "not_observed",
+      token_issued: tokenStage,
+      mcp_initialized: mcpInitialized ? "observed" : "not_observed",
+      first_tool_call: firstToolCall ? "observed" : "not_observed",
+    },
+    stage_timestamps: {
+      approved_at_ms: connector.approved_at_ms,
+      authorization_code_issued_at_ms: connector.authorization_code_issued_at_ms ?? null,
+      token_exchange_received_at_ms: connector.token_exchange_received_at_ms ?? null,
+      last_token_issued_at_ms: connector.last_token_issued_at_ms ?? null,
+      mcp_initialized_at_ms: connector.mcp_initialized_at_ms ?? null,
+      first_tool_call_at_ms: connector.first_tool_call_at_ms ?? null,
+    },
+    recommended_next_action: nextAction,
+  };
+}
 const PLANNER_PREFIX = "planner-control:";
 interface PlannerControlRecord extends OAuthWebChatControlGrant {
   request_id: string;
@@ -217,6 +330,14 @@ export class OAuthStoreDO {
     if (request.method === "POST" && url.pathname === "/internal/oauth/connector/revoke") return this.revokeConnector(request);
     if (request.method === "POST" && url.pathname === "/internal/oauth/connector/sweep-inactive") return this.sweepInactiveConnectors(request);
     if (request.method === "POST" && url.pathname === "/internal/oauth/connector/revoke-client") return this.revokeClientConnectors(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/connector/inspect") return this.inspectConnectorOrApproval(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/connector/observe-mcp") return this.observeConnectorMcpStage(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/token/observe-failure") return this.observeTokenFailure(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/managed-client/create") return this.createManagedClient(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/managed-client/list") return this.listManagedClients(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/managed-client/inspect") return this.inspectManagedClient(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/managed-client/rotate") return this.rotateManagedClient(request);
+    if (request.method === "POST" && url.pathname === "/internal/oauth/managed-client/revoke") return this.revokeManagedClient(request);
     if (request.method === "POST" && url.pathname === "/internal/oauth/automation/create") return this.createAutomation(request);
     if (request.method === "POST" && url.pathname === "/internal/oauth/automation/list") return this.listAutomations();
     if (request.method === "POST" && url.pathname === "/internal/oauth/automation/rotate") return this.rotateAutomation(request);
@@ -344,6 +465,41 @@ export class OAuthStoreDO {
     const normalized = normalizeOAuthCode(body?.record, nowMs);
     if (!boundedString(hash, 4096) || !normalized) return json({ ok: false, code: "bad_request" }, 400);
     await this.state.storage.put(CODE_PREFIX + hash, normalized);
+    if (normalized.connector_id && normalized.grant_generation) {
+      const existingDiag = await this.state.storage.list<OAuthCodeDiagnosticRecord>({ prefix: CODE_DIAG_PREFIX });
+      const activeDiag: Array<[string, OAuthCodeDiagnosticRecord]> = [];
+      const expiredKeys: string[] = [];
+      for (const [diagKey, rawDiag] of existingDiag) {
+        const parsedDiag = normalizeOAuthCodeDiagnostic(rawDiag, nowMs);
+        if (!parsedDiag) expiredKeys.push(diagKey);
+        else activeDiag.push([diagKey, parsedDiag]);
+      }
+      if (activeDiag.length >= MAX_CODE_DIAG_ENTRIES) {
+        activeDiag.sort((a, b) => a[1].issued_at_ms - b[1].issued_at_ms);
+        for (const [evictKey] of activeDiag.slice(0, activeDiag.length - MAX_CODE_DIAG_ENTRIES + 1)) {
+          expiredKeys.push(evictKey);
+        }
+      }
+      if (expiredKeys.length > 0) await this.state.storage.delete(expiredKeys);
+      const diagRecord: OAuthCodeDiagnosticRecord = {
+        connector_id: normalized.connector_id,
+        client_id: normalized.client_id,
+        grant_generation: normalized.grant_generation,
+        issued_at_ms: nowMs,
+        expires_at_ms: nowMs + CODE_DIAG_TTL_MS,
+      };
+      await this.state.storage.put(CODE_DIAG_PREFIX + hash, diagRecord);
+      const connectorKey = CONNECTOR_PREFIX + normalized.connector_id;
+      await this.state.storage.transaction(async (txn) => {
+        const current = normalizeConnector(await txn.get<OAuthConnectorRecord>(connectorKey));
+        if (!current || current.status !== "active" || current.grant_generation !== normalized.grant_generation) return;
+        if (current.authorization_code_issued_at_ms !== undefined) return;
+        await txn.put(connectorKey, {
+          ...current,
+          authorization_code_issued_at_ms: nowMs,
+        } satisfies OAuthConnectorRecord);
+      });
+    }
     return json({ ok: true });
   }
 
@@ -382,7 +538,7 @@ export class OAuthStoreDO {
           const connector = normalizeConnector(
             await this.state.storage.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + connectorId),
           );
-          if (connector?.token_issue_count === 0) {
+          if (shouldDeleteExpiredUnusedConnector(connector, nowMs)) {
             await this.state.storage.delete(CONNECTOR_PREFIX + connectorId);
           }
         }
@@ -445,7 +601,7 @@ export class OAuthStoreDO {
         const connector = normalizeConnector(
           await this.state.storage.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + current.connector_id),
         );
-        if (connector?.token_issue_count === 0) {
+        if (shouldDeleteExpiredUnusedConnector(connector, nowMs)) {
           await this.state.storage.delete(CONNECTOR_PREFIX + current.connector_id);
         }
       }
@@ -474,7 +630,7 @@ export class OAuthStoreDO {
           const connector = normalizeConnector(
             await txn.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + current.connector_id),
           );
-          if (connector?.token_issue_count === 0) {
+          if (shouldDeleteExpiredUnusedConnector(connector, nowMs)) {
             await txn.delete(CONNECTOR_PREFIX + current.connector_id);
           }
         }
@@ -521,6 +677,7 @@ export class OAuthStoreDO {
         redirect_uri: current.redirect_uri,
         auth_source: current.auth_source ?? "legacy",
         grant_generation: 1,
+        request_id: requestId,
         approved_at_ms: nowMs,
         approved_by: approver,
         token_issue_count: 0,
@@ -642,7 +799,7 @@ export class OAuthStoreDO {
           const connector = normalizeConnector(
             await txn.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + current.connector_id),
           );
-          if (connector?.token_issue_count === 0) {
+          if (shouldDeleteExpiredUnusedConnector(connector, nowMs)) {
             await txn.delete(CONNECTOR_PREFIX + current.connector_id);
           }
         }
@@ -1933,6 +2090,7 @@ export class OAuthStoreDO {
     connectorId: string | undefined,
     grantGeneration: number | undefined,
     nowMs?: number,
+    mcpStage?: "mcp_initialized" | "first_tool_call",
   ): Promise<boolean> {
     if (!(await this.grantAllowsAccess(clientId))) return false;
     if (!connectorId && grantGeneration === undefined) return this.grantAllowsAccess(clientId);
@@ -1945,10 +2103,13 @@ export class OAuthStoreDO {
       && connector.grant_generation === grantGeneration;
     if (!allowed || nowMs === undefined || !connector) return allowed;
 
-    if (
-      connector.last_used_at_ms !== undefined
-      && nowMs - connector.last_used_at_ms < CONNECTOR_USAGE_TOUCH_MS
-    ) return true;
+    const needsUsageTouch =
+      connector.last_used_at_ms === undefined ||
+      nowMs - connector.last_used_at_ms >= CONNECTOR_USAGE_TOUCH_MS;
+    const needsInit = mcpStage === "mcp_initialized" && connector.mcp_initialized_at_ms === undefined;
+    const needsTool = mcpStage === "first_tool_call" && connector.first_tool_call_at_ms === undefined;
+    if (!needsUsageTouch && !needsInit && !needsTool) return true;
+
     await this.state.storage.transaction(async (txn) => {
       const current = normalizeConnector(await txn.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + connectorId));
       if (
@@ -1957,11 +2118,20 @@ export class OAuthStoreDO {
         || current.client_id !== clientId
         || current.grant_generation !== grantGeneration
       ) return;
-      if (
-        current.last_used_at_ms !== undefined
-        && nowMs - current.last_used_at_ms < CONNECTOR_USAGE_TOUCH_MS
-      ) return;
-      await txn.put(CONNECTOR_PREFIX + connectorId, { ...current, last_used_at_ms: nowMs } satisfies OAuthConnectorRecord);
+      const touchNow =
+        current.last_used_at_ms === undefined ||
+        nowMs - current.last_used_at_ms >= CONNECTOR_USAGE_TOUCH_MS;
+      const initNow =
+        (mcpStage === "mcp_initialized" || mcpStage === "first_tool_call") &&
+        current.mcp_initialized_at_ms === undefined;
+      const toolNow = mcpStage === "first_tool_call" && current.first_tool_call_at_ms === undefined;
+      if (!touchNow && !initNow && !toolNow) return;
+      await txn.put(CONNECTOR_PREFIX + connectorId, {
+        ...current,
+        ...(touchNow ? { last_used_at_ms: nowMs } : {}),
+        ...(initNow ? { mcp_initialized_at_ms: nowMs } : {}),
+        ...(toolNow ? { first_tool_call_at_ms: nowMs } : {}),
+      } satisfies OAuthConnectorRecord);
     });
     return true;
   }
@@ -1992,11 +2162,550 @@ export class OAuthStoreDO {
     await this.state.storage.transaction(async (txn) => {
       const connector = normalizeConnector(await txn.get<OAuthConnectorRecord>(key));
       if (!connector || connector.status !== "active" || connector.grant_generation !== grantGeneration) return;
+      const { last_oauth_failure: _clearedFailure, ...cleanConnector } = connector;
       await txn.put(key, {
-        ...connector,
+        ...cleanConnector,
+        authorization_code_issued_at_ms: connector.authorization_code_issued_at_ms ?? nowMs,
+        token_exchange_received_at_ms: connector.token_exchange_received_at_ms ?? nowMs,
         last_token_issued_at_ms: nowMs,
         token_issue_count: (connector.token_issue_count ?? 0) + 1,
       } satisfies OAuthConnectorRecord);
+    });
+  }
+
+  private async observeTokenFailure(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const codeHash = body?.code_hash;
+    const reason = body?.reason;
+    const nowMs = finiteEpoch(body?.now_ms) ? (body!.now_ms as number) : Date.now();
+    if (
+      !boundedString(codeHash, 256) ||
+      typeof reason !== "string" ||
+      !(OAUTH_FAILURE_REASONS as readonly string[]).includes(reason)
+    ) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const diag = normalizeOAuthCodeDiagnostic(
+      await this.state.storage.get<OAuthCodeDiagnosticRecord>(CODE_DIAG_PREFIX + codeHash),
+      nowMs,
+    );
+    if (!diag) return json({ ok: true, attributed: false });
+    const connectorKey = CONNECTOR_PREFIX + diag.connector_id;
+    let attributed = false;
+    await this.state.storage.transaction(async (txn) => {
+      const connector = normalizeConnector(await txn.get<OAuthConnectorRecord>(connectorKey));
+      if (!connector || connector.grant_generation !== diag.grant_generation) return;
+      // Never overwrite an already settled token_issued Connector with a later failed replay.
+      if ((connector.token_issue_count ?? 0) > 0) return;
+      await txn.put(connectorKey, {
+        ...connector,
+        authorization_code_issued_at_ms: connector.authorization_code_issued_at_ms ?? diag.issued_at_ms,
+        token_exchange_received_at_ms: connector.token_exchange_received_at_ms ?? nowMs,
+        last_oauth_failure: {
+          stage: "token_exchange",
+          reason: reason as OAuthFailureReason,
+          at_ms: nowMs,
+        },
+      } satisfies OAuthConnectorRecord);
+      attributed = true;
+    });
+    return json({ ok: true, attributed });
+  }
+
+  private async observeConnectorMcpStage(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const connectorId = body?.connector_id;
+    const grantGeneration = body?.grant_generation;
+    const stage = body?.stage;
+    const nowMs = finiteEpoch(body?.now_ms) ? (body!.now_ms as number) : Date.now();
+    if (
+      typeof connectorId !== "string" ||
+      !/^conn_[A-Za-z0-9_-]{8,128}$/.test(connectorId) ||
+      !Number.isSafeInteger(grantGeneration) ||
+      (grantGeneration as number) <= 0 ||
+      (stage !== "mcp_initialized" && stage !== "first_tool_call")
+    ) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const key = CONNECTOR_PREFIX + connectorId;
+    await this.state.storage.transaction(async (txn) => {
+      const current = normalizeConnector(await txn.get<OAuthConnectorRecord>(key));
+      if (!current || current.status !== "active" || current.grant_generation !== grantGeneration) return;
+      if (stage === "mcp_initialized") {
+        if (current.mcp_initialized_at_ms !== undefined) return;
+        await txn.put(key, { ...current, mcp_initialized_at_ms: nowMs } satisfies OAuthConnectorRecord);
+      } else {
+        if (current.first_tool_call_at_ms !== undefined) return;
+        await txn.put(key, {
+          ...current,
+          mcp_initialized_at_ms: current.mcp_initialized_at_ms ?? nowMs,
+          first_tool_call_at_ms: nowMs,
+        } satisfies OAuthConnectorRecord);
+      }
+    });
+    return json({ ok: true });
+  }
+
+  private async createManagedClient(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const clientId = body?.client_id;
+    const clientSecretHash = body?.client_secret_hash;
+    const clientName = body?.client_name;
+    const redirectUrisRaw = body?.redirect_uris;
+    const authMethod = body?.token_endpoint_auth_method;
+    const createdBy = body?.created_by;
+    const nowMs = finiteEpoch(body?.now_ms) ? (body!.now_ms as number) : Date.now();
+    if (
+      typeof clientId !== "string" ||
+      !/^ocl_[A-Za-z0-9_-]{12,128}$/.test(clientId) ||
+      !boundedString(clientSecretHash, 256) ||
+      !boundedString(clientName, 256) ||
+      !boundedString(createdBy, 4096) ||
+      (authMethod !== "client_secret_post" && authMethod !== "client_secret_basic") ||
+      !Array.isArray(redirectUrisRaw) ||
+      redirectUrisRaw.length === 0 ||
+      redirectUrisRaw.length > 16 ||
+      redirectUrisRaw.some((u) => !boundedString(u, 2048))
+    ) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    const redirectUris = Array.from(new Set(redirectUrisRaw as string[]));
+    let created = false;
+    await this.state.storage.transaction(async (txn) => {
+      if (await txn.get(CLIENT_PREFIX + clientId)) return;
+      const clientRecord: OAuthClientRecord = {
+        client_secret_hash: clientSecretHash,
+        redirect_uris: redirectUris,
+        token_endpoint_auth_method: authMethod,
+        grant_types: ["authorization_code", "refresh_token"],
+        scope: "mcp",
+        client_name: clientName,
+        issued_at: Math.floor(nowMs / 1000),
+        client_kind: "managed",
+        status: "active",
+        created_by: createdBy,
+        created_at_ms: nowMs,
+      };
+      await txn.put(CLIENT_PREFIX + clientId, clientRecord);
+      created = true;
+    });
+    return created
+      ? json({
+          ok: true,
+          client_id: clientId,
+          client_name: clientName,
+          redirect_uris: redirectUris,
+          token_endpoint_auth_method: authMethod,
+          grant_types: ["authorization_code", "refresh_token"],
+          scope: "mcp",
+          pkce_required: "S256",
+          status: "active",
+          created_at_ms: nowMs,
+          created_by: createdBy,
+        })
+      : json({ ok: false, code: "oauth_client_exists" }, 409);
+  }
+
+  private async listManagedClients(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const includeRevoked = body?.include_revoked === true;
+    const [clientRows, connectorRows, grantRows, accessRows, refreshRows] = await Promise.all([
+      this.state.storage.list<OAuthClientRecord>({ prefix: CLIENT_PREFIX }),
+      this.state.storage.list<OAuthConnectorRecord>({ prefix: CONNECTOR_PREFIX }),
+      this.state.storage.list<OAuthConnectorGrantRecord>({ prefix: GRANT_PREFIX }),
+      this.state.storage.list<OAuthTokenRecord>({ prefix: ACCESS_PREFIX }),
+      this.state.storage.list<OAuthTokenRecord>({ prefix: REFRESH_PREFIX }),
+    ]);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const activeConnectors = new Map<string, number>();
+    const totalConnectors = new Map<string, number>();
+    for (const raw of connectorRows.values()) {
+      const conn = normalizeConnector(raw);
+      if (!conn) continue;
+      totalConnectors.set(conn.client_id, (totalConnectors.get(conn.client_id) ?? 0) + 1);
+      if (conn.status === "active") {
+        activeConnectors.set(conn.client_id, (activeConnectors.get(conn.client_id) ?? 0) + 1);
+      }
+    }
+    const activeAccess = new Map<string, number>();
+    const activeRefresh = new Map<string, number>();
+    for (const tok of accessRows.values()) {
+      if (Number.isFinite(tok.expires_at) && tok.expires_at > nowSec) {
+        activeAccess.set(tok.client_id, (activeAccess.get(tok.client_id) ?? 0) + 1);
+      }
+    }
+    for (const tok of refreshRows.values()) {
+      if (Number.isFinite(tok.expires_at) && tok.expires_at > nowSec) {
+        activeRefresh.set(tok.client_id, (activeRefresh.get(tok.client_id) ?? 0) + 1);
+      }
+    }
+    const clients: Array<Record<string, unknown>> = [];
+    for (const [key, raw] of clientRows) {
+      const clientId = key.slice(CLIENT_PREFIX.length);
+      const client = normalizeOAuthClient(raw);
+      if (!client) continue;
+      const grant = normalizeConnectorGrant(grantRows.get(GRANT_PREFIX + clientId));
+      if (grant?.principal_type === "automation" || clientId.startsWith("svc_")) continue;
+      const isManaged = client.client_kind === "managed" || clientId.startsWith("ocl_");
+      if (!isManaged) continue;
+      const status = client.status === "revoked" || grant?.status === "revoked" ? "revoked" : "active";
+      if (!includeRevoked && status === "revoked") continue;
+      clients.push({
+        client_id: clientId,
+        name: client.client_name ?? clientId,
+        client_kind: "managed",
+        status,
+        token_endpoint_auth_method: client.token_endpoint_auth_method,
+        grant_types: client.grant_types,
+        scope: client.scope,
+        pkce_required: "S256",
+        redirect_uris: client.redirect_uris,
+        created_at_ms: client.created_at_ms ?? client.issued_at * 1000,
+        created_by: client.created_by ?? null,
+        last_rotated_at_ms: client.last_rotated_at_ms ?? null,
+        last_rotated_by: client.last_rotated_by ?? null,
+        revoked_at_ms: client.revoked_at_ms ?? grant?.revoked_at_ms ?? null,
+        revoked_by: client.revoked_by ?? grant?.revoked_by ?? null,
+        active_connectors: activeConnectors.get(clientId) ?? 0,
+        total_connectors: totalConnectors.get(clientId) ?? 0,
+        active_access_tokens: activeAccess.get(clientId) ?? 0,
+        active_refresh_tokens: activeRefresh.get(clientId) ?? 0,
+      });
+      if (clients.length >= 256) break;
+    }
+    clients.sort((a, b) => Number(b.created_at_ms ?? 0) - Number(a.created_at_ms ?? 0));
+    return json({ ok: true, clients });
+  }
+
+  private async inspectManagedClient(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const clientId = body?.client_id;
+    if (!boundedString(clientId, 4096)) return json({ ok: false, code: "bad_request" }, 400);
+    if (clientId.startsWith("svc_")) return json({ ok: false, code: "not_oauth_auth_code_client" }, 409);
+    if (clientId.startsWith("http://") || clientId.startsWith("https://")) {
+      return json({ ok: false, code: "unmanaged_cimd_client" }, 409);
+    }
+    const client = normalizeOAuthClient(await this.state.storage.get<OAuthClientRecord>(CLIENT_PREFIX + clientId));
+    if (!client) return json({ ok: false, code: "oauth_client_not_found" }, 404);
+    const grant = normalizeConnectorGrant(await this.state.storage.get<OAuthConnectorGrantRecord>(GRANT_PREFIX + clientId));
+    if (grant?.principal_type === "automation") {
+      return json({ ok: false, code: "not_oauth_auth_code_client" }, 409);
+    }
+    const [connectorRows, accessRows, refreshRows] = await Promise.all([
+      this.state.storage.list<OAuthConnectorRecord>({ prefix: CONNECTOR_PREFIX }),
+      this.state.storage.list<OAuthTokenRecord>({ prefix: ACCESS_PREFIX }),
+      this.state.storage.list<OAuthTokenRecord>({ prefix: REFRESH_PREFIX }),
+    ]);
+    const nowSec = Math.floor(Date.now() / 1000);
+    let activeAccess = 0;
+    let activeRefresh = 0;
+    for (const tok of accessRows.values()) {
+      if (tok.client_id === clientId && Number.isFinite(tok.expires_at) && tok.expires_at > nowSec) activeAccess += 1;
+    }
+    for (const tok of refreshRows.values()) {
+      if (tok.client_id === clientId && Number.isFinite(tok.expires_at) && tok.expires_at > nowSec) activeRefresh += 1;
+    }
+    const connectors: Array<Record<string, unknown>> = [];
+    let activeConnectors = 0;
+    for (const raw of connectorRows.values()) {
+      const conn = normalizeConnector(raw);
+      if (!conn || conn.client_id !== clientId) continue;
+      if (conn.status === "active") activeConnectors += 1;
+      const report = buildConnectorStageReport(conn, true);
+      connectors.push({
+        connector_id: conn.connector_id,
+        status: conn.status,
+        grant_generation: conn.grant_generation,
+        platform_account: conn.platform_account ?? null,
+        approved_at_ms: conn.approved_at_ms,
+        approved_by: conn.approved_by,
+        token_issue_count: conn.token_issue_count ?? 0,
+        last_token_issued_at_ms: conn.last_token_issued_at_ms ?? null,
+        last_used_at_ms: conn.last_used_at_ms ?? null,
+        stages: report.stages,
+        last_failure: conn.last_oauth_failure ?? null,
+      });
+    }
+    connectors.sort((a, b) => Number(b.approved_at_ms ?? 0) - Number(a.approved_at_ms ?? 0));
+    const clientKind = client.client_kind ?? (clientId.startsWith("ocl_") ? "managed" : "dcr");
+    const status = client.status === "revoked" || grant?.status === "revoked" ? "revoked" : "active";
+    return json({
+      ok: true,
+      client: {
+        client_id: clientId,
+        name: client.client_name ?? clientId,
+        client_kind: clientKind,
+        secret_rotatable: clientKind === "managed" && status === "active" && client.token_endpoint_auth_method !== "none",
+        status,
+        token_endpoint_auth_method: client.token_endpoint_auth_method,
+        grant_types: client.grant_types,
+        scope: client.scope,
+        pkce_required: "S256",
+        redirect_uris: client.redirect_uris,
+        created_at_ms: client.created_at_ms ?? client.issued_at * 1000,
+        created_by: client.created_by ?? null,
+        last_rotated_at_ms: client.last_rotated_at_ms ?? null,
+        last_rotated_by: client.last_rotated_by ?? null,
+        revoked_at_ms: client.revoked_at_ms ?? grant?.revoked_at_ms ?? null,
+        revoked_by: client.revoked_by ?? grant?.revoked_by ?? null,
+        active_connectors: activeConnectors,
+        total_connectors: connectors.length,
+        active_access_tokens: activeAccess,
+        active_refresh_tokens: activeRefresh,
+      },
+      connectors,
+    });
+  }
+
+  private async rotateManagedClient(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const clientId = body?.client_id;
+    const clientSecretHash = body?.client_secret_hash;
+    const rotatedBy = body?.rotated_by;
+    const nowMs = finiteEpoch(body?.now_ms) ? (body!.now_ms as number) : Date.now();
+    if (!boundedString(clientId, 4096) || !boundedString(clientSecretHash, 256) || !boundedString(rotatedBy, 4096)) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (clientId.startsWith("svc_")) return json({ ok: false, code: "not_oauth_auth_code_client" }, 409);
+    if (clientId.startsWith("http://") || clientId.startsWith("https://")) {
+      return json({ ok: false, code: "unmanaged_cimd_client" }, 409);
+    }
+    if (clientId.startsWith("dcr-")) return json({ ok: false, code: "unmanaged_dcr_client" }, 409);
+    const outcome: {
+      code: "rotated" | "not_found" | "not_managed" | "revoked" | "public_client";
+      clientName: string | null;
+      authMethod: string | null;
+    } = { code: "not_found", clientName: null, authMethod: null };
+    await this.state.storage.transaction(async (txn) => {
+      const client = normalizeOAuthClient(await txn.get<OAuthClientRecord>(CLIENT_PREFIX + clientId));
+      if (!client) return;
+      const grant = normalizeConnectorGrant(await txn.get<OAuthConnectorGrantRecord>(GRANT_PREFIX + clientId));
+      if (grant?.principal_type === "automation") {
+        outcome.code = "not_managed";
+        return;
+      }
+      if (client.client_kind !== "managed" && !clientId.startsWith("ocl_")) {
+        outcome.code = "not_managed";
+        return;
+      }
+      if (client.status === "revoked" || grant?.status === "revoked") {
+        outcome.code = "revoked";
+        return;
+      }
+      if (client.token_endpoint_auth_method === "none") {
+        outcome.code = "public_client";
+        return;
+      }
+      await txn.put(CLIENT_PREFIX + clientId, {
+        ...client,
+        client_kind: "managed",
+        status: "active",
+        client_secret_hash: clientSecretHash,
+        last_rotated_at_ms: nowMs,
+        last_rotated_by: rotatedBy,
+      } satisfies OAuthClientRecord);
+      outcome.clientName = client.client_name ?? clientId;
+      outcome.authMethod = client.token_endpoint_auth_method;
+      outcome.code = "rotated";
+    });
+    if (outcome.code === "rotated") {
+      return json({
+        ok: true,
+        client_id: clientId,
+        name: outcome.clientName,
+        token_endpoint_auth_method: outcome.authMethod,
+        rotated_at_ms: nowMs,
+      });
+    }
+    if (outcome.code === "revoked") return json({ ok: false, code: "oauth_client_revoked" }, 409);
+    if (outcome.code === "public_client") return json({ ok: false, code: "public_client_has_no_secret" }, 409);
+    if (outcome.code === "not_managed") return json({ ok: false, code: "unmanaged_dcr_client" }, 409);
+    return json({ ok: false, code: "oauth_client_not_found" }, 404);
+  }
+
+  private async revokeManagedClient(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const clientId = body?.client_id;
+    const revokedBy = body?.revoked_by;
+    const nowMs = finiteEpoch(body?.now_ms) ? (body!.now_ms as number) : Date.now();
+    if (!boundedString(clientId, 4096) || !boundedString(revokedBy, 4096)) {
+      return json({ ok: false, code: "bad_request" }, 400);
+    }
+    if (clientId.startsWith("svc_")) return json({ ok: false, code: "not_oauth_auth_code_client" }, 409);
+    if (clientId.startsWith("http://") || clientId.startsWith("https://")) {
+      return json({ ok: false, code: "unmanaged_cimd_client" }, 409);
+    }
+    const existing = normalizeOAuthClient(await this.state.storage.get<OAuthClientRecord>(CLIENT_PREFIX + clientId));
+    if (!existing) return json({ ok: false, code: "oauth_client_not_found" }, 404);
+    const alreadyRevoked = existing.status === "revoked";
+    await this.state.storage.put(CLIENT_PREFIX + clientId, {
+      ...existing,
+      status: "revoked",
+      revoked_at_ms: existing.revoked_at_ms ?? nowMs,
+      revoked_by: existing.revoked_by ?? revokedBy,
+    } satisfies OAuthClientRecord);
+
+    const [approvals, codes] = await Promise.all([
+      this.state.storage.list<OAuthApprovalRecord>({ prefix: APPROVAL_PREFIX }),
+      this.state.storage.list<OAuthCodeRecord>({ prefix: CODE_PREFIX }),
+    ]);
+    const extraDeletes: string[] = [];
+    for (const [k, raw] of approvals) {
+      if (record(raw) && raw.client_id === clientId) extraDeletes.push(k);
+    }
+    for (const [k, raw] of codes) {
+      if (record(raw) && raw.client_id === clientId) extraDeletes.push(k);
+    }
+    if (extraDeletes.length > 0) await this.state.storage.delete(extraDeletes);
+
+    const cascadeResp = await this.revokeClientConnectors(new Request("https://oauth.internal/internal/oauth/connector/revoke-client", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, revoked_by: revokedBy, now_ms: nowMs }),
+    }));
+    const cascade = (await cascadeResp.json().catch(() => ({}))) as Record<string, unknown>;
+    return json({
+      ok: true,
+      client_id: clientId,
+      already_revoked: alreadyRevoked,
+      revoked_connectors: Number(cascade.revoked_connectors ?? 0),
+      deleted_tokens: Number(cascade.deleted_tokens ?? 0),
+      revoked_at_ms: existing.revoked_at_ms ?? nowMs,
+    });
+  }
+
+  private async inspectConnectorOrApproval(request: Request): Promise<Response> {
+    const body = await this.body(request);
+    const rawTarget =
+      typeof body?.target_id === "string"
+        ? body.target_id
+        : typeof body?.connector_id === "string"
+          ? body.connector_id
+          : typeof body?.request_id === "string"
+            ? body.request_id
+            : "";
+    const targetId = rawTarget.trim();
+    const nowMs = finiteEpoch(body?.now_ms) ? (body!.now_ms as number) : Date.now();
+    if (!boundedString(targetId, 256)) return json({ ok: false, code: "bad_request" }, 400);
+
+    let connector = targetId.startsWith("conn_")
+      ? normalizeConnector(await this.state.storage.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + targetId))
+      : null;
+    let approval: OAuthApprovalRecord | null = null;
+    let matchedRequestId: string | null = null;
+
+    if (!connector) {
+      const rawApproval = await this.state.storage.get<OAuthApprovalRecord>(APPROVAL_PREFIX + targetId);
+      if (rawApproval && rawApproval.expires_at_ms > nowMs) {
+        approval = rawApproval;
+        matchedRequestId = targetId;
+        if (rawApproval.connector_id) {
+          connector = normalizeConnector(
+            await this.state.storage.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + rawApproval.connector_id),
+          );
+        }
+      } else if (rawApproval && rawApproval.connector_id) {
+        // Even if the 10-minute approval page expired, follow to the Connector if retained for diagnostics or active use.
+        matchedRequestId = targetId;
+        connector = normalizeConnector(
+          await this.state.storage.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + rawApproval.connector_id),
+        );
+      }
+    }
+
+    if (!connector && !approval) {
+      return json({
+        ok: false,
+        code: targetId.startsWith("conn_") ? "connector_not_found" : "connector_approval_not_found",
+      }, 404);
+    }
+
+    const clientId = connector?.client_id ?? approval!.client_id;
+    const client = normalizeOAuthClient(await this.state.storage.get<OAuthClientRecord>(CLIENT_PREFIX + clientId));
+    const clientExists = Boolean(client) || clientId.startsWith("https://");
+
+    if (!connector && approval) {
+      return json({
+        ok: true,
+        kind: "approval_request",
+        request_id: matchedRequestId,
+        connector_id: approval.connector_id ?? null,
+        client_id: approval.client_id,
+        client_name: client?.client_name ?? null,
+        token_endpoint_auth_method: client?.token_endpoint_auth_method ?? null,
+        redirect_uri: approval.redirect_uri,
+        resource: approval.resource,
+        scope: approval.scope,
+        status: approval.status,
+        expires_at_ms: approval.expires_at_ms,
+        stages: {
+          client_registered: clientExists ? "observed" : "not_observed",
+          approval_pending: "observed",
+          approved: approval.status === "approved" ? "observed" : "not_observed",
+          authorization_code_issued: "not_observed",
+          token_exchange_received: "not_observed",
+          token_issued: "not_observed",
+          mcp_initialized: "not_observed",
+          first_tool_call: "not_observed",
+        },
+        last_failure: null,
+        recommended_next_action:
+          approval.status === "pending"
+            ? 'Approve this request on an enrolled workstation: herdr-mcp connector approve ' + matchedRequestId
+            : approval.status === "locked"
+              ? "Approval request is locked after repeated invalid 6-digit codes; initiate a fresh Verify attempt."
+              : null,
+      });
+    }
+
+    const resolved = connector!;
+    const [accessRows, refreshRows] = await Promise.all([
+      this.state.storage.list<OAuthTokenRecord>({ prefix: ACCESS_PREFIX }),
+      this.state.storage.list<OAuthTokenRecord>({ prefix: REFRESH_PREFIX }),
+    ]);
+    const nowSec = Math.floor(nowMs / 1000);
+    let activeAccess = 0;
+    let activeRefresh = 0;
+    for (const tok of accessRows.values()) {
+      if (tok.connector_id === resolved.connector_id && Number.isFinite(tok.expires_at) && tok.expires_at > nowSec) {
+        activeAccess += 1;
+      }
+    }
+    for (const tok of refreshRows.values()) {
+      if (tok.connector_id === resolved.connector_id && Number.isFinite(tok.expires_at) && tok.expires_at > nowSec) {
+        activeRefresh += 1;
+      }
+    }
+    const stageReport = buildConnectorStageReport(resolved, clientExists);
+    return json({
+      ok: true,
+      kind: "connector",
+      connector_id: resolved.connector_id,
+      request_id: resolved.request_id ?? matchedRequestId ?? null,
+      ...(approval ? { expires_at_ms: approval.expires_at_ms } : {}),
+      client_id: resolved.client_id,
+      client_name: client?.client_name ?? null,
+      connector_name: connectorDisplayName(resolved, client),
+      platform_account: resolved.platform_account ?? null,
+      token_endpoint_auth_method: client?.token_endpoint_auth_method ?? null,
+      redirect_uri: resolved.redirect_uri,
+      resource: resolved.resource,
+      scope: resolved.scope,
+      status: resolved.status,
+      grant_generation: resolved.grant_generation,
+      approved_at_ms: resolved.approved_at_ms,
+      approved_by: resolved.approved_by,
+      token_issue_count: resolved.token_issue_count ?? 0,
+      active_access_tokens: activeAccess,
+      active_refresh_tokens: activeRefresh,
+      last_token_issued_at_ms: resolved.last_token_issued_at_ms ?? null,
+      last_used_at_ms: resolved.last_used_at_ms ?? null,
+      revoked_at_ms: resolved.revoked_at_ms ?? null,
+      revoked_by: resolved.revoked_by ?? null,
+      stages: stageReport.stages,
+      stage_timestamps: stageReport.stage_timestamps,
+      last_failure: resolved.last_oauth_failure ?? null,
+      recommended_next_action: stageReport.recommended_next_action,
     });
   }
 
@@ -2073,6 +2782,10 @@ export class OAuthStoreDO {
     const body = await this.body(request);
     const token = body?.token;
     const nowSec = finiteEpoch(body?.now_sec) ? body!.now_sec as number : Math.floor(Date.now() / 1000);
+    const mcpStage =
+      body?.mcp_stage === "mcp_initialized" || body?.mcp_stage === "first_tool_call"
+        ? body.mcp_stage
+        : undefined;
     if (!boundedString(token, 16384)) return json({ ok: false, code: "bad_request" }, 400);
     const issuer = this.env.OAUTH_ISSUER?.replace(/\/+$/, "");
     if (!issuer) return json({ ok: false, code: "oauth_not_configured" }, 503);
@@ -2108,7 +2821,7 @@ export class OAuthStoreDO {
             if (!(await this.automationAllowsAccess(verdict.clientId, verdict.deviceId))) {
               return json({ ok: false, code: "invalid_token" }, 401);
             }
-          } else if (!(await this.connectorAllowsAccess(verdict.clientId, verdict.connectorId, verdict.grantGeneration, nowSec * 1000))) {
+          } else if (!(await this.connectorAllowsAccess(verdict.clientId, verdict.connectorId, verdict.grantGeneration, nowSec * 1000, mcpStage))) {
             return json({ ok: false, code: "invalid_token" }, 401);
           }
           const controls = verdict.principalType === "automation"
@@ -2121,7 +2834,7 @@ export class OAuthStoreDO {
             grant_generation: verdict.grantGeneration ?? null,
             principal_type: verdict.principalType ?? null,
             device_id: verdict.deviceId ?? null,
-            platform_account: await this.connectorPlatformAccount(verdict.connectorId),
+            ...(await this.connectorAccessSummary(verdict.connectorId)),
             ...controls,
             source: candidate === issuer ? "edge_jwt" : "edge_jwt_legacy_issuer",
           });
@@ -2139,7 +2852,7 @@ export class OAuthStoreDO {
       await this.state.storage.delete(key);
       return json({ ok: false, code: "invalid_token" }, 401);
     }
-    if (!(await this.connectorAllowsAccess(legacy.client_id, legacy.connector_id, legacy.grant_generation, nowSec * 1000))) {
+    if (!(await this.connectorAllowsAccess(legacy.client_id, legacy.connector_id, legacy.grant_generation, nowSec * 1000, mcpStage))) {
       return json({ ok: false, code: "invalid_token" }, 401);
     }
     const controls = await this.verifiedControlGrantSnapshot(legacy.client_id, legacy.connector_id, legacy.grant_generation);
@@ -2148,18 +2861,28 @@ export class OAuthStoreDO {
       client_id: legacy.client_id,
       connector_id: legacy.connector_id ?? null,
       grant_generation: legacy.grant_generation ?? null,
-      platform_account: await this.connectorPlatformAccount(legacy.connector_id),
+      ...(await this.connectorAccessSummary(legacy.connector_id)),
       ...controls,
       source: "opaque",
     });
   }
 
-  private async connectorPlatformAccount(connectorId: string | undefined): Promise<string | null> {
-    if (!connectorId) return null;
+  private async connectorAccessSummary(connectorId: string | undefined): Promise<{
+    platform_account: string | null;
+    mcp_initialized: boolean;
+    first_tool_call: boolean;
+  }> {
+    if (!connectorId) {
+      return { platform_account: null, mcp_initialized: false, first_tool_call: false };
+    }
     const connector = normalizeConnector(
       await this.state.storage.get<OAuthConnectorRecord>(CONNECTOR_PREFIX + connectorId),
     );
-    return connector?.platform_account ?? null;
+    return {
+      platform_account: connector?.platform_account ?? null,
+      mcp_initialized: Boolean(connector?.mcp_initialized_at_ms),
+      first_tool_call: Boolean(connector?.first_tool_call_at_ms),
+    };
   }
 
   private async revokePresentedToken(request: Request): Promise<Response> {
