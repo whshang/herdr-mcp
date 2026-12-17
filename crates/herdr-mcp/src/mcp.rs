@@ -2683,13 +2683,14 @@ fn admitted_tool_output(
                 && arguments.get("terminal_providers").and_then(Value::as_bool) == Some(true)
                 && let Some(object) = view.as_object_mut()
             {
-                object.insert(
-                    "terminal_providers".to_owned(),
-                    crate::terminal_router::project_terminal_providers_summary(
-                        context.admitted_config,
-                        route.selection().backend,
-                    ),
+                let socket = herdr_core
+                    .map_or_else(|| context.client.socket_path(), |core| core.socket_path());
+                let providers = crate::terminal_router::project_terminal_providers_summary(
+                    context.admitted_config,
+                    route.selection().backend,
+                    Some((socket, object)),
                 );
+                object.insert("terminal_providers".to_owned(), providers);
             }
             view
         }
