@@ -480,7 +480,7 @@ pub(crate) use macos::{
     precheck_app_journal_before_host_reap_disposition, precheck_standalone_candidate,
     recover_app_transaction_on_host_start, run_host_migrate,
     should_pause_auto_update_for_pending_first_app, single_host_link_overrides,
-    stage_host_app_update,
+    single_host_supervisor_ready, stage_host_app_update,
 };
 
 #[cfg(target_os = "macos")]
