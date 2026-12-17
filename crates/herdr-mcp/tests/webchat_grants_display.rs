@@ -54,6 +54,7 @@ fn run_with_config(args: &[&str], config: &Path, allowed_codes: &[u8]) -> String
     let output = Command::new(binary_under_test())
         .args(args)
         .env("HERDR_MCP_CONFIG_DIR", config)
+        .env("HERDR_MCP_LANG", "en")
         .env_remove("HERDR_MCP_INSTANCE")
         .output()
         .expect("spawn herdr-mcp");
