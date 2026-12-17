@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.265";
+const H2W_CONTENT_VERSION = "0.1.267";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -9819,15 +9819,19 @@ function normalizeHerdrMentionAlias(value) {
     );
   }
 
-  function clearUnreadyPageHud() {
-    try { document.getElementById(HUD_ID)?.remove(); } catch (_) {}
-    hudEls = null;
+  function clearLegacyComposerLift() {
     try {
       const ta = document.querySelector("#prompt-textarea");
       const form = ta?.closest("form");
       form?.style?.removeProperty("padding-bottom");
     } catch (_) {}
     try { document.documentElement.style.removeProperty("padding-bottom"); } catch (_) {}
+  }
+
+  function clearUnreadyPageHud() {
+    try { document.getElementById(HUD_ID)?.remove(); } catch (_) {}
+    hudEls = null;
+    clearLegacyComposerLift();
   }
 
   async function setHudProjectAutomation(enabled) {
@@ -9984,7 +9988,10 @@ function normalizeHerdrMentionAlias(value) {
     }
   }
 
+  const HUD_HOVER_CLOSE_DELAY_MS = 150;
+
   function ensurePageHud() {
+    clearLegacyComposerLift();
     if (hudEls?.host?.isConnected) return hudEls;
     let host = document.getElementById(HUD_ID);
     if (!host) {
@@ -9996,46 +10003,67 @@ function normalizeHerdrMentionAlias(value) {
     shadow.innerHTML = `
       <style>
         :host { all: initial; }
+        .dock {
+          position: fixed; z-index: 2147483645; right: max(8px, env(safe-area-inset-right));
+          top: 24dvh; transform: translateY(-50%);
+          display: flex; flex-direction: row-reverse; align-items: center; gap: 6px;
+          font: 12px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+          --accent: #88919d;
+        }
+        .handle, .bar {
+          box-sizing: border-box; color: #252525; background: rgba(255,255,255,.98);
+          border: 1px solid #dedede; border-radius: 13px; box-shadow: 0 4px 18px rgba(0,0,0,.11);
+        }
+        .handle {
+          position: relative; width: 36px; height: 36px; flex: none; padding: 0;
+          display: grid; place-items: center; cursor: pointer;
+        }
+        .handle::after {
+          content: ""; position: absolute; right: -1px; bottom: -1px;
+          width: 8px; height: 8px; border: 2px solid white; border-radius: 50%; background: var(--accent);
+        }
+        .dock:has(.automation-on, .done) { --accent: #16a36d; }
+        .dock:has(.working, .waiting) { --accent: #3882ee; }
+        .dock:has(.blocked, .recovering) { --accent: #d97706; }
+        .dock:has(.failed) { --accent: #dc4545; }
         .bar {
-          position: fixed; z-index: 2147483645; left: 50%; bottom: 7px; transform: translateX(-50%);
-          max-width: calc(100vw - 20px); min-height: 28px; box-sizing: border-box;
-          display: flex; align-items: center; gap: 6px; padding: 3px 5px 3px 9px;
-          color: #252525; background: rgba(255,255,255,.96); border: 1px solid #dedede;
-          border-radius: 10px; box-shadow: 0 4px 18px rgba(0,0,0,.11);
-          font: 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-          backdrop-filter: blur(9px);
+          width: min(260px, calc(100vw - 60px)); max-height: 36dvh; overflow: auto;
+          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 9px;
         }
+        [hidden] { display: none !important; }
         .bar.automation-on { color: #14532d; background: rgba(240,253,244,.97); border-color: #86d49f; }
-        .summary { min-width: 0; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-        .web-status, .status { font-weight: 650; }
-        .scope-counts { color: #777; font-size: 10.5px; }
-        .divider { color: #bbb; }
-        button { font: inherit; color: inherit; }
-        .quick, .manual {
-          height: 22px; border: 1px solid #dedede; background: #fafafa; border-radius: 7px;
-          cursor: pointer; padding: 0 7px; font-size: 11px; white-space: nowrap;
+        .summary {
+          grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap;
+          gap: 3px 7px; padding: 2px 3px 5px; overflow-wrap: anywhere; cursor: pointer;
         }
+        .web-status, .status { font-weight: 600; }
+        .scope-counts { color: #686868; font-size: 11px; }
+        .divider { color: #aaa; }
+        button { font: inherit; color: inherit; }
+        button:focus-visible { outline: 2px solid #4386e7; outline-offset: 1px; }
+        .quick, .manual {
+          min-width: 0; min-height: 31px; border: 1px solid #dedede; background: #fafafa;
+          border-radius: 8px; cursor: pointer; padding: 4px 6px; overflow-wrap: anywhere;
+        }
+        .manual-handoff:not([hidden]) + .quick { grid-column: 1 / -1; }
+        button:enabled:hover { border-color: #8a98ad; }
         .quick.on { color: #166534; background: #f0fdf4; border-color: #bbf7d0; }
         .quick.off { color: #6b7280; background: #f5f5f5; }
         .quick.decision-warn { color: #92400e; border-color: #f0c36d; }
         .quick.decision-error { color: #991b1b; border-color: #e49a9a; }
         .manual.locked { opacity: .45; cursor: not-allowed; }
         .toast {
-          position: fixed; z-index: 2147483646; left: 50%; bottom: 42px; transform: translateX(-50%);
-          max-width: min(520px, calc(100vw - 24px)); padding: 6px 9px; border: 1px solid #d7d7d7;
+          position: fixed; z-index: 2147483646; right: 8px; top: 8px; pointer-events: none;
+          max-width: min(420px, calc(100vw - 40px)); overflow-wrap: anywhere; padding: 6px 9px; border: 1px solid #d7d7d7;
           border-radius: 8px; background: rgba(255,255,255,.98); color: #333;
           box-shadow: 0 4px 16px rgba(0,0,0,.12); font: 11px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
         }
         .toast.ok { border-color: #86d49f; }
         .toast.warn { border-color: #f0c36d; color: #92400e; }
         .toast.err { border-color: #e49a9a; color: #991b1b; }
-        @media (max-width: 820px) {
-          .scope-counts { display: none; }
-          .bar { max-width: calc(100vw - 10px); gap: 4px; }
-          .quick, .manual { padding: 0 5px; font-size: 10px; }
-        }
         @media (prefers-color-scheme: dark) {
-          .bar { color: #eee; background: rgba(30,30,30,.96); border-color: #454545; box-shadow: 0 4px 18px rgba(0,0,0,.32); }
+          .bar, .handle { color: #eee; background: rgba(30,30,30,.98); border-color: #454545; box-shadow: 0 4px 18px rgba(0,0,0,.32); }
+          .handle::after { border-color: #1e1e1e; }
           .bar.automation-on { color: #b8efc8; background: rgba(29,64,43,.96); border-color: #477b59; }
           .scope-counts { color: #aaa; }
           .divider { color: #666; }
@@ -10049,21 +10077,30 @@ function normalizeHerdrMentionAlias(value) {
           .toast.err { color: #fecaca; border-color: #7f1d1d; }
         }
       </style>
-      <div class="toast" hidden></div>
-      <div class="bar" part="bar">
-        <div class="summary" aria-live="polite">
-          <span class="web-status"></span><span class="divider">·</span>
-          <span class="status"></span><span class="scope-counts"></span>
+      <div class="toast" role="status" hidden></div>
+      <div class="dock">
+        <button type="button" class="handle" aria-expanded="false" aria-controls="actions" aria-label="Herdr">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+            <path d="M4 3.5v13M16 3.5v13M4 10h12"/>
+          </svg>
+        </button>
+        <div class="bar" id="actions" part="bar" hidden>
+          <div class="summary" aria-live="polite">
+            <span class="web-status"></span><span class="divider">·</span>
+            <span class="status"></span><span class="scope-counts"></span>
+          </div>
+          <button type="button" class="manual manual-continue"></button>
+          <button type="button" class="manual manual-status"></button>
+          <button type="button" class="manual manual-judge"></button>
+          <button type="button" class="manual manual-handoff"></button>
+          <button type="button" class="quick" aria-label=""></button>
         </div>
-        <button type="button" class="manual manual-continue"></button>
-        <button type="button" class="manual manual-status"></button>
-        <button type="button" class="manual manual-judge"></button>
-        <button type="button" class="manual manual-handoff"></button>
-        <button type="button" class="quick" aria-label=""></button>
       </div>
     `;
     hudEls = {
       host,
+      dock: shadow.querySelector(".dock"),
+      handle: shadow.querySelector(".handle"),
       bar: shadow.querySelector(".bar"),
       webStatus: shadow.querySelector(".web-status"),
       status: shadow.querySelector(".status"),
@@ -10077,6 +10114,43 @@ function normalizeHerdrMentionAlias(value) {
       ],
       toast: shadow.querySelector(".toast"),
     };
+    const { dock, handle, bar } = hudEls;
+    let hoverCloseTimer = null;
+    const cancelHoverClose = () => {
+      if (hoverCloseTimer !== null) {
+        clearTimeout(hoverCloseTimer);
+        hoverCloseTimer = null;
+      }
+    };
+    const setOpen = (open) => {
+      cancelHoverClose();
+      bar.hidden = !open;
+      handle.setAttribute("aria-expanded", String(open));
+    };
+    dock.addEventListener("pointerenter", (event) => {
+      if (event.pointerType === "mouse") setOpen(true);
+    });
+    dock.addEventListener("pointerleave", (event) => {
+      if (event.pointerType !== "mouse") return;
+      cancelHoverClose();
+      hoverCloseTimer = setTimeout(() => {
+        hoverCloseTimer = null;
+        if (!dock.querySelector(":focus-visible")) setOpen(false);
+      }, HUD_HOVER_CLOSE_DELAY_MS);
+    });
+    handle.addEventListener("focus", () => {
+      if (handle.matches(":focus-visible")) setOpen(true);
+    });
+    handle.addEventListener("click", () => setOpen(bar.hidden));
+    dock.addEventListener("focusout", (event) => {
+      if (!dock.contains(event.relatedTarget)) setOpen(false);
+    });
+    dock.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || bar.hidden) return;
+      event.stopPropagation();
+      handle.focus({ preventScroll: true });
+      setOpen(false);
+    });
     hudEls.quick.addEventListener("click", () => {
       void setHudProjectAutomation(!(hudCache?.enabled === true));
     });
@@ -10095,15 +10169,6 @@ function normalizeHerdrMentionAlias(value) {
     });
     hudEls.handoff.addEventListener("click", () => { void manualHandoffAction(); });
     return hudEls;
-  }
-
-  function liftComposer(px) {
-    try {
-      const ta = document.querySelector("#prompt-textarea");
-      const form = ta?.closest("form");
-      if (form) form.style.paddingBottom = `${px}px`;
-    } catch (_) { /* ignore */ }
-    try { document.documentElement.style.paddingBottom = `${px}px`; } catch (_) { /* ignore */ }
   }
 
   function recoveryLabel(hud) {
@@ -10160,7 +10225,6 @@ function normalizeHerdrMentionAlias(value) {
       return;
     }
     const ui = ensurePageHud();
-    liftComposer(32);
     if (view.pending === true) hudPending = true;
     if (view.pending === false) hudPending = false;
 
@@ -10197,6 +10261,7 @@ function normalizeHerdrMentionAlias(value) {
     syncAutomationPermissionWatch();
     syncDocumentTitle(hud, state);
     ui.webStatus.textContent = hudWebActivityLabel();
+    ui.handle.setAttribute("aria-label", ui.status.textContent);
     const boundWorkspaceCount = Number(hud?.bound_workspace_count ?? hud?.binding_count ?? 0);
     ui.scopeCounts.textContent = hud?.bound
       ? hudText("scope_binding_count", { count: boundWorkspaceCount }, `🔗${boundWorkspaceCount}`)
