@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.6.0-rc.1 — 2026-12-17 (Release Candidate)
+
+> 完整升级指引与已知问题见 [docs/releases/v1.6.0-rc.1.md](docs/releases/v1.6.0-rc.1.md)。本预发布候选基于 `main` 并回合 `v1.5.4` 单宿主审批预检修复，供真机升级与 Gemini Enterprise OAuth 联调验收。
+
+- **受管 OAuth 2.0 客户端生命周期与第三方 MCP 兼容（#1330）：** 新增 `herdr-mcp connector client <create|list|inspect|rotate|revoke>` 与脱敏授权阶段诊断 `herdr-mcp connector inspect`，Cloudflare Edge 支持标准 `client_secret_post` / `client_secret_basic` 与 `S256` 授权码换取，兼容 Gemini Enterprise / Vertex AI Search 接入。
+- **能力四态与 `probe_reason` 统一（#1330）：** `terminal.list` 与 `herdr_inspect(terminal_providers=true)` 在五后端（`herdr-core` / `tui` / `pty` / `rex` / `tmux`）上统一返回实时四态能力与探测原因。
+- **浏览器扩展右侧悬停小浮窗（#1330）：** 快捷操作栏改为右侧悬停展开小浮窗（150ms 防抖与旧 `paddingBottom` 清理），消除与输入框重叠。
+- **权限探测与升级测试收尾（#1330）：** 限制外置 `HOME` 与 Git 工作树的权限探测并保留目录身份校验，修正升级测试拒读条件与授权显示测试语言隔离。
+- **回合 `v1.5.4` 单宿主 Connector 审批预检修复（#1331）：** 避免 macOS 单宿主误要求独立 Supervisor LaunchAgent。
+
 - **修复 Windows 升级后旧 `hm.exe` 遮蔽受管 `hm.cmd` 入口：** 受管 `hm.cmd` 已改用内部派发标记而非 `argv[0]`，因此 `decide_shadow_repair` 不再保留 `hm.exe`（移除 `hm_entry_kept`）；受管 `.local\bin` 中与已安装世代字节一致的旧 `hm.exe` 现在与 `herdr-mcp.exe` 一样自动改名为 `.shadowed`，无法证明归属或位于更早 PATH 目录的 `hm.exe` 按 `unproven_managed_entry` / `earlier_path_entry` 报告并给出改名命令，`.cmd` 优先的 `PATHEXT` 仍跳过处理。若之后经 `service rollback --restore-split` 或手动安装回到本修复之前的版本，旧二进制不识别 `hm.cmd` 的派发标记，可执行 `Rename-Item "$env:USERPROFILE\.local\bin\hm.exe.shadowed" hm.exe` 恢复 `hm`。
 
 - **不兼容变更 — `terminal.run` 以裸模板名作为 `argv[0]` 现在会被拒绝：** `argv[0]` 命中 `herdr-core` 模板名时，对端会进入模板模式并在代理就绪后才返回（最长 60 秒），此前本层按 10 秒写入预算先超时，留下 `delivery_state:"unknown"`、pending spawn gap 与一个无法认领的孤儿终端（启动其实已成功）；若模板恰好在 10 秒内就绪则旧版本能正常返回 `delivered`，因此这是行为收窄而非等价修复。现在在同一条已准入连接上以有界 `templates.list` 探测（仅当对端公告该能力）确认模板名后，在发出任何写入、预留任何 spawn gap 之前以稳定错误 `core_template_argv_unsupported`（`delivery_state:"not_delivered"`）拒绝；启动模板请改用 `agent dispatch --spawn-kind core:<name>`（`spawn.kind "core:<name>"`），想启动同名程序请传其绝对路径。拒绝消息会给出实际模板名与对应替代命令。该探测为只读、最多只占用剩余预算的四分之一（上限 2 秒），普通程序 `argv` 路径与其预算不变：探测拿到完整 JSON-RPC 错误回复时继续复用同一条连接，而超时、IO、EOF、超长或解析失败会把回复留在半读状态（已消费的字节无法归还），此时先关闭该连接并在剩余预算内重新走 hello 准入以发出 `terminal.run`；重连失败则返回既有的连接失败错误（`delivery_state:"not_delivered"`），不再产生 `parse_error` 与 pending gap。拒绝只在对端公告 `templates.list` 且探测拿到完整模板列表时发生；探测超时或失败时按原有行为继续执行 `terminal.run`，此时以模板名启动仍可能出现原来的假超时，受管 shell 不做探测。
