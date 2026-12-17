@@ -4888,6 +4888,66 @@ mod tests {
         expected_db_path: PathBuf,
         expected_ledger_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
         observed_precommit_503: bool,
+        reaped: bool,
+    }
+
+    fn wait_child_exit_bounded(
+        child: &mut std::process::Child,
+        timeout: std::time::Duration,
+    ) -> Result<Option<std::process::ExitStatus>, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("poll child pid={} failed: {e}", child.id()))?
+            {
+                return Ok(Some(status));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn stop_real_candidate_child(active: &mut RealCandidateChild) -> Result<(), String> {
+        let pid = active.child.id();
+        drop(active.stdin.take());
+        if active.reaped {
+            return Err(format!("host helper pid={pid} was already reaped"));
+        }
+        let graceful = std::time::Duration::from_secs(3);
+        if let Some(status) = wait_child_exit_bounded(&mut active.child, graceful)? {
+            active.reaped = true;
+            if !status.success() {
+                return Err(format!("host helper pid={pid} failed: {status}"));
+            }
+            return Ok(());
+        }
+        let kill_err = active.child.kill().err();
+        let kill_wait = std::time::Duration::from_secs(2);
+        match wait_child_exit_bounded(&mut active.child, kill_wait) {
+            Ok(Some(status)) => {
+                active.reaped = true;
+                Err(format!(
+                    "host helper pid={pid} exceeded graceful shutdown deadline; terminated: {status}"
+                ))
+            }
+            Ok(None) => {
+                if let Some(err) = kill_err {
+                    Err(format!(
+                        "host helper pid={pid} exceeded graceful shutdown deadline and hung after kill error ({err})"
+                    ))
+                } else {
+                    Err(format!(
+                        "host helper pid={pid} exceeded graceful shutdown deadline and hung after kill"
+                    ))
+                }
+            }
+            Err(poll_err) => Err(format!(
+                "host helper pid={pid} exceeded graceful shutdown deadline; {poll_err}"
+            )),
+        }
     }
 
     struct RealCandidateConfig {
@@ -4914,12 +4974,31 @@ mod tests {
 
     impl Drop for FakeAppTransactionOps {
         fn drop(&mut self) {
-            if let Ok(mut guard) = self.real_candidate_child.lock()
-                && let Some(mut active) = guard.take()
-            {
+            let slot = match self.real_candidate_child.get_mut() {
+                Ok(slot) => slot,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(active) = slot.as_mut() {
                 drop(active.stdin.take());
-                let _ = active.child.kill();
-                let _ = active.child.wait();
+                if active.reaped {
+                    return;
+                }
+                match active.child.try_wait() {
+                    Ok(Some(_)) => {
+                        active.reaped = true;
+                    }
+                    Ok(None) => {
+                        let _ = active.child.kill();
+                        let timeout = std::time::Duration::from_secs(2);
+                        if matches!(
+                            wait_child_exit_bounded(&mut active.child, timeout),
+                            Ok(Some(_))
+                        ) {
+                            active.reaped = true;
+                        }
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -5069,10 +5148,12 @@ mod tests {
             if let Some(p) = self.fence_probe.lock().unwrap().as_mut() {
                 p.reach("owner", expected_pid, false);
             }
-            if let Some(mut active) = self.real_candidate_child.lock().unwrap().take() {
-                drop(active.stdin.take());
-                let _ = active.child.kill();
-                let _ = active.child.wait();
+            {
+                let mut child_guard = self.real_candidate_child.lock().unwrap();
+                if let Some(active) = child_guard.as_mut() {
+                    stop_real_candidate_child(active)?;
+                    *child_guard = None;
+                }
             }
             let mut guard = self.state.lock().unwrap();
             guard.stop_calls.push((label.to_owned(), expected_pid));
@@ -5139,6 +5220,25 @@ mod tests {
             if let Some((home, config_dir, apps_dir, instance, port, expected_ledger_before)) =
                 real_cfg
             {
+                if self.real_candidate_child.lock().unwrap().is_some() {
+                    return Err("previous host helper was not reaped".to_owned());
+                }
+                let tx_dir = config_dir.join("runtime").join(APP_TRANSACTIONS_DIR);
+                let journal = read_active_app_transaction_in(&tx_dir)?
+                    .ok_or_else(|| "bootstrap missing active app transaction journal".to_owned())?;
+                let is_candidate = !journal.cutover_committed
+                    && journal.state == AppTransactionState::InProgress
+                    && journal.app_bundle.rename_stage == AppBundleRenameStage::Bootstrapped
+                    && journal.app_bundle.new_generation_id == gen_id;
+                let is_restored_old = !journal.cutover_committed
+                    && journal.state == AppTransactionState::RollingBack
+                    && journal.app_bundle.old_generation_id.as_deref() == Some(gen_id.as_str())
+                    && journal.app_bundle.new_generation_id != gen_id;
+                if !is_candidate && !is_restored_old {
+                    return Err(format!("bad bootstrap ({gen_id}): {journal:?}"));
+                }
+                let expect_commit_abort = is_candidate
+                    && self.state.lock().unwrap().fail_at == Some(AppTxFailurePoint::Commit);
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -5162,6 +5262,11 @@ mod tests {
                     .env("H3_PRECOMMIT_PORT", port.to_string())
                     .env("H3_PRECOMMIT_LABEL", label)
                     .env("H3_PRECOMMIT_APPS", &apps_dir)
+                    .env("H3_PRECOMMIT_TX_ID", &journal.transaction_id)
+                    .env(
+                        "H3_PRECOMMIT_EXPECT_COMMIT_ABORT",
+                        if expect_commit_abort { "1" } else { "0" },
+                    )
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::inherit())
@@ -5175,6 +5280,7 @@ mod tests {
                     expected_db_path: config_dir.join("state.db"),
                     expected_ledger_before,
                     observed_precommit_503: false,
+                    reaped: false,
                 });
                 let mut guard = self.state.lock().unwrap();
                 guard.loaded = true;
@@ -5231,13 +5337,21 @@ mod tests {
             let Some(active) = child_guard.as_mut() else {
                 return Ok(pid);
             };
+            if u64::from(active.child.id()) != pid {
+                return Err(format!("child pid {} != {pid}", active.child.id()));
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_millis(800))
                 .build()
                 .map_err(|e| e.to_string())?;
             while std::time::Instant::now() < deadline {
-                if let Ok(Some(status)) = active.child.try_wait() {
+                if let Some(status) = active
+                    .child
+                    .try_wait()
+                    .map_err(|e| format!("poll child failed: {e}"))?
+                {
+                    active.reaped = true;
                     return Err(format!(
                         "precommit candidate child exited early with {status}"
                     ));
@@ -8700,6 +8814,9 @@ mod tests {
         let port: u16 = std::env::var("H3_PRECOMMIT_PORT").unwrap().parse().unwrap();
         let label = std::env::var("H3_PRECOMMIT_LABEL").unwrap();
         let generation = std::env::var("HERDR_MCP_RUNTIME_GENERATION").unwrap();
+        let expected_tx_id = std::env::var("H3_PRECOMMIT_TX_ID").unwrap();
+        let expect_commit_abort =
+            std::env::var("H3_PRECOMMIT_EXPECT_COMMIT_ABORT").as_deref() == Ok("1");
         let mut paths = ServicePaths::for_values(
             instance,
             home.clone(),
@@ -8719,18 +8836,37 @@ mod tests {
             self_pid,
             Some(&generation),
         )
-        .expect("candidate must enter PrecommitHealthOnly");
-        let journal_state = read_active_app_transaction(&paths)
-            .ok()
-            .flatten()
-            .map(|j| j.state);
-        if journal_state == Some(AppTransactionState::RollingBack) {
-            assert_eq!(action, HostStartRecoveryAction::Proceed);
-        } else {
-            assert!(
-                matches!(action, HostStartRecoveryAction::PrecommitHealthOnly { .. }),
-                "expected PrecommitHealthOnly, got {action:?}"
+        .expect("real host helper startup admission failed");
+        let journal = read_active_app_transaction(&paths).unwrap().unwrap();
+        assert_eq!(journal.transaction_id, expected_tx_id);
+        assert!(!journal.cutover_committed);
+        if journal.app_bundle.new_generation_id == generation {
+            assert_eq!(journal.state, AppTransactionState::InProgress);
+            assert_eq!(
+                journal.app_bundle.rename_stage,
+                AppBundleRenameStage::Bootstrapped
             );
+            assert_eq!(
+                action,
+                HostStartRecoveryAction::PrecommitHealthOnly {
+                    transaction_id: expected_tx_id.clone(),
+                    generation_id: generation.clone(),
+                    config_dir: paths.config_dir.clone(),
+                }
+            );
+        } else {
+            assert!(!expect_commit_abort);
+            assert_eq!(
+                journal.app_bundle.old_generation_id.as_deref(),
+                Some(generation.as_str())
+            );
+            assert!(
+                journal.state == AppTransactionState::RollingBack
+                    || (journal.state == AppTransactionState::RolledBack
+                        && journal.app_bundle.rename_stage == AppBundleRenameStage::RestoredOld),
+                "unexpected restored old host journal: {journal:?}"
+            );
+            assert_eq!(action, HostStartRecoveryAction::Proceed);
         }
 
         let (stdin_tx, stdin_rx) = tokio::sync::oneshot::channel::<()>();
@@ -8741,35 +8877,92 @@ mod tests {
             let _ = stdin_tx.send(());
         });
 
+        let _env_guard = crate::test_env::lock();
+        let lock_token = crate::test_env::lock_token_if_owned();
+        assert!(lock_token.is_some(), "test_env::lock must mint a token");
+        thread_local! {
+            static ADOPTED_LOCK: std::cell::RefCell<Option<crate::test_env::AdoptedLock>> =
+                const { std::cell::RefCell::new(None) };
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .on_thread_start(move || {
+                let adopted = crate::test_env::adopt_lock_token(lock_token);
+                ADOPTED_LOCK.with(|slot| {
+                    *slot.borrow_mut() = adopted;
+                });
+            })
+            .on_thread_stop(|| {
+                let _ = ADOPTED_LOCK.try_with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            })
             .enable_all()
             .build()
             .unwrap();
-        let exit = rt
-            .block_on(crate::host::run_host_for_precommit_test(
-                port,
-                crate::runtime_adapter::RuntimeBackendSelection {
-                    backend: crate::runtime_adapter::RuntimeBackend::None,
-                    source: "test",
-                    herdr_core_socket: None,
-                },
-                action,
-                async move {
-                    let _ = stdin_rx.await;
-                },
-            ))
-            .unwrap();
-        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        let run_result = rt.block_on(crate::host::run_host_for_precommit_test(
+            port,
+            crate::runtime_adapter::RuntimeBackendSelection {
+                backend: crate::runtime_adapter::RuntimeBackend::None,
+                source: "test",
+                herdr_core_socket: None,
+            },
+            action,
+            async move {
+                let _ = stdin_rx.await;
+            },
+        ));
+        let expected_abort = expect_commit_abort.then(|| {
+            format!(
+                "precommit candidate aborted before commit: {}",
+                format_recovery_blocked_error(
+                    "precommit_candidate_not_admitted",
+                    Some(&expected_tx_id),
+                    Some(AppBundleRenameStage::Bootstrapped),
+                    "host does not match expected old generation or service PID during rollback",
+                    "leave the active rollback intact; do not admit an unauthorized host",
+                )
+            )
+        });
+        match run_result {
+            Ok(exit) => assert_eq!(exit, std::process::ExitCode::SUCCESS),
+            Err(error) if expected_abort.as_deref() == Some(error.as_str()) => {
+                let aborted = read_active_app_transaction(&paths).unwrap().unwrap();
+                assert_eq!(aborted.transaction_id, expected_tx_id);
+                assert!(!aborted.cutover_committed);
+                assert_eq!(aborted.state, AppTransactionState::RollingBack);
+            }
+            Err(error) => panic!("real host helper failed unexpectedly: {error}"),
+        }
     }
 
-    fn wait_for_real_business_admission(port: u16, expected_generation: &str, pid: u64) {
+    fn wait_for_real_business_admission(
+        ops: &FakeAppTransactionOps,
+        port: u16,
+        expected_generation: &str,
+        pid: u64,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_millis(800))
             .build()
             .unwrap();
         while std::time::Instant::now() < deadline {
+            {
+                let st = ops.state.lock().unwrap();
+                assert_eq!(st.pid, Some(pid));
+                let expected_gen = Some(expected_generation);
+                assert_eq!(st.running_generation.as_deref(), expected_gen);
+            }
+            {
+                let mut guard = ops.real_candidate_child.lock().unwrap();
+                let active = guard.as_mut().expect("missing real host helper");
+                assert_eq!(u64::from(active.child.id()), pid);
+                if let Some(status) = active.child.try_wait().unwrap() {
+                    active.reaped = true;
+                    panic!("real host helper pid={pid} gen={expected_generation} exited: {status}");
+                }
+            }
             if let Some(health) = fetch_health_payload(port)
                 && host_health_matches(&health, expected_generation, pid)
             {
@@ -8840,7 +9033,7 @@ mod tests {
             let guard = e.ops.real_candidate_child.lock().unwrap();
             assert!(guard.as_ref().unwrap().observed_precommit_503);
         }
-        wait_for_real_business_admission(port, &gen_b, update_pid);
+        wait_for_real_business_admission(&e.ops, port, &gen_b, update_pid);
         // Stop the candidate before initiating rollback (simulating next lifecycle transition).
         e.ops
             .stop_and_prove_exit(&e.paths.service_label, Some(update_pid))
@@ -8871,7 +9064,7 @@ mod tests {
             let guard = e.ops.real_candidate_child.lock().unwrap();
             assert!(guard.as_ref().unwrap().observed_precommit_503);
         }
-        wait_for_real_business_admission(port, &e.gen_a, rb_pid);
+        wait_for_real_business_admission(&e.ops, port, &e.gen_a, rb_pid);
         e.ops
             .stop_and_prove_exit(&e.paths.service_label, Some(rb_pid))
             .unwrap();
@@ -8901,12 +9094,112 @@ mod tests {
             current_target(&e.paths).unwrap().unwrap(),
             PathBuf::from("generations").join(&e.gen_a)
         );
+        let aborted_journal = read_active_app_transaction(&e.paths).unwrap().unwrap();
+        assert_eq!(aborted_journal.state, AppTransactionState::RolledBack);
         assert_eq!(
-            read_active_app_transaction(&e.paths)
-                .unwrap()
-                .unwrap()
-                .state,
-            AppTransactionState::RolledBack
+            aborted_journal.app_bundle.rename_stage,
+            AppBundleRenameStage::RestoredOld
+        );
+        assert!(!aborted_journal.cutover_committed);
+        assert_eq!(
+            aborted_journal.app_bundle.old_generation_id.as_deref(),
+            Some(e.gen_a.as_str())
+        );
+        assert_eq!(aborted_journal.app_bundle.new_generation_id, gen_b);
+
+        let restored_old_pid = {
+            let st = e.ops.state.lock().unwrap();
+            assert!(st.loaded, "restored old host not loaded");
+            assert_eq!(st.running_generation.as_deref(), Some(e.gen_a.as_str()));
+            let state_pid = st.pid.expect("restored old host pid missing");
+            assert_ne!(state_pid, rb_pid);
+            state_pid
+        };
+        {
+            let guard = e.ops.real_candidate_child.lock().unwrap();
+            let active = guard.as_ref().expect("missing restored old host helper");
+            assert_eq!(u64::from(active.child.id()), restored_old_pid);
+            assert!(!active.observed_precommit_503);
+        }
+        wait_for_real_business_admission(&e.ops, port, &e.gen_a, restored_old_pid);
+        e.ops
+            .stop_and_prove_exit(&e.paths.service_label, Some(restored_old_pid))
+            .unwrap();
+        assert!(e.ops.real_candidate_child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn hung_real_candidate_child_returns_err_preserves_slot_and_drop_reaps_on_poison() {
+        let spawn_hung_child = || -> RealCandidateChild {
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("10")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn /bin/sleep fixture");
+            let stdin = child.stdin.take();
+            RealCandidateChild {
+                child,
+                stdin,
+                expected_db_path: PathBuf::new(),
+                expected_ledger_before: std::collections::BTreeMap::new(),
+                observed_precommit_503: false,
+                reaped: false,
+            }
+        };
+
+        // 1. Deadline exceeded must always return Err (even when SIGKILL + reap succeeds),
+        //    keep the slot populated with `reaped = true`, and avoid clearing state.
+        let ops = FakeAppTransactionOps::new(fake_identity("AA"));
+        let hung = spawn_hung_child();
+        let hung_pid = hung.child.id();
+        *ops.real_candidate_child.lock().unwrap() = Some(hung);
+        {
+            let mut st = ops.state.lock().unwrap();
+            st.loaded = true;
+            st.pid = Some(u64::from(hung_pid));
+        }
+        let err = ops
+            .stop_and_prove_exit("dev.herdr-mcp.hung-test", Some(u64::from(hung_pid)))
+            .expect_err("hung helper exceeding graceful shutdown deadline must return Err");
+        assert!(
+            err.contains("exceeded graceful shutdown deadline"),
+            "unexpected error: {err}"
+        );
+        {
+            let guard = ops.real_candidate_child.lock().unwrap();
+            let active = guard.as_ref().expect("slot must remain populated on Err");
+            assert_eq!(active.child.id(), hung_pid);
+            assert!(active.reaped);
+        }
+        assert!(ops.state.lock().unwrap().loaded);
+        let hung_os_pid = libc::pid_t::try_from(hung_pid).unwrap();
+        assert_eq!(unsafe { libc::kill(hung_os_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        drop(ops);
+
+        // 2. Poisoned mutex must still be cleaned up in Drop via get_mut() + into_inner().
+        let ops_poison = FakeAppTransactionOps::new(fake_identity("AA"));
+        let poison_child = spawn_hung_child();
+        let poison_pid = poison_child.child.id();
+        *ops_poison.real_candidate_child.lock().unwrap() = Some(poison_child);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ops_poison.real_candidate_child.lock().unwrap();
+            std::panic::resume_unwind(Box::new("simulated mutex poison"));
+        }));
+        assert!(unwind.is_err());
+        assert!(ops_poison.real_candidate_child.is_poisoned());
+        drop(ops_poison);
+
+        let poison_os_pid = libc::pid_t::try_from(poison_pid).unwrap();
+        assert_eq!(unsafe { libc::kill(poison_os_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
         );
     }
 
