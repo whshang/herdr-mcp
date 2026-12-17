@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.4 — 2026-12-17
+
+[Upgrade instructions and known issues](docs/releases/v1.5.4.md)
+
+- Fixed Connector approval on macOS single-host installations. The CLI checks the embedded Supervisor and Herdr socket without requiring a separate LaunchAgent. Split installations retain their existing checks.
+
 ## v1.5.3 — 2026-12-15
 
 > 完整升级指引与已知问题见 [docs/releases/v1.5.3.md](docs/releases/v1.5.3.md)。本补丁基于 v1.5.2，业务库 schema、更新库 schema 与运行时契约 epoch 不变。

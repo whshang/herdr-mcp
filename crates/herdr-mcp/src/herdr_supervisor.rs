@@ -3,7 +3,7 @@ use crate::cli::HerdrSupervisorCommand;
 use crate::paths::RuntimePaths;
 #[cfg(any(target_os = "macos", test))]
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use serde_json::Value;
 use serde_json::json;
 use std::process::ExitCode;
@@ -310,9 +310,49 @@ pub(crate) fn inspect_artifacts_for_label(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn service_status_layout(service_status: &Value) -> Option<crate::service_manager::ServiceLayout> {
+    service_status
+        .get("layout")
+        .and_then(Value::as_str)
+        .and_then(crate::service_manager::ServiceLayout::parse)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn connector_ready_with<SingleHostReady, SplitPlistPresent, SplitLoaded, ProbeHerdr>(
+    backend: crate::config::RuntimeBackend,
+    service_status: &Value,
+    single_host_ready: SingleHostReady,
+    split_plist_present: SplitPlistPresent,
+    split_loaded: SplitLoaded,
+    probe_herdr_healthy: ProbeHerdr,
+) -> Result<bool, String>
+where
+    SingleHostReady: FnOnce() -> Result<bool, String>,
+    SplitPlistPresent: FnOnce() -> bool,
+    SplitLoaded: FnOnce() -> Result<bool, String>,
+    ProbeHerdr: FnOnce() -> Result<bool, String>,
+{
+    if backend != crate::config::RuntimeBackend::Tui {
+        return Ok(true);
+    }
+    if service_status_layout(service_status)
+        .is_some_and(crate::service_manager::ServiceLayout::is_single_host)
+    {
+        if !single_host_ready()? {
+            return Ok(false);
+        }
+        return probe_herdr_healthy();
+    }
+    if !split_plist_present() || !split_loaded()? {
+        return Ok(false);
+    }
+    probe_herdr_healthy()
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) fn connector_ready() -> Result<bool, String> {
-    platform::connector_ready()
+pub(crate) fn connector_ready(service_status: &Value) -> Result<bool, String> {
+    platform::connector_ready(service_status)
 }
 
 pub(crate) fn remove_for_service() -> Result<(), String> {
@@ -719,15 +759,17 @@ mod platform {
         )
     }
 
-    pub(super) fn connector_ready() -> Result<bool, String> {
+    pub(super) fn connector_ready(service_status: &Value) -> Result<bool, String> {
         let paths = SupervisorPaths::discover()?;
-        if super::resolve_backend_for_paths(&paths.runtime)? != crate::config::RuntimeBackend::Tui {
-            return Ok(true);
-        }
-        if !paths.plist.exists() || !is_loaded()? {
-            return Ok(false);
-        }
-        Ok(probe_herdr(paths.socket()?, true).state == "healthy")
+        let backend = super::resolve_backend_for_paths(&paths.runtime)?;
+        super::connector_ready_with(
+            backend,
+            service_status,
+            || crate::service_manager::single_host_supervisor_ready(service_status),
+            || paths.plist.exists(),
+            is_loaded,
+            || Ok(probe_herdr(paths.socket()?, true).state == "healthy"),
+        )
     }
 
     pub(super) fn run(command: HerdrSupervisorCommand) -> Result<ExitCode, String> {
@@ -1974,5 +2016,119 @@ mod tests {
         assert!(snapshot_probe_due("healthy", None, 0));
         assert!(!snapshot_probe_due("healthy", Some(1_000), 12_999));
         assert!(snapshot_probe_due("healthy", Some(1_000), 13_000));
+    }
+
+    #[test]
+    fn connector_ready_single_host_layouts_require_host_health_and_herdr_probe_without_sidecar() {
+        use crate::config::RuntimeBackend;
+
+        for layout in ["single_host_v1", "single_host_app_v1"] {
+            let status = json!({ "layout": layout });
+            assert!(
+                connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || Ok(true),
+                    || unreachable!("single-host layout must not check split supervisor plist"),
+                    || unreachable!("single-host layout must not check split supervisor launchd"),
+                    || Ok(true),
+                )
+                .unwrap()
+            );
+
+            assert!(
+                !connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || Ok(false),
+                    || unreachable!("unhealthy single-host must not fall back to sidecar plist"),
+                    || unreachable!("unhealthy single-host must not fall back to sidecar launchd"),
+                    || unreachable!("unhealthy single-host must fail closed before Herdr probe"),
+                )
+                .unwrap()
+            );
+
+            assert!(
+                !connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || Ok(true),
+                    || unreachable!("single-host layout must not check split supervisor plist"),
+                    || unreachable!("single-host layout must not check split supervisor launchd"),
+                    || Ok(false),
+                )
+                .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn connector_ready_split_and_non_tui_preserve_existing_behavior() {
+        use crate::config::RuntimeBackend;
+
+        for status in [json!({ "layout": "split_candidate_v1" }), json!({})] {
+            assert!(
+                connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || unreachable!("split/unknown layout must not use single-host path"),
+                    || true,
+                    || Ok(true),
+                    || Ok(true),
+                )
+                .unwrap()
+            );
+            assert!(
+                !connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || unreachable!("split/unknown layout must not use single-host path"),
+                    || false,
+                    || unreachable!("missing split plist must short-circuit before launchctl"),
+                    || unreachable!("missing split plist must short-circuit before Herdr probe"),
+                )
+                .unwrap()
+            );
+            assert!(
+                !connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || unreachable!("split/unknown layout must not use single-host path"),
+                    || true,
+                    || Ok(false),
+                    || unreachable!(
+                        "unloaded split supervisor must short-circuit before Herdr probe"
+                    ),
+                )
+                .unwrap()
+            );
+            assert!(
+                !connector_ready_with(
+                    RuntimeBackend::Tui,
+                    &status,
+                    || unreachable!("split/unknown layout must not use single-host path"),
+                    || true,
+                    || Ok(true),
+                    || Ok(false),
+                )
+                .unwrap()
+            );
+        }
+
+        for backend in [RuntimeBackend::HerdrCore, RuntimeBackend::None] {
+            for status in [json!({ "layout": "single_host_v1" }), json!({})] {
+                assert!(
+                    connector_ready_with(
+                        backend,
+                        &status,
+                        || unreachable!("non-TUI backend must not probe single-host supervisor"),
+                        || unreachable!("non-TUI backend must not check split plist"),
+                        || unreachable!("non-TUI backend must not check split launchd"),
+                        || unreachable!("non-TUI backend must not probe Herdr"),
+                    )
+                    .unwrap()
+                );
+            }
+        }
     }
 }
