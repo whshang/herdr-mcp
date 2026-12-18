@@ -7891,6 +7891,7 @@ mod tests {
         ignore = "asserts Unix tmux deadline path; Windows returns tmux_unsupported_platform (follow-up: add Windows-specific expectation)"
     )]
     fn unregistered_and_cross_machine_requests_fail_closed_with_tmux_metadata() {
+        let _env_guard = crate::test_env::lock();
         let empty = TerminalsConfig::default();
 
         // Empty registry lists nothing without error.
@@ -10340,17 +10341,15 @@ mod tests {
         );
         assert_eq!(obj_pin["ok"], json!(true), "{obj_pin}");
 
-        // 4. Write verbs without a Core selector are refused before touching Core: `terminal.run`
-        // is supported only with `backend_instance: "core"` (it requires the Core creation
-        // receipt), and `terminal.{write,send_text,send_keys}` are not runtime verbs at all, so a
-        // call carrying only `terminal_ref` is refused with `write_refused` and never routed.
+        // 4. Legacy/non-runtime write verbs are refused before touching Core with
+        // `write_refused`, while `terminal.run` without `backend_instance` carrying
+        // `terminal_ref` fails closed with `invalid_params` before touching Core.
         // `terminal.send` with a stale core_ref_v1 (and no creation receipt / missing `if`) is
         // refused with `delivery_state: "not_delivered"`.
         for verb in [
             "herdr_mcp.terminal.write",
             "herdr_mcp.terminal.send_text",
             "herdr_mcp.terminal.send_keys",
-            "herdr_mcp.terminal.run",
         ] {
             let refused = terminal_namespace_call(
                 Some(&admitted),
@@ -10361,6 +10360,18 @@ mod tests {
             assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
             assert_eq!(refused["delivery_state"], json!("not_delivered"));
         }
+        let invalid_run = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({"terminal_ref": old_ref, "text": "nope"}),
+        );
+        assert_eq!(invalid_run["ok"], json!(false), "{invalid_run}");
+        assert_eq!(
+            invalid_run["code"],
+            json!("invalid_params"),
+            "{invalid_run}"
+        );
+        assert_eq!(invalid_run["delivery_state"], json!("not_delivered"));
         let stale_send = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_SEND_METHOD,
@@ -23790,6 +23801,23 @@ mod tests {
             }),
         );
         assert_eq!(killed["ok"], json!(true), "{killed}");
+        let removed = call_mcp(
+            7,
+            json!({
+                "method": TERMINAL_RM_METHOD,
+                "client_request_id": "s2-pty-fb-rm-1",
+                "params": {"terminal_ref": pty_ref},
+            }),
+        );
+        assert_eq!(removed["ok"], json!(true), "{removed}");
+        assert_eq!(removed["removed"], json!(true), "{removed}");
+        let list_cleaned = call_mcp(8, json!({"method": TERMINAL_LIST_METHOD, "params": {}}));
+        assert_eq!(list_cleaned["ok"], json!(true), "{list_cleaned}");
+        assert_eq!(
+            count_pty_rows(&list_cleaned),
+            0,
+            "rm must clear exited PTY from process-global host: {list_cleaned}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

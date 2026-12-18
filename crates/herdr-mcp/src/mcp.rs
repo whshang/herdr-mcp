@@ -35223,14 +35223,15 @@ mod tests {
                 .unwrap()
         };
 
-        // Write/input/mutation verbs in the terminal namespace are refused
+        // Write/input/mutation verbs without a runtime selector are refused
         // explicitly — never forwarded to tmux, rex, TUI or Core backends.
+        // (`herdr_mcp.terminal.run` is declaratively routed in S2 and has its
+        // own admission tests.)
         for verb in [
             "herdr_mcp.terminal.write",
             "herdr_mcp.terminal.send_keys",
             "herdr_mcp.terminal.send_text",
             "herdr_mcp.terminal.input",
-            "herdr_mcp.terminal.run",
             "herdr_mcp.terminal.exec",
             "herdr_mcp.terminal.resize",
             "herdr_mcp.terminal.close",
