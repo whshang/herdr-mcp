@@ -2656,7 +2656,16 @@ fn terminal_write_call_inner(
                     core_terminal::handle_label(&core_config, &mut store, object, deadline)
                 }
                 TERMINAL_PUT_METHOD => {
-                    core_terminal::handle_routed_put(&core_config, &store, object, deadline)
+                    let mut resp =
+                        core_terminal::handle_routed_put(&core_config, &store, object, deadline);
+                    attach_selection_echo_if_dispatched(
+                        &mut resp,
+                        TerminalBackendKind::Core,
+                        CORE_BUILTIN_ALIAS,
+                        "explicit",
+                        "explicit_core_target",
+                    );
+                    resp
                 }
                 TERMINAL_EXEC_METHOD => {
                     core_terminal::handle_exec(&core_config, &store, object, deadline)
@@ -2877,8 +2886,10 @@ fn terminal_write_call_inner(
             err.into_json(method)
         }
         Err(err)
-            if matches!(method, TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD)
-                && err.code == "ambiguous_endpoint"
+            if matches!(
+                method,
+                TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_PUT_METHOD
+            ) && err.code == "ambiguous_endpoint"
                 && object.get("backend_instance").is_none_or(Value::is_null)
                 && (object
                     .get("target")
@@ -2891,6 +2902,8 @@ fn terminal_write_call_inner(
         {
             let msg = if method == TERMINAL_SEND_METHOD {
                 "herdr_mcp.terminal.send on Rex is unconditional (no 'if' equivalent) and requires an explicit 'backend_instance' selector"
+            } else if method == TERMINAL_PUT_METHOD {
+                "herdr_mcp.terminal.put on Rex requires an explicit 'backend_instance' selector"
             } else {
                 "herdr_mcp.terminal.keys on Rex requires an explicit 'backend_instance' selector"
             };
@@ -6006,8 +6019,22 @@ fn observation_backend_kind(get: &Value) -> Value {
     }
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct Toc1NativeFields {
+    #[serde(default)]
+    core_seq: Option<u64>,
+    #[serde(default)]
+    turn: Option<u64>,
+    #[serde(default)]
+    native_status: Option<String>,
+    #[serde(default)]
+    reported: Option<bool>,
+    #[serde(default)]
+    state_change_seq: Option<u64>,
+}
+
 fn terminal_observation_cursor_payload(read: &Value, get: &Value) -> Value {
-    json!({
+    let mut payload = json!({
         "schema_version": 1,
         "backend_kind": observation_backend_kind(get),
         "backend_instance": get.get("backend_instance").cloned().unwrap_or(Value::Null),
@@ -6020,7 +6047,30 @@ fn terminal_observation_cursor_payload(read: &Value, get: &Value) -> Value {
         "state": terminal_observation_state(get),
         "output_revision": read.get("snapshot_id").cloned().unwrap_or(Value::Null),
         "label": get.get("label").cloned().unwrap_or(Value::Null),
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(seq) = get.get("state_change_seq").and_then(Value::as_u64) {
+            obj.insert("state_change_seq".to_owned(), json!(seq));
+        }
+        if let Some(turn) = get.get("turn").and_then(Value::as_u64) {
+            obj.insert("turn".to_owned(), json!(turn));
+        }
+        if let Some(status) = get
+            .get("native_status")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                (get.get("backend_kind").and_then(Value::as_str) == Some("core"))
+                    .then(|| get.get("status").and_then(Value::as_str))
+                    .flatten()
+            })
+        {
+            obj.insert("native_status".to_owned(), json!(status));
+        }
+        if let Some(reported) = get.get("reported").and_then(Value::as_bool) {
+            obj.insert("reported".to_owned(), json!(reported));
+        }
+    }
+    payload
 }
 
 fn terminal_encode_cursor(payload: &Value) -> String {
@@ -6260,6 +6310,23 @@ fn terminal_wait_cancelled_response(method: &str) -> Value {
     )
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum WaitStateMode {
+    None,
+    Exited,
+    NotWorking,
+}
+
+fn core_wait_child_is_completed(child: &Value) -> bool {
+    child.get("ended").and_then(Value::as_bool) == Some(true)
+        && child.get("reason").and_then(Value::as_str) == Some("status")
+        && matches!(
+            child.get("status").and_then(Value::as_str),
+            Some("done" | "idle")
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_wait(
     terminals: &TerminalsConfig,
     core_config: &CoreEndpointConfig,
@@ -6280,6 +6347,7 @@ fn handle_wait(
             "expected_generation",
             "text",
             "state",
+            "children",
             "timeout_ms",
             "source",
             "lines",
@@ -6307,22 +6375,36 @@ fn handle_wait(
             );
         }
     };
-    let wait_for_exit = match object.get("state") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(state)) if state == "exited" => true,
+    let state_mode = match object.get("state") {
+        None | Some(Value::Null) => WaitStateMode::None,
+        Some(Value::String(state)) if state == "exited" => WaitStateMode::Exited,
+        Some(Value::String(state)) if matches!(state.as_str(), "not_working" | "completed") => {
+            WaitStateMode::NotWorking
+        }
         _ => {
             return terminal_observation_error(
                 method,
                 "invalid_params",
-                "wait state currently supports only 'exited'",
+                "wait state supports 'exited', 'not_working', or 'completed'",
             );
         }
     };
-    if text.is_none() && !wait_for_exit {
+    let children = match object.get("children") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mode)) if matches!(mode.as_str(), "any" | "all") => Some(mode.clone()),
+        _ => {
+            return terminal_observation_error(
+                method,
+                "invalid_params",
+                "wait children supports 'any' or 'all'",
+            );
+        }
+    };
+    if children.is_some() && text.is_some() {
         return terminal_observation_error(
             method,
             "invalid_params",
-            "wait requires a text condition or state:'exited'",
+            "wait cannot combine 'children' with 'text'",
         );
     }
     let timeout_ms = match object.get("timeout_ms") {
@@ -6359,8 +6441,28 @@ fn handle_wait(
         Ok(route) => route,
         Err(err) => return err.into_json(method),
     };
-    if !provider_supports(route_backend_kind(&route), "wait") {
+    let kind = route_backend_kind(&route);
+    if !provider_supports(kind, "wait") {
         return unsupported_observation_provider(method, "wait", &route);
+    }
+    if kind != TerminalBackendKind::Core
+        && (children.is_some() || state_mode == WaitStateMode::NotWorking)
+    {
+        return router_error_json(
+            method,
+            "capability_unavailable",
+            format!(
+                "provider '{}' does not support native OSC 7501 status/children wait",
+                provider_kind_str(kind)
+            ),
+        );
+    }
+    if kind != TerminalBackendKind::Core && text.is_none() && state_mode != WaitStateMode::Exited {
+        return terminal_observation_error(
+            method,
+            "invalid_params",
+            "wait requires a text condition or state:'exited'",
+        );
     }
 
     if terminal_wait_cancelled(request_cancellation) {
@@ -6381,6 +6483,298 @@ fn handle_wait(
     let started = Instant::now();
     let wait_deadline = started
         + Duration::from_millis(timeout_ms).min(deadline.saturating_duration_since(Instant::now()));
+
+    if let (SingleRoute::Core, CoreEndpointConfig::Configured(socket_path)) = (&route, core_config)
+    {
+        let mut pre_checked_read: Option<(Value, Value)> = None;
+        if text.is_some() {
+            let (read, get) = match capture_observation(
+                method,
+                terminals,
+                core_config,
+                tui_config,
+                access,
+                object,
+                &route,
+                source,
+                lines,
+                max_bytes,
+                deadline,
+            ) {
+                Ok(observed) => observed,
+                Err(err) => return err,
+            };
+            let state = terminal_observation_state(&get);
+            let truncated = read
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || read
+                    .get("observation_gap")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || read.get("complete").and_then(Value::as_bool) == Some(false);
+            let visible_match = text.as_deref().is_some_and(|needle| {
+                read.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains(needle)
+            });
+            let text_matched = visible_match && !truncated;
+            if text_matched || state == "exited" || Instant::now() >= wait_deadline {
+                let outcome = if text_matched {
+                    "matched"
+                } else if state == "exited" {
+                    "exited"
+                } else {
+                    "checkpoint"
+                };
+                let mut response = read;
+                response["method"] = json!(method);
+                response["evidence_source"] = json!("snapshot_poll");
+                response["wait"] = json!({
+                    "outcome": outcome,
+                    "evidence_source": "snapshot_poll",
+                    "text_matched": text_matched,
+                    "state_matched": false,
+                    "completed": false,
+                    "state": state,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "timeout_ms": timeout_ms,
+                    "polls": 1,
+                    "observation_gap": truncated,
+                    "gap_reason": if truncated { json!("snapshot_truncated_or_incomplete") } else { Value::Null },
+                });
+                response["state"] = json!(state);
+                response["label"] = get.get("label").cloned().unwrap_or(Value::Null);
+                return response;
+            }
+            pre_checked_read = Some((read, get));
+        }
+        let _ = pre_checked_read;
+
+        match core_terminal::native_wait(
+            socket_path,
+            object,
+            text.as_deref(),
+            children.as_deref(),
+            wait_deadline,
+            deadline,
+            request_cancellation,
+            |addr| access.allows_object(CORE_BUILTIN_ALIAS, addr),
+        ) {
+            Ok(core_terminal::CoreNativeWaitOutcome::Cancelled) => {
+                return terminal_wait_cancelled_response(method);
+            }
+            Ok(core_terminal::CoreNativeWaitOutcome::Result(res)) => {
+                // If caller explicitly asked for `state: "exited"` and Core returned a
+                // live status transition instead of exit, fall through to bounded
+                // snapshot polling for the remaining budget instead of hot-looping.
+                if !(state_mode == WaitStateMode::Exited
+                    && res.reason == "status"
+                    && res.record.state != "finished")
+                {
+                    let reported = res.status.is_some();
+                    let mut text_matched = false;
+                    let mut state_matched = false;
+                    let mut completed = false;
+                    let mut observation_gap = false;
+                    let mut gap_reason: Option<&'static str> = None;
+                    let mut read_payload: Option<Value> = None;
+
+                    let outcome = match res.reason.as_str() {
+                        "output" if res.ended => {
+                            let selector = Value::Object(terminal_selector_object(object));
+                            let mut read_params = selector;
+                            if let Some(obj) = read_params.as_object_mut() {
+                                obj.insert("source".to_owned(), json!(source.as_str()));
+                                obj.insert("lines".to_owned(), json!(lines));
+                                obj.insert("max_bytes".to_owned(), json!(max_bytes));
+                            }
+                            let read = handle_read(
+                                terminals,
+                                core_config,
+                                tui_config,
+                                access,
+                                &read_params,
+                                deadline,
+                            );
+                            if read.get("ok") != Some(&json!(true)) {
+                                let mut err = read;
+                                err["method"] = json!(method);
+                                return err;
+                            }
+                            let truncated = read
+                                .get("truncated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                || read
+                                    .get("observation_gap")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                || read.get("complete").and_then(Value::as_bool) == Some(false);
+                            let visible_match = text.as_deref().is_some_and(|needle| {
+                                read.get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .contains(needle)
+                            });
+                            text_matched = visible_match && !truncated;
+                            if truncated {
+                                observation_gap = true;
+                                gap_reason = Some("snapshot_truncated_or_incomplete");
+                            }
+                            read_payload = Some(read);
+                            if text_matched {
+                                "matched"
+                            } else {
+                                "checkpoint"
+                            }
+                        }
+                        "exit" if res.ended => {
+                            if state_mode == WaitStateMode::Exited {
+                                state_matched = true;
+                                "state_reached"
+                            } else {
+                                "exited"
+                            }
+                        }
+                        "status" if res.ended => match res.status.as_deref() {
+                            Some("done" | "idle") => {
+                                completed = true;
+                                state_matched = state_mode == WaitStateMode::NotWorking;
+                                "completed"
+                            }
+                            Some("blocked") => "blocked",
+                            Some("error") => "error",
+                            Some(_) => "status_changed",
+                            None => {
+                                // Defense-in-depth: never fabricate `completed` when
+                                // status is null / OSC 7501 was not reported.
+                                observation_gap = true;
+                                gap_reason = Some("osc7501_status_unreported");
+                                "checkpoint"
+                            }
+                        },
+                        "children" => {
+                            completed = res.ended
+                                && !res.children.is_empty()
+                                && res.children.iter().all(core_wait_child_is_completed);
+                            if res.ended {
+                                "children_ready"
+                            } else {
+                                "checkpoint"
+                            }
+                        }
+                        "not_started" => "not_started",
+                        "message" => "message",
+                        _ => "checkpoint",
+                    };
+
+                    let state = if res.reason == "exit" || res.record.state == "finished" {
+                        "exited"
+                    } else if res.record.state == "live" {
+                        "running"
+                    } else {
+                        "unknown"
+                    };
+
+                    let mut response = read_payload.unwrap_or_else(|| {
+                        let target = format!("core:{}", res.record.address);
+                        let terminal_ref = res.record.terminal_ref(&res.info);
+                        let object_generation =
+                            res.record.object_generation(&res.info.endpoint_identity);
+                        json!({
+                            "ok": true,
+                            "runtime": "core",
+                            "backend_kind": "core",
+                            "backend_instance": CORE_BUILTIN_ALIAS,
+                            "fallback_allowed": false,
+                            "endpoint_identity": res.info.endpoint_identity,
+                            "endpoint_generation": res.info.endpoint_generation,
+                            "endpoint_generation_changed": res.endpoint_generation_changed,
+                            "previous_endpoint_generation": res.previous_endpoint_generation,
+                            "pane_id": res.record.address,
+                            "address": res.record.address,
+                            "target": target,
+                            "terminal_ref": terminal_ref,
+                            "object_generation": object_generation,
+                            "identity": {
+                                "backend_kind": "core",
+                                "backend_instance": CORE_BUILTIN_ALIAS,
+                                "endpoint_identity": res.info.endpoint_identity,
+                                "endpoint_generation": res.info.endpoint_generation,
+                                "object_id": res.record.address,
+                                "object_generation": object_generation,
+                            },
+                            "capabilities": core_endpoint_capabilities_json(
+                                access.writes_allowed(),
+                                Some(&res.hello_methods),
+                            ),
+                        })
+                    });
+                    if let Err(err) = project_managed_label(method, &mut response) {
+                        return err;
+                    }
+                    response["method"] = json!(method);
+                    response["evidence_source"] = json!("core_native_wait");
+                    response["state"] = json!(state);
+                    response["turn"] = json!(res.turn);
+                    response["native_status"] =
+                        res.status.as_deref().map_or(Value::Null, |s| json!(s));
+                    response["reported"] = json!(reported);
+                    response["exit_code"] = res.exit_code.map_or(Value::Null, |c| json!(c));
+                    response["signal"] = res.signal.map_or(Value::Null, |s| json!(s));
+                    response["from"] = res.from.as_deref().map_or(Value::Null, |f| json!(f));
+                    response["children"] = Value::Array(res.children.clone());
+                    response["wait"] = json!({
+                        "outcome": outcome,
+                        "evidence_source": "core_native_wait",
+                        "ended": res.ended,
+                        "reason": res.reason,
+                        "text_matched": text_matched,
+                        "state_matched": state_matched,
+                        "completed": completed,
+                        "state": state,
+                        "status": res.status,
+                        "turn": res.turn,
+                        "reported": reported,
+                        "exit_code": res.exit_code,
+                        "signal": res.signal,
+                        "from": res.from,
+                        "children": res.children,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "timeout_ms": timeout_ms,
+                        "polls": 1,
+                        "observation_gap": observation_gap,
+                        "gap_reason": gap_reason,
+                    });
+                    return response;
+                }
+            }
+            Ok(core_terminal::CoreNativeWaitOutcome::Unsupported) => {
+                if children.is_some() {
+                    return router_error_json(
+                        method,
+                        "capability_unavailable",
+                        "herdr-core endpoint does not advertise native 'terminal.wait' required for children wait",
+                    );
+                }
+            }
+            Err(err) => {
+                if err.code == "remote_object_not_allowed" {
+                    let object_hint = selector_object_id_part(object).unwrap_or_default();
+                    return remote_object_not_allowed_json(
+                        method,
+                        CORE_BUILTIN_ALIAS,
+                        &object_hint,
+                    );
+                }
+                return err.into_json(method);
+            }
+        }
+    }
+
     let mut polls = 0u64;
     loop {
         if terminal_wait_cancelled(request_cancellation) {
@@ -6420,13 +6814,21 @@ fn handle_wait(
                 .contains(needle)
         });
         let text_matched = visible_match && !truncated;
-        let state_matched = wait_for_exit && state == "exited";
-        let outcome = if text_matched || state_matched {
-            Some(if text_matched {
-                "matched"
-            } else {
-                "state_reached"
-            })
+        let core_reported = get.get("reported").and_then(Value::as_bool) == Some(true);
+        let core_native_status = get.get("status").and_then(Value::as_str);
+        let core_osc_completed =
+            core_reported && matches!(core_native_status, Some("done" | "idle"));
+        let state_matched = match state_mode {
+            WaitStateMode::Exited => state == "exited",
+            WaitStateMode::NotWorking => core_osc_completed,
+            WaitStateMode::None => false,
+        };
+        let outcome = if text_matched {
+            Some("matched")
+        } else if state_mode == WaitStateMode::Exited && state == "exited" {
+            Some("state_reached")
+        } else if state_mode == WaitStateMode::NotWorking && core_osc_completed {
+            Some("completed")
         } else if state == "exited" {
             Some("exited")
         } else if Instant::now() >= wait_deadline {
@@ -6435,12 +6837,24 @@ fn handle_wait(
             None
         };
         if let Some(outcome) = outcome {
+            let tui_seq = matches!(route, SingleRoute::Tui)
+                .then(|| get.get("state_change_seq").and_then(Value::as_u64))
+                .flatten();
+            let evidence_source = if tui_seq.is_some() {
+                "tui_state_change_seq"
+            } else {
+                "snapshot_poll"
+            };
+            let completed = outcome == "completed" && core_osc_completed;
             let mut response = read;
             response["method"] = json!(method);
-            response["wait"] = json!({
+            response["evidence_source"] = json!(evidence_source);
+            let mut wait_obj = json!({
                 "outcome": outcome,
+                "evidence_source": evidence_source,
                 "text_matched": text_matched,
                 "state_matched": state_matched,
+                "completed": completed,
                 "state": state,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "timeout_ms": timeout_ms,
@@ -6448,6 +6862,27 @@ fn handle_wait(
                 "observation_gap": truncated,
                 "gap_reason": if truncated { json!("snapshot_truncated_or_incomplete") } else { Value::Null },
             });
+            if matches!(route, SingleRoute::Core) {
+                let turn = get.get("turn").cloned().unwrap_or(Value::Null);
+                let native_status = core_native_status.map_or(Value::Null, |s| json!(s));
+                response["turn"] = turn.clone();
+                response["native_status"] = native_status.clone();
+                response["reported"] = json!(core_reported);
+                wait_obj["turn"] = turn;
+                wait_obj["status"] = native_status;
+                wait_obj["reported"] = json!(core_reported);
+            }
+            if let Some(seq) = tui_seq {
+                let completion_seq = get.get("completion_seq").cloned().unwrap_or(Value::Null);
+                let agent_status = get.get("agent_status").cloned().unwrap_or(Value::Null);
+                response["state_change_seq"] = json!(seq);
+                response["completion_seq"] = completion_seq.clone();
+                response["agent_status"] = agent_status.clone();
+                wait_obj["state_change_seq"] = json!(seq);
+                wait_obj["completion_seq"] = completion_seq;
+                wait_obj["agent_status"] = agent_status;
+            }
+            response["wait"] = wait_obj;
             response["state"] = json!(state);
             response["label"] = get.get("label").cloned().unwrap_or(Value::Null);
             return response;
@@ -6535,19 +6970,115 @@ fn handle_events(
             .get("expected_generation")
             .is_some_and(Value::is_null);
 
-    let observed = capture_observation(
-        method,
-        terminals,
-        core_config,
-        tui_config,
-        access,
-        object,
-        &route,
-        tmux_terminal::ReadSource::History,
-        READ_MAX_LINES,
-        READ_MAX_BYTES,
-        deadline,
-    );
+    let prior_native: Toc1NativeFields = prior
+        .as_ref()
+        .and_then(|p| serde_json::from_value(p.clone()).ok())
+        .unwrap_or_default();
+
+    let mut native_core_events: Option<core_terminal::CoreNativeEventsResult> = None;
+    let mut native_core_err: Option<Value> = None;
+    if let (SingleRoute::Core, CoreEndpointConfig::Configured(socket_path)) = (&route, core_config)
+    {
+        match core_terminal::subscribe_events_snapshot(
+            socket_path,
+            object,
+            limit,
+            deadline,
+            |addr| access.allows_object(CORE_BUILTIN_ALIAS, addr),
+        ) {
+            Ok(core_terminal::CoreNativeEventsOutcome::Subscribed(native)) => {
+                native_core_events = Some(*native);
+            }
+            Ok(core_terminal::CoreNativeEventsOutcome::Unsupported) => {}
+            Err(err) => {
+                if err.code == "remote_object_not_allowed" {
+                    let object_hint = selector_object_id_part(object).unwrap_or_default();
+                    return remote_object_not_allowed_json(
+                        method,
+                        CORE_BUILTIN_ALIAS,
+                        &object_hint,
+                    );
+                }
+                native_core_err = Some(err.into_json(method));
+            }
+        }
+    }
+
+    let (observed, evidence_source) = if let Some(native) = native_core_events.as_ref() {
+        let write_enabled = access.writes_allowed();
+        let mut get = native.record.to_list_json(&native.info);
+        if let Some(obj) = get.as_object_mut() {
+            obj.insert("ok".to_owned(), json!(true));
+            obj.insert("fallback_allowed".to_owned(), json!(false));
+            obj.insert(
+                "object_generation".to_owned(),
+                json!(
+                    native
+                        .record
+                        .object_generation(&native.info.endpoint_identity)
+                ),
+            );
+            obj.insert(
+                "endpoint_generation_changed".to_owned(),
+                json!(native.endpoint_generation_changed),
+            );
+            obj.insert(
+                "previous_endpoint_generation".to_owned(),
+                json!(native.previous_endpoint_generation),
+            );
+            obj.insert(
+                "capabilities".to_owned(),
+                core_endpoint_capabilities_json(write_enabled, Some(&native.hello_methods)),
+            );
+        }
+        if let Err(err) = project_managed_label(method, &mut get) {
+            return err;
+        }
+        let mut read_params = Value::Object(terminal_selector_object(object));
+        if let Some(obj) = read_params.as_object_mut() {
+            obj.insert(
+                "source".to_owned(),
+                json!(tmux_terminal::ReadSource::History.as_str()),
+            );
+            obj.insert("lines".to_owned(), json!(READ_MAX_LINES));
+            obj.insert("max_bytes".to_owned(), json!(READ_MAX_BYTES));
+        }
+        let read = handle_read(
+            terminals,
+            core_config,
+            tui_config,
+            access,
+            &read_params,
+            deadline,
+        );
+        if read.get("ok") != Some(&json!(true)) {
+            let mut err = read;
+            err["method"] = json!(method);
+            (Err(err), "core_events_subscribe")
+        } else {
+            (Ok((read, get)), "core_events_subscribe")
+        }
+    } else if let Some(err) = native_core_err {
+        (Err(err), "core_events_subscribe")
+    } else {
+        (
+            capture_observation(
+                method,
+                terminals,
+                core_config,
+                tui_config,
+                access,
+                object,
+                &route,
+                tmux_terminal::ReadSource::History,
+                READ_MAX_LINES,
+                READ_MAX_BYTES,
+                deadline,
+            ),
+            "snapshot_diff",
+        )
+    };
+
     let (read, get) = match observed {
         Ok(observed) => observed,
         Err(err) => {
@@ -6583,6 +7114,7 @@ fn handle_events(
                 return json!({
                     "ok": true,
                     "method": method,
+                    "evidence_source": evidence_source,
                     "fallback_allowed": false,
                     "events": events,
                     "event_count": event_count,
@@ -6595,6 +7127,7 @@ fn handle_events(
                 return json!({
                     "ok": true,
                     "method": method,
+                    "evidence_source": evidence_source,
                     "fallback_allowed": false,
                     "events": [{"kind":"observation_gap","reason":"endpoint_observation_failed","code":code}],
                     "event_count": 1,
@@ -6606,7 +7139,12 @@ fn handle_events(
             return err;
         }
     };
-    let current = terminal_observation_cursor_payload(&read, &get);
+    let mut current = terminal_observation_cursor_payload(&read, &get);
+    if let Some(native) = native_core_events.as_ref()
+        && let Some(obj) = current.as_object_mut()
+    {
+        obj.insert("core_seq".to_owned(), json!(native.seq));
+    }
     let next_cursor = terminal_encode_cursor(&current);
     let truncated = read
         .get("truncated")
@@ -6617,6 +7155,17 @@ fn handle_events(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         || read.get("complete").and_then(Value::as_bool) == Some(false);
+    let tui_seq = matches!(route, SingleRoute::Tui)
+        .then(|| get.get("state_change_seq").and_then(Value::as_u64))
+        .flatten();
+    let final_evidence_source = if native_core_events.is_some() {
+        "core_events_subscribe"
+    } else if tui_seq.is_some() {
+        "tui_state_change_seq"
+    } else {
+        "snapshot_diff"
+    };
+
     let mut events = Vec::new();
     if let Some(prior) = prior {
         for key in [
@@ -6657,20 +7206,80 @@ fn handle_events(
                 "to": current.get("label").cloned().unwrap_or(Value::Null),
             }));
         }
+        if let Some(seq) = tui_seq
+            && prior_native.state_change_seq.is_some()
+            && prior_native.state_change_seq != Some(seq)
+        {
+            events.push(json!({
+                "kind": "state_change_seq_changed",
+                "from": prior_native.state_change_seq,
+                "to": seq,
+                "agent_status": get.get("agent_status").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        if let Some(native) = native_core_events.as_ref() {
+            if prior_native.turn.is_some() && prior_native.turn != native.record.turn {
+                events.push(json!({
+                    "kind": "turn_changed",
+                    "from": prior_native.turn,
+                    "to": native.record.turn,
+                }));
+            }
+            if (prior_native.reported == Some(true)
+                || prior_native.native_status.is_some()
+                || native.record.status.is_some())
+                && prior_native.native_status != native.record.status
+            {
+                events.push(json!({
+                    "kind": "status_changed",
+                    "from": prior_native.native_status,
+                    "to": native.record.status,
+                    "reported": native.record.reported,
+                }));
+            }
+        }
     } else {
-        events.push(
-            json!({"kind":"baseline","state":current.get("state").cloned().unwrap_or(Value::Null)}),
-        );
+        let mut baseline = json!({
+            "kind": "baseline",
+            "state": current.get("state").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(seq) = tui_seq {
+            baseline["state_change_seq"] = json!(seq);
+        }
+        if let Some(native) = native_core_events.as_ref() {
+            baseline["core_seq"] = json!(native.seq);
+            baseline["turn"] = json!(native.record.turn);
+            baseline["status"] = json!(native.record.status);
+            baseline["reported"] = json!(native.record.reported);
+        }
+        events.push(baseline);
     }
+
+    let mut native_missed = false;
+    if let Some(native) = native_core_events.as_ref() {
+        native_missed = native.missed;
+        let prior_core_seq = prior_native.core_seq.unwrap_or(0);
+        for ev in &native.native_events {
+            let ev_seq = ev.get("seq").and_then(Value::as_u64);
+            if prior_native.core_seq.is_none() || ev_seq.is_none_or(|s| s > prior_core_seq) {
+                events.push(ev.clone());
+            }
+        }
+        if native_missed {
+            events.push(json!({"kind": "observation_gap", "reason": "core_events_missed"}));
+        }
+    }
+
     if truncated {
         events.push(json!({"kind":"observation_gap","reason":"snapshot_truncated_or_incomplete"}));
     }
     let total = events.len();
     let events: Vec<Value> = events.into_iter().take(limit).collect();
     let events_truncated = total > events.len();
-    json!({
+    let mut response = json!({
         "ok": true,
         "method": method,
+        "evidence_source": final_evidence_source,
         "fallback_allowed": false,
         "backend_kind": provider_kind_str(route_backend_kind(&route)),
         "backend_instance": get.get("backend_instance").cloned().unwrap_or(Value::Null),
@@ -6681,9 +7290,22 @@ fn handle_events(
         "event_count": events.len(),
         "events_truncated": events_truncated,
         "next_cursor": next_cursor,
-        "observation_gap": truncated || events_truncated,
+        "observation_gap": truncated || events_truncated || native_missed,
         "truncated": truncated,
-    })
+    });
+    if let Some(native) = native_core_events {
+        response["core_seq"] = json!(native.seq);
+        response["turn"] = json!(native.record.turn);
+        response["native_status"] = json!(native.record.status);
+        response["reported"] = json!(native.record.reported);
+        response["status_detail"] = native.status_detail;
+    }
+    if let Some(seq) = tui_seq {
+        response["state_change_seq"] = json!(seq);
+        response["completion_seq"] = get.get("completion_seq").cloned().unwrap_or(Value::Null);
+        response["agent_status"] = get.get("agent_status").cloned().unwrap_or(Value::Null);
+    }
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -25404,5 +26026,1289 @@ mod tests {
             }
         }
         drop(rex_server);
+    }
+
+    // -----------------------------------------------------------------------
+    // S6a: Native observation evidence passthrough + terminal.put fence
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    mod s6a_fixture {
+        use super::*;
+        use std::collections::VecDeque;
+        use std::io::{BufRead, BufReader, ErrorKind, Write};
+        use std::os::unix::net::UnixListener;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread::{self, JoinHandle};
+
+        #[derive(Debug, Clone)]
+        pub struct S6aCoreState {
+            pub core_id: String,
+            pub methods: Vec<String>,
+            pub terminals: Vec<Value>,
+            pub screen_by_addr: Vec<(String, String)>,
+            pub wait_replies: VecDeque<Value>,
+            pub subscribe_seq: u64,
+            pub queued_notifications: VecDeque<Value>,
+            pub recorded_waits: Vec<Value>,
+            pub recorded_subscribes: Vec<Value>,
+            pub recorded_puts: Vec<Value>,
+            pub next_seq: u64,
+        }
+
+        impl Default for S6aCoreState {
+            fn default() -> Self {
+                Self {
+                    core_id: "s6acore0123456789abcdef012345678".to_owned(),
+                    methods: vec![
+                        "server.status".to_owned(),
+                        "terminal.list".to_owned(),
+                        "terminal.get".to_owned(),
+                        "terminal.read".to_owned(),
+                        "terminal.run".to_owned(),
+                        "terminal.wait".to_owned(),
+                        "events.subscribe".to_owned(),
+                        "terminal.put".to_owned(),
+                    ],
+                    terminals: Vec::new(),
+                    screen_by_addr: Vec::new(),
+                    wait_replies: VecDeque::new(),
+                    subscribe_seq: 1,
+                    queued_notifications: VecDeque::new(),
+                    recorded_waits: Vec::new(),
+                    recorded_subscribes: Vec::new(),
+                    recorded_puts: Vec::new(),
+                    next_seq: 0,
+                }
+            }
+        }
+
+        pub struct S6aCoreServer {
+            pub state: Arc<Mutex<S6aCoreState>>,
+            pub hello_rpcs: Arc<AtomicUsize>,
+            pub wait_rpcs: Arc<AtomicUsize>,
+            pub subscribe_rpcs: Arc<AtomicUsize>,
+            pub put_rpcs: Arc<AtomicUsize>,
+            shutdown: Arc<AtomicBool>,
+            handle: Option<JoinHandle<()>>,
+        }
+
+        impl S6aCoreServer {
+            pub fn start(socket_path: &Path, state: S6aCoreState) -> Self {
+                let listener = UnixListener::bind(socket_path).expect("bind s6a core socket");
+                Self::from_listener(listener, state)
+            }
+
+            pub fn start_replacing(
+                socket_path: &Path,
+                staging_path: &Path,
+                state: S6aCoreState,
+            ) -> Self {
+                let _ = std::fs::remove_file(staging_path);
+                let listener =
+                    UnixListener::bind(staging_path).expect("bind staging s6a core socket");
+                std::fs::rename(staging_path, socket_path)
+                    .expect("rename staging s6a core socket over original path");
+                Self::from_listener(listener, state)
+            }
+
+            fn from_listener(listener: UnixListener, state: S6aCoreState) -> Self {
+                listener
+                    .set_nonblocking(true)
+                    .expect("set s6a core listener nonblocking");
+                let state = Arc::new(Mutex::new(state));
+                let hello_rpcs = Arc::new(AtomicUsize::new(0));
+                let wait_rpcs = Arc::new(AtomicUsize::new(0));
+                let subscribe_rpcs = Arc::new(AtomicUsize::new(0));
+                let put_rpcs = Arc::new(AtomicUsize::new(0));
+                let shutdown = Arc::new(AtomicBool::new(false));
+
+                let state_bg = Arc::clone(&state);
+                let hello_bg = Arc::clone(&hello_rpcs);
+                let wait_bg = Arc::clone(&wait_rpcs);
+                let sub_bg = Arc::clone(&subscribe_rpcs);
+                let put_bg = Arc::clone(&put_rpcs);
+                let shutdown_bg = Arc::clone(&shutdown);
+
+                let handle = thread::spawn(move || {
+                    while !shutdown_bg.load(Ordering::SeqCst) {
+                        let mut stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            Err(_) => break,
+                        };
+                        let _ = stream.set_nonblocking(false);
+                        let Ok(cloned) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+                                break;
+                            };
+                            let id = req.get("id").cloned().unwrap_or(json!(1));
+                            let method = req
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                            let mut extra_lines: Vec<Value> = Vec::new();
+                            let reply = match method {
+                                "hello" => {
+                                    hello_bg.fetch_add(1, Ordering::SeqCst);
+                                    let st = state_bg.lock().unwrap();
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "generation": crate::runtime_adapter::HERDR_CORE_PROTOCOL_GENERATION,
+                                            "version": "0.1.25",
+                                            "framed": false,
+                                            "core": {
+                                                "id": st.core_id,
+                                                "name": "s6a-core",
+                                            },
+                                            "methods": st.methods,
+                                            "features": ["osc7501"],
+                                        }
+                                    })
+                                }
+                                "terminal.list" => {
+                                    let st = state_bg.lock().unwrap();
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "terminals": st.terminals,
+                                            "hidden_finished": 0,
+                                            "machines": [],
+                                        }
+                                    })
+                                }
+                                "terminal.get" => {
+                                    let target = params
+                                        .get("terminal")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let st = state_bg.lock().unwrap();
+                                    if let Some(found) = st.terminals.iter().find(|t| {
+                                        t.get("address").and_then(Value::as_str) == Some(target)
+                                    }) {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": found,
+                                        })
+                                    } else {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": format!("terminal '{target}' not found"),
+                                                "data": { "kind": "not_found" },
+                                            }
+                                        })
+                                    }
+                                }
+                                "terminal.read" => {
+                                    let target = params
+                                        .get("terminal")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let st = state_bg.lock().unwrap();
+                                    if let Some((_, body)) =
+                                        st.screen_by_addr.iter().find(|(addr, _)| addr == target)
+                                    {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "text": body,
+                                                "complete": true,
+                                                "how": "screen",
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": format!("terminal '{target}' not found"),
+                                                "data": { "kind": "not_found" },
+                                            }
+                                        })
+                                    }
+                                }
+                                "terminal.run" => {
+                                    let mut st = state_bg.lock().unwrap();
+                                    st.next_seq += 1;
+                                    let seq = st.next_seq;
+                                    let cwd = params
+                                        .get("cwd")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("/tmp")
+                                        .to_owned();
+                                    let title = params
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("run")
+                                        .to_owned();
+                                    let term = json!({
+                                        "address": format!("t{seq}"),
+                                        "state": "live",
+                                        "cwd": cwd,
+                                        "title": title,
+                                        "created_ms": 1_796_700_000_000u64 + seq,
+                                        "reported": true,
+                                        "keep": false,
+                                        "turn": 1,
+                                        "status": { "state": "idle" },
+                                    });
+                                    st.terminals.push(term.clone());
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": term,
+                                    })
+                                }
+                                "terminal.wait" => {
+                                    wait_bg.fetch_add(1, Ordering::SeqCst);
+                                    let mut st = state_bg.lock().unwrap();
+                                    st.recorded_waits.push(params.clone());
+                                    let target = params
+                                        .get("terminal")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("t7")
+                                        .to_owned();
+                                    let result = st.wait_replies.pop_front().unwrap_or_else(|| {
+                                        json!({
+                                            "terminal": target,
+                                            "ended": false,
+                                            "reason": "timeout",
+                                            "turn": 0,
+                                            "status": null,
+                                            "exit_code": null,
+                                            "signal": null,
+                                            "from": null,
+                                            "children": [],
+                                        })
+                                    });
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": result,
+                                    })
+                                }
+                                "events.subscribe" => {
+                                    sub_bg.fetch_add(1, Ordering::SeqCst);
+                                    let mut st = state_bg.lock().unwrap();
+                                    st.recorded_subscribes.push(params.clone());
+                                    let target = params.get("terminal").and_then(Value::as_str);
+                                    let terminals = if let Some(addr) = target {
+                                        let found: Vec<Value> = st
+                                            .terminals
+                                            .iter()
+                                            .filter(|t| {
+                                                t.get("address").and_then(Value::as_str)
+                                                    == Some(addr)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if found.is_empty() { None } else { Some(found) }
+                                    } else {
+                                        Some(st.terminals.clone())
+                                    };
+                                    match terminals {
+                                        Some(terminals) => {
+                                            while let Some(notif) =
+                                                st.queued_notifications.pop_front()
+                                            {
+                                                extra_lines.push(notif);
+                                            }
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "seq": st.subscribe_seq,
+                                                    "terminals": terminals,
+                                                    "channel": null,
+                                                }
+                                            })
+                                        }
+                                        None => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": format!("terminal '{}' not found", target.unwrap_or("")),
+                                                "data": { "kind": "not_found" },
+                                            }
+                                        }),
+                                    }
+                                }
+                                "terminal.put" => {
+                                    use base64::Engine as _;
+                                    put_bg.fetch_add(1, Ordering::SeqCst);
+                                    let mut st = state_bg.lock().unwrap();
+                                    st.recorded_puts.push(params.clone());
+                                    let target = params
+                                        .get("terminal")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("t1");
+                                    let name = params
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("file");
+                                    let decoded_len = params
+                                        .get("data")
+                                        .and_then(Value::as_str)
+                                        .and_then(|b64| {
+                                            base64::engine::general_purpose::STANDARD
+                                                .decode(b64)
+                                                .ok()
+                                        })
+                                        .map(|b| b.len())
+                                        .unwrap_or(0);
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "path": format!("/tmp/core-inbox/{target}/{name}"),
+                                            "bytes": decoded_len,
+                                        }
+                                    })
+                                }
+                                other => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("method '{other}' not found"),
+                                        "data": { "kind": "method_not_found" },
+                                    }
+                                }),
+                            };
+                            let mut encoded = serde_json::to_vec(&reply).unwrap();
+                            encoded.push(b'\n');
+                            if stream.write_all(&encoded).is_err() {
+                                break;
+                            }
+                            for notif in extra_lines {
+                                let mut nline = serde_json::to_vec(&notif).unwrap();
+                                nline.push(b'\n');
+                                if stream.write_all(&nline).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = stream.flush();
+                        }
+                    }
+                });
+
+                Self {
+                    state,
+                    hello_rpcs,
+                    wait_rpcs,
+                    subscribe_rpcs,
+                    put_rpcs,
+                    shutdown,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for S6aCoreServer {
+            fn drop(&mut self) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        pub fn admitted_for_core(root: &Path) -> AdmittedBackendConfig {
+            let config_path = root.join("config.json");
+            let config = Config {
+                runtime_backend: crate::config::RuntimeBackend::HerdrCore,
+                ..Default::default()
+            };
+            std::fs::write(&config_path, config.render()).unwrap();
+            AdmittedBackendConfig::from_parts(
+                config_path,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides::default(),
+            )
+        }
+
+        pub fn core_t7_terminal(reported: bool, status: Value, turn: u64) -> Value {
+            json!({
+                "address": "t7",
+                "created_ms": 1_796_700_000_000u64,
+                "name": "worker-7",
+                "title": "s6a worker",
+                "state": "live",
+                "cwd": "/tmp/s6a-repo",
+                "pid": 4242,
+                "rows": 40,
+                "cols": 120,
+                "turn": turn,
+                "status": status,
+                "reported": reported,
+                "keep": false,
+                "template": "codex",
+                "parent": "t1",
+            })
+        }
+
+        pub fn tmp_dir(prefix: &str) -> PathBuf {
+            crate::hm::tests::fake_core::temp_socket_dir(prefix)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s6a_core_native_wait_osc7501_turn_status_children_and_fallback() {
+        use s6a_fixture::{S6aCoreServer, S6aCoreState, core_t7_terminal, tmp_dir};
+
+        let _env_guard = crate::test_env::lock();
+        let root = tmp_dir("s6await");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+
+        let mut initial = S6aCoreState::default();
+        initial
+            .terminals
+            .push(core_t7_terminal(true, json!({"state": "working"}), 3));
+        initial
+            .screen_by_addr
+            .push(("t7".to_owned(), "READY_LINE\n".to_owned()));
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "status",
+            "status": "done",
+            "turn": 4,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [],
+        }));
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "children",
+            "status": null,
+            "turn": 4,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [{
+                "terminal": "t8",
+                "ended": true,
+                "reason": "status",
+                "status": "done",
+                "turn": 2,
+                "exit_code": null,
+                "signal": null,
+                "from": null,
+                "children": [],
+            }],
+        }));
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "children",
+            "status": null,
+            "turn": 4,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [{
+                "terminal": "t8",
+                "ended": false,
+                "reason": "running",
+                "status": null,
+                "turn": 1,
+                "exit_code": null,
+                "signal": null,
+                "from": null,
+                "children": [],
+            }],
+        }));
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "status",
+            "status": "blocked",
+            "turn": 4,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [],
+        }));
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "not_started",
+            "status": null,
+            "turn": 4,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [],
+        }));
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": false,
+            "reason": "message",
+            "status": "working",
+            "turn": 4,
+            "exit_code": null,
+            "signal": null,
+            "from": "t9",
+            "children": [],
+        }));
+
+        let server = S6aCoreServer::start(&core_sock, initial);
+        let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
+        let call = |params: Value| {
+            terminal_readonly_call_with_access_and_deadline(
+                &TerminalsConfig::default(),
+                &core_cfg,
+                &TuiEndpointConfig::Disabled,
+                TerminalReadAccess::LoopbackUnrestricted,
+                TERMINAL_WAIT_METHOD,
+                &params,
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            )
+        };
+
+        // Positive 1: OSC 7501 status="done", turn=4
+        let done = call(json!({"target": "core:t7", "state": "completed", "timeout_ms": 1000}));
+        assert_eq!(done["ok"], json!(true), "{done}");
+        assert_eq!(done["evidence_source"], json!("core_native_wait"), "{done}");
+        assert_eq!(
+            done["wait"]["evidence_source"],
+            json!("core_native_wait"),
+            "{done}"
+        );
+        assert_eq!(done["wait"]["outcome"], json!("completed"), "{done}");
+        assert_eq!(done["wait"]["completed"], json!(true), "{done}");
+        assert_eq!(done["wait"]["turn"], json!(4), "{done}");
+        assert_eq!(done["wait"]["status"], json!("done"), "{done}");
+        assert_eq!(done["turn"], json!(4), "{done}");
+        assert_eq!(done["native_status"], json!("done"), "{done}");
+        assert_eq!(done["reported"], json!(true), "{done}");
+        assert_eq!(server.wait_rpcs.load(Ordering::SeqCst), 1);
+
+        // Positive 2: children="any"
+        let kids = call(json!({"target": "core:t7", "children": "any", "timeout_ms": 1000}));
+        assert_eq!(kids["ok"], json!(true), "{kids}");
+        assert_eq!(kids["evidence_source"], json!("core_native_wait"), "{kids}");
+        assert_eq!(kids["wait"]["outcome"], json!("children_ready"), "{kids}");
+        assert_eq!(
+            kids["wait"]["children"][0]["terminal"],
+            json!("t8"),
+            "{kids}"
+        );
+        assert_eq!(kids["wait"]["children"][0]["turn"], json!(2), "{kids}");
+        assert_eq!(
+            kids["wait"]["children"][0]["status"],
+            json!("done"),
+            "{kids}"
+        );
+
+        // Positive 3: children="all" with a child still running/unreported -> never completed=true
+        let kids_incomplete =
+            call(json!({"target": "core:t7", "children": "all", "timeout_ms": 1000}));
+        assert_eq!(kids_incomplete["ok"], json!(true), "{kids_incomplete}");
+        assert_eq!(
+            kids_incomplete["wait"]["completed"],
+            json!(false),
+            "{kids_incomplete}"
+        );
+
+        // Positive 4: blocked, not_started, message
+        let blocked = call(json!({"target": "core:t7", "timeout_ms": 1000}));
+        assert_eq!(blocked["ok"], json!(true), "{blocked}");
+        assert_eq!(blocked["wait"]["outcome"], json!("blocked"), "{blocked}");
+        assert_eq!(blocked["wait"]["completed"], json!(false), "{blocked}");
+
+        let not_started = call(json!({"target": "core:t7", "timeout_ms": 1000}));
+        assert_eq!(not_started["ok"], json!(true), "{not_started}");
+        assert_eq!(
+            not_started["wait"]["outcome"],
+            json!("not_started"),
+            "{not_started}"
+        );
+        assert_eq!(
+            not_started["wait"]["completed"],
+            json!(false),
+            "{not_started}"
+        );
+
+        let message = call(json!({"target": "core:t7", "timeout_ms": 1000}));
+        assert_eq!(message["ok"], json!(true), "{message}");
+        assert_eq!(message["wait"]["outcome"], json!("message"), "{message}");
+        assert_eq!(message["wait"]["completed"], json!(false), "{message}");
+        assert_eq!(message["wait"]["from"], json!("t9"), "{message}");
+
+        // Fallback: Core without "terminal.wait" in hello.methods
+        {
+            let mut st = server.state.lock().unwrap();
+            st.methods.retain(|m| m != "terminal.wait");
+        }
+        let rpcs_before_fallback = server.wait_rpcs.load(Ordering::SeqCst);
+        let fallback_text =
+            call(json!({"target": "core:t7", "text": "READY_LINE", "timeout_ms": 500}));
+        assert_eq!(fallback_text["ok"], json!(true), "{fallback_text}");
+        assert_eq!(
+            fallback_text["evidence_source"],
+            json!("snapshot_poll"),
+            "{fallback_text}"
+        );
+        assert_eq!(
+            fallback_text["wait"]["evidence_source"],
+            json!("snapshot_poll"),
+            "{fallback_text}"
+        );
+        assert_eq!(
+            server.wait_rpcs.load(Ordering::SeqCst),
+            rpcs_before_fallback
+        );
+
+        let fallback_children =
+            call(json!({"target": "core:t7", "children": "any", "timeout_ms": 500}));
+        assert_eq!(fallback_children["ok"], json!(false), "{fallback_children}");
+        assert_eq!(
+            fallback_children["code"],
+            json!("capability_unavailable"),
+            "{fallback_children}"
+        );
+        assert_eq!(
+            server.wait_rpcs.load(Ordering::SeqCst),
+            rpcs_before_fallback
+        );
+
+        // Non-Core refusal for children
+        let tui_cfg = TuiEndpointConfig::Configured(root.join("nonexistent-tui.sock"));
+        let tui_children = terminal_readonly_call_with_access_and_deadline(
+            &TerminalsConfig::default(),
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::LoopbackUnrestricted,
+            TERMINAL_WAIT_METHOD,
+            &json!({"target": "tui:w1:p1", "children": "any"}),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        );
+        assert_eq!(tui_children["ok"], json!(false), "{tui_children}");
+        assert_eq!(
+            tui_children["code"],
+            json!("capability_unavailable"),
+            "{tui_children}"
+        );
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s6a_core_wait_never_fabricates_completed_without_osc7501() {
+        use s6a_fixture::{S6aCoreServer, S6aCoreState, core_t7_terminal, tmp_dir};
+
+        let _env_guard = crate::test_env::lock();
+        let root = tmp_dir("s6anofake");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+
+        let mut initial = S6aCoreState::default();
+        initial
+            .terminals
+            .push(core_t7_terminal(false, Value::Null, 0));
+        initial
+            .screen_by_addr
+            .push(("t7".to_owned(), "plain stdout\n".to_owned()));
+        // 1. Timeout on non-OSC-7501 program
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": false,
+            "reason": "timeout",
+            "status": null,
+            "turn": 0,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [],
+        }));
+        // 2. Dishonest Core reply (ended=true, reason="status", status=null) -> defense-in-depth
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "status",
+            "status": null,
+            "turn": 0,
+            "exit_code": null,
+            "signal": null,
+            "from": null,
+            "children": [],
+        }));
+        // 3. Process exit without OSC 7501
+        initial.wait_replies.push_back(json!({
+            "terminal": "t7",
+            "ended": true,
+            "reason": "exit",
+            "status": null,
+            "turn": 0,
+            "exit_code": 0,
+            "signal": null,
+            "from": null,
+            "children": [],
+        }));
+
+        let server = S6aCoreServer::start(&core_sock, initial);
+        let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
+        let call = |params: Value| {
+            terminal_readonly_call_with_access_and_deadline(
+                &TerminalsConfig::default(),
+                &core_cfg,
+                &TuiEndpointConfig::Disabled,
+                TerminalReadAccess::LoopbackUnrestricted,
+                TERMINAL_WAIT_METHOD,
+                &params,
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            )
+        };
+
+        let r1 = call(json!({"target": "core:t7", "state": "completed", "timeout_ms": 100}));
+        assert_eq!(r1["ok"], json!(true), "{r1}");
+        assert_eq!(r1["evidence_source"], json!("core_native_wait"), "{r1}");
+        assert_eq!(r1["wait"]["outcome"], json!("checkpoint"), "{r1}");
+        assert_eq!(r1["wait"]["completed"], json!(false), "{r1}");
+        assert_eq!(r1["wait"]["reported"], json!(false), "{r1}");
+        assert_eq!(r1["reported"], json!(false), "{r1}");
+        assert_eq!(r1["native_status"], Value::Null, "{r1}");
+        assert_ne!(r1["state"], json!("completed"), "{r1}");
+
+        let r2 = call(json!({"target": "core:t7", "state": "completed", "timeout_ms": 100}));
+        assert_eq!(r2["ok"], json!(true), "{r2}");
+        assert_eq!(r2["wait"]["outcome"], json!("checkpoint"), "{r2}");
+        assert_eq!(r2["wait"]["completed"], json!(false), "{r2}");
+        assert_eq!(r2["wait"]["observation_gap"], json!(true), "{r2}");
+        assert_eq!(
+            r2["wait"]["gap_reason"],
+            json!("osc7501_status_unreported"),
+            "{r2}"
+        );
+        assert_eq!(r2["reported"], json!(false), "{r2}");
+
+        let r3 = call(json!({"target": "core:t7", "timeout_ms": 100}));
+        assert_eq!(r3["ok"], json!(true), "{r3}");
+        assert_eq!(r3["wait"]["outcome"], json!("exited"), "{r3}");
+        assert_eq!(r3["wait"]["completed"], json!(false), "{r3}");
+        assert_eq!(r3["wait"]["exit_code"], json!(0), "{r3}");
+        assert_eq!(r3["state"], json!("exited"), "{r3}");
+
+        // 4. Snapshot fallback when terminal.wait is absent & reported=false
+        {
+            let mut st = server.state.lock().unwrap();
+            st.methods.retain(|m| m != "terminal.wait");
+        }
+        let r4 = call(json!({"target": "core:t7", "state": "completed", "timeout_ms": 80}));
+        assert_eq!(r4["ok"], json!(true), "{r4}");
+        assert_eq!(r4["evidence_source"], json!("snapshot_poll"), "{r4}");
+        assert_eq!(r4["wait"]["outcome"], json!("checkpoint"), "{r4}");
+        assert_eq!(r4["wait"]["completed"], json!(false), "{r4}");
+        assert_eq!(r4["reported"], json!(false), "{r4}");
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s6a_core_native_events_subscribe_and_snapshot_fallback() {
+        use s6a_fixture::{S6aCoreServer, S6aCoreState, core_t7_terminal, tmp_dir};
+
+        let _env_guard = crate::test_env::lock();
+        let root = tmp_dir("s6aev");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+
+        let mut initial = S6aCoreState::default();
+        initial
+            .terminals
+            .push(core_t7_terminal(true, json!({"state": "working"}), 1));
+        initial
+            .screen_by_addr
+            .push(("t7".to_owned(), "line 1\n".to_owned()));
+        initial.subscribe_seq = 10;
+        initial.queued_notifications.push_back(json!({
+            "jsonrpc": "2.0",
+            "method": "heartbeat",
+            "params": {"seq": 10},
+        }));
+        initial.queued_notifications.push_back(json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "seq": 11,
+                "kind": "turn",
+                "terminal": "t7",
+                "turn": 2,
+                "status": "done",
+                "text": "SECRET_BODY_MUST_BE_STRIPPED",
+            },
+        }));
+
+        let server = S6aCoreServer::start(&core_sock, initial);
+        let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
+        let call = |params: Value| {
+            terminal_readonly_call_with_access_and_deadline(
+                &TerminalsConfig::default(),
+                &core_cfg,
+                &TuiEndpointConfig::Disabled,
+                TerminalReadAccess::LoopbackUnrestricted,
+                TERMINAL_EVENTS_METHOD,
+                &params,
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            )
+        };
+
+        let baseline = call(json!({"target": "core:t7"}));
+        assert_eq!(baseline["ok"], json!(true), "{baseline}");
+        assert_eq!(
+            baseline["evidence_source"],
+            json!("core_events_subscribe"),
+            "{baseline}"
+        );
+        assert_eq!(baseline["core_seq"], json!(10), "{baseline}");
+        assert_eq!(baseline["turn"], json!(1), "{baseline}");
+        assert_eq!(baseline["reported"], json!(true), "{baseline}");
+        assert_eq!(
+            baseline["events"][0]["kind"],
+            json!("baseline"),
+            "{baseline}"
+        );
+        assert!(
+            !baseline
+                .to_string()
+                .contains("SECRET_BODY_MUST_BE_STRIPPED"),
+            "events must never leak raw body text: {baseline}"
+        );
+        assert_eq!(server.subscribe_rpcs.load(Ordering::SeqCst), 1);
+
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+        {
+            let mut st = server.state.lock().unwrap();
+            st.subscribe_seq = 12;
+            st.terminals = vec![core_t7_terminal(true, json!({"state": "done"}), 2)];
+        }
+        let followed = call(json!({"target": "core:t7", "cursor": cursor}));
+        assert_eq!(followed["ok"], json!(true), "{followed}");
+        assert_eq!(
+            followed["evidence_source"],
+            json!("core_events_subscribe"),
+            "{followed}"
+        );
+        assert_eq!(followed["core_seq"], json!(12), "{followed}");
+        let kinds: Vec<&str> = followed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"turn_changed"), "{followed}");
+        assert!(kinds.contains(&"status_changed"), "{followed}");
+
+        // Backward-compatible legacy toc1 cursor (without core_seq/turn/native_status/reported)
+        let mut legacy_payload = terminal_decode_cursor(TERMINAL_EVENTS_METHOD, &cursor).unwrap();
+        if let Some(obj) = legacy_payload.as_object_mut() {
+            obj.remove("core_seq");
+            obj.remove("turn");
+            obj.remove("native_status");
+            obj.remove("reported");
+        }
+        let legacy_cursor = terminal_encode_cursor(&legacy_payload);
+        let legacy_followed = call(json!({"target": "core:t7", "cursor": legacy_cursor}));
+        assert_eq!(legacy_followed["ok"], json!(true), "{legacy_followed}");
+
+        // Missed notification surfaces observation_gap(core_events_missed)
+        {
+            let mut st = server.state.lock().unwrap();
+            st.subscribe_seq = 13;
+            st.queued_notifications.push_back(json!({
+                "jsonrpc": "2.0",
+                "method": "missed",
+                "params": {"seq": 13},
+            }));
+        }
+        let missed = call(json!({
+            "target": "core:t7",
+            "cursor": followed["next_cursor"].as_str().unwrap(),
+        }));
+        assert_eq!(missed["ok"], json!(true), "{missed}");
+        assert_eq!(missed["observation_gap"], json!(true), "{missed}");
+        assert!(
+            missed["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == json!("observation_gap")
+                    && e["reason"] == json!("core_events_missed")),
+            "{missed}"
+        );
+
+        // Fallback when events.subscribe is absent from hello.methods
+        {
+            let mut st = server.state.lock().unwrap();
+            st.methods.retain(|m| m != "events.subscribe");
+        }
+        let sub_before = server.subscribe_rpcs.load(Ordering::SeqCst);
+        let fallback = call(json!({"target": "core:t7"}));
+        assert_eq!(fallback["ok"], json!(true), "{fallback}");
+        assert_eq!(
+            fallback["evidence_source"],
+            json!("snapshot_diff"),
+            "{fallback}"
+        );
+        assert_eq!(server.subscribe_rpcs.load(Ordering::SeqCst), sub_before);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s6a_tui_state_change_seq_passthrough_and_legacy_fallback() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s6atui");
+        std::fs::create_dir_all(&root).unwrap();
+        let tui_sock = root.join("tui.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+
+        let mut pane = sample_tui_pane("term_s6a");
+        pane["state_change_seq"] = json!(10);
+        pane["completion_seq"] = json!(9);
+        pane["agent_status"] = json!("working");
+
+        let tui = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![pane],
+                read_text_by_pane: vec![("w1:p1".to_owned(), "TUI_S6A_READY\n".to_owned())],
+            },
+        );
+        let tui_cfg = TuiEndpointConfig::Configured(tui_sock.clone());
+        let call = |method: &str, params: Value| {
+            terminal_readonly_call_with_access_and_deadline(
+                &TerminalsConfig::default(),
+                &CoreEndpointConfig::Disabled,
+                &tui_cfg,
+                TerminalReadAccess::LoopbackUnrestricted,
+                method,
+                &params,
+                Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            )
+        };
+
+        let waited = call(
+            TERMINAL_WAIT_METHOD,
+            json!({"target": "tui:w1:p1", "text": "TUI_S6A_READY", "timeout_ms": 1000}),
+        );
+        assert_eq!(waited["ok"], json!(true), "{waited}");
+        assert_eq!(
+            waited["evidence_source"],
+            json!("tui_state_change_seq"),
+            "{waited}"
+        );
+        assert_eq!(
+            waited["wait"]["evidence_source"],
+            json!("tui_state_change_seq"),
+            "{waited}"
+        );
+        assert_eq!(waited["state_change_seq"], json!(10), "{waited}");
+        assert_eq!(waited["wait"]["state_change_seq"], json!(10), "{waited}");
+        assert_eq!(waited["completion_seq"], json!(9), "{waited}");
+
+        let baseline = call(TERMINAL_EVENTS_METHOD, json!({"target": "tui:w1:p1"}));
+        assert_eq!(baseline["ok"], json!(true), "{baseline}");
+        assert_eq!(
+            baseline["evidence_source"],
+            json!("tui_state_change_seq"),
+            "{baseline}"
+        );
+        assert_eq!(baseline["state_change_seq"], json!(10), "{baseline}");
+        assert_eq!(
+            baseline["events"][0]["state_change_seq"],
+            json!(10),
+            "{baseline}"
+        );
+        let cursor = baseline["next_cursor"].as_str().unwrap().to_owned();
+
+        {
+            let mut st = tui.state.lock().unwrap();
+            st.panes[0]["state_change_seq"] = json!(11);
+            st.panes[0]["agent_status"] = json!("idle");
+        }
+        let followed = call(
+            TERMINAL_EVENTS_METHOD,
+            json!({"target": "tui:w1:p1", "cursor": cursor}),
+        );
+        assert_eq!(followed["ok"], json!(true), "{followed}");
+        assert_eq!(
+            followed["evidence_source"],
+            json!("tui_state_change_seq"),
+            "{followed}"
+        );
+        assert!(
+            followed["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == json!("state_change_seq_changed")
+                    && e["from"] == json!(10)
+                    && e["to"] == json!(11)),
+            "{followed}"
+        );
+
+        // Legacy TUI without state_change_seq falls back to snapshot_poll / snapshot_diff
+        {
+            let mut st = tui.state.lock().unwrap();
+            st.panes = vec![sample_tui_pane("term_s6a")];
+        }
+        let legacy_wait = call(
+            TERMINAL_WAIT_METHOD,
+            json!({"target": "tui:w1:p1", "text": "TUI_S6A_READY", "timeout_ms": 1000}),
+        );
+        assert_eq!(
+            legacy_wait["evidence_source"],
+            json!("snapshot_poll"),
+            "{legacy_wait}"
+        );
+        let legacy_events = call(TERMINAL_EVENTS_METHOD, json!({"target": "tui:w1:p1"}));
+        assert_eq!(
+            legacy_events["evidence_source"],
+            json!("snapshot_diff"),
+            "{legacy_events}"
+        );
+
+        drop(tui);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s6a_core_terminal_put_routed_success_and_stale_generation_zero_rpc() {
+        use s6a_fixture::{
+            S6aCoreServer, S6aCoreState, admitted_for_core, core_t7_terminal, tmp_dir,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let _env_guard = crate::test_env::lock();
+        let root = tmp_dir("s6aput");
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _sock_env = RestoreEnvVar::set("HC_SOCKET", &core_sock);
+
+        let mut initial = S6aCoreState::default();
+        initial
+            .terminals
+            .push(core_t7_terminal(true, json!({"state": "idle"}), 1));
+        let server1 = S6aCoreServer::start(&core_sock, initial);
+        let admitted = admitted_for_core(&root);
+
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "sleep 10"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        let core_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let ep_gen_1 = created["endpoint_generation"].as_str().unwrap().to_owned();
+
+        let src_file = work_dir.join("s6a_put.txt");
+        std::fs::write(&src_file, b"S6A_PUT_OK!").unwrap();
+
+        // Positive: routed terminal.put succeeds with selection echo
+        let delivered = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "source_path": src_file.to_string_lossy(),
+            }),
+        );
+        assert_eq!(delivered["ok"], json!(true), "{delivered}");
+        assert_eq!(
+            delivered["delivery_state"],
+            json!("delivered"),
+            "{delivered}"
+        );
+        assert_eq!(delivered["bytes"], json!(11), "{delivered}");
+        assert_eq!(
+            delivered["selected_backend"],
+            json!({"kind": "core", "instance": "core"}),
+            "{delivered}"
+        );
+        assert_eq!(
+            delivered["selection_mode"],
+            json!("explicit"),
+            "{delivered}"
+        );
+        assert_eq!(server1.put_rpcs.load(Ordering::SeqCst), 1);
+
+        // Negative 1: post-restart stale endpoint_generation (distinct inode via hardlink) -> 0 total RPCs
+        let hold_link = root.join("old.sock.hold");
+        std::fs::hard_link(&core_sock, &hold_link).unwrap();
+        let meta1 = std::fs::symlink_metadata(&core_sock).unwrap();
+        let staging_sock = root.join("core.sock.next");
+        let state_after = server1.state.lock().unwrap().clone();
+        drop(server1);
+        let server2 = S6aCoreServer::start_replacing(&core_sock, &staging_sock, state_after);
+        let meta2 = std::fs::symlink_metadata(&core_sock).unwrap();
+        assert_ne!(meta1.ino(), meta2.ino(), "socket inode must change");
+
+        let stale_ref_resp = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": core_ref,
+                "content_base64": "SEVMTE8=",
+                "name": "stale.txt",
+            }),
+        );
+        assert_eq!(stale_ref_resp["ok"], json!(false), "{stale_ref_resp}");
+        assert_eq!(
+            stale_ref_resp["code"],
+            json!("stale_generation"),
+            "{stale_ref_resp}"
+        );
+        assert_eq!(
+            stale_ref_resp["delivery_state"],
+            json!("not_delivered"),
+            "{stale_ref_resp}"
+        );
+        assert_eq!(server2.put_rpcs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            server2.hello_rpcs.load(Ordering::SeqCst),
+            0,
+            "stale inode must be rejected before socket connect"
+        );
+
+        // Negative 2: same-inode wrong PID expected_generation -> 0 terminal.put RPCs
+        let fresh_list = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "core"}),
+        );
+        let fresh_t1 = fresh_list["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["address"] == json!("t1"))
+            .unwrap();
+        let fresh_ref = fresh_t1["terminal_ref"].as_str().unwrap().to_owned();
+        let wrong_pid_gen = format!(
+            "unix:999999:{}:{}:{}",
+            meta2.dev(),
+            meta2.ino(),
+            fresh_t1["endpoint_identity"].as_str().unwrap()
+        );
+        assert_ne!(wrong_pid_gen, ep_gen_1);
+        let wrong_pid_resp = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": fresh_ref,
+                "expected_generation": wrong_pid_gen,
+                "content_base64": "SEVMTE8=",
+                "name": "wrong_pid.txt",
+            }),
+        );
+        assert_eq!(wrong_pid_resp["ok"], json!(false), "{wrong_pid_resp}");
+        assert_eq!(
+            wrong_pid_resp["code"],
+            json!("stale_generation"),
+            "{wrong_pid_resp}"
+        );
+        assert_eq!(server2.put_rpcs.load(Ordering::SeqCst), 0);
+
+        // Negative 3: unreceipted t7 & HERDR_MCP_READONLY=1 -> 0 terminal.put RPCs
+        let unreceipted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "target": "core:t7",
+                "content_base64": "SEVMTE8=",
+                "name": "unreceipted.txt",
+            }),
+        );
+        assert_eq!(unreceipted["ok"], json!(false), "{unreceipted}");
+        assert_eq!(
+            unreceipted["code"],
+            json!("creation_receipt_missing"),
+            "{unreceipted}"
+        );
+        assert_eq!(server2.put_rpcs.load(Ordering::SeqCst), 0);
+
+        let _ro = RestoreEnvVar::set("HERDR_MCP_READONLY", "1");
+        let readonly_resp = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_PUT_METHOD,
+            &json!({
+                "terminal_ref": fresh_ref,
+                "content_base64": "SEVMTE8=",
+                "name": "ro.txt",
+            }),
+        );
+        assert_eq!(readonly_resp["ok"], json!(false), "{readonly_resp}");
+        assert_eq!(server2.put_rpcs.load(Ordering::SeqCst), 0);
+
+        drop(server2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
