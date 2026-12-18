@@ -805,7 +805,7 @@ function createWakeContentHarness(options = {}) {
   const {
     site = "gemini",
     initialEnabled = true,
-    url = site === "gemini" ? "https://gemini.google.com/app/conv-1" : "https://chat.deepseek.com/a/chat/s/chat-1",
+    url = site === "gemini" ? "https://gemini.google.com/app/0123456789abcdef" : "https://chat.deepseek.com/a/chat/s/chat-1",
     insertMainDeferred = null,
     accountIdentityDeferred = null,
     registerDeferred = null,
@@ -841,6 +841,17 @@ function createWakeContentHarness(options = {}) {
     offsetParent: {},
     style: { opacity: "" },
     get childNodes() { return domChildren; },
+    getAttribute(name) {
+      if (site === "gemini" && name === "contenteditable") return "true";
+      if (site === "gemini" && name === "role") return "textbox";
+      return null;
+    },
+    closest(sel) {
+      if (site === "gemini" && (sel.includes("input-area-v2") || sel.includes("input-area-container"))) {
+        return composerEl;
+      }
+      return null;
+    },
     focus() {},
     dispatchEvent(ev) {
       if (ev.type === "keydown" || ev.type === "keypress") {
@@ -854,14 +865,31 @@ function createWakeContentHarness(options = {}) {
   };
 
   const sendButton = {
+    tagName: "BUTTON",
+    isConnected: true,
     disabled: false,
     offsetParent: {},
     getAttribute(name) {
       if (name === "aria-label") return "Send message";
+      if (name === "class") return "send-button";
       return null;
     },
     click() {
       sendButtonClicks.push(Date.now());
+    },
+  };
+
+  const composerEl = {
+    tagName: "INPUT-AREA-V2",
+    isConnected: true,
+    offsetParent: {},
+    querySelector(sel) {
+      if (sel.includes("ql-editor") || sel.includes("contenteditable")) return inputEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes("Send") || sel.includes("send-button")) return [sendButton];
+      return [];
     },
   };
 
@@ -893,6 +921,7 @@ function createWakeContentHarness(options = {}) {
       },
     },
     TextEncoder,
+    Uint8Array,
     KeyboardEvent: class KeyboardEvent {
       constructor(type, init = {}) {
         this.type = type;
@@ -935,9 +964,24 @@ function createWakeContentHarness(options = {}) {
         return null;
       },
       querySelectorAll(sel) {
+        if (site === "gemini" && sel.includes("conversation-container")) {
+          return [{
+            tagName: "DIV",
+            id: "turn-1",
+            isConnected: true,
+            offsetParent: {},
+            getAttribute: (name) => (name === "id" ? "turn-1" : name === "class" ? "conversation-container" : null),
+          }];
+        }
+        if (site === "gemini" && (sel.includes("ql-editor") || sel.includes("contenteditable"))) return [inputEl];
         if (sel.includes("Send") || sel.includes("send-button")) return [sendButton];
         if (sel.includes("Google Account")) {
-          return [{ getAttribute: () => "Google Account: user@example.com" }];
+          return [{
+            isConnected: true,
+            offsetParent: {},
+            closest: (s) => (s.includes("header") || s.includes("gb") ? { tagName: "HEADER" } : null),
+            getAttribute: (name) => (name === "aria-label" ? "Google Account: user@example.com" : null),
+          }];
         }
         return [];
       },
@@ -949,6 +993,10 @@ function createWakeContentHarness(options = {}) {
         lastError: null,
         sendMessage(msg, cb) {
           sendBgCalls.push(msg);
+          if (msg?.type === "h2w_read_gemini_wiz_data") {
+            cb?.({ ok: true, data: { oPEP7c: "user@example.com", QrtxK: "0" } });
+            return;
+          }
           if (msg?.type === "h2w_extension_owner_status") {
             cb?.({ ok: true, active: true });
             return;
@@ -1046,6 +1094,19 @@ function createWakeContentHarness(options = {}) {
       if (identityCallCount === 1) return accountIdentityDeferred.promise;
       return new Promise(() => {});
     };
+    if (typeof context.__H2W_ADAPTER__.getAccountObservation === "function") {
+      let obsCallCount = 0;
+      context.__H2W_ADAPTER__.getAccountObservation = async () => {
+        obsCallCount += 1;
+        if (obsCallCount === 1) {
+          const val = await accountIdentityDeferred.promise;
+          return val
+            ? { state: "observed", nativeIdentity: val, source: "test_deferred" }
+            : { state: "unobservable", nativeIdentity: null, source: "test_deferred" };
+        }
+        return new Promise(() => {});
+      };
+    }
   }
   const origClear = vm.runInContext("BaseAdapter.prototype.fillInput", context);
   vm.runInContext("BaseAdapter.prototype", context).fillInput = function (text) {
@@ -1117,7 +1178,7 @@ test(
   { timeout: 10000 },
   async () => {
     const observePause = createDeferred();
-    const geminiTab = { id: 101, url: "https://gemini.google.com/app/conv-1" };
+    const geminiTab = { id: 101, url: "https://gemini.google.com/app/0123456789abcdef" };
     const zaiTab = { id: 102, url: "https://chat.z.ai/c/zai-1" };
     const deepseekTab = { id: 103, url: "https://chat.deepseek.com/a/chat/s/ds-1" };
 
@@ -1285,11 +1346,11 @@ test(
     // 1. Background rejects h2w_insert_main and h2w_submit_main when disabled.
     const bg = createBackgroundHarness({
       cfg: { experimentalGeminiEnabled: false },
-      tabs: [{ id: 201, url: "https://gemini.google.com/app/conv-2" }],
+      tabs: [{ id: 201, url: "https://gemini.google.com/app/0123456789abcde2" }],
     });
     const bgInsertResp = await bg.api.dispatchMessage(
       { type: "h2w_insert_main", site: "gemini", text: "hello", selector: "div.ql-editor" },
-      { tab: { id: 201, url: "https://gemini.google.com/app/conv-2" } },
+      { tab: { id: 201, url: "https://gemini.google.com/app/0123456789abcde2" } },
     );
     assert.equal(bgInsertResp.ok, false);
     assert.equal(bgInsertResp.error, "experimental-site-disabled");
@@ -1458,7 +1519,7 @@ test(
   "user gets cached dispatch rejected and cache purged on hot-disable | Given cached Gemini browserSessionTargets and Z.ai binding paused mid-dispatch | When hot-disabled and re-enabled | Then cached targets are cleared and zero actuation or wake messages hit the page",
   { timeout: 10000 },
   async () => {
-    const geminiUrl = "https://gemini.google.com/app/gem-cached";
+    const geminiUrl = "https://gemini.google.com/app/0123456789abcde3";
     const zaiUrl = "https://chat.z.ai/c/zai-cached";
     const tabsGetDeferred = createDeferred();
     const runtimeGateDeferred = createDeferred();
@@ -1477,7 +1538,7 @@ test(
           provider: "gemini",
           tabId: 401,
           convKey: geminiUrl,
-          conversationId: "gem-cached",
+          conversationId: "0123456789abcde3",
           observationGeneration: 1,
           accountRef: "bra_g1",
         }],
@@ -1546,7 +1607,7 @@ test(
     const gptUrl = "https://chatgpt.com/c/gpt-1";
     const claudeUrl = "https://claude.ai/chat/11111111-2222-3333-4444-555555555555";
     const grokUrl = "https://grok.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    const gemUrl = "https://gemini.google.com/app/gem-1";
+    const gemUrl = "https://gemini.google.com/app/0123456789abcde4";
 
     const bg = createBackgroundHarness({
       cfg: { experimentalGeminiEnabled: true, experimentalZAiEnabled: true },
@@ -1566,7 +1627,7 @@ test(
         ["br_gpt", { provider: "chatgpt", tabId: 501, convKey: gptUrl, conversationId: "gpt-1", observationGeneration: 1 }],
         ["br_claude", { provider: "claude", tabId: 502, convKey: claudeUrl, conversationId: "11111111-2222-3333-4444-555555555555", observationGeneration: 1 }],
         ["br_grok", { provider: "grok", tabId: 503, convKey: grokUrl, conversationId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", observationGeneration: 1 }],
-        ["br_gem", { provider: "gemini", tabId: 504, convKey: gemUrl, conversationId: "gem-1", observationGeneration: 1 }],
+        ["br_gem", { provider: "gemini", tabId: 504, convKey: gemUrl, conversationId: "0123456789abcde4", observationGeneration: 1 }],
       ],
       bindings: {
         "gpt": { convKey: gptUrl, tabId: 501, site: "chatgpt", workspace_id: "ws-1" },
@@ -1833,12 +1894,12 @@ test(
     });
     await flushMicrotasks(12);
     await wake3.setExperimentalEnabled(true);
-    await flushMicrotasks(12);
+    await flushMicrotasks(24);
     assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
 
     await wake3.setExperimentalEnabled(false);
     await wake3.setExperimentalEnabled(true);
-    await flushMicrotasks(16);
+    await flushMicrotasks(24);
     assert.equal(wake3.sendBgCalls.filter((m) => m.type === "h2w_register").length, 2);
 
     staleRegDeferred.resolve({ ok: false, error: "experimental-site-disabled" });

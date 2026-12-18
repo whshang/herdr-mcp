@@ -289,9 +289,15 @@ impl LocalMcpTransport {
         }
 
         // Redirects are disabled deliberately: a loopback endpoint must never
-        // forward the bearer credential to another origin.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        // forward the bearer credential to another origin. Loopback endpoints
+        // also bypass ambient HTTP/system proxies so local MCP traffic never
+        // routes through an external proxy or blocks on OS proxy discovery.
+        let mut client_builder =
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if is_loopback_host(host) {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|_| LocalMcpConfigError::ClientBuildFailed)?;
         let default_timeout_ms = config.default_timeout_ms.max(1);
@@ -2334,6 +2340,83 @@ mod tests {
         let transport = transport_for(endpoint);
         assert!(transport.get_health().await.healthy);
         assert_eq!(transport.runtime_info().runtime_version, "0.4.0-test");
+    }
+
+    #[test]
+    fn loopback_health_probe_bypasses_ambient_http_proxy() {
+        struct ProxyEnvReset {
+            http_proxy: Option<std::ffi::OsString>,
+            http_proxy_lower: Option<std::ffi::OsString>,
+            all_proxy: Option<std::ffi::OsString>,
+            all_proxy_lower: Option<std::ffi::OsString>,
+            no_proxy: Option<std::ffi::OsString>,
+            no_proxy_lower: Option<std::ffi::OsString>,
+        }
+        impl Drop for ProxyEnvReset {
+            fn drop(&mut self) {
+                for (key, prev) in [
+                    ("HTTP_PROXY", self.http_proxy.take()),
+                    ("http_proxy", self.http_proxy_lower.take()),
+                    ("ALL_PROXY", self.all_proxy.take()),
+                    ("all_proxy", self.all_proxy_lower.take()),
+                    ("NO_PROXY", self.no_proxy.take()),
+                    ("no_proxy", self.no_proxy_lower.take()),
+                ] {
+                    match prev {
+                        Some(val) => unsafe { std::env::set_var(key, val) },
+                        None => unsafe { std::env::remove_var(key) },
+                    }
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env::lock();
+        let _reset = ProxyEnvReset {
+            http_proxy: std::env::var_os("HTTP_PROXY"),
+            http_proxy_lower: std::env::var_os("http_proxy"),
+            all_proxy: std::env::var_os("ALL_PROXY"),
+            all_proxy_lower: std::env::var_os("all_proxy"),
+            no_proxy: std::env::var_os("NO_PROXY"),
+            no_proxy_lower: std::env::var_os("no_proxy"),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let proxy_task = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = proxy_listener.accept().await {
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            unsafe {
+                std::env::set_var("HTTP_PROXY", format!("http://{proxy_addr}"));
+                std::env::set_var("http_proxy", format!("http://{proxy_addr}"));
+                std::env::remove_var("NO_PROXY");
+                std::env::remove_var("no_proxy");
+            }
+
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": "local-1",
+                "result": {
+                    "_meta": {"io.modelcontextprotocol/serverInfo": {"version": "1.6.0-test"}}
+                }
+            });
+            let (endpoint, _) = spawn_server(200, response.to_string(), 0).await;
+            let transport = transport_for(endpoint);
+            let health = transport.get_health().await;
+            proxy_task.abort();
+            assert!(
+                health.healthy,
+                "loopback MCP transport must bypass HTTP_PROXY, got {:?}",
+                health.details
+            );
+        });
     }
 }
 
