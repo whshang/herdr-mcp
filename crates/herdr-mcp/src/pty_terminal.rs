@@ -299,6 +299,10 @@ mod unix {
                 let _ = terminal.reader.join();
             }
         }
+        #[cfg(test)]
+        {
+            *HOST.lock().unwrap() = None;
+        }
     }
 
     fn metadata(host: &Host, id: &str, state: &Session) -> Value {
