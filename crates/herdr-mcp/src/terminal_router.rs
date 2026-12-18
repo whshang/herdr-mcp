@@ -26091,30 +26091,38 @@ mod tests {
             pub wait_rpcs: Arc<AtomicUsize>,
             pub subscribe_rpcs: Arc<AtomicUsize>,
             pub put_rpcs: Arc<AtomicUsize>,
+            _socket_guards: Vec<crate::test_env::TempUnixSocketGuard>,
             shutdown: Arc<AtomicBool>,
             handle: Option<JoinHandle<()>>,
         }
 
         impl S6aCoreServer {
-            pub fn start(socket_path: &Path, state: S6aCoreState) -> Self {
+            pub fn bind_s6a_core(socket_path: &Path, state: S6aCoreState) -> Self {
+                let guard = crate::test_env::TempUnixSocketGuard::file(socket_path);
                 let listener = UnixListener::bind(socket_path).expect("bind s6a core socket");
-                Self::from_listener(listener, state)
+                Self::from_listener(listener, state, vec![guard])
             }
 
-            pub fn start_replacing(
+            pub fn bind_s6a_core_replacing(
                 socket_path: &Path,
                 staging_path: &Path,
                 state: S6aCoreState,
             ) -> Self {
+                let staging_guard = crate::test_env::TempUnixSocketGuard::file(staging_path);
+                let socket_guard = crate::test_env::TempUnixSocketGuard::file(socket_path);
                 let _ = std::fs::remove_file(staging_path);
                 let listener =
                     UnixListener::bind(staging_path).expect("bind staging s6a core socket");
                 std::fs::rename(staging_path, socket_path)
                     .expect("rename staging s6a core socket over original path");
-                Self::from_listener(listener, state)
+                Self::from_listener(listener, state, vec![staging_guard, socket_guard])
             }
 
-            fn from_listener(listener: UnixListener, state: S6aCoreState) -> Self {
+            fn from_listener(
+                listener: UnixListener,
+                state: S6aCoreState,
+                socket_guards: Vec<crate::test_env::TempUnixSocketGuard>,
+            ) -> Self {
                 listener
                     .set_nonblocking(true)
                     .expect("set s6a core listener nonblocking");
@@ -26428,6 +26436,7 @@ mod tests {
                     wait_rpcs,
                     subscribe_rpcs,
                     put_rpcs,
+                    _socket_guards: socket_guards,
                     shutdown,
                     handle: Some(handle),
                 }
@@ -26589,7 +26598,7 @@ mod tests {
             "children": [],
         }));
 
-        let server = S6aCoreServer::start(&core_sock, initial);
+        let server = S6aCoreServer::bind_s6a_core(&core_sock, initial);
         let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
         let call = |params: Value| {
             terminal_readonly_call_with_access_and_deadline(
@@ -26789,7 +26798,7 @@ mod tests {
             "children": [],
         }));
 
-        let server = S6aCoreServer::start(&core_sock, initial);
+        let server = S6aCoreServer::bind_s6a_core(&core_sock, initial);
         let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
         let call = |params: Value| {
             terminal_readonly_call_with_access_and_deadline(
@@ -26887,7 +26896,7 @@ mod tests {
             },
         }));
 
-        let server = S6aCoreServer::start(&core_sock, initial);
+        let server = S6aCoreServer::bind_s6a_core(&core_sock, initial);
         let core_cfg = CoreEndpointConfig::Configured(core_sock.clone());
         let call = |params: Value| {
             terminal_readonly_call_with_access_and_deadline(
@@ -27153,7 +27162,7 @@ mod tests {
         initial
             .terminals
             .push(core_t7_terminal(true, json!({"state": "idle"}), 1));
-        let server1 = S6aCoreServer::start(&core_sock, initial);
+        let server1 = S6aCoreServer::bind_s6a_core(&core_sock, initial);
         let admitted = admitted_for_core(&root);
 
         let created = terminal_namespace_call(
@@ -27205,9 +27214,11 @@ mod tests {
         std::fs::hard_link(&core_sock, &hold_link).unwrap();
         let meta1 = std::fs::symlink_metadata(&core_sock).unwrap();
         let staging_sock = root.join("core.sock.next");
+        let _staging_guard = crate::test_env::TempUnixSocketGuard::file(&staging_sock);
         let state_after = server1.state.lock().unwrap().clone();
         drop(server1);
-        let server2 = S6aCoreServer::start_replacing(&core_sock, &staging_sock, state_after);
+        let server2 =
+            S6aCoreServer::bind_s6a_core_replacing(&core_sock, &staging_sock, state_after);
         let meta2 = std::fs::symlink_metadata(&core_sock).unwrap();
         assert_ne!(meta1.ino(), meta2.ino(), "socket inode must change");
 
