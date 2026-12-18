@@ -507,6 +507,11 @@ fn run_durable_fs_mutation(
         }
     };
 
+    let machine_method = match op {
+        "fs_edit" => MACHINE_FILE_EDIT_METHOD,
+        _ => MACHINE_FILE_WRITE_METHOD,
+    };
+    machine_router::attach_native_selection_echo(&mut raw, machine_method);
     stamp_defaults(&mut raw, rt);
     if let Some(obj) = raw.as_object_mut() {
         if obj.get("rollback_failed").and_then(Value::as_bool) == Some(true) {
@@ -614,6 +619,21 @@ fn run_file_read(
     if let Some(v) = max_bytes {
         args.insert("max_bytes".to_owned(), json!(v));
     }
+    let rt = backend_label(ctx);
+    if let Err(mut refusal) = machine_router::admit_machine_call(
+        MACHINE_FILE_READ_METHOD,
+        &json!({}),
+        &Value::Object(args.clone()),
+        None,
+    ) {
+        stamp_defaults(&mut refusal, rt);
+        return Err(project_tool_response(
+            "file read",
+            Some(&path),
+            sanitize_context_sockets(refusal, ctx),
+            fmt,
+        ));
+    }
     let (mut raw, backend) = if is_none_backend(ctx) {
         let topology = derive_none_topology("file read", Some(&path), "herdr_fs_read", ctx, fmt)?;
         (
@@ -630,6 +650,7 @@ fn run_file_read(
             backend,
         )
     };
+    machine_router::attach_native_selection_echo(&mut raw, MACHINE_FILE_READ_METHOD);
     stamp_defaults(&mut raw, backend);
     Ok(project_tool_response(
         "file read",
@@ -708,6 +729,7 @@ fn run_file_mutation(
         .filter(|p| !p.trim().is_empty())
         .ok_or_else(|| s.usage_err(None, format!("'hm {cmd}' requires a <path> argument")))?;
 
+    let rt = backend_label(ctx);
     if is_edit {
         let old = old_str.filter(|t| !t.is_empty()).ok_or_else(|| {
             s.usage_err(
@@ -717,6 +739,24 @@ fn run_file_mutation(
         })?;
         let new = new_str
             .ok_or_else(|| s.usage_err(Some(&path), "'hm file edit' requires '--new <text>'"))?;
+        let admit_args = json!({
+            "path": path, "old_string": old, "new_string": new,
+            "confirm_dirty": confirm_dirty,
+        });
+        if let Err(mut refusal) = machine_router::admit_machine_call(
+            MACHINE_FILE_EDIT_METHOD,
+            &json!({}),
+            &admit_args,
+            None,
+        ) {
+            stamp_defaults(&mut refusal, rt);
+            return Err(project_tool_response(
+                cmd,
+                Some(&path),
+                sanitize_context_sockets(refusal, ctx),
+                fmt,
+            ));
+        }
         let tool_args = json!({
             "path": path, "old_string": old, "new_string": new,
             "confirm_dirty": confirm_dirty, "confirm_busy": confirm_busy,
@@ -735,10 +775,24 @@ fn run_file_mutation(
     }
 
     // Check readonly before reading stdin so readonly refusal never blocks on stdin.
-    let rt = backend_label(ctx);
     check_readonly_for_hm(cmd, Some(&path), "herdr_fs_write", rt, fmt)?;
     let content = read_write_stdin(ctx)
         .map_err(|(code, msg)| err_resp(cmd, Some(&path), code, rt, msg, fmt))?;
+    let admit_args = json!({
+        "path": path, "content": content, "overwrite": overwrite,
+        "confirm_dirty": confirm_dirty,
+    });
+    if let Err(mut refusal) =
+        machine_router::admit_machine_call(MACHINE_FILE_WRITE_METHOD, &json!({}), &admit_args, None)
+    {
+        stamp_defaults(&mut refusal, rt);
+        return Err(project_tool_response(
+            cmd,
+            Some(&path),
+            sanitize_context_sockets(refusal, ctx),
+            fmt,
+        ));
+    }
     let tool_args = json!({
         "path": path, "content": content, "overwrite": overwrite,
         "confirm_dirty": confirm_dirty, "confirm_busy": confirm_busy,
@@ -2422,15 +2476,20 @@ fn parse_write_prelude(
         }
     };
 
+    let ns = local_target_namespace(&target);
     let runtime_label = if is_core_local_target(&target) {
         "core"
-    } else if spec.allow_tmux && local_target_namespace(&target) == "tmux" {
+    } else if ns == "pty" {
+        "pty"
+    } else if ctx.admitted_config.is_some() && matches!(ns, "tui" | "tmux" | "rex") {
+        ns
+    } else if spec.allow_tmux && ns == "tmux" {
         "tmux"
     } else {
         return Err(local_write_unsupported_response(
             spec.verb,
             Some(target.raw()),
-            local_target_namespace(&target),
+            ns,
             fmt,
         ));
     };
@@ -2475,7 +2534,29 @@ fn exec_receipt_write(
     let target_raw = prelude.target.raw().to_owned();
     check_readonly_for_hm(verb, Some(&target_raw), method, prelude.runtime_label, fmt)?;
 
-    // Single none-admission site in the shared write path, after argument
+    let mut params = Map::new();
+    prelude.target.insert_into_params(&mut params);
+    if let Some((key, val)) = extra_param {
+        params.insert(key.to_owned(), val);
+    }
+    if let Some(ep) = prelude.endpoint_flag.as_deref() {
+        params.insert("backend_instance".to_owned(), json!(ep));
+    }
+    if let Some(expected) = prelude.expected_gen {
+        params.insert("expected_generation".to_owned(), json!(expected));
+    }
+    let router_params_val = Value::Object(params.clone());
+    if should_route_terminal_write_via_router(&router_params_val, ctx) {
+        let raw = dispatch_terminal_write_via_router(method, &router_params_val, ctx);
+        return Ok(project_tool_response(
+            verb,
+            Some(&target_raw),
+            sanitize_context_sockets(raw, ctx),
+            fmt,
+        ));
+    }
+
+    // Single none-admission site in the shared legacy write path, after argument
     // parsing and the readonly guard (same order as `hm agent dispatch`).
     if ctx
         .backend_selection
@@ -2494,15 +2575,6 @@ fn exec_receipt_write(
         ) {
             return Err(project_tool_response(verb, Some(&target_raw), err, fmt));
         }
-    }
-
-    let mut params = Map::new();
-    prelude.target.insert_into_params(&mut params);
-    if let Some((key, val)) = extra_param {
-        params.insert(key.to_owned(), val);
-    }
-    if let Some(expected) = prelude.expected_gen {
-        params.insert("expected_generation".to_owned(), json!(expected));
     }
 
     let raw = if prelude.runtime_label == "core" {

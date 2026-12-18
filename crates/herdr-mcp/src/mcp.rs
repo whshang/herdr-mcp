@@ -2218,6 +2218,8 @@ pub(crate) fn is_read_only_client_request_method(method: &str) -> bool {
             | skills::TERMINAL_LIST_METHOD
             | skills::TERMINAL_GET_METHOD
             | skills::TERMINAL_READ_METHOD
+            | skills::TERMINAL_VIEW_FORMAT_METHOD
+            | skills::TERMINAL_VIEW_BLOB_READ_METHOD
             | skills::TERMINAL_SEARCH_METHOD
             | skills::TERMINAL_WAIT_METHOD
             | skills::TERMINAL_EVENTS_METHOD
@@ -42008,6 +42010,8 @@ mod durable_client_request_tests {
             "herdr_mcp.terminal.list",
             "herdr_mcp.terminal.get",
             "herdr_mcp.terminal.read",
+            "herdr_mcp.terminal.view.format",
+            "herdr_mcp.terminal.view.blob_read",
             "herdr_mcp.terminal.search",
         ] {
             assert!(
