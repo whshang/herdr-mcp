@@ -89,6 +89,7 @@ mod prompt;
 mod pty_terminal;
 mod qualification;
 use herdr_relay as relay;
+mod machine_router;
 mod release_trust;
 mod request_ledger;
 mod residue;

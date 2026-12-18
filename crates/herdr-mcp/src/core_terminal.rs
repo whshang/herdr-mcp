@@ -668,6 +668,49 @@ fn compute_core_snapshot_id(object_generation: &str, captured_source: &str, text
 }
 
 /// Lists live terminals from the built-in local Core endpoint (metadata only, no body).
+pub(crate) fn list_hc_machines(
+    socket_path: &Path,
+    deadline: Instant,
+) -> Result<Vec<Value>, CoreError> {
+    #[cfg(unix)]
+    {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(CoreError::deadline_exceeded(
+                "overall machine.list deadline exceeded before contacting herdr-core",
+            ));
+        }
+        let mut session = CoreUnixSession::connect(socket_path, None, timeout)?;
+        session.require_method("machine.list")?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CoreError::deadline_exceeded(
+                "overall machine.list deadline exceeded before machine.list RPC",
+            ));
+        }
+        let result = session.rpc_call_raw("machine.list", json!({}), remaining)?;
+        let machines = result
+            .get("machines")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::new(
+                    "protocol_error",
+                    "herdr-core machine.list reply missing machines array",
+                )
+            })?;
+        Ok(machines)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, deadline);
+        Err(CoreError::new(
+            "unsupported_platform",
+            "herdr-core Unix socket machine.list is supported on Unix platforms",
+        ))
+    }
+}
+
 pub(crate) fn list_endpoint(
     socket_path: &Path,
     deadline: Instant,

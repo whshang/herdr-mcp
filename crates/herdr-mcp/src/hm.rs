@@ -9967,6 +9967,8 @@ pub(crate) mod tests {
             pub put_wrong_bytes: Option<u64>,
             /// Reply body for `templates.list`; empty means "no templates".
             pub templates: Vec<Value>,
+            /// Reply body for `machine.list`; empty means "no machines".
+            pub machines: Vec<Value>,
             /// When set, `templates.list` answers with this JSON-RPC error message
             /// instead of a template list (probe failure with a live stream).
             pub templates_error: Option<String>,
@@ -10220,6 +10222,13 @@ pub(crate) mod tests {
                                             }
                                         })
                                     }
+                                    "machine.list" => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "machines": write_bg.lock().unwrap().machines.clone(),
+                                        }
+                                    }),
                                     "terminal.get" => {
                                         let target = params
                                             .get("terminal")
