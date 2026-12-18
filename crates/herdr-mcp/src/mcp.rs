@@ -3019,16 +3019,15 @@ fn admitted_tool_output(
             } else if crate::progressive_skills::is_terminal_namespace_method(method) {
                 match terminal_caller_admission_check(method, &params, context) {
                     Err(refusal) => refusal,
-                    Ok(remote_scope) => {
-                        crate::terminal_router::terminal_namespace_call_for_caller_with_backend_and_cancellation(
-                            context.admitted_config,
-                            Some(route.selection().backend),
-                            method,
-                            &params,
-                            remote_scope.is_some(),
-                            context.request_cancellation,
-                        )
-                    }
+                    Ok(remote_scope) => crate::terminal_router::terminal_namespace_call_for_mcp(
+                        context.admitted_config,
+                        Some(route.selection().backend),
+                        method,
+                        &params,
+                        remote_scope.is_some(),
+                        context.request_cancellation,
+                        arguments.get("client_request_id").is_some(),
+                    ),
                 }
             } else if crate::progressive_skills::is_machine_namespace_method(method) {
                 let cleaned_params =
@@ -35382,14 +35381,15 @@ mod tests {
                 .unwrap()
         };
 
-        // Write/input/mutation verbs in the terminal namespace are refused
+        // Write/input/mutation verbs without a runtime selector are refused
         // explicitly — never forwarded to tmux, rex, TUI or Core backends.
+        // (`herdr_mcp.terminal.run` is declaratively routed in S2 and has its
+        // own admission tests.)
         for verb in [
             "herdr_mcp.terminal.write",
             "herdr_mcp.terminal.send_keys",
             "herdr_mcp.terminal.send_text",
             "herdr_mcp.terminal.input",
-            "herdr_mcp.terminal.run",
             "herdr_mcp.terminal.exec",
             "herdr_mcp.terminal.resize",
             "herdr_mcp.terminal.close",

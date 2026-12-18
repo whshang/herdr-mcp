@@ -962,9 +962,20 @@ fn managed_single_host_app_generation(
         .join("generations")
         .join(&marker.generation_id);
     let generation_exe = generation_dir.join("herdr-mcp");
+    let Ok(canonical_generation_dir) = std::fs::canonicalize(&generation_dir) else {
+        return None;
+    };
+    let Ok(canonical_generation_exe) = std::fs::canonicalize(&generation_exe) else {
+        return None;
+    };
     let generation_present = std::fs::symlink_metadata(&generation_dir)
         .is_ok_and(|metadata| metadata.is_dir())
-        && std::fs::symlink_metadata(&generation_exe).is_ok_and(|metadata| metadata.is_file());
+        && canonical_generation_exe.starts_with(&canonical_generation_dir)
+        && canonical_generation_exe
+            .file_name()
+            .is_some_and(|name| name == "herdr-mcp")
+        && std::fs::symlink_metadata(&canonical_generation_exe)
+            .is_ok_and(|metadata| metadata.is_file());
     if !generation_present {
         return None;
     }
@@ -2639,6 +2650,79 @@ mod tests {
                 &app_exe,
                 &config_dir,
                 Some("rust-a9d3ab064684f89a"),
+            ),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_host_generation_accepts_single_host_app_v1_generation_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-managed-app-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let config_dir = root.join("config");
+        let generation_dir = config_dir
+            .join("runtime")
+            .join("generations")
+            .join("rust-6840e323b62c5bf7");
+        let archived_macos = generation_dir
+            .join("Herdr MCP.app")
+            .join("Contents")
+            .join("MacOS");
+        std::fs::create_dir_all(&archived_macos).unwrap();
+        std::fs::write(archived_macos.join("herdr-mcp"), b"image").unwrap();
+        std::os::unix::fs::symlink(
+            "Herdr MCP.app/Contents/MacOS/herdr-mcp",
+            generation_dir.join("herdr-mcp"),
+        )
+        .unwrap();
+
+        let app_bundle = root.join("Applications").join("Herdr MCP.app");
+        let app_macos = app_bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&app_macos).unwrap();
+        let app_exe = app_macos.join("herdr-mcp");
+        std::fs::write(&app_exe, b"image").unwrap();
+
+        let marker = serde_json::json!({
+            "schema_version": 1,
+            "layout": "single_host_app_v1",
+            "stable_app_path": app_bundle.to_string_lossy(),
+            "generation_id": "rust-6840e323b62c5bf7",
+        });
+        std::fs::write(
+            config_dir.join("runtime").join("app-layout.json"),
+            serde_json::to_vec_pretty(&marker).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            managed_host_generation_for_config(
+                &app_exe,
+                &config_dir,
+                Some("rust-6840e323b62c5bf7"),
+            ),
+            "rust-6840e323b62c5bf7"
+        );
+
+        // Symlink escaping the generation directory must fail closed.
+        let outside_exe = root.join("outside").join("herdr-mcp");
+        std::fs::create_dir_all(outside_exe.parent().unwrap()).unwrap();
+        std::fs::write(&outside_exe, b"image").unwrap();
+        std::fs::remove_file(generation_dir.join("herdr-mcp")).unwrap();
+        std::os::unix::fs::symlink(&outside_exe, generation_dir.join("herdr-mcp")).unwrap();
+        assert_eq!(
+            managed_host_generation_for_config(
+                &app_exe,
+                &config_dir,
+                Some("rust-6840e323b62c5bf7"),
             ),
             DEFAULT_RUNTIME_GENERATION
         );

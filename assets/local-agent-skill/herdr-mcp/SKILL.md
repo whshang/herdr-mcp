@@ -1,6 +1,6 @@
 ---
 name: herdr-mcp
-description: "Use when a local coding agent must choose and actually take a Herdr-MCP path: recover prior project work, search Work Memory, create/continue/hand off/observe supported WebChat or ChatGPT browser sessions, control a user-approved webpage through BrowserPage, dispatch to another agent, or inspect the Herdr runtime and neighboring panes. Covers task selection, capability discovery, evidence rules, and the optional Skill selection (herdr-mcp only, plus herdr, or none)."
+description: "Use when a local coding agent must choose and actually take a Herdr-MCP path: recover prior project work, search Work Memory, create/continue/hand off/observe supported WebChat or ChatGPT browser sessions, control a user-approved webpage through BrowserPage, dispatch to another agent, or inspect the Herdr runtime and neighboring panes. Covers task selection, capability discovery, evidence rules, and Skill installation selection (herdr-mcp or none)."
 ---
 
 # Herdr-MCP local agent
@@ -64,21 +64,18 @@ herdr-mcp webchat inspect REF
 - After any historical resume, re-check current Git, files, and runtime state
   before mutating anything.
 
-## Herdr runtime and the optional companion Skill
+## Herdr runtime
 
 `HC_TERMINAL_ID` (Herdr app / `herdr-core`) and `HERDR_ENV=1` (legacy Herdr TUI)
 identify which native Herdr runtime hosts this session. Explicit-target
 cross-runtime calls are allowed while both runtimes coexist; guessing bare IDs
 across runtimes, or silently falling back after a failure, is not. Details,
-native CLI discovery, loopback `/mcp`, `device list`, `agent dispatch`, and the
+native CLI discovery, yolo-mode launch flags, workspace trust prompt handling,
+CLI send hygiene, loopback `/mcp`, `device list`, `agent dispatch`, and the
 explicit `herdr_mcp.core.*` / `herdr_mcp.terminal.*` methods are in
-`references/herdr-runtime.md`, which is always installed with this Skill.
+`references/herdr-runtime.md`, which is installed with this Skill.
 
-The companion `herdr` Skill (`~/.agents/skills/herdr/SKILL.md`) is optional. It
-may be absent. When it is missing, use `references/herdr-runtime.md` and the
-installed `hc` / `herdr-app` / `herdr` help output for the same discovery. Do not
-depend on the companion file existing, and never create, edit, or delete another
-agent's Skill directory.
+Never create, edit, or delete another agent's Skill directory.
 
 Neither runtime variable disables the standalone `herdr-mcp continuity`,
 `memory`, `webchat`, or `browser-page` surfaces; those stay available under their
@@ -93,13 +90,16 @@ it may own comes from `config.json` (`herdr-mcp config path`), section
 
 | `agent_skill.targets` | Installed |
 | --- | --- |
-| absent, or `["herdr-mcp"]` | `herdr-mcp` only (default) |
-| `["herdr-mcp", "herdr"]` | `herdr-mcp` plus the optional `herdr` companion |
+| absent, or `["herdr-mcp"]` | `herdr-mcp` installed (default) |
 | `[]` | nothing — Skill installation disabled |
 
 ```json
-{ "agent_skill": { "targets": ["herdr-mcp", "herdr"] } }
+{ "agent_skill": { "targets": ["herdr-mcp"] } }
 ```
+
+The standalone `herdr` Skill has been consolidated into `herdr-mcp` and retired.
+Any previously managed `~/.agents/skills/herdr` directory is automatically pruned
+on `sync` while unmanaged or user-modified directories are preserved.
 
 The selection is read-only during `status` and `sync`: the runtime never rewrites
 `config.json`, and a corrupt or unsupported selection fails closed before
@@ -112,8 +112,8 @@ own marker and installed manifest still verify every listed file, with no extra
 file, directory, or symlink. A directory that is unmanaged, edited, or extended is
 kept verbatim and reported (`preserved_unmanaged`, `preserved_modified`,
 `skipped_unmanaged`, `skipped_modified`). An unmanaged or modified primary
-`herdr-mcp` makes `sync` fail closed; an unmanaged or modified optional `herdr`
-is skipped without failing the rest of the sync. Foreign links and real
+`herdr-mcp` makes `sync` fail closed; any retired `herdr` directory that is
+unmanaged or modified is preserved without failing the rest of the sync. Foreign links and real
 directories at agent link paths are kept as they are; the runtime only creates a
 link where nothing exists yet. Other agents' Skills and user files are never
 touched.

@@ -1487,11 +1487,11 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core'), a registered local Rex endpoint (config.terminals.rex alias via com.superlogical.terminal.shell verified against block_creator.list), or a registered local tmux endpoint (config.terminals.tmux alias via 'tmux -N -S <socket>' without starting a server) with explicit bounded argv and canonical cwd, persisting a durable creation receipt. Labels never authorize ownership. wait=true and keep=true are refused; other backends and missing backend_instance fail closed with write_refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
+            "description": "Start a runtime-owned terminal on the built-in local Herdr Core backend ('core'), Herdr TUI ('tui'), a registered local Rex endpoint (config.terminals.rex alias via com.superlogical.terminal.shell verified against block_creator.list), a registered local tmux endpoint (config.terminals.tmux alias via 'tmux -N -S <socket>' without starting a server), or built-in PTY ('pty') with explicit bounded argv and canonical cwd, persisting a durable creation receipt. When backend_instance is omitted, declarative routing selects a unique eligible external backend (auto_unique), uses config.terminals.default_run_backend when multiple external backends are eligible (policy_default), or falls back to local PTY when no external backend is eligible (fallback); ambiguous or unavailable cases fail closed with candidates[]. Labels never authorize ownership. wait=true and keep=true are refused. Loopback-only, respects HERDR_MCP_READONLY, fallback_allowed=false.",
             "params": {
                 "properties": {
                     "machine": {"type": ["string", "null"]},
-                    "backend_instance": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Required explicit endpoint selector: 'core', a registered config.terminals.rex alias, or a registered config.terminals.tmux alias; omitted or unsupported backends fail closed with write_refused."},
+                    "backend_instance": {"type": ["string", "null"], "minLength": 1, "maxLength": 64, "description": "Optional explicit endpoint selector: 'core', 'tui', 'pty', a registered config.terminals.rex alias, or a registered config.terminals.tmux alias. When omitted, declarative selection chooses a unique eligible external backend, applies config.terminals.default_run_backend, or falls back to 'pty' on local loopback when no external backend is eligible."},
                     "argv": {
                         "type": "array",
                         "minItems": 1,
@@ -1511,7 +1511,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                     "wait": {"type": ["boolean", "null"], "enum": [false, null]},
                     "keep": {"type": ["boolean", "null"], "enum": [false, null]}
                 },
-                "required": ["backend_instance", "cwd"],
+                "required": ["cwd"],
                 "empty": false
             }
         }),

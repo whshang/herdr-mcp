@@ -11678,6 +11678,7 @@ for cmd in cmds:
             tmux_write_opt_in: BTreeSet::new(),
             rex: rex_map,
             remote_read_allowlist: BTreeMap::new(),
+            default_run_backend: None,
         };
         let ctx = HmLocalCoreContext::for_unified(
             terminals_cfg,
@@ -12122,6 +12123,7 @@ for cmd in cmds:
                 tmux_write_opt_in: BTreeSet::new(),
                 rex: rex_map,
                 remote_read_allowlist: BTreeMap::new(),
+                default_run_backend: None,
             },
             CoreEndpointConfig::Configured(core_sock.clone()),
             TuiEndpointConfig::Configured(tui_sock.clone()),
