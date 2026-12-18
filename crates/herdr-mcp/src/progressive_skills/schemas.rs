@@ -263,12 +263,15 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Run a non-interactive command on the native workstation/enrolled-device policy plane (reusing herdr_exec root allowlist, lease, and TCC gates). Cross-plane terminal_ref and S4 hc_machine remote execution are refused.",
+            "description": "Run a non-interactive command on the native workstation/enrolled-device policy plane (using command/steps/project_root/workspace/timeout_ms with herdr_exec root allowlist, lease, and TCC gates) or on an unenrolled local herdr-core hc_machine (using hc_machine with command or argv, optional cwd/project_root, and timeout_ms; steps/workspace/lease_* are rejected). device and hc_machine are mutually exclusive; cross-plane terminal_ref is refused.",
             "params": {
                 "properties": {
                     "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "hc_machine": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
                     "command": {"type": ["string", "null"], "minLength": 1},
+                    "argv": {"type": ["array", "null"], "minItems": 1, "maxItems": 64, "items": {"type": "string"}},
                     "steps": {"type": ["array", "null"], "items": {"type": "object"}},
+                    "cwd": {"type": ["string", "null"], "minLength": 1},
                     "project_root": {"type": ["string", "null"], "minLength": 1},
                     "workspace": {"type": ["string", "null"], "minLength": 1},
                     "timeout_ms": {"type": ["integer", "null"]}
@@ -282,11 +285,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "read_only",
-            "description": "Read a bounded file on the native workstation/enrolled-device policy plane (reusing herdr_fs_read root allowlist, secret-path, and TCC gates).",
+            "description": "Read a bounded file on the native workstation/enrolled-device policy plane (reusing herdr_fs_read root allowlist, secret-path, and TCC gates) or on an unenrolled local herdr-core hc_machine (with optional cwd). device and hc_machine are mutually exclusive.",
             "params": {
                 "properties": {
                     "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "hc_machine": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
                     "path": {"type": "string", "minLength": 1},
+                    "cwd": {"type": ["string", "null"], "minLength": 1},
                     "start_line": {"type": ["integer", "null"]},
                     "end_line": {"type": ["integer", "null"]},
                     "max_bytes": {"type": ["integer", "null"]}
@@ -300,11 +305,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Write a file on the native workstation/enrolled-device policy plane (reusing herdr_fs_write root allowlist, lease, overwrite/dirty-check, and TCC gates).",
+            "description": "Write a file on the native workstation/enrolled-device policy plane (reusing herdr_fs_write root allowlist, lease, overwrite/dirty-check, and TCC gates) or on an unenrolled local herdr-core hc_machine (with optional cwd; overwrite=false and confirm_dirty are rejected on hc_machine). device and hc_machine are mutually exclusive.",
             "params": {
                 "properties": {
                     "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "hc_machine": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
                     "path": {"type": "string", "minLength": 1},
+                    "cwd": {"type": ["string", "null"], "minLength": 1},
                     "content": {"type": "string"},
                     "overwrite": {"type": ["boolean", "null"]},
                     "confirm_dirty": {"type": ["boolean", "null"]}
@@ -318,11 +325,13 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             "source": "herdr_mcp_local",
             "schema_version": 1,
             "access": "write",
-            "description": "Edit a file on the native workstation/enrolled-device policy plane (reusing herdr_fs_edit root allowlist, lease, dirty-check, and TCC gates).",
+            "description": "Edit a file on the native workstation/enrolled-device policy plane (reusing herdr_fs_edit root allowlist, lease, dirty-check, and TCC gates) or on an unenrolled local herdr-core hc_machine (with optional cwd; confirm_dirty is rejected on hc_machine). device and hc_machine are mutually exclusive.",
             "params": {
                 "properties": {
                     "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "hc_machine": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
                     "path": {"type": "string", "minLength": 1},
+                    "cwd": {"type": ["string", "null"], "minLength": 1},
                     "old_string": {"type": "string", "minLength": 1},
                     "new_string": {"type": "string"},
                     "confirm_dirty": {"type": ["boolean", "null"]}
@@ -1903,5 +1912,63 @@ mod tests {
         let desc = report["description"].as_str().unwrap();
         assert!(desc.contains("activity_start_timeout"), "{report}");
         assert!(desc.contains("worker_done_turn_required"), "{report}");
+    }
+
+    #[test]
+    fn s6b_mcp_readonly_view_methods_and_machine_schemas_sync() {
+        assert!(
+            crate::mcp::is_read_only_client_request_method(TERMINAL_VIEW_FORMAT_METHOD),
+            "terminal.view.format must be classified as read-only"
+        );
+        assert!(
+            crate::mcp::is_read_only_client_request_method(TERMINAL_VIEW_BLOB_READ_METHOD),
+            "terminal.view.blob_read must be classified as read-only"
+        );
+        assert!(crate::mcp::is_read_only_client_request_method(
+            MACHINE_LIST_METHOD
+        ));
+        assert!(crate::mcp::is_read_only_client_request_method(
+            MACHINE_FILE_READ_METHOD
+        ));
+        assert!(!crate::mcp::is_read_only_client_request_method(
+            MACHINE_EXEC_METHOD
+        ));
+        assert!(!crate::mcp::is_read_only_client_request_method(
+            MACHINE_FILE_WRITE_METHOD
+        ));
+        assert!(!crate::mcp::is_read_only_client_request_method(
+            MACHINE_FILE_EDIT_METHOD
+        ));
+
+        let exec_schema = method_schema(MACHINE_EXEC_METHOD);
+        let exec_props = &exec_schema["params"]["properties"];
+        for field in ["hc_machine", "argv", "cwd"] {
+            assert!(
+                exec_props.get(field).is_some(),
+                "machine.exec schema missing {field}: {exec_schema}"
+            );
+        }
+        assert!(exec_props.get("machine").is_none(), "{exec_schema}");
+        let exec_desc = exec_schema["description"].as_str().unwrap_or_default();
+        assert!(
+            !exec_desc.contains("S4 hc_machine remote execution are refused"),
+            "stale S4 refusal wording in machine.exec schema: {exec_desc}"
+        );
+
+        for method in [
+            MACHINE_FILE_READ_METHOD,
+            MACHINE_FILE_WRITE_METHOD,
+            MACHINE_FILE_EDIT_METHOD,
+        ] {
+            let schema = method_schema(method);
+            let props = &schema["params"]["properties"];
+            for field in ["hc_machine", "cwd"] {
+                assert!(
+                    props.get(field).is_some(),
+                    "{method} schema missing {field}: {schema}"
+                );
+            }
+            assert!(props.get("machine").is_none(), "{schema}");
+        }
     }
 }

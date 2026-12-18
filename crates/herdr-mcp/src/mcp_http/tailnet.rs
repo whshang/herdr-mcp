@@ -16,11 +16,10 @@
 
 use super::{
     AppState, MAX_REQUEST_BYTES, McpActivityRecord, REQUEST_ID_HEADER, RequestCancellationOnDrop,
-    admitted_backend_gate, admitted_backend_is_core, admitted_backend_is_none,
-    attach_runtime_generation_header, caller_mutation_lease_headers, constant_time_eq, epoch_ms,
-    expected_runtime_identity_fence, is_stateless_client, json_response,
-    json_response_with_session, mcp_blocking_overloaded_response, run_business_blocking,
-    session_id, sse_response, wants_sse,
+    admitted_backend_gate, attach_runtime_generation_header, caller_mutation_lease_headers,
+    constant_time_eq, epoch_ms, expected_runtime_identity_fence, is_stateless_client,
+    json_response, json_response_with_session, mcp_blocking_overloaded_response,
+    run_business_blocking, session_id, sse_response, wants_sse,
 };
 use crate::config::{TailnetConfig, normalize_device_id};
 use crate::mcp::{self, RuntimeContext};
@@ -968,24 +967,6 @@ async fn delete_tailnet_mcp(
             Value::Null,
         );
     };
-    if admitted_backend_is_core(&state.app) {
-        return tailnet_error_response(
-            StatusCode::CONFLICT,
-            -32002,
-            "tailnet_core_backend_unsupported",
-            "tailnet direct listener supports TUI backend only",
-            Value::Null,
-        );
-    }
-    if admitted_backend_is_none(&state.app) {
-        return tailnet_error_response(
-            StatusCode::CONFLICT,
-            -32002,
-            "tailnet_none_backend_unsupported",
-            "tailnet direct listener supports TUI backend only",
-            Value::Null,
-        );
-    }
     let token = match extract_and_validate_tailnet_bearer(
         &headers,
         &state.expected_host,
@@ -1131,25 +1112,6 @@ async fn post_tailnet_mcp(
             Value::Null,
         );
     };
-
-    if admitted_backend_is_core(&state.app) {
-        return tailnet_error_response(
-            StatusCode::CONFLICT,
-            -32002,
-            "tailnet_core_backend_unsupported",
-            "tailnet direct listener supports TUI backend only",
-            Value::Null,
-        );
-    }
-    if admitted_backend_is_none(&state.app) {
-        return tailnet_error_response(
-            StatusCode::CONFLICT,
-            -32002,
-            "tailnet_none_backend_unsupported",
-            "tailnet direct listener supports TUI backend only",
-            Value::Null,
-        );
-    }
 
     // [3] Header hygiene: Host, Origin absent, single Bearer (never HERDR_MCP_TOKEN).
     // Note: x-herdr-edge-* and x-herdr-transport are NEVER read or trusted here.
@@ -2012,7 +1974,14 @@ pub(super) mod tests {
     impl LiveTailnetHarness {
         async fn start(root: &Path, socket: Option<&Path>, snapshot: Value) -> Self {
             let clock = Arc::new(FakeTailnetClock::new(BASE_NOW_MS, 10_000));
-            Self::start_with_timer(root, socket, snapshot, clock, Arc::new(TokioConnTimer)).await
+            let app_state = build_app_state(root, socket, snapshot);
+            Self::start_with_state_and_timer(root, app_state, clock, Arc::new(TokioConnTimer)).await
+        }
+
+        #[cfg_attr(not(unix), allow(dead_code))]
+        async fn start_with_app_state(root: &Path, app_state: AppState) -> Self {
+            let clock = Arc::new(FakeTailnetClock::new(BASE_NOW_MS, 10_000));
+            Self::start_with_state_and_timer(root, app_state, clock, Arc::new(TokioConnTimer)).await
         }
 
         #[cfg_attr(not(unix), allow(dead_code))]
@@ -2023,15 +1992,15 @@ pub(super) mod tests {
         ) -> (Self, Arc<VirtualConnTimer>) {
             let clock = Arc::new(FakeTailnetClock::new(BASE_NOW_MS, 10_000));
             let timer = VirtualConnTimer::new(clock.clone());
+            let app_state = build_app_state(root, socket, snapshot);
             let harness =
-                Self::start_with_timer(root, socket, snapshot, clock, timer.clone()).await;
+                Self::start_with_state_and_timer(root, app_state, clock, timer.clone()).await;
             (harness, timer)
         }
 
-        async fn start_with_timer(
+        async fn start_with_state_and_timer(
             root: &Path,
-            socket: Option<&Path>,
-            snapshot: Value,
+            app_state: AppState,
             clock: Arc<FakeTailnetClock>,
             conn_timer: Arc<dyn TailnetConnTimer>,
         ) -> Self {
@@ -2059,7 +2028,6 @@ pub(super) mod tests {
             )
             .unwrap();
 
-            let app_state = build_app_state(root, socket, snapshot);
             let tailnet_state = TailnetAppState::new(
                 app_state.clone(),
                 admission.clone(),
@@ -3797,6 +3765,333 @@ pub(super) mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s6b_tailnet_core_and_none_pass_validation_and_fake_localapi_startup() {
+        use crate::runtime_adapter::{
+            AdmittedBackendConfig, EnvOverrides, RuntimeBackend, RuntimeBackendSelection,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let _env_guard = crate::test_env::lock();
+
+        // 1. TailnetConfig::validate_for_runtime allows HerdrCore and None while preserving
+        //    CGNAT/port/zero-port invariants.
+        let valid_tailnet = TailnetConfig {
+            enabled: true,
+            port: 8773,
+            bind_address: Some("100.64.1.10".to_owned()),
+        };
+        assert!(
+            valid_tailnet
+                .validate_for_runtime(8772, RuntimeBackend::HerdrCore)
+                .is_ok(),
+            "herdr-core must pass TailnetConfig::validate_for_runtime"
+        );
+        assert!(
+            valid_tailnet
+                .validate_for_runtime(8772, RuntimeBackend::None)
+                .is_ok(),
+            "none must pass TailnetConfig::validate_for_runtime"
+        );
+        let wildcard_tailnet = TailnetConfig {
+            enabled: true,
+            port: 8773,
+            bind_address: Some("0.0.0.0".to_owned()),
+        };
+        for backend in [RuntimeBackend::HerdrCore, RuntimeBackend::None] {
+            let err = wildcard_tailnet
+                .validate_for_runtime(8772, backend)
+                .unwrap_err();
+            assert!(err.contains("invalid_tailnet_config"), "{err}");
+            let conflict = valid_tailnet
+                .validate_for_runtime(8773, backend)
+                .unwrap_err();
+            assert!(conflict.contains("invalid_tailnet_config"), "{conflict}");
+        }
+
+        // 2. tailnet_refused_terminal_write_method admits view.format / view.blob_read as read-only
+        //    while refusing terminal.send / core.terminals.send.
+        for method in [
+            crate::progressive_skills::TERMINAL_VIEW_FORMAT_METHOD,
+            crate::progressive_skills::TERMINAL_VIEW_BLOB_READ_METHOD,
+        ] {
+            assert!(
+                tailnet_refused_terminal_write_method(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "v1",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": { "method": method, "params": {} }
+                    }
+                }))
+                .is_none(),
+                "{method} must not be refused as a write by tailnet gate"
+            );
+        }
+
+        let herdr_call = |method: &'static str, params: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": format!("s6b-{method}"),
+                "method": "tools/call",
+                "params": {
+                    "name": "herdr_call",
+                    "arguments": {"method": method, "params": params}
+                }
+            })
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Case A: RuntimeBackend::HerdrCore over LiveTailnetHarness + FakeLocalApi.
+            let core_root = unique_test_dir("s6b-tailnet-core");
+            let work_dir = core_root.join("work");
+            std::fs::create_dir_all(&work_dir).unwrap();
+            let core_sock = PathBuf::from(format!(
+                "/tmp/herdr-s6b-tc-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _core_sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+            let listener = UnixListener::bind(&core_sock).unwrap();
+            let accepted = Arc::new(AtomicU64::new(0));
+            let accepted_srv = Arc::clone(&accepted);
+            let core_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+            let core_methods_srv = Arc::clone(&core_methods);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                        line.clear();
+                        let method = req["method"].as_str().unwrap_or_default().to_owned();
+                        if method != "hello" {
+                            core_methods_srv.lock().unwrap().push(method.clone());
+                        }
+                        let result = match method.as_str() {
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "0.1.23-test",
+                                "core": {"id": "core-s6b", "name": "s6b-core"},
+                                "framed": false,
+                                "methods": ["hello", "server.status", "terminal.send"],
+                                "features": ["framed"]
+                            }),
+                            "server.status" => {
+                                json!({"live": 1, "finished": 0, "pid": 4242, "uptime_ms": 10})
+                            }
+                            _ => json!({}),
+                        };
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                        )
+                        .unwrap();
+                        stream.flush().unwrap();
+                    }
+                }
+            });
+
+            let core_cfg_file = core_root.join("config.json");
+            std::fs::write(
+                &core_cfg_file,
+                json!({
+                    "runtime": {
+                        "backend": "herdr-core",
+                        "herdr_core_socket": core_sock.to_string_lossy()
+                    },
+                    "tailnet": { "enabled": true, "port": 8773 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut core_state = build_app_state(&core_root, None, json!({}));
+            core_state.runtime_backend = RuntimeBackendSelection {
+                backend: RuntimeBackend::HerdrCore,
+                source: "s6b_test",
+                herdr_core_socket: Some(core_sock.clone()),
+            };
+            core_state.admitted_config = AdmittedBackendConfig::from_parts(
+                core_cfg_file,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides {
+                    runtime_backend: Some("herdr-core".to_owned()),
+                    hc_socket: Some(core_sock.clone()),
+                    ..EnvOverrides::default()
+                },
+            );
+
+            let core_harness = LiveTailnetHarness::start_with_app_state(&core_root, core_state).await;
+            core_harness.ingest_initial_snapshot(1);
+            let core_token = core_harness.mint_token(1);
+
+            let (status, status_rpc) = core_harness
+                .post_mcp(&core_token, herdr_call("herdr_mcp.core.status", json!({})))
+                .await;
+            assert_eq!(status, StatusCode::OK, "core status over tailnet: {status_rpc}");
+            let status_body = parse_tool_text(&status_rpc);
+            assert_eq!(status_body["ok"], true, "{status_body}");
+            assert_eq!(status_body["runtime"], "herdr-core", "{status_body}");
+
+            let (_, send_rpc) = core_harness
+                .post_mcp(
+                    &core_token,
+                    herdr_call(
+                        "herdr_mcp.terminal.send",
+                        json!({"target": "core:t1", "text": "blocked"}),
+                    ),
+                )
+                .await;
+            assert_eq!(parse_tool_text(&send_rpc)["code"], "local_loopback_required");
+
+            let (_, pty_rpc) = core_harness
+                .post_mcp(
+                    &core_token,
+                    herdr_call(
+                        "herdr_mcp.terminal.run",
+                        json!({"backend_instance": "pty", "argv": ["/bin/echo", "no"], "cwd": work_dir}),
+                    ),
+                )
+                .await;
+            assert_eq!(parse_tool_text(&pty_rpc)["code"], "local_loopback_required");
+            assert_eq!(
+                core_methods.lock().unwrap().as_slice(),
+                ["server.status".to_owned()]
+            );
+
+            let del_resp = core_harness
+                .http
+                .delete(format!("{}/mcp", core_harness.base_url))
+                .header("host", &core_harness.expected_host)
+                .header("authorization", format!("Bearer {core_token}"))
+                .header("user-agent", "openai-mcp/1.0")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(del_resp.status(), StatusCode::ACCEPTED);
+
+            // Case B: RuntimeBackend::None over LiveTailnetHarness + FakeLocalApi.
+            let none_root = unique_test_dir("s6b-tailnet-none");
+            let none_work = none_root.join("work");
+            std::fs::create_dir_all(&none_work).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(&none_work)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let none_work_canon = std::fs::canonicalize(&none_work).unwrap();
+            let allowed_txt = none_work_canon.join("ok.txt");
+            std::fs::write(&allowed_txt, "tailnet-none-ok\n").unwrap();
+
+            let none_cfg_file = none_root.join("none-config.json");
+            std::fs::write(
+                &none_cfg_file,
+                json!({
+                    "runtime": { "backend": "none" },
+                    "workspace_roots": [none_work_canon.to_string_lossy()],
+                    "tailnet": { "enabled": true, "port": 8773 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut none_state = build_app_state(&none_root, None, json!({}));
+            none_state.runtime_backend = RuntimeBackendSelection {
+                backend: RuntimeBackend::None,
+                source: "s6b_test",
+                herdr_core_socket: None,
+            };
+            none_state.admitted_config = AdmittedBackendConfig::from_parts(
+                none_cfg_file,
+                crate::instance::InstanceId::default_instance(),
+                EnvOverrides {
+                    runtime_backend: Some("none".to_owned()),
+                    ..EnvOverrides::default()
+                },
+            );
+
+            let none_harness = LiveTailnetHarness::start_with_app_state(&none_root, none_state).await;
+            none_harness.ingest_initial_snapshot(1);
+            let none_token = none_harness.mint_token(1);
+
+            let (fs_status, fs_rpc) = none_harness
+                .post_mcp(
+                    &none_token,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "s6b-none-fs",
+                        "method": "tools/call",
+                        "params": {
+                            "name": "herdr_fs_read",
+                            "arguments": { "path": allowed_txt.to_string_lossy() }
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(fs_status, StatusCode::OK, "none fs_read over tailnet: {fs_rpc}");
+            let fs_body = parse_tool_text(&fs_rpc);
+            assert_eq!(fs_body["ok"], true, "{fs_body}");
+            assert!(fs_body.to_string().contains("tailnet-none-ok"), "{fs_body}");
+
+            let (_, none_pty_rpc) = none_harness
+                .post_mcp(
+                    &none_token,
+                    herdr_call(
+                        "herdr_mcp.terminal.run",
+                        json!({"backend_instance": "pty", "argv": ["/bin/echo", "no"], "cwd": none_work_canon}),
+                    ),
+                )
+                .await;
+            assert_eq!(
+                parse_tool_text(&none_pty_rpc)["code"],
+                "local_loopback_required"
+            );
+
+            let (_, none_send_rpc) = none_harness
+                .post_mcp(
+                    &none_token,
+                    herdr_call(
+                        "herdr_mcp.terminal.send",
+                        json!({"target": "core:t1", "text": "blocked"}),
+                    ),
+                )
+                .await;
+            assert_eq!(
+                parse_tool_text(&none_send_rpc)["code"],
+                "local_loopback_required"
+            );
+
+            let del_none = none_harness
+                .http
+                .delete(format!("{}/mcp", none_harness.base_url))
+                .header("host", &none_harness.expected_host)
+                .header("authorization", format!("Bearer {none_token}"))
+                .header("user-agent", "openai-mcp/1.0")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(del_none.status(), StatusCode::ACCEPTED);
+
+            let _ = std::fs::remove_dir_all(&core_root);
+            let _ = std::fs::remove_dir_all(&none_root);
         });
     }
 }

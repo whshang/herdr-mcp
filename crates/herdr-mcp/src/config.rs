@@ -198,12 +198,12 @@ impl TailnetConfig {
     }
 
     /// Enforce tailnet configuration invariants. Violations are hard startup
-    /// rejections (`invalid_tailnet_config` / `tailnet_core_backend_unsupported`),
-    /// distinct from transient `tailscaled` unavailability (DG-3).
+    /// rejections (`invalid_tailnet_config`), distinct from transient
+    /// `tailscaled` unavailability (DG-3).
     pub fn validate_for_runtime(
         &self,
         runtime_port: u16,
-        runtime_backend: RuntimeBackend,
+        _runtime_backend: RuntimeBackend,
     ) -> Result<(), String> {
         if self.port == 0 {
             return Err(
@@ -222,18 +222,6 @@ impl TailnetConfig {
                 "invalid_tailnet_config: tailnet.port ({}) must differ from runtime.port ({runtime_port})",
                 self.port
             ));
-        }
-        if self.enabled && runtime_backend == RuntimeBackend::HerdrCore {
-            return Err(
-                "tailnet_core_backend_unsupported: tailnet direct listener supports the TUI backend only"
-                    .to_owned(),
-            );
-        }
-        if self.enabled && runtime_backend == RuntimeBackend::None {
-            return Err(
-                "tailnet_none_backend_unsupported: tailnet direct listener supports the TUI backend only"
-                    .to_owned(),
-            );
         }
         Ok(())
     }
@@ -2184,10 +2172,6 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
                 r#"{"tailnet":{"enabled":true,"port":0}}"#,
                 "invalid_tailnet_config",
             ),
-            (
-                r#"{"runtime":{"backend":"herdr-core"},"tailnet":{"enabled":true,"port":8773}}"#,
-                "tailnet_core_backend_unsupported",
-            ),
         ] {
             let err = parse_json(invalid, &InstanceId::default_instance())
                 .expect_err(&format!("expected failure for {invalid}"));
@@ -2199,13 +2183,25 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
     }
 
     #[test]
-    fn tailnet_enabled_is_rejected_under_none_backend() {
-        let invalid = r#"{"runtime":{"backend":"none"},"tailnet":{"enabled":true,"port":8773}}"#;
-        let err = parse_json(invalid, &InstanceId::default_instance()).unwrap_err();
-        assert!(
-            err.contains("tailnet_none_backend_unsupported"),
-            "expected tailnet_none_backend_unsupported, got: {err}"
-        );
+    fn tailnet_enabled_is_allowed_under_none_and_core_backends() {
+        for (raw, expected_backend) in [
+            (
+                r#"{"runtime":{"backend":"none"},"tailnet":{"enabled":true,"port":8773}}"#,
+                RuntimeBackend::None,
+            ),
+            (
+                r#"{"runtime":{"backend":"herdr-core"},"tailnet":{"enabled":true,"port":8773}}"#,
+                RuntimeBackend::HerdrCore,
+            ),
+        ] {
+            let parsed = parse_json(raw, &InstanceId::default_instance()).unwrap();
+            assert_eq!(parsed.runtime_backend, expected_backend);
+            assert!(parsed.tailnet.enabled);
+        }
+
+        let invalid_none = r#"{"runtime":{"backend":"none"},"tailnet":{"enabled":true,"bind_address":"0.0.0.0","port":8773}}"#;
+        let err = parse_json(invalid_none, &InstanceId::default_instance()).unwrap_err();
+        assert!(err.contains("invalid_tailnet_config"), "{err}");
 
         let disabled = r#"{"runtime":{"backend":"none"},"tailnet":{"enabled":false,"port":8773}}"#;
         let parsed = parse_json(disabled, &InstanceId::default_instance()).unwrap();
