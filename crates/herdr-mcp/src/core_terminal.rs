@@ -701,12 +701,13 @@ pub(crate) fn call_hc_remote_machine_rpc(
     socket_path: &Path,
     hc_machine: &str,
     rpc_method: &str,
-    mut rpc_params: Value,
+    rpc_params: Value,
     preflight_timeout: Duration,
     rpc_timeout: Duration,
 ) -> Result<HcRemoteRpcOutcome, Box<HcRemoteRpcError>> {
     #[cfg(unix)]
     {
+        let mut rpc_params = rpc_params;
         let mut session =
             CoreUnixSession::connect(socket_path, None, preflight_timeout).map_err(|mut err| {
                 err.delivery_state = "not_delivered";
