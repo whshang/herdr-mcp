@@ -14,6 +14,7 @@ const GEMINI_ADAPTER_POLICY = Object.freeze({
   boundedSubmitPrimitive: "click",
   exactTurnReference: true,
   exactComposerMatch: true,
+  requireHydratedConversationForRegistration: true,
 });
 
 // Live UAT (2026-12-14): Gemini chats use 16 lowercase hex IDs under /app/<id>
@@ -546,6 +547,17 @@ class GeminiAdapter extends BaseAdapter {
   isSubmitBaselineReady() {
     const identity = this.getConversationIdentity();
     if (!identity) return true;
+    return this.allConversationContainers().some((container) => (
+      this.elementVisible(container) && Boolean(this.getContainerId(container))
+    ));
+  }
+
+  // Require at least one visible hydrated conversation container with a turn ID
+  // before registering a Gemini conversation route so unauthorized/deleted chat
+  // error pages cannot register a bogus session during their pre-redirect window.
+  isConversationReadyForRegistration() {
+    const identity = this.getConversationIdentity();
+    if (!identity) return false;
     return this.allConversationContainers().some((container) => (
       this.elementVisible(container) && Boolean(this.getContainerId(container))
     ));
