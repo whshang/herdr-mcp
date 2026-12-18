@@ -61,24 +61,23 @@ const HERDR_SPEC: SkillSpec = SkillSpec {
 
 const MANAGED_SPECS: [SkillSpec; 2] = [HERDR_MCP_SPEC, HERDR_SPEC];
 
-/// The selection this runtime is allowed to own. `herdr-mcp` is the default and
-/// the only bundle a fresh configuration installs; `herdr` is an explicit opt-in
-/// companion, and an empty selection disables Skill installation entirely.
+/// The selection this runtime is allowed to own. `herdr-mcp` is the single
+/// consolidated bundle; `herdr` is retired and automatically pruned when
+/// previously managed, and an empty selection disables Skill installation
+/// entirely.
 fn selected_specs(config: &AgentSkillConfig) -> Vec<SkillSpec> {
-    MANAGED_SPECS
-        .into_iter()
-        .filter(|spec| config.selects(spec.target))
-        .collect()
+    if config.selects(AgentSkillTarget::HerdrMcp) {
+        vec![HERDR_MCP_SPEC]
+    } else {
+        Vec::new()
+    }
 }
 
 fn selection_mode(config: &AgentSkillConfig) -> &'static str {
-    match (
-        config.targets.len(),
-        config.selects(AgentSkillTarget::Herdr),
-    ) {
-        (0, _) => "none",
-        (_, true) => "herdr-mcp+herdr",
-        _ => "herdr-mcp",
+    if config.is_enabled() {
+        "herdr-mcp"
+    } else {
+        "none"
     }
 }
 
@@ -258,7 +257,7 @@ fn status_json_for_home(
         let (entry, owned_intact) =
             skill_status_json(&managed_root.join(spec.name), spec, config, expected);
         let entry_current = entry.get("current").and_then(Value::as_bool) == Some(true);
-        if config.selects(spec.target) {
+        if spec.target == AgentSkillTarget::HerdrMcp && config.selects(spec.target) {
             if !entry_current {
                 selected_current = false;
             }
@@ -336,7 +335,7 @@ fn skill_status_json(
     config: &AgentSkillConfig,
     expected: &Result<SourceIdentity, String>,
 ) -> (Value, bool) {
-    let selected = config.selects(spec.target);
+    let selected = spec.target == AgentSkillTarget::HerdrMcp && config.selects(spec.target);
     let mut entry = json!({
         "ok": true,
         "skill": spec.name,
@@ -593,8 +592,15 @@ where
         }
     }
 
+    if config.selects(AgentSkillTarget::Herdr) {
+        warnings.push(
+            "agent_skill.targets includes retired 'herdr'; it has been consolidated into 'herdr-mcp' and any managed 'herdr' bundle will be pruned"
+                .to_owned(),
+        );
+    }
+
     for spec in MANAGED_SPECS {
-        if config.selects(spec.target) {
+        if spec.target == AgentSkillTarget::HerdrMcp && config.selects(spec.target) {
             continue;
         }
         let pruned = prune_unselected_skill(home, &managed_root, spec)?;
@@ -2362,20 +2368,27 @@ mod tests {
     }
 
     #[test]
-    fn tracked_skill_bundles_are_valid_and_cover_herdr_and_herdr_mcp() {
+    fn tracked_skill_bundle_is_valid_and_retires_legacy_herdr() {
         let repo_root = repo_assets_root();
-        for spec in MANAGED_SPECS {
-            let root = repo_root.join(spec.source_root);
-            let manifest_bytes = fs::read(root.join("manifest.json")).unwrap();
-            let manifest: SkillManifest = serde_json::from_slice(&manifest_bytes).unwrap();
-            validate_manifest_for(&manifest, spec.name).unwrap();
-            verify_installed_files(&root, &manifest).unwrap();
-            let skill_bytes = fs::read(root.join("SKILL.md")).unwrap();
-            validate_skill_entrypoint_for(&skill_bytes, spec.name).unwrap();
-        }
+        assert!(
+            !repo_root.join(HERDR_SOURCE_ROOT).exists(),
+            "legacy assets/local-agent-skill/herdr directory should be retired"
+        );
 
-        let herdr_skill =
-            fs::read_to_string(repo_root.join(HERDR_SOURCE_ROOT).join("SKILL.md")).unwrap();
+        let root = repo_root.join(HERDR_MCP_SPEC.source_root);
+        let manifest_bytes = fs::read(root.join("manifest.json")).unwrap();
+        let manifest: SkillManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        validate_manifest_for(&manifest, HERDR_MCP_SPEC.name).unwrap();
+        verify_installed_files(&root, &manifest).unwrap();
+        let skill_bytes = fs::read(root.join("SKILL.md")).unwrap();
+        validate_skill_entrypoint_for(&skill_bytes, HERDR_MCP_SPEC.name).unwrap();
+
+        let runtime_ref = fs::read_to_string(
+            repo_root
+                .join(SOURCE_ROOT)
+                .join("references/herdr-runtime.md"),
+        )
+        .unwrap();
         for required in [
             "HC_TERMINAL_ID",
             "HERDR_ENV=1",
@@ -2390,7 +2403,7 @@ mod tests {
             "loopback_open",
             "herdr-mcp device list",
             "herdr-mcp agent dispatch",
-            "herdr-mcp agent inbox",
+            "herdr-mcp agent dispatch / status / inbox",
             "herdr_mcp.core.status",
             "herdr_mcp.core.terminals.list",
             "herdr_mcp.core.terminals.get",
@@ -2399,29 +2412,8 @@ mod tests {
             "herdr_mcp.terminal.list",
             "herdr_mcp.terminal.read",
             "herdr_mcp.terminal.search",
-        ] {
-            assert!(
-                herdr_skill.contains(required),
-                "assets/local-agent-skill/herdr/SKILL.md missing required guidance: {required}"
-            );
-        }
-
-        let runtime_ref = fs::read_to_string(
-            repo_root
-                .join(SOURCE_ROOT)
-                .join("references/herdr-runtime.md"),
-        )
-        .unwrap();
-        for required in [
-            "HC_TERMINAL_ID",
-            "HERDR_ENV=1",
-            "~/.agents/skills/herdr/SKILL.md",
-            "loopback_open",
-            "herdr_mcp.core.status",
-            "herdr_mcp.core.terminals.send",
-            "herdr_mcp.terminal.list",
-            "herdr_mcp.terminal.read",
-            "herdr_mcp.terminal.search",
+            "hc keys <t> enter",
+            "<hc from=",
         ] {
             assert!(
                 runtime_ref.contains(required),
@@ -2537,23 +2529,19 @@ mod tests {
 
         let first =
             sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
-        assert_eq!(first["mode"], json!("herdr-mcp+herdr"));
+        assert_eq!(first["mode"], json!("herdr-mcp"));
         assert_eq!(first["skills"]["herdr-mcp"]["action"], json!("updated"));
-        assert_eq!(first["skills"]["herdr"]["action"], json!("updated"));
-        assert!(
-            fs::read_to_string(home.join(".agents/skills/herdr/SKILL.md"))
-                .unwrap()
-                .contains("HERDR_ENV=1")
-        );
+        assert_eq!(first["skills"]["herdr"]["action"], json!("not_installed"));
+        assert!(!home.join(".agents/skills/herdr").exists());
 
         let status = status_json_for_home(&home, &both_config(), &Ok(src.clone()));
         assert_eq!(status["current"], json!(true));
-        assert_eq!(status["skills"]["herdr"]["state"], json!("current"));
+        assert_eq!(status["skills"]["herdr"]["state"], json!("not_selected"));
 
         let second =
             sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
         assert_eq!(second["skills"]["herdr-mcp"]["action"], json!("unchanged"));
-        assert_eq!(second["skills"]["herdr"]["action"], json!("unchanged"));
+        assert_eq!(second["skills"]["herdr"]["action"], json!("not_installed"));
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2567,10 +2555,21 @@ mod tests {
         let claude_skills = home.join(".claude/skills");
         fs::create_dir_all(&claude_skills).unwrap();
 
-        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
+        create_symlink(&managed_herdr, &claude_skills.join("herdr")).unwrap();
         assert!(claude_skills.join("herdr").is_symlink());
 
-        // Deselecting `herdr` removes the owned, unmodified copy and its link.
+        // Sync removes the retired owned, unmodified copy and its link.
         let merged = sync_all_with(
             &home,
             &default_config(),
@@ -2595,7 +2594,8 @@ mod tests {
         );
 
         // A modified copy no longer proves ownership, so deselection keeps it.
-        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
+        create_symlink(&managed_herdr, &claude_skills.join("herdr")).unwrap();
         fs::write(
             home.join(".agents/skills/herdr/SKILL.md"),
             b"user edited herdr",
@@ -2636,7 +2636,17 @@ mod tests {
         let repo_root = repo_assets_root();
         let src = source();
 
-        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
         let rex = home.join(".agents/skills/rex");
         fs::create_dir_all(&rex).unwrap();
         fs::write(rex.join("SKILL.md"), b"user rex skill").unwrap();
@@ -2812,20 +2822,45 @@ mod tests {
 
         let prior_mcp_marker =
             fs::read(home.join(".agents/skills/herdr-mcp").join(INSTALLED_MARKER)).unwrap();
-        let prior_herdr_marker =
-            fs::read(home.join(".agents/skills/herdr").join(INSTALLED_MARKER)).unwrap();
+        // Also verify legacy `herdr` config target prunes a managed `herdr` bundle
+        // with a non-fatal warning while leaving `herdr-mcp` intact.
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &first_src, &herdr_bundle).unwrap();
+        let legacy_sync = sync_all_with(
+            &home,
+            &both_config(),
+            &first_src,
+            "test",
+            repo_fetch(&repo_root),
+        )
+        .unwrap();
+        assert_eq!(legacy_sync["skills"]["herdr"]["action"], json!("removed"));
+        assert!(!managed_herdr.exists());
+        assert!(
+            legacy_sync["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("retired 'herdr'")))
+        );
 
-        // Next sync fails when fetching the second skill. Match the companion
-        // bundle root with a path separator so `herdr-mcp` never matches it.
-        let herdr_prefix = format!("{HERDR_SOURCE_ROOT}/");
+        // Next sync fails when fetching `herdr-mcp`. Neither installed file nor
+        // marker is modified.
         let mut next_src = first_src.clone();
         next_src.runtime_version = "1.0.2-test".to_owned();
-        let err = sync_all_with(&home, &both_config(), &next_src, "test", |repo_path, _| {
-            if repo_path.starts_with(&herdr_prefix) {
-                return Err("simulated network failure for herdr skill".to_owned());
-            }
-            fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
-        })
+        let err = sync_all_with(
+            &home,
+            &default_config(),
+            &next_src,
+            "test",
+            |repo_path, _| {
+                if repo_path.ends_with("SKILL.md") {
+                    return Err("simulated network failure for herdr-mcp skill".to_owned());
+                }
+                fs::read(repo_root.join(repo_path)).map_err(|err| err.to_string())
+            },
+        )
         .unwrap_err();
         assert!(err.contains("simulated network failure"));
 
@@ -2833,10 +2868,6 @@ mod tests {
         assert_eq!(
             fs::read(home.join(".agents/skills/herdr-mcp").join(INSTALLED_MARKER)).unwrap(),
             prior_mcp_marker
-        );
-        assert_eq!(
-            fs::read(home.join(".agents/skills/herdr").join(INSTALLED_MARKER)).unwrap(),
-            prior_herdr_marker
         );
 
         let _ = fs::remove_dir_all(root);
@@ -2866,72 +2897,72 @@ mod tests {
         )
         .unwrap();
 
-        // 3. ~/.codex/skills is a real dir with an existing relative symlink for herdr.
+        // 3. ~/.codex/skills is a real dir with an existing relative symlink for herdr-mcp.
         let codex_skills = home.join(".codex/skills");
         fs::create_dir_all(&codex_skills).unwrap();
-        let relative_herdr = PathBuf::from("../../.agents/skills/herdr");
-        create_symlink(&relative_herdr, &codex_skills.join("herdr")).unwrap();
+        let relative_mcp = PathBuf::from("../../.agents/skills/herdr-mcp");
+        create_symlink(&relative_mcp, &codex_skills.join("herdr-mcp")).unwrap();
 
         let src = source();
         for pass in 1..=2 {
-            let result =
-                sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+            let result = sync_all_with(
+                &home,
+                &default_config(),
+                &src,
+                "test",
+                repo_fetch(&repo_root),
+            )
+            .unwrap();
 
-            // Managed skills must stay real directories with intact SKILL.md (never self-looped).
-            for skill in ["herdr-mcp", "herdr"] {
-                let skill_dir = managed_root.join(skill);
-                let meta = fs::symlink_metadata(&skill_dir).unwrap();
-                assert!(
-                    meta.file_type().is_dir() && !meta.file_type().is_symlink(),
-                    "pass {pass}: {skill} under managed_root must remain a real directory"
-                );
-                assert!(
-                    skill_dir.join("SKILL.md").is_file(),
-                    "pass {pass}: {skill}/SKILL.md must remain intact"
-                );
-            }
+            // Managed skill must stay a real directory with intact SKILL.md (never self-looped).
+            let skill_dir = managed_root.join("herdr-mcp");
+            let meta = fs::symlink_metadata(&skill_dir).unwrap();
+            assert!(
+                meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+                "pass {pass}: herdr-mcp under managed_root must remain a real directory"
+            );
+            assert!(
+                skill_dir.join("SKILL.md").is_file(),
+                "pass {pass}: herdr-mcp/SKILL.md must remain intact"
+            );
 
             let symlinks = result["symlinks"].as_array().unwrap();
             for covered_dir in [home.join(".claude/skills"), home.join(".pi/agent/skills")] {
-                for skill in ["herdr-mcp", "herdr"] {
-                    let entry = symlinks
-                        .iter()
-                        .find(|item| item["link_path"] == json!(covered_dir.join(skill)))
-                        .expect("covered dir symlink entry must be reported");
-                    assert_eq!(entry["action"], json!("covered_by_dir_link"));
-                }
+                let entry = symlinks
+                    .iter()
+                    .find(|item| item["link_path"] == json!(covered_dir.join("herdr-mcp")))
+                    .expect("covered dir symlink entry must be reported");
+                assert_eq!(entry["action"], json!("covered_by_dir_link"));
             }
 
-            // Existing relative symlink in ~/.codex/skills/herdr must stay untouched.
-            let codex_herdr = symlinks
+            // Existing relative symlink in ~/.codex/skills/herdr-mcp must stay untouched.
+            let codex_mcp = symlinks
                 .iter()
-                .find(|item| item["link_path"] == json!(codex_skills.join("herdr")))
+                .find(|item| item["link_path"] == json!(codex_skills.join("herdr-mcp")))
                 .unwrap();
-            assert_eq!(codex_herdr["action"], json!("unchanged"));
+            assert_eq!(codex_mcp["action"], json!("unchanged"));
             assert_eq!(
-                fs::read_link(codex_skills.join("herdr")).unwrap(),
-                relative_herdr
+                fs::read_link(codex_skills.join("herdr-mcp")).unwrap(),
+                relative_mcp
             );
 
             // status must report covered_by_dir_link for both dir-symlinked agent dirs
-            // and linked for the relative symlink in ~/.codex/skills/herdr.
-            let status = status_json_for_home(&home, &both_config(), &Ok(src.clone()));
+            // and linked for the relative symlink in ~/.codex/skills/herdr-mcp.
+            let status = status_json_for_home(&home, &default_config(), &Ok(src.clone()));
             assert_eq!(status["current"], json!(true));
             let status_links = status["symlinks"].as_array().unwrap();
             for covered_dir in [home.join(".claude/skills"), home.join(".pi/agent/skills")] {
-                for skill in ["herdr-mcp", "herdr"] {
-                    let entry = status_links
-                        .iter()
-                        .find(|item| item["link_path"] == json!(covered_dir.join(skill)))
-                        .unwrap();
-                    assert_eq!(entry["state"], json!("covered_by_dir_link"));
-                }
+                let entry = status_links
+                    .iter()
+                    .find(|item| item["link_path"] == json!(covered_dir.join("herdr-mcp")))
+                    .unwrap();
+                assert_eq!(entry["state"], json!("covered_by_dir_link"));
             }
-            let status_codex_herdr = status_links
+            let status_codex_mcp = status_links
                 .iter()
-                .find(|item| item["link_path"] == json!(codex_skills.join("herdr")))
+                .find(|item| item["link_path"] == json!(codex_skills.join("herdr-mcp")))
                 .unwrap();
-            assert_eq!(status_codex_herdr["state"], json!("linked"));
+            assert_eq!(status_codex_mcp["state"], json!("linked"));
         }
 
         let _ = fs::remove_dir_all(root);
@@ -3062,19 +3093,16 @@ mod tests {
 
         let root = test_dir("prune-link-failure");
         let home = root.join("home");
-        let repo_root = repo_assets_root();
         let claude = home.join(".claude/skills");
         let pi = home.join(".pi/agent/skills");
         fs::create_dir_all(&claude).unwrap();
         fs::create_dir_all(&pi).unwrap();
-        sync_all_with(
-            &home,
-            &both_config(),
-            &source(),
-            "test",
-            repo_fetch(&repo_root),
-        )
-        .unwrap();
+        let src = source();
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
+        create_symlink(&managed_herdr, &claude.join("herdr")).unwrap();
+        create_symlink(&managed_herdr, &pi.join("herdr")).unwrap();
         assert!(claude.join("herdr").is_symlink());
 
         let mut perms = fs::metadata(&claude).unwrap().permissions();
@@ -3106,9 +3134,10 @@ mod tests {
     fn status_rolls_up_deselected_remove_pending_skills() {
         let root = test_dir("status-remove-pending");
         let home = root.join("home");
-        let repo_root = repo_assets_root();
         let src = source();
-        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
 
         for config in [default_config(), none_config()] {
             let status = status_json_for_home(&home, &config, &Ok(src.clone()));
@@ -3139,7 +3168,7 @@ mod tests {
 
         let result = sync_all_with(
             &home,
-            &both_config(),
+            &default_config(),
             &source(),
             "test",
             repo_fetch(&repo_root),
@@ -3147,9 +3176,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             result["skills"]["herdr"]["action"],
-            json!("skipped_unmanaged")
+            json!("preserved_unmanaged")
         );
-        let status = status_json_for_home(&home, &both_config(), &Ok(source()));
+        let status = status_json_for_home(&home, &default_config(), &Ok(source()));
         let links = status["symlinks"].as_array().unwrap();
         assert!(
             links
@@ -3158,7 +3187,7 @@ mod tests {
         );
         assert!(
             !links.iter().any(|entry| entry["skill"] == json!("herdr")),
-            "sync never links a skipped unmanaged Skill, so status must not report it as missing: {links:?}"
+            "sync never links a preserved unmanaged Skill, so status must not report it as missing: {links:?}"
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -3171,7 +3200,10 @@ mod tests {
         let src = source();
         let claude = home.join(".claude/skills");
         fs::create_dir_all(&claude).unwrap();
-        sync_all_with(&home, &both_config(), &src, "test", repo_fetch(&repo_root)).unwrap();
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
+        create_symlink(&managed_herdr, &claude.join("herdr")).unwrap();
 
         let backup = root.join("prior-unmanaged-backup");
         let marker_path = home.join(".agents/skills/herdr").join(INSTALLED_MARKER);
