@@ -150,7 +150,7 @@ function parseDocCapabilityMatrix(markdown, expectedVerbs) {
       .slice(1, -1)
       .map((cell) => cell.trim());
     if (cells.length !== 6) continue;
-    const verbMatch = cells[0].match(/^`([a-z_]+)`$/);
+    const verbMatch = cells[0].match(/^`([a-z_.]+)`$/);
     if (!verbMatch || !expectedVerbs.has(verbMatch[1])) continue;
     const values = cells.slice(1).map((cell) => {
       const code = cell.match(/^`([^`]+)`$/);

@@ -76,6 +76,8 @@ This matrix reflects `TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/termin
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+| `view.format` | `unsupported` | `unsupported` | `unsupported` | `read` | `unsupported` |
+| `view.blob_read` | `unsupported` | `unsupported` | `unsupported` | `read` | `unsupported` |
 
 In `terminal.list`, `herdr_methods`, and `herdr_inspect`, `delivery_state_max` reports the protocol upper bound for a write verb, not current endpoint availability—check `capabilities` for live availability (for example, unopted `tmux` write verbs report `unavailable`).
 
@@ -101,7 +103,7 @@ In `terminal.list`, `herdr_methods`, and `herdr_inspect`, `delivery_state_max` r
 - **Herdr App / `herdr-core` (`hc`)**:
   - Supports `list`/`get`/`read`/`search` plus `delivered`-graded `run`, `send` (requires `if` condition), `keys` (`allow_submit: true` / `allow_interrupt: true`), `kill` (local loopback only, requires `client_request_id`), and `rm` on receipt-owned terminals; `dispatch_agent` is unsupported (`agent_identity_unverifiable`) because `herdr-core` provides no authoritative live agent identity.
 - **Superlogical Rex (`rex`)**:
-  - Connects via `rex.control.v1` WebSocket at `/api/control` over the registered Unix socket (API revisions `12`–`24`). `run` and `send` settle as `delivered`; `keys` and `kill` settle as `accepted` (`delivery_accepted`). `send`, `keys`, and `kill` require both a durable creation receipt (`creation_receipt_missing` on pre-existing or merely labeled blocks) and an explicit `backend_instance`.
+  - Connects via `rex.control.v1` WebSocket at `/api/control` over the registered Unix socket (API revisions `12`–`24`). `run` and `send` settle as `delivered`; `keys` and `kill` settle as `accepted` (`delivery_accepted`). `send`, `keys`, and `kill` require both a durable creation receipt (`creation_receipt_missing` on pre-existing or merely labeled blocks) and an explicit `backend_instance`. Read-only styled snapshots (`view.format` with `format: "html" | "vt"`, `plain_text: false`) and truncated pagination (`view.blob_read`) bind the same `rex_ref_v1` and `object_generation` without altering plain-text `terminal.read`.
 
 ## Registering External Terminals & Remote Admission
 
