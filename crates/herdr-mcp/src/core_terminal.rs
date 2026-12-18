@@ -88,6 +88,9 @@ const CORE_KEYS_MAX_TOKEN_BYTES: usize = 32;
 const CORE_RPC_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const CORE_MACHINE_RPC_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const CORE_WAIT_SOCKET_HEADROOM: Duration = Duration::from_secs(2);
+const CORE_WAIT_CANCEL_SLICE: Duration = Duration::from_millis(200);
+const CORE_EVENTS_DRAIN_WINDOW: Duration = Duration::from_millis(15);
 /// Authoritative herdr-core template-name source (`crate::runtime_adapter` uses
 /// the same method for `--spawn-kind core:<template>`).
 const CORE_TEMPLATES_LIST_METHOD: &str = "templates.list";
@@ -2351,6 +2354,183 @@ impl CoreUnixSession {
             });
         }
     }
+
+    /// Calls `events.subscribe` and drains any immediately queued `event` /
+    /// `missed` notifications from the same `BufReader` within `drain_window`.
+    fn subscribe_events_and_drain(
+        &mut self,
+        params: Value,
+        call_timeout: Duration,
+        drain_window: Duration,
+        max_events: usize,
+    ) -> Result<(Value, Vec<Value>, bool), CoreError> {
+        use std::io::{BufReader, Write};
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.last_reply_complete = false;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "events.subscribe",
+            "params": params,
+        });
+        let mut line = serde_json::to_string(&payload).map_err(|error| {
+            CoreError::new("encode_error", format!("encode rpc failed: {error}"))
+        })?;
+        line.push('\n');
+
+        let _ = self.stream.set_write_timeout(Some(call_timeout));
+        let _ = self.stream.set_read_timeout(Some(call_timeout));
+
+        self.stream.write_all(line.as_bytes()).map_err(|error| {
+            CoreError::new(
+                "herdr_core_transport_error",
+                sanitize_socket_from_message(
+                    &format!("herdr-core write failed for events.subscribe: {error}"),
+                    &self.socket_path,
+                ),
+            )
+        })?;
+        self.stream.flush().map_err(|error| {
+            CoreError::new(
+                "herdr_core_transport_error",
+                sanitize_socket_from_message(
+                    &format!("herdr-core flush failed for events.subscribe: {error}"),
+                    &self.socket_path,
+                ),
+            )
+        })?;
+
+        let mut reader = BufReader::new(&self.stream);
+        let mut buf = Vec::new();
+        let mut early_events: Vec<Value> = Vec::new();
+        let mut missed = false;
+
+        let result = loop {
+            buf.clear();
+            let read = read_bounded_line(&mut reader, &mut buf, CORE_RPC_MAX_LINE_BYTES).map_err(
+                |error| {
+                    let is_timeout = matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    );
+                    CoreError {
+                        code: if is_timeout {
+                            "core_timeout".to_owned()
+                        } else {
+                            "herdr_core_transport_error".to_owned()
+                        },
+                        message: sanitize_socket_from_message(
+                            &format!("herdr-core read failed for events.subscribe: {error}"),
+                            &self.socket_path,
+                        ),
+                        retryable: is_timeout,
+                        delivery_state: "not_delivered",
+                    }
+                },
+            )?;
+            if read == 0 {
+                return Err(CoreError::new(
+                    "herdr_core_eof",
+                    "herdr-core closed connection before replying to events.subscribe",
+                ));
+            }
+            let text = std::str::from_utf8(&buf).map_err(|_| {
+                CoreError::new(
+                    "parse_error",
+                    "herdr-core returned non-UTF-8 response for events.subscribe",
+                )
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let envelope: Value = serde_json::from_str(trimmed).map_err(|error| {
+                CoreError::new(
+                    "parse_error",
+                    format!("herdr-core returned malformed JSON for events.subscribe: {error}"),
+                )
+            })?;
+            if envelope.get("id").and_then(Value::as_u64) != Some(id) {
+                match envelope.get("method").and_then(Value::as_str) {
+                    Some("missed") => {
+                        missed = true;
+                    }
+                    Some("event") if early_events.len() < max_events => {
+                        if let Some(sanitized) = sanitize_core_native_event(&envelope) {
+                            early_events.push(sanitized);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            self.last_reply_complete = true;
+            if let Some(error) = envelope.get("error") {
+                let kind = error.pointer("/data/kind").and_then(Value::as_str);
+                let message = sanitize_socket_from_message(
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("herdr-core events.subscribe returned error"),
+                    &self.socket_path,
+                );
+                let code = match kind {
+                    Some("not_found") => "target_not_found".to_owned(),
+                    Some(k @ ("invalid_params" | "machine_unknown" | "config")) => k.to_owned(),
+                    Some(other) => format!("herdr_core_{other}"),
+                    None => "herdr_core_rpc_error".to_owned(),
+                };
+                return Err(CoreError::new(code, message));
+            }
+            break envelope.get("result").cloned().ok_or_else(|| {
+                CoreError::new(
+                    "parse_error",
+                    "herdr-core response for events.subscribe missing 'result'",
+                )
+            })?;
+        };
+
+        // Drain any queued notifications on the same BufReader within the bounded window.
+        let drain_deadline = Instant::now() + drain_window;
+        let _ = self.stream.set_read_timeout(Some(drain_window));
+        while !missed && early_events.len() < max_events && Instant::now() < drain_deadline {
+            buf.clear();
+            match read_bounded_line(&mut reader, &mut buf, CORE_RPC_MAX_LINE_BYTES) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let Ok(text) = std::str::from_utf8(&buf) else {
+                        break;
+                    };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(notif) = serde_json::from_str::<Value>(trimmed) else {
+                        break;
+                    };
+                    match notif.get("method").and_then(Value::as_str) {
+                        Some("heartbeat") => continue,
+                        Some("missed") => {
+                            missed = true;
+                            break;
+                        }
+                        Some("event") => {
+                            if let Some(sanitized) = sanitize_core_native_event(&notif) {
+                                early_events.push(sanitized);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = self.stream.set_read_timeout(Some(call_timeout));
+
+        Ok((result, early_events, missed))
+    }
 }
 
 #[cfg(unix)]
@@ -2703,6 +2883,70 @@ fn validate_keys_arg(
     Ok(keys)
 }
 
+/// Pre-connect listener `(dev, ino)` fence for Core writes (`terminal.put`,
+/// `send`, `keys`, `exec`). Rejects stale `unix:<pid>:<dev>:<ino>:<core_id>`
+/// generations via pure `lstat` before opening any socket connection.
+fn precheck_core_write_endpoint_generation(
+    socket_path: &Path,
+    object: &Map<String, Value>,
+) -> Result<(), CoreError> {
+    let raw_ref = optional_non_empty_string(object, "terminal_ref", 512)
+        .map_err(|err| CoreError::new(err.code, err.message))?;
+    let expected_generation = optional_non_empty_string(object, "expected_generation", 256)
+        .map_err(|err| CoreError::new(err.code, err.message))?;
+
+    let parsed_ref = match raw_ref.as_deref() {
+        Some(value) => Some(parse_core_terminal_ref(value)?),
+        None => None,
+    };
+
+    if let (Some(reference), Some(expected)) = (&parsed_ref, expected_generation.as_deref())
+        && expected.starts_with("unix:")
+        && reference.endpoint_generation != expected
+    {
+        return Err(CoreError::new(
+            "stale_generation",
+            "expected_generation conflicts with terminal_ref endpoint_generation",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Ok(metadata) = std::fs::symlink_metadata(socket_path)
+            && metadata.file_type().is_socket()
+        {
+            let live_dev = metadata.dev();
+            let live_ino = metadata.ino();
+            if let Some(reference) = &parsed_ref
+                && let Some(parsed_gen) = parse_expected_unix_target(&reference.endpoint_generation)
+                && (parsed_gen.dev != live_dev || parsed_gen.ino != live_ino)
+            {
+                return Err(CoreError::new(
+                    "stale_generation",
+                    "core terminal_ref endpoint_generation does not match current listener socket fingerprint",
+                ));
+            }
+            if let Some(expected) = expected_generation.as_deref()
+                && expected.starts_with("unix:")
+                && let Some(parsed_gen) = parse_expected_unix_target(expected)
+                && (parsed_gen.dev != live_dev || parsed_gen.ino != live_ino)
+            {
+                return Err(CoreError::new(
+                    "stale_generation",
+                    "expected_generation does not match current core listener socket fingerprint",
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+    }
+
+    Ok(())
+}
+
 /// Strict target resolution for Core writes (`terminal.send` / `terminal.keys`).
 ///
 /// Unlike read resolution (`resolve_single_terminal`), a stale `endpoint_generation`
@@ -2712,6 +2956,7 @@ fn resolve_single_terminal_for_write(
     object: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<ResolvedCoreTarget, CoreError> {
+    precheck_core_write_endpoint_generation(socket_path, object)?;
     let resolved = resolve_single_terminal(socket_path, object, deadline)?;
     if resolved.endpoint_generation_changed {
         return Err(CoreError::new(
@@ -4851,6 +5096,7 @@ pub(crate) fn handle_routed_put(
         let object_generation = resolved
             .record
             .object_generation(&resolved.info.endpoint_identity);
+        let session_methods: BTreeSet<String> = session.methods.iter().cloned().collect();
         let mut response = json!({
             "ok": ok,
             "method": method,
@@ -4879,7 +5125,7 @@ pub(crate) fn handle_routed_put(
             "bytes": reported_bytes.map_or(Value::Null, |n| json!(n)),
             "sha256": payload.sha256,
             "source_root": payload.source_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            "capabilities": capabilities_json(),
+            "capabilities": crate::terminal_router::core_endpoint_capabilities_json(true, Some(&session_methods)),
         });
         if delivery_state == "accepted" {
             response["code"] = json!("delivery_accepted");
@@ -5009,6 +5255,524 @@ pub(crate) fn verify_owned_terminal_for_reclaim(
             ));
         }
         Ok(session.info.endpoint_generation)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S6a: Native Core `terminal.wait` and `events.subscribe` passthrough
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct CoreNativeWaitResult {
+    pub(crate) info: CoreEndpointInfo,
+    pub(crate) hello_methods: BTreeSet<String>,
+    pub(crate) record: CoreTerminalRecord,
+    pub(crate) endpoint_generation_changed: bool,
+    pub(crate) previous_endpoint_generation: Option<String>,
+    pub(crate) ended: bool,
+    pub(crate) reason: String,
+    pub(crate) status: Option<String>,
+    pub(crate) turn: u64,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) signal: Option<i32>,
+    pub(crate) from: Option<String>,
+    pub(crate) children: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CoreNativeWaitOutcome {
+    Result(Box<CoreNativeWaitResult>),
+    Unsupported,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CoreNativeEventsResult {
+    pub(crate) info: CoreEndpointInfo,
+    pub(crate) hello_methods: BTreeSet<String>,
+    pub(crate) record: CoreTerminalRecord,
+    pub(crate) status_detail: Value,
+    pub(crate) endpoint_generation_changed: bool,
+    pub(crate) previous_endpoint_generation: Option<String>,
+    pub(crate) seq: u64,
+    pub(crate) native_events: Vec<Value>,
+    pub(crate) missed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CoreNativeEventsOutcome {
+    Subscribed(Box<CoreNativeEventsResult>),
+    Unsupported,
+}
+
+#[cfg(unix)]
+fn sanitize_core_native_event(envelope: &Value) -> Option<Value> {
+    let raw_params = envelope.get("params").and_then(Value::as_object)?;
+    let mut out = Map::new();
+    for key in [
+        "seq",
+        "kind",
+        "terminal",
+        "address",
+        "status",
+        "turn",
+        "state",
+        "title",
+        "labels",
+        "exit_code",
+        "signal",
+        "keep",
+        "rows",
+        "cols",
+    ] {
+        if let Some(val) = raw_params.get(key) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+#[cfg(unix)]
+fn parse_wait_status_word(raw: Option<&Value>) -> Option<String> {
+    let value = raw?;
+    value
+        .as_str()
+        .or_else(|| value.get("state").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+#[cfg(unix)]
+struct ValidatedCoreSelectorParts {
+    parsed_ref: Option<ParsedCoreTerminalRef>,
+    parsed_target: Option<String>,
+    expected_generation: Option<String>,
+}
+
+#[cfg(unix)]
+fn validate_core_selector_parts(
+    object: &Map<String, Value>,
+) -> Result<ValidatedCoreSelectorParts, CoreError> {
+    let explicit_alias = optional_endpoint_alias(object, "backend_instance")
+        .map_err(|err| CoreError::new(err.code, err.message))?;
+    if let Some(alias) = explicit_alias.as_deref()
+        && alias != CORE_BUILTIN_ALIAS
+    {
+        return Err(CoreError::new(
+            "endpoint_not_registered",
+            format!(
+                "core endpoint alias '{alias}' does not match built-in alias '{CORE_BUILTIN_ALIAS}'"
+            ),
+        ));
+    }
+
+    let raw_ref = optional_non_empty_string(object, "terminal_ref", 512)
+        .map_err(|err| CoreError::new(err.code, err.message))?;
+    let raw_target = optional_non_empty_string(object, "target", 256)
+        .map_err(|err| CoreError::new(err.code, err.message))?;
+    let expected_generation = optional_non_empty_string(object, "expected_generation", 256)
+        .map_err(|err| CoreError::new(err.code, err.message))?;
+
+    if raw_ref.is_none() && raw_target.is_none() {
+        return Err(CoreError::new(
+            "invalid_params",
+            "requires 'target' (e.g. 'core:t1') or 'terminal_ref'",
+        ));
+    }
+
+    let parsed_ref = match raw_ref.as_deref() {
+        Some(value) => Some(parse_core_terminal_ref(value)?),
+        None => None,
+    };
+    let parsed_target = match raw_target.as_deref() {
+        Some(value) => Some(parse_core_target(value)?),
+        None => None,
+    };
+
+    if let (Some(reference), Some(target_addr)) = (&parsed_ref, &parsed_target)
+        && reference.address != *target_addr
+    {
+        return Err(CoreError::new(
+            "invalid_target",
+            format!(
+                "target 'core:{target_addr}' conflicts with terminal_ref address '{}'",
+                reference.address
+            ),
+        ));
+    }
+
+    Ok(ValidatedCoreSelectorParts {
+        parsed_ref,
+        parsed_target,
+        expected_generation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_wait(
+    socket_path: &Path,
+    object: &Map<String, Value>,
+    output: Option<&str>,
+    children: Option<&str>,
+    wait_deadline: Instant,
+    overall_deadline: Instant,
+    request_cancellation: Option<&std::sync::atomic::AtomicBool>,
+    allow_object: impl Fn(&str) -> bool,
+) -> Result<CoreNativeWaitOutcome, CoreError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            socket_path,
+            object,
+            output,
+            children,
+            wait_deadline,
+            overall_deadline,
+            request_cancellation,
+            allow_object,
+        );
+        Ok(CoreNativeWaitOutcome::Unsupported)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::Ordering;
+
+        let ValidatedCoreSelectorParts {
+            parsed_ref,
+            parsed_target,
+            expected_generation,
+        } = validate_core_selector_parts(object)?;
+        let address = parsed_ref
+            .as_ref()
+            .map(|r| r.address.as_str())
+            .or(parsed_target.as_deref())
+            .expect("at least one of terminal_ref or target is present");
+
+        if request_cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Ok(CoreNativeWaitOutcome::Cancelled);
+        }
+        let connect_timeout = overall_deadline.saturating_duration_since(Instant::now());
+        if connect_timeout.is_zero() {
+            return Err(CoreError::deadline_exceeded(
+                "overall deadline exceeded before calling Core terminal.wait",
+            ));
+        }
+
+        let mut session = CoreUnixSession::connect(socket_path, None, connect_timeout)?;
+        if !session.methods.contains("terminal.wait") {
+            return Ok(CoreNativeWaitOutcome::Unsupported);
+        }
+
+        if let Some(reference) = &parsed_ref
+            && session.info.endpoint_identity != reference.endpoint_identity
+        {
+            return Err(CoreError::new(
+                "stale_generation",
+                "core endpoint_identity (core.id) changed since terminal_ref was issued",
+            ));
+        }
+        if !allow_object(address) {
+            return Err(CoreError::new(
+                "remote_object_not_allowed",
+                format!("remote caller is not allowed to observe core terminal '{address}'"),
+            ));
+        }
+
+        let get_timeout = overall_deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        if get_timeout.is_zero() {
+            return Err(CoreError::deadline_exceeded(
+                "overall deadline exceeded before resolving core terminal",
+            ));
+        }
+        let raw_terminal = session
+            .rpc_call_raw("terminal.get", json!({ "terminal": address }), get_timeout)
+            .map_err(|mut err| {
+                if err.code == "not_found" {
+                    err.code = "target_not_found".to_owned();
+                    err.delivery_state = "not_delivered";
+                }
+                err
+            })?;
+        let record = parse_terminal_record(&raw_terminal)?;
+
+        let mut endpoint_generation_changed = false;
+        let mut previous_endpoint_generation = None;
+        if let Some(reference) = &parsed_ref {
+            if record.address != reference.address || record.created_ms != reference.created_ms {
+                return Err(CoreError::new(
+                    "stale_target",
+                    "core terminal object identity changed since terminal_ref was issued",
+                ));
+            }
+            if session.info.endpoint_generation != reference.endpoint_generation {
+                endpoint_generation_changed = true;
+                previous_endpoint_generation = Some(reference.endpoint_generation.clone());
+            }
+        }
+        if let Some(expected) = expected_generation.as_deref() {
+            let object_gen = record.object_generation(&session.info.endpoint_identity);
+            if expected != session.info.endpoint_generation && expected != object_gen {
+                return Err(CoreError::new(
+                    "stale_generation",
+                    "expected_generation does not match current core endpoint or object generation",
+                ));
+            }
+        }
+        if !allow_object(&record.address) {
+            return Err(CoreError::new(
+                "remote_object_not_allowed",
+                format!(
+                    "remote caller is not allowed to observe core terminal '{}'",
+                    record.address
+                ),
+            ));
+        }
+
+        let hello_methods: BTreeSet<String> = session.methods.iter().cloned().collect();
+        let effective_deadline = wait_deadline.min(overall_deadline);
+
+        loop {
+            if request_cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Ok(CoreNativeWaitOutcome::Cancelled);
+            }
+            let remaining = effective_deadline.saturating_duration_since(Instant::now());
+            let sliced_for_cancel =
+                request_cancellation.is_some() && remaining > CORE_WAIT_CANCEL_SLICE;
+            let rpc_wait = if sliced_for_cancel {
+                CORE_WAIT_CANCEL_SLICE
+            } else {
+                remaining
+            };
+            let socket_timeout = rpc_wait.saturating_add(CORE_WAIT_SOCKET_HEADROOM);
+
+            let mut wait_params = json!({
+                "terminal": record.address,
+                "timeout": rpc_wait.as_secs_f64(),
+            });
+            if let Some(out) = output {
+                wait_params["output"] = json!(out);
+            }
+            if let Some(ch) = children {
+                wait_params["children"] = json!(ch);
+            }
+
+            let raw_wait = session
+                .rpc_call_raw("terminal.wait", wait_params, socket_timeout)
+                .map_err(|mut err| {
+                    if err.code == "not_found" {
+                        err.code = "target_not_found".to_owned();
+                        err.delivery_state = "not_delivered";
+                    }
+                    err
+                })?;
+
+            let ended = raw_wait
+                .get("ended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reason = raw_wait
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("timeout")
+                .to_owned();
+            let status = parse_wait_status_word(raw_wait.get("status"));
+            let turn = raw_wait
+                .get("turn")
+                .and_then(Value::as_u64)
+                .unwrap_or(record.turn.unwrap_or(0));
+            let exit_code = raw_wait
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+            let signal = raw_wait
+                .get("signal")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+            let from = raw_wait
+                .get("from")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let wait_children = raw_wait
+                .get("children")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            if request_cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Ok(CoreNativeWaitOutcome::Cancelled);
+            }
+
+            if ended
+                || reason != "timeout"
+                || !sliced_for_cancel
+                || Instant::now() >= effective_deadline
+            {
+                return Ok(CoreNativeWaitOutcome::Result(Box::new(
+                    CoreNativeWaitResult {
+                        info: session.info,
+                        hello_methods,
+                        record,
+                        endpoint_generation_changed,
+                        previous_endpoint_generation,
+                        ended,
+                        reason,
+                        status,
+                        turn,
+                        exit_code,
+                        signal,
+                        from,
+                        children: wait_children,
+                    },
+                )));
+            }
+        }
+    }
+}
+
+pub(crate) fn subscribe_events_snapshot(
+    socket_path: &Path,
+    object: &Map<String, Value>,
+    limit: usize,
+    deadline: Instant,
+    allow_object: impl Fn(&str) -> bool,
+) -> Result<CoreNativeEventsOutcome, CoreError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, object, limit, deadline, allow_object);
+        Ok(CoreNativeEventsOutcome::Unsupported)
+    }
+
+    #[cfg(unix)]
+    {
+        let ValidatedCoreSelectorParts {
+            parsed_ref,
+            parsed_target,
+            expected_generation,
+        } = validate_core_selector_parts(object)?;
+        let address = parsed_ref
+            .as_ref()
+            .map(|r| r.address.as_str())
+            .or(parsed_target.as_deref())
+            .expect("at least one of terminal_ref or target is present");
+
+        let connect_timeout = deadline.saturating_duration_since(Instant::now());
+        if connect_timeout.is_zero() {
+            return Err(CoreError::deadline_exceeded(
+                "overall deadline exceeded before calling Core events.subscribe",
+            ));
+        }
+
+        let mut session = CoreUnixSession::connect(socket_path, None, connect_timeout)?;
+        if !session.methods.contains("events.subscribe") {
+            return Ok(CoreNativeEventsOutcome::Unsupported);
+        }
+
+        if let Some(reference) = &parsed_ref
+            && session.info.endpoint_identity != reference.endpoint_identity
+        {
+            return Err(CoreError::new(
+                "stale_generation",
+                "core endpoint_identity (core.id) changed since terminal_ref was issued",
+            ));
+        }
+        if !allow_object(address) {
+            return Err(CoreError::new(
+                "remote_object_not_allowed",
+                format!("remote caller is not allowed to observe core terminal '{address}'"),
+            ));
+        }
+
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CORE_WRITE_RPC_TIMEOUT);
+        if call_timeout.is_zero() {
+            return Err(CoreError::deadline_exceeded(
+                "overall deadline exceeded before subscribing to Core events",
+            ));
+        }
+
+        let (sub_result, native_events, missed) = session.subscribe_events_and_drain(
+            json!({ "terminal": address }),
+            call_timeout,
+            CORE_EVENTS_DRAIN_WINDOW,
+            limit,
+        )?;
+        let seq = sub_result.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let terminals = sub_result
+            .get("terminals")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                CoreError::new(
+                    "parse_error",
+                    "herdr-core events.subscribe missing 'terminals' array",
+                )
+            })?;
+        let raw_terminal = terminals
+            .iter()
+            .find(|t| t.get("address").and_then(Value::as_str) == Some(address))
+            .or_else(|| (terminals.len() == 1).then(|| &terminals[0]))
+            .ok_or_else(|| {
+                CoreError::new(
+                    "target_not_found",
+                    format!("core terminal '{address}' not found in events.subscribe snapshot"),
+                )
+            })?;
+        let record = parse_terminal_record(raw_terminal)?;
+        let status_detail = raw_terminal.get("status").cloned().unwrap_or(Value::Null);
+
+        let mut endpoint_generation_changed = false;
+        let mut previous_endpoint_generation = None;
+        if let Some(reference) = &parsed_ref {
+            if record.address != reference.address || record.created_ms != reference.created_ms {
+                return Err(CoreError::new(
+                    "stale_target",
+                    "core terminal object identity changed since terminal_ref was issued",
+                ));
+            }
+            if session.info.endpoint_generation != reference.endpoint_generation {
+                endpoint_generation_changed = true;
+                previous_endpoint_generation = Some(reference.endpoint_generation.clone());
+            }
+        }
+        if let Some(expected) = expected_generation.as_deref() {
+            let object_gen = record.object_generation(&session.info.endpoint_identity);
+            if expected != session.info.endpoint_generation && expected != object_gen {
+                return Err(CoreError::new(
+                    "stale_generation",
+                    "expected_generation does not match current core endpoint or object generation",
+                ));
+            }
+        }
+        if !allow_object(&record.address) {
+            return Err(CoreError::new(
+                "remote_object_not_allowed",
+                format!(
+                    "remote caller is not allowed to observe core terminal '{}'",
+                    record.address
+                ),
+            ));
+        }
+
+        let hello_methods: BTreeSet<String> = session.methods.iter().cloned().collect();
+        Ok(CoreNativeEventsOutcome::Subscribed(Box::new(
+            CoreNativeEventsResult {
+                info: session.info,
+                hello_methods,
+                record,
+                status_detail,
+                endpoint_generation_changed,
+                previous_endpoint_generation,
+                seq,
+                native_events,
+                missed,
+            },
+        )))
     }
 }
 

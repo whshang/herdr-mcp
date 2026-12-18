@@ -174,6 +174,8 @@ pub(crate) struct TuiPaneRecord {
     pub(crate) foreground_cwd: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) agent_status: Option<String>,
+    pub(crate) state_change_seq: Option<u64>,
+    pub(crate) completion_seq: Option<u64>,
     pub(crate) viewport_rows: Option<u64>,
     pub(crate) revision: Option<u64>,
 }
@@ -232,6 +234,8 @@ impl TuiPaneRecord {
             "foreground_cwd": self.foreground_cwd,
             "title": self.title,
             "agent_status": self.agent_status,
+            "state_change_seq": self.state_change_seq,
+            "completion_seq": self.completion_seq,
             "viewport_rows": self.viewport_rows,
             "revision": self.revision,
             "capabilities": capabilities_json(),
@@ -584,6 +588,32 @@ fn parse_pane_record(raw: &Value) -> Result<TuiPaneRecord, TuiError> {
         .and_then(Value::as_object)
         .and_then(|scroll| scroll.get("viewport_rows"))
         .and_then(Value::as_u64);
+    let agent_obj = obj.get("agent").and_then(Value::as_object);
+    let agent_status = obj
+        .get("agent_status")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            agent_obj
+                .and_then(|a| a.get("agent_status"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
+    let state_change_seq = obj
+        .get("state_change_seq")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            agent_obj
+                .and_then(|a| a.get("state_change_seq"))
+                .and_then(Value::as_u64)
+        });
+    let completion_seq = obj
+        .get("completion_seq")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            agent_obj
+                .and_then(|a| a.get("completion_seq"))
+                .and_then(Value::as_u64)
+        });
     Ok(TuiPaneRecord {
         pane_id,
         terminal_id,
@@ -599,10 +629,9 @@ fn parse_pane_record(raw: &Value) -> Result<TuiPaneRecord, TuiError> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         title: obj.get("title").and_then(Value::as_str).map(str::to_owned),
-        agent_status: obj
-            .get("agent_status")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        agent_status,
+        state_change_seq,
+        completion_seq,
         viewport_rows,
         revision: obj.get("revision").and_then(Value::as_u64),
     })
