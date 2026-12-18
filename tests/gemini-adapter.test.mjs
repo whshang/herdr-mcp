@@ -3083,3 +3083,219 @@ test("user acknowledges and settles Gemini turns whose visual prompt carries ari
   assert.equal(rt.browserResults.length, 1);
   assert.equal(rt.browserResults[0].assistant_text, "x^2 >= 0");
 });
+
+
+function makeRegistrationHarness(h, {
+  adapter = h.adapter,
+  accountNativeIdentity = `google-account-sha256:${createHash("sha256").update("b@example.com").digest("hex")}`,
+  accountEmail = "b@example.com",
+} = {}) {
+  const regSlice = sliceWake("  async function runConversationRegistration(", "\n  async function registerCurrentConversation(");
+  const sendBgCalls = [];
+  const clearedAttempts = [];
+  const invalidatedCalls = [];
+  const state = {
+    accountNativeIdentity,
+    accountEmail,
+    lastBrowserRegistrationStatus: "uninitialized",
+    registeredConvKey: null,
+    lastCommittedConvKey: null,
+    registeredAccountNativeIdentity: null,
+    registeredAttempt: 0,
+    lastPublishedAccountNativeIdentity: null,
+    lastPublishedAttempt: 0,
+    registeredBrowserSessionRef: null,
+    registeredBrowserAccountRef: null,
+    registeredBrowserGeneration: null,
+    registeredHerdrAppKeyword: null,
+    registeredConversationBound: false,
+    browserRegistrationAttempt: 0,
+  };
+  const fn = new Function(
+    "ADAPTER",
+    "ADAPTER_POLICY",
+    "location",
+    "sessionStorage",
+    "sendBgCalls",
+    "clearedAttempts",
+    "invalidatedCalls",
+    "state",
+    `
+      const BROWSER_SESSION_RESERVATION_STORAGE_KEY = "h2w_browser_session_reservation";
+      const CONTEXT_PRESSURE = false;
+      const registrationInstanceId = "reg_inst_1";
+      const registrationDocumentGeneration = 1;
+      let lastBrowserRegistrationStatus = state.lastBrowserRegistrationStatus;
+      let lastBrowserIdentityRelation = "not_observed";
+      let lastBrowserContactProof = "not_observed";
+      let lastBrowserBearerRelation = "not_observed";
+      let lastBrowserIdentityShape = null;
+      let browserRegistrationAttempt = state.browserRegistrationAttempt;
+      let registeredConvKey = state.registeredConvKey;
+      let lastCommittedConvKey = state.lastCommittedConvKey;
+      let registeredAccountNativeIdentity = state.registeredAccountNativeIdentity;
+      let registeredAttempt = state.registeredAttempt;
+      let lastPublishedAccountNativeIdentity = state.lastPublishedAccountNativeIdentity;
+      let lastPublishedAttempt = state.lastPublishedAttempt;
+      let registeredBrowserSessionRef = state.registeredBrowserSessionRef;
+      let registeredBrowserAccountRef = state.registeredBrowserAccountRef;
+      let registeredBrowserGeneration = state.registeredBrowserGeneration;
+      let registeredHerdrAppKeyword = state.registeredHerdrAppKeyword;
+      let registeredConversationBound = state.registeredConversationBound;
+      let browserResultProbeState = null;
+      let conversationHealth = null;
+      let contextPressureRecord = null;
+      const acceptedDispatchAssignments = new Map();
+
+      function syncState() {
+        state.lastBrowserRegistrationStatus = lastBrowserRegistrationStatus;
+        state.registeredConvKey = registeredConvKey;
+        state.lastCommittedConvKey = lastCommittedConvKey;
+        state.registeredAccountNativeIdentity = registeredAccountNativeIdentity;
+        state.registeredBrowserSessionRef = registeredBrowserSessionRef;
+        state.registeredBrowserAccountRef = registeredBrowserAccountRef;
+        state.registeredBrowserGeneration = registeredBrowserGeneration;
+        state.browserRegistrationAttempt = browserRegistrationAttempt;
+      }
+      function isExperimentalSiteEpochCurrent() { return true; }
+      async function browserAccountObservation() {
+        return {
+          nativeIdentity: state.accountNativeIdentity,
+          email: state.accountEmail,
+          idRelation: state.accountNativeIdentity ? "verified" : "unavailable",
+          emailProof: state.accountEmail ? "verified" : "not_observed",
+          bearerRelation: "not_applicable",
+          idShape: state.accountNativeIdentity ? "google_account_sha256" : null,
+        };
+      }
+      async function browserAccountNativeIdentity() { return state.accountNativeIdentity; }
+      function resetRegistrationOnAccountSwitch() {}
+      function invalidateLocalRegistration(opts = {}) {
+        invalidatedCalls.push(opts);
+        if (opts.clearConvKey !== false) registeredConvKey = null;
+        registeredBrowserSessionRef = null;
+        registeredBrowserAccountRef = null;
+        registeredBrowserGeneration = null;
+        registeredHerdrAppKeyword = null;
+        registeredConversationBound = false;
+        registeredAccountNativeIdentity = null;
+        syncState();
+      }
+      function clearBrowserRegistrationScope(attempt) {
+        clearedAttempts.push(attempt ?? null);
+      }
+      async function chatGptProjectCatalog() { return []; }
+      async function currentAdapterProjectIdentity() { return null; }
+      function currentChatGptProjectFromCatalog() { return null; }
+      function chatGptConversationId() { return null; }
+      function latestTurnForRole() { return null; }
+      function restoreBrowserResultAssignment() {}
+      async function observeBrowserResultSettlement() { return false; }
+      function clearBrowserPendingDispatchRefresh() {}
+      function armBrowserPendingDispatchRefresh() {}
+      async function ensureConversationHealth() {}
+      function usesOperationalHud() { return false; }
+      async function sendBg(msg) {
+        sendBgCalls.push(msg);
+        if (msg?.type === "h2w_register") {
+          return {
+            ok: true,
+            browser_session_ref: "br_" + "a".repeat(64),
+            browser_account_ref: "bra_" + "b".repeat(64),
+            browser_generation: 1,
+            bound: false,
+          };
+        }
+        return { ok: true };
+      }
+      ${regSlice}
+      return {
+        async run(reason, convKey, attempt) {
+          browserRegistrationAttempt = attempt;
+          const res = await runConversationRegistration(reason, convKey, attempt, 1);
+          syncState();
+          return res;
+        },
+        setRegistered(convKey) {
+          registeredConvKey = convKey;
+          lastCommittedConvKey = convKey;
+          syncState();
+        },
+      };
+    `,
+  );
+  const runner = fn(
+    adapter,
+    adapter.policy || {},
+    h.location,
+    { getItem: () => null, setItem() {}, removeItem() {} },
+    sendBgCalls,
+    clearedAttempts,
+    invalidatedCalls,
+    state,
+  );
+  return { runner, sendBgCalls, clearedAttempts, invalidatedCalls, state };
+}
+
+test("user does not register a Gemini error-page session under another account | Given a Gemini /u/1/app/<id> route showing an error page with zero hydrated turns | When runConversationRegistration runs before and after hydration | Then unhydrated error-page routes send zero h2w_register and hydrated turns register cleanly", async () => {
+  const h = harness("https://gemini.google.com/u/1/app/3d19e18851f227f4");
+  const errorNotice = element({
+    tag: "div",
+    attrs: { role: "alert" },
+    text: "Couldn’t load this chat. It doesn't exist or was deleted.",
+  });
+  h.setRoots([errorNotice]);
+
+  const reg = makeRegistrationHarness(h);
+  const convKey = h.adapter.getConversationKey();
+  assert.equal(convKey, "https://gemini.google.com/app/3d19e18851f227f4");
+
+  // 1. Unhydrated / error-page route must NOT register a bogus session for Account B.
+  const firstRes = await reg.runner.run("startup", convKey, 1);
+  assert.equal(firstRes, null);
+  assert.equal(reg.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
+  assert.equal(reg.state.lastBrowserRegistrationStatus, "provider_readback_unavailable");
+  assert.deepEqual(reg.clearedAttempts, [1]);
+  assert.equal(reg.state.registeredConvKey, null);
+
+  // 2. Even with a hydrated conversation container, missing account identity must fail closed.
+  const scroller = element({ tag: "infinite-scroller" });
+  const hydratedTurn = makeGeminiTurnContainer({
+    id: "23850f23cfc1a3f8",
+    userText: "Reply with the single word PONG.",
+    assistantText: "PONG",
+    hasActions: true,
+  });
+  scroller.appendChild(hydratedTurn);
+  h.setRoots([scroller]);
+
+  reg.state.accountNativeIdentity = null;
+  reg.state.accountEmail = null;
+  const noAccountRes = await reg.runner.run("poll", convKey, 2);
+  assert.equal(noAccountRes, null);
+  assert.equal(reg.sendBgCalls.filter((m) => m.type === "h2w_register").length, 0);
+  assert.deepEqual(reg.clearedAttempts, [1, 2]);
+
+  // 3. Once a real conversation hydrates with a verified account, registration succeeds cleanly.
+  reg.state.accountNativeIdentity = `google-account-sha256:${createHash("sha256").update("a@example.com").digest("hex")}`;
+  reg.state.accountEmail = "a@example.com";
+  const okRes = await reg.runner.run("poll", convKey, 3);
+  assert.equal(okRes?.ok, true);
+  assert.equal(reg.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+  assert.equal(reg.state.registeredConvKey, convKey);
+
+  // 4. Non-Gemini adapters without requireHydratedConversationForRegistration stay unaffected.
+  const nonGeminiAdapter = {
+    name: "deepseek",
+    policy: {},
+    getConversationKey: () => "https://chat.deepseek.com/a/chat/s/chat-1",
+  };
+  const nonGemReg = makeRegistrationHarness(h, {
+    adapter: nonGeminiAdapter,
+    accountNativeIdentity: null,
+    accountEmail: null,
+  });
+  const nonGemRes = await nonGemReg.runner.run("startup", "https://chat.deepseek.com/a/chat/s/chat-1", 1);
+  assert.equal(nonGemRes?.ok, true);
+  assert.equal(nonGemReg.sendBgCalls.filter((m) => m.type === "h2w_register").length, 1);
+});
