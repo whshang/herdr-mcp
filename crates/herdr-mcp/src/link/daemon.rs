@@ -890,6 +890,105 @@ pub(crate) fn managed_host_generation(executable: &Path) -> String {
     }
 }
 
+const MAX_APP_LAYOUT_MARKER_BYTES: u64 = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+struct SingleHostAppLayoutMarker {
+    schema_version: u32,
+    layout: String,
+    stable_app_path: String,
+    generation_id: String,
+}
+
+fn is_valid_managed_generation_id(generation_id: &str) -> bool {
+    if !generation_id.starts_with("rust-") || generation_id == "rust-" {
+        return false;
+    }
+    let mut components = Path::new(generation_id).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn managed_single_host_app_generation(
+    executable: &Path,
+    config_dir: &Path,
+    env_generation: Option<&str>,
+) -> Option<String> {
+    let canonical_exe = std::fs::canonicalize(executable).ok()?;
+    let exe_is_herdr = canonical_exe
+        .file_name()
+        .is_some_and(|name| name == "herdr-mcp")
+        && std::fs::symlink_metadata(&canonical_exe).is_ok_and(|metadata| metadata.is_file());
+    if !exe_is_herdr {
+        return None;
+    }
+
+    let marker_path = config_dir.join("runtime").join("app-layout.json");
+    let marker_meta = std::fs::metadata(&marker_path).ok()?;
+    if !marker_meta.is_file() || marker_meta.len() > MAX_APP_LAYOUT_MARKER_BYTES {
+        return None;
+    }
+    let marker_bytes = std::fs::read(&marker_path).ok()?;
+    let marker: SingleHostAppLayoutMarker = serde_json::from_slice(&marker_bytes).ok()?;
+    if marker.schema_version != 1
+        || marker.layout != crate::service_manager::ServiceLayout::SingleHostAppV1.as_str()
+        || marker.stable_app_path.trim().is_empty()
+        || !is_valid_managed_generation_id(&marker.generation_id)
+    {
+        return None;
+    }
+
+    if let Some(env_gen) = env_generation
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && env_gen != marker.generation_id
+    {
+        return None;
+    }
+
+    let expected_app_exe = Path::new(&marker.stable_app_path)
+        .join("Contents")
+        .join("MacOS")
+        .join("herdr-mcp");
+    let canonical_expected = std::fs::canonicalize(&expected_app_exe).ok()?;
+    if canonical_expected != canonical_exe {
+        return None;
+    }
+
+    let generation_dir = config_dir
+        .join("runtime")
+        .join("generations")
+        .join(&marker.generation_id);
+    let generation_exe = generation_dir.join("herdr-mcp");
+    let generation_present = std::fs::symlink_metadata(&generation_dir)
+        .is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::symlink_metadata(&generation_exe).is_ok_and(|metadata| metadata.is_file());
+    if !generation_present {
+        return None;
+    }
+
+    Some(marker.generation_id)
+}
+
+/// Generation identity of the running host binary, supporting both the classic
+/// `runtime/generations/rust-*/herdr-mcp` layout and the macOS
+/// `single_host_app_v1` stable `Herdr MCP.app` bundle layout verified against
+/// `<config_dir>/runtime/app-layout.json`.
+pub(crate) fn managed_host_generation_for_config(
+    executable: &Path,
+    config_dir: &Path,
+    env_generation: Option<&str>,
+) -> String {
+    let direct = managed_host_generation(executable);
+    if direct != DEFAULT_RUNTIME_GENERATION {
+        return direct;
+    }
+    managed_single_host_app_generation(executable, config_dir, env_generation)
+        .unwrap_or_else(|| DEFAULT_RUNTIME_GENERATION.to_owned())
+}
+
 /// Resolve the base runtime generation for a fresh daemon start.
 ///
 /// The env-default placeholder (`local-mcp-active`) must follow the exact
@@ -2455,5 +2554,95 @@ mod tests {
             captured, expected,
             "a launch through runtime/current must capture the real generation"
         );
+    }
+
+    #[test]
+    fn managed_host_generation_accepts_verified_single_host_app_v1_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-managed-app-generation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let config_dir = root.join("config");
+        let generation_dir = config_dir
+            .join("runtime")
+            .join("generations")
+            .join("rust-a9d3ab064684f89a");
+        std::fs::create_dir_all(&generation_dir).unwrap();
+        std::fs::write(generation_dir.join("herdr-mcp"), b"image").unwrap();
+
+        let app_bundle = root.join("Applications").join("Herdr MCP.app");
+        let app_macos = app_bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&app_macos).unwrap();
+        let app_exe = app_macos.join("herdr-mcp");
+        std::fs::write(&app_exe, b"image").unwrap();
+
+        let marker = serde_json::json!({
+            "schema_version": 1,
+            "layout": "single_host_app_v1",
+            "stable_app_path": app_bundle.to_string_lossy(),
+            "generation_id": "rust-a9d3ab064684f89a",
+            "manifest_sha256": "deadbeef",
+            "executable_sha256": "cafebabe",
+            "cdhash": "1234",
+            "certificate_fingerprint": "ABCD",
+            "designated_requirement": "identifier \"dev.herdr.mcp\""
+        });
+        std::fs::write(
+            config_dir.join("runtime").join("app-layout.json"),
+            serde_json::to_vec_pretty(&marker).unwrap(),
+        )
+        .unwrap();
+
+        // Real single_host_app_v1 launch with matching env generation.
+        assert_eq!(
+            managed_host_generation_for_config(
+                &app_exe,
+                &config_dir,
+                Some("rust-a9d3ab064684f89a"),
+            ),
+            "rust-a9d3ab064684f89a"
+        );
+
+        // Also works when env generation is omitted for the verified app bundle.
+        assert_eq!(
+            managed_host_generation_for_config(&app_exe, &config_dir, None),
+            "rust-a9d3ab064684f89a"
+        );
+
+        // Mismatched env generation is rejected.
+        assert_eq!(
+            managed_host_generation_for_config(&app_exe, &config_dir, Some("rust-other0000000000"),),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
+        // Unmanaged dev/test binary on the same machine must never claim the app generation.
+        let elsewhere = root.join("elsewhere").join("herdr-mcp");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, b"image").unwrap();
+        assert_eq!(
+            managed_host_generation_for_config(
+                &elsewhere,
+                &config_dir,
+                Some("rust-a9d3ab064684f89a"),
+            ),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
+        // Missing generation image in runtime/generations/<id> is rejected.
+        std::fs::remove_file(generation_dir.join("herdr-mcp")).unwrap();
+        assert_eq!(
+            managed_host_generation_for_config(
+                &app_exe,
+                &config_dir,
+                Some("rust-a9d3ab064684f89a"),
+            ),
+            DEFAULT_RUNTIME_GENERATION
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

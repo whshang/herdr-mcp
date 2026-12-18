@@ -756,13 +756,20 @@ where
 {
     let host_status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
     let tcc_guard = InProcessTccGuard::activate();
+    let runtime_paths = RuntimePaths::discover()?;
     // Capture and validate the running binary's generation once, before any
     // readiness or Link work, so no Link attempt can re-derive a different one.
     let host_generation = std::env::current_exe()
-        .map(|executable| crate::link::daemon::managed_host_generation(&executable))
+        .map(|executable| {
+            crate::link::daemon::managed_host_generation_for_config(
+                &executable,
+                &runtime_paths.config_dir,
+                crate::runtime_meta::runtime_generation().as_deref(),
+            )
+        })
         .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
     let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
-        &RuntimePaths::discover()?,
+        &runtime_paths,
         &host_generation,
     ));
     let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
