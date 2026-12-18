@@ -921,6 +921,7 @@ function createWakeContentHarness(options = {}) {
       },
     },
     TextEncoder,
+    Uint8Array,
     KeyboardEvent: class KeyboardEvent {
       constructor(type, init = {}) {
         this.type = type;
@@ -963,6 +964,15 @@ function createWakeContentHarness(options = {}) {
         return null;
       },
       querySelectorAll(sel) {
+        if (site === "gemini" && sel.includes("conversation-container")) {
+          return [{
+            tagName: "DIV",
+            id: "turn-1",
+            isConnected: true,
+            offsetParent: {},
+            getAttribute: (name) => (name === "id" ? "turn-1" : name === "class" ? "conversation-container" : null),
+          }];
+        }
         if (site === "gemini" && (sel.includes("ql-editor") || sel.includes("contenteditable"))) return [inputEl];
         if (sel.includes("Send") || sel.includes("send-button")) return [sendButton];
         if (sel.includes("Google Account")) {
@@ -970,7 +980,7 @@ function createWakeContentHarness(options = {}) {
             isConnected: true,
             offsetParent: {},
             closest: (s) => (s.includes("header") || s.includes("gb") ? { tagName: "HEADER" } : null),
-            getAttribute: () => "Google Account: user@example.com",
+            getAttribute: (name) => (name === "aria-label" ? "Google Account: user@example.com" : null),
           }];
         }
         return [];

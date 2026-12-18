@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.268";
+const H2W_CONTENT_VERSION = "0.1.269";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -6850,7 +6850,8 @@ function normalizeHerdrMentionAlias(value) {
     // Never attempt to associate a ChatGPT route when no authenticated
     // identity is available. A fresh tab can have conflicting login endpoints
     // during an account switch; report only a bounded diagnostic state.
-    if (ADAPTER.name === "chatgpt" && !accountNativeIdentity) {
+    if ((ADAPTER.name === "chatgpt" || ADAPTER?.policy?.requireHydratedConversationForRegistration === true)
+        && !accountNativeIdentity) {
       if (registrationAttempt < browserRegistrationAttempt || ADAPTER.getConversationKey() !== convKey) {
         return null;
       }
@@ -6973,6 +6974,17 @@ function normalizeHerdrMentionAlias(value) {
       lastBrowserRegistrationStatus = "project_changed";
       invalidateLocalRegistration({ clearConvKey: true });
       clearBrowserRegistrationScope(registrationAttempt);
+      return null;
+    }
+    if (ADAPTER?.policy?.requireHydratedConversationForRegistration === true
+        && typeof ADAPTER.isConversationReadyForRegistration === "function"
+        && !ADAPTER.isConversationReadyForRegistration()) {
+      lastBrowserRegistrationStatus = "provider_readback_unavailable";
+      if (registeredConvKey === convKey) {
+        invalidateLocalRegistration({ clearConvKey: true });
+      }
+      if (typeof registrationAttempt === "number") clearBrowserRegistrationScope(registrationAttempt);
+      else clearBrowserRegistrationScope();
       return null;
     }
     const response = await sendBg({
