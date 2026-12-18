@@ -1677,11 +1677,14 @@ mod tests {
         use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
         use serde_json::json;
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+        });
         let resp = client
             .post(format!("http://{}/mcp", runtime.tailnet_addr))
             .header(HOST, &runtime.expected_tailnet_host)
@@ -1727,7 +1730,7 @@ mod tests {
         keys.sign_direct_token(&claims)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn revocation_exit_pushes_device_revoked_to_local_runtime_immediately() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1853,14 +1856,16 @@ mod tests {
         ));
 
         // Wait for Link WSS to reach Online and initial tick 0 snapshot to arrive.
+        // Allow 20s for multi-client TLS/root-store init and loopback health probes
+        // under heavy Windows CI runner contention.
         tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(20),
             online_rx.wait_for(|&online| online),
         )
         .await
         .expect("Link should reach Online")
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while !runtime.admission.summary().initialized {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -1917,7 +1922,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn revocation_exit_final_sync_timeout_still_fails_closed_without_blocking_shutdown() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2044,13 +2049,13 @@ mod tests {
         ));
 
         tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(20),
             online_rx.wait_for(|&online| online),
         )
         .await
         .expect("Link should reach Online")
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while !runtime.admission.summary().initialized {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
