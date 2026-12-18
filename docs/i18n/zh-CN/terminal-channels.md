@@ -76,6 +76,8 @@
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+| `view.format` | `unsupported` | `unsupported` | `unsupported` | `read` | `unsupported` |
+| `view.blob_read` | `unsupported` | `unsupported` | `unsupported` | `read` | `unsupported` |
 
 在 `terminal.list`、`herdr_methods` 与 `herdr_inspect` 中，`delivery_state_max` 表示写动词的协议上限，而非当前端点可用性；实时可用性请查看 `capabilities`（例如未 opt-in 的 `tmux` 写动词会报 `unavailable`）。
 
@@ -101,7 +103,7 @@
 - **Herdr App / `herdr-core`（`hc`）**：
   - 支持 `list`/`get`/`read`/`search`，以及全部结算为 `delivered` 的 `run`、`send`（需 `if` 条件）、`keys`（`allow_submit: true` / `allow_interrupt: true`）、`kill`（仅本机回环，需 `client_request_id`）与受管 `rm`；`dispatch_agent` 不受支持（`agent_identity_unverifiable`），因 `herdr-core` 不提供权威实时代理身份。
 - **Superlogical Rex（`rex`）**：
-  - 通过 Unix socket `/api/control` 上的 `rex.control.v1` WebSocket 连接（兼容 API revision `12`–`24`）。`run` 与 `send` 结算为 `delivered`；`keys` 与 `kill` 结算为 `accepted`（`delivery_accepted`）。`send`、`keys`、`kill` 均要求持久化创建回执（已有或仅带标签的块报 `creation_receipt_missing`）以及显式 `backend_instance`。
+  - 通过 Unix socket `/api/control` 上的 `rex.control.v1` WebSocket 连接（兼容 API revision `12`–`24`）。`run` 与 `send` 结算为 `delivered`；`keys` 与 `kill` 结算为 `accepted`（`delivery_accepted`）。`send`、`keys`、`kill` 均要求持久化创建回执（已有或仅带标签的块报 `creation_receipt_missing`）以及显式 `backend_instance`。只读富格式快照（`view.format`，支持 `format: "html" | "vt"` 并显式标记 `plain_text: false`）与截断分页读取（`view.blob_read`）共用同一 `rex_ref_v1` 与 `object_generation`，不改变纯文本 `terminal.read` 行为。
 
 ## 登记外部终端与远程准入配置
 

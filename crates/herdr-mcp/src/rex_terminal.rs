@@ -418,6 +418,8 @@ pub(crate) fn capabilities_json() -> Value {
         "send_text": "supported",
         "exec": "supported",
         "dispatch_agent": "unsupported",
+        "view.format": "supported",
+        "view.blob_read": "supported",
     })
 }
 
@@ -2194,6 +2196,20 @@ async fn rex_terminal_readonly_call_inner(
             )
             .await
         }
+        "view_format" => {
+            tokio::time::timeout(
+                overall,
+                op_view_format_with_scope(endpoint, &params, allowed_objects),
+            )
+            .await
+        }
+        "view_blob_read" => {
+            tokio::time::timeout(
+                overall,
+                op_view_blob_read_with_scope(endpoint, &params, allowed_objects),
+            )
+            .await
+        }
         other => return Err(refuse_write(other)),
     };
     match result {
@@ -2852,6 +2868,575 @@ async fn op_read_with_scope(
             "lines_requested": read_params.lines,
             "revision": target.revision,
             "snapshot_id": read.snapshot_id,
+            "nesting": nesting_relation_json(),
+            "capabilities": capabilities_json(),
+        }))
+    }
+    .await;
+    session.close().await;
+    result
+}
+
+#[cfg(unix)]
+fn truncate_utf8_bytes(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
+        return text;
+    }
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(unix)]
+fn extract_rex_endpoint_gen_prefix(raw: &str) -> &str {
+    raw.split_once(":session:")
+        .map_or(raw, |(prefix, _)| prefix)
+}
+
+#[cfg(unix)]
+fn parse_view_max_bytes(object: &serde_json::Map<String, Value>) -> Result<u64, RexError> {
+    match object.get("max_bytes") {
+        None | Some(Value::Null) => Ok(DEFAULT_READ_BYTES),
+        Some(value) => {
+            let Some(n) = value.as_u64() else {
+                return Err(RexError::new(
+                    "invalid_params",
+                    format!("max_bytes must be an integer in 1..={MAX_READ_BYTES}"),
+                ));
+            };
+            if !(1..=MAX_READ_BYTES).contains(&n) {
+                return Err(RexError::new(
+                    "invalid_params",
+                    format!("max_bytes must be an integer in 1..={MAX_READ_BYTES}"),
+                ));
+            }
+            Ok(n)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn parse_view_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, RexError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(RexError::new(
+            "invalid_params",
+            format!("{key} must be a boolean"),
+        )),
+    }
+}
+
+/// Zero-connection pre-flight generation & allowlist check for `terminal.view.*`.
+/// Rejects invalid prefixes, conflicting `terminal_ref` vs `expected_generation`,
+/// mismatched `endpoint_identity`, and stale socket `dev`/`ino` fingerprints via
+/// `admit_socket` (`lstat` only) before opening any WebSocket connection.
+#[cfg(unix)]
+fn precheck_rex_view_generation(
+    endpoint: &RexEndpoint,
+    object: &serde_json::Map<String, Value>,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(), RexError> {
+    let raw_terminal_ref = object
+        .get("terminal_ref")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let raw_target = object
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let expected_generation = object
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+
+    if raw_terminal_ref.is_none() && raw_target.is_none() {
+        return Err(RexError::new(
+            "invalid_params",
+            "requires 'target' (e.g. 'rex:session:<uuid>/block:<uuid>') or 'terminal_ref'",
+        ));
+    }
+    if let Some(expected) = expected_generation
+        && !expected.starts_with("rexgen_")
+    {
+        return Err(RexError::new(
+            "invalid_params",
+            "expected_generation for Rex must start with 'rexgen_'",
+        ));
+    }
+
+    let parsed_ref = if let Some(raw_ref) = raw_terminal_ref {
+        let parsed = parse_terminal_ref(raw_ref)?;
+        if parsed.backend_instance != endpoint.alias {
+            return Err(RexError::new(
+                "invalid_params",
+                "terminal_ref belongs to a different rex endpoint alias",
+            ));
+        }
+        if parsed.endpoint_identity != endpoint.hashed_endpoint_identity() {
+            return Err(RexError::new(
+                "stale_target",
+                "terminal_ref endpoint_identity no longer matches registered endpoint",
+            ));
+        }
+        if let Some(expected) = expected_generation {
+            let ref_obj_gen = format!(
+                "{}:{}:{}",
+                parsed.endpoint_generation, parsed.session_id, parsed.block_id
+            );
+            if expected != parsed.endpoint_generation && expected != ref_obj_gen {
+                return Err(RexError::new(
+                    "stale_target",
+                    "expected_generation does not match terminal_ref endpoint/block generation",
+                ));
+            }
+        }
+        if !rex_block_is_allowed(allowed_objects, &parsed.session_id, &parsed.block_id) {
+            return Err(RexError::new(
+                "remote_object_not_allowed",
+                format!(
+                    "remote caller is not allowed to read object '{}/{}' on endpoint '{}'",
+                    parsed.session_id, parsed.block_id, endpoint.alias
+                ),
+            ));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    if let Some(raw_target) = raw_target {
+        match parse_rex_target_selector(raw_target)? {
+            RexTargetSelector::CanonicalSession { .. } | RexTargetSelector::HumanSession { .. } => {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "view requires a block target: rex:session:<uuid>/block:<uuid>",
+                ));
+            }
+            RexTargetSelector::HumanBlock { alias, .. } => {
+                if alias != endpoint.alias {
+                    return Err(RexError::new(
+                        "invalid_params",
+                        format!(
+                            "target alias {alias:?} does not match selected rex endpoint {:?}",
+                            endpoint.alias
+                        ),
+                    ));
+                }
+            }
+            RexTargetSelector::CanonicalBlock {
+                session_id,
+                block_id,
+            } => {
+                if let Some(parsed) = parsed_ref.as_ref()
+                    && (parsed.session_id != session_id || parsed.block_id != block_id)
+                {
+                    return Err(RexError::new(
+                        "invalid_params",
+                        format!(
+                            "target {:?} conflicts with terminal_ref object {:?}",
+                            canonical_address(&session_id, &block_id),
+                            canonical_address(&parsed.session_id, &parsed.block_id)
+                        ),
+                    ));
+                }
+                if let Some(expected) = expected_generation
+                    && expected.contains(":session:")
+                    && !expected.ends_with(&format!(":{session_id}:{block_id}"))
+                {
+                    return Err(RexError::new(
+                        "stale_target",
+                        "expected_generation object does not match target block",
+                    ));
+                }
+                if !rex_block_is_allowed(allowed_objects, &session_id, &block_id) {
+                    return Err(RexError::new(
+                        "remote_object_not_allowed",
+                        format!(
+                            "remote caller is not allowed to read object '{session_id}/{block_id}' on endpoint '{}'",
+                            endpoint.alias
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let fingerprint = admit_socket(&endpoint.socket_path, &endpoint.alias)?;
+    let suffix = format!("_{}_{}", fingerprint.dev, fingerprint.ino);
+    if let Some(parsed) = parsed_ref.as_ref()
+        && !parsed.endpoint_generation.ends_with(&suffix)
+    {
+        return Err(RexError::new(
+            "stale_target",
+            "rex server generation changed since terminal_ref was issued (socket fingerprint mismatch)",
+        ));
+    }
+    if let Some(expected) = expected_generation
+        && !extract_rex_endpoint_gen_prefix(expected).ends_with(&suffix)
+    {
+        return Err(RexError::new(
+            "stale_target",
+            "expected_generation does not match the live rex endpoint generation (socket fingerprint mismatch)",
+        ));
+    }
+    Ok(())
+}
+
+/// Post-hello generation check before `resolve_rex_target` / `session.list_blocks`
+/// / `block.method` so a drifted `instance_id` or `started_at` on the same
+/// socket inode fails before any block enumeration or body read.
+#[cfg(unix)]
+fn precheck_live_session_generation(
+    session: &ReadSession,
+    object: &serde_json::Map<String, Value>,
+) -> Result<(), RexError> {
+    let live_ep_gen = endpoint_generation_string(&session.generation);
+    if let Some(raw_ref) = object
+        .get("terminal_ref")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        let parsed = parse_terminal_ref(raw_ref)?;
+        if parsed.endpoint_generation != live_ep_gen {
+            return Err(RexError::new(
+                "stale_target",
+                "rex server generation changed since terminal_ref was issued (server restarted or recreated)",
+            ));
+        }
+    }
+    if let Some(expected) = object
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        && extract_rex_endpoint_gen_prefix(expected) != live_ep_gen
+    {
+        return Err(RexError::new(
+            "stale_target",
+            "expected_generation does not match the live rex endpoint generation (server restarted or object replaced)",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn op_view_format_with_scope(
+    endpoint: &RexEndpoint,
+    params: &Value,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Value, RexError> {
+    check_local_only(params.get("machine").and_then(Value::as_str))?;
+    let object = params.as_object().cloned().unwrap_or_default();
+    let content_format = match object.get("format").and_then(Value::as_str) {
+        Some(fmt @ ("html" | "vt")) => fmt,
+        _ => {
+            return Err(RexError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.view.format requires 'format' to be 'html' or 'vt'",
+            ));
+        }
+    };
+    let max_bytes = parse_view_max_bytes(&object)?;
+    let trim = parse_view_bool(&object, "trim", true)?;
+    let unwrap = parse_view_bool(&object, "unwrap", true)?;
+    let expected_generation = object
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+
+    precheck_rex_view_generation(endpoint, &object, allowed_objects)?;
+
+    let mut session = open_read_session(endpoint).await?;
+    let result = async {
+        precheck_live_session_generation(&session, &object)?;
+        let target = resolve_rex_target(endpoint, &mut session, &object, true).await?;
+        let (block_id, block) = match (target.block_id.clone(), target.block) {
+            (Some(block_id), Some(block)) => (block_id, block),
+            _ => {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "view.format requires a block component: rex:session:<uuid>/block:<uuid>",
+                ));
+            }
+        };
+        if !rex_block_is_allowed(allowed_objects, &target.session_id, &block_id) {
+            return Err(RexError::new(
+                "remote_object_not_allowed",
+                format!(
+                    "remote caller is not allowed to read object '{}/{}' on endpoint '{}'",
+                    target.session_id, block_id, endpoint.alias
+                ),
+            ));
+        }
+        validate_expected_generation(
+            &session,
+            expected_generation,
+            Some(&target.session_id),
+            Some(&block_id),
+        )?;
+        ensure_terminal_block(&block_id, &block)?;
+
+        let head_cap = max_bytes.min(SERVER_MAX_FORMAT_BYTES);
+        let reply = session
+            .block_method(
+                &target.session_id,
+                &block_id,
+                "format",
+                json!({
+                    "format": content_format,
+                    "max_bytes": head_cap,
+                    "trim": trim,
+                    "unwrap": unwrap,
+                }),
+            )
+            .await?;
+
+        let raw_content = reply
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RexError::new("protocol_error", "format reply carries no content string")
+            })?;
+        let total_bytes = reply
+            .get("total")
+            .and_then(Value::as_u64)
+            .unwrap_or(raw_content.len() as u64);
+        let blob_id = reply.get("id").and_then(Value::as_u64);
+        let content = truncate_utf8_bytes(raw_content, max_bytes as usize).to_string();
+        let bytes_returned = content.len() as u64;
+        let client_clipped = content.len() < raw_content.len();
+        let wire_eof = reply.get("eof").and_then(Value::as_bool);
+
+        let (truncated, complete, eof, next_offset) = if blob_id.is_some() {
+            (true, false, false, Some(bytes_returned))
+        } else if client_clipped || wire_eof == Some(false) || bytes_returned < total_bytes {
+            (true, false, false, None)
+        } else {
+            (false, true, true, None)
+        };
+
+        let snapshot = snapshot_id(
+            &session.generation,
+            &target.session_id,
+            &block_id,
+            target.revision,
+            &content,
+        );
+        let canonical = canonical_address(&target.session_id, &block_id);
+        let obj_gen = object_generation_string(&session.generation, &target.session_id, &block_id);
+        let terminal_ref =
+            terminal_ref_for(endpoint, &session.generation, &target.session_id, &block_id);
+
+        Ok(json!({
+            "ok": true,
+            "runtime": "rex",
+            "fallback_allowed": false,
+            "backend_instance": endpoint.alias,
+            "endpoint_identity": endpoint.hashed_endpoint_identity(),
+            "endpoint_generation": generation_json(&session.generation),
+            "endpoint_generation_string": endpoint_generation_string(&session.generation),
+            "object_generation": obj_gen,
+            "pane_id": block_id,
+            "target": canonical,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "rex",
+                "backend_instance": endpoint.alias,
+                "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                "endpoint_generation": endpoint_generation_string(&session.generation),
+                "object_id": block_id,
+                "object_generation": obj_gen,
+            },
+            "plain_text": false,
+            "format": content_format,
+            "content_format": content_format,
+            "content": content,
+            "status": if truncated { "truncated" } else { "complete" },
+            "complete": complete,
+            "truncated": truncated,
+            "eof": eof,
+            "blob_id": blob_id,
+            "next_offset": next_offset,
+            "total_bytes": total_bytes,
+            "bytes_returned": bytes_returned,
+            "max_bytes": max_bytes,
+            "trim": trim,
+            "unwrap": unwrap,
+            "revision": target.revision,
+            "snapshot_id": snapshot,
+            "nesting": nesting_relation_json(),
+            "capabilities": capabilities_json(),
+        }))
+    }
+    .await;
+    session.close().await;
+    result
+}
+
+#[cfg(unix)]
+async fn op_view_blob_read_with_scope(
+    endpoint: &RexEndpoint,
+    params: &Value,
+    allowed_objects: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Value, RexError> {
+    check_local_only(params.get("machine").and_then(Value::as_str))?;
+    let object = params.as_object().cloned().unwrap_or_default();
+    let blob_id = object
+        .get("blob_id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            RexError::new(
+                "invalid_params",
+                "herdr_mcp.terminal.view.blob_read requires a non-negative integer 'blob_id'",
+            )
+        })?;
+    let offset = match object.get("offset") {
+        None | Some(Value::Null) => 0,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            RexError::new("invalid_params", "offset must be a non-negative integer")
+        })?,
+    };
+    let max_bytes = parse_view_max_bytes(&object)?;
+    let expected_generation = object
+        .get("expected_generation")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+
+    precheck_rex_view_generation(endpoint, &object, allowed_objects)?;
+
+    let mut session = open_read_session(endpoint).await?;
+    let result = async {
+        precheck_live_session_generation(&session, &object)?;
+        let target = resolve_rex_target(endpoint, &mut session, &object, true).await?;
+        let (block_id, block) = match (target.block_id.clone(), target.block) {
+            (Some(block_id), Some(block)) => (block_id, block),
+            _ => {
+                return Err(RexError::new(
+                    "invalid_target",
+                    "view.blob_read requires a block component: rex:session:<uuid>/block:<uuid>",
+                ));
+            }
+        };
+        if !rex_block_is_allowed(allowed_objects, &target.session_id, &block_id) {
+            return Err(RexError::new(
+                "remote_object_not_allowed",
+                format!(
+                    "remote caller is not allowed to read object '{}/{}' on endpoint '{}'",
+                    target.session_id, block_id, endpoint.alias
+                ),
+            ));
+        }
+        validate_expected_generation(
+            &session,
+            expected_generation,
+            Some(&target.session_id),
+            Some(&block_id),
+        )?;
+        ensure_terminal_block(&block_id, &block)?;
+
+        let reply = session
+            .block_method(
+                &target.session_id,
+                &block_id,
+                "blob_read",
+                json!({
+                    "id": blob_id,
+                    "offset": offset,
+                    "max_bytes": max_bytes,
+                }),
+            )
+            .await
+            .map_err(|error| {
+                if error.kind == "unsupported" {
+                    RexError::new(
+                        "unsupported",
+                        "rex server does not support blob_read for paginated view reads; refusing to guess",
+                    )
+                } else {
+                    error
+                }
+            })?;
+
+        let raw_data = reply
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RexError::new("protocol_error", "blob_read reply carries no data string")
+            })?;
+        let data = truncate_utf8_bytes(raw_data, max_bytes as usize).to_string();
+        let bytes_returned = data.len() as u64;
+        let client_clipped = data.len() < raw_data.len();
+        let total_bytes = reply.get("total").and_then(Value::as_u64);
+        let wire_eof = reply.get("eof").and_then(Value::as_bool);
+
+        let eof = if client_clipped {
+            false
+        } else {
+            wire_eof.unwrap_or_else(|| {
+                total_bytes.is_some_and(|total| offset.saturating_add(bytes_returned) >= total)
+            })
+        };
+        let complete = eof;
+        let truncated = !eof;
+        let next_offset = if eof {
+            None
+        } else {
+            Some(offset.saturating_add(bytes_returned))
+        };
+
+        let snapshot = snapshot_id(
+            &session.generation,
+            &target.session_id,
+            &block_id,
+            target.revision,
+            &data,
+        );
+        let canonical = canonical_address(&target.session_id, &block_id);
+        let obj_gen = object_generation_string(&session.generation, &target.session_id, &block_id);
+        let terminal_ref =
+            terminal_ref_for(endpoint, &session.generation, &target.session_id, &block_id);
+
+        Ok(json!({
+            "ok": true,
+            "runtime": "rex",
+            "fallback_allowed": false,
+            "backend_instance": endpoint.alias,
+            "endpoint_identity": endpoint.hashed_endpoint_identity(),
+            "endpoint_generation": generation_json(&session.generation),
+            "endpoint_generation_string": endpoint_generation_string(&session.generation),
+            "object_generation": obj_gen,
+            "pane_id": block_id,
+            "target": canonical,
+            "terminal_ref": terminal_ref,
+            "identity": {
+                "backend_kind": "rex",
+                "backend_instance": endpoint.alias,
+                "endpoint_identity": endpoint.hashed_endpoint_identity(),
+                "endpoint_generation": endpoint_generation_string(&session.generation),
+                "object_id": block_id,
+                "object_generation": obj_gen,
+            },
+            "plain_text": false,
+            "blob_id": blob_id,
+            "offset": offset,
+            "next_offset": next_offset,
+            "data": data,
+            "content": data,
+            "bytes_returned": bytes_returned,
+            "max_bytes": max_bytes,
+            "total_bytes": total_bytes,
+            "eof": eof,
+            "complete": complete,
+            "truncated": truncated,
+            "status": if truncated { "truncated" } else { "complete" },
+            "revision": target.revision,
+            "snapshot_id": snapshot,
             "nesting": nesting_relation_json(),
             "capabilities": capabilities_json(),
         }))
