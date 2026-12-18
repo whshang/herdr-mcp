@@ -24,7 +24,8 @@ use super::{
     TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD,
     TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
     TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_VIEW_BLOB_READ_METHOD, TERMINAL_VIEW_FORMAT_METHOD, TERMINAL_WAIT_METHOD,
     TEXT_READ_METHOD, TEXT_WRITE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD,
     WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD,
     WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD, WORK_PICKUP_METHOD,
@@ -1395,6 +1396,49 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
             }
         }),
         json!({
+            "method": TERMINAL_VIEW_FORMAT_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only styled view snapshot (HTML or VT) of one Rex terminal block. Reuses rex_ref_v1 and object_generation, marks plain_text=false, and never modifies default plain-text terminal.read. Non-Rex targets fail closed with capability_unavailable and candidates=[rex] before any backend I/O; stale expected_generation fails closed without touching Rex. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'rex:session:<uuid>/block:<uuid>' or exact selector 'rex:<alias>/<session-label>/<block-label>'."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list ('rex_ref_v1|...')."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "format": {"type": "string", "enum": ["html", "vt"]},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144},
+                    "trim": {"type": ["boolean", "null"]},
+                    "unwrap": {"type": ["boolean", "null"]}
+                },
+                "required": ["format"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": TERMINAL_VIEW_BLOB_READ_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Explicit read-only paginated blob reader for a truncated Rex terminal.view.format response, bound to the same rex_ref_v1 and object_generation. Fails explicitly with unsupported when the Rex server lacks blob_read. Non-Rex targets fail closed with capability_unavailable before any backend I/O. fallback_allowed=false.",
+            "params": {
+                "properties": {
+                    "machine": {"type": ["string", "null"]},
+                    "backend_instance": {"type": ["string", "null"], "maxLength": 64},
+                    "target": {"type": ["string", "null"], "maxLength": 256, "description": "Canonical 'rex:session:<uuid>/block:<uuid>' or exact selector 'rex:<alias>/<session-label>/<block-label>'."},
+                    "terminal_ref": {"type": ["string", "null"], "maxLength": 512, "description": "Stable generation-bound reference returned by herdr_mcp.terminal.list ('rex_ref_v1|...')."},
+                    "expected_generation": {"type": ["string", "null"], "maxLength": 256},
+                    "blob_id": {"type": "integer", "minimum": 0},
+                    "offset": {"type": ["integer", "null"], "minimum": 0},
+                    "max_bytes": {"type": ["integer", "null"], "minimum": 1, "maximum": 262144}
+                },
+                "required": ["blob_id"],
+                "empty": false
+            }
+        }),
+        json!({
             "method": TERMINAL_SEARCH_METHOD,
             "source": "herdr_mcp_local",
             "schema_version": 1,
@@ -1837,6 +1881,8 @@ mod tests {
             TERMINAL_LIST_METHOD,
             TERMINAL_GET_METHOD,
             TERMINAL_READ_METHOD,
+            TERMINAL_VIEW_FORMAT_METHOD,
+            TERMINAL_VIEW_BLOB_READ_METHOD,
             TERMINAL_SEARCH_METHOD,
         ] {
             let schema = method_schema(method);
