@@ -17,13 +17,15 @@ use super::{
     CORE_TERMINALS_LIST_METHOD, CORE_TERMINALS_READ_METHOD, CORE_TERMINALS_SEND_METHOD,
     DOUBAO_IMAGE_GENERATE_METHOD, DOUBAO_IMAGE_STATUS_METHOD, EXEC_WAIT_METHOD,
     GITHUB_STATUS_METHOD, LOCAL_DESCRIBE_METHOD, LOCAL_LIST_METHOD, LOCAL_LOAD_METHOD,
-    ORCHESTRATION_LEASE_ACQUIRE_METHOD, ORCHESTRATION_LEASE_LIST_METHOD,
-    ORCHESTRATION_LEASE_RELEASE_METHOD, ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD,
-    REQUEST_STATUS_METHOD, TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD,
-    TERMINAL_EXEC_METHOD, TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD,
-    TERMINAL_LABEL_METHOD, TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD,
-    TERMINAL_RM_METHOD, TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
-    TERMINAL_WAIT_METHOD, TEXT_READ_METHOD, TEXT_WRITE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD,
+    MACHINE_EXEC_METHOD, MACHINE_FILE_EDIT_METHOD, MACHINE_FILE_READ_METHOD,
+    MACHINE_FILE_WRITE_METHOD, MACHINE_LIST_METHOD, ORCHESTRATION_LEASE_ACQUIRE_METHOD,
+    ORCHESTRATION_LEASE_LIST_METHOD, ORCHESTRATION_LEASE_RELEASE_METHOD,
+    ORCHESTRATION_LEASE_RENEW_METHOD, PLANNING_ADVISE_METHOD, REQUEST_STATUS_METHOD,
+    TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD,
+    TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+    TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
+    TEXT_READ_METHOD, TEXT_WRITE_METHOD, WORK_MEMORY_APPEND_EVIDENCE_METHOD,
     WORK_MEMORY_APPEND_TURN_METHOD, WORK_MEMORY_BIND_METHOD, WORK_MEMORY_CHECKPOINT_PUT_METHOD,
     WORK_MEMORY_RESUME_METHOD, WORK_MEMORY_SEARCH_METHOD, WORK_PICKUP_METHOD,
     WORKSTATION_PREFLIGHT_METHOD,
@@ -242,6 +244,91 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
                 "required": [],
                 "empty": false,
             },
+        }),
+        json!({
+            "method": MACHINE_LIST_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Return a partitioned read-only inventory of local workstation, enrolled Edge devices, and local herdr-core hc_machines without merging namespaces.",
+            "params": {
+                "properties": {},
+                "required": [],
+                "empty": true
+            }
+        }),
+        json!({
+            "method": MACHINE_EXEC_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Run a non-interactive command on the native workstation/enrolled-device policy plane (reusing herdr_exec root allowlist, lease, and TCC gates). Cross-plane terminal_ref and S4 hc_machine remote execution are refused.",
+            "params": {
+                "properties": {
+                    "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "command": {"type": ["string", "null"], "minLength": 1},
+                    "steps": {"type": ["array", "null"], "items": {"type": "object"}},
+                    "project_root": {"type": ["string", "null"], "minLength": 1},
+                    "workspace": {"type": ["string", "null"], "minLength": 1},
+                    "timeout_ms": {"type": ["integer", "null"]}
+                },
+                "required": [],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": MACHINE_FILE_READ_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "read_only",
+            "description": "Read a bounded file on the native workstation/enrolled-device policy plane (reusing herdr_fs_read root allowlist, secret-path, and TCC gates).",
+            "params": {
+                "properties": {
+                    "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "path": {"type": "string", "minLength": 1},
+                    "start_line": {"type": ["integer", "null"]},
+                    "end_line": {"type": ["integer", "null"]},
+                    "max_bytes": {"type": ["integer", "null"]}
+                },
+                "required": ["path"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": MACHINE_FILE_WRITE_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Write a file on the native workstation/enrolled-device policy plane (reusing herdr_fs_write root allowlist, lease, overwrite/dirty-check, and TCC gates).",
+            "params": {
+                "properties": {
+                    "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "path": {"type": "string", "minLength": 1},
+                    "content": {"type": "string"},
+                    "overwrite": {"type": ["boolean", "null"]},
+                    "confirm_dirty": {"type": ["boolean", "null"]}
+                },
+                "required": ["path", "content"],
+                "empty": false
+            }
+        }),
+        json!({
+            "method": MACHINE_FILE_EDIT_METHOD,
+            "source": "herdr_mcp_local",
+            "schema_version": 1,
+            "access": "write",
+            "description": "Edit a file on the native workstation/enrolled-device policy plane (reusing herdr_fs_edit root allowlist, lease, dirty-check, and TCC gates).",
+            "params": {
+                "properties": {
+                    "device": {"type": ["string", "null"], "minLength": 5, "maxLength": 64},
+                    "path": {"type": "string", "minLength": 1},
+                    "old_string": {"type": "string", "minLength": 1},
+                    "new_string": {"type": "string"},
+                    "confirm_dirty": {"type": ["boolean", "null"]}
+                },
+                "required": ["path", "old_string", "new_string"],
+                "empty": false
+            }
         }),
         json!({
             "method": REQUEST_STATUS_METHOD,

@@ -83,6 +83,11 @@ pub const TERMINAL_LABEL_METHOD: &str = "herdr_mcp.terminal.label";
 pub const TERMINAL_PUT_METHOD: &str = "herdr_mcp.terminal.put";
 pub const TERMINAL_EXEC_METHOD: &str = "herdr_mcp.terminal.exec";
 pub const TERMINAL_DISPATCH_AGENT_METHOD: &str = "herdr_mcp.terminal.dispatch_agent";
+pub const MACHINE_LIST_METHOD: &str = "herdr_mcp.machine.list";
+pub const MACHINE_EXEC_METHOD: &str = "herdr_mcp.machine.exec";
+pub const MACHINE_FILE_READ_METHOD: &str = "herdr_mcp.machine.file.read";
+pub const MACHINE_FILE_WRITE_METHOD: &str = "herdr_mcp.machine.file.write";
+pub const MACHINE_FILE_EDIT_METHOD: &str = "herdr_mcp.machine.file.edit";
 
 /// Read-only terminal methods. Their admission is local-loopback only, and
 /// that admission runs before any request-ledger replay so a relayed caller
@@ -148,6 +153,10 @@ pub fn is_core_observation_read_method(method: &str) -> bool {
 /// namespace identically before any ledger lookup or backend interaction.
 pub fn is_terminal_namespace_method(method: &str) -> bool {
     method.starts_with("herdr_mcp.terminal.")
+}
+
+pub fn is_machine_namespace_method(method: &str) -> bool {
+    method.starts_with("herdr_mcp.machine.")
 }
 
 mod schemas;
