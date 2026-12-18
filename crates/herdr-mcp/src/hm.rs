@@ -17302,15 +17302,7 @@ for cmd in cmds:
     fn s6b_hm_pty_lifecycle_via_terminal_router() {
         use fake_core::EnvVarGuard;
 
-        struct PtyShutdownGuard;
-        impl Drop for PtyShutdownGuard {
-            fn drop(&mut self) {
-                crate::pty_terminal::shutdown();
-            }
-        }
-
         let _env_guard = crate::test_env::lock();
-        let _pty_guard = PtyShutdownGuard;
 
         let root = std::env::temp_dir().join(format!("hm-s6b-pty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -17464,8 +17456,15 @@ for cmd in cmds:
         assert_eq!(rm_pty.exit_code, exit_code::OK, "{}", rm_pty.payload);
         assert_eq!(rm_pty.payload["data"]["removed"], json!(true));
         let _ = execute(&args(&["kill", &explicit_ref, "--confirm"]), false);
+        let rm_explicit = execute(&args(&["rm", &explicit_ref, "--confirm"]), false);
+        assert_eq!(
+            rm_explicit.exit_code,
+            exit_code::OK,
+            "{}",
+            rm_explicit.payload
+        );
+        assert_eq!(rm_explicit.payload["data"]["removed"], json!(true));
 
-        crate::pty_terminal::shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
