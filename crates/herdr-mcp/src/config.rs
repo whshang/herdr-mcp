@@ -284,6 +284,10 @@ pub struct TerminalsConfig {
     /// allowlist and remain local-loopback-only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remote_read_allowlist: BTreeMap<String, TerminalRemoteReadGrant>,
+    /// Optional explicit preference used only to disambiguate un-targeted
+    /// `herdr_mcp.terminal.run` when >=2 external backends are eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_run_backend: Option<String>,
 }
 
 impl TerminalsConfig {
@@ -292,6 +296,7 @@ impl TerminalsConfig {
             && self.tmux_write_opt_in.is_empty()
             && self.rex.is_empty()
             && self.remote_read_allowlist.is_empty()
+            && self.default_run_backend.is_none()
     }
 }
 
@@ -1001,6 +1006,9 @@ fn validate_config(config: &Config) -> Result<(), String> {
         }
     }
     validate_terminal_remote_read_allowlist(&config.terminals)?;
+    if let Some(default_run_backend) = config.terminals.default_run_backend.as_deref() {
+        parse_default_run_backend(default_run_backend)?;
+    }
     config
         .tailnet
         .validate_for_runtime(config.runtime_port, config.runtime_backend)?;
@@ -1142,6 +1150,37 @@ fn validate_terminal_remote_read_allowlist(terminals: &TerminalsConfig) -> Resul
         }
     }
     Ok(())
+}
+
+pub(crate) fn parse_default_run_backend(
+    raw: &str,
+) -> Result<(TerminalBackendKind, Option<&str>), String> {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(
+            "terminals.default_run_backend must be 1..=128 bytes without whitespace or control characters"
+                .to_owned(),
+        );
+    }
+    match raw {
+        "core" | "core:core" => Ok((TerminalBackendKind::Core, Some("core"))),
+        "tui" | "tui:tui" => Ok((TerminalBackendKind::Tui, Some("tui"))),
+        "rex" => Ok((TerminalBackendKind::Rex, None)),
+        "tmux" => Ok((TerminalBackendKind::Tmux, None)),
+        _ => {
+            if let Some(alias) = raw.strip_prefix("rex:") {
+                validate_terminal_endpoint_alias(alias, "terminals.default_run_backend")?;
+                return Ok((TerminalBackendKind::Rex, Some(alias)));
+            }
+            if let Some(alias) = raw.strip_prefix("tmux:") {
+                validate_terminal_endpoint_alias(alias, "terminals.default_run_backend")?;
+                return Ok((TerminalBackendKind::Tmux, Some(alias)));
+            }
+            Err(format!(
+                "terminals.default_run_backend '{raw}' must be 'core', 'tui', 'rex', 'tmux', 'rex:<alias>', or 'tmux:<alias>'"
+            ))
+        }
+    }
 }
 
 pub(crate) fn validate_terminal_endpoint_alias(alias: &str, namespace: &str) -> Result<(), String> {
@@ -2232,6 +2271,59 @@ device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
             assert!(
                 parse_json(&raw, &InstanceId::default_instance()).is_err(),
                 "expected invalid workspace_roots config to fail closed: {raw}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_run_backend_round_trip_and_validation() {
+        let root = unique_save_root("default-run-backend");
+        let cfg_path = root.join("config.json");
+        let mut cfg = Config::default();
+        cfg.terminals.default_run_backend = Some("rex:main".to_owned());
+        assert!(!cfg.terminals.is_empty());
+        cfg.save(&cfg_path).unwrap();
+
+        let (reloaded, source) =
+            Config::read_only_for_instance(&cfg_path, &InstanceId::default_instance()).unwrap();
+        assert_eq!(source, ReadOnlyConfigSource::Json);
+        assert_eq!(
+            reloaded.terminals.default_run_backend.as_deref(),
+            Some("rex:main")
+        );
+
+        for valid in [
+            "core",
+            "core:core",
+            "tui",
+            "tui:tui",
+            "rex",
+            "tmux",
+            "tmux:work",
+        ] {
+            let raw =
+                serde_json::json!({ "terminals": { "default_run_backend": valid } }).to_string();
+            assert!(
+                parse_json(&raw, &InstanceId::default_instance()).is_ok(),
+                "expected valid default_run_backend '{valid}'"
+            );
+        }
+        for invalid in [
+            "",
+            "pty",
+            "pty:pty",
+            "core:other",
+            "tui:other",
+            "unknown:a",
+            "rex:",
+        ] {
+            let raw =
+                serde_json::json!({ "terminals": { "default_run_backend": invalid } }).to_string();
+            assert!(
+                parse_json(&raw, &InstanceId::default_instance()).is_err(),
+                "expected invalid default_run_backend '{invalid}' to fail closed"
             );
         }
 
