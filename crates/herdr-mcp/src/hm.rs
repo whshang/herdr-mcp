@@ -9969,6 +9969,14 @@ pub(crate) mod tests {
             pub templates: Vec<Value>,
             /// Reply body for `machine.list`; empty means "no machines".
             pub machines: Vec<Value>,
+            /// Queued replies for `machine.exec` (popped FIFO; default ok=0 if empty).
+            pub machine_exec_replies: std::collections::VecDeque<Value>,
+            /// Simulated remote files keyed by `(machine_name, path)`.
+            pub remote_files: std::collections::HashMap<(String, String), String>,
+            pub recorded_machine_execs: Vec<Value>,
+            pub recorded_file_reads: Vec<Value>,
+            pub recorded_file_writes: Vec<Value>,
+            pub recorded_file_edits: Vec<Value>,
             /// When set, `templates.list` answers with this JSON-RPC error message
             /// instead of a template list (probe failure with a live stream).
             pub templates_error: Option<String>,
@@ -9987,6 +9995,10 @@ pub(crate) mod tests {
             pub run_rpcs: Arc<AtomicUsize>,
             pub send_rpcs: Arc<AtomicUsize>,
             pub keys_rpcs: Arc<AtomicUsize>,
+            pub machine_exec_rpcs: Arc<AtomicUsize>,
+            pub file_read_rpcs: Arc<AtomicUsize>,
+            pub file_write_rpcs: Arc<AtomicUsize>,
+            pub file_edit_rpcs: Arc<AtomicUsize>,
             shutdown: Arc<AtomicBool>,
             handle: Option<JoinHandle<()>>,
         }
@@ -10034,6 +10046,10 @@ pub(crate) mod tests {
                 let run_rpcs = Arc::new(AtomicUsize::new(0));
                 let send_rpcs = Arc::new(AtomicUsize::new(0));
                 let keys_rpcs = Arc::new(AtomicUsize::new(0));
+                let machine_exec_rpcs = Arc::new(AtomicUsize::new(0));
+                let file_read_rpcs = Arc::new(AtomicUsize::new(0));
+                let file_write_rpcs = Arc::new(AtomicUsize::new(0));
+                let file_edit_rpcs = Arc::new(AtomicUsize::new(0));
                 let shutdown = Arc::new(AtomicBool::new(false));
 
                 let state_bg = Arc::clone(&state);
@@ -10042,6 +10058,10 @@ pub(crate) mod tests {
                 let run_bg = Arc::clone(&run_rpcs);
                 let send_bg = Arc::clone(&send_rpcs);
                 let keys_bg = Arc::clone(&keys_rpcs);
+                let machine_exec_bg = Arc::clone(&machine_exec_rpcs);
+                let file_read_bg = Arc::clone(&file_read_rpcs);
+                let file_write_bg = Arc::clone(&file_write_rpcs);
+                let file_edit_bg = Arc::clone(&file_edit_rpcs);
                 let shutdown_bg = Arc::clone(&shutdown);
 
                 let handle = thread::spawn(move || {
@@ -10125,6 +10145,18 @@ pub(crate) mod tests {
                                     }
                                     "terminal.keys" => {
                                         keys_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "machine.exec" => {
+                                        machine_exec_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "file.read" => {
+                                        file_read_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "file.write" => {
+                                        file_write_bg.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    "file.edit" => {
+                                        file_edit_bg.fetch_add(1, Ordering::SeqCst);
                                     }
                                     _ => {}
                                 }
@@ -10229,6 +10261,233 @@ pub(crate) mod tests {
                                             "machines": write_bg.lock().unwrap().machines.clone(),
                                         }
                                     }),
+                                    "machine.exec" => {
+                                        use base64::Engine as _;
+                                        let mut wg = write_bg.lock().unwrap();
+                                        wg.recorded_machine_execs.push(params.clone());
+                                        let reply_result = wg
+                                            .machine_exec_replies
+                                            .pop_front()
+                                            .unwrap_or_else(|| {
+                                                json!({
+                                                    "code": 0,
+                                                    "signal": null,
+                                                    "stdout": base64::engine::general_purpose::STANDARD.encode(b"hc-exec-ok\n"),
+                                                    "stderr": "",
+                                                    "truncated": false,
+                                                    "timed_out": false,
+                                                    "ms": 12,
+                                                })
+                                            });
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": reply_result,
+                                        })
+                                    }
+                                    "file.read" => {
+                                        let mut wg = write_bg.lock().unwrap();
+                                        wg.recorded_file_reads.push(params.clone());
+                                        let on = params
+                                            .get("on")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let path = params
+                                            .get("path")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        if let Some(content) =
+                                            wg.remote_files.get(&(on, path.clone()))
+                                        {
+                                            let lines: Vec<&str> =
+                                                content.split_inclusive('\n').collect();
+                                            let total_lines = lines.len() as u64;
+                                            let offset = params
+                                                .get("offset")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(1)
+                                                .max(1)
+                                                as usize;
+                                            let limit = params
+                                                .get("limit")
+                                                .and_then(Value::as_u64)
+                                                .map(|v| v as usize);
+                                            let start_idx = offset.saturating_sub(1);
+                                            let (text, first, last) = if start_idx >= lines.len() {
+                                                (
+                                                    String::new(),
+                                                    offset as u64,
+                                                    offset.saturating_sub(1) as u64,
+                                                )
+                                            } else {
+                                                let end_idx = match limit {
+                                                    Some(0) => start_idx,
+                                                    Some(n) => {
+                                                        start_idx.saturating_add(n).min(lines.len())
+                                                    }
+                                                    None => lines.len(),
+                                                };
+                                                if end_idx <= start_idx {
+                                                    (
+                                                        String::new(),
+                                                        offset as u64,
+                                                        offset.saturating_sub(1) as u64,
+                                                    )
+                                                } else {
+                                                    (
+                                                        lines[start_idx..end_idx].concat(),
+                                                        (start_idx + 1) as u64,
+                                                        end_idx as u64,
+                                                    )
+                                                }
+                                            };
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "text": text,
+                                                    "first": first,
+                                                    "last": last,
+                                                    "lines": total_lines,
+                                                }
+                                            })
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32000,
+                                                    "message": format!("file '{path}' not found"),
+                                                    "data": { "kind": "not_found" },
+                                                }
+                                            })
+                                        }
+                                    }
+                                    "file.write" => {
+                                        use base64::Engine as _;
+                                        let mut wg = write_bg.lock().unwrap();
+                                        wg.recorded_file_writes.push(params.clone());
+                                        let on = params
+                                            .get("on")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let path = params
+                                            .get("path")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let data_b64 = params
+                                            .get("data")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        match base64::engine::general_purpose::STANDARD
+                                            .decode(data_b64)
+                                        {
+                                            Ok(bytes) => {
+                                                let byte_len = bytes.len();
+                                                let text =
+                                                    String::from_utf8_lossy(&bytes).into_owned();
+                                                wg.remote_files.insert((on, path.clone()), text);
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": {
+                                                        "path": path,
+                                                        "bytes": byte_len,
+                                                    }
+                                                })
+                                            }
+                                            Err(err) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32602,
+                                                    "message": format!("invalid base64 data: {err}"),
+                                                    "data": { "kind": "invalid_params" },
+                                                }
+                                            }),
+                                        }
+                                    }
+                                    "file.edit" => {
+                                        let mut wg = write_bg.lock().unwrap();
+                                        wg.recorded_file_edits.push(params.clone());
+                                        let on = params
+                                            .get("on")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let path = params
+                                            .get("path")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let edits = params
+                                            .get("edits")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        if let Some(existing) = wg
+                                            .remote_files
+                                            .get(&(on.clone(), path.clone()))
+                                            .cloned()
+                                        {
+                                            let mut updated = existing;
+                                            let mut edit_err = None;
+                                            for edit in edits {
+                                                let old = edit
+                                                    .get("old")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or_default();
+                                                let new = edit
+                                                    .get("new")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or_default();
+                                                if old.is_empty()
+                                                    || updated.matches(old).count() != 1
+                                                {
+                                                    edit_err =
+                                                        Some(format!("edit_failed for '{old}'"));
+                                                    break;
+                                                }
+                                                updated = updated.replacen(old, new, 1);
+                                            }
+                                            if let Some(message) = edit_err {
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "error": {
+                                                        "code": -32000,
+                                                        "message": message,
+                                                        "data": { "kind": "edit_failed" },
+                                                    }
+                                                })
+                                            } else {
+                                                let byte_len = updated.len();
+                                                wg.remote_files.insert((on, path.clone()), updated);
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": {
+                                                        "path": path,
+                                                        "bytes": byte_len,
+                                                    }
+                                                })
+                                            }
+                                        } else {
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32000,
+                                                    "message": format!("file '{path}' not found"),
+                                                    "data": { "kind": "not_found" },
+                                                }
+                                            })
+                                        }
+                                    }
                                     "terminal.get" => {
                                         let target = params
                                             .get("terminal")
@@ -10471,6 +10730,10 @@ pub(crate) mod tests {
                     run_rpcs,
                     send_rpcs,
                     keys_rpcs,
+                    machine_exec_rpcs,
+                    file_read_rpcs,
+                    file_write_rpcs,
+                    file_edit_rpcs,
                     shutdown,
                     handle: Some(handle),
                 }
@@ -10490,6 +10753,22 @@ pub(crate) mod tests {
 
             pub fn keys_rpc_count(&self) -> usize {
                 self.keys_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn machine_exec_rpc_count(&self) -> usize {
+                self.machine_exec_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn file_read_rpc_count(&self) -> usize {
+                self.file_read_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn file_write_rpc_count(&self) -> usize {
+                self.file_write_rpcs.load(Ordering::SeqCst)
+            }
+
+            pub fn file_edit_rpc_count(&self) -> usize {
+                self.file_edit_rpcs.load(Ordering::SeqCst)
             }
         }
 

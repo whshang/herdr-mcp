@@ -86,6 +86,7 @@ const CORE_RUN_MAX_LABEL_BYTES: usize = 128;
 const CORE_KEYS_MAX_ITEMS: usize = 64;
 const CORE_KEYS_MAX_TOKEN_BYTES: usize = 32;
 const CORE_RPC_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const CORE_MACHINE_RPC_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const CORE_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Authoritative herdr-core template-name source (`crate::runtime_adapter` uses
 /// the same method for `--spawn-kind core:<template>`).
@@ -665,6 +666,161 @@ fn compute_core_snapshot_id(object_generation: &str, captured_source: &str, text
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     format!("core_snap_{hex}")
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct HcRemoteRpcOutcome {
+    pub(crate) info: CoreEndpointInfo,
+    pub(crate) result: Value,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum HcRemoteRpcError {
+    CapabilityUnavailable {
+        info: CoreEndpointInfo,
+        missing_method: String,
+    },
+    MachineUnknown {
+        info: CoreEndpointInfo,
+    },
+    MachineNotConnected {
+        info: CoreEndpointInfo,
+        state: String,
+        state_reason: Option<String>,
+        message: String,
+    },
+    RpcFailed {
+        info: Option<CoreEndpointInfo>,
+        error: CoreError,
+    },
+}
+
+/// Executes one preflighted Core `machine.exec` / `file.{read,write,edit}` RPC
+/// against an explicit `hc_machine` on a single `CoreUnixSession` (zero retries).
+pub(crate) fn call_hc_remote_machine_rpc(
+    socket_path: &Path,
+    hc_machine: &str,
+    rpc_method: &str,
+    rpc_params: Value,
+    preflight_timeout: Duration,
+    rpc_timeout: Duration,
+) -> Result<HcRemoteRpcOutcome, Box<HcRemoteRpcError>> {
+    #[cfg(unix)]
+    {
+        let mut rpc_params = rpc_params;
+        let mut session =
+            CoreUnixSession::connect(socket_path, None, preflight_timeout).map_err(|mut err| {
+                err.delivery_state = "not_delivered";
+                Box::new(HcRemoteRpcError::RpcFailed {
+                    info: None,
+                    error: err,
+                })
+            })?;
+        let info = session.info.clone();
+        if !session.methods.contains(rpc_method) {
+            return Err(Box::new(HcRemoteRpcError::CapabilityUnavailable {
+                info,
+                missing_method: rpc_method.to_owned(),
+            }));
+        }
+        if !session.methods.contains("machine.list") {
+            return Err(Box::new(HcRemoteRpcError::CapabilityUnavailable {
+                info,
+                missing_method: "machine.list".to_owned(),
+            }));
+        }
+
+        let list_result = session
+            .rpc_call_raw("machine.list", json!({}), preflight_timeout)
+            .map_err(|mut err| {
+                err.delivery_state = "not_delivered";
+                Box::new(HcRemoteRpcError::RpcFailed {
+                    info: Some(info.clone()),
+                    error: err,
+                })
+            })?;
+        let machines = list_result
+            .get("machines")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Box::new(HcRemoteRpcError::RpcFailed {
+                    info: Some(info.clone()),
+                    error: CoreError::new(
+                        "protocol_error",
+                        "herdr-core machine.list reply missing machines array",
+                    ),
+                })
+            })?;
+
+        let Some(matched) = machines
+            .iter()
+            .find(|m| m.get("name").and_then(Value::as_str) == Some(hc_machine))
+        else {
+            return Err(Box::new(HcRemoteRpcError::MachineUnknown { info }));
+        };
+
+        let state = matched
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        if state != "connected" {
+            let state_reason = matched
+                .get("why")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let message = match &state_reason {
+                Some(reason) if !reason.trim().is_empty() => {
+                    format!("hc_machine '{hc_machine}' is in state '{state}': {reason}")
+                }
+                _ => format!("hc_machine '{hc_machine}' is in state '{state}', not 'connected'"),
+            };
+            return Err(Box::new(HcRemoteRpcError::MachineNotConnected {
+                info,
+                state,
+                state_reason,
+                message,
+            }));
+        }
+
+        if let Some(obj) = rpc_params.as_object_mut() {
+            obj.insert("on".to_owned(), json!(hc_machine));
+        }
+
+        let result = session
+            .rpc_call_raw_with_limit(
+                rpc_method,
+                rpc_params,
+                rpc_timeout,
+                CORE_MACHINE_RPC_MAX_LINE_BYTES,
+            )
+            .map_err(|error| {
+                Box::new(HcRemoteRpcError::RpcFailed {
+                    info: Some(info.clone()),
+                    error,
+                })
+            })?;
+
+        Ok(HcRemoteRpcOutcome { info, result })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            socket_path,
+            hc_machine,
+            rpc_method,
+            rpc_params,
+            preflight_timeout,
+            rpc_timeout,
+        );
+        Err(Box::new(HcRemoteRpcError::RpcFailed {
+            info: None,
+            error: CoreError::new(
+                "unsupported_platform",
+                "herdr-core Unix socket remote machine RPC is supported on Unix platforms",
+            ),
+        }))
+    }
 }
 
 /// Lists live terminals from the built-in local Core endpoint (metadata only, no body).
@@ -2044,15 +2200,26 @@ impl CoreUnixSession {
         }
     }
 
-    /// Sends one JSON-RPC request and reads its line-delimited reply.
-    /// Returns `Ok(result)` on JSON-RPC success, or `Err(CoreError)` where
-    /// transport/EOF/timeout/parse failures after writing the request carry
-    /// `delivery_state = "unknown"` and `retryable = false`.
     fn rpc_call_raw(
         &mut self,
         method: &str,
         params: Value,
         timeout: Duration,
+    ) -> Result<Value, CoreError> {
+        self.rpc_call_raw_with_limit(method, params, timeout, CORE_RPC_MAX_LINE_BYTES)
+    }
+
+    /// Sends one JSON-RPC request and reads its line-delimited reply bounded by
+    /// `max_line_bytes`. Returns `Ok(result)` on JSON-RPC success, or
+    /// `Err(CoreError)` where transport/EOF/timeout/parse failures after
+    /// writing the request carry `delivery_state = "unknown"` and
+    /// `retryable = false`.
+    fn rpc_call_raw_with_limit(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        max_line_bytes: usize,
     ) -> Result<Value, CoreError> {
         use std::io::{BufReader, Write};
 
@@ -2099,8 +2266,8 @@ impl CoreUnixSession {
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            let read = read_bounded_line(&mut reader, &mut buf, CORE_RPC_MAX_LINE_BYTES).map_err(
-                |error| {
+            let read =
+                read_bounded_line(&mut reader, &mut buf, max_line_bytes).map_err(|error| {
                     let is_timeout = matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -2118,8 +2285,7 @@ impl CoreUnixSession {
                         retryable: false,
                         delivery_state: "unknown",
                     }
-                },
-            )?;
+                })?;
             if read == 0 {
                 return Err(CoreError {
                     code: "herdr_core_eof".to_owned(),
@@ -2164,7 +2330,7 @@ impl CoreUnixSession {
                     Some(
                         k @ ("invalid_params" | "name_taken" | "invalid_template" | "not_found"
                         | "finished" | "config" | "spawn_failed" | "machine_unknown"
-                        | "status_mismatch"),
+                        | "status_mismatch" | "not_text" | "edit_failed" | "needs_update"),
                     ) => (k.to_owned(), "not_delivered"),
                     Some("blocked") => ("human_boundary_blocked".to_owned(), "not_delivered"),
                     Some(other) => (format!("herdr_core_{other}"), "unknown"),

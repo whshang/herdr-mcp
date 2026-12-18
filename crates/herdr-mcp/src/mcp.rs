@@ -3030,101 +3030,110 @@ fn admitted_tool_output(
                     ),
                 }
             } else if crate::progressive_skills::is_machine_namespace_method(method) {
-                let cleaned_params =
-                    crate::machine_router::prepare_native_params(&arguments, &params);
-                let mut output = match method {
-                    crate::progressive_skills::MACHINE_LIST_METHOD => {
-                        crate::machine_router::handle_list(
-                            context.admitted_config,
-                            route.selection().backend,
-                            context.local_device_id,
-                            &params,
-                        )
-                    }
-                    crate::progressive_skills::MACHINE_EXEC_METHOD => {
-                        match execute_native_exec(
-                            &cleaned_params,
-                            context,
-                            is_none_backend,
-                            herdr_core,
-                            snapshot.as_ref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(AdmittedToolResult::Raw { output, .. }) => output,
-                            Err(AdmittedToolResult::Envelope(res)) => {
-                                return Ok(AdmittedToolResult::Envelope(res));
+                if crate::machine_router::selected_hc_machine(&params).is_some() {
+                    crate::machine_router::handle_hc_remote_call(
+                        context.admitted_config,
+                        route.selection().herdr_core_socket.as_deref(),
+                        method,
+                        &params,
+                    )
+                } else {
+                    let cleaned_params =
+                        crate::machine_router::prepare_native_params(&arguments, &params);
+                    let mut output = match method {
+                        crate::progressive_skills::MACHINE_LIST_METHOD => {
+                            crate::machine_router::handle_list(
+                                context.admitted_config,
+                                route.selection().backend,
+                                context.local_device_id,
+                                &params,
+                            )
+                        }
+                        crate::progressive_skills::MACHINE_EXEC_METHOD => {
+                            match execute_native_exec(
+                                &cleaned_params,
+                                context,
+                                is_none_backend,
+                                herdr_core,
+                                snapshot.as_ref(),
+                            ) {
+                                Ok(v) => v,
+                                Err(AdmittedToolResult::Raw { output, .. }) => output,
+                                Err(AdmittedToolResult::Envelope(res)) => {
+                                    return Ok(AdmittedToolResult::Envelope(res));
+                                }
                             }
                         }
-                    }
-                    crate::progressive_skills::MACHINE_FILE_READ_METHOD => {
-                        match execute_native_fs_read(
-                            "herdr_fs_read",
-                            "fs_read",
-                            &cleaned_params,
-                            context,
-                            is_none_backend,
-                            herdr_core,
-                            snapshot.as_ref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(AdmittedToolResult::Raw { output, .. }) => output,
-                            Err(AdmittedToolResult::Envelope(res)) => {
-                                return Ok(AdmittedToolResult::Envelope(res));
+                        crate::progressive_skills::MACHINE_FILE_READ_METHOD => {
+                            match execute_native_fs_read(
+                                "herdr_fs_read",
+                                "fs_read",
+                                &cleaned_params,
+                                context,
+                                is_none_backend,
+                                herdr_core,
+                                snapshot.as_ref(),
+                            ) {
+                                Ok(v) => v,
+                                Err(AdmittedToolResult::Raw { output, .. }) => output,
+                                Err(AdmittedToolResult::Envelope(res)) => {
+                                    return Ok(AdmittedToolResult::Envelope(res));
+                                }
                             }
                         }
-                    }
-                    crate::progressive_skills::MACHINE_FILE_WRITE_METHOD => {
-                        match execute_native_fs_write_or_edit(
-                            "herdr_fs_write",
-                            "fs_write",
-                            &cleaned_params,
-                            context,
-                            is_none_backend,
-                            herdr_core,
-                            snapshot.as_ref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(AdmittedToolResult::Raw { output, .. }) => output,
-                            Err(AdmittedToolResult::Envelope(res)) => {
-                                return Ok(AdmittedToolResult::Envelope(res));
+                        crate::progressive_skills::MACHINE_FILE_WRITE_METHOD => {
+                            match execute_native_fs_write_or_edit(
+                                "herdr_fs_write",
+                                "fs_write",
+                                &cleaned_params,
+                                context,
+                                is_none_backend,
+                                herdr_core,
+                                snapshot.as_ref(),
+                            ) {
+                                Ok(v) => v,
+                                Err(AdmittedToolResult::Raw { output, .. }) => output,
+                                Err(AdmittedToolResult::Envelope(res)) => {
+                                    return Ok(AdmittedToolResult::Envelope(res));
+                                }
                             }
                         }
-                    }
-                    crate::progressive_skills::MACHINE_FILE_EDIT_METHOD => {
-                        match execute_native_fs_write_or_edit(
-                            "herdr_fs_edit",
-                            "fs_edit",
-                            &cleaned_params,
-                            context,
-                            is_none_backend,
-                            herdr_core,
-                            snapshot.as_ref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(AdmittedToolResult::Raw { output, .. }) => output,
-                            Err(AdmittedToolResult::Envelope(res)) => {
-                                return Ok(AdmittedToolResult::Envelope(res));
+                        crate::progressive_skills::MACHINE_FILE_EDIT_METHOD => {
+                            match execute_native_fs_write_or_edit(
+                                "herdr_fs_edit",
+                                "fs_edit",
+                                &cleaned_params,
+                                context,
+                                is_none_backend,
+                                herdr_core,
+                                snapshot.as_ref(),
+                            ) {
+                                Ok(v) => v,
+                                Err(AdmittedToolResult::Raw { output, .. }) => output,
+                                Err(AdmittedToolResult::Envelope(res)) => {
+                                    return Ok(AdmittedToolResult::Envelope(res));
+                                }
                             }
                         }
-                    }
-                    _ => {
-                        return Ok(AdmittedToolResult::Raw {
-                            output: json!({
-                                "ok": false,
-                                "plane": "machine",
-                                "method": method,
-                                "code": "method_not_supported",
-                                "delivery_state": "not_delivered",
-                                "retryable": false,
-                                "fallback_allowed": false,
-                                "message": format!("unknown machine plane method '{method}'"),
-                            }),
-                            is_error: true,
-                        });
-                    }
-                };
-                crate::machine_router::attach_native_selection_echo(&mut output, method);
-                output
+                        _ => {
+                            return Ok(AdmittedToolResult::Raw {
+                                output: json!({
+                                    "ok": false,
+                                    "plane": "machine",
+                                    "method": method,
+                                    "code": "method_not_supported",
+                                    "delivery_state": "not_delivered",
+                                    "retryable": false,
+                                    "fallback_allowed": false,
+                                    "message": format!("unknown machine plane method '{method}'"),
+                                }),
+                                is_error: true,
+                            });
+                        }
+                    };
+                    crate::machine_router::attach_native_selection_echo(&mut output, method);
+                    output
+                }
             } else if method == crate::progressive_skills::REQUEST_STATUS_METHOD {
                 request_status_call(context, &params)
             } else if matches!(
@@ -45611,6 +45620,1369 @@ mod mp3b_legacy_core_acceptance_tests {
         );
         assert_eq!(fake_core.business_rpc_count(), rpcs_before);
         assert_eq!(s3_count_lines(&counter_log), 1);
+
+        drop(fake_core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_hc_remote_exec_and_file_read_write_edit_passthrough() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, FakeCoreWriteExt, full_readonly_methods, temp_socket_dir,
+        };
+        use base64::Engine as _;
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s4-pos");
+        let work_dir = root.join("work");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let _state_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_STATE_DIR",
+            state_dir.to_str().unwrap(),
+        );
+        let _roots_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_WRITE_ROOTS",
+            work_dir.to_str().unwrap(),
+        );
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let mut core_methods = full_readonly_methods();
+        for m in [
+            "machine.list",
+            "machine.exec",
+            "file.read",
+            "file.write",
+            "file.edit",
+        ] {
+            core_methods.push(m.to_owned());
+        }
+        let mut remote_files = std::collections::HashMap::new();
+        remote_files.insert(
+            ("remote-box".to_owned(), "/srv/app.txt".to_owned()),
+            "line1\nline2\nline3\nline4\n".to_owned(),
+        );
+        let mut exec_replies = std::collections::VecDeque::new();
+        // Reply 1: default ok=0 (not queued) -> wait: VecDeque pops front, so push Reply 2 & 3 only if we consume default first?
+        // Instead, queue all 3 explicitly so order is deterministic!
+        exec_replies.push_back(json!({
+            "code": 0,
+            "signal": null,
+            "stdout": base64::engine::general_purpose::STANDARD.encode(b"hc-exec-ok\n"),
+            "stderr": "",
+            "truncated": false,
+            "timed_out": false,
+            "ms": 12,
+        }));
+        exec_replies.push_back(json!({
+            "code": 7,
+            "signal": 9,
+            "stdout": base64::engine::general_purpose::STANDARD.encode(b"partial"),
+            "stderr": base64::engine::general_purpose::STANDARD.encode(b"err"),
+            "truncated": true,
+            "timed_out": true,
+            "ms": 456,
+        }));
+        exec_replies.push_back(json!({
+            "code": 0,
+            "signal": null,
+            "stdout": "!!!not-base64!!!",
+            "stderr": "",
+            "truncated": false,
+            "timed_out": false,
+            "ms": 1,
+        }));
+
+        let fake_core = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: core_methods,
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+            FakeCoreWriteExt {
+                machines: vec![
+                    json!({
+                        "name": "remote-box",
+                        "id": "core_remote_1",
+                        "host": "remote-box.internal",
+                        "version": "0.1.23",
+                        "target": "ssh://secret-user@10.0.0.9",
+                        "via": false,
+                        "state": "connected",
+                    }),
+                    json!({
+                        "name": "other-box",
+                        "id": "core_other_2",
+                        "host": "other-box.internal",
+                        "version": "0.1.23",
+                        "target": "ssh://secret-user@10.0.0.10",
+                        "via": true,
+                        "state": "connected",
+                    }),
+                ],
+                machine_exec_replies: exec_replies,
+                remote_files,
+                ..FakeCoreWriteExt::default()
+            },
+        );
+
+        let cfg_path = root.join("config.json");
+        let cfg = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::None,
+            workspace_roots: vec![work_dir.to_string_lossy().into_owned()],
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            edge_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_path, cfg.render()).unwrap();
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            cfg_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let backend_none = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = SkillService::default();
+        let ctx_none = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend_none,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+
+        // 1. machine.list: preserves via="herdr_core_unix_socket", updates why, never leaks SSH target.
+        let listed = s3_call_tool(
+            &ctx_none,
+            1,
+            "herdr_call",
+            json!({"method": "herdr_mcp.machine.list", "params": {}}),
+        );
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let hc_machines = listed["hc_machines"].as_array().expect("hc_machines");
+        let remote_entry = hc_machines
+            .iter()
+            .find(|m| m["name"] == json!("remote-box"))
+            .expect("remote-box in hc_machines");
+        assert_eq!(
+            remote_entry["via"],
+            json!("herdr_core_unix_socket"),
+            "{remote_entry}"
+        );
+        assert_eq!(
+            remote_entry["why"],
+            json!("hc_machine_without_enrolled_herdr_mcp"),
+            "{remote_entry}"
+        );
+        assert_eq!(
+            remote_entry["host"],
+            json!("remote-box.internal"),
+            "{remote_entry}"
+        );
+        assert!(
+            remote_entry.get("target").is_none(),
+            "must not expose target: {remote_entry}"
+        );
+
+        // 2. machine.exec (command + cwd + timeout_ms)
+        let exec_ok = s3_call_tool(
+            &ctx_none,
+            2,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-exec-ok-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "command": "uname -a",
+                    "cwd": "/srv",
+                    "timeout_ms": 12500,
+                }
+            }),
+        );
+        assert_eq!(exec_ok["ok"], json!(true), "{exec_ok}");
+        assert_eq!(exec_ok["delivery_state"], json!("delivered"), "{exec_ok}");
+        assert_eq!(exec_ok["selected_backend"], json!("hc"), "{exec_ok}");
+        assert_eq!(exec_ok["selection_mode"], json!("explicit"), "{exec_ok}");
+        assert_eq!(
+            exec_ok["selection_why"],
+            json!("hc_machine_without_enrolled_herdr_mcp"),
+            "{exec_ok}"
+        );
+        assert_eq!(exec_ok["fallback_allowed"], json!(false), "{exec_ok}");
+        assert_eq!(exec_ok["code"], json!(0), "{exec_ok}");
+        assert_eq!(exec_ok["exit_code"], json!(0), "{exec_ok}");
+        assert_eq!(exec_ok["signal"], Value::Null, "{exec_ok}");
+        assert_eq!(exec_ok["truncated"], json!(false), "{exec_ok}");
+        assert_eq!(exec_ok["timed_out"], json!(false), "{exec_ok}");
+        assert_eq!(exec_ok["command_succeeded"], json!(true), "{exec_ok}");
+        assert_eq!(exec_ok["stdout"], json!("hc-exec-ok\n"), "{exec_ok}");
+        assert_eq!(exec_ok["stdout_bytes"], json!(11), "{exec_ok}");
+        {
+            let wg = fake_core.write.lock().unwrap();
+            let rec = wg.recorded_machine_execs.last().expect("recorded exec");
+            assert_eq!(rec["on"], json!("remote-box"), "{rec}");
+            assert_eq!(rec["line"], json!("uname -a"), "{rec}");
+            assert_eq!(rec["cwd"], json!("/srv"), "{rec}");
+            assert_eq!(rec["timeout"], json!(12.5), "{rec}");
+        }
+
+        // 3. machine.exec (argv + nonzero + signal + truncated + timed_out) + replay dedupe
+        let exec_nz = s3_call_tool(
+            &ctx_none,
+            3,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-exec-nz-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "argv": ["echo", "hi"],
+                }
+            }),
+        );
+        assert_eq!(exec_nz["ok"], json!(true), "{exec_nz}");
+        assert_eq!(exec_nz["delivery_state"], json!("delivered"), "{exec_nz}");
+        assert_eq!(exec_nz["code"], json!(7), "{exec_nz}");
+        assert_eq!(exec_nz["exit_code"], json!(7), "{exec_nz}");
+        assert_eq!(exec_nz["signal"], json!(9), "{exec_nz}");
+        assert_eq!(exec_nz["truncated"], json!(true), "{exec_nz}");
+        assert_eq!(exec_nz["timed_out"], json!(true), "{exec_nz}");
+        assert_eq!(exec_nz["ms"], json!(456), "{exec_nz}");
+        assert_eq!(exec_nz["command_succeeded"], json!(false), "{exec_nz}");
+        assert_eq!(exec_nz["stdout"], json!("partial"), "{exec_nz}");
+        assert_eq!(exec_nz["stderr"], json!("err"), "{exec_nz}");
+        assert_eq!(exec_nz["selected_backend"], json!("hc"), "{exec_nz}");
+
+        let exec_rpcs_before_replay = fake_core.machine_exec_rpc_count();
+        let exec_nz_replay = s3_call_tool(
+            &ctx_none,
+            4,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-exec-nz-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "argv": ["echo", "hi"],
+                }
+            }),
+        );
+        assert_eq!(
+            exec_nz_replay["deduplicated"],
+            json!(true),
+            "{exec_nz_replay}"
+        );
+        assert_eq!(fake_core.machine_exec_rpc_count(), exec_rpcs_before_replay);
+
+        // 4. Malformed base64 in ExecResult -> protocol_error + delivery_state=unknown (no panic)
+        let exec_bad_b64 = s3_call_tool(
+            &ctx_none,
+            5,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-exec-badb64-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "command": "echo bad",
+                }
+            }),
+        );
+        assert_eq!(exec_bad_b64["ok"], json!(false), "{exec_bad_b64}");
+        assert_eq!(
+            exec_bad_b64["code"],
+            json!("protocol_error"),
+            "{exec_bad_b64}"
+        );
+        assert_eq!(
+            exec_bad_b64["delivery_state"],
+            json!("unknown"),
+            "{exec_bad_b64}"
+        );
+        assert_eq!(
+            exec_bad_b64["delivery_uncertain"],
+            json!(true),
+            "{exec_bad_b64}"
+        );
+
+        // 5. machine.file.read with start_line/end_line/max_bytes
+        let file_read = s3_call_tool(
+            &ctx_none,
+            6,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.read",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/app.txt",
+                    "start_line": 2,
+                    "end_line": 3,
+                    "max_bytes": 8,
+                }
+            }),
+        );
+        assert_eq!(file_read["ok"], json!(true), "{file_read}");
+        assert_eq!(file_read["selected_backend"], json!("hc"), "{file_read}");
+        assert_eq!(file_read["first"], json!(2), "{file_read}");
+        assert_eq!(file_read["last"], json!(3), "{file_read}");
+        assert_eq!(file_read["lines"], json!(4), "{file_read}");
+        assert_eq!(file_read["truncated"], json!(true), "{file_read}");
+        assert!(
+            file_read["bytes"].as_u64().unwrap_or(99) <= 8,
+            "{file_read}"
+        );
+        {
+            let wg = fake_core.write.lock().unwrap();
+            let rec = wg.recorded_file_reads.last().expect("recorded file.read");
+            assert_eq!(rec["on"], json!("remote-box"), "{rec}");
+            assert_eq!(rec["offset"], json!(2), "{rec}");
+            assert_eq!(rec["limit"], json!(2), "{rec}");
+        }
+
+        // 6. machine.file.write & machine.file.edit & follow-up read
+        let file_write = s3_call_tool(
+            &ctx_none,
+            7,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.write",
+                "client_request_id": "s4-write-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/new.txt",
+                    "content": "hello-hc\n",
+                }
+            }),
+        );
+        assert_eq!(file_write["ok"], json!(true), "{file_write}");
+        assert_eq!(
+            file_write["delivery_state"],
+            json!("delivered"),
+            "{file_write}"
+        );
+        assert_eq!(file_write["selected_backend"], json!("hc"), "{file_write}");
+        assert_eq!(file_write["path"], json!("/srv/new.txt"), "{file_write}");
+        assert_eq!(file_write["bytes"], json!(9), "{file_write}");
+
+        let file_edit = s3_call_tool(
+            &ctx_none,
+            8,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.edit",
+                "client_request_id": "s4-edit-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/new.txt",
+                    "old_string": "hello",
+                    "new_string": "updated",
+                }
+            }),
+        );
+        assert_eq!(file_edit["ok"], json!(true), "{file_edit}");
+        assert_eq!(
+            file_edit["delivery_state"],
+            json!("delivered"),
+            "{file_edit}"
+        );
+        assert_eq!(file_edit["selected_backend"], json!("hc"), "{file_edit}");
+        assert_eq!(file_edit["bytes"], json!(11), "{file_edit}");
+
+        let file_verify = s3_call_tool(
+            &ctx_none,
+            9,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.read",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/new.txt",
+                }
+            }),
+        );
+        assert_eq!(file_verify["ok"], json!(true), "{file_verify}");
+        assert_eq!(file_verify["text"], json!("updated-hc\n"), "{file_verify}");
+
+        // 7. Also works under Tui and HerdrCore backends
+        let cfg_tui_path = root.join("config-tui.json");
+        let cfg_tui = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            workspace_roots: vec![work_dir.to_string_lossy().into_owned()],
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            edge_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_tui_path, cfg_tui.render()).unwrap();
+        let admitted_tui = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            cfg_tui_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let backend_tui = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx_tui = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend_tui,
+            admitted_config: Some(&admitted_tui),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let tui_read = s3_call_tool(
+            &ctx_tui,
+            10,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.read",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/new.txt",
+                }
+            }),
+        );
+        assert_eq!(tui_read["ok"], json!(true), "{tui_read}");
+        assert_eq!(tui_read["selected_backend"], json!("hc"), "{tui_read}");
+
+        let cfg_core_path = root.join("config-core.json");
+        let cfg_core = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            workspace_roots: vec![work_dir.to_string_lossy().into_owned()],
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            edge_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_core_path, cfg_core.render()).unwrap();
+        let admitted_core = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            cfg_core_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let backend_core = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::HerdrCore,
+            source: "test",
+            herdr_core_socket: Some(core_sock.clone()),
+        };
+        let ctx_core = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend_core,
+            admitted_config: Some(&admitted_core),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let core_exec = s3_call_tool(
+            &ctx_core,
+            11,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-core-exec-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "command": "id",
+                }
+            }),
+        );
+        assert_eq!(core_exec["ok"], json!(true), "{core_exec}");
+        assert_eq!(core_exec["selected_backend"], json!("hc"), "{core_exec}");
+
+        drop(fake_core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_hc_remote_unreachable_preflight_refuses_zero_exec_and_no_fallback() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, FakeCoreWriteExt, full_readonly_methods, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s4-unreach");
+        let work_dir = root.join("work");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let _state_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_STATE_DIR",
+            state_dir.to_str().unwrap(),
+        );
+        let _roots_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_WRITE_ROOTS",
+            work_dir.to_str().unwrap(),
+        );
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let mut core_methods = full_readonly_methods();
+        for m in [
+            "machine.list",
+            "machine.exec",
+            "file.read",
+            "file.write",
+            "file.edit",
+        ] {
+            core_methods.push(m.to_owned());
+        }
+        let fake_core = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: core_methods,
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+            FakeCoreWriteExt {
+                machines: vec![
+                    json!({
+                        "name": "down-box",
+                        "id": "core_down",
+                        "host": "down.internal",
+                        "version": "0.1.23",
+                        "target": "ssh://u@down",
+                        "state": "unreachable",
+                        "why": "ssh connection refused",
+                    }),
+                    json!({
+                        "name": "booting-box",
+                        "id": "core_boot",
+                        "host": "boot.internal",
+                        "version": "0.1.23",
+                        "target": "ssh://u@boot",
+                        "state": "connecting",
+                    }),
+                    json!({
+                        "name": "healthy-box",
+                        "id": "core_ok",
+                        "host": "ok.internal",
+                        "version": "0.1.23",
+                        "target": "ssh://u@ok",
+                        "state": "connected",
+                    }),
+                ],
+                ..FakeCoreWriteExt::default()
+            },
+        );
+
+        let cfg_path = root.join("config.json");
+        let cfg = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::None,
+            workspace_roots: vec![work_dir.to_string_lossy().into_owned()],
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            edge_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_path, cfg.render()).unwrap();
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            cfg_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = SkillService::default();
+        let ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+
+        for (id, method, params) in [
+            (
+                1_u64,
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": "down-box", "command": "hostname"}),
+            ),
+            (
+                2_u64,
+                "herdr_mcp.machine.file.read",
+                json!({"hc_machine": "down-box", "path": "/etc/hosts"}),
+            ),
+            (
+                3_u64,
+                "herdr_mcp.machine.file.write",
+                json!({"hc_machine": "down-box", "path": "/tmp/a.txt", "content": "x"}),
+            ),
+            (
+                4_u64,
+                "herdr_mcp.machine.file.edit",
+                json!({"hc_machine": "down-box", "path": "/tmp/a.txt", "old_string": "x", "new_string": "y"}),
+            ),
+        ] {
+            let res = s3_call_tool(
+                &ctx,
+                id,
+                "herdr_call",
+                json!({
+                    "method": method,
+                    "client_request_id": format!("s4-down-{id}"),
+                    "params": params,
+                }),
+            );
+            assert_eq!(res["ok"], json!(false), "{res}");
+            assert_eq!(res["code"], json!("hc_machine_unreachable"), "{res}");
+            assert_eq!(res["delivery_state"], json!("not_delivered"), "{res}");
+            assert_eq!(res["fallback_allowed"], json!(false), "{res}");
+            assert_eq!(res["selected_backend"], json!("hc"), "{res}");
+            assert_eq!(res["machine_state"], json!("unreachable"), "{res}");
+            assert_eq!(
+                res["state_reason"],
+                json!("ssh connection refused"),
+                "{res}"
+            );
+        }
+
+        let connecting_res = s3_call_tool(
+            &ctx,
+            5,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-boot-1",
+                "params": {"hc_machine": "booting-box", "command": "hostname"}
+            }),
+        );
+        assert_eq!(connecting_res["ok"], json!(false), "{connecting_res}");
+        assert_eq!(
+            connecting_res["code"],
+            json!("hc_machine_not_connected"),
+            "{connecting_res}"
+        );
+        assert_eq!(
+            connecting_res["delivery_state"],
+            json!("not_delivered"),
+            "{connecting_res}"
+        );
+
+        let unknown_res = s3_call_tool(
+            &ctx,
+            6,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-missing-1",
+                "params": {"hc_machine": "missing-box", "command": "hostname"}
+            }),
+        );
+        assert_eq!(unknown_res["ok"], json!(false), "{unknown_res}");
+        assert_eq!(
+            unknown_res["code"],
+            json!("machine_unknown"),
+            "{unknown_res}"
+        );
+        assert_eq!(
+            unknown_res["delivery_state"],
+            json!("not_delivered"),
+            "{unknown_res}"
+        );
+
+        assert_eq!(fake_core.machine_exec_rpc_count(), 0);
+        assert_eq!(fake_core.file_read_rpc_count(), 0);
+        assert_eq!(fake_core.file_write_rpc_count(), 0);
+        assert_eq!(fake_core.file_edit_rpc_count(), 0);
+
+        drop(fake_core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_hc_remote_readonly_enrolled_guard_and_secret_path_zero_rpc() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, FakeCoreWriteExt, full_readonly_methods, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s4-guard");
+        let work_dir = root.join("work");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&work_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let _state_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_STATE_DIR",
+            state_dir.to_str().unwrap(),
+        );
+        let _roots_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_WRITE_ROOTS",
+            work_dir.to_str().unwrap(),
+        );
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let mut core_methods = full_readonly_methods();
+        for m in [
+            "machine.list",
+            "machine.exec",
+            "file.read",
+            "file.write",
+            "file.edit",
+        ] {
+            core_methods.push(m.to_owned());
+        }
+        let mut remote_files = std::collections::HashMap::new();
+        remote_files.insert(
+            ("remote-box".to_owned(), "/srv/readme.txt".to_owned()),
+            "ok\n".to_owned(),
+        );
+        let fake_core = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: core_methods,
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+            FakeCoreWriteExt {
+                machines: vec![json!({
+                    "name": "remote-box",
+                    "id": "core_remote_1",
+                    "host": "remote-box.internal",
+                    "version": "0.1.23",
+                    "target": "ssh://u@remote",
+                    "state": "connected",
+                })],
+                remote_files,
+                ..FakeCoreWriteExt::default()
+            },
+        );
+
+        let local_dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let cfg_path = root.join("config.json");
+        let cfg = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::None,
+            workspace_roots: vec![work_dir.to_string_lossy().into_owned()],
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            edge_device_id: Some(local_dev.to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_path, cfg.render()).unwrap();
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            cfg_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = SkillService::default();
+        let ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some(local_dev),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+
+        // 1. HERDR_MCP_READONLY=1 blocks exec/write/edit with 0 RPCs, while file.read still succeeds.
+        {
+            let _ro = crate::test_env::readonly(true);
+            for (id, method, params) in [
+                (
+                    1_u64,
+                    "herdr_mcp.machine.exec",
+                    json!({"hc_machine": "remote-box", "command": "id"}),
+                ),
+                (
+                    2_u64,
+                    "herdr_mcp.machine.file.write",
+                    json!({"hc_machine": "remote-box", "path": "/srv/x", "content": "a"}),
+                ),
+                (
+                    3_u64,
+                    "herdr_mcp.machine.file.edit",
+                    json!({"hc_machine": "remote-box", "path": "/srv/x", "old_string": "a", "new_string": "b"}),
+                ),
+            ] {
+                let res = s3_call_tool(
+                    &ctx,
+                    id,
+                    "herdr_call",
+                    json!({
+                        "method": method,
+                        "client_request_id": format!("s4-ro-{id}"),
+                        "params": params,
+                    }),
+                );
+                assert_eq!(res["ok"], json!(false), "{res}");
+                assert_eq!(res["reason"], json!("readonly_mode"), "{res}");
+                assert_eq!(res["delivery_state"], json!("not_delivered"), "{res}");
+                assert_eq!(fake_core.business_rpc_count(), 0);
+            }
+
+            let ro_read = s3_call_tool(
+                &ctx,
+                4,
+                "herdr_call",
+                json!({
+                    "method": "herdr_mcp.machine.file.read",
+                    "params": {"hc_machine": "remote-box", "path": "/srv/readme.txt"}
+                }),
+            );
+            assert_eq!(ro_read["ok"], json!(true), "{ro_read}");
+            assert_eq!(ro_read["selected_backend"], json!("hc"), "{ro_read}");
+            assert_eq!(ro_read["text"], json!("ok\n"), "{ro_read}");
+        }
+
+        let rpcs_before = fake_core.business_rpc_count();
+
+        // 2. Enrolled device never overridden; dev_* in hc_machine rejected; secret paths, confirm_dirty, overwrite:false, bad lines, lease_* all 0 RPC.
+        let local_exec = s3_call_tool(
+            &ctx,
+            5,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-native-dev-1",
+                "params": {
+                    "device": local_dev,
+                    "command": "echo native-ok",
+                    "project_root": work_dir.to_string_lossy(),
+                }
+            }),
+        );
+        assert_eq!(local_exec["ok"], json!(true), "{local_exec}");
+        assert_eq!(
+            local_exec["selected_backend"],
+            json!("native"),
+            "{local_exec}"
+        );
+        assert_eq!(fake_core.business_rpc_count(), rpcs_before);
+
+        for (id, expected_code, method, params) in [
+            (
+                10_u64,
+                "invalid_params",
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": local_dev, "command": "id"}),
+            ),
+            (
+                11_u64,
+                "invalid_params",
+                "herdr_mcp.machine.exec",
+                json!({"device": local_dev, "hc_machine": "remote-box", "command": "id"}),
+            ),
+            (
+                12_u64,
+                "secret_path_denied",
+                "herdr_mcp.machine.file.read",
+                json!({"hc_machine": "remote-box", "path": "/home/u/.ssh/id_ed25519"}),
+            ),
+            (
+                13_u64,
+                "secret_path_denied",
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": "remote-box", "command": "ls", "cwd": "/home/u/.ssh"}),
+            ),
+            (
+                14_u64,
+                "secret_path_denied",
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": "remote-box", "command": "ls", "project_root": "/home/u/.ssh"}),
+            ),
+            (
+                15_u64,
+                "invalid_params",
+                "herdr_mcp.machine.file.write",
+                json!({"hc_machine": "remote-box", "path": "/srv/x", "content": "a", "confirm_dirty": false}),
+            ),
+            (
+                16_u64,
+                "invalid_params",
+                "herdr_mcp.machine.file.write",
+                json!({"hc_machine": "remote-box", "path": "/srv/x", "content": "a", "confirm_dirty": true}),
+            ),
+            (
+                17_u64,
+                "invalid_params",
+                "herdr_mcp.machine.file.edit",
+                json!({"hc_machine": "remote-box", "path": "/srv/x", "old_string": "a", "new_string": "b", "confirm_dirty": false}),
+            ),
+            (
+                18_u64,
+                "invalid_params",
+                "herdr_mcp.machine.file.write",
+                json!({"hc_machine": "remote-box", "path": "/srv/x", "content": "a", "overwrite": false}),
+            ),
+            (
+                19_u64,
+                "invalid_params",
+                "herdr_mcp.machine.file.read",
+                json!({"hc_machine": "remote-box", "path": "/srv/x", "start_line": 0}),
+            ),
+            (
+                20_u64,
+                "invalid_params",
+                "herdr_mcp.machine.file.read",
+                json!({"hc_machine": "remote-box", "path": "/srv/x", "start_line": 5, "end_line": 2}),
+            ),
+            (
+                21_u64,
+                "invalid_params",
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": "remote-box", "command": "id", "steps": []}),
+            ),
+            (
+                22_u64,
+                "invalid_params",
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": "remote-box", "command": "id", "workspace": "w1"}),
+            ),
+            (
+                23_u64,
+                "invalid_params",
+                "herdr_mcp.machine.exec",
+                json!({"hc_machine": "remote-box", "command": "id", "lease_holder_id": "h1"}),
+            ),
+        ] {
+            let refused = s3_call_tool(
+                &ctx,
+                id,
+                "herdr_call",
+                json!({
+                    "method": method,
+                    "client_request_id": format!("s4-guard-{id}"),
+                    "params": params,
+                }),
+            );
+            assert_eq!(refused["ok"], json!(false), "{refused}");
+            assert_eq!(refused["code"], json!(expected_code), "{refused}");
+            assert_eq!(
+                refused["delivery_state"],
+                json!("not_delivered"),
+                "{refused}"
+            );
+            assert_eq!(fake_core.business_rpc_count(), rpcs_before);
+        }
+
+        // 3. Unconfigured Core socket returns not_delivered.
+        let _hc_sock_env = crate::hm::tests::fake_core::EnvVarGuard::remove("HC_SOCKET");
+        let _hc_term_sock_env =
+            crate::hm::tests::fake_core::EnvVarGuard::remove("HC_TERMINAL_SOCKET");
+        let ctx_unconf = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some(local_dev),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: None,
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let unconf = s3_call_tool(
+            &ctx_unconf,
+            30,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-unconf-1",
+                "params": {"hc_machine": "remote-box", "command": "id"}
+            }),
+        );
+        assert_eq!(unconf["ok"], json!(false), "{unconf}");
+        assert_eq!(unconf["delivery_state"], json!("not_delivered"), "{unconf}");
+
+        drop(fake_core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_hc_remote_unknown_delivery_same_client_request_id_never_resends() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, FakeCoreWriteExt, full_readonly_methods, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s4-unknown");
+        let work_dir = root.join("work");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let _state_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_STATE_DIR",
+            state_dir.to_str().unwrap(),
+        );
+        let _roots_env = crate::hm::tests::fake_core::EnvVarGuard::set(
+            "HERDR_MCP_WRITE_ROOTS",
+            work_dir.to_str().unwrap(),
+        );
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let mut core_methods = full_readonly_methods();
+        for m in [
+            "machine.list",
+            "machine.exec",
+            "file.read",
+            "file.write",
+            "file.edit",
+        ] {
+            core_methods.push(m.to_owned());
+        }
+        let fake_core = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: core_methods,
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+            FakeCoreWriteExt {
+                machines: vec![json!({
+                    "name": "remote-box",
+                    "id": "core_remote_1",
+                    "host": "remote-box.internal",
+                    "version": "0.1.23",
+                    "target": "ssh://u@remote",
+                    "state": "connected",
+                })],
+                drop_on_method: Some("machine.exec".to_owned()),
+                ..FakeCoreWriteExt::default()
+            },
+        );
+
+        let cfg_path = root.join("config.json");
+        let cfg = crate::config::Config {
+            runtime_backend: crate::runtime_adapter::RuntimeBackend::None,
+            workspace_roots: vec![work_dir.to_string_lossy().into_owned()],
+            runtime_herdr_core_socket: Some(core_sock.to_string_lossy().into_owned()),
+            edge_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_path, cfg.render()).unwrap();
+        let admitted = crate::runtime_adapter::AdmittedBackendConfig::from_parts(
+            cfg_path,
+            crate::instance::InstanceId::default_instance(),
+            crate::runtime_adapter::EnvOverrides::default(),
+        );
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::runtime_adapter::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let client = HerdrClient::detached();
+        let cache = EventCache::detached();
+        let exec = ExecRegistry::new(root.join("exec")).unwrap();
+        let state_store = Arc::new(Mutex::new(
+            StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let prompt = PromptRegistry::with_store_only(Arc::clone(&state_store));
+        let skill = SkillService::default();
+        let ctx = RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+
+        // 1. machine.exec drops after request write -> unknown delivery; same client_request_id never resends.
+        let exec_lost = s3_call_tool(
+            &ctx,
+            1,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-unknown-exec-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "command": "touch /tmp/once",
+                }
+            }),
+        );
+        assert_eq!(exec_lost["ok"], json!(false), "{exec_lost}");
+        assert_eq!(exec_lost["code"], json!("herdr_core_eof"), "{exec_lost}");
+        assert_eq!(exec_lost["delivery_state"], json!("unknown"), "{exec_lost}");
+        assert_eq!(exec_lost["delivery_uncertain"], json!(true), "{exec_lost}");
+        assert_eq!(
+            exec_lost["safe_retry_mode"],
+            json!("inspect_before_retry"),
+            "{exec_lost}"
+        );
+        assert_eq!(fake_core.machine_exec_rpc_count(), 1);
+
+        fake_core.write.lock().unwrap().drop_on_method = None;
+        let exec_retry = s3_call_tool(
+            &ctx,
+            2,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.exec",
+                "client_request_id": "s4-unknown-exec-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "command": "touch /tmp/once",
+                }
+            }),
+        );
+        assert_eq!(exec_retry["ok"], json!(false), "{exec_retry}");
+        assert_eq!(
+            exec_retry["code"],
+            json!("delivery_unknown"),
+            "{exec_retry}"
+        );
+        assert_eq!(
+            exec_retry["delivery_state"],
+            json!("delivery_unknown"),
+            "{exec_retry}"
+        );
+        assert_eq!(
+            exec_retry["safe_retry_mode"],
+            json!("inspect_before_retry"),
+            "{exec_retry}"
+        );
+        assert_eq!(fake_core.machine_exec_rpc_count(), 1);
+
+        // 2. file.write drops after request write -> unknown delivery; same client_request_id never resends.
+        fake_core.write.lock().unwrap().drop_on_method = Some("file.write".to_owned());
+        let write_lost = s3_call_tool(
+            &ctx,
+            3,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.write",
+                "client_request_id": "s4-unknown-write-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/once.txt",
+                    "content": "once\n",
+                }
+            }),
+        );
+        assert_eq!(write_lost["ok"], json!(false), "{write_lost}");
+        assert_eq!(
+            write_lost["delivery_state"],
+            json!("unknown"),
+            "{write_lost}"
+        );
+        assert_eq!(
+            write_lost["delivery_uncertain"],
+            json!(true),
+            "{write_lost}"
+        );
+        assert_eq!(fake_core.file_write_rpc_count(), 1);
+
+        fake_core.write.lock().unwrap().drop_on_method = None;
+        let write_retry = s3_call_tool(
+            &ctx,
+            4,
+            "herdr_call",
+            json!({
+                "method": "herdr_mcp.machine.file.write",
+                "client_request_id": "s4-unknown-write-1",
+                "params": {
+                    "hc_machine": "remote-box",
+                    "path": "/srv/once.txt",
+                    "content": "once\n",
+                }
+            }),
+        );
+        assert_eq!(write_retry["ok"], json!(false), "{write_retry}");
+        assert_eq!(
+            write_retry["code"],
+            json!("delivery_unknown"),
+            "{write_retry}"
+        );
+        assert_eq!(
+            write_retry["delivery_state"],
+            json!("delivery_unknown"),
+            "{write_retry}"
+        );
+        assert_eq!(fake_core.file_write_rpc_count(), 1);
 
         drop(fake_core);
         let _ = std::fs::remove_dir_all(&root);
