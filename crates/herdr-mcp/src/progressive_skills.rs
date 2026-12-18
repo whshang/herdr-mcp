@@ -83,6 +83,8 @@ pub const TERMINAL_LABEL_METHOD: &str = "herdr_mcp.terminal.label";
 pub const TERMINAL_PUT_METHOD: &str = "herdr_mcp.terminal.put";
 pub const TERMINAL_EXEC_METHOD: &str = "herdr_mcp.terminal.exec";
 pub const TERMINAL_DISPATCH_AGENT_METHOD: &str = "herdr_mcp.terminal.dispatch_agent";
+pub const TERMINAL_VIEW_FORMAT_METHOD: &str = "herdr_mcp.terminal.view.format";
+pub const TERMINAL_VIEW_BLOB_READ_METHOD: &str = "herdr_mcp.terminal.view.blob_read";
 pub const MACHINE_LIST_METHOD: &str = "herdr_mcp.machine.list";
 pub const MACHINE_EXEC_METHOD: &str = "herdr_mcp.machine.exec";
 pub const MACHINE_FILE_READ_METHOD: &str = "herdr_mcp.machine.file.read";
@@ -101,6 +103,8 @@ pub fn is_terminal_readonly_method(method: &str) -> bool {
             | TERMINAL_SEARCH_METHOD
             | TERMINAL_WAIT_METHOD
             | TERMINAL_EVENTS_METHOD
+            | TERMINAL_VIEW_FORMAT_METHOD
+            | TERMINAL_VIEW_BLOB_READ_METHOD
     )
 }
 

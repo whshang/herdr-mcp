@@ -45,7 +45,8 @@ use crate::progressive_skills::{
     TERMINAL_DISPATCH_AGENT_METHOD, TERMINAL_EVENTS_METHOD, TERMINAL_EXEC_METHOD,
     TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
     TERMINAL_LIST_METHOD, TERMINAL_PUT_METHOD, TERMINAL_READ_METHOD, TERMINAL_RM_METHOD,
-    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD, TERMINAL_WAIT_METHOD,
+    TERMINAL_RUN_METHOD, TERMINAL_SEARCH_METHOD, TERMINAL_SEND_METHOD,
+    TERMINAL_VIEW_BLOB_READ_METHOD, TERMINAL_VIEW_FORMAT_METHOD, TERMINAL_WAIT_METHOD,
 };
 use crate::pty_terminal;
 use crate::rex_terminal::{self, RexEndpoint};
@@ -315,6 +316,24 @@ const TERMINAL_VERB_DESCRIPTORS: &[TerminalVerbDescriptor] = &[
         tui: VerbSupport::Write("delivered"),
         tmux: VerbSupport::Unsupported,
         rex: VerbSupport::Unsupported,
+        pty: VerbSupport::Unsupported,
+    },
+    TerminalVerbDescriptor {
+        verb: "view.format",
+        method: TERMINAL_VIEW_FORMAT_METHOD,
+        core: VerbSupport::Unsupported,
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Read,
+        pty: VerbSupport::Unsupported,
+    },
+    TerminalVerbDescriptor {
+        verb: "view.blob_read",
+        method: TERMINAL_VIEW_BLOB_READ_METHOD,
+        core: VerbSupport::Unsupported,
+        tui: VerbSupport::Unsupported,
+        tmux: VerbSupport::Unsupported,
+        rex: VerbSupport::Read,
         pty: VerbSupport::Unsupported,
     },
 ];
@@ -3955,6 +3974,12 @@ fn terminal_readonly_call_with_access_and_options(
             params,
             deadline,
         ),
+        TERMINAL_VIEW_FORMAT_METHOD => {
+            handle_view_format(effective_terminals, access, params, deadline)
+        }
+        TERMINAL_VIEW_BLOB_READ_METHOD => {
+            handle_view_blob_read(effective_terminals, access, params, deadline)
+        }
         _ => router_error_json(
             method,
             "unknown_terminal_method",
@@ -6901,6 +6926,404 @@ fn resolve_rex_single_endpoint(
     clone.remove("machine");
     clone.insert("backend_instance".to_owned(), json!(alias));
     Ok((alias, endpoint, Value::Object(clone)))
+}
+
+// ---------------------------------------------------------------------------
+// terminal.view.format / terminal.view.blob_read (CAP4a: Rex-only read-only view)
+// ---------------------------------------------------------------------------
+
+fn rex_view_candidates_json(terminals: &TerminalsConfig) -> Vec<Value> {
+    if terminals.rex.is_empty() {
+        return vec![json!({
+            "kind": "rex",
+            "instance": Value::Null,
+            "eligible": false,
+            "reason": "endpoint_not_registered",
+        })];
+    }
+    terminals
+        .rex
+        .keys()
+        .map(|alias| {
+            let conflict = has_backend_alias_collision(terminals, alias);
+            json!({
+                "kind": "rex",
+                "instance": alias,
+                "eligible": !conflict,
+                "reason": if conflict { "ambiguous_endpoint" } else { "supports_rex_view" },
+            })
+        })
+        .collect()
+}
+
+fn view_capability_unavailable_json(
+    method: &str,
+    requested_verb: &str,
+    target_kind: TerminalBackendKind,
+    terminals: &TerminalsConfig,
+) -> Value {
+    let target_backend = provider_kind_str(target_kind);
+    json!({
+        "ok": false,
+        "code": "capability_unavailable",
+        "method": method,
+        "runtime": "terminal",
+        "requested_verb": requested_verb,
+        "target_backend": target_backend,
+        "fallback_allowed": false,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "message": format!(
+            "{method} is only supported on Rex terminal blocks; target backend '{target_backend}' does not support {requested_verb}"
+        ),
+        "candidates": rex_view_candidates_json(terminals),
+    })
+}
+
+/// Discriminates `terminal.view.*` target hints without touching any backend.
+/// Explicit non-Rex targets (`core:`, `tui:`, `pty:`, `tmux:`) resolve to their
+/// corresponding `SingleRoute` even when those backends are disabled/unregistered
+/// so callers receive `capability_unavailable` + `candidates: [rex]` with 0 calls.
+fn discriminate_view_route(
+    terminals: &TerminalsConfig,
+    object: &Map<String, Value>,
+) -> Result<SingleRoute, TmuxError> {
+    let explicit_alias = optional_endpoint_alias(object, "backend_instance")?;
+    let raw_ref = optional_non_empty_string(object, "terminal_ref", 512)?;
+    let raw_target = optional_non_empty_string(object, "target", 256)?;
+    let expected_generation = optional_non_empty_string(object, "expected_generation", 256)?;
+
+    if raw_ref.is_none() && raw_target.is_none() {
+        return Err(TmuxError::new(
+            "invalid_params",
+            "requires 'target' (e.g. 'rex:session:<uuid>/block:<uuid>') or 'terminal_ref'",
+        ));
+    }
+
+    let mut votes: Vec<Backend> = Vec::new();
+    if let Some(target) = raw_target.as_deref() {
+        if target.starts_with("rex:") {
+            votes.push(Backend::Rex);
+        } else if target.starts_with("core:") {
+            votes.push(Backend::Core);
+        } else if target.starts_with("tui:") {
+            votes.push(Backend::Tui);
+        } else if target.starts_with("pty:") {
+            votes.push(Backend::Pty);
+        } else if target.starts_with("tmux:") {
+            votes.push(Backend::Tmux);
+        } else {
+            return Err(TmuxError::new(
+                "invalid_target",
+                format!(
+                    "target '{target}' is not a canonical terminal target ('core:...', 'tui:...', 'tmux:...', 'pty:...', or 'rex:...')"
+                ),
+            ));
+        }
+    }
+    if let Some(reference) = raw_ref.as_deref() {
+        if reference.starts_with("rex_ref_v1|") {
+            votes.push(Backend::Rex);
+        } else if reference.starts_with(CORE_REF_PREFIX) {
+            votes.push(Backend::Core);
+        } else if reference.starts_with(TUI_REF_PREFIX) {
+            votes.push(Backend::Tui);
+        } else if reference.starts_with(pty_terminal::REF_PREFIX) {
+            votes.push(Backend::Pty);
+        } else if reference.starts_with("tmux_ref_v1|") {
+            votes.push(Backend::Tmux);
+        }
+    }
+    if let Some(alias) = explicit_alias.as_deref() {
+        let in_rex = terminals.rex.contains_key(alias);
+        let in_tmux = terminals.tmux.contains_key(alias);
+        let in_core = alias == CORE_BUILTIN_ALIAS;
+        let in_tui = alias == TUI_BUILTIN_ALIAS;
+        let in_pty = alias == "pty";
+        let matches = usize::from(in_rex)
+            + usize::from(in_tmux)
+            + usize::from(in_core)
+            + usize::from(in_tui)
+            + usize::from(in_pty);
+        if matches > 1 {
+            return Err(TmuxError::new(
+                "ambiguous_endpoint",
+                format!("endpoint alias '{alias}' is registered for multiple backends"),
+            ));
+        }
+        if in_rex {
+            votes.push(Backend::Rex);
+        } else if in_tmux {
+            votes.push(Backend::Tmux);
+        } else if in_core {
+            votes.push(Backend::Core);
+        } else if in_tui {
+            votes.push(Backend::Tui);
+        } else if in_pty {
+            votes.push(Backend::Pty);
+        }
+    }
+    if let Some(generation) = expected_generation.as_deref() {
+        if generation.starts_with("rexgen_") {
+            votes.push(Backend::Rex);
+        } else if generation.starts_with("unix:") {
+            votes.push(Backend::Core);
+        } else if generation.starts_with(TUI_GENERATION_PREFIX) {
+            votes.push(Backend::Tui);
+        } else if generation.starts_with(pty_terminal::GENERATION_PREFIX) {
+            votes.push(Backend::Pty);
+        } else if generation.starts_with("tmuxgen_") {
+            votes.push(Backend::Tmux);
+        }
+    }
+
+    let backend = if let Some(&first) = votes.first() {
+        if votes.iter().any(|&vote| vote != first) {
+            return Err(TmuxError::new(
+                "invalid_target",
+                "conflicting target hints: target/terminal_ref/backend_instance/expected_generation name different backends",
+            ));
+        }
+        first
+    } else if raw_ref.is_some() {
+        return Err(TmuxError::new(
+            "invalid_target",
+            "malformed terminal_ref: expected 'rex_ref_v1|...'",
+        ));
+    } else {
+        Backend::Rex
+    };
+
+    match backend {
+        Backend::Core => Ok(SingleRoute::Core),
+        Backend::Tui => Ok(SingleRoute::Tui),
+        Backend::Pty => Ok(SingleRoute::Pty),
+        Backend::Tmux => Ok(SingleRoute::Tmux),
+        Backend::Rex => {
+            let alias = match explicit_alias {
+                Some(alias) => Some(alias),
+                None => match terminals.rex.len() {
+                    0 => {
+                        return Err(TmuxError::new(
+                            "endpoint_not_registered",
+                            "no rex endpoints are registered",
+                        ));
+                    }
+                    1 => terminals.rex.keys().next().cloned(),
+                    _ => {
+                        if raw_ref.is_none() {
+                            return Err(TmuxError::new(
+                                "ambiguous_endpoint",
+                                "multiple rex endpoints are registered; specify 'backend_instance' or pass 'terminal_ref'",
+                            ));
+                        }
+                        None
+                    }
+                },
+            };
+            Ok(SingleRoute::Rex(alias.unwrap_or_default()))
+        }
+    }
+}
+
+fn dispatch_rex_view(
+    terminals: &TerminalsConfig,
+    access: TerminalReadAccess<'_>,
+    method: &str,
+    requested_verb: &str,
+    object: &Map<String, Value>,
+    operation: &'static str,
+    deadline: Instant,
+) -> Value {
+    let route = match discriminate_view_route(terminals, object) {
+        Ok(route) => route,
+        Err(err) => return err.into_json(method),
+    };
+    let target_kind = match route {
+        SingleRoute::Core => TerminalBackendKind::Core,
+        SingleRoute::Tui => TerminalBackendKind::Tui,
+        SingleRoute::Pty => TerminalBackendKind::Pty,
+        SingleRoute::Tmux => TerminalBackendKind::Tmux,
+        SingleRoute::Rex(alias) => {
+            let (resolved_alias, endpoint, rex_params) =
+                match resolve_rex_single_endpoint(method, terminals, object, &alias) {
+                    Ok(resolved) => resolved,
+                    Err(err_json) => return err_json,
+                };
+            let budget = remaining_budget(deadline);
+            if budget.is_zero() {
+                let mut response = rex_error_json(
+                    method,
+                    &rex_terminal::RexError::new(
+                        "deadline_exceeded",
+                        format!("overall {requested_verb} deadline exceeded before contacting the rex endpoint"),
+                    )
+                    .retryable(),
+                );
+                response["incomplete"] = json!(true);
+                response["deadline_exceeded"] = json!(true);
+                return response;
+            }
+            let mut response = run_rex_single(
+                method,
+                endpoint,
+                operation,
+                rex_params,
+                budget,
+                access.explicit_objects_for(&resolved_alias).cloned(),
+            );
+            if response.get("ok") == Some(&json!(true)) {
+                if let Some(obj) = response.as_object_mut() {
+                    obj.insert(
+                        "capabilities".to_owned(),
+                        endpoint_capabilities(
+                            TerminalBackendKind::Rex,
+                            &provider_capabilities_json(
+                                TerminalBackendKind::Rex,
+                                true,
+                                access.writes_allowed(),
+                            ),
+                        ),
+                    );
+                }
+                attach_selection_echo_if_dispatched(
+                    &mut response,
+                    TerminalBackendKind::Rex,
+                    &resolved_alias,
+                    "explicit",
+                    "explicit_rex_target",
+                );
+            }
+            return response;
+        }
+    };
+    view_capability_unavailable_json(method, requested_verb, target_kind, terminals)
+}
+
+fn handle_view_format(
+    terminals: &TerminalsConfig,
+    access: TerminalReadAccess<'_>,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_VIEW_FORMAT_METHOD;
+    let object = match validate_params_object(
+        params,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "format",
+            "max_bytes",
+            "trim",
+            "unwrap",
+        ],
+    ) {
+        Ok(obj) => obj,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    match object.get("format").and_then(Value::as_str) {
+        Some("html" | "vt") => {}
+        _ => {
+            return router_error_json(
+                method,
+                "invalid_params",
+                "herdr_mcp.terminal.view.format requires 'format' to be 'html' or 'vt'",
+            );
+        }
+    }
+    if let Err(err) = optional_usize_in_range(
+        object,
+        "max_bytes",
+        1,
+        READ_MAX_BYTES,
+        READ_DEFAULT_MAX_BYTES,
+    ) {
+        return err.into_json(method);
+    }
+    if let Err(err) = optional_bool(object, "trim", true) {
+        return err.into_json(method);
+    }
+    if let Err(err) = optional_bool(object, "unwrap", true) {
+        return err.into_json(method);
+    }
+    dispatch_rex_view(
+        terminals,
+        access,
+        method,
+        "view.format",
+        object,
+        "view_format",
+        deadline,
+    )
+}
+
+fn handle_view_blob_read(
+    terminals: &TerminalsConfig,
+    access: TerminalReadAccess<'_>,
+    params: &Value,
+    deadline: Instant,
+) -> Value {
+    let method = TERMINAL_VIEW_BLOB_READ_METHOD;
+    let object = match validate_params_object(
+        params,
+        &[
+            "machine",
+            "backend_instance",
+            "target",
+            "terminal_ref",
+            "expected_generation",
+            "blob_id",
+            "offset",
+            "max_bytes",
+        ],
+    ) {
+        Ok(obj) => obj,
+        Err(err) => return err.into_json(method),
+    };
+    if let Err(err) = reject_cross_machine(object) {
+        return err.into_json(method);
+    }
+    if object.get("blob_id").and_then(Value::as_u64).is_none() {
+        return router_error_json(
+            method,
+            "invalid_params",
+            "herdr_mcp.terminal.view.blob_read requires a non-negative integer 'blob_id'",
+        );
+    }
+    if let Some(offset) = object.get("offset")
+        && !offset.is_null()
+        && offset.as_u64().is_none()
+    {
+        return router_error_json(
+            method,
+            "invalid_params",
+            "offset must be a non-negative integer",
+        );
+    }
+    if let Err(err) = optional_usize_in_range(
+        object,
+        "max_bytes",
+        1,
+        READ_MAX_BYTES,
+        READ_DEFAULT_MAX_BYTES,
+    ) {
+        return err.into_json(method);
+    }
+    dispatch_rex_view(
+        terminals,
+        access,
+        method,
+        "view.blob_read",
+        object,
+        "view_blob_read",
+        deadline,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -15909,19 +16332,19 @@ mod tests {
         }
         assert_eq!(
             providers[0]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "supported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported", "view.format": "unsupported", "view.blob_read": "unsupported"})
         );
         assert_eq!(
             providers[1]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported", "view.format": "supported", "view.blob_read": "supported"})
         );
         assert_eq!(
             providers[2]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "supported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "unsupported", "view.format": "unsupported", "view.blob_read": "unsupported"})
         );
         assert_eq!(
             providers[3]["capabilities"],
-            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "unsupported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported"})
+            json!({"list": "supported", "get": "supported", "read": "supported", "search": "supported", "run": "supported", "send": "supported", "keys": "supported", "kill": "supported", "wait": "supported", "events": "supported", "label": "unsupported", "rm": "unsupported", "put": "supported", "exec": "supported", "dispatch_agent": "supported", "view.format": "unsupported", "view.blob_read": "unsupported"})
         );
 
         let listed_terminals = listed["terminals"].as_array().expect("terminals");
@@ -16290,7 +16713,7 @@ mod tests {
         assert!(dead_provider["generation"].is_null());
         assert_eq!(
             dead_provider["capabilities"],
-            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable", "dispatch_agent": "unsupported"})
+            json!({"list": "unavailable", "get": "unavailable", "read": "unavailable", "search": "unavailable", "run": "unavailable", "send": "unavailable", "keys": "unavailable", "kill": "unavailable", "wait": "unavailable", "events": "unavailable", "label": "unavailable", "rm": "unsupported", "put": "unavailable", "exec": "unavailable", "dispatch_agent": "unsupported", "view.format": "unavailable", "view.blob_read": "unavailable"})
         );
 
         let disabled_list = terminal_readonly_list_for_cli(
@@ -22632,6 +23055,8 @@ mod tests {
             "put": "supported",
             "exec": "supported",
             "dispatch_agent": "supported",
+            "view.format": "supported",
+            "view.blob_read": "supported",
             "send_keys": "unsupported",
             "send_text": "unsupported",
         });
@@ -24220,5 +24645,764 @@ mod tests {
         assert_eq!(ro["reason"], json!("readonly_mode"), "{ro}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // S5 (CAP4a): Rex read-only view plane (terminal.view.format / blob_read)
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    fn s5_mock_behavior(
+        socket_path: &std::path::Path,
+        instance_id: &'static str,
+        started_at: &'static str,
+        format_reply: impl Fn(&Value) -> crate::rex_terminal::mock::Responder + Send + Sync + 'static,
+        blob_reply: impl Fn(&Value) -> crate::rex_terminal::mock::Responder + Send + Sync + 'static,
+    ) -> crate::rex_terminal::mock::MockBehavior {
+        use crate::rex_terminal::mock::{BLOCK_ID, MockBehavior, Responder, SESSION_ID};
+        use std::sync::{Arc, Mutex};
+
+        let status = json!({
+            "instance_id": instance_id,
+            "started_at": started_at,
+            "host_id": "99999999-8888-4777-8666-555555555555",
+            "api_revision": 24,
+            "listeners": [{
+                "endpoint": format!("unix://{}", socket_path.display()),
+                "addresses": [socket_path.display().to_string()],
+                "transport": "unix",
+                "admission": "peer_credentials",
+                "primary": true,
+            }],
+        });
+        let block = json!({
+            "block_id": BLOCK_ID,
+            "label": "shell",
+            "creator_name": "com.superlogical.terminal",
+            "flavor": "com.superlogical.terminal.shell",
+            "host_id": "99999999-8888-4777-8666-555555555555",
+            "placement": "placed",
+            "window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+        });
+        MockBehavior {
+            server_oldest_revision: 0,
+            server_newest_revision: 24,
+            drop_after_welcome: false,
+            received: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(move |method: &str, payload: &Value| -> Responder {
+                match method {
+                    "server.status" => Responder::payload(status.clone()),
+                    "session.attach_all" | "session.list" => Responder::payload(json!({
+                        "sessions": [{"session_id": SESSION_ID, "label": "amber-vale"}],
+                    })),
+                    "session.view" => Responder::payload(json!({
+                        "revision": 7,
+                        "session_id": SESSION_ID,
+                        "label": "amber-vale",
+                        "active_window_id": "window:01a23511-92d6-7090-9d65-6ea2dc728588",
+                        "windows": [],
+                    })),
+                    "session.list_blocks" => Responder::payload(json!({
+                        "blocks": [block.clone()],
+                    })),
+                    "block.method" => {
+                        let block_method =
+                            payload.get("method").and_then(Value::as_str).unwrap_or("");
+                        let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
+                        match block_method {
+                            "format" => format_reply(&args),
+                            "blob_read" => blob_reply(&args),
+                            other => Responder::error(
+                                "method_not_found",
+                                404,
+                                format!("method not found: \"{other}\""),
+                            ),
+                        }
+                    }
+                    other => Responder::error(
+                        "method_not_found",
+                        404,
+                        format!("netapi: no handler for method \"{other}\""),
+                    ),
+                }
+            }),
+        }
+    }
+
+    #[cfg(unix)]
+    const S5_VIEW_FORMAT: &str = TERMINAL_VIEW_FORMAT_METHOD;
+    #[cfg(unix)]
+    const S5_VIEW_BLOB_READ: &str = TERMINAL_VIEW_BLOB_READ_METHOD;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_rex_view_format_html_and_vt_return_styled_content_with_plain_text_false() {
+        use crate::rex_terminal::mock::{
+            BLOCK_ID, MOCK_INSTANCE, MockServer, Responder, SESSION_ID,
+        };
+        let server = MockServer::start(|sock| {
+            s5_mock_behavior(
+                sock,
+                MOCK_INSTANCE,
+                "2026-12-18T00:00:00Z",
+                |args| {
+                    let fmt = args.get("format").and_then(Value::as_str).unwrap_or("");
+                    match fmt {
+                        "text" => Responder::payload(json!({
+                            "content": "plain text line\n",
+                            "total": 16,
+                            "eof": true,
+                        })),
+                        "html" => Responder::payload(json!({
+                            "content": "<span class=\"ansi-red\">styled html</span>",
+                            "id": Value::Null,
+                            "total": 40,
+                            "eof": true,
+                        })),
+                        "vt" => Responder::payload(json!({
+                            "content": "\x1b[31mstyled vt\x1b[0m\r\n",
+                            "total": 20,
+                            "eof": true,
+                        })),
+                        other => {
+                            Responder::error("invalid_params", 400, format!("bad format {other}"))
+                        }
+                    }
+                },
+                |_| Responder::error("method_not_found", 404, "method not found: \"blob_read\""),
+            )
+        })
+        .await;
+
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert(
+            "mock".to_owned(),
+            server.socket_path.to_string_lossy().into_owned(),
+        );
+        let canonical = crate::rex_terminal::canonical_address(SESSION_ID, BLOCK_ID);
+
+        // 1. HTML view format
+        let html_resp = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({"target": canonical, "format": "html"}),
+        );
+        assert_eq!(html_resp["ok"], json!(true), "{html_resp}");
+        assert_eq!(html_resp["plain_text"], json!(false), "{html_resp}");
+        assert_eq!(html_resp["format"], json!("html"), "{html_resp}");
+        assert_eq!(html_resp["content_format"], json!("html"), "{html_resp}");
+        assert_eq!(
+            html_resp["content"],
+            json!("<span class=\"ansi-red\">styled html</span>"),
+            "{html_resp}"
+        );
+        assert_eq!(html_resp["complete"], json!(true), "{html_resp}");
+        assert_eq!(html_resp["truncated"], json!(false), "{html_resp}");
+        assert_eq!(html_resp["eof"], json!(true), "{html_resp}");
+        assert_eq!(html_resp["status"], json!("complete"), "{html_resp}");
+        assert!(html_resp["blob_id"].is_null(), "{html_resp}");
+        assert!(html_resp["next_offset"].is_null(), "{html_resp}");
+        assert!(
+            html_resp["terminal_ref"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("rex_ref_v1|mock|")),
+            "{html_resp}"
+        );
+        assert_eq!(
+            html_resp["object_generation"], html_resp["identity"]["object_generation"],
+            "{html_resp}"
+        );
+        assert_eq!(
+            html_resp["selected_backend"],
+            json!({"kind": "rex", "instance": "mock"}),
+            "{html_resp}"
+        );
+        assert_eq!(
+            html_resp["selection_mode"],
+            json!("explicit"),
+            "{html_resp}"
+        );
+
+        // 2. VT view format
+        let vt_resp = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({
+                "terminal_ref": html_resp["terminal_ref"],
+                "expected_generation": html_resp["object_generation"],
+                "format": "vt",
+            }),
+        );
+        assert_eq!(vt_resp["ok"], json!(true), "{vt_resp}");
+        assert_eq!(vt_resp["plain_text"], json!(false), "{vt_resp}");
+        assert_eq!(vt_resp["format"], json!("vt"), "{vt_resp}");
+        assert_eq!(vt_resp["content_format"], json!("vt"), "{vt_resp}");
+        assert_eq!(
+            vt_resp["content"],
+            json!("\x1b[31mstyled vt\x1b[0m\r\n"),
+            "{vt_resp}"
+        );
+        assert_eq!(
+            vt_resp["object_generation"], html_resp["object_generation"],
+            "{vt_resp}"
+        );
+
+        // 3. t29b constraint (a): server omits id (or id:null) and ignores max_bytes -> client clip sets truncated=true, complete=false, eof=false, blob_id=null, next_offset=null
+        let clipped_resp = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({
+                "terminal_ref": html_resp["terminal_ref"],
+                "format": "html",
+                "max_bytes": 12,
+            }),
+        );
+        assert_eq!(clipped_resp["ok"], json!(true), "{clipped_resp}");
+        assert_eq!(clipped_resp["truncated"], json!(true), "{clipped_resp}");
+        assert_eq!(clipped_resp["complete"], json!(false), "{clipped_resp}");
+        assert_eq!(clipped_resp["eof"], json!(false), "{clipped_resp}");
+        assert_eq!(clipped_resp["status"], json!("truncated"), "{clipped_resp}");
+        assert!(clipped_resp["blob_id"].is_null(), "{clipped_resp}");
+        assert!(clipped_resp["next_offset"].is_null(), "{clipped_resp}");
+        assert!(
+            clipped_resp["bytes_returned"].as_u64().unwrap() <= 12,
+            "{clipped_resp}"
+        );
+
+        // 4. Reject format="text" before touching Rex
+        let frames_before = server.received.lock().unwrap().len();
+        let bad_fmt = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({"target": canonical, "format": "text"}),
+        );
+        assert_eq!(bad_fmt["ok"], json!(false), "{bad_fmt}");
+        assert_eq!(bad_fmt["code"], json!("invalid_params"), "{bad_fmt}");
+        assert_eq!(server.received.lock().unwrap().len(), frames_before);
+
+        // 5. Default terminal.read stays plain_text: true
+        let plain = terminal_readonly_call_with_config(
+            &terminals,
+            TERMINAL_READ_METHOD,
+            &json!({"target": canonical}),
+        );
+        assert_eq!(plain["ok"], json!(true), "{plain}");
+        assert_eq!(plain["plain_text"], json!(true), "{plain}");
+        assert_eq!(plain["format"], json!("text"), "{plain}");
+        assert_eq!(plain["text"], json!("plain text line\n"), "{plain}");
+
+        drop(server);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_rex_view_truncated_format_then_blob_read_binds_same_object_generation() {
+        use crate::rex_terminal::mock::{
+            BLOCK_ID, MOCK_INSTANCE, MockServer, Responder, SESSION_ID,
+        };
+        let server = MockServer::start(|sock| {
+            s5_mock_behavior(
+                sock,
+                MOCK_INSTANCE,
+                "2026-12-18T00:00:00Z",
+                |args| {
+                    assert_eq!(args["format"], json!("html"));
+                    Responder::payload(json!({
+                        "content": "<pre>head</pre>",
+                        "id": 42,
+                        "total": 35,
+                    }))
+                },
+                |args| {
+                    if args["id"] != json!(42) {
+                        return Responder::error("not_found", 404, "unknown blob id");
+                    }
+                    Responder::payload(json!({
+                        "id": 42,
+                        "data": "<pre>tail-end!</pre>",
+                        "total": 35,
+                        "eof": true,
+                    }))
+                },
+            )
+        })
+        .await;
+
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert(
+            "mock".to_owned(),
+            server.socket_path.to_string_lossy().into_owned(),
+        );
+        let canonical = crate::rex_terminal::canonical_address(SESSION_ID, BLOCK_ID);
+
+        let fmt = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({"target": canonical, "format": "html"}),
+        );
+        assert_eq!(fmt["ok"], json!(true), "{fmt}");
+        assert_eq!(fmt["plain_text"], json!(false), "{fmt}");
+        assert_eq!(fmt["truncated"], json!(true), "{fmt}");
+        assert_eq!(fmt["complete"], json!(false), "{fmt}");
+        assert_eq!(fmt["eof"], json!(false), "{fmt}");
+        assert_eq!(fmt["status"], json!("truncated"), "{fmt}");
+        assert_eq!(fmt["blob_id"], json!(42), "{fmt}");
+        assert_eq!(fmt["next_offset"], json!(15), "{fmt}");
+        assert!(
+            !fmt["content"].as_str().unwrap().contains("OMITTED"),
+            "{fmt}"
+        );
+
+        let blob = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_BLOB_READ,
+            &json!({
+                "terminal_ref": fmt["terminal_ref"],
+                "expected_generation": fmt["object_generation"],
+                "blob_id": 42,
+                "offset": 15,
+            }),
+        );
+        assert_eq!(blob["ok"], json!(true), "{blob}");
+        assert_eq!(blob["plain_text"], json!(false), "{blob}");
+        assert_eq!(blob["blob_id"], json!(42), "{blob}");
+        assert_eq!(blob["offset"], json!(15), "{blob}");
+        assert_eq!(blob["data"], json!("<pre>tail-end!</pre>"), "{blob}");
+        assert_eq!(blob["content"], json!("<pre>tail-end!</pre>"), "{blob}");
+        assert_eq!(blob["eof"], json!(true), "{blob}");
+        assert_eq!(blob["complete"], json!(true), "{blob}");
+        assert_eq!(blob["truncated"], json!(false), "{blob}");
+        assert_eq!(blob["status"], json!("complete"), "{blob}");
+        assert!(blob["next_offset"].is_null(), "{blob}");
+        assert_eq!(blob["terminal_ref"], fmt["terminal_ref"], "{blob}");
+        assert_eq!(
+            blob["object_generation"], fmt["object_generation"],
+            "{blob}"
+        );
+
+        // t29b constraint (b): client-side max_bytes backstop overrides server eof=true
+        let clipped = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_BLOB_READ,
+            &json!({
+                "terminal_ref": fmt["terminal_ref"],
+                "blob_id": 42,
+                "offset": 15,
+                "max_bytes": 8,
+            }),
+        );
+        assert_eq!(clipped["ok"], json!(true), "{clipped}");
+        assert_eq!(clipped["bytes_returned"], json!(8), "{clipped}");
+        assert_eq!(clipped["data"].as_str().unwrap().len(), 8, "{clipped}");
+        assert_eq!(clipped["eof"], json!(false), "{clipped}");
+        assert_eq!(clipped["complete"], json!(false), "{clipped}");
+        assert_eq!(clipped["truncated"], json!(true), "{clipped}");
+        assert_eq!(clipped["status"], json!("truncated"), "{clipped}");
+        assert_eq!(clipped["next_offset"], json!(23), "{clipped}");
+
+        // Unknown param / invalid blob_id / invalid offset rejected with 0 frames
+        let frames_before = server.received.lock().unwrap().len();
+        for bad in [
+            json!({"terminal_ref": fmt["terminal_ref"], "blob_id": 42, "extra": 1}),
+            json!({"terminal_ref": fmt["terminal_ref"], "blob_id": -1}),
+            json!({"terminal_ref": fmt["terminal_ref"], "blob_id": 42, "offset": -5}),
+            json!({"terminal_ref": fmt["terminal_ref"], "blob_id": 42, "max_bytes": 0}),
+        ] {
+            let err = terminal_readonly_call_with_config(&terminals, S5_VIEW_BLOB_READ, &bad);
+            assert_eq!(err["ok"], json!(false), "{bad}: {err}");
+            assert_eq!(err["code"], json!("invalid_params"), "{bad}: {err}");
+        }
+        assert_eq!(server.received.lock().unwrap().len(), frames_before);
+
+        drop(server);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_rex_view_blob_read_unsupported_server_fails_closed() {
+        use crate::rex_terminal::mock::{
+            BLOCK_ID, MOCK_INSTANCE, MockServer, Responder, SESSION_ID,
+        };
+        let server = MockServer::start(|sock| {
+            s5_mock_behavior(
+                sock,
+                MOCK_INSTANCE,
+                "2026-12-18T00:00:00Z",
+                |_| Responder::payload(json!({"content": "head", "id": 9, "total": 100})),
+                |_| Responder::error("method_not_found", 404, "method not found: \"blob_read\""),
+            )
+        })
+        .await;
+
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert(
+            "mock".to_owned(),
+            server.socket_path.to_string_lossy().into_owned(),
+        );
+        let canonical = crate::rex_terminal::canonical_address(SESSION_ID, BLOCK_ID);
+
+        let err = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_BLOB_READ,
+            &json!({"target": canonical, "blob_id": 9, "offset": 0}),
+        );
+        assert_eq!(err["ok"], json!(false), "{err}");
+        assert_eq!(err["code"], json!("unsupported"), "{err}");
+        assert_eq!(err["delivery_state"], json!("not_delivered"), "{err}");
+        assert_eq!(err["retryable"], json!(false), "{err}");
+        assert_eq!(err["fallback_allowed"], json!(false), "{err}");
+
+        drop(server);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_rex_view_non_rex_targets_return_capability_unavailable_with_zero_calls() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, temp_socket_dir};
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        use crate::rex_terminal::mock::{MOCK_INSTANCE, MockServer, Responder};
+
+        let root = temp_socket_dir("s5-non-rex");
+        let core_sock = root.join("core.sock");
+        let tui_sock = root.join("tui.sock");
+        let _core_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tui_guard = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+
+        let fake_core = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: s2_full_core_methods(),
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let fake_tui = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("t1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let rex_server = MockServer::start(|sock| {
+            s5_mock_behavior(
+                sock,
+                MOCK_INSTANCE,
+                "2026-12-18T00:00:00Z",
+                |_| Responder::payload(json!({"content": "ok", "total": 2, "eof": true})),
+                |_| Responder::payload(json!({"id": 1, "data": "ok", "total": 2, "eof": true})),
+            )
+        })
+        .await;
+
+        let core_cfg = CoreEndpointConfig::Configured(core_sock);
+        let tui_cfg = TuiEndpointConfig::Configured(tui_sock);
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert(
+            "mock".to_owned(),
+            rex_server.socket_path.to_string_lossy().into_owned(),
+        );
+        terminals.tmux.insert(
+            "tm".to_owned(),
+            root.join("absent-tmux.sock").to_string_lossy().into_owned(),
+        );
+
+        let core_before = fake_core.business_rpc_count();
+        let tui_before = fake_tui.rpc_count();
+        let rex_before = rex_server.received.lock().unwrap().len();
+
+        for (target, expected_backend) in [
+            ("core:t7", "herdr-core"),
+            ("tui:w1:p1", "tui"),
+            ("pty:p1", "pty"),
+            ("tmux:%0", "tmux"),
+        ] {
+            for (method, extra, verb) in [
+                (S5_VIEW_FORMAT, json!({"format": "html"}), "view.format"),
+                (S5_VIEW_BLOB_READ, json!({"blob_id": 1}), "view.blob_read"),
+            ] {
+                let mut params = extra.as_object().unwrap().clone();
+                params.insert("target".to_owned(), json!(target));
+                let resp = terminal_readonly_call_with_access_and_deadline(
+                    &terminals,
+                    &core_cfg,
+                    &tui_cfg,
+                    TerminalReadAccess::LoopbackUnrestricted,
+                    method,
+                    &Value::Object(params),
+                    Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                );
+                assert_eq!(resp["ok"], json!(false), "{target} {method}: {resp}");
+                assert_eq!(
+                    resp["code"],
+                    json!("capability_unavailable"),
+                    "{target} {method}: {resp}"
+                );
+                assert_eq!(
+                    resp["requested_verb"],
+                    json!(verb),
+                    "{target} {method}: {resp}"
+                );
+                assert_eq!(
+                    resp["target_backend"],
+                    json!(expected_backend),
+                    "{target} {method}: {resp}"
+                );
+                assert_eq!(resp["fallback_allowed"], json!(false), "{resp}");
+                assert_eq!(resp["delivery_state"], json!("not_delivered"), "{resp}");
+                assert_eq!(resp["retryable"], json!(false), "{resp}");
+                let cands = resp["candidates"].as_array().expect("candidates array");
+                assert!(
+                    cands.iter().any(|c| c["kind"] == json!("rex")
+                        && c["instance"] == json!("mock")
+                        && c["eligible"] == json!(true)),
+                    "{target} {method}: expected rex candidate in {resp}"
+                );
+            }
+        }
+
+        // Allowlist projection: secret_rex not in remote_read_allowlist must not leak in candidates
+        terminals.rex.insert(
+            "secret_rex".to_owned(),
+            rex_server.socket_path.to_string_lossy().into_owned(),
+        );
+        terminals.remote_read_allowlist.insert(
+            "core".to_owned(),
+            crate::config::TerminalRemoteReadGrant {
+                objects: vec!["t7".to_owned()],
+            },
+        );
+        let allowlist = RemoteTerminalAllowlist::from_config(&terminals).unwrap();
+        let remote_resp = terminal_readonly_call_with_access_and_deadline(
+            &terminals,
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::RemoteAllowlist(&allowlist),
+            S5_VIEW_FORMAT,
+            &json!({"target": "core:t7", "format": "html"}),
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+        );
+        assert_eq!(
+            remote_resp["code"],
+            json!("capability_unavailable"),
+            "{remote_resp}"
+        );
+        assert!(
+            !remote_resp.to_string().contains("secret_rex"),
+            "remote refusal must not leak unauthorized rex alias: {remote_resp}"
+        );
+
+        assert_eq!(fake_core.business_rpc_count(), core_before);
+        assert_eq!(fake_tui.rpc_count(), tui_before);
+        assert_eq!(rex_server.received.lock().unwrap().len(), rex_before);
+
+        drop(rex_server);
+        drop(fake_tui);
+        drop(fake_core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_rex_view_stale_expected_generation_rejects_without_touching_rex() {
+        use crate::rex_terminal::mock::{
+            BLOCK_ID, MOCK_INSTANCE, MockServer, Responder, SESSION_ID,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let root = crate::hm::tests::fake_core::temp_socket_dir("s5-stale-gen");
+        let sock_path = root.join("rex.sock");
+        let keep_inode = root.join("keep-inode");
+
+        let server1 = MockServer::start_at(sock_path.clone(), |sock| {
+            s5_mock_behavior(
+                sock,
+                MOCK_INSTANCE,
+                "2026-12-18T00:00:00Z",
+                |_| Responder::payload(json!({"content": "<b>v1</b>", "total": 9, "eof": true})),
+                |_| Responder::payload(json!({"id": 1, "data": "d", "total": 1, "eof": true})),
+            )
+        })
+        .await;
+        let meta1 = std::fs::symlink_metadata(&sock_path).unwrap();
+
+        let mut terminals = TerminalsConfig::default();
+        terminals
+            .rex
+            .insert("mock".to_owned(), sock_path.to_string_lossy().into_owned());
+        let canonical = crate::rex_terminal::canonical_address(SESSION_ID, BLOCK_ID);
+
+        let live = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({"target": canonical, "format": "html"}),
+        );
+        assert_eq!(live["ok"], json!(true), "{live}");
+        let old_ref = live["terminal_ref"].as_str().unwrap().to_owned();
+        let old_obj_gen = live["object_generation"].as_str().unwrap().to_owned();
+
+        // Hold old inode via hardlink before dropping server1 so server2 gets a distinct inode on the same path
+        std::fs::hard_link(&sock_path, &keep_inode).unwrap();
+        drop(server1);
+
+        let server2 = MockServer::start_at(sock_path.clone(), |sock| {
+            s5_mock_behavior(
+                sock,
+                "22222222-3333-4444-8555-666666666666",
+                "2026-12-18T01:00:00Z",
+                |_| Responder::payload(json!({"content": "<b>v2</b>", "total": 9, "eof": true})),
+                |_| Responder::payload(json!({"id": 1, "data": "d", "total": 1, "eof": true})),
+            )
+        })
+        .await;
+        let meta2 = std::fs::symlink_metadata(&sock_path).unwrap();
+        assert_ne!(
+            meta1.ino(),
+            meta2.ino(),
+            "server2 must have a distinct socket inode"
+        );
+
+        // Case 1: old terminal_ref and old expected_generation intercepted at lstat precheck (0 frames on server2)
+        for (method, params) in [
+            (
+                S5_VIEW_FORMAT,
+                json!({"terminal_ref": old_ref, "format": "html"}),
+            ),
+            (
+                S5_VIEW_FORMAT,
+                json!({"target": canonical, "expected_generation": old_obj_gen, "format": "html"}),
+            ),
+            (
+                S5_VIEW_BLOB_READ,
+                json!({"terminal_ref": old_ref, "blob_id": 1}),
+            ),
+            (
+                S5_VIEW_BLOB_READ,
+                json!({"target": canonical, "expected_generation": old_obj_gen, "blob_id": 1}),
+            ),
+        ] {
+            let err = terminal_readonly_call_with_config(&terminals, method, &params);
+            assert_eq!(err["ok"], json!(false), "{method}: {err}");
+            assert_eq!(err["code"], json!("stale_target"), "{method}: {err}");
+        }
+        assert_eq!(
+            server2.received.lock().unwrap().len(),
+            0,
+            "lstat precheck must reject stale inode with 0 frames"
+        );
+
+        // Case 2: live terminal_ref + conflicting expected_generation -> 0 frames
+        let live2 = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({"target": canonical, "format": "html"}),
+        );
+        assert_eq!(live2["ok"], json!(true), "{live2}");
+        let frames_before_conflict = server2.received.lock().unwrap().len();
+        let conflict = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({
+                "terminal_ref": live2["terminal_ref"],
+                "expected_generation": "rexgen_old_0_0_0",
+                "format": "html",
+            }),
+        );
+        assert_eq!(conflict["ok"], json!(false), "{conflict}");
+        assert_eq!(conflict["code"], json!("stale_target"), "{conflict}");
+        assert_eq!(
+            server2.received.lock().unwrap().len(),
+            frames_before_conflict
+        );
+
+        // Case 3: same dev/ino suffix, drifted instance_id/started_at -> rejected before list_blocks/block.method
+        let frames_before_drift = server2.received.lock().unwrap().len();
+        let drifted_gen = format!(
+            "rexgen_drifted-id_2020-01-01T00:00:00Z_{}_{}",
+            meta2.dev(),
+            meta2.ino()
+        );
+        let drifted = terminal_readonly_call_with_config(
+            &terminals,
+            S5_VIEW_FORMAT,
+            &json!({
+                "target": canonical,
+                "expected_generation": drifted_gen,
+                "format": "html",
+            }),
+        );
+        assert_eq!(drifted["ok"], json!(false), "{drifted}");
+        assert_eq!(drifted["code"], json!("stale_target"), "{drifted}");
+        let new_frames: Vec<String> =
+            server2.received.lock().unwrap()[frames_before_drift..].to_vec();
+        assert!(
+            !new_frames
+                .iter()
+                .any(|f| f.contains("session.list_blocks") || f.contains("block.method")),
+            "drifted generation must fail before list_blocks/block.method: {new_frames:?}"
+        );
+
+        drop(server2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s5_rex_view_schemas_and_capabilities_projection() {
+        use crate::rex_terminal::mock::{MOCK_INSTANCE, MockServer, Responder};
+
+        let schemas = crate::progressive_skills::local_method_schemas("terminal.view.");
+        assert_eq!(schemas.len(), 2, "{schemas:?}");
+        for method in [S5_VIEW_FORMAT, S5_VIEW_BLOB_READ] {
+            let schema = schemas
+                .iter()
+                .find(|s| s["method"] == json!(method))
+                .unwrap_or_else(|| panic!("missing schema for {method}"));
+            assert_eq!(schema["access"], json!("read_only"), "{schema}");
+        }
+
+        let rex_server = MockServer::start(|sock| {
+            s5_mock_behavior(
+                sock,
+                MOCK_INSTANCE,
+                "2026-12-18T00:00:00Z",
+                |_| Responder::payload(json!({"content": "ok", "total": 2, "eof": true})),
+                |_| Responder::payload(json!({"id": 1, "data": "ok", "total": 2, "eof": true})),
+            )
+        })
+        .await;
+        let mut terminals = TerminalsConfig::default();
+        terminals.rex.insert(
+            "mock".to_owned(),
+            rex_server.socket_path.to_string_lossy().into_owned(),
+        );
+        let listed =
+            terminal_readonly_call_with_config(&terminals, TERMINAL_LIST_METHOD, &json!({}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let providers = listed["providers"].as_array().expect("providers");
+        for p in providers {
+            let kind = p["kind"].as_str().unwrap_or("");
+            if kind == "rex" {
+                assert_eq!(p["capabilities"]["view.format"], json!("supported"), "{p}");
+                assert_eq!(
+                    p["capabilities"]["view.blob_read"],
+                    json!("supported"),
+                    "{p}"
+                );
+            } else {
+                assert_eq!(
+                    p["capabilities"]["view.format"],
+                    json!("unsupported"),
+                    "{p}"
+                );
+                assert_eq!(
+                    p["capabilities"]["view.blob_read"],
+                    json!("unsupported"),
+                    "{p}"
+                );
+            }
+        }
+        drop(rex_server);
     }
 }

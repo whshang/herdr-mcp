@@ -76,6 +76,8 @@
 | `put` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` | `write: delivered` |
 | `exec` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` | `write: accepted` |
 | `dispatch_agent` | `unsupported` | `write: delivered` | `unsupported` | `unsupported` | `unsupported` |
+| `view.format` | `unsupported` | `unsupported` | `unsupported` | `read` | `unsupported` |
+| `view.blob_read` | `unsupported` | `unsupported` | `unsupported` | `read` | `unsupported` |
 
 `terminal.list`・`herdr_methods`・`herdr_inspect` の `delivery_state_max` は書き込み動詞のプロトコル上限を示し、現在のエンドポイント利用可否ではありません。現在の利用可否は `capabilities` を確認してください（例：未オプトインの `tmux` 書き込み動詞は `unavailable` を返します）。
 
@@ -101,7 +103,7 @@
 - **Herdr App / `herdr-core`（`hc`）**：
   - `list`/`get`/`read`/`search` に加え、受領証付き端末上で `delivered` グレードの `run`・`send`（`if` 条件必須）・`keys`（`allow_submit: true` / `allow_interrupt: true`）・`kill`（ローカルループバック限定、`client_request_id` 必須）・`rm` を提供します；`dispatch_agent` は非対応です（`agent_identity_unverifiable`：`herdr-core` に権威あるリアルタイムエージェント身元がないため）。
 - **Superlogical Rex（`rex`）**：
-  - 登録済み Unix ソケット上の `/api/control` へ `rex.control.v1` WebSocket で接続します（API リビジョン `12`〜`24`）。`run`・`send` は `delivered`、`keys`・`kill` は `accepted`（`delivery_accepted`）で決済されます。`send`・`keys`・`kill` は作成受領証（既存・ラベルのみは `creation_receipt_missing`）と明示的 `backend_instance` が必須です。
+  - 登録済み Unix ソケット上の `/api/control` へ `rex.control.v1` WebSocket で接続します（API リビジョン `12`〜`24`）。`run`・`send` は `delivered`、`keys`・`kill` は `accepted`（`delivery_accepted`）で決済されます。`send`・`keys`・`kill` は作成受領証（既存・ラベルのみは `creation_receipt_missing`）と明示的 `backend_instance` が必須です。読み取り専用スタイル付きスナップショット（`view.format`、`format: "html" | "vt"`、`plain_text: false`）および切り詰め後ページング（`view.blob_read`）は同一の `rex_ref_v1` と `object_generation` をバインドし、平文 `terminal.read` には影響しません。
 
 ## 外部端末の登録とリモートアドミッション
 
