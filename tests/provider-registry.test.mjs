@@ -569,7 +569,7 @@ test(
       "https://chatgpt.com/c/67890abc",
       `https://claude.ai/chat/${validUuid}`,
       `https://grok.com/c/${validUuid}`,
-      "https://gemini.google.com/app/conv-1",
+      "https://gemini.google.com/app/0123456789abcdef",
       "https://chat.z.ai/c/123",
     ];
     const hostileInputs = [
@@ -651,8 +651,8 @@ test(
         const obsArgs = {
           provider: input,
           tabId: 1,
-          convKey: "https://gemini.google.com/app/conv-1",
-          pageInfo: { site: "gemini", convKey: "https://gemini.google.com/app/conv-1" },
+          convKey: "https://gemini.google.com/app/0123456789abcdef",
+          pageInfo: { site: "gemini", convKey: "https://gemini.google.com/app/0123456789abcdef" },
           accountNativeIdentity: "acct-1",
         };
         const baseRes = await invokeCapturedAsync(() => baseObs.api.observeBrowserConversation(obsArgs));
@@ -670,7 +670,6 @@ test(
     const claudeUuid = "11111111-2222-3333-4444-555555555555";
     const grokUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     const grokProjectUuid = "99999999-8888-7777-6666-555555555555";
-    const id512 = "a".repeat(512);
     const id513 = "a".repeat(513);
 
     const urlTable = [
@@ -707,19 +706,17 @@ test(
       `https://grok.com/project/${grokProjectUuid}?CHAT=${grokUuid}`,
       "https://grok.com/",
       "https://grok.com/?x=1",
-      // Gemini
-      "https://gemini.google.com/app/conv-1",
-      "https://gemini.google.com/app/conv-1/?hl=en#top",
+      // Gemini (shared baseline subset; strict /app/<hex16> and /u/<n>/app/<hex16> tested separately)
+      "https://gemini.google.com/app/0123456789abcdef",
+      "https://gemini.google.com/app/0123456789abcdef/?hl=en#top",
       "https://gemini.google.com/u/1/spark/chat/spark-1?pageId=none",
       "https://gemini.google.com/u/123/spark/chat/spark-2/",
       "https://gemini.google.com/u/1234/spark/chat/spark-3",
       "https://gemini.google.com/u/0/app/conv-1",
-      "https://gemini.google.com/app/abc%20def",
       "https://gemini.google.com/app/%E0%A4%A",
       "https://gemini.google.com/app/bad%00id",
       "https://gemini.google.com/app/bad%1fid",
       "https://gemini.google.com/app/bad%7fid",
-      `https://gemini.google.com/app/${id512}`,
       `https://gemini.google.com/app/${id513}`,
       "https://gemini.google.com/",
       // z.ai, DeepSeek, invalid/edge inputs
@@ -907,12 +904,12 @@ test(
       {
         name: "experimental gemini off",
         cfg: { experimentalGeminiEnabled: false },
-        msg: { type: "h2w_register", site: "gemini", url: "https://gemini.google.com/app/conv-1" },
+        msg: { type: "h2w_register", site: "gemini", url: "https://gemini.google.com/app/0123456789abcdef" },
       },
       {
         name: "experimental gemini on",
         cfg: { experimentalGeminiEnabled: true },
-        msg: { type: "h2w_register", site: "gemini", url: "https://gemini.google.com/app/conv-1" },
+        msg: { type: "h2w_register", site: "gemini", url: "https://gemini.google.com/app/0123456789abcdef" },
       },
       {
         name: "experimental z.ai off",
@@ -3871,5 +3868,58 @@ test(
     assert.equal(transfersStore.ht_post_submit_switch.error, "seed_delivery_uncertain:handoff_account_mismatch");
     assert.equal(state.stats.probeCalls, probesBeforePostSubmit);
     assert.equal(state.stats.commits.length, commitsBeforePostSubmit);
+  },
+);
+
+test(
+  "user gets strict Gemini app and account-slot URL parsing | Given Gemini /app/ and /u/<n>/app/ URLs | When PROVIDER_REGISTRY parses them | Then valid /app/<16-hex> and /u/<0..99>/app/<16-hex> canonicalize to /app/<16-hex> while invalid shapes fail closed",
+  () => {
+    const valid = [
+      ["https://gemini.google.com/app/0123456789abcdef", "0123456789abcdef"],
+      ["https://gemini.google.com/app/0123456789abcdef/?hl=en#top", "0123456789abcdef"],
+      ["https://gemini.google.com/u/0/app/0123456789abcdef", "0123456789abcdef"],
+      ["https://gemini.google.com/u/1/app/fedcba9876543210/?hl=en#frag", "fedcba9876543210"],
+      ["https://gemini.google.com/u/99/app/0011223344556677?pageId=none", "0011223344556677"],
+    ];
+    const invalid = [
+      "https://gemini.google.com/app",
+      "https://gemini.google.com/u/0/app",
+      "https://gemini.google.com/app/conv-1",
+      "https://gemini.google.com/u/0/app/conv-1",
+      "https://gemini.google.com/app/abc%20def",
+      `https://gemini.google.com/app/${"a".repeat(512)}`,
+      "https://gemini.google.com/app/0123456789ABCDEF",
+      "https://gemini.google.com/u/0/app/0123456789ABCDEF",
+      "https://gemini.google.com/app/0123456789abcde",
+      "https://gemini.google.com/app/0123456789abcdef0",
+      "https://gemini.google.com/u/01/app/0123456789abcdef",
+      "https://gemini.google.com/u/00/app/0123456789abcdef",
+      "https://gemini.google.com/u/100/app/0123456789abcdef",
+      "https://gemini.google.com/gem/abc/0123456789abcdef",
+    ];
+
+    const off = createCurrentHarness({ cfg: { experimentalGeminiEnabled: false } });
+    const on = createCurrentHarness({ cfg: { experimentalGeminiEnabled: true } });
+
+    for (const [rawUrl, id] of valid) {
+      assert.equal(off.api.browserConversationInfoFromSupportedUrl(rawUrl), null, `flag off should hide ${rawUrl}`);
+      assert.deepEqual(on.api.browserConversationInfoFromSupportedUrl(rawUrl), {
+        site: "gemini",
+        conversation_id: id,
+        project_id: null,
+        convKey: `https://gemini.google.com/app/${id}`,
+      });
+      assert.deepEqual(on.api.browserConversationInfo("gemini", rawUrl), {
+        site: "gemini",
+        conversation_id: id,
+        project_id: null,
+        convKey: `https://gemini.google.com/app/${id}`,
+      });
+    }
+
+    for (const rawUrl of invalid) {
+      assert.equal(on.api.browserConversationInfoFromSupportedUrl(rawUrl), null, rawUrl);
+      assert.equal(on.api.browserConversationInfo("gemini", rawUrl), null, rawUrl);
+    }
   },
 );

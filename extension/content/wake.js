@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.267";
+const H2W_CONTENT_VERSION = "0.1.268";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -598,7 +598,7 @@ function normalizeHerdrMentionAlias(value) {
       });
     }
   }
-  async function insertMainWorld(text, selector, append = false) {
+  async function insertMainWorld(text, selector, append = false, extraOptions = null) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) {
       return { ok: false, error: "experimental-site-disabled" };
     }
@@ -608,7 +608,7 @@ function normalizeHerdrMentionAlias(value) {
     }
     const resp = await new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage({
+        const msgPayload = {
           type: "h2w_insert_main",
           site: ADAPTER.name,
           convKey: typeof ADAPTER.getConversationKey === "function" ? ADAPTER.getConversationKey() : null,
@@ -616,7 +616,18 @@ function normalizeHerdrMentionAlias(value) {
           selector,
           append,
           ...activeActuationScopePayload(guardCheck.guard),
-        }, (resp) => {
+        };
+        if (extraOptions && typeof extraOptions === "object") {
+          if (typeof extraOptions.expectedDraftText === "string") {
+            msgPayload.expectedDraftText = extraOptions.expectedDraftText;
+          }
+          if (typeof extraOptions.expectedConvKey === "string"
+              && extraOptions.expectedConvKey
+              && !msgPayload.expectedConvKey) {
+            msgPayload.expectedConvKey = extraOptions.expectedConvKey;
+          }
+        }
+        chrome.runtime.sendMessage(msgPayload, (resp) => {
           if (chrome.runtime.lastError || !resp) resolve({ ok: false, error: "no-response" });
           else resolve(resp);
         });
@@ -653,20 +664,29 @@ function normalizeHerdrMentionAlias(value) {
   function mainWorldCommitted(text) {
     const el = ADAPTER.getInputEl();
     if (!el) return false;
+    if (ADAPTER.policy?.exactComposerMatch === true) {
+      const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
+      const wanted = canonical(text);
+      return Boolean(wanted) && canonical(el.innerText || el.textContent || "") === wanted;
+    }
     // ProseMirror splits newlines into paragraphs, so compare normalized text.
     const target = normText(text);
     if (normText(el.innerText || el.textContent).includes(target)) return true;
     return normText(extractDomNodeTextWithHttpLinks(el)).includes(target);
   }
-  async function ensureCommitted(text, maxAttempts = 3) {
+  async function ensureCommitted(text, maxAttempts = 3, insertOptions = null) {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!(await verifyActiveActuationGuard()).ok) return false;
-      if (mainWorldCommitted(text)) return true;
+      if (ADAPTER.policy?.exactComposerMatch === true && attempt === 0) {
+        if (ADAPTER.inputHasContent()) return false;
+      } else if (mainWorldCommitted(text)) {
+        return true;
+      }
       if (attempt > 0) console.warn(`[h2w] insertion attempt ${attempt + 1}: "${text.slice(0, 30)}..."`);
       const selector = ADAPTER.getWatchMainWorldSelector();
       if (!selector) return false;
-      const r = await insertMainWorld(text, selector);
+      const r = await insertMainWorld(text, selector, false, insertOptions);
       if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
       if (!(await verifyActiveActuationGuard()).ok) return false;
       if (!r.ok) return false;
@@ -763,6 +783,10 @@ function normalizeHerdrMentionAlias(value) {
     const n = normText(text);
     const cur = composerNorm();
     if (!cur || !n) return false;
+    if (ADAPTER.policy?.exactComposerMatch === true) {
+      const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
+      return canonical(composerTextRaw()) === canonical(text);
+    }
     if (ADAPTER.needsMainWorldInsert && mainWorldCommitted(text)) return true;
     return cur.includes(n.slice(0, 80)) || n.includes(cur.slice(0, 80));
   }
@@ -776,12 +800,15 @@ function normalizeHerdrMentionAlias(value) {
     }
     return false;
   }
-  async function clearComposer() {
+  async function clearComposer(expectedDraftText = null) {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return;
     if (!(await verifyActiveActuationGuard()).ok) return;
     if (ADAPTER.needsMainWorldInsert) {
       const selector = ADAPTER.getWatchMainWorldSelector();
-      if (selector) await insertMainWorld("", selector);
+      const extraOptions = ADAPTER.policy?.exactComposerMatch === true && typeof expectedDraftText === "string"
+        ? { expectedDraftText }
+        : null;
+      if (selector) await insertMainWorld("", selector, false, extraOptions);
       return;
     }
     const el = ADAPTER.getInputEl();
@@ -1097,6 +1124,9 @@ function normalizeHerdrMentionAlias(value) {
       btn.getAttribute("type") || "",
     ].filter(Boolean).join(" ");
     if (/stop|interrupt|停止|中断|中斷|中止|generating|生成中|streaming|cancel|voice/i.test(blob)) return false;
+    if (ADAPTER.policy?.boundedSubmitPrimitive === "click" && typeof ADAPTER.isSendButton === "function") {
+      return Boolean(ADAPTER.isSendButton(btn));
+    }
     return /send|发送|傳送|發送|submit|提交|prompt/i.test(blob)
       || /send-button|chat-input-send|composer-send|chat-submit/i.test(blob);
   }
@@ -1206,7 +1236,7 @@ function normalizeHerdrMentionAlias(value) {
       : composerTextRaw().trim();
     const ours = () => expected !== "" && canonical(currentText()) === expected;
     if (!ours()) return currentText() === "" ? "empty" : "not_ours";
-    await clearComposer();
+    await clearComposer(ADAPTER.policy?.exactComposerMatch === true ? message : null);
     const deadline = Date.now() + 1500;
     while (currentText() !== "" && Date.now() < deadline) {
       await wait(100);
@@ -1427,29 +1457,55 @@ function normalizeHerdrMentionAlias(value) {
 
   function captureSubmitAckBaseline(sendButton = null, options = {}) {
     const chatGpt = ADAPTER.name === "chatgpt";
+    const exactTurnRef = !chatGpt && ADAPTER.policy?.exactTurnReference === true;
     const composer = composerNorm();
     const messageText = chatGpt && typeof ADAPTER.getComposerTextWithoutAppPills === "function"
       ? normText(ADAPTER.getComposerTextWithoutAppPills())
-      : "";
+      : (exactTurnRef && typeof options.expectedMessage === "string" && options.expectedMessage
+        ? normText(options.expectedMessage)
+        : "");
     const selectedApps = chatGpt && typeof ADAPTER.getSelectedComposerApps === "function"
       ? ADAPTER.getSelectedComposerApps()
       : [];
     const requiredApps = (Array.isArray(options.requiredApps) ? options.requiredApps : [])
       .map((app) => String(app || "").trim().toLowerCase())
       .filter(Boolean);
+    if (exactTurnRef && typeof ADAPTER.captureSubmitBaseline === "function") {
+      ADAPTER.captureSubmitBaseline(options.actuationGuard?.submitIdentity);
+    }
+    const beforeUserMessageId = exactTurnRef && typeof providerMessageSnapshot === "function"
+      ? (providerMessageSnapshot("user")?.messageId || null)
+      : null;
     return {
       composer,
       messageText: messageText || composer,
       selectedApps: [...new Set([...selectedApps, ...requiredApps])],
       sendButton,
-      convKey: chatGpt ? ADAPTER.getConversationKey() : null,
+      convKey: (chatGpt || exactTurnRef) ? ADAPTER.getConversationKey() : null,
       creatingSession: options.creatingSession === true,
       expectedConvKey: typeof options.expectedConvKey === "string" ? options.expectedConvKey : null,
       userTurn: chatGpt ? latestTurnForRole("user") : null,
+      beforeUserMessageId,
     };
   }
 
   function submitWasAccepted(baseline) {
+    if (ADAPTER.name !== "chatgpt" && ADAPTER.policy?.exactTurnReference === true) {
+      const afterDom = typeof providerMessageSnapshot === "function"
+        ? providerMessageSnapshot("user")
+        : null;
+      if (afterDom?.exactMessageId !== true
+          || typeof afterDom.messageId !== "string"
+          || !afterDom.messageId
+          || afterDom.messageId === baseline?.beforeUserMessageId) {
+        return false;
+      }
+      if (!providerUserTextMatchesSubmitted(afterDom.text, baseline)) return false;
+      const convKey = ADAPTER.getConversationKey();
+      if (baseline?.expectedConvKey) return convKey === baseline.expectedConvKey;
+      if (baseline?.creatingSession) return Boolean(convKey) && convKey !== baseline.convKey;
+      return true;
+    }
     if (ADAPTER.name !== "chatgpt") return !ADAPTER.inputHasContent();
     // ChatGPT may transiently clear and restore the composer while a submit is
     // still rejected upstream, so empty input alone is not provider acceptance.
@@ -1568,16 +1624,49 @@ function normalizeHerdrMentionAlias(value) {
     if (!isSendButton(btn)) {
       return { ok: false, attempted: false, error: "submit-unavailable" };
     }
+    if (ADAPTER.policy?.exactTurnReference === true
+        && options.expectedConvKey
+        && ADAPTER.getConversationKey() !== options.expectedConvKey) {
+      return { ok: false, attempted: false, error: "session-identity-mismatch" };
+    }
+    if (ADAPTER.policy?.exactComposerMatch === true
+        && typeof options.expectedMessage === "string"
+        && options.expectedMessage) {
+      const canonical = typeof canonicalAcceptanceText === "function" ? canonicalAcceptanceText : normText;
+      const curComposer = typeof composerTextRaw === "function"
+        ? composerTextRaw()
+        : String(ADAPTER.getInputEl()?.innerText || ADAPTER.getInputEl()?.textContent || "");
+      if (canonical(curComposer) !== canonical(options.expectedMessage)) {
+        return { ok: false, attempted: false, error: "composer-draft-changed" };
+      }
+    }
+    if (ADAPTER.policy?.exactTurnReference === true
+        && typeof ADAPTER.isSubmitBaselineReady === "function"
+        && !ADAPTER.isSubmitBaselineReady()) {
+      return { ok: false, attempted: false, error: "baseline-unhydrated" };
+    }
     const baseline = captureSubmitAckBaseline(btn, options);
     const input = ADAPTER.getInputEl();
     if (!input) {
       return { ok: false, attempted: false, error: "submit-input-unavailable" };
     }
     try {
-      actuationGuard?.noteAttempted?.();
-      dispatchEnterSubmit(input);
+      if (ADAPTER.policy?.boundedSubmitPrimitive === "click") {
+        if (!isSendButton(btn)) {
+          return { ok: false, attempted: false, error: "submit-unavailable" };
+        }
+        actuationGuard?.noteAttempted?.();
+        btn.click();
+      } else {
+        actuationGuard?.noteAttempted?.();
+        dispatchEnterSubmit(input);
+      }
     } catch (_) {
-      return { ok: false, attempted: false, error: "submit-enter-failed" };
+      return {
+        ok: false,
+        attempted: false,
+        error: ADAPTER.policy?.boundedSubmitPrimitive === "click" ? "submit-click-failed" : "submit-enter-failed",
+      };
     }
     const acked = await waitForSubmitAck(baseline, 5000);
     const postEnterCheck = await verifyOnceGuard({ allowRouteChange: options.creatingSession === true });
@@ -1660,7 +1749,9 @@ function normalizeHerdrMentionAlias(value) {
 
   async function submitTextarea() {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
-    if (ADAPTER.name === "chatgpt") return (await submitChatGptOnce()).ok === true;
+    if (ADAPTER.name === "chatgpt" || ADAPTER.policy?.boundedSingleShotSubmit === true) {
+      return (await submitChatGptOnce()).ok === true;
+    }
     const actuationGuard = resolveActiveSubmitGuard();
     if (!(await verifySubmitGuard(actuationGuard))) return false;
     await waitForComposerIdle();
@@ -1703,8 +1794,10 @@ function normalizeHerdrMentionAlias(value) {
 
   async function submit() {
     if (typeof isWakeSiteRequestCurrent === "function" && !isWakeSiteRequestCurrent()) return false;
-    // ChatGPT is single-shot: exactly one dispatch primitive per invocation.
-    if (ADAPTER.name === "chatgpt") return (await submitChatGptOnce()).ok === true;
+    // ChatGPT and bounded-submit adapters are single-shot: exactly one dispatch primitive per invocation.
+    if (ADAPTER.name === "chatgpt" || ADAPTER.policy?.boundedSingleShotSubmit === true) {
+      return (await submitChatGptOnce()).ok === true;
+    }
     const actuationGuard = resolveActiveSubmitGuard();
     if (!(await verifySubmitGuard(actuationGuard))) return false;
     if (ADAPTER.needsMainWorldInsert) {
@@ -1991,7 +2084,11 @@ function normalizeHerdrMentionAlias(value) {
     const text = (data.template || "").trim();
     if (!text) return { ok: false, error: "empty-template" };
     const n = normText(text);
-    const boundedBrowserActuation = data.browserActuation === true && ADAPTER.name === "chatgpt";
+    const boundedSingleShot = ADAPTER.name === "chatgpt" || ADAPTER.policy?.boundedSingleShotSubmit === true;
+    const boundedBrowserActuation = data.browserActuation === true && boundedSingleShot;
+    const pinnedGeminiConvKey = ADAPTER.policy?.exactTurnReference === true && data.browserSessionCreate !== true
+      ? (data.expectedConvKey || ADAPTER.getConversationKey() || null)
+      : null;
     const actuationGuard = data?.actuationGuard
       || (typeof globalThis !== "undefined" ? (globalThis.__H2W_ACTIVE_ACTUATION_GUARD__ || null) : null);
     const verifyWakeGuard = async (verifyOpts = null) => {
@@ -2032,7 +2129,7 @@ function normalizeHerdrMentionAlias(value) {
       .map((app) => normalizeHerdrMentionAlias(app).toLowerCase())
       .filter(Boolean))];
     // Short-window deduplication prevents repeated insertion from retries or duplicate timers.
-    if (ADAPTER.name === "chatgpt" && uncertainSubmitWakeNorm && uncertainSubmitWakeNorm === n) {
+    if (boundedSingleShot && uncertainSubmitWakeNorm && uncertainSubmitWakeNorm === n) {
       // An earlier submit for this exact text dispatched without confirmation.
       // Report the same uncertainty instead of sending a second provider turn.
       return {
@@ -2054,6 +2151,9 @@ function normalizeHerdrMentionAlias(value) {
       && typeof ADAPTER.composerHasOnlyAppPills === 'function'
       && ADAPTER.composerHasOnlyAppPills(requiredApps);
     if (ADAPTER.inputHasContent() && !data.llmNudge && !requiredAppsOnly) {
+      if (ADAPTER.policy?.exactComposerMatch === true) {
+        return { ok: false, blocked: "user-typing" };
+      }
       if (composerHasSameWake(text)) {
         resumeOnly = true;
       } else if (isExtensionStaleComposer(composerNorm())) {
@@ -2105,10 +2205,11 @@ function normalizeHerdrMentionAlias(value) {
             error: preSubmitCheck.reason || "browser_dispatch_account_mismatch",
           };
         }
-        if (ADAPTER.name === "chatgpt") {
+        if (boundedSingleShot) {
           const outcome = await submitChatGptOnce({
             creatingSession: data.browserSessionCreate === true,
-            expectedConvKey: data.expectedConvKey ?? null,
+            expectedConvKey: data.expectedConvKey ?? pinnedGeminiConvKey ?? null,
+            expectedMessage: text,
             requiredApps,
             actuationGuard,
           });
@@ -2293,9 +2394,21 @@ function normalizeHerdrMentionAlias(value) {
             error: preInsertCheck.reason || "browser_dispatch_account_mismatch",
           };
         }
+        if (pinnedGeminiConvKey && ADAPTER.getConversationKey() !== pinnedGeminiConvKey) {
+          return {
+            ok: false,
+            attempted: false,
+            site: ADAPTER.name,
+            error: "session-identity-mismatch",
+          };
+        }
         committedOk = requiredApps.length > 0
           ? await ensureTextAfterComposerAppSelection(text)
-          : await ensureCommitted(text, boundedBrowserActuation ? 1 : 3);
+          : await ensureCommitted(
+              text,
+              boundedBrowserActuation ? 1 : 3,
+              pinnedGeminiConvKey ? { expectedConvKey: pinnedGeminiConvKey } : null,
+            );
         if (!isWakeCurrent()) {
           return { ok: false, error: "experimental-site-disabled" };
         }
@@ -2310,7 +2423,7 @@ function normalizeHerdrMentionAlias(value) {
           };
         }
         if (!committedOk) {
-          if (requiredApps.length === 0) {
+          if (requiredApps.length === 0 && ADAPTER.policy?.exactComposerMatch !== true) {
             try {
               const el = ADAPTER.getInputEl();
               const strip = (node) => { for (const c of [...node.childNodes]) { if (c.nodeType === 3 && c.data.includes(text)) c.remove(); else strip(c); } };
@@ -2324,7 +2437,10 @@ function normalizeHerdrMentionAlias(value) {
             selectedApps: appSelection.apps || [],
           };
         }
-        return await submitWakeText();
+        const submitOutcome = await submitWakeText();
+        return ADAPTER.policy?.exactComposerMatch === true
+          ? { ...submitOutcome, inserted: true }
+          : submitOutcome;
       }
 
       if (!isWakeCurrent()) return { ok: false, error: "experimental-site-disabled" };
@@ -2697,6 +2813,9 @@ function normalizeHerdrMentionAlias(value) {
         const snapshot = ADAPTER.getMessageSnapshot(role) || {};
         return {
           messageId: typeof snapshot.messageId === "string" && snapshot.messageId ? snapshot.messageId : null,
+          ...(ADAPTER.policy?.exactTurnReference === true && snapshot.exactMessageId === true
+            ? { exactMessageId: true }
+            : {}),
           text: String(snapshot.text || "").replace(/\s+/g, " ").trim(),
           count: Number.isSafeInteger(snapshot.count) && snapshot.count >= 0 ? snapshot.count : 0,
         };
@@ -3940,6 +4059,9 @@ function normalizeHerdrMentionAlias(value) {
     };
 
     const actuationGuard = {
+      ...(ADAPTER.policy?.exactTurnReference === true ? {
+        submitIdentity: { dispatchId, generation: expectedGeneration, sessionRef: expectedSessionRef || registeredBrowserSessionRef },
+      } : {}),
       expectedSessionRef,
       expectedAccountRef,
       expectedGeneration,
@@ -4087,7 +4209,28 @@ function normalizeHerdrMentionAlias(value) {
         const remaining = typeof ADAPTER.getStopButtonCandidates === "function"
           ? ADAPTER.getStopButtonCandidates().some((button) => ADAPTER.elementVisible(button))
           : false;
-        if (!remaining && !isTurnInProgress()) {
+        if (ADAPTER.policy?.exactTurnReference === true
+            && typeof ADAPTER.observeGenerationStopState === "function") {
+          const stopState = !remaining ? ADAPTER.observeGenerationStopState() : "in_progress";
+          if (stopState === "stopped" || stopState === "completed") {
+            const stopSettleCheck = await recheckActuationIdentity();
+            if (!stopSettleCheck.ok) {
+              return makeUncertainIdentityEvidence(stopSettleCheck.reason);
+            }
+            evidence.generation_status_observed = true;
+            evidence.generation_stopped = stopState === "stopped";
+            if (stopState === "stopped") {
+              const activeRef = typeof acceptedDispatchAssignments !== "undefined" && registeredBrowserSessionRef
+                ? (acceptedDispatchAssignments.get(registeredBrowserSessionRef)?.acceptedUserMessageRef || null)
+                : null;
+              try { ADAPTER.noteStoppedTurn?.(activeRef); } catch (_) {}
+              if (typeof acceptedDispatchAssignments !== "undefined" && registeredBrowserSessionRef) {
+                acceptedDispatchAssignments.delete(registeredBrowserSessionRef);
+              }
+            }
+            return evidence;
+          }
+        } else if (!remaining && !isTurnInProgress()) {
           const stopSettleCheck = await recheckActuationIdentity();
           if (!stopSettleCheck.ok) {
             return makeUncertainIdentityEvidence(stopSettleCheck.reason);
@@ -4201,8 +4344,20 @@ function normalizeHerdrMentionAlias(value) {
         const canonicalMatches = Boolean(
           wantCanonicalSha && digests.accepted_user_text_canonical_sha256 === wantCanonicalSha,
         );
-        if (rawMatches || canonicalMatches) {
+        // Identical prompts can belong to different dispatches. Match the
+        // original submission, not just the text or the live page generation.
+        const sameSubmit = ADAPTER.policy?.exactTurnReference !== true || (
+          (params.dispatch_id == null || params.dispatch_id === reconcileDispatchId)
+          && (params.dispatch_generation == null || params.dispatch_generation === dispatchGeneration)
+          && ADAPTER.matchesSubmitBaseline?.(reconcileDispatchId, dispatchGeneration, sessionRef) === true
+        );
+        if ((rawMatches || canonicalMatches) && sameSubmit) {
           globalThis.__H2W_LAST_AUTOMATION_DRAFT__ = null;
+          if (ADAPTER.policy?.exactTurnReference === true
+              && typeof clearUncertainSubmit === "function"
+              && typeof normText === "function") {
+            clearUncertainSubmit(normText(candidateText));
+          }
           const acceptedApps = (ADAPTER.name === "chatgpt"
             && typeof ADAPTER.getAcceptedUserAppIdentity === "function")
             ? ADAPTER.getAcceptedUserAppIdentity(candidateRef)
@@ -4349,7 +4504,8 @@ function normalizeHerdrMentionAlias(value) {
         return busy;
       }
     }
-    if (!creatingSession && !isTurnInProgress() && ADAPTER.inputHasContent()
+    if (ADAPTER.policy?.exactComposerMatch !== true
+        && !creatingSession && !isTurnInProgress() && ADAPTER.inputHasContent()
         && typeof clearComposer === "function") {
       const rawDraft = (typeof ADAPTER.getComposerTextWithoutAppPills === "function"
         ? ADAPTER.getComposerTextWithoutAppPills()
@@ -4463,6 +4619,10 @@ function normalizeHerdrMentionAlias(value) {
         && command?.operation === "herdr_mcp.browser_dispatch.submit";
       boundedChatGptSubmit = exactChatGptDispatchIdentity || (
         ADAPTER.name === "chatgpt" && creatingSession
+      ) || (
+        !creatingSession
+        && command?.operation === "herdr_mcp.browser_dispatch.submit"
+        && ADAPTER.policy?.boundedSingleShotSubmit === true
       );
       snapshotTimeoutMs = 6000;
       if (creatingSession) snapshotTimeoutMs = 1200;
@@ -4485,7 +4645,7 @@ function normalizeHerdrMentionAlias(value) {
         return browserRejectedEvidence(evidence, chatGptDispatchBaselineRejectionReason(beforeServer));
       }
       entryConvKey = ADAPTER.name === "chatgpt" ? ADAPTER.getConversationKey() : null;
-      if (!creatingSession) {
+      if (!creatingSession && ADAPTER.policy?.exactComposerMatch !== true) {
         try {
           const outgoingDigests = await providerAcceptanceDigests(message, requiredApps);
           const afterOutgoingDigestCheck = await actuationGuard.verify();
@@ -4548,7 +4708,10 @@ function normalizeHerdrMentionAlias(value) {
         }
         let draftCleanup = null;
         const draftCheck = await actuationGuard.verify({ allowRouteChange: creatingSession });
-        if (draftCheck.ok && typeof clearAutomationDraft === "function") {
+        const shouldCleanAutomationDraft = ADAPTER.policy?.exactComposerMatch === true
+          ? result?.inserted === true
+          : true;
+        if (shouldCleanAutomationDraft && draftCheck.ok && typeof clearAutomationDraft === "function") {
           try { draftCleanup = await clearAutomationDraft(message); } catch (_) { draftCleanup = "clear_failed"; }
         }
         if (draftCleanup === "cleared" || draftCleanup === "empty") {
@@ -4636,14 +4799,14 @@ function normalizeHerdrMentionAlias(value) {
           ? serverAfterUserMessageId !== serverBeforeUserMessageId
           : creatingSession),
       );
-      const exactDomUserMessageRef = ADAPTER.name === "chatgpt"
+      const exactDomUserMessageRef = (ADAPTER.name === "chatgpt" || ADAPTER.policy?.exactTurnReference === true)
         ? exactDomAcceptedUserMessageRef(beforeDom, afterDom, message, requiredApps)
         : null;
       const domTurnChanged = Boolean(
         (afterDom?.messageId && afterDom.messageId !== beforeDom?.messageId)
         || Number(afterDom?.count || 0) > Number(beforeDom?.count || 0),
       );
-      const domAdvanced = ADAPTER.name === "chatgpt"
+      const domAdvanced = (ADAPTER.name === "chatgpt" || ADAPTER.policy?.exactTurnReference === true)
         ? Boolean(exactDomUserMessageRef)
         : Boolean(domTurnChanged && providerUserTextMatchesSubmitted(afterDom?.text, acceptanceBaseline));
       evidence.accepted_message_observed = Boolean(
@@ -4657,6 +4820,11 @@ function normalizeHerdrMentionAlias(value) {
           ? afterServer.userMessageId
           : (exactDomUserMessageRef || afterDom?.messageId || null));
       if (typeof acceptedUserMessageRef === "string" && acceptedUserMessageRef) {
+        if (ADAPTER.policy?.exactTurnReference === true
+            && typeof clearUncertainSubmit === "function"
+            && typeof normText === "function") {
+          clearUncertainSubmit(normText(message));
+        }
         const acceptanceDigests = await providerAcceptanceDigests(
           typeof normalizeBareUrlsAgainstSubmitted === "function"
             ? normalizeBareUrlsAgainstSubmitted(
@@ -5203,6 +5371,11 @@ function normalizeHerdrMentionAlias(value) {
           probe.rejected += 1;
         }
       });
+      if (settled
+          && ADAPTER.policy?.exactTurnReference === true
+          && typeof ADAPTER.clearSubmitBaseline === "function") {
+        ADAPTER.clearSubmitBaseline();
+      }
       probe.retryMs = settled ? 5000 : Math.min(probe.retryMs * 2, 60000);
       return settled;
     } finally {

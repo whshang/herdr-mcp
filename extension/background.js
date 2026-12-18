@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.267";
+const H2W_SCRIPT_VERSION = "0.1.268";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -241,20 +241,25 @@ const PROVIDER_REGISTRY = Object.freeze(Object.assign(Object.create(null), {
       try {
         const url = new URL(String(rawUrl || ""));
         if (url.origin !== "https://gemini.google.com") return null;
-        const appMatch = url.pathname.match(/^\/app\/([^/?#]+)\/?$/);
+        const appMatch = url.pathname.match(/^(?:\/u\/(0|[1-9][0-9]?))?\/app\/([0-9a-f]{16})\/?$/);
+        if (appMatch) {
+          const conversationId = appMatch[2];
+          return {
+            site: "gemini",
+            conversation_id: conversationId,
+            project_id: null,
+            convKey: `${url.origin}/app/${conversationId}`,
+          };
+        }
         const sparkMatch = url.pathname.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)\/?$/);
-        const encodedId = appMatch?.[1] || sparkMatch?.[2] || null;
-        if (!encodedId) return null;
-        const conversationId = decodeURIComponent(encodedId);
+        if (!sparkMatch) return null;
+        const conversationId = decodeURIComponent(sparkMatch[2]);
         if (!conversationId || conversationId.length > 512 || /[\u0000-\u001f\u007f]/.test(conversationId)) return null;
-        const convKey = appMatch
-          ? `${url.origin}/app/${encodeURIComponent(conversationId)}`
-          : `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`;
         return {
           site: "gemini",
           conversation_id: conversationId,
           project_id: null,
-          convKey,
+          convKey: `${url.origin}/u/${sparkMatch[1]}/spark/chat/${encodeURIComponent(conversationId)}`,
         };
       } catch (_) {
         return null;
@@ -3578,6 +3583,11 @@ function mainWorldActuationScopeError(msg, tabId) {
     ? msg.expectedAccountRef.trim()
     : "";
   const expectedGeneration = Number(msg?.expectedGeneration || 0);
+  if (String(msg?.site || "").trim().toLowerCase() === "gemini"
+      && typeof tabRegistrationStates !== "undefined"
+      && tabRegistrationStates.get(tabId)?.identityStatus === "missing") {
+    return "account-identity-unavailable";
+  }
   if (!expectedSessionRef && !expectedAccountRef) return null;
   if (typeof tabRegistrationStates !== "undefined"
       && tabRegistrationStates.get(tabId)?.identityStatus === "missing") {
@@ -4013,9 +4023,6 @@ function buildMainWorldIdentityFence(msg, tabId) {
     : (typeof tabRegistrationStates !== "undefined"
       ? (String(tabRegistrationStates.get(tabId)?.activeAccountNativeIdentity || "").trim() || null)
       : null);
-  if (!expectedSessionRef && !expectedAccountRef && !expectedAccountNativeIdentity) {
-    return null;
-  }
   const scope = typeof browserTabScopes !== "undefined"
     ? (browserTabScopes.get(tabId) || null)
     : null;
@@ -4023,12 +4030,31 @@ function buildMainWorldIdentityFence(msg, tabId) {
   const expectedConvKey = typeof msg?.expectedConvKey === "string" && msg.expectedConvKey.trim()
     ? msg.expectedConvKey.trim()
     : (typeof msg?.convKey === "string" && msg.convKey.trim() ? msg.convKey.trim() : null);
-  const accountIsolatedSite = site === "chatgpt" || site === "claude" || site === "grok";
+  const expectedDraftText = site === "gemini" && typeof msg?.expectedDraftText === "string"
+    ? msg.expectedDraftText
+    : null;
+  if (!expectedSessionRef && !expectedAccountRef && !expectedAccountNativeIdentity) {
+    if (site === "gemini") {
+      return {
+        site,
+        expectedConvKey,
+        expectedAccountNativeIdentity: null,
+        requireAccountIdentity: true,
+        requireUniqueInput: true,
+        expectedDraftText,
+        timeoutMs: 1500,
+      };
+    }
+    return null;
+  }
+  const accountIsolatedSite = site === "chatgpt" || site === "claude" || site === "grok" || site === "gemini";
   return {
     site,
     expectedConvKey,
     expectedAccountNativeIdentity: expectedAccountNativeIdentity || null,
     requireAccountIdentity: accountIsolatedSite,
+    requireUniqueInput: site === "gemini",
+    ...(site === "gemini" ? { expectedDraftText } : {}),
     timeoutMs: 1500,
   };
 }
@@ -4073,6 +4099,16 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
               return `${u.origin}/project/${p[1].toLowerCase()}?chat=${chats[0].toLowerCase()}`;
             }
             return null;
+          }
+          if (site === "gemini") {
+            if (u.origin !== "https://gemini.google.com") return null;
+            const app = path.match(/^(?:\/u\/(0|[1-9][0-9]?))?\/app\/([0-9a-f]{16})$/);
+            if (app) return `${u.origin}/app/${app[2]}`;
+            const spark = path.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)$/);
+            if (!spark) return null;
+            const id = decodeURIComponent(spark[2]);
+            if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return null;
+            return `${u.origin}/u/${spark[1]}/spark/chat/${encodeURIComponent(id)}`;
           }
           return path === "/" ? u.origin : `${u.origin}${path}`;
         } catch (_) {
@@ -4195,6 +4231,94 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
             const hex = await sha256Hex(uid);
             if (hex) liveAcct = `grok-account-sha256:${hex}`;
           }
+        } else if (site === "gemini") {
+          const normAsciiEmail = (raw) => {
+            if (typeof raw !== "string") return null;
+            const trimmed = raw.trim();
+            if (!trimmed || trimmed.length > 320 || !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) return null;
+            const lower = trimmed.toLowerCase();
+            const at = lower.indexOf("@");
+            const local = lower.slice(0, at);
+            const domain = lower.slice(at + 1);
+            if (!local || local.length > 64 || !domain || domain.length > 255) return null;
+            if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return null;
+            const labels = domain.split(".");
+            if (labels.length < 2) return null;
+            for (const lbl of labels) {
+              if (!lbl || lbl.length > 63 || lbl.startsWith("-") || lbl.endsWith("-")) return null;
+            }
+            return /^[a-z]{2,}$/.test(labels[labels.length - 1]) ? lower : null;
+          };
+          const wiz = typeof window !== "undefined" ? window?.WIZ_global_data : null;
+          const wizEmail = normAsciiEmail(wiz?.oPEP7c);
+          const rawIdx = wiz?.QrtxK != null ? String(wiz.QrtxK).trim() : "";
+          const wizSlot = /^(?:0|[1-9][0-9]?)$/.test(rawIdx) ? rawIdx : null;
+          const pathStr = String(location?.pathname || "");
+          const appSlotMatch = pathStr.match(/^\/u\/(0|[1-9][0-9]?)\/app\/[0-9a-f]{16}\/?$/);
+          const sparkSlotMatch = pathStr.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/[^/?#]+\/?$/);
+          const urlSlot = appSlotMatch ? appSlotMatch[1] : (sparkSlotMatch ? sparkSlotMatch[1] : null);
+          const slotMismatch = Boolean(urlSlot !== null && wizSlot !== null && urlSlot !== wizSlot);
+          const isSignOutLinkVisible = (el) => {
+            if (!el || el.isConnected === false) return false;
+            for (let cur = el; cur; cur = cur.parentElement) {
+              if (cur.hidden === true) return false;
+              if (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden")) return false;
+              if (typeof cur.hasAttribute !== "function" && cur.getAttribute?.("hidden") != null) return false;
+              if (String(cur.getAttribute?.("aria-hidden") || "").trim().toLowerCase() === "true") return false;
+              let computed = null;
+              try {
+                if (typeof getComputedStyle === "function") computed = getComputedStyle(cur);
+              } catch (_) {}
+              const inlineStyle = String(cur?.getAttribute?.("style") || "");
+              const compVis = String(computed?.visibility || "").trim().toLowerCase();
+              const compDisp = String(computed?.display || "").trim().toLowerCase();
+              const compOpac = computed?.opacity != null ? String(computed.opacity).trim() : "";
+              const styleVis = String(cur?.style?.visibility || "").trim().toLowerCase();
+              const styleDisp = String(cur?.style?.display || "").trim().toLowerCase();
+              const styleOpac = cur?.style?.opacity != null ? String(cur.style.opacity).trim() : "";
+              const inlineVis = inlineStyle.match(/(?:^|;)\s*visibility\s*:\s*([a-z-]+)/i)?.[1]?.toLowerCase() || "";
+              const inlineDisp = inlineStyle.match(/(?:^|;)\s*display\s*:\s*([a-z-]+)/i)?.[1]?.toLowerCase() || "";
+              const inlineOpac = inlineStyle.match(/(?:^|;)\s*opacity\s*:\s*([0-9.+-]+)/i)?.[1] || "";
+              const vis = compVis || styleVis || inlineVis;
+              const disp = compDisp || styleDisp || inlineDisp;
+              const opac = compOpac !== "" ? compOpac : (styleOpac !== "" ? styleOpac : inlineOpac);
+              if (vis === "hidden" || vis === "collapse" || disp === "none") return false;
+              if (opac !== "" && Number(opac) === 0) return false;
+            }
+            if (el.offsetParent !== null) return true;
+            try {
+              const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+              return Boolean(r && r.width > 0 && r.height > 0);
+            } catch (_) {
+              return false;
+            }
+          };
+          const domEmails = new Set();
+          for (const link of document.querySelectorAll("a[href][aria-label]")) {
+            if (!isSignOutLinkVisible(link)) continue;
+            if (link.closest?.("model-response, model-response-content, message-content, user-query, .conversation-container, chat-history, infinite-scroller")) continue;
+            const inChrome = Boolean(link.closest?.('header, [role="banner"], #gb, top-bar-actions, [data-ogsr-up], [data-ogsr-fb]'))
+              || (() => { for (let c = link; c; c = c.parentElement) { if (/(?:^|\s)gb_[A-Za-z0-9_-]+(?:\s|$)/.test(String(c.getAttribute?.("class") || c.className || ""))) return true; } return false; })();
+            if (!inChrome) continue;
+            let parsedHref = null;
+            try { parsedHref = new URL(String(link.getAttribute?.("href") || ""), location.href); } catch (_) { continue; }
+            if (parsedHref.origin !== "https://accounts.google.com" || parsedHref.pathname !== "/SignOutOptions") continue;
+            const label = String(link.getAttribute?.("aria-label") || "").trim();
+            const direct = normAsciiEmail(label);
+            let extracted = direct;
+            if (!extracted) {
+              const atTokens = label.split(/[\s()（）<>[\],;"\u3000]+/).filter((t) => t.includes("@"));
+              extracted = atTokens.length === 1 ? normAsciiEmail(atTokens[0]) : null;
+            }
+            if (extracted) domEmails.add(extracted);
+          }
+          const domList = [...domEmails];
+          const conflict = slotMismatch || domList.length > 1 || (wizEmail && domList.length === 1 && wizEmail !== domList[0]);
+          const agreedEmail = conflict ? null : (wizEmail || (domList.length === 1 ? domList[0] : null));
+          if (agreedEmail) {
+            const hex = await sha256Hex(agreedEmail);
+            if (hex) liveAcct = `google-account-sha256:${hex}`;
+          }
         }
         if (!liveAcct) return { ok: false, error: "account-identity-unavailable" };
         if (liveAcct !== expectedAcct) return { ok: false, error: "account-identity-mismatch" };
@@ -4205,7 +4329,13 @@ async function h2wMainWorldVerifyOrSubmit(selector, identityFence) {
     }
     if (selector === null || selector === undefined) return { ok: true };
     const all = [...document.querySelectorAll(selector)];
-    const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
+    if (identityFence?.requireUniqueInput) {
+      if (all.length === 0) return { ok: false, error: "no-input" };
+      if (all.length > 1) return { ok: false, error: "ambiguous-input" };
+    }
+    const el = identityFence?.requireUniqueInput
+      ? (all[0]?.isConnected !== false && all[0]?.offsetParent !== null ? all[0] : null)
+      : (all.reverse().find((e) => e.offsetParent !== null) || all[0] || null);
     if (!el) return { ok: false, error: "no-input" };
     const text = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
     if (!text) return { ok: false, error: "empty-input" };
@@ -13172,6 +13302,16 @@ async function h2wMainWorldInsertText(text, selector, append) {
             }
             return null;
           }
+          if (site === "gemini") {
+            if (u.origin !== "https://gemini.google.com") return null;
+            const app = path.match(/^(?:\/u\/(0|[1-9][0-9]?))?\/app\/([0-9a-f]{16})$/);
+            if (app) return `${u.origin}/app/${app[2]}`;
+            const spark = path.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/([^/?#]+)$/);
+            if (!spark) return null;
+            const id = decodeURIComponent(spark[2]);
+            if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return null;
+            return `${u.origin}/u/${spark[1]}/spark/chat/${encodeURIComponent(id)}`;
+          }
           return path === "/" ? u.origin : `${u.origin}${path}`;
         } catch (_) {
           return null;
@@ -13293,6 +13433,94 @@ async function h2wMainWorldInsertText(text, selector, append) {
             const hex = await sha256Hex(uid);
             if (hex) liveAcct = `grok-account-sha256:${hex}`;
           }
+        } else if (site === "gemini") {
+          const normAsciiEmail = (raw) => {
+            if (typeof raw !== "string") return null;
+            const trimmed = raw.trim();
+            if (!trimmed || trimmed.length > 320 || !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) return null;
+            const lower = trimmed.toLowerCase();
+            const at = lower.indexOf("@");
+            const local = lower.slice(0, at);
+            const domain = lower.slice(at + 1);
+            if (!local || local.length > 64 || !domain || domain.length > 255) return null;
+            if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) return null;
+            const labels = domain.split(".");
+            if (labels.length < 2) return null;
+            for (const lbl of labels) {
+              if (!lbl || lbl.length > 63 || lbl.startsWith("-") || lbl.endsWith("-")) return null;
+            }
+            return /^[a-z]{2,}$/.test(labels[labels.length - 1]) ? lower : null;
+          };
+          const wiz = typeof window !== "undefined" ? window?.WIZ_global_data : null;
+          const wizEmail = normAsciiEmail(wiz?.oPEP7c);
+          const rawIdx = wiz?.QrtxK != null ? String(wiz.QrtxK).trim() : "";
+          const wizSlot = /^(?:0|[1-9][0-9]?)$/.test(rawIdx) ? rawIdx : null;
+          const pathStr = String(location?.pathname || "");
+          const appSlotMatch = pathStr.match(/^\/u\/(0|[1-9][0-9]?)\/app\/[0-9a-f]{16}\/?$/);
+          const sparkSlotMatch = pathStr.match(/^\/u\/([0-9]{1,3})\/spark\/chat\/[^/?#]+\/?$/);
+          const urlSlot = appSlotMatch ? appSlotMatch[1] : (sparkSlotMatch ? sparkSlotMatch[1] : null);
+          const slotMismatch = Boolean(urlSlot !== null && wizSlot !== null && urlSlot !== wizSlot);
+          const isSignOutLinkVisible = (el) => {
+            if (!el || el.isConnected === false) return false;
+            for (let cur = el; cur; cur = cur.parentElement) {
+              if (cur.hidden === true) return false;
+              if (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden")) return false;
+              if (typeof cur.hasAttribute !== "function" && cur.getAttribute?.("hidden") != null) return false;
+              if (String(cur.getAttribute?.("aria-hidden") || "").trim().toLowerCase() === "true") return false;
+              let computed = null;
+              try {
+                if (typeof getComputedStyle === "function") computed = getComputedStyle(cur);
+              } catch (_) {}
+              const inlineStyle = String(cur?.getAttribute?.("style") || "");
+              const compVis = String(computed?.visibility || "").trim().toLowerCase();
+              const compDisp = String(computed?.display || "").trim().toLowerCase();
+              const compOpac = computed?.opacity != null ? String(computed.opacity).trim() : "";
+              const styleVis = String(cur?.style?.visibility || "").trim().toLowerCase();
+              const styleDisp = String(cur?.style?.display || "").trim().toLowerCase();
+              const styleOpac = cur?.style?.opacity != null ? String(cur.style.opacity).trim() : "";
+              const inlineVis = inlineStyle.match(/(?:^|;)\s*visibility\s*:\s*([a-z-]+)/i)?.[1]?.toLowerCase() || "";
+              const inlineDisp = inlineStyle.match(/(?:^|;)\s*display\s*:\s*([a-z-]+)/i)?.[1]?.toLowerCase() || "";
+              const inlineOpac = inlineStyle.match(/(?:^|;)\s*opacity\s*:\s*([0-9.+-]+)/i)?.[1] || "";
+              const vis = compVis || styleVis || inlineVis;
+              const disp = compDisp || styleDisp || inlineDisp;
+              const opac = compOpac !== "" ? compOpac : (styleOpac !== "" ? styleOpac : inlineOpac);
+              if (vis === "hidden" || vis === "collapse" || disp === "none") return false;
+              if (opac !== "" && Number(opac) === 0) return false;
+            }
+            if (el.offsetParent !== null) return true;
+            try {
+              const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+              return Boolean(r && r.width > 0 && r.height > 0);
+            } catch (_) {
+              return false;
+            }
+          };
+          const domEmails = new Set();
+          for (const link of document.querySelectorAll("a[href][aria-label]")) {
+            if (!isSignOutLinkVisible(link)) continue;
+            if (link.closest?.("model-response, model-response-content, message-content, user-query, .conversation-container, chat-history, infinite-scroller")) continue;
+            const inChrome = Boolean(link.closest?.('header, [role="banner"], #gb, top-bar-actions, [data-ogsr-up], [data-ogsr-fb]'))
+              || (() => { for (let c = link; c; c = c.parentElement) { if (/(?:^|\s)gb_[A-Za-z0-9_-]+(?:\s|$)/.test(String(c.getAttribute?.("class") || c.className || ""))) return true; } return false; })();
+            if (!inChrome) continue;
+            let parsedHref = null;
+            try { parsedHref = new URL(String(link.getAttribute?.("href") || ""), location.href); } catch (_) { continue; }
+            if (parsedHref.origin !== "https://accounts.google.com" || parsedHref.pathname !== "/SignOutOptions") continue;
+            const label = String(link.getAttribute?.("aria-label") || "").trim();
+            const direct = normAsciiEmail(label);
+            let extracted = direct;
+            if (!extracted) {
+              const atTokens = label.split(/[\s()（）<>[\],;"\u3000]+/).filter((t) => t.includes("@"));
+              extracted = atTokens.length === 1 ? normAsciiEmail(atTokens[0]) : null;
+            }
+            if (extracted) domEmails.add(extracted);
+          }
+          const domList = [...domEmails];
+          const conflict = slotMismatch || domList.length > 1 || (wizEmail && domList.length === 1 && wizEmail !== domList[0]);
+          const agreedEmail = conflict ? null : (wizEmail || (domList.length === 1 ? domList[0] : null));
+          if (agreedEmail) {
+            const hex = await sha256Hex(agreedEmail);
+            if (hex) liveAcct = `google-account-sha256:${hex}`;
+          }
         }
         if (!liveAcct) return { ok: false, error: "account-identity-unavailable" };
         if (liveAcct !== expectedAcct) return { ok: false, error: "account-identity-mismatch" };
@@ -13302,8 +13530,34 @@ async function h2wMainWorldInsertText(text, selector, append) {
       }
     }
     const all = [...document.querySelectorAll(selector)];
-    const el = all.reverse().find((e) => e.offsetParent !== null) || all[0] || null;
+    if (identityFence?.requireUniqueInput) {
+      if (all.length === 0) return { ok: false, error: "no-input" };
+      if (all.length > 1) return { ok: false, error: "ambiguous-input" };
+    }
+    const el = identityFence?.requireUniqueInput
+      ? (all[0]?.isConnected !== false && all[0]?.offsetParent !== null ? all[0] : null)
+      : (all.reverse().find((e) => e.offsetParent !== null) || all[0] || null);
     if (!el) return { ok: false, error: "no-input" };
+    const want = String(text || "").replace(/\s+/g, " ").trim();
+    if (identityFence?.requireUniqueInput && !append) {
+      const existingText = String(el.innerText || el.textContent || "")
+        .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (want !== "") {
+        if (existingText !== "") {
+          return { ok: false, error: "composer-not-empty" };
+        }
+      } else if (existingText !== "") {
+        const expectedDraft = String(identityFence.expectedDraftText || "")
+          .replace(/[\u00a0\ufeff\u200b-\u200d\u2060]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!expectedDraft || existingText !== expectedDraft) {
+          return { ok: false, error: "composer-not-empty" };
+        }
+      }
+    }
     el.focus();
     const sel = window.getSelection();
     const range = document.createRange();
@@ -13327,7 +13581,6 @@ async function h2wMainWorldInsertText(text, selector, append) {
     }
     sel.removeAllRanges();
     sel.addRange(range);
-    const want = String(text || "").replace(/\s+/g, " ").trim();
     let ok = false;
     if (!append && want === "") {
       ok = document.execCommand("delete", false, null);
@@ -15189,6 +15442,96 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "h2w_get_config") {
     sendResponse({ ...CFG, scriptVersion: H2W_SCRIPT_VERSION });
     return;
+  }
+  if (msg?.type === "h2w_read_gemini_wiz_data") {
+    void (async () => {
+      await configReady;
+      const tabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+      const documentId = typeof sender?.documentId === "string" && sender.documentId.trim()
+        ? sender.documentId.trim()
+        : null;
+      const lifecycle = typeof sender?.documentLifecycle === "string"
+        ? sender.documentLifecycle.trim().toLowerCase()
+        : "";
+      let tabOrigin = "";
+      try { tabOrigin = new URL(String(sender?.url || sender?.tab?.url || "")).origin; } catch (_) {}
+      if (!tabId
+          || sender?.frameId !== 0
+          || (lifecycle && lifecycle !== "active")
+          || !documentId
+          || tabOrigin !== "https://gemini.google.com"
+          || !experimentalSiteEnabled("gemini")) {
+        sendResponse({ ok: false, error: "gemini-wiz-unavailable" });
+        return;
+      }
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId, documentIds: [documentId] },
+          world: "MAIN",
+          func: () => {
+            try {
+              if (location?.origin !== "https://gemini.google.com") return null;
+              const wiz = window?.WIZ_global_data;
+              if (!wiz || typeof wiz !== "object") return null;
+              const rawEmail = wiz.oPEP7c;
+              const rawIndex = wiz.QrtxK;
+              let email = null;
+              if (typeof rawEmail === "string") {
+                const trimmed = rawEmail.trim();
+                if (trimmed.length > 0
+                    && trimmed.length <= 320
+                    && /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) {
+                  const normalized = trimmed.toLowerCase();
+                  const [local, domain] = normalized.split("@");
+                  const labels = domain.split(".");
+                  if (local.length <= 64
+                      && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
+                      && domain.length <= 255 && labels.length >= 2
+                      && labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && !lbl.startsWith("-") && !lbl.endsWith("-"))
+                      && /^[a-z]{2,}$/.test(labels[labels.length - 1])) {
+                    email = normalized;
+                  }
+                }
+              }
+              let userIndex = null;
+              if (typeof rawIndex === "string" || typeof rawIndex === "number") {
+                const normalizedIndex = String(rawIndex).trim();
+                if (/^(?:0|[1-9][0-9]?)$/.test(normalizedIndex)) {
+                  userIndex = normalizedIndex;
+                }
+              }
+              return { oPEP7c: email, QrtxK: userIndex };
+            } catch (_) {
+              return null;
+            }
+          },
+        });
+        const raw = res?.[0]?.result;
+        if (!raw || typeof raw !== "object") {
+          sendResponse({ ok: true, data: null });
+          return;
+        }
+        const isStrictAsciiEmail = (v) => {
+          if (typeof v !== "string" || v.length === 0 || v.length > 320) return false;
+          if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(v)) return false;
+          const [local, domain] = v.split("@");
+          const labels = domain.split(".");
+          return local.length <= 64
+            && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
+            && domain.length <= 255 && labels.length >= 2
+            && labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && !lbl.startsWith("-") && !lbl.endsWith("-"))
+            && /^[a-z]{2,}$/.test(labels[labels.length - 1]);
+        };
+        const email = isStrictAsciiEmail(raw.oPEP7c) ? raw.oPEP7c : null;
+        const userIndex = typeof raw.QrtxK === "string" && /^(?:0|[1-9][0-9]?)$/.test(raw.QrtxK)
+          ? raw.QrtxK
+          : null;
+        sendResponse({ ok: true, data: { oPEP7c: email, QrtxK: userIndex } });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
   }
   if (msg?.type === "h2w_automation_state") {
     void (async () => {
