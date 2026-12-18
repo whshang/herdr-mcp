@@ -648,14 +648,10 @@ pub(crate) fn project_terminal_providers_summary(
     let Ok(config) = load_config(admitted_config) else {
         return Value::Array(pty_provider_rows());
     };
-    let (core_config, tui_config) = if backend == RuntimeBackend::None {
-        (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
-    } else {
-        (
-            resolve_builtin_core_config(&config),
-            resolve_builtin_tui_config(),
-        )
-    };
+    let (core_config, tui_config) = (
+        resolve_builtin_core_config(&config),
+        resolve_builtin_tui_config(),
+    );
     // Only reuse transport evidence from this request's actual primary socket.
     let failure = inspect.and_then(|(socket, view)| {
         let phase = view.get("failure_phase")?.as_str()?;
@@ -1235,6 +1231,7 @@ impl RemoteTerminalAllowlist {
                 .collect(),
             rex,
             remote_read_allowlist: BTreeMap::new(),
+            default_run_backend: None,
         }
     }
 }
@@ -1753,7 +1750,7 @@ fn none_terminal_refusal(
     method: &str,
     params: &Value,
 ) -> Option<Value> {
-    crate::runtime_adapter::none_terminal_endpoint_admission(terminals, method, params).err()
+    crate::runtime_adapter::none_terminal_namespace_admission(terminals, method, params).err()
 }
 
 fn terminal_readonly_call_for_caller(
@@ -1769,10 +1766,10 @@ fn terminal_readonly_call_for_caller(
         Err(error) => return router_error_json(method, "config_load_failed", error),
     };
     let effective_backend = backend.unwrap_or(config.runtime_backend);
-    let (core_config, tui_config) = if effective_backend == crate::config::RuntimeBackend::None {
-        // Two independent admissions share this chokepoint: RexNone admits an
-        // explicitly registered tmux/Rex endpoint, and the built-in PTY provider
-        // admits its own selector or a bare local list.
+    if effective_backend == crate::config::RuntimeBackend::None {
+        // Two independent admissions share this chokepoint: namespace admission
+        // admits built-in core/tui, registered tmux/rex, and bare list/search/run,
+        // and the built-in PTY provider admits its own selector or a bare local list.
         let pty_admitted = !is_remote_caller
             && pty_terminal::SUPPORTED
             && (pty_terminal::selected(params)
@@ -1782,13 +1779,11 @@ fn terminal_readonly_call_for_caller(
         {
             return refusal;
         }
-        (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
-    } else {
-        (
-            resolve_builtin_core_config(&config),
-            resolve_builtin_tui_config(),
-        )
-    };
+    }
+    let (core_config, tui_config) = (
+        resolve_builtin_core_config(&config),
+        resolve_builtin_tui_config(),
+    );
     if !is_remote_caller {
         return terminal_readonly_call_with_access_and_options(
             &config.terminals,
@@ -1874,6 +1869,46 @@ pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
     is_remote_caller: bool,
     request_cancellation: Option<&AtomicBool>,
 ) -> Value {
+    terminal_namespace_call_inner(
+        admitted_config,
+        backend,
+        method,
+        params,
+        is_remote_caller,
+        request_cancellation,
+        None,
+    )
+}
+
+pub fn terminal_namespace_call_for_mcp(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
+    method: &str,
+    params: &Value,
+    is_remote_caller: bool,
+    request_cancellation: Option<&AtomicBool>,
+    has_client_request_id: bool,
+) -> Value {
+    terminal_namespace_call_inner(
+        admitted_config,
+        backend,
+        method,
+        params,
+        is_remote_caller,
+        request_cancellation,
+        Some(has_client_request_id),
+    )
+}
+
+fn terminal_namespace_call_inner(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    backend: Option<crate::config::RuntimeBackend>,
+    method: &str,
+    params: &Value,
+    is_remote_caller: bool,
+    request_cancellation: Option<&AtomicBool>,
+    mcp_has_client_request_id: Option<bool>,
+) -> Value {
     if pty_terminal::selected(params) {
         if is_remote_caller {
             return terminal_remote_caller_refusal(method);
@@ -1917,7 +1952,15 @@ pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
                     );
                 }
                 if method == TERMINAL_RUN_METHOD && alias.as_deref() == Some(pty_terminal::ALIAS) {
-                    return pty_terminal::run(params);
+                    let mut resp = pty_terminal::run(params);
+                    attach_selection_echo_if_dispatched(
+                        &mut resp,
+                        TerminalBackendKind::Pty,
+                        pty_terminal::ALIAS,
+                        "explicit",
+                        "explicit_backend_instance",
+                    );
+                    return resp;
                 }
                 if method == TERMINAL_LABEL_METHOD {
                     return pty_terminal::label(method, params);
@@ -1971,7 +2014,14 @@ pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
             );
         }
         if crate::progressive_skills::is_terminal_relay_write_method(method) {
-            return terminal_write_call(admitted_config, backend, method, params, true);
+            return terminal_write_call(
+                admitted_config,
+                backend,
+                method,
+                params,
+                true,
+                mcp_has_client_request_id,
+            );
         }
         return terminal_remote_caller_refusal(method);
     }
@@ -1986,7 +2036,14 @@ pub fn terminal_namespace_call_for_caller_with_backend_and_cancellation(
         );
     }
     if crate::progressive_skills::is_terminal_write_method(method) {
-        return terminal_write_call(admitted_config, backend, method, params, false);
+        return terminal_write_call(
+            admitted_config,
+            backend,
+            method,
+            params,
+            false,
+            mcp_has_client_request_id,
+        );
     }
     terminal_write_refusal(method)
 }
@@ -2053,9 +2110,425 @@ fn terminal_write_call(
     method: &str,
     params: &Value,
     is_remote_caller: bool,
+    mcp_has_client_request_id: Option<bool>,
 ) -> Value {
-    let raw = terminal_write_call_inner(admitted_config, backend, method, params, is_remote_caller);
+    let raw = terminal_write_call_inner(
+        admitted_config,
+        backend,
+        method,
+        params,
+        is_remote_caller,
+        mcp_has_client_request_id,
+    );
     settle_write_outcome(method, raw)
+}
+
+fn selection_kind_str(kind: TerminalBackendKind) -> &'static str {
+    match kind {
+        TerminalBackendKind::Tui => "tui",
+        TerminalBackendKind::Core => "core",
+        TerminalBackendKind::Tmux => "tmux",
+        TerminalBackendKind::Rex => "rex",
+        TerminalBackendKind::Pty => "pty",
+    }
+}
+
+fn has_backend_alias_collision(terminals: &TerminalsConfig, alias: &str) -> bool {
+    let matches = usize::from(alias == CORE_BUILTIN_ALIAS)
+        + usize::from(alias == TUI_BUILTIN_ALIAS)
+        + usize::from(alias == pty_terminal::ALIAS)
+        + usize::from(terminals.rex.contains_key(alias))
+        + usize::from(terminals.tmux.contains_key(alias));
+    matches > 1
+}
+
+fn attach_selection_echo_if_dispatched(
+    response: &mut Value,
+    kind: TerminalBackendKind,
+    instance: &str,
+    mode: &str,
+    why: &str,
+) {
+    let dispatched = response["ok"] == json!(true)
+        || response
+            .get("delivery_state")
+            .and_then(Value::as_str)
+            .is_some_and(|state| state != "not_delivered");
+    if !dispatched {
+        return;
+    }
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert(
+            "selected_backend".to_owned(),
+            json!({
+                "kind": selection_kind_str(kind),
+                "instance": instance,
+            }),
+        );
+        obj.insert("selection_mode".to_owned(), json!(mode));
+        obj.insert("selection_why".to_owned(), json!(why));
+    }
+}
+
+fn selection_refusal_json(
+    method: &str,
+    code: &'static str,
+    message: impl Into<String>,
+    candidates: Vec<Value>,
+) -> Value {
+    json!({
+        "ok": false,
+        "code": code,
+        "method": method,
+        "runtime": "terminal",
+        "requested_verb": "run",
+        "fallback_allowed": false,
+        "delivery_state": "not_delivered",
+        "retryable": false,
+        "message": message.into(),
+        "candidates": candidates,
+    })
+}
+
+fn dispatch_selected_terminal_run(
+    config: &Config,
+    kind: TerminalBackendKind,
+    alias: &str,
+    method: &str,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> Value {
+    if has_backend_alias_collision(&config.terminals, alias) {
+        return router_error_json(
+            method,
+            "ambiguous_endpoint",
+            format!("endpoint alias '{alias}' conflicts across multiple terminal backends"),
+        );
+    }
+    match kind {
+        TerminalBackendKind::Core => {
+            let core_config = resolve_builtin_core_config(config);
+            let mut store = match core_terminal::open_default_state_store() {
+                Ok(store) => store,
+                Err(error) => return router_error_json(method, "state_store_unavailable", error),
+            };
+            core_terminal::handle_run(&core_config, &mut store, object, deadline)
+        }
+        TerminalBackendKind::Tui => {
+            let tui_config = resolve_builtin_tui_config();
+            tui_terminal_write(&tui_config, method, object, deadline)
+        }
+        TerminalBackendKind::Rex => {
+            let Some(socket_path) = config.terminals.rex.get(alias) else {
+                return terminal_write_refusal(method);
+            };
+            let endpoint = match rex_endpoint_for(alias, socket_path) {
+                Ok(endpoint) => endpoint,
+                Err(err) => return router_error_json(method, err.code, err.message),
+            };
+            rex_terminal::handle_run(&endpoint, object, deadline)
+        }
+        TerminalBackendKind::Tmux => {
+            let Some(socket_path) = config.terminals.tmux.get(alias) else {
+                return terminal_write_refusal(method);
+            };
+            if !config.terminals.tmux_write_opt_in.contains(alias) {
+                return router_error_json(
+                    method,
+                    "write_opt_in_required",
+                    format!("tmux endpoint '{alias}' requires explicit write opt-in"),
+                );
+            }
+            let tmux_bin = match resolve_tmux_binary_for_write() {
+                Ok(bin) => bin,
+                Err(err) => return err.into_json(method),
+            };
+            let mut store = match core_terminal::open_default_state_store() {
+                Ok(store) => store,
+                Err(error) => return router_error_json(method, "state_store_unavailable", error),
+            };
+            tmux_terminal::handle_run(&tmux_bin, alias, socket_path, &mut store, object, deadline)
+        }
+        TerminalBackendKind::Pty => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                pty_terminal::run(&Value::Object(object.clone()))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                router_error_json(
+                    method,
+                    "pty_unsupported_platform",
+                    "built-in PTY is supported on macOS and Linux",
+                )
+            }
+        }
+    }
+}
+
+fn dispatch_explicit_terminal_run(
+    config: &Config,
+    alias: &str,
+    method: &str,
+    object: &Map<String, Value>,
+    deadline: Instant,
+) -> (Option<TerminalBackendKind>, Value) {
+    if has_backend_alias_collision(&config.terminals, alias) {
+        return (
+            None,
+            router_error_json(
+                method,
+                "ambiguous_endpoint",
+                format!("endpoint alias '{alias}' is registered for multiple backends"),
+            ),
+        );
+    }
+    if alias == CORE_BUILTIN_ALIAS {
+        return (
+            Some(TerminalBackendKind::Core),
+            dispatch_selected_terminal_run(
+                config,
+                TerminalBackendKind::Core,
+                alias,
+                method,
+                object,
+                deadline,
+            ),
+        );
+    }
+    if alias == TUI_BUILTIN_ALIAS {
+        return (
+            Some(TerminalBackendKind::Tui),
+            dispatch_selected_terminal_run(
+                config,
+                TerminalBackendKind::Tui,
+                alias,
+                method,
+                object,
+                deadline,
+            ),
+        );
+    }
+    if config.terminals.rex.contains_key(alias) {
+        return (
+            Some(TerminalBackendKind::Rex),
+            dispatch_selected_terminal_run(
+                config,
+                TerminalBackendKind::Rex,
+                alias,
+                method,
+                object,
+                deadline,
+            ),
+        );
+    }
+    if config.terminals.tmux.contains_key(alias) {
+        return (
+            Some(TerminalBackendKind::Tmux),
+            dispatch_selected_terminal_run(
+                config,
+                TerminalBackendKind::Tmux,
+                alias,
+                method,
+                object,
+                deadline,
+            ),
+        );
+    }
+    (None, terminal_write_refusal(method))
+}
+
+fn declarative_terminal_run(
+    admitted_config: Option<&AdmittedBackendConfig>,
+    method: &str,
+    object: &Map<String, Value>,
+    deadline: Instant,
+    is_remote_caller: bool,
+    mcp_has_client_request_id: Option<bool>,
+) -> Value {
+    if ["target", "terminal_ref", "expected_generation"]
+        .iter()
+        .any(|key| object.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return router_error_json(
+            method,
+            "invalid_params",
+            "herdr_mcp.terminal.run without backend_instance cannot specify target, terminal_ref, or expected_generation",
+        );
+    }
+    if let Err(refusal) = crate::mutation::check_global(method) {
+        return refusal;
+    }
+    if is_remote_caller {
+        return selection_refusal_json(
+            method,
+            "capability_unavailable",
+            "unselected terminal.run is not available for remote callers; pass an explicit backend_instance",
+            Vec::new(),
+        );
+    }
+    let config = match load_config(admitted_config) {
+        Ok(config) => config,
+        Err(error) => return router_error_json(method, "config_load_failed", error),
+    };
+    let core_config = resolve_builtin_core_config(&config);
+    let tui_config = resolve_builtin_tui_config();
+    let list_resp = handle_list_with_builtins_and_options(
+        &config.terminals,
+        &core_config,
+        &tui_config,
+        TerminalReadAccess::LoopbackUnrestricted,
+        &json!({}),
+        None,
+        deadline,
+        resolve_tmux_binary_for_write,
+        None,
+        ListOutput::Providers(None),
+    );
+    let providers = list_resp["providers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let mut candidates = Vec::new();
+    let mut eligible_external: Vec<(TerminalBackendKind, String)> = Vec::new();
+    let mut eligible_pty: Option<String> = None;
+
+    for provider in &providers {
+        let Some(kind_str) = provider.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(instance) = provider.get("instance").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = match kind_str {
+            "herdr-core" | "core" => TerminalBackendKind::Core,
+            "tui" => TerminalBackendKind::Tui,
+            "rex" => TerminalBackendKind::Rex,
+            "tmux" => TerminalBackendKind::Tmux,
+            "pty" => TerminalBackendKind::Pty,
+            _ => continue,
+        };
+        let normalized_kind = selection_kind_str(kind);
+        let run_cap = provider
+            .get("capabilities")
+            .and_then(|c| c.get("run"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let alias_conflict = has_backend_alias_collision(&config.terminals, instance);
+        let eligible = run_cap == "supported" && !alias_conflict;
+        if eligible {
+            candidates.push(json!({
+                "kind": normalized_kind,
+                "instance": instance,
+                "eligible": true,
+                "reason": "eligible",
+            }));
+            if kind == TerminalBackendKind::Pty {
+                eligible_pty = Some(instance.to_owned());
+            } else {
+                eligible_external.push((kind, instance.to_owned()));
+            }
+        } else {
+            let reason = if alias_conflict {
+                "ambiguous_endpoint"
+            } else {
+                provider
+                    .get("probe_reason")
+                    .and_then(|r| r.get("run"))
+                    .and_then(Value::as_str)
+                    .or_else(|| provider.get("reason").and_then(Value::as_str))
+                    .unwrap_or(run_cap)
+            };
+            candidates.push(json!({
+                "kind": normalized_kind,
+                "instance": instance,
+                "eligible": false,
+                "reason": reason,
+                "missing_capability": "run",
+            }));
+        }
+    }
+
+    let (chosen_kind, chosen_instance, selection_mode, selection_why) = if eligible_external.len()
+        == 1
+    {
+        let (kind, instance) = eligible_external.remove(0);
+        (
+            kind,
+            instance,
+            "auto_unique",
+            "single_eligible_external_backend",
+        )
+    } else if eligible_external.len() >= 2 {
+        let matched = config
+            .terminals
+            .default_run_backend
+            .as_deref()
+            .and_then(|pref| crate::config::parse_default_run_backend(pref).ok())
+            .and_then(|(pref_kind, pref_alias)| {
+                let mut matches: Vec<(TerminalBackendKind, String)> = eligible_external
+                    .iter()
+                    .filter(|(k, inst)| {
+                        *k == pref_kind && pref_alias.is_none_or(|alias| alias == inst.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                (matches.len() == 1).then(|| matches.remove(0))
+            });
+        if let Some((kind, instance)) = matched {
+            (kind, instance, "policy_default", "configured_default")
+        } else {
+            return selection_refusal_json(
+                method,
+                "ambiguous_backend",
+                "multiple external terminal backends are eligible for terminal.run; pass backend_instance or configure terminals.default_run_backend",
+                candidates,
+            );
+        }
+    } else if pty_terminal::SUPPORTED
+        && let Some(pty_instance) = eligible_pty
+    {
+        if mcp_has_client_request_id == Some(false) {
+            return router_error_json(
+                method,
+                "invalid_params",
+                "PTY writes require client_request_id",
+            );
+        }
+        (
+            TerminalBackendKind::Pty,
+            pty_instance,
+            "fallback",
+            "no_external_terminal_available_using_builtin_pty",
+        )
+    } else {
+        return selection_refusal_json(
+            method,
+            "capability_unavailable",
+            "no eligible terminal backend supports terminal.run",
+            candidates,
+        );
+    };
+
+    let mut patched = object.clone();
+    patched.insert("backend_instance".to_owned(), json!(chosen_instance));
+    let mut response = dispatch_selected_terminal_run(
+        &config,
+        chosen_kind,
+        &chosen_instance,
+        method,
+        &patched,
+        deadline,
+    );
+    attach_selection_echo_if_dispatched(
+        &mut response,
+        chosen_kind,
+        &chosen_instance,
+        selection_mode,
+        selection_why,
+    );
+    response
 }
 
 fn terminal_write_call_inner(
@@ -2064,6 +2537,7 @@ fn terminal_write_call_inner(
     method: &str,
     params: &Value,
     is_remote_caller: bool,
+    mcp_has_client_request_id: Option<bool>,
 ) -> Value {
     let deadline = Instant::now() + TERMINAL_OVERALL_DEADLINE;
     let Some(object) = params.as_object() else {
@@ -2081,9 +2555,15 @@ fn terminal_write_call_inner(
             Ok(alias) => alias,
             Err(err) => return router_error_json(method, err.code, err.message),
         };
-        // Unselected calls never read config; `none` reports the backend refusal.
         let Some(alias) = alias else {
-            return unselected_write_refusal(backend, method);
+            return declarative_terminal_run(
+                admitted_config,
+                method,
+                object,
+                deadline,
+                is_remote_caller,
+                mcp_has_client_request_id,
+            );
         };
         let config = match load_config(admitted_config) {
             Ok(config) => config,
@@ -2094,65 +2574,18 @@ fn terminal_write_call_inner(
         {
             return refusal;
         }
-        if alias == CORE_BUILTIN_ALIAS {
-            let core_config = resolve_builtin_core_config(&config);
-            let mut store = match core_terminal::open_default_state_store() {
-                Ok(store) => store,
-                Err(error) => return router_error_json(method, "state_store_unavailable", error),
-            };
-            return core_terminal::handle_run(&core_config, &mut store, object, deadline);
-        }
-        if alias == TUI_BUILTIN_ALIAS {
-            let tui_config = resolve_builtin_tui_config();
-            return tui_terminal_write(&tui_config, method, object, deadline);
-        }
-        if let Some(socket_path) = config.terminals.rex.get(&alias) {
-            if config.terminals.tmux.contains_key(&alias) || alias == TUI_BUILTIN_ALIAS {
-                return router_error_json(
-                    method,
-                    "ambiguous_endpoint",
-                    format!("endpoint alias '{alias}' is registered for multiple backends"),
-                );
-            }
-            let endpoint = match rex_endpoint_for(&alias, socket_path) {
-                Ok(endpoint) => endpoint,
-                Err(err) => return router_error_json(method, err.code, err.message),
-            };
-            return rex_terminal::handle_run(&endpoint, object, deadline);
-        }
-        if let Some(socket_path) = config.terminals.tmux.get(&alias) {
-            if config.terminals.rex.contains_key(&alias) || alias == TUI_BUILTIN_ALIAS {
-                return router_error_json(
-                    method,
-                    "ambiguous_endpoint",
-                    format!("endpoint alias '{alias}' is registered for multiple backends"),
-                );
-            }
-            if !config.terminals.tmux_write_opt_in.contains(&alias) {
-                return router_error_json(
-                    method,
-                    "write_opt_in_required",
-                    format!("tmux endpoint '{alias}' requires explicit write opt-in"),
-                );
-            }
-            let tmux_bin = match resolve_tmux_binary_for_write() {
-                Ok(bin) => bin,
-                Err(err) => return err.into_json(method),
-            };
-            let mut store = match core_terminal::open_default_state_store() {
-                Ok(store) => store,
-                Err(error) => return router_error_json(method, "state_store_unavailable", error),
-            };
-            return tmux_terminal::handle_run(
-                &tmux_bin,
+        let (kind, mut resp) =
+            dispatch_explicit_terminal_run(&config, &alias, method, object, deadline);
+        if let Some(kind) = kind {
+            attach_selection_echo_if_dispatched(
+                &mut resp,
+                kind,
                 &alias,
-                socket_path,
-                &mut store,
-                object,
-                deadline,
+                "explicit",
+                "explicit_backend_instance",
             );
         }
-        return terminal_write_refusal(method);
+        return resp;
     }
 
     // `terminal.{send,keys,kill}`: refuse bare calls with no backend/target hint.
@@ -2176,14 +2609,10 @@ fn terminal_write_call_inner(
     {
         return refusal;
     }
-    let (core_config, tui_config) = if effective_backend == crate::config::RuntimeBackend::None {
-        (CoreEndpointConfig::Disabled, TuiEndpointConfig::Disabled)
-    } else {
-        (
-            resolve_builtin_core_config(&config),
-            resolve_builtin_tui_config(),
-        )
-    };
+    let (core_config, tui_config) = (
+        resolve_builtin_core_config(&config),
+        resolve_builtin_tui_config(),
+    );
     match discriminate_single_route(&config.terminals, &core_config, &tui_config, object) {
         Ok(SingleRoute::Pty) => terminal_write_refusal(method),
         Ok(SingleRoute::Core) => {
@@ -8844,7 +9273,6 @@ mod tests {
             "herdr_mcp.terminal.write",
             "herdr_mcp.terminal.send_keys",
             "herdr_mcp.terminal.input",
-            "herdr_mcp.terminal.run",
             "herdr_mcp.terminal.exec",
             "herdr_mcp.terminal.resize",
             "herdr_mcp.terminal.close",
@@ -12869,6 +13297,8 @@ mod tests {
         );
         let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
         let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _tui_sock = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("absent-tui.sock"));
+        let _core_sock = RestoreEnvVar::set("HC_SOCKET", root.join("absent-core.sock"));
 
         let state_store = std::sync::Arc::new(std::sync::Mutex::new(
             crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
@@ -12931,11 +13361,11 @@ mod tests {
             )
         };
 
-        // 1. Bare list/search reach the registered rex endpoint and nothing else.
+        // 1. Bare list/search reach the registered rex endpoint alongside probed built-in endpoints.
         let listed = call_terminal(1, TERMINAL_LIST_METHOD, "rnn-list-0001", json!({}));
         assert_eq!(listed["ok"], json!(true), "{listed}");
-        assert_eq!(listed["runtime"], json!("rex"), "{listed}");
-        assert_eq!(listed["partial_failures"], json!(0), "{listed}");
+        assert_eq!(listed["runtime"], json!("terminal"), "{listed}");
+        assert_eq!(listed["partial_failures"], json!(2), "{listed}");
         let entries = listed["terminals"].as_array().expect("terminals array");
         assert!(
             entries
@@ -12947,7 +13377,7 @@ mod tests {
             entries
                 .iter()
                 .all(|entry| matches!(entry["backend_kind"].as_str(), Some("rex") | Some("pty"))),
-            "no built-in core/tui entries under none: {listed}"
+            "only rex and pty terminal entries when core/tui sockets are absent: {listed}"
         );
         let endpoints = listed["endpoints"].as_array().expect("endpoints array");
         let endpoint_of = |instance: &str| -> Value {
@@ -12958,6 +13388,18 @@ mod tests {
                 .clone()
         };
         assert_eq!(endpoint_of("rex-work")["ok"], json!(true), "{listed}");
+        assert_eq!(endpoint_of("core")["ok"], json!(false), "{listed}");
+        assert_eq!(
+            endpoint_of("core")["code"],
+            json!("herdr_core_unreachable"),
+            "{listed}"
+        );
+        assert_eq!(endpoint_of("tui")["ok"], json!(false), "{listed}");
+        assert_eq!(
+            endpoint_of("tui")["code"],
+            json!("herdr_tui_unreachable"),
+            "{listed}"
+        );
         // The built-in PTY provider is local-only and joins a bare local list on
         // supported platforms; it never replaces the registered endpoints.
         assert_eq!(
@@ -13170,8 +13612,12 @@ mod tests {
             Some(&reserved_only)
         ));
 
-        // 7. Built-in `core:`/`tui:` selections are still not implicit under none.
-        for (id, target) in [(7_u64, "core:t1"), (8, "tui:w1:p1")] {
+        // 7. Built-in `core:`/`tui:` selections under `none` are probed against
+        //    real endpoints (no longer hard-banned with `terminal_runtime_not_configured`).
+        for (id, target, expected_code) in [
+            (7_u64, "core:t1", "herdr_core_unreachable"),
+            (8, "tui:w1:p1", "herdr_tui_unreachable"),
+        ] {
             let read = call_terminal(
                 id,
                 TERMINAL_READ_METHOD,
@@ -13179,11 +13625,7 @@ mod tests {
                 json!({"target": target}),
             );
             assert_eq!(read["ok"], json!(false), "{target}: {read}");
-            assert_eq!(
-                read["code"],
-                json!(crate::runtime_adapter::TERMINAL_RUNTIME_NOT_CONFIGURED_CODE),
-                "{target}: {read}"
-            );
+            assert_eq!(read["code"], json!(expected_code), "{target}: {read}");
         }
 
         drop(server);
@@ -16696,7 +17138,7 @@ mod tests {
             ),
             (
                 "herdr_call",
-                json!({"method": "herdr_mcp.terminal.read", "params": {"target": "core:t7"}}),
+                json!({"method": "herdr_mcp.terminal.read", "params": {"backend_instance": "ghost"}}),
             ),
             (
                 "herdr_call",
@@ -22944,5 +23386,811 @@ mod tests {
         }
         let off = pv_json(ProviderInventory::new(0));
         ck(&off, K::Tui, "tui", "provider_disabled", n, n);
+    }
+
+    #[cfg(unix)]
+    fn s2_rex_write_count(server: &crate::rex_terminal::mock::MockServer) -> usize {
+        let frames = server.received.lock().unwrap();
+        b5_frame_kinds(&frames)
+            .into_iter()
+            .filter(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "session.create" | "session.new_window" | "block.close" | "block.event"
+                ) || (kind.starts_with("block.method:")
+                    && !matches!(
+                        kind.as_str(),
+                        "block.method:format"
+                            | "block.method:blob_read"
+                            | "block.method:process"
+                            | "block.method:program_status"
+                            | "block.method:clipboard_read"
+                    ))
+            })
+            .count()
+    }
+
+    #[cfg(unix)]
+    fn s2_full_core_methods() -> Vec<String> {
+        vec![
+            "server.status".to_owned(),
+            "terminal.list".to_owned(),
+            "terminal.get".to_owned(),
+            "terminal.read".to_owned(),
+            "terminal.run".to_owned(),
+            "terminal.send".to_owned(),
+            "terminal.keys".to_owned(),
+            "terminal.kill".to_owned(),
+            "terminal.rm".to_owned(),
+            "terminal.put".to_owned(),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn s2_admitted_config(
+        root: &std::path::Path,
+        backend: crate::config::RuntimeBackend,
+        core_socket: Option<&std::path::Path>,
+        rex: &[(&str, &std::path::Path)],
+        default_run_backend: Option<&str>,
+    ) -> AdmittedBackendConfig {
+        let config_path = root.join("config.json");
+        let backend_str = match backend {
+            crate::config::RuntimeBackend::None => "none",
+            crate::config::RuntimeBackend::Tui => "tui",
+            crate::config::RuntimeBackend::HerdrCore => "herdr-core",
+        };
+        let mut rex_map = serde_json::Map::new();
+        for (alias, sock) in rex {
+            rex_map.insert((*alias).to_owned(), json!(sock.to_string_lossy()));
+        }
+        let mut terminals_obj = serde_json::Map::new();
+        if !rex_map.is_empty() {
+            terminals_obj.insert("rex".to_owned(), Value::Object(rex_map));
+        }
+        if let Some(pref) = default_run_backend {
+            terminals_obj.insert("default_run_backend".to_owned(), json!(pref));
+        }
+        let mut runtime_obj = serde_json::Map::new();
+        runtime_obj.insert("backend".to_owned(), json!(backend_str));
+        if let Some(sock) = core_socket {
+            runtime_obj.insert(
+                "herdr_core_socket".to_owned(),
+                json!(sock.to_string_lossy()),
+            );
+        }
+        let raw_cfg = json!({
+            "runtime": Value::Object(runtime_obj),
+            "terminals": Value::Object(terminals_obj),
+        });
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&raw_cfg).unwrap(),
+        )
+        .unwrap();
+        AdmittedBackendConfig::from_parts(
+            config_path,
+            crate::instance::InstanceId::default_instance(),
+            EnvOverrides::default(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s2_none_core_only_auto_unique_and_explicit_echo() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, temp_socket_dir};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s2-none-core");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _tui_sock = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("absent-tui.sock"));
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let fake_core = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: s2_full_core_methods(),
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let admitted = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::None,
+            Some(&core_sock),
+            &[],
+            None,
+        );
+        let terminals = admitted.read_only_config().unwrap().terminals;
+
+        // 1. None admission allows bare terminal.run, explicit core, and terminal.list.
+        assert!(
+            crate::runtime_adapter::check_none_herdr_call_method(
+                TERMINAL_RUN_METHOD,
+                &json!({"argv": ["/bin/sh", "-c", "echo s2"], "cwd": work_dir.to_string_lossy()}),
+                Some(&terminals),
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::runtime_adapter::check_none_herdr_call_method(
+                TERMINAL_LIST_METHOD,
+                &json!({}),
+                Some(&terminals),
+            )
+            .is_ok()
+        );
+
+        // 2. terminal.list and inspect summary under `none` both probe Core as supported.
+        let listed = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::None),
+            TERMINAL_LIST_METHOD,
+            &json!({}),
+            false,
+        );
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let core_provider = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["kind"] == json!("herdr-core"))
+            .expect("core provider row");
+        assert_eq!(core_provider["available"], json!(true), "{core_provider}");
+        assert_eq!(
+            core_provider["capabilities"]["run"],
+            json!("supported"),
+            "{core_provider}"
+        );
+        let summary = project_terminal_providers_summary(
+            Some(&admitted),
+            crate::config::RuntimeBackend::None,
+            None,
+        );
+        let summary_core = summary
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["kind"] == json!("herdr-core"))
+            .expect("summary core provider");
+        assert_eq!(summary_core["available"], json!(true), "{summary_core}");
+
+        // 3. Bare terminal.run under `none` selects Core via auto_unique.
+        let auto_run = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::None),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/sh", "-c", "echo s2-auto"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(auto_run["ok"], json!(true), "{auto_run}");
+        assert_eq!(fake_core.run_rpc_count(), 1);
+        assert_eq!(
+            auto_run["selected_backend"],
+            json!({"kind": "core", "instance": "core"}),
+            "{auto_run}"
+        );
+        assert_eq!(
+            auto_run["selection_mode"],
+            json!("auto_unique"),
+            "{auto_run}"
+        );
+        assert!(
+            auto_run["selection_why"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{auto_run}"
+        );
+
+        // 4. Explicit backend_instance=core under `none` echoes explicit.
+        let explicit_run = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::None),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "echo s2-explicit"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(explicit_run["ok"], json!(true), "{explicit_run}");
+        assert_eq!(fake_core.run_rpc_count(), 2);
+        assert_eq!(
+            explicit_run["selected_backend"],
+            json!({"kind": "core", "instance": "core"}),
+            "{explicit_run}"
+        );
+        assert_eq!(
+            explicit_run["selection_mode"],
+            json!("explicit"),
+            "{explicit_run}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn s2_none_no_external_unix_falls_back_to_pty() {
+        use crate::hm::tests::fake_core::temp_socket_dir;
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s2-none-pty");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _tui_sock = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("absent-tui.sock"));
+
+        let absent_core = root.join("absent-core.sock");
+        let admitted = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::None,
+            Some(&absent_core),
+            &[],
+            None,
+        );
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt =
+            crate::prompt::PromptRegistry::with_store_only(std::sync::Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::config::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-none-pty"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let call_mcp = |id: u64, arguments: Value| -> Value {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "herdr_call", "arguments": arguments},
+            });
+            let resp = crate::mcp::handle(&request, &ctx).expect("mcp response");
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool text");
+            serde_json::from_str(text).expect("tool json")
+        };
+
+        // 1. Missing top-level client_request_id must fail closed before creating any PTY.
+        let missing_id = call_mcp(
+            1,
+            json!({
+                "method": TERMINAL_RUN_METHOD,
+                "params": {
+                    "argv": ["/bin/sh", "-c", "echo s2-pty-ok; sleep 5"],
+                    "cwd": work_dir.to_string_lossy(),
+                },
+            }),
+        );
+        assert_eq!(missing_id["ok"], json!(false), "{missing_id}");
+        assert_eq!(missing_id["code"], json!("invalid_params"), "{missing_id}");
+        let list_before = call_mcp(2, json!({"method": TERMINAL_LIST_METHOD, "params": {}}));
+        assert_eq!(list_before["ok"], json!(true), "{list_before}");
+        let count_pty_rows = |listed: &Value| -> usize {
+            listed["terminals"]
+                .as_array()
+                .expect("terminals array")
+                .iter()
+                .filter(|t| {
+                    t["backend_kind"] == json!("pty")
+                        || t["terminal_ref"]
+                            .as_str()
+                            .is_some_and(|r| r.starts_with("pty_ref_v1|"))
+                })
+                .count()
+        };
+        let pty_count_before = count_pty_rows(&list_before);
+        assert_eq!(
+            pty_count_before, 0,
+            "no PTY may be created without client_request_id: {list_before}"
+        );
+
+        // 2. With client_request_id, bare terminal.run falls back to PTY and echoes fallback.
+        let created = call_mcp(
+            3,
+            json!({
+                "method": TERMINAL_RUN_METHOD,
+                "client_request_id": "s2-pty-fb-1",
+                "params": {
+                    "argv": ["/bin/sh", "-c", "echo s2-pty-ok; sleep 5"],
+                    "cwd": work_dir.to_string_lossy(),
+                },
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(
+            created["selected_backend"],
+            json!({"kind": "pty", "instance": "pty"}),
+            "{created}"
+        );
+        assert_eq!(created["selection_mode"], json!("fallback"), "{created}");
+        assert_eq!(
+            created["selection_why"],
+            json!("no_external_terminal_available_using_builtin_pty"),
+            "{created}"
+        );
+        let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        // 3. Replaying the same client_request_id deduplicates without creating a second PTY.
+        let replay = call_mcp(
+            4,
+            json!({
+                "method": TERMINAL_RUN_METHOD,
+                "client_request_id": "s2-pty-fb-1",
+                "params": {
+                    "argv": ["/bin/sh", "-c", "echo s2-pty-ok; sleep 5"],
+                    "cwd": work_dir.to_string_lossy(),
+                },
+            }),
+        );
+        assert_eq!(replay["ok"], json!(true), "{replay}");
+        assert_eq!(replay["deduplicated"], json!(true), "{replay}");
+        assert_eq!(replay["idempotency_persisted"], json!(true), "{replay}");
+        let list_after = call_mcp(5, json!({"method": TERMINAL_LIST_METHOD, "params": {}}));
+        assert_eq!(list_after["ok"], json!(true), "{list_after}");
+        let pty_count_after = count_pty_rows(&list_after);
+        assert_eq!(
+            pty_count_after, 1,
+            "replay must not create a second PTY: {list_after}"
+        );
+
+        let killed = call_mcp(
+            6,
+            json!({
+                "method": TERMINAL_KILL_METHOD,
+                "client_request_id": "s2-pty-fb-kill-1",
+                "params": {"terminal_ref": pty_ref},
+            }),
+        );
+        assert_eq!(killed["ok"], json!(true), "{killed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s2_multi_external_ambiguous_zero_writes_and_policy_default() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, temp_socket_dir};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s2-ambig");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _tui_sock = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("absent-tui.sock"));
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let fake_core = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: s2_full_core_methods(),
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let rex_state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let rex_server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&rex_state)).await;
+        let rex_creations = |server: &crate::rex_terminal::mock::MockServer| -> usize {
+            let frames = server.received.lock().unwrap();
+            b5_frame_kinds(&frames)
+                .into_iter()
+                .filter(|kind| matches!(kind.as_str(), "session.create" | "session.new_window"))
+                .count()
+        };
+
+        // 1. No default_run_backend -> ambiguous_backend with 0 writes on Core & Rex.
+        let admitted_ambig = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::HerdrCore,
+            Some(&core_sock),
+            &[("rex-main", &rex_server.socket_path)],
+            None,
+        );
+        let ambig = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted_ambig),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(ambig["ok"], json!(false), "{ambig}");
+        assert_eq!(ambig["code"], json!("ambiguous_backend"), "{ambig}");
+        assert_eq!(ambig["delivery_state"], json!("not_delivered"), "{ambig}");
+        assert_eq!(ambig["retryable"], json!(false), "{ambig}");
+        assert_eq!(ambig["fallback_allowed"], json!(false), "{ambig}");
+        assert_eq!(ambig["requested_verb"], json!("run"), "{ambig}");
+        assert!(ambig.get("selected_backend").is_none(), "{ambig}");
+        let candidates = ambig["candidates"].as_array().expect("candidates array");
+        assert!(
+            candidates.iter().any(|c| c["kind"] == json!("core")
+                && c["instance"] == json!("core")
+                && c["eligible"] == json!(true)),
+            "{ambig}"
+        );
+        assert!(
+            candidates.iter().any(|c| c["kind"] == json!("rex")
+                && c["instance"] == json!("rex-main")
+                && c["eligible"] == json!(true)),
+            "{ambig}"
+        );
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(fake_core.send_rpc_count(), 0);
+        assert_eq!(fake_core.keys_rpc_count(), 0);
+        assert_eq!(s2_rex_write_count(&rex_server), 0);
+
+        // 2. Unmatched default_run_backend -> still ambiguous_backend, 0 writes.
+        let admitted_miss = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::HerdrCore,
+            Some(&core_sock),
+            &[("rex-main", &rex_server.socket_path)],
+            Some("rex:missing"),
+        );
+        let miss = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted_miss),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(miss["code"], json!("ambiguous_backend"), "{miss}");
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(fake_core.send_rpc_count(), 0);
+        assert_eq!(fake_core.keys_rpc_count(), 0);
+        assert_eq!(s2_rex_write_count(&rex_server), 0);
+
+        // 3. default_run_backend="rex:rex-main" -> policy_default + configured_default, Rex write == 1, Core write == 0.
+        let admitted_pref = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::HerdrCore,
+            Some(&core_sock),
+            &[("rex-main", &rex_server.socket_path)],
+            Some("rex:rex-main"),
+        );
+        let chosen = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted_pref),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/cat"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(chosen["ok"], json!(true), "{chosen}");
+        assert_eq!(
+            chosen["selected_backend"],
+            json!({"kind": "rex", "instance": "rex-main"}),
+            "{chosen}"
+        );
+        assert_eq!(
+            chosen["selection_mode"],
+            json!("policy_default"),
+            "{chosen}"
+        );
+        assert_eq!(
+            chosen["selection_why"],
+            json!("configured_default"),
+            "{chosen}"
+        );
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(fake_core.send_rpc_count(), 0);
+        assert_eq!(fake_core.keys_rpc_count(), 0);
+        assert_eq!(rex_creations(&rex_server), 1);
+
+        drop(rex_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s2_explicit_unsupported_target_never_falls_back_zero_writes() {
+        use crate::hm::tests::fake_core::{
+            FakeCoreServer, FakeCoreState, full_readonly_methods, temp_socket_dir,
+        };
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s2-no-fb");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _tui_sock = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("absent-tui.sock"));
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        // Core lacks terminal.run while Rex supports it.
+        let fake_core = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: full_readonly_methods(),
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let rex_state = std::sync::Arc::new(std::sync::Mutex::new(B5MockRexState::new()));
+        let rex_server = b5_start_stateful_mock_rex(std::sync::Arc::clone(&rex_state)).await;
+        let rex_frames_before = rex_server.received.lock().unwrap().len();
+
+        let admitted = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::HerdrCore,
+            Some(&core_sock),
+            &[("rex-main", &rex_server.socket_path)],
+            None,
+        );
+
+        // Explicit core: run is refused without falling back to Rex.
+        let refused_core = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "echo nope"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(refused_core["ok"], json!(false), "{refused_core}");
+        assert_eq!(
+            refused_core["code"],
+            json!("runtime_capability_unsupported"),
+            "{refused_core}"
+        );
+        assert_eq!(
+            refused_core["delivery_state"],
+            json!("not_delivered"),
+            "{refused_core}"
+        );
+        assert_eq!(
+            refused_core["fallback_allowed"],
+            json!(false),
+            "{refused_core}"
+        );
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(rex_server.received.lock().unwrap().len(), rex_frames_before);
+
+        // Explicit rex: terminal.rm is refused with 0 writes.
+        let refused_rex_rm = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RM_METHOD,
+            &json!({
+                "backend_instance": "rex-main",
+                "target": "rex:session:s1/block:b1",
+            }),
+            false,
+        );
+        assert_eq!(refused_rex_rm["ok"], json!(false), "{refused_rex_rm}");
+        assert_eq!(
+            refused_rex_rm["code"],
+            json!("write_refused"),
+            "{refused_rex_rm}"
+        );
+        assert_eq!(rex_server.received.lock().unwrap().len(), rex_frames_before);
+
+        // Bare terminal.run with stray expected_generation fails closed with invalid_params and 0 writes.
+        let stray = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "expected_generation": "coregen_v1_stale",
+                "argv": ["/bin/sh", "-c", "echo nope"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(stray["ok"], json!(false), "{stray}");
+        assert_eq!(stray["code"], json!("invalid_params"), "{stray}");
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(rex_server.received.lock().unwrap().len(), rex_frames_before);
+
+        // Reserved alias collision: registering Rex under alias "core" alongside
+        // built-in Core must refuse both explicit and policy_default runs with 0 writes.
+        let collided_explicit_cfg = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::HerdrCore,
+            Some(&core_sock),
+            &[("core", &rex_server.socket_path)],
+            None,
+        );
+        let collided_explicit = terminal_namespace_call_for_caller_with_backend(
+            Some(&collided_explicit_cfg),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "core",
+                "argv": ["/bin/sh", "-c", "echo collide"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(collided_explicit["ok"], json!(false), "{collided_explicit}");
+        assert_eq!(
+            collided_explicit["code"],
+            json!("ambiguous_endpoint"),
+            "{collided_explicit}"
+        );
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(rex_server.received.lock().unwrap().len(), rex_frames_before);
+
+        let collided_pref_cfg = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::HerdrCore,
+            Some(&core_sock),
+            &[
+                ("core", &rex_server.socket_path),
+                ("rex-a", &rex_server.socket_path),
+                ("rex-b", &rex_server.socket_path),
+            ],
+            Some("rex:core"),
+        );
+        let collided_pref = terminal_namespace_call_for_caller_with_backend(
+            Some(&collided_pref_cfg),
+            Some(crate::config::RuntimeBackend::HerdrCore),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/sh", "-c", "echo collide-pref"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(collided_pref["ok"], json!(false), "{collided_pref}");
+        assert_eq!(
+            collided_pref["code"],
+            json!("ambiguous_backend"),
+            "{collided_pref}"
+        );
+        assert_eq!(fake_core.run_rpc_count(), 0);
+        assert_eq!(fake_core.send_rpc_count(), 0);
+        assert_eq!(fake_core.keys_rpc_count(), 0);
+        assert_eq!(s2_rex_write_count(&rex_server), 0);
+
+        drop(rex_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s2_zero_eligible_candidates_capability_unavailable_zero_writes() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, temp_socket_dir};
+        let _env_guard = crate::test_env::lock();
+        let root = temp_socket_dir("s2-cap-unavail");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+        let _tui_sock = RestoreEnvVar::set("HERDR_SOCKET_PATH", root.join("absent-tui.sock"));
+
+        let core_sock = root.join("core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let fake_core = FakeCoreServer::start(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: s2_full_core_methods(),
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+        let admitted = s2_admitted_config(
+            &root,
+            crate::config::RuntimeBackend::None,
+            Some(&core_sock),
+            &[],
+            None,
+        );
+
+        // Remote caller cannot use PTY or probe unauthorized endpoints -> capability_unavailable, 0 live frames.
+        let unavail = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::None),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/sh", "-c", "echo nope"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            true,
+        );
+        assert_eq!(unavail["ok"], json!(false), "{unavail}");
+        assert_eq!(
+            unavail["code"],
+            json!("capability_unavailable"),
+            "{unavail}"
+        );
+        assert_eq!(
+            unavail["delivery_state"],
+            json!("not_delivered"),
+            "{unavail}"
+        );
+        assert_eq!(unavail["retryable"], json!(false), "{unavail}");
+        assert_eq!(unavail["fallback_allowed"], json!(false), "{unavail}");
+        assert_eq!(unavail["requested_verb"], json!("run"), "{unavail}");
+        assert!(unavail.get("selected_backend").is_none(), "{unavail}");
+        assert_eq!(unavail["candidates"], json!([]), "{unavail}");
+        assert_eq!(fake_core.business_rpc_count(), 0);
+        assert_eq!(fake_core.run_rpc_count(), 0);
+
+        // Readonly mode refuses bare terminal.run before probing or writing.
+        let _ro = crate::test_env::readonly(true);
+        let ro = terminal_namespace_call_for_caller_with_backend(
+            Some(&admitted),
+            Some(crate::config::RuntimeBackend::None),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "argv": ["/bin/sh", "-c", "echo nope"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            false,
+        );
+        assert_eq!(ro["ok"], json!(false), "{ro}");
+        assert_eq!(ro["reason"], json!("readonly_mode"), "{ro}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
