@@ -42,10 +42,13 @@ Flags change between agent versions; confirm with `<agent> --help` when a start 
 Permission flags are orthogonal to how the task itself is delivered. Start the agent **without** a task, wait for readiness, then send it:
 
 ```bash
-hc run --bg --name <name> <agent> <flags>   # no task in argv
-hc wait <name>                          # readiness handshake
+hc run --bg --name <name> <agent> <flags>   # no task in argv; returns terminal <id>
+herdr-app do terminal.keep --terminal <id>  # required: give it a visible pane (no silent headless launch)
+hc wait <name>                              # readiness handshake
 hc send <name> "<task>"
 ```
+
+- **Visible pane by default (never silent headless).** Every launched child agent must appear in an explicit visible pane/tab in Herdr. After `hc run --bg ...`, immediately call `herdr-app do terminal.keep --terminal <id>` (or `pane.focus` + `terminal.keep --terminal <id> --place right` to split beside a peer agent) and verify its `where` / pane entry in `herdr-app ls` or `hc ls`. If an agent was already started headless without a pane, attach it in place with `herdr-app do terminal.keep --terminal <id>` rather than restarting it.
 
 This works for every agent and needs no per-agent argument knowledge.
 
@@ -65,7 +68,7 @@ Herdr app splits responsibilities across two CLIs whose installed binaries are t
 
 Key rules:
 - `$HC_TERMINAL_ID` is your terminal address (e.g. `t16`), **not** a pane ID. Look up your exact `space`, `tab`, and `pane` IDs via `herdr-app ls` (matching `terminal == "$HC_TERMINAL_ID"`) or `hc get "$HC_TERMINAL_ID"`.
-- Always pass `--bg` when starting interactive agents with `hc run` (never one-shot print modes like `pi -p`), then either put the first task in `run` as a template that names the agent, or wait for readiness with `hc wait <name>` before `hc send`. `agy` takes the task only through `-i` (see above).
+- Always pass `--bg` when starting interactive agents with `hc run` (never one-shot print modes like `pi -p`), **immediately attach a visible pane with `herdr-app do terminal.keep --terminal <id>`** (never leave child agents running silently headless), then either put the first task in `run` as a template that names the agent, or wait for readiness with `hc wait <name>` before `hc send`. `agy` takes the task only through `-i` (see above).
 - A terminal reporting `state: "live"` is **not** launch success. An agent that exits leaves a live terminal behind a shell, so judge the launch by `hc get <t>`: `status.app` present, `foreground.name` not a shell (`zsh`, `-zsh`, `bash`, `fish`, `sh`), `reported: true`, or `hc read <t>` showing the agent. A null `status`/`app` with a shell foreground means the launch failed; do not re-send into it.
 - Always pass explicit IDs (`--space`, `--pane`, `--terminal`) to `herdr-app do ...` instead of relying on implicit focus; pass `--focus false` when creating spaces/tabs the user did not ask to switch to immediately.
 - To move another tab's terminal into the current tab as a split pane without killing it: `herdr-app do terminal.park --terminal <id>`, focus the destination tab/pane, then `herdr-app do terminal.keep --terminal <id> --place right` (or `down`).
