@@ -568,11 +568,8 @@ mod tests {
         root: PathBuf,
         config_dir: PathBuf,
         generations_dir: PathBuf,
-        current_binary: PathBuf,
         gen_1: String,
-        sha_1: String,
         gen_2: String,
-        sha_2: String,
         gen_3: String,
         sha_3: String,
     }
@@ -650,11 +647,8 @@ mod tests {
                 root,
                 config_dir,
                 generations_dir,
-                current_binary,
                 gen_1,
-                sha_1,
                 gen_2,
-                sha_2,
                 gen_3,
                 sha_3,
             }
