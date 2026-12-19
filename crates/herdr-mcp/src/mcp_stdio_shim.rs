@@ -542,14 +542,13 @@ fn build_loopback_client() -> Result<reqwest::blocking::Client, String> {
 }
 
 fn build_edge_client() -> Result<reqwest::blocking::Client, String> {
-    let builder = reqwest::blocking::Client::builder()
-        .timeout(EDGE_TIMEOUT)
-        .redirect(Policy::none());
-    #[cfg(all(test, windows))]
-    let builder = builder.no_proxy();
-    builder
-        .build()
-        .map_err(|error| format!("cannot create shim Edge HTTP client: {error}"))
+    crate::link::proxy::apply_blocking_outbound_proxy(
+        reqwest::blocking::Client::builder()
+            .timeout(EDGE_TIMEOUT)
+            .redirect(Policy::none()),
+    )
+    .build()
+    .map_err(|error| format!("cannot create shim Edge HTTP client: {error}"))
 }
 
 fn build_tailnet_client() -> Result<reqwest::blocking::Client, String> {
