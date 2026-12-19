@@ -10,7 +10,7 @@
 
 | `runtime.backend` 值 | 定位 | 适用场景 |
 | --- | --- | --- |
-| `none` | **独立通用模式（无传统主终端）** | 不使用 `tui` 或 `herdr-core` 作为主后端；通过 `workspace_roots`、本机内置 `pty`（macOS/Linux）及显式登记的 `tmux` / `rex` 端点工作 |
+| `none` | **独立通用模式（无传统主终端）** | 不使用 `tui` 或 `herdr-core` 作为主后端；通过 `workspace_roots`、本机内置 `pty`（macOS/Linux/Windows）及显式登记的 `tmux` / `rex` 端点工作 |
 | `herdr-core` | **Herdr App（`hc`）主模式** | 以 `herdr-core` socket 作为主运行时 |
 | `tui` | **Herdr TUI 模式** | 沿用传统 `herdr` CLI 与 `herdr server` 持久工作区 |
 
@@ -35,8 +35,8 @@
 - `workspace_roots` 必须是非空、绝对路径、无 `..`、已存在的规范目录（禁止 `HOME` 根目录及其祖先目录、敏感目录，以及 macOS TCC 受保护目录 `Documents`、`Desktop`、`Downloads`）；
 - **15 / 18 个公共工具直接本地可用**：`herdr_methods`、`herdr_inspect`、`herdr_call`、`herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch`、`herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill`；
 - 仅面向旧式终端代理生命周期的 `3` 个工具（`herdr_prompt`、`herdr_since`、`herdr_skill`）会返回 `terminal_runtime_not_configured`；
-- **内置 `pty`（macOS/Linux）**：在 `none` 模式下本机可直接调用，并会出现在裸本机 `herdr_mcp.terminal.list` 结果中（Windows 返回 `pty_unsupported_platform`）；
-- **已登记的 `tmux` / `rex` 端点（`RexNone`）**：在 `none` 模式下，显式登记在 `terminals.rex` 与 `terminals.tmux` 的端点保留下方矩阵为各提供者声明的读写动词；其中 `tmux` 写入仍需配置 `terminals.tmux_write_opt_in`。裸 `terminal.list` 与 `terminal.search` 仅向已登记的 `tmux`/`rex` 端点扇出（macOS/Linux 下 `list` 另含 `pty`），内置 Core/TUI 保持禁用。
+- **内置 `pty`（macOS/Linux/Windows）**：在 `none` 模式下本机可直接调用，并会出现在裸本机 `herdr_mcp.terminal.list` 结果中（其余不支持平台返回 `pty_unsupported_platform`）；
+- **已登记的 `tmux` / `rex` 端点（`RexNone`）**：在 `none` 模式下，显式登记在 `terminals.rex` 与 `terminals.tmux` 的端点保留下方矩阵为各提供者声明的读写动词；其中 `tmux` 写入仍需配置 `terminals.tmux_write_opt_in`。裸 `terminal.list` 与 `terminal.search` 仅向已登记的 `tmux`/`rex` 端点扇出（macOS/Linux/Windows 下 `list` 另含 `pty`），内置 Core/TUI 保持禁用。
 
 **收紧说明（`none_terminal_endpoint_admission`）**：`none` 只表示“没有传统主终端”，绝不打开隐式访问 Core 或 TUI 的口子：
 
@@ -83,8 +83,8 @@
 
 ### 各提供者边界与行为细节
 
-- **内置 PTY（`pty`，仅限 macOS / Linux）**：
-  - 仅在 macOS 与 Linux 上可用（`pty_terminal::SUPPORTED`）；**Windows 调用 PTY 会以 `pty_unsupported_platform` 失败关闭**（ConPTY 支持留待后续实现）。仅限本机回环调用（远端/Edge 调用返回 `local_loopback_required`）。
+- **内置 PTY（`pty`，macOS / Linux Unix PTY 与 Windows ConPTY）**：
+  - 在 macOS、Linux 与 Windows 上可用（`pty_terminal::SUPPORTED`）；**其余不支持平台调用 PTY 会以 `pty_unsupported_platform` 失败关闭**。仅限本机回环调用（远端/Edge 调用返回 `local_loopback_required`）。（`put`/`exec` 仍仅限 Unix，非 Unix 返回 `put_unsupported_platform`/`exec_unsupported_platform`。）
   - 进程内有界宿主：最多 `32` 个并发终端、每个保留最多 `2000` 行 / `256 KiB` 历史输出，宿主退出时自动终止子进程；宿主重启会轮换 `ptygen_*`，旧 `pty_ref_v1|*` 引用失效（`stale_target`）。
   - `run` 要求 `backend_instance: "pty"`、`argv`（`1`–`64` 个无 NUL 字符串，总长不超过 `32 KiB`；`managed_shell: true` 时省略 `argv`）与受权 `cwd`，并持久化 `pty_creation_receipt`。写入（`send`、`keys`、`kill`、`label`、`rm`、`put`、`exec`）必须携带代际绑定的 `terminal_ref`；`keys` 中 `Enter` 需 `allow_submit: true`（`submit_key_authorization_required`），`C-c` / `Ctrl+C` 需 `allow_interrupt: true`（`interrupt_key_authorization_required`）。`put` 以 `O_NOFOLLOW` 原子投递到回执私有收件箱；`exec` 仅在校验通过的 `managed_shell=true` shell 内执行有界 `argv`（`shell_busy`/`shell_state_unknown` 先行拒绝）；`dispatch_agent` 不受支持（`agent_identity_unverifiable`）：PTY 子进程是调用方控制的任意代码，没有任何系统事实能证明它是所声明的受支持代理）。
   - `wait`：按 `text`（`1`–`512` 字节，无 NUL）和/或 `state: "exited"` 等待，支持 `timeout_ms`（`0`–`15000`，默认 `1000`）；同时间串行执行一次等待；支持请求取消（`request_cancelled`）；返回 `wait.outcome`（`matched`、`state_reached`、`exited` 或 `checkpoint`），并在快照截断或不完整时标记 `observation_gap: true`（绝不对截断历史误报 `matched`）。
@@ -140,7 +140,7 @@
 - **非回环 / Edge 转发的只读调用**（`terminal.list`、`terminal.get`、`terminal.read`、`terminal.search`）：必须匹配 `terminals.remote_read_allowlist`；该字段默认为空，未配置时一律以 `local_loopback_required` 拒绝；
 - **Edge 转发的可写调用**：Core、TUI、Rex 及已 opt-in tmux 上带创建回执门禁的 `terminal.run`、`terminal.send`、`terminal.keys` 可经 Edge 转发调用；`terminal.kill`、`terminal.rm`、`terminal.put`、`terminal.exec`、`terminal.dispatch_agent` 以及全部 `pty` 操作始终仅限本机回环（`local_loopback_required`）；
 - **显式 Core 观测路径**：`herdr_mcp.core.status`、`herdr_mcp.core.terminals.list`、`herdr_mcp.core.terminals.get` 与 `herdr_mcp.core.terminals.read` 可由 Edge 调用方免 `remote_read_allowlist` 执行只读观测；
-- **`none` 模式准入**：当 `runtime.backend` 为 `none` 时，内置 `pty`（macOS/Linux）及已显式登记的 `tmux` / `rex` 端点保留各自能力（`tmux` 写入仍需 `tmux_write_opt_in`），而 `core:` / `tui:` 选择器以及裸/未登记调用返回 `terminal_runtime_not_configured`。
+- **`none` 模式准入**：当 `runtime.backend` 为 `none` 时，内置 `pty`（macOS/Linux/Windows）及已显式登记的 `tmux` / `rex` 端点保留各自能力（`tmux` 写入仍需 `tmux_write_opt_in`），而 `core:` / `tui:` 选择器以及裸/未登记调用返回 `terminal_runtime_not_configured`。
 
 ## 下一步
 

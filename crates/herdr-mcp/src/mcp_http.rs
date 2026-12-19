@@ -717,7 +717,7 @@ where
     )
     .with_graceful_shutdown(async move {
         shutdown.await;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         crate::pty_terminal::shutdown();
     })
     .await;

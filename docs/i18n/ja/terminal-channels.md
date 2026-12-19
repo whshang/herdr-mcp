@@ -10,7 +10,7 @@
 
 | `runtime.backend` の値 | 役割 | 利用シーン |
 | --- | --- | --- |
-| `none` | **単体動作モード（従来型主端末なし）** | `tui` や `herdr-core` を主バックエンドとせず、`workspace_roots`・ローカル組み込み `pty`（macOS/Linux）・明示登録済み `tmux` / `rex` を利用 |
+| `none` | **単体動作モード（従来型主端末なし）** | `tui` や `herdr-core` を主バックエンドとせず、`workspace_roots`・ローカル組み込み `pty`（macOS/Linux/Windows）・明示登録済み `tmux` / `rex` を利用 |
 | `herdr-core` | **Herdr App（`hc`）モード** | `herdr-core` ソケットを主バックエンドとして使用 |
 | `tui` | **Herdr TUI モード** | 従来の `herdr` CLI と `herdr server` の永続ワークスペースを使用 |
 
@@ -35,8 +35,8 @@
 - `workspace_roots` には空でない絶対パス、`..` を含まない既存の実在正規ディレクトリのみ指定可能（`HOME` ルートやその上位ディレクトリ、機密ディレクトリ、macOS TCC 保護フォルダ `Documents`、`Desktop`、`Downloads` は拒否されます）；
 - **18 個の公開ツールのうち 15 個が端末なしでローカル動作**：`herdr_methods`、`herdr_inspect`、`herdr_call`、`herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch`、`herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill`；
 - 従来型ペイン／Agent ライフサイクル向けの `3` ツール（`herdr_prompt`、`herdr_since`、`herdr_skill`）のみ `terminal_runtime_not_configured` を返します；
-- **組み込み `pty`（macOS/Linux）**：`none` モード下でもローカル動作し、セレクタなしのローカル `herdr_mcp.terminal.list` に含まれます（Windows は `pty_unsupported_platform` を返します）；
-- **登録済み `tmux` / `rex` エンドポイント（`RexNone`）**：`none` モードでも、`terminals.rex` または `terminals.tmux` に明示登録されたエンドポイントは、下記マトリクスで各プロバイダに定義された読み取りおよび書き込み動詞を利用できます。`tmux` の書き込みには `terminals.tmux_write_opt_in` が別途必要です。セレクタなしの `terminal.list` / `terminal.search` は登録済み `tmux`/`rex`（`list` は macOS/Linux の `pty` も含む）のみにファンアウトし、組み込み Core/TUI は無効のままです。
+- **組み込み `pty`（macOS/Linux/Windows）**：`none` モード下でもローカル動作し、セレクタなしのローカル `herdr_mcp.terminal.list` に含まれます（その他の非対応プラットフォームは `pty_unsupported_platform` を返します）；
+- **登録済み `tmux` / `rex` エンドポイント（`RexNone`）**：`none` モードでも、`terminals.rex` または `terminals.tmux` に明示登録されたエンドポイントは、下記マトリクスで各プロバイダに定義された読み取りおよび書き込み動詞を利用できます。`tmux` の書き込みには `terminals.tmux_write_opt_in` が別途必要です。セレクタなしの `terminal.list` / `terminal.search` は登録済み `tmux`/`rex`（`list` は macOS/Linux/Windows の `pty` も含む）のみにファンアウトし、組み込み Core/TUI は無効のままです。
 
 **厳格化注記（`none_terminal_endpoint_admission`）**：`none` は「従来型主端末なし」を意味し、Core や TUI への暗黙経路にはなりません：
 
@@ -83,8 +83,8 @@
 
 ### プロバイダ別の詳細と安全境界
 
-- **組み込み PTY（`pty`、macOS / Linux 限定）**：
-  - macOS と Linux でのみ利用可能（`pty_terminal::SUPPORTED`）。**Windows は `pty_unsupported_platform` で fail-closed 拒否**されます（ConPTY は後日対応）。ローカルループバック専用です（リモート/Edge 呼び出しは `local_loopback_required`）。
+- **組み込み PTY（`pty`、macOS / Linux Unix PTY & Windows ConPTY）**：
+  - macOS・Linux・Windows で利用可能（`pty_terminal::SUPPORTED`）。**その他の非対応プラットフォームは `pty_unsupported_platform` で fail-closed 拒否**されます。ローカルループバック専用です（リモート/Edge 呼び出しは `local_loopback_required`）。（`put`/`exec` は Unix 限定で非 Unix では `put_unsupported_platform`/`exec_unsupported_platform` を返します。）
   - 境界付きインプロセスホスト：最大 `32` 端末、各端末 `2000` 行 / `256 KiB` 履歴バッファ。ホスト終了時に子プロセスを停止し、再起動ごとに `ptygen_*` をローテーションするため旧 `pty_ref_v1|*` は `stale_target` で失敗します。
   - `run` は `backend_instance: "pty"`、`argv`（`1`〜`64` 個の NUL なし文字列、合計 `32 KiB` 以下、`managed_shell: true` 時は省略）、認可済み `cwd` が必須で `pty_creation_receipt` を永続化します。書き込み（`send`・`keys`・`kill`、`label`、`rm`、`put`、`exec`、`dispatch_agent`）は世代バインド `terminal_ref` が必須で、`keys` では `Enter` に `allow_submit: true`（`submit_key_authorization_required`）、`C-c` / `Ctrl+C` に `allow_interrupt: true`（`interrupt_key_authorization_required`）が必要です。`put` は受領証固有インボックスへ `O_NOFOLLOW` で原子配信し、`exec` は検証済み `managed_shell=true` シェル内でのみ境界付き `argv` を実行（`shell_busy`/`shell_state_unknown` で事前拒否）、`dispatch_agent` は非対応です（`agent_identity_unverifiable`）：PTY 子プロセスは呼び出し側が制御する任意コードであり、宣言されたサポート対象エージェントであることを証明する OS の事実が存在しません。
   - `wait`：`text`（NUL なし `1`〜`512` バイト）および/または `state: "exited"` を `timeout_ms`（`0`〜`15000`、既定 `1000`）で待機します。同時 1 件の直列実行・キャンセル対応（`request_cancelled`）・`wait.outcome`（`matched` / `state_reached` / `exited` / `checkpoint`）返却・切り詰め時の `observation_gap: true` 通知を行い、切り詰め履歴で偽陽性 `matched` を返しません。
@@ -140,7 +140,7 @@
 - **非ループバック / Edge 経由の読み取り呼び出し**（`terminal.list`・`terminal.get`・`terminal.read`・`terminal.search`）：`terminals.remote_read_allowlist` への明示一致が必要です（既定は空で `local_loopback_required` により fail-closed）；
 - **Edge 経由の書き込み呼び出し**：Core・TUI・Rex・オプトイン済み tmux に対する受領証ゲート付き `terminal.run`・`terminal.send`・`terminal.keys` のみ許可され、`terminal.kill`・`terminal.rm`・`terminal.put`・`terminal.exec`・`terminal.dispatch_agent`・すべての `pty` 操作は常にローカルループバック限定です（`local_loopback_required`）；
 - **明示的 Core 観測読み取り**：`herdr_mcp.core.status`、`herdr_mcp.core.terminals.list`、`herdr_mcp.core.terminals.get`、`herdr_mcp.core.terminals.read` は `remote_read_allowlist` なしで Edge 呼び出しから観測可能です；
-- **`none` モードのアドミッション**：`runtime.backend` が `none` の場合、組み込み `pty`（macOS/Linux）と登録済み `tmux` / `rex` エンドポイントは対応機能を維持し（`tmux` 書き込みは `tmux_write_opt_in` 必須）、`core:` / `tui:` セレクタや未選択/未登録の呼び出しは `terminal_runtime_not_configured` を返します。
+- **`none` モードのアドミッション**：`runtime.backend` が `none` の場合、組み込み `pty`（macOS/Linux/Windows）と登録済み `tmux` / `rex` エンドポイントは対応機能を維持し（`tmux` 書き込みは `tmux_write_opt_in` 必須）、`core:` / `tui:` セレクタや未選択/未登録の呼び出しは `terminal_runtime_not_configured` を返します。
 
 ## 次のステップ
 

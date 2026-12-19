@@ -718,7 +718,7 @@ pub(crate) fn project_terminal_providers_summary(
 }
 
 fn pty_provider_rows() -> Vec<Value> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let mut inventory = ProviderInventory::new(1);
         match pty_terminal::endpoint() {
@@ -744,7 +744,7 @@ fn pty_provider_rows() -> Vec<Value> {
             Some(pty_terminal::ALIAS),
         )
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     Vec::new()
 }
 
@@ -1936,10 +1936,10 @@ fn terminal_namespace_call_inner(
             return router_error_json(
                 method,
                 "pty_unsupported_platform",
-                "built-in PTY is supported on macOS and Linux",
+                "built-in PTY is supported on macOS, Linux, and Windows",
             );
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             if method == TERMINAL_RUN_METHOD
                 || crate::progressive_skills::is_terminal_write_method(method)
@@ -2269,16 +2269,16 @@ fn dispatch_selected_terminal_run(
             tmux_terminal::handle_run(&tmux_bin, alias, socket_path, &mut store, object, deadline)
         }
         TerminalBackendKind::Pty => {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             {
                 pty_terminal::run(&Value::Object(object.clone()))
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
                 router_error_json(
                     method,
                     "pty_unsupported_platform",
-                    "built-in PTY is supported on macOS and Linux",
+                    "built-in PTY is supported on macOS, Linux, and Windows",
                 )
             }
         }
@@ -4376,7 +4376,7 @@ fn pty_get(method: &str, params: &Value) -> Value {
     ) {
         return err.into_json(method);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let mut projected = pty_terminal::get(method, object);
         if projected.get("ok") == Some(&json!(true))
@@ -4391,11 +4391,11 @@ fn pty_get(method: &str, params: &Value) -> Value {
         }
         projected
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     router_error_json(
         method,
         "pty_unsupported_platform",
-        "built-in PTY is supported on macOS and Linux",
+        "built-in PTY is supported on macOS, Linux, and Windows",
     )
 }
 
@@ -4409,15 +4409,15 @@ fn pty_read(
     if access != TerminalReadAccess::LoopbackUnrestricted {
         return terminal_remote_caller_refusal(TERMINAL_READ_METHOD);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     return pty_terminal::read(object, source, lines, max_bytes);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (object, source, lines, max_bytes);
         router_error_json(
             TERMINAL_READ_METHOD,
             "pty_unsupported_platform",
-            "built-in PTY is supported on macOS and Linux",
+            "built-in PTY is supported on macOS, Linux, and Windows",
         )
     }
 }
@@ -5679,14 +5679,14 @@ fn handle_list_with_builtins_and_options(
                 }
             }
             SelectedEndpoint::Pty => {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 let listed = if providers_only {
                     pty_terminal::endpoint()
                         .map(|(identity, generation)| (identity, generation, Vec::new()))
                 } else {
                     pty_terminal::list()
                 };
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 match listed {
                     Ok((identity, generation, entries)) => {
                         pv.ok(
@@ -6204,7 +6204,7 @@ fn project_managed_label(method: &str, projected: &mut Value) -> Result<(), Valu
 /// PTY output capture for observation. On platforms without the built-in PTY
 /// host the provider is unavailable: reads fail closed as unsupported instead
 /// of fabricating output.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn pty_observation_read(
     selector: &Map<String, Value>,
     source: tmux_terminal::ReadSource,
@@ -6214,7 +6214,7 @@ fn pty_observation_read(
     pty_terminal::read(selector, source, lines, max_bytes)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn pty_observation_read(
     _selector: &Map<String, Value>,
     _source: tmux_terminal::ReadSource,
@@ -6224,12 +6224,12 @@ fn pty_observation_read(
     json!({"ok": false, "code": "unsupported_capability", "message": "built-in PTY is not available on this platform", "retryable": false, "fallback_allowed": false})
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn pty_observation_get(method: &str, selector: &Map<String, Value>) -> Value {
     pty_terminal::get(method, selector)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn pty_observation_get(method: &str, _selector: &Map<String, Value>) -> Value {
     json!({"ok": false, "code": "unsupported_capability", "method": method, "message": "built-in PTY is not available on this platform", "retryable": false, "fallback_allowed": false})
 }
@@ -8166,9 +8166,9 @@ fn handle_search_single(
         ),
         SingleRoute::Pty => {
             let snapshot = pty_read(object, source, lines, max_bytes, access);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             return pty_terminal::search(snapshot, query, case_sensitive, max_matches);
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             snapshot
         }
         SingleRoute::Tmux => {
@@ -12833,13 +12833,13 @@ mod tests {
     // 1.5 Slice B4: Core write acceptance tests (isolated hc only)
     // -----------------------------------------------------------------------
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     struct RestoreEnvVar {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     impl RestoreEnvVar {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let previous = std::env::var_os(key);
@@ -12850,7 +12850,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     impl Drop for RestoreEnvVar {
         fn drop(&mut self) {
             unsafe {
@@ -24484,7 +24484,7 @@ mod tests {
         ]
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     fn s2_admitted_config(
         root: &std::path::Path,
         backend: crate::config::RuntimeBackend,
@@ -24866,6 +24866,123 @@ mod tests {
             "rm must clear exited PTY from process-global host: {list_cleaned}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn s2_temp_test_dir(
+        prefix: &str,
+    ) -> (std::path::PathBuf, crate::test_env::TempUnixSocketGuard) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = crate::test_env::TempUnixSocketGuard::dir(&dir);
+        (dir, guard)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn s2_none_no_external_windows_falls_back_to_pty() {
+        let _env_guard = crate::test_env::lock();
+        let (root, _dir_guard) = s2_temp_test_dir("s2-win-pty");
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _state_env = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _roots = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &work_dir);
+
+        let admitted =
+            s2_admitted_config(&root, crate::config::RuntimeBackend::None, None, &[], None);
+        let state_store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state_store::StateStore::open_in_dir(&state_dir, "state").unwrap(),
+        ));
+        let client = crate::herdr::HerdrClient::detached();
+        let cache = crate::state_cache::EventCache::detached();
+        let exec = crate::exec_sessions::ExecRegistry::new(root.join("exec")).unwrap();
+        let prompt =
+            crate::prompt::PromptRegistry::with_store_only(std::sync::Arc::clone(&state_store));
+        let skill = crate::skill::SkillService::default();
+        let backend = crate::runtime_adapter::RuntimeBackendSelection {
+            backend: crate::config::RuntimeBackend::None,
+            source: "test",
+            herdr_core_socket: None,
+        };
+        let ctx = crate::mcp::RuntimeContext {
+            client: &client,
+            cache: &cache,
+            exec: &exec,
+            prompt: &prompt,
+            skill: &skill,
+            state_store: &state_store,
+            caller_webchat_control_grants: &[],
+            caller_webchat_authorization: None,
+            caller_browser_session: None,
+            caller_page_assist_grants: &[],
+            caller_browser_on_other_device: false,
+            caller_relayed_source_turn: None,
+            caller_lease_holder_id: None,
+            caller_lease_epoch: None,
+            caller_lease_token: None,
+            local_device_id: Some("ws-none-win-pty"),
+            caller_tailnet_device_id: None,
+            browser_actuator: None,
+            browser_mutation_gate: None,
+            browser_mutation_admission: None,
+            runtime_backend: &backend,
+            admitted_config: Some(&admitted),
+            trusted_local_ipc: true,
+            caller_transport_is_relay: false,
+            wire_request_id: None,
+            request_cancellation: None,
+        };
+        let call_mcp = |id: u64, arguments: Value| -> Value {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "herdr_call", "arguments": arguments},
+            });
+            let resp = crate::mcp::handle(&request, &ctx).expect("mcp response");
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool text");
+            serde_json::from_str(text).expect("tool json")
+        };
+
+        let created = call_mcp(
+            1,
+            json!({
+                "method": TERMINAL_RUN_METHOD,
+                "client_request_id": "s2-win-pty-fb-1",
+                "params": {
+                    "argv": ["cmd.exe", "/C", "echo s2-win-pty-ok"],
+                    "cwd": work_dir.to_string_lossy(),
+                },
+            }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(
+            created["selected_backend"],
+            json!({"kind": "pty", "instance": "pty"}),
+            "{created}"
+        );
+        assert_eq!(created["selection_mode"], json!("fallback"), "{created}");
+        assert_eq!(
+            created["selection_why"],
+            json!("no_external_terminal_available_using_builtin_pty"),
+            "{created}"
+        );
+        let pty_ref = created["terminal_ref"].as_str().unwrap().to_owned();
+        let _ = call_mcp(
+            2,
+            json!({
+                "method": TERMINAL_KILL_METHOD,
+                "client_request_id": "s2-win-pty-fb-kill-1",
+                "params": {"terminal_ref": pty_ref},
+            }),
+        );
+        crate::pty_terminal::shutdown();
     }
 
     #[cfg(unix)]

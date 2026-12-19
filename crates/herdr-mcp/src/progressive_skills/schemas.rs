@@ -1731,7 +1731,7 @@ pub fn local_method_schemas(query: &str) -> Vec<Value> {
         for schema in &mut schemas {
             let description = match schema["method"].as_str().unwrap_or_default() {
                 TERMINAL_LIST_METHOD => {
-                    "List terminal metadata; local calls also include built-in macOS/Linux PTYs. Use backend_instance=pty to select only PTY."
+                    "List terminal metadata; local calls also include built-in macOS/Linux/Windows PTYs. Use backend_instance=pty to select only PTY."
                 }
                 TERMINAL_GET_METHOD => {
                     "For built-in PTY, read metadata for an explicit local PTY target or terminal_ref without reading output."
