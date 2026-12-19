@@ -11202,6 +11202,26 @@ pub(crate) fn read_latest_ready_service_rollback_in(
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn read_latest_superseded_service_rollback_for_generation_in(
+    conn: &Connection,
+    activated_generation_id: &str,
+) -> Result<Option<ServiceRollbackRecord>, String> {
+    conn.query_row(
+        "SELECT rollback_id, source_kind, activated_generation_id,
+                server_plist_backup, watchdog_plist_backup,
+                previous_current_target, server_was_loaded,
+                watchdog_was_loaded, created_at, state
+         FROM service_rollbacks
+         WHERE activated_generation_id = ?1 AND state = 'superseded'
+         ORDER BY created_at DESC LIMIT 1",
+        [activated_generation_id],
+        decode_service_rollback,
+    )
+    .optional()
+    .map_err(|error| format!("cannot read superseded service rollback: {error}"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn read_service_rollback_state_in(
     conn: &Connection,
     rollback_id: &str,
@@ -12872,6 +12892,155 @@ impl StateStore {
         tx.commit()
             .map_err(|error| format!("cannot commit ready service rollback: {error}"))
     }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_cross_layout_bare_restore(
+        &mut self,
+        source_rollback_id: &str,
+        current_app_generation_id: &str,
+        bare_generation_id: &str,
+        bare_binary_sha256: &str,
+        reactivate_rollback_id: Option<&str>,
+        at_ms: i64,
+        transition: &GenerationTransitionRecord,
+        transaction_id: &str,
+    ) -> Result<bool, String> {
+        let detail = serde_json::to_string(transition)
+            .map_err(|error| format!("cannot encode generation transition: {error}"))?;
+        if detail.len() > 512 {
+            return Err("generation transition detail exceeds service event bound".to_owned());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin cross-layout bare restore commit: {error}"))?;
+        let active = tx
+            .query_row(
+                "SELECT generation_id FROM runtime_generations WHERE state = 'active'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| {
+                format!("cannot read active generation during bare restore: {error}")
+            })?;
+        if active.as_deref() != Some(current_app_generation_id) {
+            return Err(format!(
+                "active generation changed before bare restore commit: expected {current_app_generation_id}, got {}",
+                active.as_deref().unwrap_or("none")
+            ));
+        }
+        let target_sha = tx
+            .query_row(
+                "SELECT sha256 FROM runtime_generations WHERE generation_id = ?1",
+                [bare_generation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| {
+                format!("cannot read target bare generation {bare_generation_id}: {error}")
+            })?
+            .ok_or_else(|| {
+                format!("target bare generation {bare_generation_id} missing from ledger")
+            })?;
+        if !target_sha.eq_ignore_ascii_case(bare_binary_sha256) {
+            return Err(format!(
+                "target bare generation {bare_generation_id} sha256 mismatch against ledger"
+            ));
+        }
+        let consumed = tx
+            .execute(
+                "UPDATE service_rollbacks
+                 SET state = 'consumed', consumed_at = ?2
+                 WHERE rollback_id = ?1 AND state IN ('ready', 'superseded')",
+                params![source_rollback_id, at_ms],
+            )
+            .map_err(|error| {
+                format!("cannot consume source rollback {source_rollback_id}: {error}")
+            })?;
+        if consumed != 1 {
+            return Err(format!(
+                "source rollback {source_rollback_id} is no longer ready or superseded"
+            ));
+        }
+        tx.execute(
+            "UPDATE service_rollbacks
+             SET state = 'superseded'
+             WHERE state = 'ready'",
+            [],
+        )
+        .map_err(|error| format!("cannot supersede stale ready rollbacks: {error}"))?;
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'rolled_back', deactivated_at = ?1
+             WHERE generation_id = ?2 AND state = 'active'",
+            params![at_ms, current_app_generation_id],
+        )
+        .map_err(|error| {
+            format!("cannot retire app generation {current_app_generation_id}: {error}")
+        })?;
+        let reactivated_gen = tx
+            .execute(
+                "UPDATE runtime_generations
+                 SET state = 'active', deactivated_at = NULL,
+                     activated_at = COALESCE(activated_at, ?1)
+                 WHERE generation_id = ?2",
+                params![at_ms, bare_generation_id],
+            )
+            .map_err(|error| {
+                format!("cannot reactivate bare generation {bare_generation_id}: {error}")
+            })?;
+        if reactivated_gen != 1 {
+            return Err(format!(
+                "cannot reactivate bare generation {bare_generation_id}"
+            ));
+        }
+        let reactivated_rollback = if let Some(rb_id) = reactivate_rollback_id {
+            let changed = tx
+                .execute(
+                    "UPDATE service_rollbacks
+                     SET state = 'ready', consumed_at = NULL
+                     WHERE rollback_id = ?1
+                       AND activated_generation_id = ?2
+                       AND state = 'superseded'",
+                    params![rb_id, bare_generation_id],
+                )
+                .map_err(|error| {
+                    format!("cannot reactivate validated bare rollback {rb_id}: {error}")
+                })?;
+            if changed != 1 {
+                return Err(format!(
+                    "validated bare rollback {rb_id} disappeared before commit"
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        tx.execute(
+            "INSERT INTO service_events (action, outcome, generation_id, at, detail)
+             VALUES ('generation_transition', 'committed', ?1, ?2, ?3)",
+            params![
+                transition.new_generation.as_deref(),
+                transition.timestamp_ms,
+                detail
+            ],
+        )
+        .map_err(|error| format!("cannot record bare restore generation transition: {error}"))?;
+        upsert_app_tx_commit_ownership(
+            &tx,
+            &AppTxCommitOwnershipRecord {
+                transaction_id: transaction_id.to_owned(),
+                kind: "restore_bare".to_owned(),
+                generation_id: bare_generation_id.to_owned(),
+                rollback_id: Some(source_rollback_id.to_owned()),
+            },
+        )?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit cross-layout bare restore: {error}"))?;
+        Ok(reactivated_rollback)
+    }
 }
 
 #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
@@ -13875,6 +14044,263 @@ mod tests {
         let second = StateStore::open(&path).unwrap();
         assert_eq!(second.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(second.journal_mode().unwrap(), "wal");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn commit_cross_layout_bare_restore_writes_restore_bare_ownership_and_honors_explicit_reactivate_id()
+     {
+        let path = temp_db_path();
+        let mut store = StateStore::open(&path).unwrap();
+        store
+            .stage_runtime_generation("rust-prod00000000001", "/p/prod", "sha-prod", "prod", 1)
+            .unwrap();
+        store
+            .activate_runtime_generation("rust-prod00000000001", 2)
+            .unwrap();
+
+        store
+            .stage_runtime_generation("rust-baredev00000001", "/p/bare", "sha-bare", "dev", 3)
+            .unwrap();
+        store
+            .prepare_service_rollback(&ServiceRollbackRecord {
+                rollback_id: "rb-bare-0".to_owned(),
+                source_kind: "rust".to_owned(),
+                activated_generation_id: "rust-baredev00000001".to_owned(),
+                server_plist_backup: Some("bare-prod.plist".to_owned()),
+                watchdog_plist_backup: None,
+                previous_current_target: Some("generations/rust-prod00000000001".to_owned()),
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: 3,
+                state: "prepared".to_owned(),
+            })
+            .unwrap();
+        store
+            .activate_runtime_generation_with_rollback("rust-baredev00000001", Some("rb-bare-0"), 4)
+            .unwrap();
+
+        let t1 = GenerationTransitionRecord {
+            timestamp_ms: 5,
+            previous_generation: Some("rust-baredev00000001".to_owned()),
+            new_generation: Some("rust-app000000000001".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: "host_migrate".to_owned(),
+        };
+        store
+            .commit_app_bundle_generation(
+                "rust-app000000000001",
+                "/p/app1",
+                "sha-app1",
+                "host-app-update",
+                &ServiceRollbackRecord {
+                    rollback_id: "rb-app-1".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: "rust-app000000000001".to_owned(),
+                    server_plist_backup: Some("bare-dev.plist".to_owned()),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some("generations/rust-baredev00000001".to_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 5,
+                    state: "prepared".to_owned(),
+                },
+                5,
+                &t1,
+                "aptx-1",
+            )
+            .unwrap();
+
+        let t2 = GenerationTransitionRecord {
+            timestamp_ms: 6,
+            previous_generation: Some("rust-app000000000001".to_owned()),
+            new_generation: Some("rust-app000000000002".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: "dev_sync".to_owned(),
+        };
+        store
+            .commit_app_bundle_generation(
+                "rust-app000000000002",
+                "/p/app2",
+                "sha-app2",
+                "host-app-update",
+                &ServiceRollbackRecord {
+                    rollback_id: "rb-app-2".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: "rust-app000000000002".to_owned(),
+                    server_plist_backup: Some("app-1.plist".to_owned()),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some("generations/rust-app000000000001".to_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 6,
+                    state: "prepared".to_owned(),
+                },
+                6,
+                &t2,
+                "aptx-2",
+            )
+            .unwrap();
+
+        let t_restore = GenerationTransitionRecord {
+            timestamp_ms: 7,
+            previous_generation: Some("rust-app000000000002".to_owned()),
+            new_generation: Some("rust-baredev00000001".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: "host_restore_bare".to_owned(),
+        };
+        let reactivated = store
+            .commit_cross_layout_bare_restore(
+                "rb-app-1",
+                "rust-app000000000002",
+                "rust-baredev00000001",
+                "sha-bare",
+                Some("rb-bare-0"),
+                7,
+                &t_restore,
+                "aptx-restore",
+            )
+            .unwrap();
+        assert!(reactivated);
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "rust-baredev00000001"
+        );
+        assert_eq!(
+            store
+                .scalar_text("SELECT state FROM runtime_generations WHERE generation_id = 'rust-app000000000002'")
+                .unwrap()
+                .as_deref(),
+            Some("rolled_back")
+        );
+        assert_eq!(
+            store
+                .scalar_text("SELECT state FROM service_rollbacks WHERE rollback_id = 'rb-app-1'")
+                .unwrap()
+                .as_deref(),
+            Some("consumed")
+        );
+        assert_eq!(
+            store
+                .scalar_text("SELECT state FROM service_rollbacks WHERE rollback_id = 'rb-app-2'")
+                .unwrap()
+                .as_deref(),
+            Some("superseded")
+        );
+        assert_eq!(
+            store
+                .latest_ready_service_rollback()
+                .unwrap()
+                .unwrap()
+                .rollback_id,
+            "rb-bare-0"
+        );
+        let ownership = read_app_tx_commit_ownership_in(&store.conn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ownership.transaction_id, "aptx-restore");
+        assert_eq!(ownership.kind, "restore_bare");
+        assert_eq!(ownership.generation_id, "rust-baredev00000001");
+        assert_eq!(ownership.rollback_id.as_deref(), Some("rb-app-1"));
+
+        drop(store);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn commit_cross_layout_bare_restore_with_none_reactivate_id_leaves_no_ready_rollback() {
+        let path = temp_db_path();
+        let mut store = StateStore::open(&path).unwrap();
+        store
+            .stage_runtime_generation("rust-split0000000001", "/p/split", "sha-split", "prod", 1)
+            .unwrap();
+        store
+            .stage_runtime_generation("rust-baredev00000001", "/p/bare", "sha-bare", "migrate", 2)
+            .unwrap();
+        store
+            .prepare_service_rollback(&ServiceRollbackRecord {
+                rollback_id: "rb-split-0".to_owned(),
+                source_kind: "rust".to_owned(),
+                activated_generation_id: "rust-baredev00000001".to_owned(),
+                server_plist_backup: Some("split.plist".to_owned()),
+                watchdog_plist_backup: None,
+                previous_current_target: Some("generations/rust-split0000000001".to_owned()),
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: 2,
+                state: "prepared".to_owned(),
+            })
+            .unwrap();
+        store
+            .activate_runtime_generation_with_rollback(
+                "rust-baredev00000001",
+                Some("rb-split-0"),
+                3,
+            )
+            .unwrap();
+
+        let t1 = GenerationTransitionRecord {
+            timestamp_ms: 4,
+            previous_generation: Some("rust-baredev00000001".to_owned()),
+            new_generation: Some("rust-app000000000001".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: "host_migrate".to_owned(),
+        };
+        store
+            .commit_app_bundle_generation(
+                "rust-app000000000001",
+                "/p/app1",
+                "sha-app1",
+                "host-app-update",
+                &ServiceRollbackRecord {
+                    rollback_id: "rb-app-1".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: "rust-app000000000001".to_owned(),
+                    server_plist_backup: Some("bare.plist".to_owned()),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some("generations/rust-baredev00000001".to_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 4,
+                    state: "prepared".to_owned(),
+                },
+                4,
+                &t1,
+                "aptx-1",
+            )
+            .unwrap();
+
+        let t_restore = GenerationTransitionRecord {
+            timestamp_ms: 5,
+            previous_generation: Some("rust-app000000000001".to_owned()),
+            new_generation: Some("rust-baredev00000001".to_owned()),
+            previous_source_commit: None,
+            new_source_commit: None,
+            trigger: "host_restore_bare".to_owned(),
+        };
+        let reactivated = store
+            .commit_cross_layout_bare_restore(
+                "rb-app-1",
+                "rust-app000000000001",
+                "rust-baredev00000001",
+                "sha-bare",
+                None,
+                5,
+                &t_restore,
+                "aptx-restore-none",
+            )
+            .unwrap();
+        assert!(!reactivated);
+        assert!(store.latest_ready_service_rollback().unwrap().is_none());
+        drop(store);
         std::fs::remove_file(&path).ok();
     }
 

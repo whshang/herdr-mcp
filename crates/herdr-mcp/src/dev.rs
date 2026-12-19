@@ -38,6 +38,8 @@ enum DevSyncPhase {
 struct DevSyncTransaction {
     transaction_id: String,
     phase: DevSyncPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
     target_version: String,
     source_repo: String,
     source_branch: Option<String>,
@@ -106,6 +108,38 @@ pub fn run(command: DevCommand) -> Result<ExitCode, String> {
         } => sync(dry_run, allow_dirty),
         DevCommand::Status => status(),
         DevCommand::Rollback => rollback(),
+        #[cfg(target_os = "macos")]
+        DevCommand::ActivateSingleHostWorker {
+            payload,
+            version,
+            source_commit,
+            trigger,
+        } => crate::service_lifecycle::run_single_host_dev_activate_worker(
+            &payload,
+            &version,
+            source_commit.as_deref(),
+            &trigger,
+        ),
+    }
+}
+
+fn installed_single_host_layout(
+    runtime: &RuntimePaths,
+) -> Option<crate::service_manager::ServiceLayout> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME")?;
+        crate::service_manager::installed_service_layout(
+            Path::new(&home),
+            &runtime.config_dir,
+            &runtime.instance,
+        )
+        .filter(|layout| layout.is_single_host())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = runtime;
+        None
     }
 }
 
@@ -274,6 +308,7 @@ fn sync(dry_run: bool, allow_dirty: bool) -> Result<ExitCode, String> {
             "refusing to treat active runtime as PROD source because its version '{prod_version}' is a DEV version"
         ));
     }
+    let single_host_layout = installed_single_host_layout(&runtime);
     let mut plan = json!({
         "ok": true,
         "action": "dev_sync",
@@ -289,11 +324,18 @@ fn sync(dry_run: bool, allow_dirty: bool) -> Result<ExitCode, String> {
         "prod_version": prod_version,
         "prod_snapshot_binary": paths.prod_binary,
         "build": "cargo build --release --locked -p herdr-mcp",
-        "activation": "built-binary service install + production Link generation reconcile",
+        "activation": if single_host_layout.is_some() {
+            "transactional single-host dev activation"
+        } else {
+            "built-binary service install + production Link generation reconcile"
+        },
         "edge_deploy": false,
         "dns_mutation": false,
         "oauth_mutation": false,
     });
+    if let Some(layout) = single_host_layout {
+        plan["layout"] = json!(layout.as_str());
+    }
     if recovered_from_stale_dev {
         plan["recovered_from_stale_dev"] = json!(true);
     }
@@ -330,6 +372,7 @@ fn sync(dry_run: bool, allow_dirty: bool) -> Result<ExitCode, String> {
         &active_before,
         started_at_ms,
     );
+    transaction.layout = single_host_layout.map(|layout| layout.as_str().to_owned());
     write_state(
         &paths.state,
         &state_with_transaction(&base_state, &transaction),
@@ -339,11 +382,14 @@ fn sync(dry_run: bool, allow_dirty: bool) -> Result<ExitCode, String> {
         .join("target")
         .join("release")
         .join(executable_name("herdr-mcp"));
-    let expected_dev_generation = match (|| -> Result<String, String> {
+    let expected_dev_generation = match (|| -> Result<Option<String>, String> {
         build_dev_binary(&repo, &source, &target_version)?;
         verify_dev_binary(&built_binary, &target_version)?;
+        if single_host_layout == Some(crate::service_manager::ServiceLayout::SingleHostAppV1) {
+            return Ok(None);
+        }
         let built_sha = file_sha256(&built_binary)?;
-        generation_from_sha256(&built_sha)
+        generation_from_sha256(&built_sha).map(Some)
     })() {
         Ok(generation) => generation,
         Err(error) => {
@@ -357,7 +403,7 @@ fn sync(dry_run: bool, allow_dirty: bool) -> Result<ExitCode, String> {
         }
     };
     transaction.phase = DevSyncPhase::Activating;
-    transaction.expected_generation = Some(expected_dev_generation.clone());
+    transaction.expected_generation = expected_dev_generation;
     transaction.updated_at_ms = now_ms();
 
     // Persist the PROD recovery source before the service transaction. If the
@@ -389,7 +435,34 @@ fn sync(dry_run: bool, allow_dirty: bool) -> Result<ExitCode, String> {
             now_ms(),
         ));
     }
-    if let Err(error) = run_service_install(&built_binary) {
+    let activation_res = if single_host_layout.is_some() {
+        #[cfg(target_os = "macos")]
+        {
+            crate::service_lifecycle::run_single_host_dev_activate(
+                &built_binary,
+                &target_version,
+                Some(&source.commit),
+                "dev_sync",
+                "herdr-mcp dev sync",
+            )
+            .and_then(|code| {
+                if code == ExitCode::SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "single-host dev activation returned non-success status {code:?}"
+                    ))
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            run_service_install(&built_binary)
+        }
+    } else {
+        run_service_install(&built_binary)
+    };
+    if let Err(error) = activation_res {
         return Err(record_failed_dev_sync_transaction(
             &paths.state,
             &base_state,
@@ -539,6 +612,7 @@ fn new_dev_sync_transaction(
     DevSyncTransaction {
         transaction_id: format!("dstx-{started_at_ms:032x}-{:x}", std::process::id()),
         phase: DevSyncPhase::Building,
+        layout: None,
         target_version: target_version.to_owned(),
         source_repo: repo.to_string_lossy().into_owned(),
         source_branch: source.branch.clone(),
@@ -652,11 +726,18 @@ where
     ReadGeneration: FnMut() -> Result<Option<String>, String>,
 {
     let rollback_generation = transaction.active_generation_before.clone();
-    let runtime_changed = transaction
+    let runtime_changed = match transaction
         .generation
         .as_deref()
         .or(transaction.expected_generation.as_deref())
-        .is_some_and(|generation| generation != rollback_generation);
+    {
+        Some(generation) => generation != rollback_generation,
+        // For `single_host_app_v1`, expected_generation is None before signing;
+        // if post-activation `current_generation()` fails before `transaction.generation`
+        // is recorded, fail safe by attempting rollback compensation rather than
+        // assuming nothing changed.
+        None => true,
+    };
     let mut rollback_error = None;
     if runtime_changed {
         if let Err(error) = rollback() {
@@ -718,10 +799,23 @@ fn interrupted_transaction_allows_recovery(
         // recoverable through the existing exact runtime/source identity gate.
         return true;
     };
+    let generation_matches = match (
+        transaction.generation.as_deref(),
+        transaction.expected_generation.as_deref(),
+    ) {
+        (Some(recorded), _) => recorded == active_generation,
+        (None, Some(expected)) => expected == active_generation,
+        (None, None) => {
+            transaction.layout.as_deref()
+                == Some(crate::service_manager::ServiceLayout::SingleHostAppV1.as_str())
+                && crate::single_host::is_valid_managed_generation(active_generation)
+                && active_generation != transaction.active_generation_before
+        }
+    };
     matches!(
         transaction.phase,
         DevSyncPhase::Activating | DevSyncPhase::Reconciling
-    ) && transaction.expected_generation.as_deref() == Some(active_generation)
+    ) && generation_matches
         && transaction.target_version == state.target_version
         && state.source_repo.as_deref() == Some(transaction.source_repo.as_str())
         && state.source_branch.as_deref() == transaction.source_branch.as_deref()
@@ -855,7 +949,22 @@ fn rollback() -> Result<ExitCode, String> {
     #[cfg(target_os = "linux")]
     let install_code =
         crate::linux_service_manager::install_from_payload(Path::new(&state.prod_snapshot_binary))?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let install_code = if installed_single_host_layout(&runtime).is_some() {
+        crate::service_lifecycle::run_single_host_dev_activate(
+            Path::new(&state.prod_snapshot_binary),
+            &state.prod_version,
+            None,
+            "dev_rollback",
+            "herdr-mcp dev rollback",
+        )?
+    } else {
+        crate::service_lifecycle::run_install_from_payload(
+            false,
+            Path::new(&state.prod_snapshot_binary),
+        )?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let install_code = crate::service_lifecycle::run_install_from_payload(
         false,
         Path::new(&state.prod_snapshot_binary),
@@ -1540,6 +1649,106 @@ fn validate_dev_activation_evidence(
         ));
     }
 
+    let layout = service
+        .get("layout")
+        .and_then(Value::as_str)
+        .and_then(crate::service_manager::ServiceLayout::parse);
+
+    let native_host_state = match native_host {
+        Some(view)
+            if view.get("runtime_matches_current").and_then(Value::as_bool) == Some(true)
+                && view.get("ok").and_then(Value::as_bool) == Some(true) =>
+        {
+            "current"
+        }
+        Some(view)
+            if view
+                .get("owned_manifest_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0
+                && view.get("wrapper_ok").and_then(Value::as_bool) == Some(false)
+                && view.get("runtime_binary_ok").and_then(Value::as_bool) == Some(false) =>
+        {
+            "absent"
+        }
+        Some(view)
+            if view.get("reason").and_then(Value::as_str) == Some("native_host_not_owned") =>
+        {
+            // Retain compatibility with the mutation helper's explicit skip shape
+            // for pure tests/older callers, while live DEV verification uses the
+            // read-only doctor status above.
+            "not_owned"
+        }
+        Some(_) => {
+            return Err(
+                "Native Messaging state is partial/foreign/stale after DEV activation".to_owned(),
+            );
+        }
+        None => "not_applicable",
+    };
+
+    if let Some(single_layout) = layout.filter(|l| l.is_single_host()) {
+        if service.get("loaded").and_then(Value::as_bool) != Some(true) {
+            return Err("single-host service is not loaded after DEV activation".to_owned());
+        }
+        if service.get("app_transaction").is_some() {
+            return Err(
+                "single-host service still has an active app_transaction after DEV activation"
+                    .to_owned(),
+            );
+        }
+        if let Some(current_target) = service.get("current_target").and_then(Value::as_str) {
+            let expected_target = format!("generations/{generation}");
+            if current_target != expected_target {
+                return Err(format!(
+                    "single-host current_target mismatch after DEV activation: expected {expected_target}, observed {current_target}"
+                ));
+            }
+        }
+        if service
+            .get("legacy_watchdog_loaded")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Err(
+                "legacy watchdog is unexpectedly loaded in single-host mode after DEV activation"
+                    .to_owned(),
+            );
+        }
+        let agents = link
+            .get("agents")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "single-host Link status is missing agents array evidence".to_owned())?;
+        for agent in agents {
+            let label = agent.get("label").and_then(Value::as_str).unwrap_or("");
+            if matches!(label, "dev.herdr-mcp.link-prod" | "dev.herdr-mcp.link")
+                && agent.get("loaded").and_then(Value::as_bool) == Some(true)
+            {
+                return Err(format!(
+                    "separate Link LaunchAgent {label} must not be loaded in single-host mode"
+                ));
+            }
+        }
+        if matches!(
+            link.get("production_owner").and_then(Value::as_str),
+            Some("rust" | "node")
+        ) {
+            return Err(
+                "separate production Link owner must be absent in single-host mode".to_owned(),
+            );
+        }
+        return Ok(json!({
+            "layout": single_layout.as_str(),
+            "single_host": true,
+            "server_link_generation_reconciled": true,
+            "service_generation": service_generation,
+            "link_owner": "single_host",
+            "separate_link_agents_absent": true,
+            "native_host": native_host_state,
+        }));
+    }
+
     if link.get("ok").and_then(Value::as_bool) != Some(true)
         || link.get("production_owner").and_then(Value::as_str) != Some("rust")
     {
@@ -1595,40 +1804,6 @@ fn validate_dev_activation_evidence(
             "production Link generation mismatch after DEV activation: expected={generation} current={current} active={active} control_matches={control_matches} loaded_matches={loaded_matches}"
         ));
     }
-
-    let native_host_state = match native_host {
-        Some(view)
-            if view.get("runtime_matches_current").and_then(Value::as_bool) == Some(true)
-                && view.get("ok").and_then(Value::as_bool) == Some(true) =>
-        {
-            "current"
-        }
-        Some(view)
-            if view
-                .get("owned_manifest_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0
-                && view.get("wrapper_ok").and_then(Value::as_bool) == Some(false)
-                && view.get("runtime_binary_ok").and_then(Value::as_bool) == Some(false) =>
-        {
-            "absent"
-        }
-        Some(view)
-            if view.get("reason").and_then(Value::as_str) == Some("native_host_not_owned") =>
-        {
-            // Retain compatibility with the mutation helper's explicit skip shape
-            // for pure tests/older callers, while live DEV verification uses the
-            // read-only doctor status above.
-            "not_owned"
-        }
-        Some(_) => {
-            return Err(
-                "Native Messaging state is partial/foreign/stale after DEV activation".to_owned(),
-            );
-        }
-        None => "not_applicable",
-    };
 
     Ok(json!({
         "server_link_generation_reconciled": true,
@@ -2549,6 +2724,7 @@ mod tests {
         let mut transaction = DevSyncTransaction {
             transaction_id: "dstx-test".to_owned(),
             phase: DevSyncPhase::Building,
+            layout: None,
             target_version: state.target_version.clone(),
             source_repo: state.source_repo.clone().unwrap(),
             source_branch: state.source_branch.clone(),
@@ -2919,6 +3095,7 @@ mod tests {
         let transaction = DevSyncTransaction {
             transaction_id: "dstx-1".to_owned(),
             phase: DevSyncPhase::Failed,
+            layout: None,
             target_version: "1.0.0-dev".to_owned(),
             source_repo: "/src".to_owned(),
             source_branch: Some("main".to_owned()),
@@ -2971,5 +3148,243 @@ mod tests {
         assert!(!failed_transaction_left_dev_active(
             &succeeded, "rust-dev", true
         ));
+    }
+
+    #[test]
+    fn dev_activation_gate_accepts_single_host_v1_and_app_v1_without_link_prod() {
+        for layout in ["single_host_v1", "single_host_app_v1"] {
+            let generation = "rust-1111111111111111";
+            let service = json!({
+                "ok": true,
+                "healthy": true,
+                "loaded": true,
+                "layout": layout,
+                "generation": generation,
+                "current_target": format!("generations/{generation}"),
+                "legacy_watchdog_loaded": false,
+            });
+            let link = json!({
+                "ok": true,
+                "production_owner": "absent",
+                "agents": [
+                    { "label": "dev.herdr-mcp.link-prod", "loaded": false, "present": false },
+                    { "label": "dev.herdr-mcp.link", "loaded": false, "present": false }
+                ]
+            });
+            let native = json!({
+                "ok": false,
+                "owned_manifest_count": 0,
+                "wrapper_ok": false,
+                "runtime_binary_ok": false,
+                "runtime_matches_current": false,
+            });
+            let evidence =
+                validate_dev_activation_evidence(generation, &service, &link, Some(&native))
+                    .unwrap_or_else(|err| panic!("layout {layout} should pass: {err}"));
+            assert_eq!(evidence["layout"], layout);
+            assert_eq!(evidence["single_host"], true);
+            assert_eq!(evidence["link_owner"], "single_host");
+            assert_eq!(evidence["separate_link_agents_absent"], true);
+            assert_eq!(evidence["server_link_generation_reconciled"], true);
+        }
+    }
+
+    #[test]
+    fn dev_activation_gate_rejects_single_host_when_separate_link_prod_is_loaded() {
+        let generation = "rust-1111111111111111";
+        let service = json!({
+            "ok": true,
+            "healthy": true,
+            "loaded": true,
+            "layout": "single_host_v1",
+            "generation": generation,
+        });
+        let link = json!({
+            "ok": true,
+            "production_owner": "rust",
+            "agents": [{ "label": "dev.herdr-mcp.link-prod", "loaded": true }]
+        });
+        assert!(validate_dev_activation_evidence(generation, &service, &link, None).is_err());
+    }
+
+    #[test]
+    fn dev_activation_gate_rejects_single_host_when_link_agents_missing_or_non_array() {
+        let generation = "rust-1111111111111111";
+        let service = json!({
+            "ok": true,
+            "healthy": true,
+            "loaded": true,
+            "layout": "single_host_v1",
+            "generation": generation,
+        });
+        for bad_link in [
+            json!({ "ok": true, "production_owner": "absent" }),
+            json!({ "ok": true, "production_owner": "absent", "agents": {} }),
+        ] {
+            assert!(
+                validate_dev_activation_evidence(generation, &service, &bad_link, None).is_err(),
+                "missing or non-array link.agents must fail closed: {bad_link}"
+            );
+        }
+    }
+
+    #[test]
+    fn dev_activation_gate_rejects_single_host_with_mismatched_current_target_or_active_app_tx() {
+        let generation = "rust-1111111111111111";
+        let link = json!({
+            "ok": true,
+            "production_owner": "absent",
+            "agents": []
+        });
+        let wrong_target = json!({
+            "ok": true,
+            "healthy": true,
+            "loaded": true,
+            "layout": "single_host_app_v1",
+            "generation": generation,
+            "current_target": "generations/rust-other0000000000",
+        });
+        assert!(validate_dev_activation_evidence(generation, &wrong_target, &link, None).is_err());
+
+        let active_tx = json!({
+            "ok": true,
+            "healthy": true,
+            "loaded": true,
+            "layout": "single_host_app_v1",
+            "generation": generation,
+            "app_transaction": { "transaction_id": "aptx-1", "state": "in_progress" },
+        });
+        assert!(validate_dev_activation_evidence(generation, &active_tx, &link, None).is_err());
+    }
+
+    #[test]
+    fn single_host_app_dev_sync_interrupted_recovery_handles_none_expected_generation_and_rejects_unchanged_or_non_app()
+     {
+        let make_state =
+            |layout: Option<&str>, phase: DevSyncPhase, gen_id: Option<&str>| DevRuntimeState {
+                schema_version: STATE_SCHEMA_VERSION,
+                channel: "dev".to_owned(),
+                target_version: "1.5.1-dev".to_owned(),
+                source_repo: Some("/repo".to_owned()),
+                source_branch: Some("main".to_owned()),
+                source_commit: Some("abc123".to_owned()),
+                source_dirty: false,
+                dev_generation: None,
+                prod_generation: "rust-prod00000000001".to_owned(),
+                prod_version: "1.5.1".to_owned(),
+                prod_snapshot_binary: "/tmp/prod".to_owned(),
+                prod_snapshot_sha256: "00".to_owned(),
+                updated_at_ms: 1,
+                last_transaction: Some(DevSyncTransaction {
+                    transaction_id: "dstx-1".to_owned(),
+                    phase,
+                    layout: layout.map(str::to_owned),
+                    target_version: "1.5.1-dev".to_owned(),
+                    source_repo: "/repo".to_owned(),
+                    source_branch: Some("main".to_owned()),
+                    source_commit: "abc123".to_owned(),
+                    source_dirty: false,
+                    active_generation_before: "rust-before000000001".to_owned(),
+                    expected_generation: None,
+                    generation: gen_id.map(str::to_owned),
+                    started_at_ms: 1,
+                    updated_at_ms: 1,
+                    completed_at_ms: None,
+                    error: None,
+                    activation_evidence: None,
+                }),
+            };
+
+        let activating_app = make_state(Some("single_host_app_v1"), DevSyncPhase::Activating, None);
+        assert!(interrupted_transaction_allows_recovery(
+            &activating_app,
+            "rust-after0000000001"
+        ));
+        assert!(!interrupted_transaction_allows_recovery(
+            &activating_app,
+            "rust-before000000001"
+        ));
+
+        let reconciling_app = make_state(
+            Some("single_host_app_v1"),
+            DevSyncPhase::Reconciling,
+            Some("rust-after0000000001"),
+        );
+        assert!(interrupted_transaction_allows_recovery(
+            &reconciling_app,
+            "rust-after0000000001"
+        ));
+        assert!(!interrupted_transaction_allows_recovery(
+            &reconciling_app,
+            "rust-other0000000001"
+        ));
+
+        let bare_none = make_state(Some("single_host_v1"), DevSyncPhase::Activating, None);
+        assert!(!interrupted_transaction_allows_recovery(
+            &bare_none,
+            "rust-after0000000001"
+        ));
+    }
+
+    #[test]
+    fn single_host_app_dev_sync_compensates_rollback_when_post_activation_generation_read_fails() {
+        let root = std::env::temp_dir().join(format!("herdr-dev-b4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let state_path = root.join("channel.json");
+        let base_state = DevRuntimeState {
+            schema_version: STATE_SCHEMA_VERSION,
+            channel: "prod".to_owned(),
+            target_version: "1.5.1-dev".to_owned(),
+            source_repo: Some("/repo".to_owned()),
+            source_branch: Some("main".to_owned()),
+            source_commit: Some("abc".to_owned()),
+            source_dirty: false,
+            dev_generation: None,
+            prod_generation: "rust-before000000001".to_owned(),
+            prod_version: "1.5.1".to_owned(),
+            prod_snapshot_binary: "/tmp/prod".to_owned(),
+            prod_snapshot_sha256: "00".to_owned(),
+            updated_at_ms: 1,
+            last_transaction: None,
+        };
+        let mut tx = DevSyncTransaction {
+            transaction_id: "dstx-b4".to_owned(),
+            phase: DevSyncPhase::Activating,
+            layout: Some("single_host_app_v1".to_owned()),
+            target_version: "1.5.1-dev".to_owned(),
+            source_repo: "/repo".to_owned(),
+            source_branch: Some("main".to_owned()),
+            source_commit: "abc".to_owned(),
+            source_dirty: false,
+            active_generation_before: "rust-before000000001".to_owned(),
+            expected_generation: None,
+            generation: None,
+            started_at_ms: 1,
+            updated_at_ms: 1,
+            completed_at_ms: None,
+            error: None,
+            activation_evidence: None,
+        };
+        let mut rollback_called = false;
+        let msg = compensate_and_record_dev_sync_transaction_with(
+            &state_path,
+            &base_state,
+            &mut tx,
+            "DEV post-install generation read failed".to_owned(),
+            || {
+                rollback_called = true;
+                Ok(())
+            },
+            || Ok(Some("rust-before000000001".to_owned())),
+        );
+        assert!(
+            rollback_called,
+            "compensation rollback must run when expected_generation and generation are None"
+        );
+        assert_eq!(tx.phase, DevSyncPhase::RolledBack);
+        assert_eq!(tx.generation.as_deref(), Some("rust-before000000001"));
+        assert!(msg.contains("DEV post-install generation read failed"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

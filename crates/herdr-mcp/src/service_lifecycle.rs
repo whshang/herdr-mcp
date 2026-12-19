@@ -315,6 +315,71 @@ fn run_install(
 /// generation reconcile, native-host sync, compensation) while the installed
 /// generation bytes come from the pinned payload path. The payload is data
 /// only; it is never executed as the orchestrator.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_single_host_dev_activate(
+    payload_binary: &Path,
+    payload_version: &str,
+    source_commit: Option<&str>,
+    trigger: &str,
+    command_label: &str,
+) -> Result<ExitCode, String> {
+    if !matches!(trigger, "dev_sync" | "dev_rollback") {
+        return Err(format!(
+            "invalid single-host DEV activation trigger '{trigger}' (expected dev_sync or dev_rollback)"
+        ));
+    }
+    refuse_sidecar_mutation_inside_managed_exec()?;
+    if let Some(code) = maybe_delegate_ssh_service_mutation_to_gui_domain(
+        &GuiWorkerJob::SingleHostDevActivate {
+            payload_binary: payload_binary.to_path_buf(),
+            payload_version: payload_version.to_owned(),
+            source_commit: source_commit.map(str::to_owned),
+            trigger: trigger.to_owned(),
+        },
+        command_label,
+    )? {
+        return Ok(code);
+    }
+    let mutation_lock = service_manager::acquire_mutation_lock()?;
+    let result = service_manager::activate_single_host_dev_payload(
+        payload_binary,
+        payload_version,
+        source_commit,
+        trigger,
+        &mutation_lock,
+    )?;
+    if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_single_host_dev_activate_worker(
+    payload_binary: &Path,
+    payload_version: &str,
+    source_commit: Option<&str>,
+    trigger: &str,
+) -> Result<ExitCode, String> {
+    let outcome = if !caller_is_gui_domain_worker() {
+        Err(
+            "dev activate-single-host-worker is an internal GUI-domain worker entrypoint"
+                .to_owned(),
+        )
+    } else {
+        run_single_host_dev_activate(
+            payload_binary,
+            payload_version,
+            source_commit,
+            trigger,
+            "herdr-mcp dev activate-single-host-worker",
+        )
+    };
+    record_gui_worker_result(&outcome);
+    outcome
+}
+
 pub(crate) fn run_install_from_payload(
     adopt_node: bool,
     payload_binary: &Path,
@@ -1312,28 +1377,64 @@ enum GuiWorkerJob {
         payload_binary: Option<PathBuf>,
     },
     Rollback,
+    SingleHostDevActivate {
+        payload_binary: PathBuf,
+        payload_version: String,
+        source_commit: Option<String>,
+        trigger: String,
+    },
 }
 
 #[cfg(target_os = "macos")]
 impl GuiWorkerJob {
     fn worker_arguments(&self, exe: &Path) -> Vec<String> {
-        let mut args = vec![exe.to_string_lossy().into_owned(), "service".to_owned()];
+        let exe_str = exe.to_string_lossy().into_owned();
         match self {
             Self::Install { adopt_node, .. } => {
-                args.push("install".to_owned());
+                let mut args = vec![exe_str, "service".to_owned(), "install".to_owned()];
                 if *adopt_node {
                     args.push("--adopt-node".to_owned());
                 }
+                args
             }
-            Self::Rollback => args.push("rollback".to_owned()),
+            Self::Rollback => vec![exe_str, "service".to_owned(), "rollback".to_owned()],
+            Self::SingleHostDevActivate {
+                payload_binary,
+                payload_version,
+                source_commit,
+                trigger,
+            } => {
+                let mut args = vec![
+                    exe_str,
+                    "dev".to_owned(),
+                    "activate-single-host-worker".to_owned(),
+                    "--payload".to_owned(),
+                    payload_binary.to_string_lossy().into_owned(),
+                    "--version".to_owned(),
+                    payload_version.clone(),
+                    "--trigger".to_owned(),
+                    trigger.clone(),
+                ];
+                if let Some(commit) = source_commit.as_deref() {
+                    args.push("--source-commit".to_owned());
+                    args.push(commit.to_owned());
+                }
+                args
+            }
         }
-        args
     }
 
     fn payload_binary(&self) -> Option<&Path> {
         match self {
             Self::Install { payload_binary, .. } => payload_binary.as_deref(),
-            Self::Rollback => None,
+            Self::Rollback | Self::SingleHostDevActivate { .. } => None,
+        }
+    }
+
+    fn explicit_trigger(&self) -> Option<&str> {
+        match self {
+            Self::SingleHostDevActivate { trigger, .. } => Some(trigger.as_str()),
+            Self::Install { .. } | Self::Rollback => None,
         }
     }
 }
@@ -1402,7 +1503,12 @@ fn delegate_service_mutation_via_gui_domain(
             payload.to_string_lossy().into_owned(),
         );
     }
-    if let Ok(trigger) = std::env::var("HERDR_MCP_GENERATION_TRIGGER")
+    if let Some(trigger) = job.explicit_trigger() {
+        env.insert(
+            "HERDR_MCP_GENERATION_TRIGGER".to_owned(),
+            trigger.to_owned(),
+        );
+    } else if let Ok(trigger) = std::env::var("HERDR_MCP_GENERATION_TRIGGER")
         && !trigger.trim().is_empty()
     {
         env.insert("HERDR_MCP_GENERATION_TRIGGER".to_owned(), trigger);
@@ -2224,4 +2330,162 @@ fn lifecycle_public_resolved_payload_seam_stops_before_delegation() {
     .unwrap_err();
     assert_eq!(err, "stop before GUI or lock");
     assert_eq!(n, 1);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn public_service_install_and_gui_worker_payload_env_still_refuse_single_host_v1_and_app_v1() {
+    let _guard = crate::test_env::lock();
+    let root = std::env::temp_dir().join(format!(
+        "herdr-sl-single-host-refuse-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let config = root.join("config");
+    let launch_agents = home.join("Library").join("LaunchAgents");
+    let apps = home.join("Applications");
+    let app_bundle = apps.join("Herdr MCP.app");
+    let app_exec = app_bundle.join("Contents/MacOS/herdr-mcp");
+    std::fs::create_dir_all(&launch_agents).unwrap();
+    std::fs::create_dir_all(app_exec.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        app_bundle.join("Contents/Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>dev.herdr.mcp</string></dict></plist>",
+    )
+    .unwrap();
+    std::fs::write(&app_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+    let payload = root.join("payload");
+    std::fs::write(&payload, b"payload").unwrap();
+
+    let prev_home = std::env::var_os("HOME");
+    let prev_config = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+    let prev_worker = std::env::var_os(GUI_DOMAIN_WORKER_ENV);
+    let prev_payload = std::env::var_os(GUI_WORKER_PAYLOAD_ENV);
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("HERDR_MCP_CONFIG_DIR", &config);
+        std::env::set_var(GUI_DOMAIN_WORKER_ENV, "1");
+        std::env::set_var(GUI_WORKER_PAYLOAD_ENV, &payload);
+    }
+
+    let plist_path = launch_agents.join("dev.herdr-mcp.server.plist");
+    let current_bin = config.join("runtime/current/herdr-mcp");
+    for (layout, prog) in [
+        ("single_host_v1", current_bin.to_string_lossy().into_owned()),
+        (
+            "single_host_app_v1",
+            app_exec.to_string_lossy().into_owned(),
+        ),
+    ] {
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>dev.herdr-mcp.server</string>
+<key>ProgramArguments</key><array><string>{prog}</string><string>host</string><string>run</string><string>--port</string><string>8772</string></array>
+<key>EnvironmentVariables</key><dict>
+<key>HERDR_MCP_SERVICE_IMPL</key><string>rust</string>
+<key>HERDR_MCP_SERVICE_LAYOUT</key><string>{layout}</string>
+<key>HERDR_MCP_RUNTIME_GENERATION</key><string>rust-1111111111111111</string>
+<key>HERDR_MCP_TOKEN</key><string>tok</string>
+</dict>
+</dict></plist>"#
+        );
+        std::fs::write(&plist_path, plist).unwrap();
+
+        let direct_err = run_install_command_inner(
+            false,
+            Locale::En,
+            HerdrReadinessPolicy::Required,
+            PostCommitSidecarPolicy::Required,
+        )
+        .unwrap_err();
+        assert!(
+            direct_err.contains("single-host layout") || direct_err.contains("single-host"),
+            "layout {layout} direct/worker install must fail closed: {direct_err}"
+        );
+
+        let payload_err = run_install_from_payload(false, &payload).unwrap_err();
+        assert!(
+            payload_err.contains("single-host layout") || payload_err.contains("single-host"),
+            "layout {layout} payload_before_mutation must fail closed: {payload_err}"
+        );
+    }
+
+    unsafe {
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_config {
+            std::env::set_var("HERDR_MCP_CONFIG_DIR", v);
+        } else {
+            std::env::remove_var("HERDR_MCP_CONFIG_DIR");
+        }
+        if let Some(v) = prev_worker {
+            std::env::set_var(GUI_DOMAIN_WORKER_ENV, v);
+        } else {
+            std::env::remove_var(GUI_DOMAIN_WORKER_ENV);
+        }
+        if let Some(v) = prev_payload {
+            std::env::set_var(GUI_WORKER_PAYLOAD_ENV, v);
+        } else {
+            std::env::remove_var(GUI_WORKER_PAYLOAD_ENV);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn gui_worker_single_host_dev_activate_uses_dedicated_worker_and_forwards_explicit_trigger_version_commit()
+ {
+    let job = GuiWorkerJob::SingleHostDevActivate {
+        payload_binary: PathBuf::from("/tmp/built/herdr-mcp"),
+        payload_version: "1.5.1-dev".to_owned(),
+        source_commit: Some("0123456789abcdef".to_owned()),
+        trigger: "dev_sync".to_owned(),
+    };
+    let args = job.worker_arguments(Path::new("/tmp/runtime/current/herdr-mcp"));
+    assert_eq!(
+        args,
+        vec![
+            "/tmp/runtime/current/herdr-mcp",
+            "dev",
+            "activate-single-host-worker",
+            "--payload",
+            "/tmp/built/herdr-mcp",
+            "--version",
+            "1.5.1-dev",
+            "--trigger",
+            "dev_sync",
+            "--source-commit",
+            "0123456789abcdef",
+        ]
+    );
+    assert!(job.payload_binary().is_none());
+    assert_eq!(job.explicit_trigger(), Some("dev_sync"));
+
+    let _guard = crate::test_env::lock();
+    let prev_worker = std::env::var_os(GUI_DOMAIN_WORKER_ENV);
+    unsafe { std::env::remove_var(GUI_DOMAIN_WORKER_ENV) };
+    let direct_err = run_single_host_dev_activate_worker(
+        Path::new("/tmp/built/herdr-mcp"),
+        "1.5.1-dev",
+        Some("0123456789abcdef"),
+        "dev_sync",
+    )
+    .unwrap_err();
+    assert!(
+        direct_err.contains("GUI") || direct_err.contains("worker"),
+        "worker entrypoint must refuse direct CLI invocation outside GUI worker: {direct_err}"
+    );
+    unsafe {
+        if let Some(v) = prev_worker {
+            std::env::set_var(GUI_DOMAIN_WORKER_ENV, v);
+        }
+    }
 }

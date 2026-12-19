@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 const APP_BUNDLE_META_FILE: &str = "app-bundle-meta.json";
 const APP_LAYOUT_MARKER_FILE: &str = "app-layout.json";
+const PRE_APP_BARE_RESTORE_FILE: &str = "pre-app-bare-restore.json";
 const APP_TRANSACTIONS_DIR: &str = "app-transactions";
 const ACTIVE_APP_TX_FILE: &str = "active.json";
 const APP_METADATA_SCHEMA_VERSION: u32 = 1;
@@ -117,6 +118,30 @@ pub(super) struct AppTransactionRecoveryContext {
     pub rollback_restore_health_watchdog_loaded: bool,
     #[serde(default)]
     pub ledger_restore_proven: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_previous_generation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PreAppBareRestoreRecord {
+    pub schema_version: u32,
+    pub recorded_at_ms: u64,
+    pub source_transaction_id: String,
+    pub source_rollback_id: String,
+    pub bare_generation_id: String,
+    pub bare_binary_sha256: String,
+    pub bare_plist_backup: String,
+    pub bare_plist_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_health_watchdog_backup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_health_watchdog_sha256: Option<String>,
+    #[serde(default)]
+    pub bare_health_watchdog_was_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_previous_generation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -840,12 +865,121 @@ fn an_existing_mutator_holds_lock(config: &Path) -> bool {
     rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
+fn is_cross_layout_bare_restore(journal: &AppTransactionJournal) -> bool {
+    journal.kind == AppTransactionKind::Rollback
+        && journal.from_layout == ServiceLayout::SingleHostAppV1.as_str()
+        && journal.to_layout == ServiceLayout::SingleHostV1.as_str()
+}
+
+pub(super) fn pre_app_bare_restore_path(paths: &ServicePaths) -> PathBuf {
+    paths.runtime_root.join(PRE_APP_BARE_RESTORE_FILE)
+}
+
+fn read_pre_app_bare_restore_record(
+    paths: &ServicePaths,
+) -> Result<Option<PreAppBareRestoreRecord>, String> {
+    let path = pre_app_bare_restore_path(paths);
+    let Some(bytes) = read_optional_bounded(&path, MAX_APP_JSON_BYTES)? else {
+        return Ok(None);
+    };
+    let record: PreAppBareRestoreRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("cannot parse {PRE_APP_BARE_RESTORE_FILE}: {error}"))?;
+    if record.schema_version != APP_METADATA_SCHEMA_VERSION
+        || !valid_app_tx_id(&record.source_transaction_id)
+        || record.source_rollback_id.trim().is_empty()
+        || !crate::single_host::is_valid_managed_generation(&record.bare_generation_id)
+        || record.bare_binary_sha256.trim().is_empty()
+        || record.bare_plist_backup.trim().is_empty()
+        || record.bare_plist_sha256.trim().is_empty()
+        || record
+            .bare_previous_generation_id
+            .as_deref()
+            .is_some_and(|gen_id| !crate::single_host::is_valid_managed_generation(gen_id))
+    {
+        return Err(format!(
+            "{PRE_APP_BARE_RESTORE_FILE} failed schema or generation identity validation"
+        ));
+    }
+    Ok(Some(record))
+}
+
+pub(super) fn inspect_pre_app_bare_restore_status(paths: &ServicePaths) -> (bool, Option<String>) {
+    match read_pre_app_bare_restore_record(paths) {
+        Ok(Some(record)) => (true, Some(record.bare_generation_id)),
+        Ok(None) | Err(_) => (false, None),
+    }
+}
+
+fn materialize_pre_app_bare_restore_anchor(
+    paths: &ServicePaths,
+    journal: &AppTransactionJournal,
+) -> Result<(), String> {
+    if journal.kind != AppTransactionKind::Update
+        || journal.from_layout != ServiceLayout::SingleHostV1.as_str()
+    {
+        return Ok(());
+    }
+    let Some(recovery) = journal.recovery.as_ref() else {
+        return Err("bare-to-app commit missing recovery context for bare anchor".to_owned());
+    };
+    let bare_generation_id = journal
+        .app_bundle
+        .old_generation_id
+        .as_deref()
+        .filter(|id| crate::single_host::is_valid_managed_generation(id))
+        .ok_or_else(|| "bare-to-app commit missing old bare generation id".to_owned())?;
+    let source_rollback_id = recovery
+        .rollback_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "bare-to-app commit missing rollback_id for bare anchor".to_owned())?;
+    let bare_binary_sha256 = recovery
+        .bare_binary_sha256
+        .as_deref()
+        .filter(|sha| !sha.trim().is_empty())
+        .ok_or_else(|| {
+            "bare-to-app commit missing bare_binary_sha256 for bare anchor".to_owned()
+        })?;
+    let bare_plist_backup = recovery
+        .server_backup_file
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| paths.backups_dir.join(name).to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            "bare-to-app commit missing server_backup_file for bare anchor".to_owned()
+        })?;
+    let bare_health_watchdog_backup = recovery
+        .health_watchdog_backup_file
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| paths.backups_dir.join(name).to_string_lossy().into_owned());
+    let record = PreAppBareRestoreRecord {
+        schema_version: APP_METADATA_SCHEMA_VERSION,
+        recorded_at_ms: now_ms_u64(),
+        source_transaction_id: journal.transaction_id.clone(),
+        source_rollback_id: source_rollback_id.to_owned(),
+        bare_generation_id: bare_generation_id.to_owned(),
+        bare_binary_sha256: bare_binary_sha256.to_owned(),
+        bare_plist_backup,
+        bare_plist_sha256: recovery.plist_snapshot_sha256.clone(),
+        bare_health_watchdog_backup,
+        bare_health_watchdog_sha256: recovery.health_watchdog_snapshot_sha256.clone(),
+        bare_health_watchdog_was_loaded: recovery.health_watchdog_was_loaded,
+        bare_previous_generation_id: recovery.bare_previous_generation_id.clone(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&record)
+        .map_err(|error| format!("cannot encode {PRE_APP_BARE_RESTORE_FILE}: {error}"))?;
+    bytes.push(b'\n');
+    atomic_write_fsynced(&pre_app_bare_restore_path(paths), &bytes, 0o600)
+}
+
 fn check_tx_commit_ownership_in(
     conn: &rusqlite::Connection,
     journal: &AppTransactionJournal,
 ) -> Result<Result<(), String>, String> {
     let expected_kind = match journal.kind {
         AppTransactionKind::Update => "update",
+        AppTransactionKind::Rollback if is_cross_layout_bare_restore(journal) => "restore_bare",
         AppTransactionKind::Rollback => "rollback",
     };
     let Some(expected_rb) = journal
@@ -1679,6 +1813,21 @@ fn reap_terminal_artifacts(
     // fsync failed. Only a successful parent sync proves durable cleanup.
     ops.sync_cleanup_parent(journal, &paths.applications_dir)
         .map_err(&pending)?;
+    if journal.state == AppTransactionState::Committed && is_cross_layout_bare_restore(journal) {
+        let anchor_path = pre_app_bare_restore_path(paths);
+        match fs::symlink_metadata(&anchor_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                remove_regular_file(&anchor_path).map_err(&pending)?;
+                sync_dir(&paths.runtime_root).map_err(&pending)?;
+            }
+            _ => {
+                return Err(pending(format!(
+                    "unsafe or unreadable {PRE_APP_BARE_RESTORE_FILE} during cleanup"
+                )));
+            }
+        }
+    }
     if journal.state == AppTransactionState::RolledBack
         && journal.kind == AppTransactionKind::Update
         && fs::symlink_metadata(&snap).is_ok()
@@ -1990,6 +2139,8 @@ fn persist_tx_snapshot(
             rollback_restore_health_watchdog_sha256,
             rollback_restore_health_watchdog_loaded,
             ledger_restore_proven,
+            bare_binary_sha256: None,
+            bare_previous_generation_id: None,
         })
     })();
     if build_res.is_err() && !any_file_fsynced {
@@ -2341,6 +2492,12 @@ pub(super) fn protected_app_transaction_generations(
         }
         protected.insert(active.app_bundle.new_generation_id);
     }
+    if let Some(anchor) = read_pre_app_bare_restore_record(paths)? {
+        protected.insert(anchor.bare_generation_id);
+        if let Some(prev) = anchor.bare_previous_generation_id {
+            protected.insert(prev);
+        }
+    }
     Ok(protected)
 }
 
@@ -2660,6 +2817,8 @@ struct UpdatePreflightState {
     old_pid: u64,
     old_bundle_sha256: Option<String>,
     retire_health_watchdog: Option<HealthWatchdogBackup>,
+    bare_binary_sha256: Option<String>,
+    bare_previous_generation_id: Option<String>,
 }
 
 struct PreparedAppUpdate {
@@ -2835,19 +2994,36 @@ fn restore_bundle_state_for_pre_commit(
                 }
             }
             AppBundleRenameStage::PlistAndCurrentUpdated | AppBundleRenameStage::Bootstrapped => {
-                if !stable_exists {
-                    return Err(format!(
-                        "stable app bundle {} missing at stage {:?}",
-                        paths.stable_app_bundle.display(),
-                        journal.app_bundle.rename_stage
-                    ));
-                }
-                if journal.app_bundle.old_bundle_sha256.is_some() && !backup_exists {
-                    return Err(format!(
-                        "sibling backup {} missing at stage {:?}",
-                        expected_backup.display(),
-                        journal.app_bundle.rename_stage
-                    ));
+                if is_cross_layout_bare_restore(journal) {
+                    if stable_exists {
+                        return Err(format!(
+                            "unexpected stable app bundle {} present during bare restore at stage {:?}",
+                            paths.stable_app_bundle.display(),
+                            journal.app_bundle.rename_stage
+                        ));
+                    }
+                    if !backup_exists {
+                        return Err(format!(
+                            "sibling backup {} missing during bare restore at stage {:?}",
+                            expected_backup.display(),
+                            journal.app_bundle.rename_stage
+                        ));
+                    }
+                } else {
+                    if !stable_exists {
+                        return Err(format!(
+                            "stable app bundle {} missing at stage {:?}",
+                            paths.stable_app_bundle.display(),
+                            journal.app_bundle.rename_stage
+                        ));
+                    }
+                    if journal.app_bundle.old_bundle_sha256.is_some() && !backup_exists {
+                        return Err(format!(
+                            "sibling backup {} missing at stage {:?}",
+                            expected_backup.display(),
+                            journal.app_bundle.rename_stage
+                        ));
+                    }
                 }
             }
             AppBundleRenameStage::OldMovedToBackup
@@ -3174,6 +3350,9 @@ fn recover_post_commit_forward(
             "refusing post-commit forward recovery on uncommitted app transaction".to_owned(),
         );
     }
+    if is_cross_layout_bare_restore(journal) {
+        return recover_post_commit_bare_restore_forward(paths, journal, ops, self_host_pid);
+    }
     let finish_result = (|| -> Result<(), String> {
         ensure_applications_dir(paths)?;
         let recovery = journal
@@ -3332,6 +3511,11 @@ fn recover_post_commit_forward(
 
     match finish_result {
         Ok(()) => {
+            if journal.kind == AppTransactionKind::Update
+                && journal.from_layout == ServiceLayout::SingleHostV1.as_str()
+            {
+                materialize_pre_app_bare_restore_anchor(paths, journal)?;
+            }
             journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
             journal.state = AppTransactionState::Committed;
             journal.next_step = None;
@@ -3353,6 +3537,171 @@ fn recover_post_commit_forward(
             journal.next_step = Some(RECOVERY_FAILED_NEXT_STEP.to_owned());
             journal.updated_at_ms = now_ms_u64();
             journal.detail = Some(format!("post-commit forward recovery failed: {error}"));
+            let persist_note = match write_app_transaction_journal(paths, journal) {
+                Ok(()) => String::new(),
+                Err(write_err) => {
+                    format!("; failed to persist RecoveryFailed journal: {write_err}")
+                }
+            };
+            Err(format_recovery_blocked_error(
+                "recovery_failed",
+                Some(&journal.transaction_id),
+                Some(journal.app_bundle.rename_stage),
+                &format!("{error}{persist_note}"),
+                RECOVERY_FAILED_NEXT_STEP,
+            ))
+        }
+    }
+}
+
+fn recover_post_commit_bare_restore_forward(
+    paths: &ServicePaths,
+    journal: &mut AppTransactionJournal,
+    ops: &dyn AppTransactionOps,
+    self_host_pid: Option<u64>,
+) -> Result<AppTxRecoveryOutcome, String> {
+    let finish_result = (|| -> Result<(), String> {
+        ensure_applications_dir(paths)?;
+        let recovery = journal
+            .recovery
+            .as_ref()
+            .ok_or_else(|| "committed bare restore journal missing recovery context".to_owned())?
+            .clone();
+        let snapshot_dir =
+            resolve_tx_snapshot_dir(paths, &journal.transaction_id, &recovery.snapshot_dir)?;
+        let bare_generation_id = journal.app_bundle.new_generation_id.clone();
+
+        verify_stable_app_absence_or_reject(&paths.stable_app_bundle)?;
+        let (_, installed_sha) = inspect_installed_generation_binary(paths, &bare_generation_id)?
+            .ok_or_else(|| {
+            format!("committed bare generation binary for {bare_generation_id} is missing")
+        })?;
+        if !installed_sha.eq_ignore_ascii_case(&recovery.new_executable_sha256) {
+            return Err("committed bare generation binary sha256 mismatch".to_owned());
+        }
+
+        crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+            require_tx_commit_ownership_in(tx, journal)
+        })?;
+
+        let plist_valid = read_optional_bounded(&paths.plist, 256 * 1024)?
+            .and_then(|bytes| {
+                describe_service(Some(&bytes), paths)
+                    .ok()
+                    .map(|d| (bytes, d))
+            })
+            .filter(|(_, d)| {
+                d.kind == ServiceKind::Rust
+                    && d.layout == Some(ServiceLayout::SingleHostV1)
+                    && d.env
+                        .get("HERDR_MCP_RUNTIME_GENERATION")
+                        .map(String::as_str)
+                        == Some(bare_generation_id.as_str())
+            });
+        let (_, new_descriptor) = match plist_valid {
+            Some(valid) => valid,
+            None => {
+                let new_plist_sha =
+                    recovery
+                        .new_plist_snapshot_sha256
+                        .as_deref()
+                        .ok_or_else(|| {
+                            "committed bare restore missing new_plist_snapshot_sha256".to_owned()
+                        })?;
+                let new_plist_bytes =
+                    read_optional_bounded(&snapshot_dir.join("new-plist.bak"), 256 * 1024)?
+                        .ok_or_else(|| "snapshot new-plist.bak is missing".to_owned())?;
+                if sha256_bytes(&new_plist_bytes) != new_plist_sha {
+                    return Err("snapshot new-plist.bak sha256 mismatch".to_owned());
+                }
+                let descriptor = describe_service(Some(&new_plist_bytes), paths)?;
+                if descriptor.kind != ServiceKind::Rust
+                    || descriptor.layout != Some(ServiceLayout::SingleHostV1)
+                    || descriptor
+                        .env
+                        .get("HERDR_MCP_RUNTIME_GENERATION")
+                        .map(String::as_str)
+                        != Some(bare_generation_id.as_str())
+                {
+                    return Err(
+                        "snapshot new-plist.bak failed single_host_v1 validation".to_owned()
+                    );
+                }
+                atomic_write_fsynced(&paths.plist, &new_plist_bytes, 0o600)?;
+                (new_plist_bytes, descriptor)
+            }
+        };
+
+        let expected_target = PathBuf::from("generations").join(&bare_generation_id);
+        if current_target(paths)?.as_ref() != Some(&expected_target) {
+            switch_current_generation_id(paths, &bare_generation_id)?;
+        }
+        restore_app_layout_marker_bytes(paths, None)?;
+
+        let restore_hw_sha = recovery.rollback_restore_health_watchdog_sha256.as_deref();
+        if restore_hw_sha.is_some() {
+            ops.verify_non_health_watchdog_sidecars_absent(paths)?;
+        } else {
+            ops.verify_single_owner_sidecars_absent(paths)?;
+        }
+        if let Some(self_pid) = self_host_pid {
+            journal.app_bundle.new_owner_pid = Some(self_pid);
+        } else if recovery.new_was_loaded {
+            match ops.label_loaded_state(&paths.service_label) {
+                Some(false) => {
+                    ops.bootstrap(&paths.plist, &paths.service_label)?;
+                }
+                Some(true) => {}
+                None => {
+                    return Err(format!(
+                        "cannot determine launchd state for {} during bare restore forward recovery",
+                        paths.service_label
+                    ));
+                }
+            }
+            let pid = ops.verify_running_host(
+                &new_descriptor,
+                paths.port,
+                &paths.service_label,
+                &bare_generation_id,
+            )?;
+            journal.app_bundle.new_owner_pid = Some(pid);
+        }
+        if let Some(expected_hw_sha) = restore_hw_sha {
+            restore_health_watchdog_from_snapshot(
+                paths,
+                &snapshot_dir.join("rollback-health-watchdog.plist.bak"),
+                expected_hw_sha,
+                recovery.rollback_restore_health_watchdog_loaded,
+                ops,
+                "bare restore forward recovery",
+            )?;
+        }
+        Ok(())
+    })();
+
+    match finish_result {
+        Ok(()) => {
+            journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
+            journal.state = AppTransactionState::Committed;
+            journal.next_step = None;
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail =
+                Some("post-commit cross-layout bare restore completed forward".to_owned());
+            persist_terminal_journal(paths, journal, ops)?;
+            reap_terminal_artifacts(paths, journal, ops)?;
+            Ok(AppTxRecoveryOutcome::CompletedForward {
+                transaction_id: journal.transaction_id.clone(),
+                active_generation: journal.app_bundle.new_generation_id.clone(),
+            })
+        }
+        Err(error) => {
+            journal.state = AppTransactionState::RecoveryFailed;
+            journal.next_step = Some(RECOVERY_FAILED_NEXT_STEP.to_owned());
+            journal.updated_at_ms = now_ms_u64();
+            journal.detail = Some(format!(
+                "post-commit bare restore forward recovery failed: {error}"
+            ));
             let persist_note = match write_app_transaction_journal(paths, journal) {
                 Ok(()) => String::new(),
                 Err(write_err) => {
@@ -3675,6 +4024,24 @@ pub(super) fn commit_staged_app_bundle_update(
     staged: StagedHostAppUpdate,
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
+    commit_staged_app_bundle_update_with_metadata(
+        paths,
+        lease,
+        staged,
+        None,
+        &crate::qualification::generation_trigger("service_install"),
+        ops,
+    )
+}
+
+pub(super) fn commit_staged_app_bundle_update_with_metadata(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    staged: StagedHostAppUpdate,
+    expected_source_commit: Option<&str>,
+    trigger: &str,
+    ops: &dyn AppTransactionOps,
+) -> Result<Value, String> {
     if let Err(error) = verify_lease_matches(lease, paths)
         .and_then(|()| recover_unfinished_app_transaction_if_needed(paths, lease, ops).map(|_| ()))
     {
@@ -3758,6 +4125,38 @@ pub(super) fn commit_staged_app_bundle_update(
         } else {
             first_grant::require(paths, &previous_generation, &staged, ops)?;
         }
+        let (bare_binary_sha256, bare_previous_generation_id) = if existing.layout
+            == Some(ServiceLayout::SingleHostV1)
+        {
+            let prev_bare_gen = crate::state_store::read_existing_service_preflight(
+                &paths.config_dir,
+                crate::state_store::read_latest_ready_service_rollback_in,
+            )?
+            .and_then(|rb| {
+                if rb.source_kind != "rust" || rb.activated_generation_id != previous_generation {
+                    return None;
+                }
+                let backup_path = rb.server_plist_backup.as_deref()?;
+                let backup_bytes = read_owned_backup(paths, backup_path).ok()?;
+                let backup_desc = describe_service(Some(&backup_bytes), paths).ok()?;
+                if backup_desc.kind != ServiceKind::Rust
+                    || backup_desc.layout != Some(ServiceLayout::SingleHostV1)
+                {
+                    return None;
+                }
+                let prev_target = rb.previous_current_target.as_deref()?;
+                let prev_gen = generation_id_from_target(Path::new(prev_target))?;
+                if !crate::single_host::is_valid_managed_generation(prev_gen)
+                    || prev_gen == previous_generation
+                {
+                    return None;
+                }
+                Some(prev_gen.to_owned())
+            });
+            (Some(active_gen.sha256.clone()), prev_bare_gen)
+        } else {
+            (None, None)
+        };
         Ok(UpdatePreflightState {
             existing_bytes,
             existing,
@@ -3766,6 +4165,8 @@ pub(super) fn commit_staged_app_bundle_update(
             old_pid,
             old_bundle_sha256,
             retire_health_watchdog,
+            bare_binary_sha256,
+            bare_previous_generation_id,
         })
     })();
 
@@ -3777,6 +4178,8 @@ pub(super) fn commit_staged_app_bundle_update(
         old_pid,
         old_bundle_sha256,
         retire_health_watchdog,
+        bare_binary_sha256,
+        bare_previous_generation_id,
     } = match preflight {
         Ok(ok) => ok,
         Err(error) => {
@@ -3853,7 +4256,7 @@ pub(super) fn commit_staged_app_bundle_update(
                 health_watchdog_backup_file.as_deref(),
             )
         });
-        let recovery = persist_tx_snapshot(
+        let mut recovery = persist_tx_snapshot(
             paths,
             &staged.tx_id,
             &existing_bytes,
@@ -3873,6 +4276,8 @@ pub(super) fn commit_staged_app_bundle_update(
             },
             ops,
         )?;
+        recovery.bare_binary_sha256 = bare_binary_sha256;
+        recovery.bare_previous_generation_id = bare_previous_generation_id;
 
         Ok(PreparedAppUpdate {
             verified: re_verified,
@@ -3963,11 +4368,13 @@ pub(super) fn commit_staged_app_bundle_update(
                 })
         })
     });
-    let new_source_commit = if staged.is_self_payload {
-        crate::runtime_meta::compiled_source_commit().map(str::to_owned)
-    } else {
-        None
-    };
+    let new_source_commit = expected_source_commit.map(str::to_owned).or_else(|| {
+        if staged.is_self_payload {
+            crate::runtime_meta::compiled_source_commit().map(str::to_owned)
+        } else {
+            None
+        }
+    });
 
     enum ActivationError {
         HealthWatchdogRetireFailed(String),
@@ -4092,13 +4499,16 @@ pub(super) fn commit_staged_app_bundle_update(
             let mut store = StateStore::open_in_dir(&paths.config_dir, "state")
                 .map_err(ActivationError::PreCommit)?;
             let archived_exec = paths.generation_app_executable(&staged.generation_id);
+            let effective_new_source_commit = new_source_commit
+                .clone()
+                .or_else(|| running_source_commit(paths.port));
             let transition = GenerationTransitionRecord {
                 timestamp_ms: now_ms_i64(),
                 previous_generation: Some(previous_generation.clone()),
                 new_generation: Some(staged.generation_id.clone()),
                 previous_source_commit: previous_source_commit.clone(),
-                new_source_commit: new_source_commit.clone(),
-                trigger: crate::qualification::generation_trigger("service_install"),
+                new_source_commit: effective_new_source_commit,
+                trigger: trigger.to_owned(),
             };
             let rollback_record = ServiceRollbackRecord {
                 rollback_id: rollback_id.clone(),
@@ -4184,6 +4594,12 @@ pub(super) fn commit_staged_app_bundle_update(
         Err(ActivationError::PostDbCommitJournalFailed(error)) => return Err(error),
     };
 
+    let mut bare_restore_ready = false;
+    if existing.layout == Some(ServiceLayout::SingleHostV1) {
+        materialize_pre_app_bare_restore_anchor(paths, &journal)?;
+        bare_restore_ready = true;
+    }
+
     journal.state = AppTransactionState::Committed;
     journal.updated_at_ms = now_ms_u64();
     journal.detail = Some("app bundle update verified and committed".to_owned());
@@ -4220,9 +4636,13 @@ pub(super) fn commit_staged_app_bundle_update(
         "host_pid": new_pid,
         "rollback_id": rollback_id,
         "rollback_ready": rollback_ready,
+        "bare_restore_ready": bare_restore_ready,
         "retired_health_watchdog": retire_health_watchdog.is_some(),
         "backup_bundle_gc_ok": cleanup_error.is_none(),
     });
+    if bare_restore_ready {
+        result["pre_app_bare_generation"] = json!(previous_generation);
+    }
     if let Some(error) = cleanup_error {
         result["cleanup_pending"] = json!(true);
         result["cleanup_error"] = json!(error);
@@ -4250,6 +4670,29 @@ pub(super) fn run_app_bundle_update_with_expected_sha256(
     version: &str,
     ops: &dyn AppTransactionOps,
 ) -> Result<Value, String> {
+    run_app_bundle_update_with_metadata(
+        paths,
+        lease,
+        payload,
+        expected_payload_sha256,
+        version,
+        None,
+        &crate::qualification::generation_trigger("service_install"),
+        ops,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_app_bundle_update_with_metadata(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    payload: &Path,
+    expected_payload_sha256: Option<&str>,
+    version: &str,
+    expected_source_commit: Option<&str>,
+    trigger: &str,
+    ops: &dyn AppTransactionOps,
+) -> Result<Value, String> {
     verify_lease_matches(lease, paths)?;
     recover_unfinished_app_transaction_if_needed(paths, lease, ops)?;
     let staged = stage_app_bundle_update_with_expected_sha256(
@@ -4259,7 +4702,14 @@ pub(super) fn run_app_bundle_update_with_expected_sha256(
         version,
         ops,
     )?;
-    commit_staged_app_bundle_update(paths, lease, staged, ops)
+    commit_staged_app_bundle_update_with_metadata(
+        paths,
+        lease,
+        staged,
+        expected_source_commit,
+        trigger,
+        ops,
+    )
 }
 
 /// Roll back a committed `SingleHostAppV1` generation to the previously
@@ -4740,6 +5190,635 @@ pub(super) fn rollback_app_bundle(
         "host_pid": new_pid,
         "evidence_recorded": evidence_recorded,
         "generation_transition_recorded": true,
+    });
+    if let Some(error) = cleanup_error {
+        result["cleanup_pending"] = json!(true);
+        result["cleanup_error"] = json!(error);
+    }
+    Ok(result)
+}
+
+struct ResolvedBareRestoreTarget {
+    source_rollback_id: String,
+    bare_generation_id: String,
+    bare_binary_sha256: String,
+    bare_plist_bytes: Vec<u8>,
+    bare_was_loaded: bool,
+    restore_health_watchdog: Option<(Vec<u8>, bool)>,
+}
+
+fn verify_bare_generation_binary_against_ledger(
+    paths: &ServicePaths,
+    generation_id: &str,
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((binary_path, actual_sha)) =
+        inspect_installed_generation_binary(paths, generation_id)?
+    else {
+        return Err(format!(
+            "bare restore target binary for generation {generation_id} is missing"
+        ));
+    };
+    let meta = fs::symlink_metadata(&binary_path).map_err(|error| {
+        format!(
+            "cannot inspect bare restore binary {}: {error}",
+            binary_path.display()
+        )
+    })?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!(
+            "bare restore target binary {} is not an executable regular file",
+            binary_path.display()
+        ));
+    }
+    if let Some(expected) = expected_sha256
+        && !actual_sha.eq_ignore_ascii_case(expected)
+    {
+        return Err(format!(
+            "bare restore target generation {generation_id} binary sha256 mismatch against anchor"
+        ));
+    }
+    let ledger_sha: Option<String> =
+        crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+            use rusqlite::OptionalExtension;
+            tx.query_row(
+                "SELECT sha256 FROM runtime_generations WHERE generation_id = ?1",
+                [generation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| {
+                format!("cannot read runtime_generations ledger for {generation_id}: {error}")
+            })
+        })?;
+    let ledger_sha = ledger_sha.ok_or_else(|| {
+        format!("bare restore target generation {generation_id} is missing from state.db")
+    })?;
+    if !actual_sha.eq_ignore_ascii_case(&ledger_sha) {
+        return Err(format!(
+            "bare restore target generation {generation_id} binary sha256 mismatch against state.db"
+        ));
+    }
+    Ok(actual_sha)
+}
+
+fn resolve_pre_app_bare_restore_target(
+    paths: &ServicePaths,
+    current_app_generation: &str,
+) -> Result<ResolvedBareRestoreTarget, String> {
+    if let Some(anchor) = read_pre_app_bare_restore_record(paths)? {
+        if anchor.bare_generation_id == current_app_generation {
+            return Err(
+                "pre-app bare restore anchor points at the already-active generation".to_owned(),
+            );
+        }
+        let bare_plist_bytes = read_owned_backup(paths, &anchor.bare_plist_backup)?;
+        if sha256_bytes(&bare_plist_bytes) != anchor.bare_plist_sha256 {
+            return Err(format!(
+                "{PRE_APP_BARE_RESTORE_FILE} plist backup sha256 mismatch"
+            ));
+        }
+        let bare_descriptor = describe_service(Some(&bare_plist_bytes), paths)?;
+        if bare_descriptor.kind != ServiceKind::Rust
+            || bare_descriptor.layout != Some(ServiceLayout::SingleHostV1)
+        {
+            return Err(format!(
+                "{PRE_APP_BARE_RESTORE_FILE} plist backup is not single_host_v1"
+            ));
+        }
+        if bare_descriptor
+            .env
+            .get("HERDR_MCP_RUNTIME_GENERATION")
+            .map(String::as_str)
+            != Some(anchor.bare_generation_id.as_str())
+        {
+            return Err(format!(
+                "{PRE_APP_BARE_RESTORE_FILE} plist backup generation disagrees with bare_generation_id"
+            ));
+        }
+        let bare_binary_sha256 = verify_bare_generation_binary_against_ledger(
+            paths,
+            &anchor.bare_generation_id,
+            Some(&anchor.bare_binary_sha256),
+        )?;
+        let restore_health_watchdog = match anchor.bare_health_watchdog_backup.as_deref() {
+            Some(hw_path) => {
+                let hw_bytes = read_owned_backup(paths, hw_path)?;
+                if anchor.bare_health_watchdog_sha256.as_deref()
+                    != Some(sha256_bytes(&hw_bytes).as_str())
+                {
+                    return Err(format!(
+                        "{PRE_APP_BARE_RESTORE_FILE} health watchdog backup sha256 mismatch"
+                    ));
+                }
+                if !health_watchdog_is_owned(Some(&hw_bytes), &paths.health_watchdog_label)? {
+                    return Err(
+                        "bare restore health watchdog backup is not owned by herdr-mcp".to_owned(),
+                    );
+                }
+                Some((hw_bytes, anchor.bare_health_watchdog_was_loaded))
+            }
+            None if anchor.bare_health_watchdog_was_loaded => {
+                return Err(
+                    "bare restore anchor expected a loaded health watchdog without backup"
+                        .to_owned(),
+                );
+            }
+            None => None,
+        };
+        return Ok(ResolvedBareRestoreTarget {
+            source_rollback_id: anchor.source_rollback_id,
+            bare_generation_id: anchor.bare_generation_id,
+            bare_binary_sha256,
+            bare_plist_bytes,
+            bare_was_loaded: true,
+            restore_health_watchdog,
+        });
+    }
+
+    // Legacy fallback: only when pre-app-bare-restore.json does not exist yet
+    // (e.g., immediate bare -> App commit created before v1.7).
+    let rollback = crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+        crate::state_store::read_latest_ready_service_rollback_in(tx)
+    })?
+    .ok_or_else(|| {
+        "no pre-app-bare-restore.json anchor and no ready bare rollback found".to_owned()
+    })?;
+    if rollback.activated_generation_id != current_app_generation {
+        return Err(format!(
+            "ready rollback {} targets {}, not current generation {current_app_generation}",
+            rollback.rollback_id, rollback.activated_generation_id
+        ));
+    }
+    if rollback.source_kind != "rust" {
+        return Err("ready rollback source is not Rust".to_owned());
+    }
+    let backup_path = rollback
+        .server_plist_backup
+        .as_deref()
+        .ok_or_else(|| "ready rollback is missing server_plist_backup".to_owned())?;
+    let bare_plist_bytes = read_owned_backup(paths, backup_path)?;
+    let bare_descriptor = describe_service(Some(&bare_plist_bytes), paths)?;
+    if bare_descriptor.kind != ServiceKind::Rust
+        || bare_descriptor.layout != Some(ServiceLayout::SingleHostV1)
+    {
+        return Err(
+            "ready rollback backup is not bare single_host_v1; cannot restore bare host".to_owned(),
+        );
+    }
+    let bare_generation_id = rollback
+        .previous_current_target
+        .as_deref()
+        .map(Path::new)
+        .filter(|target| is_owned_generation_target(target))
+        .and_then(generation_id_from_target)
+        .filter(|id| crate::single_host::is_valid_managed_generation(id))
+        .ok_or_else(|| "ready rollback has no valid bare previous_current_target".to_owned())?
+        .to_owned();
+    if bare_generation_id == current_app_generation {
+        return Err("ready rollback target matches current generation".to_owned());
+    }
+    if bare_descriptor
+        .env
+        .get("HERDR_MCP_RUNTIME_GENERATION")
+        .map(String::as_str)
+        != Some(bare_generation_id.as_str())
+    {
+        return Err("ready rollback plist backup generation disagrees with target".to_owned());
+    }
+    let bare_binary_sha256 =
+        verify_bare_generation_binary_against_ledger(paths, &bare_generation_id, None)?;
+    let restore_health_watchdog = match rollback.watchdog_plist_backup.as_deref() {
+        Some(hw_path) => {
+            let hw_bytes = read_owned_backup(paths, hw_path)?;
+            if !health_watchdog_is_owned(Some(&hw_bytes), &paths.health_watchdog_label)? {
+                return Err(
+                    "ready rollback health watchdog backup is not owned by herdr-mcp".to_owned(),
+                );
+            }
+            Some((hw_bytes, rollback.watchdog_was_loaded))
+        }
+        None if rollback.watchdog_was_loaded => {
+            return Err(
+                "ready rollback expected a loaded health watchdog without backup".to_owned(),
+            );
+        }
+        None => None,
+    };
+    Ok(ResolvedBareRestoreTarget {
+        source_rollback_id: rollback.rollback_id,
+        bare_generation_id,
+        bare_binary_sha256,
+        bare_plist_bytes,
+        bare_was_loaded: rollback.server_was_loaded,
+        restore_health_watchdog,
+    })
+}
+
+fn resolve_reactivable_bare_rollback(
+    paths: &ServicePaths,
+    bare_generation_id: &str,
+) -> Result<Option<String>, String> {
+    let candidate = crate::state_store::read_existing_service_preflight(&paths.config_dir, |tx| {
+        crate::state_store::read_latest_superseded_service_rollback_for_generation_in(
+            tx,
+            bare_generation_id,
+        )
+    })?;
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    if candidate.source_kind != "rust" {
+        return Ok(None);
+    }
+    let Some(backup_path) = candidate.server_plist_backup.as_deref() else {
+        return Ok(None);
+    };
+    let Ok(backup_bytes) = read_owned_backup(paths, backup_path) else {
+        return Ok(None);
+    };
+    let Ok(backup_desc) = describe_service(Some(&backup_bytes), paths) else {
+        return Ok(None);
+    };
+    if backup_desc.kind != ServiceKind::Rust
+        || backup_desc.layout != Some(ServiceLayout::SingleHostV1)
+    {
+        return Ok(None);
+    }
+    let Some(prev_target) = candidate.previous_current_target.as_deref() else {
+        return Ok(None);
+    };
+    let prev_path = Path::new(prev_target);
+    if !is_owned_generation_target(prev_path) {
+        return Ok(None);
+    }
+    let Some(prev_gen) = generation_id_from_target(prev_path) else {
+        return Ok(None);
+    };
+    if !crate::single_host::is_valid_managed_generation(prev_gen) || prev_gen == bare_generation_id
+    {
+        return Ok(None);
+    }
+    if backup_desc
+        .env
+        .get("HERDR_MCP_RUNTIME_GENERATION")
+        .map(String::as_str)
+        != Some(prev_gen)
+    {
+        return Ok(None);
+    }
+    if verify_bare_generation_binary_against_ledger(paths, prev_gen, None).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(candidate.rollback_id))
+}
+
+pub(super) fn restore_pre_app_bare_host(
+    paths: &ServicePaths,
+    lease: &ServiceMutationLease,
+    ops: &dyn AppTransactionOps,
+) -> Result<Value, String> {
+    verify_lease_matches(lease, paths)?;
+    recover_unfinished_app_transaction_if_needed(paths, lease, ops)?;
+    ensure_applications_dir(paths)?;
+
+    let transition_trigger = crate::qualification::generation_trigger("host_restore_bare");
+    crate::qualification::ensure_generation_change_allowed_in(
+        &paths.config_dir,
+        &transition_trigger,
+    )?;
+
+    let setup = (|| -> Result<_, String> {
+        let current_source_commit = running_source_commit(paths.port);
+        let current_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
+            .ok_or_else(|| "Rust service plist is missing".to_owned())?;
+        let current = describe_service(Some(&current_bytes), paths)?;
+        if current.kind != ServiceKind::Rust
+            || current.layout != Some(ServiceLayout::SingleHostAppV1)
+        {
+            return Err(
+                "cross-layout bare restore requires an active single_host_app_v1 service"
+                    .to_owned(),
+            );
+        }
+        let (current_target_val, active_rec) = verify_active_managed_generation(paths, &current)?;
+        let current_generation = active_rec.generation_id;
+        let current_bundle_sha256 = bundle_manifest_sha256(&paths.stable_app_bundle)?;
+        let current_marker_bytes =
+            read_optional_bounded(&app_layout_marker_path(paths), MAX_APP_JSON_BYTES)?;
+
+        let current_was_loaded = ops.label_loaded_state(&paths.service_label) == Some(true);
+        let current_host_pid = if current_was_loaded {
+            let pid = ops
+                .service_pid(&paths.service_label)
+                .ok_or_else(|| "cannot verify running App host PID for bare restore".to_owned())?;
+            let verified_pid = ops.verify_running_host(
+                &current,
+                paths.port,
+                &paths.service_label,
+                &current_generation,
+            )?;
+            if verified_pid != pid {
+                return Err("running single-host PID changed during preflight".to_owned());
+            }
+            Some(pid)
+        } else {
+            None
+        };
+
+        let target = resolve_pre_app_bare_restore_target(paths, &current_generation)?;
+        if target.restore_health_watchdog.is_some() {
+            ops.verify_non_health_watchdog_sidecars_absent(paths)?;
+        } else {
+            ops.verify_single_owner_sidecars_absent(paths)?;
+        }
+        let reactivate_rollback_id =
+            resolve_reactivable_bare_rollback(paths, &target.bare_generation_id)?;
+
+        let tx_id = new_app_tx_id()?;
+        let backup_bundle_path = sibling_backup_path(paths, &tx_id);
+        if fs::symlink_metadata(&backup_bundle_path).is_ok() {
+            return Err(format!(
+                "sibling backup bundle path already exists: {}",
+                backup_bundle_path.display()
+            ));
+        }
+
+        let recovery = persist_tx_snapshot(
+            paths,
+            &tx_id,
+            &current_bytes,
+            &target.bare_plist_bytes,
+            current_marker_bytes.as_deref(),
+            &current_target_val,
+            current_was_loaded,
+            target.bare_was_loaded,
+            None,
+            false,
+            &target.bare_binary_sha256,
+            Some(&target.source_rollback_id),
+            None,
+            HealthWatchdogSnapshotInput {
+                update_retire: None,
+                rollback_restore: target
+                    .restore_health_watchdog
+                    .as_ref()
+                    .map(|(bytes, was_loaded)| (bytes.as_slice(), *was_loaded)),
+            },
+            ops,
+        )?;
+
+        Ok((
+            current_source_commit,
+            current_generation,
+            current_bundle_sha256,
+            current_was_loaded,
+            current_host_pid,
+            target,
+            reactivate_rollback_id,
+            tx_id,
+            backup_bundle_path,
+            recovery,
+        ))
+    })();
+
+    let (
+        current_source_commit,
+        current_generation,
+        current_bundle_sha256,
+        current_was_loaded,
+        current_host_pid,
+        target,
+        reactivate_rollback_id,
+        tx_id,
+        backup_bundle_path,
+        recovery,
+    ) = setup?;
+
+    let created_ms = now_ms_u64();
+    let mut journal = AppTransactionJournal {
+        schema_version: APP_METADATA_SCHEMA_VERSION,
+        transaction_id: tx_id.clone(),
+        kind: AppTransactionKind::Rollback,
+        state: AppTransactionState::InProgress,
+        cutover_committed: false,
+        from_layout: ServiceLayout::SingleHostAppV1.as_str().to_owned(),
+        to_layout: ServiceLayout::SingleHostV1.as_str().to_owned(),
+        app_bundle: AppBundleJournalState {
+            app_path: paths.stable_app_bundle.to_string_lossy().into_owned(),
+            staging_path: None,
+            backup_path: Some(backup_bundle_path.to_string_lossy().into_owned()),
+            old_bundle_sha256: Some(current_bundle_sha256),
+            new_bundle_sha256: target.bare_binary_sha256.clone(),
+            old_generation_id: Some(current_generation.clone()),
+            new_generation_id: target.bare_generation_id.clone(),
+            signing_certificate_fingerprint: String::new(),
+            signing_designated_requirement: String::new(),
+            rename_stage: AppBundleRenameStage::Staged,
+            previous_owner_pid: current_host_pid,
+            new_owner_pid: None,
+            owner_launch_id: Some(paths.service_label.clone()),
+        },
+        recovery: Some(recovery),
+        created_at_ms: created_ms,
+        updated_at_ms: created_ms,
+        detail: Some("verified pre-app bare target; beginning cross-layout restore".to_owned()),
+        next_step: None,
+    };
+    if let Err(error) = persist_initial_journal(paths, &journal, ops) {
+        return Err(format!(
+            "cannot persist initial cross-layout bare restore journal {tx_id}: {error}"
+        ));
+    }
+
+    enum BareRestoreApplyError {
+        PreCommit(String),
+        PostDbCommitJournalFailed(String),
+    }
+
+    let apply = (|| -> Result<(Option<u64>, bool), BareRestoreApplyError> {
+        if current_was_loaded {
+            journal.app_bundle.rename_stage = AppBundleRenameStage::OldHostStopped;
+            journal.updated_at_ms = now_ms_u64();
+            write_app_transaction_journal(paths, &journal)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            ops.stop_and_prove_exit(&paths.service_label, current_host_pid)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+        }
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::OldMovedToBackup;
+        journal.updated_at_ms = now_ms_u64();
+        write_app_transaction_journal(paths, &journal).map_err(BareRestoreApplyError::PreCommit)?;
+        ops.checkpoint(AppTxFailurePoint::RenameOldToBackup)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        ops.rename_path(&paths.stable_app_bundle, &backup_bundle_path)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        sync_dir(&paths.applications_dir).map_err(BareRestoreApplyError::PreCommit)?;
+
+        journal.app_bundle.rename_stage = AppBundleRenameStage::PlistAndCurrentUpdated;
+        journal.updated_at_ms = now_ms_u64();
+        write_app_transaction_journal(paths, &journal).map_err(BareRestoreApplyError::PreCommit)?;
+        ops.checkpoint(AppTxFailurePoint::Plist)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        atomic_write_fsynced(&paths.plist, &target.bare_plist_bytes, 0o600)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        switch_current_generation_id(paths, &target.bare_generation_id)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        restore_app_layout_marker_bytes(paths, None).map_err(BareRestoreApplyError::PreCommit)?;
+        let bare_desc = describe_service(Some(&target.bare_plist_bytes), paths)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        if bare_desc.kind != ServiceKind::Rust
+            || bare_desc.layout != Some(ServiceLayout::SingleHostV1)
+        {
+            return Err(BareRestoreApplyError::PreCommit(
+                "restored bare plist failed single_host_v1 validation".to_owned(),
+            ));
+        }
+
+        let new_pid = if target.bare_was_loaded {
+            journal.app_bundle.rename_stage = AppBundleRenameStage::Bootstrapped;
+            journal.updated_at_ms = now_ms_u64();
+            write_app_transaction_journal(paths, &journal)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            ops.checkpoint(AppTxFailurePoint::Start)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            ops.bootstrap(&paths.plist, &paths.service_label)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+
+            ops.checkpoint(AppTxFailurePoint::Health)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            verify_stable_app_absence_or_reject(&paths.stable_app_bundle)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            ops.verify_single_owner_sidecars_absent(paths)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            let pid = ops
+                .verify_precommit_candidate_host(
+                    &bare_desc,
+                    paths.port,
+                    &paths.service_label,
+                    &target.bare_generation_id,
+                    &tx_id,
+                )
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            if current_host_pid == Some(pid) {
+                return Err(BareRestoreApplyError::PreCommit(
+                    "restored bare host unexpectedly kept previous App PID".to_owned(),
+                ));
+            }
+            Some(pid)
+        } else {
+            ops.checkpoint(AppTxFailurePoint::Health)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            verify_stable_app_absence_or_reject(&paths.stable_app_bundle)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            None
+        };
+
+        if let Some((hw_bytes, hw_was_loaded)) = target.restore_health_watchdog.as_ref() {
+            atomic_write_fsynced(&paths.health_watchdog_plist, hw_bytes, 0o600)
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            if *hw_was_loaded && ops.label_loaded_state(&paths.health_watchdog_label) != Some(true)
+            {
+                ops.bootstrap(&paths.health_watchdog_plist, &paths.health_watchdog_label)
+                    .map_err(BareRestoreApplyError::PreCommit)?;
+            }
+        }
+
+        ops.checkpoint(AppTxFailurePoint::Commit)
+            .map_err(BareRestoreApplyError::PreCommit)?;
+        let rollback_reactivated = {
+            let mut store = StateStore::open_in_dir(&paths.config_dir, "state")
+                .map_err(BareRestoreApplyError::PreCommit)?;
+            let transition = GenerationTransitionRecord {
+                timestamp_ms: now_ms_i64(),
+                previous_generation: Some(current_generation.clone()),
+                new_generation: Some(target.bare_generation_id.clone()),
+                previous_source_commit: current_source_commit,
+                new_source_commit: running_source_commit(paths.port),
+                trigger: transition_trigger,
+            };
+            store
+                .commit_cross_layout_bare_restore(
+                    &target.source_rollback_id,
+                    &current_generation,
+                    &target.bare_generation_id,
+                    &target.bare_binary_sha256,
+                    reactivate_rollback_id.as_deref(),
+                    transition.timestamp_ms,
+                    &transition,
+                    &tx_id,
+                )
+                .map_err(BareRestoreApplyError::PreCommit)?
+        };
+        ops.checkpoint(AppTxFailurePoint::AfterDbCommitBeforeJournal)
+            .map_err(|journal_error| {
+                BareRestoreApplyError::PostDbCommitJournalFailed(format!(
+                    "cross-layout bare restore committed in state ledger but failed before terminal journal: {journal_error}"
+                ))
+            })?;
+        Ok((new_pid, rollback_reactivated))
+    })();
+
+    let (new_pid, rollback_reactivated) = match apply {
+        Ok(ok) => ok,
+        Err(BareRestoreApplyError::PreCommit(error)) => {
+            recover_pre_commit_from_journal(paths, &mut journal, ops, &error, false, None)?;
+            return Err(format!(
+                "cross-layout bare restore failed and current App generation was restored: {error}"
+            ));
+        }
+        Err(BareRestoreApplyError::PostDbCommitJournalFailed(error)) => return Err(error),
+    };
+
+    // B2(b): Write terminal Committed journal directly (never write intermediate
+    // InProgress + cutover_committed=true) so a restored v1.5.1 bare host exits
+    // PrecommitHealthOnly cleanly via AdmitCommitted.
+    journal.app_bundle.new_owner_pid = new_pid;
+    journal.app_bundle.rename_stage = AppBundleRenameStage::Committed;
+    journal.state = AppTransactionState::Committed;
+    journal.cutover_committed = true;
+    journal.updated_at_ms = now_ms_u64();
+    journal.detail = Some("cross-layout bare restore verified and committed".to_owned());
+    persist_terminal_journal(paths, &journal, ops)?;
+
+    let cleanup_error = reap_terminal_artifacts(paths, &journal, ops).err();
+    let evidence_recorded = StateStore::open_in_dir(&paths.config_dir, "state")
+        .and_then(|store| {
+            store.record_service_event(
+                "restore_bare",
+                "ok",
+                Some(&target.bare_generation_id),
+                now_ms_i64(),
+                Some("single_host_v1"),
+            )
+        })
+        .is_ok();
+    if !paths.instance.is_named() {
+        let _ = maybe_ensure_user_cli(paths);
+    }
+    let native_host_sync = if paths.instance.is_named() {
+        false
+    } else {
+        crate::native_host_install::sync_owned_runtime_from_active()
+            .map(|value| value.get("synced").and_then(Value::as_bool) == Some(true))
+            .unwrap_or(false)
+    };
+
+    let mut result = json!({
+        "ok": true,
+        "action": "restore_bare",
+        "from_layout": ServiceLayout::SingleHostAppV1.as_str(),
+        "layout": ServiceLayout::SingleHostV1.as_str(),
+        "transaction_id": tx_id,
+        "from_generation": current_generation,
+        "to_generation": target.bare_generation_id,
+        "host_pid": new_pid,
+        "rollback_ready": rollback_reactivated,
+        "evidence_recorded": evidence_recorded,
+        "generation_transition_recorded": true,
+        "tcc_reauthorization_warning": "Restoring bare single_host_v1 changes the launchd executable back to runtime/current/herdr-mcp; re-verify macOS Full Disk Access permissions if prompted.",
+        "native_host_runtime_synced": native_host_sync,
     });
     if let Some(error) = cleanup_error {
         result["cleanup_pending"] = json!(true);
@@ -10767,5 +11846,439 @@ mod tests {
         );
         assert!(e.ops.state.lock().unwrap().stop_calls.is_empty());
         assert_eq!(snapshot_ledger_bytes(&e.paths.config_dir), ledger_before);
+    }
+
+    fn setup_real_bare_env(tag: &str) -> TestEnv {
+        let root = isolated_root(tag);
+        let home = root.join("home");
+        let config_dir = root.join("config");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(home.join("Library/LaunchAgents")).unwrap();
+        let bin_a = root.join("source-a");
+        let bin_b = root.join("source-b");
+        fs::copy("/usr/bin/true", &bin_a).unwrap();
+        fs::copy("/usr/bin/false", &bin_b).unwrap();
+        fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seq = NEXT_TX_TEST.fetch_add(1, Ordering::Relaxed);
+        let instance = InstanceId::parse(&format!("tcc3bare-{seq}")).unwrap();
+        let paths = ServicePaths::for_values(
+            instance,
+            home,
+            config_dir.clone(),
+            bin_a.clone(),
+            bin_a.clone(),
+            root.join("herdr.sock"),
+        );
+        let bare_sha = file_sha256(&bin_a).unwrap();
+        let bare_gen = format!("rust-{}", &bare_sha[..16]);
+        let gen_dir = paths.generation_dir(&bare_gen);
+        fs::create_dir_all(&gen_dir).unwrap();
+        let installed_bare = gen_dir.join("herdr-mcp");
+        fs::copy(&bin_a, &installed_bare).unwrap();
+        fs::set_permissions(&installed_bare, fs::Permissions::from_mode(0o755)).unwrap();
+        switch_current_generation_id(&paths, &bare_gen).unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned());
+        env_map.insert("HERDR_MCP_TCC_BROKER".to_owned(), "1".to_owned());
+        env_map.insert("HERDR_MCP_RUNTIME_GENERATION".to_owned(), bare_gen.clone());
+        env_map.insert("HERDR_MCP_TOKEN".to_owned(), "tok".to_owned());
+        let bare_plist =
+            encode_service_plist_for_layout(&paths, &env_map, ServiceLayout::SingleHostV1).unwrap();
+        atomic_write_fsynced(&paths.plist, &bare_plist, 0o600).unwrap();
+
+        let mut store = StateStore::open_in_dir(&config_dir, "state").unwrap();
+        store
+            .stage_runtime_generation(
+                &bare_gen,
+                &installed_bare.to_string_lossy(),
+                &bare_sha,
+                "prod",
+                1,
+            )
+            .unwrap();
+        store.activate_runtime_generation(&bare_gen, 2).unwrap();
+        drop(store);
+
+        let identity = fake_identity("AA");
+        let signer_cfg = json!({
+            "schema_version": 1,
+            "certificate_fingerprint": identity.certificate_fingerprint,
+            "designated_requirement": identity.designated_requirement,
+        });
+        atomic_write_fsynced(
+            &config_dir.join("local-signing-identity.json"),
+            &serde_json::to_vec(&signer_cfg).unwrap(),
+            0o600,
+        )
+        .unwrap();
+
+        let ops = FakeAppTransactionOps::new(identity);
+        {
+            let mut guard = ops.state.lock().unwrap();
+            guard.loaded = true;
+            guard.pid = Some(900);
+            guard.running_generation = Some(bare_gen.clone());
+        }
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+        TestEnv {
+            root: root.clone(),
+            paths,
+            lease,
+            _cleanup: RootCleanup(root),
+            ops,
+            bin_b,
+            gen_a: bare_gen,
+            manifest_a: bare_sha,
+            plist_a: bare_plist,
+            marker_a: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn single_host_app_dev_activation_passes_payload_version_and_records_source_commit() {
+        let env = setup_active_app_env("app-dev-meta");
+        env.ops.state.lock().unwrap().fda = true;
+        let updated = crate::service_manager::macos::activate_single_host_dev_payload_with_ops(
+            &env.paths,
+            &env.bin_b,
+            "1.5.1-dev",
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            "dev_sync",
+            &env.lease,
+            &env.ops,
+        )
+        .unwrap();
+        assert_eq!(updated["ok"], json!(true));
+        let info_plist = fs::read_to_string(
+            env.paths
+                .stable_app_bundle
+                .join("Contents")
+                .join("Info.plist"),
+        )
+        .unwrap();
+        assert!(info_plist.contains("1.5.1-dev"), "{info_plist}");
+        let detail: String = crate::state_store::read_existing_service_preflight(
+            &env.paths.config_dir,
+            |tx| {
+                tx.query_row(
+                    "SELECT detail FROM service_events WHERE action = 'generation_transition' ORDER BY event_id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["trigger"], json!("dev_sync"));
+        assert_eq!(
+            parsed["new_source_commit"],
+            json!("0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+
+    #[test]
+    fn first_bare_to_app_commit_writes_pre_app_bare_anchor_and_survives_subsequent_app_update() {
+        let env = setup_real_bare_env("bare-anchor");
+        env.ops.state.lock().unwrap().fda = true;
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        assert_eq!(first["rollback_ready"], json!(false));
+        assert_eq!(first["bare_restore_ready"], json!(true));
+        let anchor_path = env.paths.runtime_root.join("pre-app-bare-restore.json");
+        assert!(anchor_path.is_file());
+        let anchor_before = fs::read(&anchor_path).unwrap();
+
+        let second =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.2", &env.ops).unwrap();
+        assert_eq!(second["rollback_ready"], json!(true));
+        assert_eq!(fs::read(&anchor_path).unwrap(), anchor_before);
+    }
+
+    #[test]
+    fn restore_pre_app_bare_host_succeeds_zero_rebuild_writes_terminal_directly_and_admits_v151_poll()
+     {
+        let env = setup_real_bare_env("restore-bare-ok");
+        env.ops.state.lock().unwrap().fda = true;
+        // Seed a valid prior SingleHostV1 bare->bare superseded rollback to verify reactivation.
+        let bare_gen = env.gen_a.clone();
+        let prev_bare_gen = "rust-prevbare0000001";
+        let prev_dir = env.paths.generation_dir(prev_bare_gen);
+        fs::create_dir_all(&prev_dir).unwrap();
+        let prev_bin = prev_dir.join("herdr-mcp");
+        fs::copy("/usr/bin/true", &prev_bin).unwrap();
+        fs::set_permissions(&prev_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let prev_sha = file_sha256(&prev_bin).unwrap();
+        let mut prev_env = BTreeMap::new();
+        prev_env.insert("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned());
+        prev_env.insert("HERDR_MCP_TCC_BROKER".to_owned(), "1".to_owned());
+        prev_env.insert(
+            "HERDR_MCP_RUNTIME_GENERATION".to_owned(),
+            prev_bare_gen.to_owned(),
+        );
+        prev_env.insert("HERDR_MCP_TOKEN".to_owned(), "tok".to_owned());
+        let prev_plist =
+            encode_service_plist_for_layout(&env.paths, &prev_env, ServiceLayout::SingleHostV1)
+                .unwrap();
+        let prev_backup = backup_bytes(&env.paths, "rust-server", &prev_plist).unwrap();
+        {
+            let mut store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+            store
+                .stage_runtime_generation(
+                    prev_bare_gen,
+                    &prev_bin.to_string_lossy(),
+                    &prev_sha,
+                    "prod",
+                    0,
+                )
+                .unwrap();
+            store
+                .prepare_service_rollback(&ServiceRollbackRecord {
+                    rollback_id: "rb-bare-0".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: bare_gen.clone(),
+                    server_plist_backup: Some(prev_backup),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some(format!("generations/{prev_bare_gen}")),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 1,
+                    state: "prepared".to_owned(),
+                })
+                .unwrap();
+            store.mark_service_rollback_ready("rb-bare-0").unwrap();
+        }
+
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let _first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let _second =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.2", &env.ops).unwrap();
+
+        assert_eq!(
+            inspect_pre_app_bare_restore_status(&env.paths),
+            (true, Some(bare_gen.clone()))
+        );
+
+        let restored = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap();
+        assert_eq!(restored["ok"], json!(true));
+        assert_eq!(restored["action"], json!("restore_bare"));
+        assert_eq!(restored["layout"], json!("single_host_v1"));
+        assert_eq!(restored["to_generation"], json!(bare_gen));
+        assert_eq!(restored["rollback_ready"], json!(true));
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert!(!app_layout_marker_path(&env.paths).exists());
+        assert!(
+            !env.paths
+                .runtime_root
+                .join("pre-app-bare-restore.json")
+                .exists()
+        );
+        assert!(
+            env.paths
+                .config_dir
+                .join("local-signing-identity.json")
+                .is_file()
+        );
+
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        assert_eq!(
+            store
+                .latest_ready_service_rollback()
+                .unwrap()
+                .unwrap()
+                .rollback_id,
+            "rb-bare-0"
+        );
+
+        let journal = read_active_app_transaction(&env.paths).unwrap().unwrap();
+        assert_eq!(journal.kind, AppTransactionKind::Rollback);
+        assert_eq!(journal.state, AppTransactionState::Committed);
+        assert!(journal.cutover_committed);
+        let pid = restored["host_pid"].as_u64().unwrap();
+        let gen_id = restored["to_generation"].as_str().unwrap();
+        assert_eq!(
+            poll_precommit_candidate_status(
+                &env.paths.config_dir,
+                &journal.transaction_id,
+                gen_id,
+                pid,
+            ),
+            PrecommitPollOutcome::Committed
+        );
+    }
+
+    #[test]
+    fn restore_pre_app_bare_host_does_not_reactivate_split_era_superseded_rollback() {
+        let env = setup_real_bare_env("restore-bare-no-split");
+        env.ops.state.lock().unwrap().fda = true;
+        let bare_gen = env.gen_a.clone();
+        let split_plist = encode_service_plist_for_layout(
+            &env.paths,
+            &BTreeMap::new(),
+            ServiceLayout::SplitCandidateV1,
+        )
+        .unwrap();
+        let split_backup = backup_bytes(&env.paths, "rust-server", &split_plist).unwrap();
+        {
+            let mut store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+            store
+                .stage_runtime_generation(
+                    "rust-split0000000001",
+                    "/p/split",
+                    "sha-split",
+                    "prod",
+                    1,
+                )
+                .unwrap();
+            store
+                .prepare_service_rollback(&ServiceRollbackRecord {
+                    rollback_id: "rb-split-era".to_owned(),
+                    source_kind: "rust".to_owned(),
+                    activated_generation_id: bare_gen,
+                    server_plist_backup: Some(split_backup),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some("generations/rust-split0000000001".to_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 2,
+                    state: "prepared".to_owned(),
+                })
+                .unwrap();
+            store.mark_service_rollback_ready("rb-split-era").unwrap();
+        }
+
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let _first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let restored = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap();
+        assert_eq!(restored["ok"], json!(true));
+        assert_eq!(restored["rollback_ready"], json!(false));
+        let store = StateStore::open_in_dir(&env.paths.config_dir, "state").unwrap();
+        assert!(store.latest_ready_service_rollback().unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_pre_app_bare_host_legacy_fallback_without_anchor_file() {
+        let env = setup_real_bare_env("restore-bare-legacy");
+        env.ops.state.lock().unwrap().fda = true;
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let _first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let anchor = env.paths.runtime_root.join("pre-app-bare-restore.json");
+        if anchor.exists() {
+            fs::remove_file(&anchor).unwrap();
+        }
+        let restored = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap();
+        assert_eq!(restored["ok"], json!(true));
+        assert_eq!(restored["layout"], json!("single_host_v1"));
+    }
+
+    #[test]
+    fn restore_pre_app_bare_host_fails_closed_on_guards() {
+        let env = setup_real_bare_env("restore-bare-guards");
+        let err_bare = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap_err();
+        assert!(err_bare.contains("single_host_app_v1"), "{err_bare}");
+
+        env.ops.state.lock().unwrap().fda = true;
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let _first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+
+        let qual_dir = env.paths.config_dir.join("qualification");
+        fs::create_dir_all(&qual_dir).unwrap();
+        fs::write(
+            qual_dir.join("lock.json"),
+            r#"{"schema_version":1,"locked":true,"reason":"freeze","locked_at_ms":1}"#,
+        )
+        .unwrap();
+        let err_qual = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap_err();
+        assert!(
+            err_qual.contains("qualification") || err_qual.contains("locked"),
+            "{err_qual}"
+        );
+    }
+
+    #[test]
+    fn restore_pre_app_bare_host_pre_commit_failure_restores_exact_app_state() {
+        let env = setup_real_bare_env("restore-bare-precommit");
+        env.ops.state.lock().unwrap().fda = true;
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let _first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        let plist_before = fs::read(&env.paths.plist).unwrap();
+        let current_before = current_target(&env.paths).unwrap();
+        let bundle_before = snapshot_dir_bytes(&env.paths.stable_app_bundle);
+        let marker_before = fs::read(app_layout_marker_path(&env.paths)).unwrap();
+        let anchor_before =
+            fs::read(env.paths.runtime_root.join("pre-app-bare-restore.json")).unwrap();
+
+        env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::Start);
+        let err = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap_err();
+        assert!(err.contains("restored") || err.contains("failed"), "{err}");
+        assert_eq!(fs::read(&env.paths.plist).unwrap(), plist_before);
+        assert_eq!(current_target(&env.paths).unwrap(), current_before);
+        assert_eq!(
+            snapshot_dir_bytes(&env.paths.stable_app_bundle),
+            bundle_before
+        );
+        assert_eq!(
+            fs::read(app_layout_marker_path(&env.paths)).unwrap(),
+            marker_before
+        );
+        assert_eq!(
+            fs::read(env.paths.runtime_root.join("pre-app-bare-restore.json")).unwrap(),
+            anchor_before
+        );
+    }
+
+    #[test]
+    fn restore_pre_app_bare_host_post_db_commit_crash_v151_sees_orphan_blocked_and_v17_completes_forward()
+     {
+        let env = setup_real_bare_env("restore-bare-postdb");
+        env.ops.state.lock().unwrap().fda = true;
+        let _ = run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops);
+        first_grant::confirm(&env.paths, &env.ops).unwrap();
+        let _first =
+            run_app_bundle_update(&env.paths, &env.lease, &env.bin_b, "1.5.1", &env.ops).unwrap();
+        env.ops.state.lock().unwrap().fail_at = Some(AppTxFailurePoint::AfterDbCommitBeforeJournal);
+        let err = restore_pre_app_bare_host(&env.paths, &env.lease, &env.ops).unwrap_err();
+        assert!(err.contains("journal") || err.contains("injected"), "{err}");
+
+        let ownership = crate::state_store::read_existing_service_preflight(
+            &env.paths.config_dir,
+            crate::state_store::read_app_tx_commit_ownership_in,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ownership.kind, "restore_bare");
+        let journal = read_active_app_transaction(&env.paths).unwrap().unwrap();
+        assert!(db_proves_bootstrapped_commit(&env.paths.config_dir, &journal).unwrap());
+
+        env.ops.state.lock().unwrap().fail_at = None;
+        let recovered =
+            recover_unfinished_app_transaction_if_needed(&env.paths, &env.lease, &env.ops).unwrap();
+        assert!(matches!(
+            recovered,
+            AppTxRecoveryOutcome::CompletedForward { .. }
+        ));
+        assert!(!env.paths.stable_app_bundle.exists());
+        assert!(
+            !env.paths
+                .runtime_root
+                .join("pre-app-bare-restore.json")
+                .exists()
+        );
     }
 }

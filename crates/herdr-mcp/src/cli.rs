@@ -114,6 +114,7 @@ pub enum HostCommand {
         execute: bool,
         force_tcc: bool,
         restore_split: bool,
+        restore_bare: bool,
         app: bool,
     },
 }
@@ -597,9 +598,19 @@ pub enum ExtensionCommand {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DevCommand {
-    Sync { dry_run: bool, allow_dirty: bool },
+    Sync {
+        dry_run: bool,
+        allow_dirty: bool,
+    },
     Status,
     Rollback,
+    #[cfg(target_os = "macos")]
+    ActivateSingleHostWorker {
+        payload: std::path::PathBuf,
+        version: String,
+        source_commit: Option<String>,
+        trigger: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3442,6 +3453,10 @@ fn parse_dev(args: &[String]) -> Result<Command, String> {
         }
         return Ok(Command::Dev(DevCommand::Rollback));
     }
+    #[cfg(target_os = "macos")]
+    if args[0] == "activate-single-host-worker" {
+        return parse_dev_activate_single_host_worker(&args[1..]);
+    }
 
     // Compatibility: old `herdr-mcp dev --dry-run` means native `dev sync --dry-run`.
     let option_start = if args[0] == "sync" { 1 } else { 0 };
@@ -3466,6 +3481,96 @@ fn parse_dev(args: &[String]) -> Result<Command, String> {
     Ok(Command::Dev(DevCommand::Sync {
         dry_run,
         allow_dirty,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_dev_activate_single_host_worker(args: &[String]) -> Result<Command, String> {
+    let mut payload: Option<std::path::PathBuf> = None;
+    let mut version: Option<String> = None;
+    let mut source_commit: Option<String> = None;
+    let mut trigger: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--payload" => {
+                if payload.is_some() {
+                    return Err("duplicate dev activate-single-host-worker --payload".to_owned());
+                }
+                let value = args
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "dev activate-single-host-worker --payload requires a value".to_owned()
+                    })?;
+                payload = Some(std::path::PathBuf::from(value));
+                index += 2;
+            }
+            "--version" => {
+                if version.is_some() {
+                    return Err("duplicate dev activate-single-host-worker --version".to_owned());
+                }
+                let value = args
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "dev activate-single-host-worker --version requires a value".to_owned()
+                    })?;
+                version = Some(value.clone());
+                index += 2;
+            }
+            "--source-commit" => {
+                if source_commit.is_some() {
+                    return Err(
+                        "duplicate dev activate-single-host-worker --source-commit".to_owned()
+                    );
+                }
+                let value = args
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "dev activate-single-host-worker --source-commit requires a value"
+                            .to_owned()
+                    })?;
+                source_commit = Some(value.clone());
+                index += 2;
+            }
+            "--trigger" => {
+                if trigger.is_some() {
+                    return Err("duplicate dev activate-single-host-worker --trigger".to_owned());
+                }
+                let value = args
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "dev activate-single-host-worker --trigger requires a value".to_owned()
+                    })?;
+                if !matches!(value.as_str(), "dev_sync" | "dev_rollback") {
+                    return Err(format!(
+                        "invalid dev activate-single-host-worker --trigger '{value}' (expected dev_sync or dev_rollback)"
+                    ));
+                }
+                trigger = Some(value.clone());
+                index += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown dev activate-single-host-worker argument '{other}'"
+                ));
+            }
+        }
+    }
+    let payload =
+        payload.ok_or_else(|| "dev activate-single-host-worker requires --payload".to_owned())?;
+    let version =
+        version.ok_or_else(|| "dev activate-single-host-worker requires --version".to_owned())?;
+    let trigger =
+        trigger.ok_or_else(|| "dev activate-single-host-worker requires --trigger".to_owned())?;
+    Ok(Command::Dev(DevCommand::ActivateSingleHostWorker {
+        payload,
+        version,
+        source_commit,
+        trigger,
     }))
 }
 
@@ -3498,7 +3603,7 @@ fn parse_candidate(args: &[String]) -> Result<Command, String> {
 fn parse_host(args: &[String]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(
-            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force | --app] | --restore-split]>"
+            "usage: herdr-mcp host <run [--port 8873] | migrate [--dry-run | --execute [--force | --app] | --restore-bare | --restore-split]>"
                 .to_owned(),
         );
     };
@@ -3527,6 +3632,7 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
             let mut execute = false;
             let mut force_tcc = false;
             let mut restore_split = false;
+            let mut restore_bare = false;
             let mut app = false;
             for arg in rest {
                 match arg.as_str() {
@@ -3534,9 +3640,16 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
                     "--execute" => execute = true,
                     "--force" => force_tcc = true,
                     "--restore-split" => restore_split = true,
+                    "--restore-bare" => restore_bare = true,
                     "--app" => app = true,
                     value => return Err(format!("unknown host migrate argument '{value}'")),
                 }
+            }
+            if restore_bare && (dry_run || execute || force_tcc || app || restore_split) {
+                return Err(
+                    "host migrate --restore-bare cannot be combined with --dry-run, --execute, --force, --app, or --restore-split"
+                        .to_owned(),
+                );
             }
             if restore_split && (dry_run || execute || force_tcc) {
                 return Err(
@@ -3566,6 +3679,7 @@ fn parse_host(args: &[String]) -> Result<Command, String> {
                 execute,
                 force_tcc,
                 restore_split,
+                restore_bare,
                 app,
             }))
         }
@@ -4036,7 +4150,7 @@ Advanced / internal:\n\
   herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n\
   herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n\
   herdr-mcp service rollback --restore-split  (Linux & Windows; explicit topology rollback)\n\
-  herdr-mcp host migrate [--dry-run | --execute [--force | --app] | --restore-split]  (macOS; --execute --app switches to locally signed ~/Applications/Herdr MCP.app with a one-time Full Disk Access grant so updates keep TCC)\n\
+  herdr-mcp host migrate [--dry-run | --execute [--force | --app] | --restore-bare | --restore-split]  (macOS; --execute --app switches to locally signed ~/Applications/Herdr MCP.app with a one-time Full Disk Access grant so updates keep TCC; --restore-bare restores the saved pre-app bare single-host generation)\n\
   herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n\
   herdr-mcp link status\n\
   herdr-mcp link run\n\
@@ -7517,6 +7631,7 @@ mod tests {
                 execute: false,
                 force_tcc: false,
                 restore_split: false,
+                restore_bare: false,
                 app: false,
             })
         );
@@ -7528,6 +7643,7 @@ mod tests {
                 execute: false,
                 force_tcc: false,
                 restore_split: false,
+                restore_bare: false,
                 app: false,
             })
         );
@@ -7539,6 +7655,7 @@ mod tests {
                 execute: true,
                 force_tcc: false,
                 restore_split: false,
+                restore_bare: false,
                 app: false,
             })
         );
@@ -7550,6 +7667,7 @@ mod tests {
                 execute: true,
                 force_tcc: true,
                 restore_split: false,
+                restore_bare: false,
                 app: false,
             })
         );
@@ -7561,6 +7679,7 @@ mod tests {
                 execute: true,
                 force_tcc: false,
                 restore_split: false,
+                restore_bare: false,
                 app: true,
             })
         );
@@ -7572,6 +7691,7 @@ mod tests {
                 execute: false,
                 force_tcc: false,
                 restore_split: true,
+                restore_bare: false,
                 app: false,
             })
         );
@@ -7594,5 +7714,108 @@ mod tests {
         assert!(parse(args(&["host", "migrate", "--unknown"])).is_err());
         assert!(help().contains("herdr-mcp host migrate"));
         assert!(help().contains("--execute [--force | --app]"));
+    }
+
+    #[test]
+    fn host_migrate_restore_bare_parses_and_rejects_conflicting_flags() {
+        assert_eq!(
+            parse(args(&["host", "migrate", "--restore-bare"]))
+                .unwrap()
+                .command,
+            Command::Host(HostCommand::Migrate {
+                execute: false,
+                force_tcc: false,
+                restore_split: false,
+                restore_bare: true,
+                app: false,
+            })
+        );
+        for conflict in [
+            vec!["host", "migrate", "--restore-bare", "--dry-run"],
+            vec!["host", "migrate", "--restore-bare", "--execute"],
+            vec!["host", "migrate", "--restore-bare", "--force"],
+            vec!["host", "migrate", "--restore-bare", "--app"],
+            vec!["host", "migrate", "--restore-bare", "--restore-split"],
+        ] {
+            let err = parse(args(&conflict)).unwrap_err();
+            assert_eq!(
+                err,
+                "host migrate --restore-bare cannot be combined with --dry-run, --execute, --force, --app, or --restore-split"
+            );
+        }
+        assert!(help().contains("--restore-bare"));
+        assert!(help().contains("--execute [--force | --app]"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dev_activate_single_host_worker_parses_and_rejects_invalid_args() {
+        assert_eq!(
+            parse(args(&[
+                "dev",
+                "activate-single-host-worker",
+                "--payload",
+                "/tmp/herdr-mcp",
+                "--version",
+                "1.5.1-dev",
+                "--trigger",
+                "dev_sync",
+                "--source-commit",
+                "0123456789abcdef"
+            ]))
+            .unwrap()
+            .command,
+            Command::Dev(DevCommand::ActivateSingleHostWorker {
+                payload: std::path::PathBuf::from("/tmp/herdr-mcp"),
+                version: "1.5.1-dev".to_owned(),
+                source_commit: Some("0123456789abcdef".to_owned()),
+                trigger: "dev_sync".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse(args(&[
+                "dev",
+                "activate-single-host-worker",
+                "--payload",
+                "/tmp/prod",
+                "--version",
+                "1.5.1",
+                "--trigger",
+                "dev_rollback",
+            ]))
+            .unwrap()
+            .command,
+            Command::Dev(DevCommand::ActivateSingleHostWorker {
+                payload: std::path::PathBuf::from("/tmp/prod"),
+                version: "1.5.1".to_owned(),
+                source_commit: None,
+                trigger: "dev_rollback".to_owned(),
+            })
+        );
+        assert!(
+            parse(args(&[
+                "dev",
+                "activate-single-host-worker",
+                "--payload",
+                "/tmp/bin",
+                "--version",
+                "1.5.1-dev",
+                "--trigger",
+                "service_install",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(args(&[
+                "dev",
+                "activate-single-host-worker",
+                "--version",
+                "1.5.1-dev",
+                "--trigger",
+                "dev_sync",
+            ]))
+            .is_err()
+        );
+        assert!(!help().contains("activate-single-host-worker"));
     }
 }

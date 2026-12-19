@@ -488,15 +488,22 @@ fn run_public_argv(
             execute,
             force_tcc,
             restore_split,
+            restore_bare,
             app,
         }) => {
             #[cfg(target_os = "macos")]
             {
-                service_manager::run_host_migrate(execute, force_tcc, restore_split, app)
+                service_manager::run_host_migrate(
+                    execute,
+                    force_tcc,
+                    restore_split,
+                    restore_bare,
+                    app,
+                )
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (execute, force_tcc, restore_split, app);
+                let _ = (execute, force_tcc, restore_split, restore_bare, app);
                 Err("host migrate is only supported on macOS".to_owned())
             }
         }
