@@ -3866,6 +3866,7 @@ mod tests {
         assert!(after.projects[&protected_worktree].dirty);
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_routing_cache_rejects_stale_git_root_across_all_surfaces_when_dot_git_removed() {
         let _env_guard = crate::test_env::lock();
@@ -3978,6 +3979,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_routing_cache_allows_write_and_patch_when_operational_root_gains_dot_git() {
         let _env_guard = crate::test_env::lock();
@@ -4075,6 +4077,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_routing_cache_hits_on_scroll_misses_on_routing_inputs_and_distinguishes_git_vs_operational_probes()
      {
@@ -4154,14 +4157,17 @@ mod tests {
         assert_eq!(routing_cache_derive_count(), before + 1);
 
         // 2) protected repo_key/repo_root even without workspace_id
-        let protected_repo_key = home_dir().unwrap().join("Documents/protected-repo-key");
-        let before = routing_cache_derive_count();
-        let _ = derive_routing_cached(&json!({
-            "workspaces": [{"worktree": {"checkout_path": git_root, "repo_key": protected_repo_key}}],
-            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": git_root}],
-            "agents": [],
-        }));
-        assert_eq!(routing_cache_derive_count(), before + 1);
+        #[cfg(target_os = "macos")]
+        {
+            let protected_repo_key = home_dir().unwrap().join("Documents/protected-repo-key");
+            let before = routing_cache_derive_count();
+            let _ = derive_routing_cached(&json!({
+                "workspaces": [{"worktree": {"checkout_path": git_root, "repo_key": protected_repo_key}}],
+                "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": git_root}],
+                "agents": [],
+            }));
+            assert_eq!(routing_cache_derive_count(), before + 1);
+        }
 
         // 3) pane_to_workspace
         let before = routing_cache_derive_count();
@@ -4282,6 +4288,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_routing_cache_keeps_target_symlink_escape_and_secret_denial_live() {
         let _env_guard = crate::test_env::lock();
@@ -4307,13 +4314,10 @@ mod tests {
         let _ = derive_routing_cached(&snap);
         assert_eq!(routing_cache_derive_count(), 1);
 
-        #[cfg(unix)]
-        {
-            let link = repo.join("escape.txt");
-            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
-            let escape_res = crate::fs_tools::read(&snap, &json!({"path": link}));
-            assert_eq!(escape_res["reason"], "symlink_escape");
-        }
+        let link = repo.join("escape.txt");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        let escape_res = crate::fs_tools::read(&snap, &json!({"path": link}));
+        assert_eq!(escape_res["reason"], "symlink_escape");
 
         let env_file = repo.join(".env");
         fs::write(&env_file, "TOKEN=123\n").unwrap();

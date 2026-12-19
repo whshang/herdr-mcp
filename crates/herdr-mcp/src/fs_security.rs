@@ -254,18 +254,29 @@ impl OperationalRootWitness {
         let ResolvedPath::Verified(real) = resolve_bounded(&self.root) else {
             return false;
         };
-        if &real != expected_real || !real.is_dir() {
+        if &real != expected_real {
             return false;
         }
         #[cfg(unix)]
         {
-            let identity = witness_metadata(&real, home).and_then(|meta| file_identity(&meta));
+            let Some(meta) = witness_metadata(&real, home) else {
+                return false;
+            };
+            if !meta.is_dir() {
+                return false;
+            }
+            let identity = file_identity(&meta);
             if identity.is_none() || identity != self.expected_identity {
                 return false;
             }
         }
         #[cfg(not(unix))]
-        let _ = home;
+        {
+            let _ = home;
+            if !real.is_dir() {
+                return false;
+            }
+        }
         for cwd in &self.extra_cwds {
             match resolve_bounded(cwd) {
                 ResolvedPath::Verified(cwd_real) if &cwd_real == expected_real => {}
@@ -280,11 +291,7 @@ impl OperationalRootWitness {
 fn witness_metadata(real: &Path, home: Option<&Path>) -> Option<std::fs::Metadata> {
     #[cfg(target_os = "macos")]
     {
-        if !crate::macos_permissions::resolved_path_must_not_probe(real) {
-            std::fs::metadata(real).ok()
-        } else {
-            crate::macos_permissions::bounded_resolved_metadata(real, home).and_then(Result::ok)
-        }
+        crate::macos_permissions::bounded_resolved_metadata(real, home).and_then(Result::ok)
     }
     #[cfg(not(target_os = "macos"))]
     {
