@@ -18,6 +18,9 @@ const GIT_STATUS_TIMEOUT: Duration = Duration::from_millis(750);
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_OUTPUT_LIMIT: usize = 1024 * 1024;
 const GIT_STATUS_CACHE_TTL: Duration = Duration::from_millis(250);
+pub(crate) const ROUTING_CACHE_CAP: usize = 32;
+pub(crate) const ROUTING_CACHE_TTL: Duration = Duration::from_millis(2_000);
+pub(crate) const BROKER_ROUTING_CACHE_TTL: Duration = GIT_STATUS_CACHE_TTL;
 /// Upper bound a waiter spends on another thread's probe before treating the
 /// probe as dead and becoming the next prober itself. Keeps a panicked or
 /// wedged probe from stranding callers on the same root. Tests use the same
@@ -180,9 +183,17 @@ static GIT_STATUS_CACHE: OnceLock<Mutex<GitStatusCacheState>> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static DERIVE_ROUTING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROUTING_CACHE_DERIVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DERIVE_ROUTING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DERIVE_ROUTING_DEPTH_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(2) };
+    static ROUTING_CLOCK_OFFSET_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+type RoutingDeriveHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static ROUTING_DERIVE_TEST_HOOK: OnceLock<Mutex<Option<RoutingDeriveHook>>> = OnceLock::new();
 
 #[cfg(test)]
 struct DeriveRoutingDepthGuard;
@@ -662,6 +673,318 @@ pub fn derive_routing(snapshot: &Value) -> ProjectTopology {
     derive_inner(snapshot, false)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CachedTopologyMeta {
+    pub(crate) id: u64,
+    pub(crate) expires_at: Instant,
+}
+
+pub(crate) struct CachedTopology {
+    pub(crate) topology: Arc<ProjectTopology>,
+    pub(crate) cache_meta: Option<CachedTopologyMeta>,
+}
+
+pub(crate) fn routing_cache_now() -> Instant {
+    #[cfg(test)]
+    {
+        cache_now() + Duration::from_millis(ROUTING_CLOCK_OFFSET_MS.with(std::cell::Cell::get))
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RoutingFingerprint {
+    declared_roots: Vec<(String, PathBuf)>,
+    protected_repo_storage: Vec<PathBuf>,
+    pane_to_workspace: Vec<(String, String)>,
+    pane_cwds: Vec<(String, PathBuf)>,
+    home: Option<PathBuf>,
+    process_cwd: Option<PathBuf>,
+    is_broker_child: bool,
+    in_process_readonly_enabled: bool,
+    managed_host_protected_roots_ready: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OrdinaryGitWitness {
+    #[cfg(target_os = "macos")]
+    cwd: PathBuf,
+    no_git_dirs: Vec<PathBuf>,
+    git_root: Option<PathBuf>,
+    stopped_at_protected: Option<PathBuf>,
+}
+
+impl OrdinaryGitWitness {
+    fn is_valid(&self, is_broker_child: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        if !is_broker_child
+            && !is_herdr_managed_worktree(&self.cwd)
+            && crate::macos_permissions::is_protected_user_path(&self.cwd)
+        {
+            return false;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = is_broker_child;
+
+        if let Some(stopped) = &self.stopped_at_protected
+            && !crate::macos_permissions::runtime_must_not_probe(stopped)
+        {
+            return false;
+        }
+
+        for dir in &self.no_git_dirs {
+            if crate::macos_permissions::runtime_must_not_probe(dir) {
+                return false;
+            }
+            if dir.join(".git").exists() {
+                return false;
+            }
+        }
+
+        if let Some(git_root) = &self.git_root {
+            if crate::macos_permissions::runtime_must_not_probe(git_root) {
+                return false;
+            }
+            if !git_root.join(".git").exists() {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RoutingWitness {
+    ordinary_git: Vec<OrdinaryGitWitness>,
+    uses_broker_toplevel: bool,
+    git_status_invalidation_epoch: u64,
+}
+
+struct RoutingCacheEntry {
+    id: u64,
+    expires_at: Instant,
+    topology: Arc<ProjectTopology>,
+    witness: RoutingWitness,
+}
+
+struct RoutingCacheState {
+    entries: HashMap<RoutingFingerprint, RoutingCacheEntry>,
+    next_id: u64,
+    clear_epoch: u64,
+}
+
+impl Default for RoutingCacheState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_id: 1,
+            clear_epoch: 0,
+        }
+    }
+}
+
+static ROUTING_CACHE: OnceLock<Mutex<RoutingCacheState>> = OnceLock::new();
+
+pub fn derive_routing_cached(snapshot: &Value) -> Arc<ProjectTopology> {
+    derive_routing_cached_with_meta(snapshot).topology
+}
+
+pub(crate) fn derive_routing_cached_with_meta(snapshot: &Value) -> CachedTopology {
+    if crate::tcc_broker::is_in_process_broker_dispatch() {
+        return CachedTopology {
+            topology: Arc::new(derive_routing(snapshot)),
+            cache_meta: None,
+        };
+    }
+
+    let fingerprint = build_routing_fingerprint(snapshot);
+    let cache = ROUTING_CACHE.get_or_init(|| Mutex::new(RoutingCacheState::default()));
+    let now = routing_cache_now();
+
+    let hit = {
+        let state = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .entries
+            .get(&fingerprint)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| {
+                (
+                    entry.topology.clone(),
+                    entry.id,
+                    entry.expires_at,
+                    entry.witness.clone(),
+                )
+            })
+    };
+
+    if let Some((topology, id, expires_at, witness)) = hit {
+        let epoch_valid = !witness.uses_broker_toplevel
+            || git_status_invalidation_epoch() == witness.git_status_invalidation_epoch;
+        let fs_valid = epoch_valid
+            && witness
+                .ordinary_git
+                .iter()
+                .all(|item| item.is_valid(fingerprint.is_broker_child));
+        if fs_valid {
+            return CachedTopology {
+                topology,
+                cache_meta: Some(CachedTopologyMeta { id, expires_at }),
+            };
+        }
+    }
+
+    let started_clear_epoch = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear_epoch;
+    let started_git_epoch = git_status_invalidation_epoch();
+    let started_at = routing_cache_now();
+
+    #[cfg(test)]
+    let _depth_guard = DeriveRoutingDepthGuard::enter();
+    #[cfg(test)]
+    ROUTING_CACHE_DERIVES.with(|count| count.set(count.get() + 1));
+
+    let (topology, witness, broker_expires_cap, cacheable) =
+        derive_inner_for_cache(snapshot, started_at, started_git_epoch);
+    let topology = Arc::new(topology);
+
+    #[cfg(test)]
+    if let Some(hook) = ROUTING_DERIVE_TEST_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        hook();
+    }
+
+    let base_expires = started_at + ROUTING_CACHE_TTL;
+    let expires_at = broker_expires_cap.map_or(base_expires, |cap| base_expires.min(cap));
+    let git_epoch_ok =
+        !witness.uses_broker_toplevel || git_status_invalidation_epoch() == started_git_epoch;
+    let now_after = routing_cache_now();
+
+    if !cacheable || !git_epoch_ok || now_after >= expires_at {
+        return CachedTopology {
+            topology,
+            cache_meta: None,
+        };
+    }
+
+    let mut state = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.clear_epoch != started_clear_epoch {
+        return CachedTopology {
+            topology,
+            cache_meta: None,
+        };
+    }
+    if state.entries.len() >= ROUTING_CACHE_CAP && !state.entries.contains_key(&fingerprint) {
+        state
+            .entries
+            .retain(|_, entry| entry.expires_at > now_after);
+        if state.entries.len() >= ROUTING_CACHE_CAP && !state.entries.contains_key(&fingerprint) {
+            state.entries.clear();
+        }
+    }
+    let id = state.next_id;
+    state.next_id = state.next_id.saturating_add(1);
+    state.entries.insert(
+        fingerprint,
+        RoutingCacheEntry {
+            id,
+            expires_at,
+            topology: topology.clone(),
+            witness,
+        },
+    );
+
+    CachedTopology {
+        topology,
+        cache_meta: Some(CachedTopologyMeta { id, expires_at }),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct RoutingClockGuard {
+    previous: u64,
+}
+
+#[cfg(test)]
+impl RoutingClockGuard {
+    pub(crate) fn new() -> Self {
+        let previous = ROUTING_CLOCK_OFFSET_MS.with(std::cell::Cell::get);
+        Self { previous }
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        ROUTING_CLOCK_OFFSET_MS
+            .with(|cell| cell.set(cell.get().saturating_add(by.as_millis() as u64)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for RoutingClockGuard {
+    fn drop(&mut self) {
+        ROUTING_CLOCK_OFFSET_MS.with(|cell| cell.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn routing_cache_derive_count() -> usize {
+    ROUTING_CACHE_DERIVES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_routing_cache_derive_count() {
+    ROUTING_CACHE_DERIVES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn routing_cache_len() -> usize {
+    ROUTING_CACHE
+        .get()
+        .map(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entries
+                .len()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_routing_cache_for_tests() {
+    assert!(
+        crate::test_env::lock_is_owned_by_current_thread(),
+        "clear_routing_cache_for_tests outside a held test_env::lock() guard"
+    );
+    if let Some(cache) = ROUTING_CACHE.get() {
+        let mut state = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.entries.clear();
+        state.clear_epoch = state.clear_epoch.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_next_routing_derive_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+    *ROUTING_DERIVE_TEST_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+}
+
 /// Broker input for directories a non-TUI source has already proven.
 ///
 /// `derive_inner` and the TCC broker both read pane cwds from a snapshot.
@@ -800,6 +1123,146 @@ fn derive_inner(snapshot: &Value, include_git_status: bool) -> ProjectTopology {
     }
 }
 
+fn build_routing_fingerprint(snapshot: &Value) -> RoutingFingerprint {
+    let mut declared_roots: Vec<(String, PathBuf)> =
+        declared_workspace_roots(snapshot).into_iter().collect();
+    declared_roots.sort();
+
+    let mut protected_repo_storage: Vec<PathBuf> = array(snapshot, "workspaces")
+        .iter()
+        .filter_map(|workspace| {
+            let worktree = workspace.get("worktree")?.as_object()?;
+            let checkout = worktree
+                .get("checkout_path")
+                .and_then(Value::as_str)
+                .or_else(|| worktree.get("path").and_then(Value::as_str))?;
+            let protected_repo = ["repo_key", "repo_root"]
+                .into_iter()
+                .filter_map(|field| worktree.get(field).and_then(Value::as_str))
+                .any(|repo_path| {
+                    crate::macos_permissions::is_protected_user_path_lexical(Path::new(repo_path))
+                });
+            protected_repo.then(|| PathBuf::from(checkout))
+        })
+        .collect();
+    protected_repo_storage.sort();
+    protected_repo_storage.dedup();
+
+    let mut pane_to_workspace: Vec<(String, String)> =
+        pane_workspaces(snapshot).into_iter().collect();
+    pane_to_workspace.sort();
+
+    let pane_cwds_map = pane_cwds(snapshot);
+    let has_relative_cwd = pane_cwds_map.values().any(|cwd| !cwd.is_absolute());
+    let pane_cwds: Vec<(String, PathBuf)> = pane_cwds_map.into_iter().collect();
+
+    RoutingFingerprint {
+        declared_roots,
+        protected_repo_storage,
+        pane_to_workspace,
+        pane_cwds,
+        home: home_dir(),
+        process_cwd: has_relative_cwd
+            .then(|| std::env::current_dir().ok())
+            .flatten(),
+        is_broker_child: crate::tcc_broker::is_broker_child_process(),
+        in_process_readonly_enabled: crate::tcc_broker::in_process_readonly_enabled(),
+        managed_host_protected_roots_ready:
+            crate::tcc_auth::managed_host_protected_roots_ready_cached(),
+    }
+}
+
+fn derive_inner_for_cache(
+    snapshot: &Value,
+    started_at: Instant,
+    started_git_epoch: u64,
+) -> (ProjectTopology, RoutingWitness, Option<Instant>, bool) {
+    let pane_to_workspace = pane_workspaces(snapshot);
+    let pane_cwds = pane_cwds(snapshot);
+    let declared_roots = declared_workspace_roots(snapshot);
+    let home = home_dir();
+
+    let mut ordinary_witnesses: BTreeMap<PathBuf, OrdinaryGitWitness> = BTreeMap::new();
+    let mut uses_broker_toplevel = false;
+    let mut broker_expires_cap: Option<Instant> = None;
+    let mut cacheable = true;
+
+    let mut grouped =
+        BTreeMap::<PathBuf, (Option<&'static str>, BTreeSet<String>, BTreeSet<PathBuf>)>::new();
+    for (pane_id, cwd) in pane_cwds {
+        let git_root = if let Some(root) =
+            declared_git_root(&pane_id, &cwd, &pane_to_workspace, &declared_roots)
+        {
+            Some(root)
+        } else if should_use_broker_for_toplevel(snapshot, &cwd) {
+            uses_broker_toplevel = true;
+            if !implicit_broker_git_probe_allowed(snapshot, &cwd) {
+                let cap = started_at + BROKER_ROUTING_CACHE_TTL;
+                broker_expires_cap = Some(broker_expires_cap.map_or(cap, |prev| prev.min(cap)));
+                None
+            } else {
+                let root = cached_git_status(snapshot, &cwd).map(|status| status.root);
+                match git_status_entry_remaining_ttl(&cwd) {
+                    Some(remaining) => {
+                        let cap = (started_at + BROKER_ROUTING_CACHE_TTL)
+                            .min(routing_cache_now() + remaining);
+                        broker_expires_cap =
+                            Some(broker_expires_cap.map_or(cap, |prev| prev.min(cap)));
+                    }
+                    None => {
+                        cacheable = false;
+                    }
+                }
+                root
+            }
+        } else {
+            let (root, witness) = git_toplevel_with_witness(&cwd);
+            ordinary_witnesses.entry(cwd.clone()).or_insert(witness);
+            root
+        };
+
+        let (root, vcs) = match git_root {
+            Some(root) => (root, Some("git")),
+            None => (cwd.clone(), None),
+        };
+        let entry = grouped
+            .entry(root.clone())
+            .or_insert_with(|| (vcs, BTreeSet::new(), BTreeSet::new()));
+        entry.1.insert(pane_id.clone());
+        entry.2.insert(cwd);
+    }
+
+    let projects = grouped
+        .into_iter()
+        .map(|(root, (vcs, pane_ids, cwds))| {
+            let managed = vcs.is_some() && !is_unmanaged_root(&root, home.as_deref());
+            let info = ProjectInfo {
+                root: root.clone(),
+                vcs,
+                managed,
+                dirty: false,
+                changed_files: 0,
+                git_status_observed: false,
+                git_status_source: None,
+                pane_ids: pane_ids.into_iter().collect(),
+                cwds: cwds.into_iter().collect(),
+            };
+            (root, info)
+        })
+        .collect();
+
+    let topology = ProjectTopology {
+        projects,
+        pane_to_workspace,
+    };
+    let witness = RoutingWitness {
+        ordinary_git: ordinary_witnesses.into_values().collect(),
+        uses_broker_toplevel,
+        git_status_invalidation_epoch: started_git_epoch,
+    };
+    (topology, witness, broker_expires_cap, cacheable)
+}
+
 fn declared_workspace_roots(snapshot: &Value) -> HashMap<String, PathBuf> {
     array(snapshot, "workspaces")
         .iter()
@@ -933,6 +1396,85 @@ fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
     }
 
     None
+}
+
+fn git_toplevel_with_witness(cwd: &Path) -> (Option<PathBuf>, OrdinaryGitWitness) {
+    let mut no_git_dirs = Vec::new();
+    let Some(mut current) = absolute_path(cwd) else {
+        return (
+            None,
+            OrdinaryGitWitness {
+                #[cfg(target_os = "macos")]
+                cwd: cwd.to_path_buf(),
+                no_git_dirs,
+                git_root: None,
+                stopped_at_protected: None,
+            },
+        );
+    };
+    loop {
+        if crate::macos_permissions::runtime_must_not_probe(&current) {
+            return (
+                None,
+                OrdinaryGitWitness {
+                    #[cfg(target_os = "macos")]
+                    cwd: cwd.to_path_buf(),
+                    no_git_dirs,
+                    git_root: None,
+                    stopped_at_protected: Some(current),
+                },
+            );
+        }
+        if current.join(".git").exists() {
+            return (
+                Some(current.clone()),
+                OrdinaryGitWitness {
+                    #[cfg(target_os = "macos")]
+                    cwd: cwd.to_path_buf(),
+                    no_git_dirs,
+                    git_root: Some(current),
+                    stopped_at_protected: None,
+                },
+            );
+        }
+        no_git_dirs.push(current.clone());
+        if !current.pop() {
+            break;
+        }
+    }
+
+    (
+        None,
+        OrdinaryGitWitness {
+            #[cfg(target_os = "macos")]
+            cwd: cwd.to_path_buf(),
+            no_git_dirs,
+            git_root: None,
+            stopped_at_protected: None,
+        },
+    )
+}
+
+fn git_status_invalidation_epoch() -> u64 {
+    GIT_STATUS_CACHE
+        .get()
+        .map(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .invalidation_epoch
+        })
+        .unwrap_or(0)
+}
+
+fn git_status_entry_remaining_ttl(key: &Path) -> Option<Duration> {
+    let cache = GIT_STATUS_CACHE.get()?;
+    let state = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = state.entries.get(key)?;
+    let now = cache_now();
+    (entry.expires_at > now).then(|| entry.expires_at.saturating_duration_since(now))
 }
 
 fn git_toplevel_bounded(cwd: &Path) -> Option<PathBuf> {
@@ -3327,5 +3869,534 @@ mod tests {
         assert!(after.projects[&declared_repo].dirty);
         assert!(after.projects[&protected_worktree].git_status_observed);
         assert!(after.projects[&protected_worktree].dirty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_routing_cache_rejects_stale_git_root_across_all_surfaces_when_dot_git_removed() {
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+
+        let base = temp_dir();
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        let state_dir = base.join("exec-state");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        let sibling = repo.join("sibling.txt");
+        let child = sub.join("child.txt");
+        fs::write(&sibling, "before\n").unwrap();
+        fs::write(&child, "child\n").unwrap();
+
+        let snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": sub}],
+            "agents": [],
+        });
+
+        let _ = derive_routing_cached(&snap);
+        let initial_read = crate::fs_tools::read(&snap, &json!({"path": sibling}));
+        assert_eq!(initial_read["ok"], true, "initial read: {initial_read}");
+
+        fs::remove_dir_all(repo.join(".git")).unwrap();
+
+        let read_after = crate::fs_tools::read(&snap, &json!({"path": sibling}));
+        assert_eq!(read_after["ok"], false);
+        assert_eq!(read_after["reason"], "outside_managed_roots");
+
+        let patch_text = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch",
+            sibling.display()
+        );
+        let patch_after = crate::fs_patch::apply(
+            &snap,
+            &json!({"root": repo, "patch": patch_text, "confirm_dirty": true}),
+        );
+        assert_eq!(patch_after["ok"], false);
+        assert_eq!(patch_after["reason"], "outside_managed_roots");
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), "before\n");
+
+        let edit_sibling = crate::fs_mutation::edit(
+            &snap,
+            &json!({"path": sibling, "old_string": "before", "new_string": "after", "confirm_dirty": true}),
+        );
+        assert_eq!(edit_sibling["reason"], "outside_managed_roots");
+
+        let write_sibling = crate::fs_mutation::write(
+            &snap,
+            &json!({"path": sibling, "content": "after\n", "overwrite": true, "confirm_dirty": true}),
+        );
+        assert_eq!(write_sibling["reason"], "outside_managed_roots");
+
+        let edit_child = crate::fs_mutation::edit(
+            &snap,
+            &json!({"path": child, "old_string": "child", "new_string": "changed", "confirm_dirty": true}),
+        );
+        assert_eq!(
+            edit_child["reason"],
+            "operational_root_mutation_unsupported"
+        );
+
+        let write_child = crate::fs_mutation::write(
+            &snap,
+            &json!({"path": child, "content": "changed\n", "overwrite": true, "confirm_dirty": true}),
+        );
+        assert_eq!(
+            write_child["reason"],
+            "operational_root_mutation_unsupported"
+        );
+
+        let registry = crate::exec_sessions::ExecRegistry::new(state_dir).unwrap();
+        let exec_start = crate::exec_tools::start_core(
+            &snap,
+            &registry,
+            &json!({"root": repo, "command": "echo hi"}),
+        );
+        assert_eq!(exec_start["ok"], false);
+        assert_eq!(exec_start["reason"], "outside_managed_roots");
+
+        let store = Arc::new(Mutex::new(
+            crate::state_store::StateStore::open(":memory:").unwrap(),
+        ));
+        let util_explicit = crate::utility_exec::run_durable_for_core(
+            &snap,
+            &registry,
+            &store,
+            &json!({"workspace": "w1", "project_root": repo, "command": "echo hi"}),
+        );
+        assert_eq!(util_explicit["ok"], false);
+        assert_eq!(util_explicit["reason"], "project_root_not_in_workspace");
+        let candidates = util_explicit["candidates"].as_array().unwrap();
+        assert!(candidates.contains(&json!(sub.to_string_lossy())));
+        assert!(!candidates.contains(&json!(repo.to_string_lossy())));
+
+        let util_implicit = crate::utility_exec::run_durable_for_core(
+            &snap,
+            &registry,
+            &store,
+            &json!({"workspace": "w1", "command": "pwd"}),
+        );
+        assert_eq!(util_implicit["ok"], true, "util_implicit: {util_implicit}");
+        assert_eq!(util_implicit["project_root"], json!(sub.to_string_lossy()));
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_routing_cache_allows_write_and_patch_when_operational_root_gains_dot_git() {
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+
+        let base = temp_dir();
+        let root = base.join("op-to-git");
+        fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.txt");
+        fs::write(&note, "v1\n").unwrap();
+
+        let snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}],
+            "agents": [],
+        });
+
+        let before_write = crate::fs_mutation::write(
+            &snap,
+            &json!({"path": note, "content": "v2\n", "overwrite": true, "confirm_dirty": true}),
+        );
+        assert_eq!(
+            before_write["reason"],
+            "operational_root_mutation_unsupported"
+        );
+
+        run_test_git(&root, &["init", "-q"]);
+
+        let patch_text = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-v1\n+v2\n*** End Patch",
+            note.display()
+        );
+        let patch_after = crate::fs_patch::apply(
+            &snap,
+            &json!({"root": root, "patch": patch_text, "confirm_dirty": true}),
+        );
+        assert_eq!(patch_after["ok"], true, "patch_after: {patch_after}");
+
+        let write_after = crate::fs_mutation::write(
+            &snap,
+            &json!({"path": note, "content": "v3\n", "overwrite": true, "confirm_dirty": true}),
+        );
+        assert_eq!(write_after["ok"], true, "write_after: {write_after}");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn user_routing_cache_keeps_declared_checkout_without_dot_git_writable_matching_main() {
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+
+        let base = temp_dir();
+        let root = base.join("declared-no-git");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("file.txt");
+        fs::write(&file, "v1\n").unwrap();
+
+        let snap = json!({
+            "workspaces": [{
+                "workspace_id": "w1",
+                "worktree": {"checkout_path": root},
+            }],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}],
+            "agents": [],
+        });
+
+        reset_routing_cache_derive_count();
+        let first = derive_routing_cached(&snap);
+        let second = derive_routing_cached(&snap);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "declared checkout must hit cache"
+        );
+        assert_eq!(routing_cache_derive_count(), 1);
+
+        let patch_text = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-v1\n+v2\n*** End Patch",
+            file.display()
+        );
+        let patch_res = crate::fs_patch::apply(
+            &snap,
+            &json!({"root": root, "patch": patch_text, "confirm_dirty": true}),
+        );
+        assert_eq!(patch_res["ok"], true, "patch_res: {patch_res}");
+
+        let write_res = crate::fs_mutation::write(
+            &snap,
+            &json!({"path": file, "content": "v3\n", "overwrite": true, "confirm_dirty": true}),
+        );
+        assert_eq!(write_res["ok"], true, "write_res: {write_res}");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_routing_cache_hits_on_scroll_misses_on_routing_inputs_and_distinguishes_git_vs_operational_probes()
+     {
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+        crate::fs_security::clear_resolution_faults();
+
+        let base = temp_dir();
+        let git_root = base.join("git-repo");
+        let op_root = base.join("op-dir");
+        fs::create_dir_all(&git_root).unwrap();
+        fs::create_dir_all(&op_root).unwrap();
+        run_test_git(&git_root, &["init", "-q"]);
+
+        let git_snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": git_root, "scroll_offset": 0}],
+            "agents": [],
+        });
+        let git_snap_scroll = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": git_root, "scroll_offset": 42}],
+            "agents": [],
+        });
+
+        reset_routing_cache_derive_count();
+        crate::fs_security::clear_resolution_faults();
+        let t1 = derive_routing_cached(&git_snap);
+        let r1 = crate::fs_security::validated_roots_cached(&git_snap);
+        assert_eq!(routing_cache_derive_count(), 1);
+        crate::fs_security::clear_resolution_faults();
+
+        let t2 = derive_routing_cached(&git_snap_scroll);
+        let r2 = crate::fs_security::validated_roots_cached(&git_snap_scroll);
+        assert!(Arc::ptr_eq(&t1, &t2));
+        assert!(Arc::ptr_eq(&r1, &r2));
+        assert_eq!(routing_cache_derive_count(), 1);
+        assert_eq!(
+            crate::fs_security::resolution_count(&git_root),
+            0,
+            "Git root hit must perform 0 resolution probes"
+        );
+
+        let op_snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": op_root, "scroll_offset": 0}],
+            "agents": [],
+        });
+        let op_snap_scroll = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": op_root, "scroll_offset": 99}],
+            "agents": [],
+        });
+
+        let _ = crate::fs_security::validated_roots_cached(&op_snap);
+        assert!(crate::fs_security::resolution_count(&op_root) >= 1);
+        crate::fs_security::clear_resolution_faults();
+        let before_op_hit = routing_cache_derive_count();
+        let op_r2 = crate::fs_security::validated_roots_cached(&op_snap_scroll);
+        assert_eq!(op_r2.as_slice(), std::slice::from_ref(&op_root));
+        assert_eq!(routing_cache_derive_count(), before_op_hit);
+        assert_eq!(
+            crate::fs_security::resolution_count(&op_root),
+            1,
+            "operational root hit must perform exactly 1 bounded witness check"
+        );
+
+        // Changing routing inputs must immediately miss:
+        // 1) declared checkout_path
+        let before = routing_cache_derive_count();
+        let _ = derive_routing_cached(&json!({
+            "workspaces": [{"workspace_id": "w1", "worktree": {"checkout_path": git_root}}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": git_root}],
+            "agents": [],
+        }));
+        assert_eq!(routing_cache_derive_count(), before + 1);
+
+        // 2) protected repo_key/repo_root even without workspace_id
+        #[cfg(target_os = "macos")]
+        {
+            let protected_repo_key = home_dir().unwrap().join("Documents/protected-repo-key");
+            let before = routing_cache_derive_count();
+            let _ = derive_routing_cached(&json!({
+                "workspaces": [{"worktree": {"checkout_path": git_root, "repo_key": protected_repo_key}}],
+                "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": git_root}],
+                "agents": [],
+            }));
+            assert_eq!(routing_cache_derive_count(), before + 1);
+        }
+
+        // 3) pane_to_workspace
+        let before = routing_cache_derive_count();
+        let _ = derive_routing_cached(&json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w2", "cwd": git_root}],
+            "agents": [],
+        }));
+        assert_eq!(routing_cache_derive_count(), before + 1);
+
+        // 4) pane cwd
+        let before = routing_cache_derive_count();
+        let _ = derive_routing_cached(&json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": base}],
+            "agents": [],
+        }));
+        assert_eq!(routing_cache_derive_count(), before + 1);
+
+        // 5) HOME change
+        let _home_guard = TestHomeRestore(std::env::var_os("HOME"));
+        let other_home = base.join("other-home");
+        fs::create_dir_all(&other_home).unwrap();
+        unsafe {
+            std::env::set_var("HOME", &other_home);
+        }
+        let before = routing_cache_derive_count();
+        let _ = derive_routing_cached(&git_snap);
+        assert_eq!(routing_cache_derive_count(), before + 1);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn user_routing_cache_enforces_cap_ttl_unpublished_fence_and_test_env_lock_guard() {
+        // Test-env lock guard check on a thread that does not own test_env::lock()
+        let unguarded_routing = std::thread::spawn(|| {
+            clear_routing_cache_for_tests();
+        })
+        .join();
+        assert!(
+            unguarded_routing.is_err(),
+            "clear_routing_cache_for_tests must panic without test_env::lock()"
+        );
+        let unguarded_roots = std::thread::spawn(|| {
+            crate::fs_security::clear_validated_roots_cache_for_tests();
+        })
+        .join();
+        assert!(
+            unguarded_roots.is_err(),
+            "clear_validated_roots_cache_for_tests must panic without test_env::lock()"
+        );
+
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+
+        let base = temp_dir();
+        fs::create_dir_all(&base).unwrap();
+
+        // CAP bound check
+        for idx in 0..(ROUTING_CACHE_CAP + 4) {
+            let dir = base.join(format!("cap-{idx}"));
+            fs::create_dir_all(&dir).unwrap();
+            let snap = json!({
+                "workspaces": [{"workspace_id": "w1", "worktree": {"checkout_path": dir}}],
+                "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": dir}],
+                "agents": [],
+            });
+            let _ = derive_routing_cached(&snap);
+        }
+        assert!(routing_cache_len() > 0);
+        assert!(routing_cache_len() <= ROUTING_CACHE_CAP);
+
+        // TTL check via RoutingClockGuard
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+        let ttl_dir = base.join("ttl-dir");
+        fs::create_dir_all(&ttl_dir).unwrap();
+        let ttl_snap = json!({
+            "workspaces": [{"workspace_id": "w1", "worktree": {"checkout_path": ttl_dir}}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": ttl_dir}],
+            "agents": [],
+        });
+        reset_routing_cache_derive_count();
+        {
+            let clock = RoutingClockGuard::new();
+            let _ = derive_routing_cached(&ttl_snap);
+            assert_eq!(routing_cache_derive_count(), 1);
+            clock.advance(ROUTING_CACHE_TTL + Duration::from_millis(1));
+            let _ = derive_routing_cached(&ttl_snap);
+            assert_eq!(routing_cache_derive_count(), 2);
+        }
+
+        // Slow-derivation unpublished fence: clear mid-derivation -> cache_meta.is_none() & Layer 2 stays empty
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+        set_next_routing_derive_hook(Some(Box::new(|| {
+            clear_routing_cache_for_tests();
+        })));
+        let res = derive_routing_cached_with_meta(&ttl_snap);
+        assert!(
+            res.cache_meta.is_none(),
+            "mid-derivation clear must prevent publishing into ROUTING_CACHE"
+        );
+        assert_eq!(routing_cache_len(), 0);
+        let _ = crate::fs_security::validated_roots_cached(&ttl_snap);
+        // After a fresh non-interrupted call, Layer 2 caches; so check directly with hook:
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+        set_next_routing_derive_hook(Some(Box::new(|| {
+            clear_routing_cache_for_tests();
+        })));
+        let _ = crate::fs_security::validated_roots_cached(&ttl_snap);
+        assert_eq!(routing_cache_len(), 0);
+        assert_eq!(crate::fs_security::validated_roots_cache_len(), 0);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_routing_cache_keeps_target_symlink_escape_and_secret_denial_live() {
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+
+        let base = temp_dir();
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        let outside_file = outside.join("leak.txt");
+        fs::write(&outside_file, "secret\n").unwrap();
+
+        let snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": repo}],
+            "agents": [],
+        });
+
+        reset_routing_cache_derive_count();
+        let _ = derive_routing_cached(&snap);
+        assert_eq!(routing_cache_derive_count(), 1);
+
+        let link = repo.join("escape.txt");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        let escape_res = crate::fs_tools::read(&snap, &json!({"path": link}));
+        assert_eq!(escape_res["reason"], "symlink_escape");
+
+        let env_file = repo.join(".env");
+        fs::write(&env_file, "TOKEN=123\n").unwrap();
+        let secret_res = crate::fs_tools::read(&snap, &json!({"path": env_file}));
+        assert_eq!(secret_res["reason"], "secret_path_denied");
+        assert_eq!(routing_cache_derive_count(), 1);
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_routing_cache_caps_protected_broker_entry_to_git_status_ttl_and_invalidates_immediately()
+     {
+        let _env_guard = crate::test_env::lock();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+        invalidate_git_status_cache_all();
+
+        let (_dir_cleanup, _home_guard, _base, home) = setup_test_home();
+        let repo = home.join("Documents/protected-cache-repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_test_git(&repo, &["init", "-q"]);
+        let (_controller, _host_tcc_guard) =
+            activate_test_host_tcc(&home, 60_000, true, Arc::new(|| 1_700_000_000_000));
+        let snap = test_workspace_snapshot(&repo, None);
+
+        // Populate GIT_STATUS_CACHE first, then advance git_status_clock by 150ms (100ms remaining).
+        let _ = derive(&snap);
+        advance_git_status_clock(Duration::from_millis(150));
+
+        // Shift thread-local routing clock too, proving dual-clock alignment.
+        let _routing_clock = RoutingClockGuard::new();
+        _routing_clock.advance(Duration::from_millis(500));
+
+        reset_routing_cache_derive_count();
+        let first = derive_routing_cached_with_meta(&snap);
+        let meta = first
+            .cache_meta
+            .expect("published broker status must allow caching");
+        assert!(
+            meta.expires_at <= routing_cache_now() + Duration::from_millis(100),
+            "broker routing entry must cap expires_at to remaining GIT_STATUS_CACHE TTL"
+        );
+        assert_eq!(routing_cache_derive_count(), 1);
+
+        // Still valid before 100ms elapses
+        let hit = derive_routing_cached_with_meta(&snap);
+        assert!(hit.cache_meta.is_some());
+        assert_eq!(routing_cache_derive_count(), 1);
+
+        // Advancing git_status_clock by 101ms expires both GIT_STATUS_CACHE and routing entry (no 250+250ms stack)
+        advance_git_status_clock(Duration::from_millis(101));
+        let after_expiry = derive_routing_cached_with_meta(&snap);
+        assert_eq!(routing_cache_derive_count(), 2);
+        assert!(after_expiry.cache_meta.is_some());
+
+        // Immediate invalidation via invalidate_git_status_cache_for_path
+        invalidate_git_status_cache_for_path(&repo);
+        let after_inval = derive_routing_cached_with_meta(&snap);
+        assert_eq!(routing_cache_derive_count(), 3);
+        let _ = after_inval;
+
+        // In-process broker dispatch bypasses both Layer 1 and Layer 2
+        let hello = repo.join("hello.txt");
+        fs::write(&hello, "hello\n").unwrap();
+        let _tcc_guard = crate::tcc_broker::InProcessTccGuard::activate();
+        clear_routing_cache_for_tests();
+        crate::fs_security::clear_validated_roots_cache_for_tests();
+        let fs_val = crate::tcc_broker::route_fs_git("fs_read", &snap, &json!({"path": hello}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs_val["ok"], true, "unexpected fs_read: {fs_val}");
+        assert_eq!(routing_cache_len(), 0);
+        assert_eq!(crate::fs_security::validated_roots_cache_len(), 0);
     }
 }

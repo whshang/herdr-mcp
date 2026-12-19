@@ -1,6 +1,9 @@
 use crate::projects::{self, ProjectTopology};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct ManagedPath {
@@ -170,19 +173,394 @@ pub fn validated_roots_from(topology: &ProjectTopology) -> Vec<PathBuf> {
         .collect()
 }
 
+pub fn validated_roots_cached(snapshot: &Value) -> Arc<Vec<PathBuf>> {
+    let cached = projects::derive_routing_cached_with_meta(snapshot);
+    validated_roots_from_cached(&cached)
+}
+
+const VALIDATED_ROOTS_CACHE_CAP: usize = 32;
+
+#[derive(Debug, Clone)]
+struct HomeWitness {
+    home: PathBuf,
+    expected_real: Option<PathBuf>,
+    #[cfg(unix)]
+    expected_identity: Option<FileIdentity>,
+}
+
+impl HomeWitness {
+    fn capture(home: &Path) -> Self {
+        #[cfg(unix)]
+        let resolved = resolve_home_ancestor_bounded(home, home);
+        #[cfg(not(unix))]
+        let resolved = resolve_bounded(home);
+        let expected_real = match resolved {
+            ResolvedPath::Verified(real) => Some(real),
+            _ => None,
+        };
+        #[cfg(unix)]
+        let expected_identity = expected_real
+            .as_deref()
+            .and_then(|real| witness_metadata(real, Some(home)))
+            .and_then(|meta| file_identity(&meta));
+        Self {
+            home: home.to_path_buf(),
+            expected_real,
+            #[cfg(unix)]
+            expected_identity,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        if home_dir().as_deref() != Some(self.home.as_path()) {
+            return false;
+        }
+        #[cfg(unix)]
+        let resolved = resolve_home_ancestor_bounded(&self.home, &self.home);
+        #[cfg(not(unix))]
+        let resolved = resolve_bounded(&self.home);
+        let ResolvedPath::Verified(real) = resolved else {
+            return false;
+        };
+        if self.expected_real.as_ref() != Some(&real) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let identity =
+                witness_metadata(&real, Some(&self.home)).and_then(|meta| file_identity(&meta));
+            if identity.is_none() || identity != self.expected_identity {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OperationalRootWitness {
+    root: PathBuf,
+    expected_real: Option<PathBuf>,
+    #[cfg(unix)]
+    expected_identity: Option<FileIdentity>,
+    extra_cwds: Vec<PathBuf>,
+}
+
+impl OperationalRootWitness {
+    fn is_valid(&self, home: Option<&Path>) -> bool {
+        let Some(expected_real) = &self.expected_real else {
+            return true;
+        };
+        let ResolvedPath::Verified(real) = resolve_bounded(&self.root) else {
+            return false;
+        };
+        if &real != expected_real {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Some(meta) = witness_metadata(&real, home) else {
+                return false;
+            };
+            if !meta.is_dir() {
+                return false;
+            }
+            let identity = file_identity(&meta);
+            if identity.is_none() || identity != self.expected_identity {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = home;
+            if !real.is_dir() {
+                return false;
+            }
+        }
+        for cwd in &self.extra_cwds {
+            match resolve_bounded(cwd) {
+                ResolvedPath::Verified(cwd_real) if &cwd_real == expected_real => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+#[cfg(unix)]
+fn witness_metadata(real: &Path, home: Option<&Path>) -> Option<std::fs::Metadata> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_permissions::bounded_resolved_metadata(real, home).and_then(Result::ok)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = home;
+        std::fs::metadata(real).ok()
+    }
+}
+
+struct ValidatedRootsCacheEntry {
+    expires_at: Instant,
+    roots: Arc<Vec<PathBuf>>,
+    roots_with_kinds: Arc<Vec<(PathBuf, Option<RootKind>)>>,
+    home_witness: Option<HomeWitness>,
+    operational_witnesses: Vec<OperationalRootWitness>,
+}
+
+#[derive(Default)]
+struct ValidatedRootsCacheState {
+    entries: HashMap<u64, ValidatedRootsCacheEntry>,
+    clear_epoch: u64,
+}
+
+static VALIDATED_ROOTS_CACHE: OnceLock<Mutex<ValidatedRootsCacheState>> = OnceLock::new();
+
+#[cfg(test)]
+fn has_active_resolution_faults() -> bool {
+    RESOLUTION_FAULTS.with(|faults| !faults.borrow().is_empty())
+}
+
+struct CachedValidatedRoots {
+    roots: Arc<Vec<PathBuf>>,
+    roots_with_kinds: Arc<Vec<(PathBuf, Option<RootKind>)>>,
+}
+
+struct ComputedValidatedRoots {
+    entries: Vec<(PathBuf, RootKind)>,
+    home_witness: Option<HomeWitness>,
+    operational_witnesses: Vec<OperationalRootWitness>,
+    all_operational_validated: bool,
+    has_delegated: bool,
+}
+
+fn validated_roots_cache_lookup_or_compute(
+    cached: &projects::CachedTopology,
+) -> CachedValidatedRoots {
+    #[cfg(test)]
+    if has_active_resolution_faults() {
+        let with_kinds = Arc::new(validated_roots_with_optional_kinds(&cached.topology));
+        let roots = Arc::new(with_kinds.iter().map(|(root, _)| root.clone()).collect());
+        return CachedValidatedRoots {
+            roots,
+            roots_with_kinds: with_kinds,
+        };
+    }
+
+    let Some(meta) = cached.cache_meta else {
+        let with_kinds = Arc::new(validated_roots_with_optional_kinds(&cached.topology));
+        let roots = Arc::new(with_kinds.iter().map(|(root, _)| root.clone()).collect());
+        return CachedValidatedRoots {
+            roots,
+            roots_with_kinds: with_kinds,
+        };
+    };
+
+    let cache =
+        VALIDATED_ROOTS_CACHE.get_or_init(|| Mutex::new(ValidatedRootsCacheState::default()));
+    let now = projects::routing_cache_now();
+    let hit = {
+        let state = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .entries
+            .get(&meta.id)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| {
+                (
+                    entry.roots.clone(),
+                    entry.roots_with_kinds.clone(),
+                    entry.home_witness.clone(),
+                    entry.operational_witnesses.clone(),
+                )
+            })
+    };
+
+    if let Some((roots, roots_with_kinds, home_witness, op_witnesses)) = hit {
+        let home_ok = home_witness.as_ref().is_none_or(HomeWitness::is_valid);
+        let home_ref = home_witness.as_ref().map(|item| item.home.as_path());
+        let ops_ok = home_ok && op_witnesses.iter().all(|w| w.is_valid(home_ref));
+        if ops_ok {
+            return CachedValidatedRoots {
+                roots,
+                roots_with_kinds,
+            };
+        }
+    }
+
+    let started_clear_epoch = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear_epoch;
+    let started_at = projects::routing_cache_now();
+
+    let computed = compute_validated_roots_with_witnesses(&cached.topology);
+    let roots_with_kinds = Arc::new(
+        computed
+            .entries
+            .into_iter()
+            .map(|(root, kind)| (root, Some(kind)))
+            .collect::<Vec<_>>(),
+    );
+    let roots = Arc::new(
+        roots_with_kinds
+            .iter()
+            .map(|(root, _)| root.clone())
+            .collect::<Vec<_>>(),
+    );
+
+    if !computed.all_operational_validated {
+        return CachedValidatedRoots {
+            roots,
+            roots_with_kinds,
+        };
+    }
+
+    let effective_expires_at = if computed.has_delegated {
+        meta.expires_at
+            .min(started_at + projects::BROKER_ROUTING_CACHE_TTL)
+    } else {
+        meta.expires_at
+    };
+    let now_after = projects::routing_cache_now();
+    if now_after >= effective_expires_at {
+        return CachedValidatedRoots {
+            roots,
+            roots_with_kinds,
+        };
+    }
+
+    let mut state = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.clear_epoch != started_clear_epoch {
+        return CachedValidatedRoots {
+            roots,
+            roots_with_kinds,
+        };
+    }
+    if state.entries.len() >= VALIDATED_ROOTS_CACHE_CAP && !state.entries.contains_key(&meta.id) {
+        state
+            .entries
+            .retain(|_, entry| entry.expires_at > now_after);
+        if state.entries.len() >= VALIDATED_ROOTS_CACHE_CAP {
+            state.entries.clear();
+        }
+    }
+    state.entries.insert(
+        meta.id,
+        ValidatedRootsCacheEntry {
+            expires_at: effective_expires_at,
+            roots: roots.clone(),
+            roots_with_kinds: roots_with_kinds.clone(),
+            home_witness: computed.home_witness,
+            operational_witnesses: computed.operational_witnesses,
+        },
+    );
+
+    CachedValidatedRoots {
+        roots,
+        roots_with_kinds,
+    }
+}
+
+pub(crate) fn validated_roots_from_cached(cached: &projects::CachedTopology) -> Arc<Vec<PathBuf>> {
+    validated_roots_cache_lookup_or_compute(cached).roots
+}
+
+fn validated_roots_with_optional_kinds_cached(
+    cached: &projects::CachedTopology,
+) -> Arc<Vec<(PathBuf, Option<RootKind>)>> {
+    validated_roots_cache_lookup_or_compute(cached).roots_with_kinds
+}
+
+#[cfg(test)]
+pub(crate) fn validated_roots_cache_len() -> usize {
+    VALIDATED_ROOTS_CACHE
+        .get()
+        .map(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entries
+                .len()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_validated_roots_cache_for_tests() {
+    assert!(
+        crate::test_env::lock_is_owned_by_current_thread(),
+        "clear_validated_roots_cache_for_tests outside a held test_env::lock() guard"
+    );
+    if let Some(cache) = VALIDATED_ROOTS_CACHE.get() {
+        let mut state = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.entries.clear();
+        state.clear_epoch = state.clear_epoch.saturating_add(1);
+    }
+}
+
 /// Validated roots paired with the kind proven by the same pass.
 ///
 /// This is the single place a root kind is decided for a request: the read and
 /// mutation surfaces both consume this projection, so a mutation never re-probes
 /// the root it was just authorized against.
 fn validated_roots_with_kinds(topology: &ProjectTopology) -> Vec<(PathBuf, RootKind)> {
-    sorted_deepest_first_by_root(
-        topology
-            .projects
-            .values()
-            .filter_map(root_kind_of)
-            .collect(),
-    )
+    compute_validated_roots_with_witnesses(topology).entries
+}
+
+fn compute_validated_roots_with_witnesses(topology: &ProjectTopology) -> ComputedValidatedRoots {
+    let home = home_dir();
+    let mut cached_home_guard: Option<HomeGuard> = None;
+    let mut entries = Vec::new();
+    let mut op_witnesses = Vec::new();
+    let mut all_operational_validated = true;
+    let mut has_delegated = false;
+
+    for project in topology.projects.values() {
+        match project.vcs {
+            Some("git") if project.managed => {
+                entries.push((project.root.clone(), RootKind::Git));
+            }
+            None => {
+                let (status, witness) = operational_root_status_with_guard(
+                    project,
+                    home.as_deref(),
+                    &mut cached_home_guard,
+                );
+                match status {
+                    ProjectRootValidation::Validated(kind) => {
+                        entries.push((project.root.clone(), kind));
+                        if let Some(witness) = witness {
+                            if witness.expected_real.is_none() {
+                                has_delegated = true;
+                            }
+                            op_witnesses.push(witness);
+                        }
+                    }
+                    ProjectRootValidation::Unvalidated | ProjectRootValidation::Indeterminate => {
+                        all_operational_validated = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let home_witness = (!op_witnesses.is_empty())
+        .then(|| home.as_deref().map(HomeWitness::capture))
+        .flatten();
+    ComputedValidatedRoots {
+        entries: sorted_deepest_first_by_root(entries),
+        home_witness,
+        operational_witnesses: op_witnesses,
+        all_operational_validated,
+        has_delegated,
+    }
 }
 
 /// Extract managed Git roots from an already-derived routing topology.
@@ -321,22 +699,31 @@ fn operational_root_status(
     project: &projects::ProjectInfo,
     home: Option<&Path>,
 ) -> ProjectRootValidation {
+    let mut cached_home_guard = None;
+    operational_root_status_with_guard(project, home, &mut cached_home_guard).0
+}
+
+fn operational_root_status_with_guard(
+    project: &projects::ProjectInfo,
+    home: Option<&Path>,
+    cached_home_guard: &mut Option<HomeGuard>,
+) -> (ProjectRootValidation, Option<OperationalRootWitness>) {
     if project.vcs.is_some() || project.cwds.is_empty() {
-        return ProjectRootValidation::Unvalidated;
+        return (ProjectRootValidation::Unvalidated, None);
     }
     let Some(home) = home else {
         // Without a known HOME the ancestry guard cannot be evaluated, so a
         // vcs-less root fails closed instead of guessing.
-        return ProjectRootValidation::Unvalidated;
+        return (ProjectRootValidation::Unvalidated, None);
     };
-    let guard = HomeGuard::new(home);
+    let guard = cached_home_guard.get_or_insert_with(|| HomeGuard::new(home));
     let root = &project.root;
     if !root.is_absolute()
         || guard.rejects_lexically(root)
         || denied_secret_path(root)
         || guard.ancestor_check == HomeGuardCheck::Rejected
     {
-        return ProjectRootValidation::Unvalidated;
+        return (ProjectRootValidation::Unvalidated, None);
     }
     // During an ancestor timeout only an inaccessible candidate can rely on
     // the broker. A known identity still needs the full ancestor comparison.
@@ -346,7 +733,7 @@ fn operational_root_status(
         .as_deref()
         .is_some_and(|real| guard.rejects_lexically(real) || denied_secret_path(real))
     {
-        return ProjectRootValidation::Unvalidated;
+        return (ProjectRootValidation::Unvalidated, None);
     }
     let delegated = tcc_delegated_root(home, root)
         && (guard.ancestor_check == HomeGuardCheck::Allowed
@@ -355,14 +742,17 @@ fn operational_root_status(
                 BoundedIdentity::Unknown | BoundedIdentity::TimedOut
             ));
     match guard.identity_check(candidate) {
-        HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
+        HomeGuardCheck::Rejected => return (ProjectRootValidation::Unvalidated, None),
         HomeGuardCheck::Allowed => {}
         HomeGuardCheck::Indeterminate if !delegated => {
-            return if cfg!(target_os = "macos") {
-                ProjectRootValidation::Indeterminate
-            } else {
-                ProjectRootValidation::Unvalidated
-            };
+            return (
+                if cfg!(target_os = "macos") {
+                    ProjectRootValidation::Indeterminate
+                } else {
+                    ProjectRootValidation::Unvalidated
+                },
+                None,
+            );
         }
         HomeGuardCheck::Indeterminate => {}
     }
@@ -372,17 +762,20 @@ fn operational_root_status(
     let root_real = match resolve_bounded(root) {
         ResolvedPath::Verified(real) => {
             if !real.is_dir() || guard.rejects_lexically(&real) || denied_secret_path(&real) {
-                return ProjectRootValidation::Unvalidated;
+                return (ProjectRootValidation::Unvalidated, None);
             }
             match guard.identity_check(bounded_identity(&real).0) {
                 HomeGuardCheck::Allowed => Some(real),
-                HomeGuardCheck::Rejected => return ProjectRootValidation::Unvalidated,
+                HomeGuardCheck::Rejected => return (ProjectRootValidation::Unvalidated, None),
                 HomeGuardCheck::Indeterminate => {
-                    return if cfg!(target_os = "macos") {
-                        ProjectRootValidation::Indeterminate
-                    } else {
-                        ProjectRootValidation::Unvalidated
-                    };
+                    return (
+                        if cfg!(target_os = "macos") {
+                            ProjectRootValidation::Indeterminate
+                        } else {
+                            ProjectRootValidation::Unvalidated
+                        },
+                        None,
+                    );
                 }
             }
         }
@@ -395,32 +788,54 @@ fn operational_root_status(
         // a timeout; every other unresolvable path is refused.
         _ if delegated => None,
         ResolvedPath::Denied if !cfg!(target_os = "macos") => {
-            return ProjectRootValidation::Unvalidated;
+            return (ProjectRootValidation::Unvalidated, None);
         }
-        ResolvedPath::NotFound => return ProjectRootValidation::Unvalidated,
+        ResolvedPath::NotFound => return (ProjectRootValidation::Unvalidated, None),
         ResolvedPath::Denied | ResolvedPath::TimedOut => {
-            return ProjectRootValidation::Indeterminate;
+            return (ProjectRootValidation::Indeterminate, None);
         }
     };
     // Exactly proven by live cwd: every cwd attached to this project resolves
     // to this root's real directory (or, when the real path is delegated to
     // TCC, must be this exact cwd). A sibling outside the group therefore
     // cannot borrow this root's authority.
+    let mut extra_cwds = Vec::new();
     for cwd in &project.cwds {
         match (&root_real, resolve_bounded(cwd)) {
             (Some(root_real), ResolvedPath::Verified(cwd_real)) if &cwd_real != root_real => {
-                return ProjectRootValidation::Unvalidated;
+                return (ProjectRootValidation::Unvalidated, None);
             }
-            (Some(_), ResolvedPath::Verified(_)) => {}
+            (Some(_), ResolvedPath::Verified(_)) => {
+                if cwd != root {
+                    extra_cwds.push(cwd.clone());
+                }
+            }
             // An unresolved cwd cannot borrow a verified root's authority just by
             // spelling the same path. A proven absence or denial keeps the
             // pre-existing exact-spelling comparison.
-            (Some(_), ResolvedPath::TimedOut) => return ProjectRootValidation::Indeterminate,
-            _ if cwd != root => return ProjectRootValidation::Unvalidated,
+            (Some(_), ResolvedPath::TimedOut) => {
+                return (ProjectRootValidation::Indeterminate, None);
+            }
+            _ if cwd != root => return (ProjectRootValidation::Unvalidated, None),
             _ => {}
         }
     }
-    ProjectRootValidation::Validated(RootKind::Operational)
+    #[cfg(unix)]
+    let expected_identity = root_real
+        .as_deref()
+        .and_then(|real| witness_metadata(real, Some(home)))
+        .and_then(|meta| file_identity(&meta));
+    let witness = OperationalRootWitness {
+        root: root.clone(),
+        expected_real: root_real,
+        #[cfg(unix)]
+        expected_identity,
+        extra_cwds,
+    };
+    (
+        ProjectRootValidation::Validated(RootKind::Operational),
+        Some(witness),
+    )
 }
 
 /// macOS Documents/Desktop/Downloads roots are executed/read through the TCC
@@ -834,12 +1249,9 @@ fn validate_existing_validated_with_worktrees_root(
     input: &str,
     worktrees_root: Option<PathBuf>,
 ) -> Result<ManagedPath, Value> {
-    validate_existing_scoped(
-        snapshot,
-        input,
-        &validated_roots_with_optional_kinds(&projects::derive_routing(snapshot)),
-        worktrees_root.as_deref(),
-    )
+    let cached = projects::derive_routing_cached_with_meta(snapshot);
+    let roots = validated_roots_with_optional_kinds_cached(&cached);
+    validate_existing_scoped(snapshot, input, &roots, worktrees_root.as_deref())
 }
 
 /// Validated roots paired with the kind their single verification pass proved.
@@ -861,6 +1273,14 @@ pub fn validate_existing_validated_with_topology(
     validate_existing_with_kinds(&validated_roots_with_optional_kinds(topology), input)
 }
 
+pub(crate) fn validate_existing_validated_with_cached(
+    cached: &projects::CachedTopology,
+    input: &str,
+) -> Result<ManagedPath, Value> {
+    let roots = validated_roots_with_optional_kinds_cached(cached);
+    validate_existing_with_kinds(&roots, input)
+}
+
 /// Validate that `input` is exactly one root on the unified validated-root
 /// surface, using only live topology metadata.
 ///
@@ -872,6 +1292,14 @@ pub fn validate_exact_validated_root_with_topology(
     input: &str,
 ) -> Result<ManagedPath, Value> {
     validate_exact_root_with_roots(&validated_roots_from(topology), input)
+}
+
+pub(crate) fn validate_exact_validated_root_with_cached(
+    cached: &projects::CachedTopology,
+    input: &str,
+) -> Result<ManagedPath, Value> {
+    let roots = validated_roots_from_cached(cached);
+    validate_exact_root_with_roots(&roots, input)
 }
 
 /// Validate that `input` is exactly one project root already declared by the
@@ -2329,5 +2757,77 @@ mod tests {
         );
 
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_validated_roots_cache_rejects_operational_root_swapped_for_home_symlink_with_outside_managed_roots()
+     {
+        let _env_guard = crate::test_env::lock();
+        projects::clear_routing_cache_for_tests();
+        clear_validated_roots_cache_for_tests();
+
+        let parent = plain_parent("op-swap-home", &["home", "project"]);
+        let home = parent.join("home");
+        let root = parent.join("project");
+        let note = root.join("note.txt");
+        fs::write(&note, "hello\n").unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("HOME", v),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreHome(prev_home);
+
+        let snap = snapshot(&root);
+        let initial_roots = validated_roots_cached(&snap);
+        assert_eq!(initial_roots.as_slice(), std::slice::from_ref(&root));
+        let initial_read = crate::fs_tools::read(&snap, &json!({"path": note}));
+        assert_eq!(initial_read["ok"], true, "initial_read: {initial_read}");
+
+        fs::remove_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&home, &root).unwrap();
+
+        let read_after = crate::fs_tools::read(&snap, &json!({"path": note}));
+        assert_eq!(read_after["reason"], "outside_managed_roots");
+
+        let patch_text = format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-hello\n+world\n*** End Patch",
+            note.display()
+        );
+        let patch_after = crate::fs_patch::apply(
+            &snap,
+            &json!({"root": root, "patch": patch_text, "confirm_dirty": true}),
+        );
+        assert_eq!(patch_after["reason"], "outside_managed_roots");
+
+        let write_after = crate::fs_mutation::write(
+            &snap,
+            &json!({"path": note, "content": "world\n", "overwrite": true, "confirm_dirty": true}),
+        );
+        assert_eq!(write_after["reason"], "outside_managed_roots");
+
+        let state_dir = parent.join("exec-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let registry = crate::exec_sessions::ExecRegistry::new(state_dir).unwrap();
+        let exec_after = crate::exec_tools::start_core(
+            &snap,
+            &registry,
+            &json!({"root": root, "command": "echo hi"}),
+        );
+        assert_eq!(exec_after["reason"], "outside_managed_roots");
+
+        fs::remove_dir_all(&parent).unwrap();
     }
 }

@@ -474,7 +474,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
 
 /// The read/exec validated-root surface: `project_root` must be an exact root.
 fn managed_root(snapshot: &Value, raw: &str) -> Result<PathBuf, Value> {
-    let topology = crate::projects::derive_routing(snapshot);
+    let topology = crate::projects::derive_routing_cached(snapshot);
     crate::fs_security::validate_exact_validated_root_with_topology(&topology, raw)
         .map(|managed| managed.root)
         .map_err(|_| {

@@ -250,18 +250,32 @@ fn start_with_mode_and_topology(
             return protected_start_error_for_backend(backend, Path::new(root), &rendered);
         }
     }
-    let derived_topology;
+    let cached_topology;
     let topology = match topology_override {
-        Some(topology) => topology,
+        Some(topology) => {
+            cached_topology = None;
+            topology
+        }
         None => {
-            derived_topology = projects::derive_routing(snapshot);
-            &derived_topology
+            let cached = projects::derive_routing_cached_with_meta(snapshot);
+            cached_topology = Some(cached);
+            cached_topology
+                .as_ref()
+                .expect("cached topology set")
+                .topology
+                .as_ref()
         }
     };
     let managed = match if protected_root && !managed_host_tcc {
-        fs_security::validate_exact_validated_root_with_topology(topology, root)
+        match cached_topology.as_ref() {
+            Some(cached) => fs_security::validate_exact_validated_root_with_cached(cached, root),
+            None => fs_security::validate_exact_validated_root_with_topology(topology, root),
+        }
     } else {
-        fs_security::validate_existing_validated_with_topology(topology, root)
+        match cached_topology.as_ref() {
+            Some(cached) => fs_security::validate_existing_validated_with_cached(cached, root),
+            None => fs_security::validate_existing_validated_with_topology(topology, root),
+        }
     } {
         Ok(value) => value,
         Err(error) => return error,

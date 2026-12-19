@@ -17,7 +17,7 @@ struct Staged {
 }
 
 pub fn apply(snapshot: &Value, args: &Value) -> Value {
-    let topology = projects::derive_routing(snapshot);
+    let topology = projects::derive_routing_cached(snapshot);
     apply_with_topology(snapshot, &topology, args)
 }
 
