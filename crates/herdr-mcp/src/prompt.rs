@@ -1,5 +1,6 @@
 pub(crate) mod decision_gates;
 mod role_targets;
+mod session_jsonl;
 
 use crate::herdr::{HerdrClient, HerdrError, HerdrSendPhase};
 use crate::mutation;
@@ -58,6 +59,9 @@ fn parse_retention_ms(raw: Option<&str>) -> u64 {
         .unwrap_or(PROMPT_TASK_TTL_MS)
 }
 const PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS: u64 = 10_000;
+const MAX_JSONL_PROBES_PER_SWEEP: usize = 16;
+const IN_FLIGHT_LOCAL_DISPATCH_TTL_MS: u64 = 10 * 60_000;
+const IN_FLIGHT_LOCAL_DISPATCH_CAP: usize = 256;
 const EVENT_HISTORY_GAP_LIMIT: u64 = 2048;
 const INITIAL_DIGEST_TAIL_GAP_LIMIT: u64 = 64;
 const MAX_REPLAY_JSON_BYTES: usize = 128 * 1024;
@@ -180,6 +184,8 @@ struct AgentState {
     /// one. #332 B-2 uses it to keep the agent's own foreground process out
     /// of the blocker summary. None on older/partial observations.
     kind: Option<String>,
+    /// Local session JSONL path when `agent_session.kind == "path"`.
+    session_path: Option<String>,
 }
 
 struct RegisterTaskInput<'a> {
@@ -205,6 +211,7 @@ struct RegisterTaskInput<'a> {
     /// while the prompt was still unacknowledged. `None` skips the field.
     foreground_blocker: Option<Value>,
     audit: Option<Value>,
+    session_baseline: Option<session_jsonl::SessionJsonlBaseline>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -527,11 +534,34 @@ struct PromptTaskRecord {
     /// matching `(dispatch_id, turn_id)` or `worker_done` with `turn_id`.
     #[serde(default, skip_serializing_if = "is_false")]
     require_turn_identity_to_settle: bool,
+    /// #1009 Phase B: dispatch-time local session JSONL baseline for
+    /// strongly-verified delivery correlation. Internal-only; never exposed
+    /// in `public_json_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_baseline: Option<session_jsonl::SessionJsonlBaseline>,
+    /// #1009 Phase B: fail-closed seal reason when the JSONL probe detects
+    /// truncation, file rotation/replacement, symlink violation, scan budget
+    /// exhaustion, or later dispatch overlap. Seals JSONL probing only;
+    /// Phase A late working/worker_done recovery remains governed by
+    /// `delivery_uncertain_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_jsonl_probe_sealed: Option<String>,
     #[serde(skip)]
     gate: Option<DecisionGate>,
 }
 
 impl PromptTaskRecord {
+    fn can_probe_session_jsonl(&self) -> bool {
+        self.session_baseline.is_some()
+            && self.session_jsonl_probe_sealed.is_none()
+            && self.gate.is_none()
+            && self.worker_done_at_ms.is_none()
+            && self.superseded_by.is_none()
+            && self.steering_state.as_deref() != Some("superseded")
+            && self.remote_machine.is_none()
+            && !self.target.starts_with("core:")
+    }
+
     fn is_terminal(&self) -> bool {
         self.gate.is_none() && self.lifecycle.is_terminal()
     }
@@ -744,11 +774,72 @@ fn dispatch_definitely_not_delivered(result: &Value) -> bool {
 }
 
 #[cfg(test)]
+type JsonlProbeHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
 std::thread_local! {
     // Scoped to the test thread, records attempts before any IO can occur.
     static H3_PROMPT_CALLS: std::cell::Cell<(usize,usize,usize)> = const { std::cell::Cell::new((0,0,0)) };
     static NOTIFICATION_CLAIM_TTL_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static REPAIR_LOCK_HOOK: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
+    static JSONL_PROBE_HOOK: std::cell::RefCell<Option<JsonlProbeHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Debug)]
+struct InFlightLocalDispatch {
+    task_id: String,
+    target: String,
+    pane_id: Option<String>,
+    dispatch_seq: u64,
+    captured_at_ms: u64,
+    canonical_path: Option<String>,
+    baseline_offset: Option<u64>,
+    file_dev: Option<u64>,
+    file_ino: Option<u64>,
+}
+
+struct InFlightLocalDispatchGuard<'a> {
+    registry: &'a PromptRegistry,
+    task_id: String,
+    armed: bool,
+}
+
+impl<'a> InFlightLocalDispatchGuard<'a> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightLocalDispatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut map) = self.registry.inner.in_flight_local_dispatches.lock()
+        {
+            map.remove(&self.task_id);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaterWindowCap {
+    Unbounded,
+    Cap(u64),
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredJsonlProbeMode {
+    TimeoutTransition,
+    LateRecovery,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredJsonlProbe {
+    mode: DeferredJsonlProbeMode,
+    snapshot: PromptTaskRecord,
+    baseline: session_jsonl::SessionJsonlBaseline,
+    scan_cap_offset: Option<u64>,
+    timeout_now_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -787,6 +878,15 @@ struct PromptRegistryInner {
     /// Round-robin cursor (last swept `parent_target`) for the periodic parent
     /// notification sweep so slow TUI probes cannot starve Core targets.
     parent_sweep_cursor: Mutex<Option<String>>,
+    /// Round-robin cursor (last swept `task_id`) for bounded JSONL probing in
+    /// `reconcile_activity_timeouts`.
+    jsonl_probe_sweep_cursor: Mutex<Option<String>>,
+    /// In-memory registry of local TUI dispatches between baseline capture and
+    /// durable task persistence, closing the pre-persist blindspot for
+    /// `later_dispatch_window_cap`.
+    in_flight_local_dispatches: Mutex<HashMap<String, InFlightLocalDispatch>>,
+    /// Process-local monotonic sequence for local TUI dispatches.
+    local_dispatch_seq: AtomicU64,
     /// Lightweight in-memory index of durable tasks that still need tracker
     /// attention: every non-terminal task plus terminal tasks whose
     /// notification_state is still "pending". `None` means "not hydrated" and
@@ -847,6 +947,9 @@ impl InertPromptState {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -1167,6 +1270,9 @@ impl PromptRegistry {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -1342,6 +1448,7 @@ impl PromptRegistry {
             request_id,
             foreground_blocker,
             audit,
+            session_baseline,
         } = input;
         if submitted == Some(false) || self.inner.store.is_none() {
             return Ok(None);
@@ -1490,6 +1597,8 @@ impl PromptRegistry {
             audit,
             delivery_uncertain_reason: None,
             require_turn_identity_to_settle: false,
+            session_baseline,
+            session_jsonl_probe_sealed: None,
         };
         if record.lifecycle == PromptTaskLifecycle::DeliveryUncertain {
             mark_delivery_uncertain(&mut record, now, "delivery_state_unknown_at_submit");
@@ -3132,7 +3241,8 @@ impl PromptRegistry {
             if !seen.insert(task.task_id.clone()) {
                 continue;
             }
-            pending_parent_notifications |= self.reconcile_tracker_task(&task, writes_before);
+            pending_parent_notifications |=
+                self.reconcile_tracker_task(&task, writes_before, false);
         }
         for task_id in self.task_activity_index_task_ids() {
             if !seen.insert(task_id.clone()) {
@@ -3148,9 +3258,16 @@ impl PromptRegistry {
         }
     }
 
-    fn reconcile_tracker_task(&self, task: &PromptTaskRecord, writes_before: u64) -> bool {
+    fn reconcile_tracker_task(
+        &self,
+        task: &PromptTaskRecord,
+        writes_before: u64,
+        allow_jsonl_probe: bool,
+    ) -> bool {
         if delivery_timeout_can_recover(task) || !task.is_terminal() {
-            if let Ok(Some(reconciled)) = self.reconcile_task_inner(&task.task_id, false) {
+            if let Ok(Some(reconciled)) =
+                self.reconcile_task_inner(&task.task_id, false, allow_jsonl_probe)
+            {
                 if !Self::task_needs_tracker_attention(&reconciled) {
                     self.evict_task_activity_index_if_unchanged(&task.task_id, writes_before);
                 } else if reconciled.is_terminal()
@@ -3177,7 +3294,7 @@ impl PromptRegistry {
                     self.evict_task_activity_index_if_unchanged(task_id, read_writes);
                     return false;
                 }
-                self.reconcile_tracker_task(&task, read_writes)
+                self.reconcile_tracker_task(&task, read_writes, false)
             }
             Ok(None) => {
                 self.evict_task_activity_index_if_unchanged(task_id, read_writes);
@@ -3187,20 +3304,286 @@ impl PromptRegistry {
         }
     }
 
+    fn session_path_for_pane(&self, target_or_pane: &str) -> Option<String> {
+        let snapshot = self.inner.cache.as_ref()?.snapshot();
+        snapshot
+            .get("panes")
+            .and_then(Value::as_array)
+            .and_then(|panes| {
+                panes.iter().find(|pane| {
+                    pane.get("pane_id").and_then(Value::as_str) == Some(target_or_pane)
+                })
+            })
+            .and_then(agent_session_path_from_value)
+            .or_else(|| {
+                snapshot
+                    .get("agents")
+                    .and_then(Value::as_array)
+                    .and_then(|agents| {
+                        agents.iter().find(|agent| {
+                            agent.get("pane_id").and_then(Value::as_str) == Some(target_or_pane)
+                                || agent.get("name").and_then(Value::as_str) == Some(target_or_pane)
+                        })
+                    })
+                    .and_then(agent_session_path_from_value)
+            })
+    }
+
+    fn begin_in_flight_local_dispatch(
+        &self,
+        task_id: &str,
+        target: &str,
+        pane_id: Option<&str>,
+        dispatch_seq: u64,
+        captured_at_ms: u64,
+        baseline: Option<&session_jsonl::SessionJsonlBaseline>,
+    ) -> InFlightLocalDispatchGuard<'_> {
+        let entry = InFlightLocalDispatch {
+            task_id: task_id.to_owned(),
+            target: target.to_owned(),
+            pane_id: pane_id.map(str::to_owned),
+            dispatch_seq,
+            captured_at_ms,
+            canonical_path: baseline.map(|b| b.canonical_path.clone()),
+            baseline_offset: baseline.map(|b| b.baseline_offset),
+            file_dev: baseline.and_then(|b| b.file_dev),
+            file_ino: baseline.and_then(|b| b.file_ino),
+        };
+        if let Ok(mut map) = self.inner.in_flight_local_dispatches.lock() {
+            let now = captured_at_ms;
+            map.retain(|_, v| {
+                now.saturating_sub(v.captured_at_ms) <= IN_FLIGHT_LOCAL_DISPATCH_TTL_MS
+            });
+            if map.len() >= IN_FLIGHT_LOCAL_DISPATCH_CAP
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| (v.captured_at_ms, v.dispatch_seq))
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+            map.insert(task_id.to_owned(), entry);
+        }
+        InFlightLocalDispatchGuard {
+            registry: self,
+            task_id: task_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn later_dispatch_window_cap(
+        &self,
+        task: &PromptTaskRecord,
+        baseline: &session_jsonl::SessionJsonlBaseline,
+    ) -> LaterWindowCap {
+        let task_start_ms = if baseline.baseline_captured_at_ms > 0 {
+            baseline.baseline_captured_at_ms
+        } else {
+            task.created_at_ms
+        };
+        let same_file = |other_base: &session_jsonl::SessionJsonlBaseline| -> bool {
+            other_base.canonical_path == baseline.canonical_path
+                || (baseline.file_dev.is_some()
+                    && baseline.file_ino.is_some()
+                    && other_base.file_dev == baseline.file_dev
+                    && other_base.file_ino == baseline.file_ino)
+        };
+        let same_file_parts = |path: Option<&str>, dev: Option<u64>, ino: Option<u64>| -> bool {
+            path == Some(baseline.canonical_path.as_str())
+                || (baseline.file_dev.is_some()
+                    && baseline.file_ino.is_some()
+                    && dev == baseline.file_dev
+                    && ino == baseline.file_ino)
+        };
+
+        let mut cap: Option<u64> = None;
+        let now = self.now_ms();
+        let in_flight_snapshot: Vec<InFlightLocalDispatch> = self
+            .inner
+            .in_flight_local_dispatches
+            .lock()
+            .ok()
+            .map(|map| {
+                map.values()
+                    .filter(|v| {
+                        v.task_id != task.task_id
+                            && now.saturating_sub(v.captured_at_ms)
+                                <= IN_FLIGHT_LOCAL_DISPATCH_TTL_MS
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for other in in_flight_snapshot {
+            let hit_file = same_file_parts(
+                other.canonical_path.as_deref(),
+                other.file_dev,
+                other.file_ino,
+            );
+            let hit_lane = task_matches_target(task, &other.target, other.pane_id.as_deref())
+                || other
+                    .pane_id
+                    .as_deref()
+                    .is_some_and(|p| task.pane_id.as_deref() == Some(p) || task.target == p)
+                || task.target == other.target;
+            if !hit_file && !hit_lane {
+                continue;
+            }
+            if hit_file
+                && let Some(other_off) = other.baseline_offset
+                && other_off > baseline.baseline_offset
+            {
+                cap = Some(cap.map_or(other_off, |c| c.min(other_off)));
+            } else {
+                return LaterWindowCap::Blocked;
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(active) = self.list_active_tasks() {
+            candidates.extend(active);
+        }
+        if let Ok(terminal) = self.list_terminal_tasks() {
+            candidates.extend(terminal);
+        }
+        let mut seen = HashSet::new();
+        for other in candidates {
+            if other.task_id == task.task_id || !seen.insert(other.task_id.clone()) {
+                continue;
+            }
+            if other.remote_machine.is_some() || other.target.starts_with("core:") {
+                continue;
+            }
+            let hit_file = other.session_baseline.as_ref().is_some_and(same_file);
+            let hit_lane = task_matches_target(&other, &task.target, task.pane_id.as_deref())
+                || task_matches_target(task, &other.target, other.pane_id.as_deref());
+            if !hit_file && !hit_lane {
+                continue;
+            }
+
+            let other_start_ms = other
+                .session_baseline
+                .as_ref()
+                .map(|b| b.baseline_captured_at_ms)
+                .filter(|&ms| ms > 0)
+                .unwrap_or(other.created_at_ms);
+
+            let same_boot = task.boot_epoch.is_some() && task.boot_epoch == other.boot_epoch;
+            let definitely_earlier = task.superseded_by.as_deref() != Some(other.task_id.as_str())
+                && if same_boot
+                    && let (Some(task_seq), Some(other_seq)) = (
+                        baseline.dispatch_seq,
+                        other.session_baseline.as_ref().and_then(|b| b.dispatch_seq),
+                    )
+                {
+                    other_seq < task_seq && other.created_at_ms <= task_start_ms
+                } else {
+                    other_start_ms < task_start_ms
+                        && other.created_at_ms < task_start_ms
+                        && other.start_cursor <= task.start_cursor
+                };
+
+            if definitely_earlier {
+                continue;
+            }
+
+            if hit_file
+                && let Some(other_base) = other.session_baseline.as_ref()
+                && other_base.baseline_offset > baseline.baseline_offset
+            {
+                cap = Some(cap.map_or(other_base.baseline_offset, |c| {
+                    c.min(other_base.baseline_offset)
+                }));
+            } else {
+                return LaterWindowCap::Blocked;
+            }
+        }
+
+        match cap {
+            Some(c) if c <= baseline.baseline_offset => LaterWindowCap::Blocked,
+            Some(c) => LaterWindowCap::Cap(c),
+            None => LaterWindowCap::Unbounded,
+        }
+    }
+
     fn reconcile_activity_timeouts(&self) {
         if self.task_activity_index_idle() {
             return;
         }
         let writes_before = self.inner.task_activity_writes.load(Ordering::SeqCst);
-        let Ok(tasks) = self.list_active_tasks() else {
+        let Ok(active_tasks) = self.list_active_tasks() else {
             return;
         };
+        let now = self.now_ms();
         let mut pending_parent_notifications = false;
-        for task in tasks {
+        let mut probe_candidates: BTreeMap<String, PromptTaskRecord> = BTreeMap::new();
+
+        // Group 1: non-timed-out or non-baseline AwaitingActivity tasks never
+        // consume the bounded JSONL probe budget.
+        for task in active_tasks {
             if task.lifecycle == PromptTaskLifecycle::AwaitingActivity {
-                pending_parent_notifications |= self.reconcile_tracker_task(&task, writes_before);
+                let timed_out =
+                    now.saturating_sub(task.updated_at_ms) >= PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS;
+                if timed_out && task.can_probe_session_jsonl() {
+                    probe_candidates.insert(task.task_id.clone(), task);
+                } else {
+                    pending_parent_notifications |=
+                        self.reconcile_tracker_task(&task, writes_before, false);
+                }
             }
         }
+
+        // Group 2: timed-out baseline-bearing AwaitingActivity + recoverable
+        // DeliveryUncertain share MAX_JSONL_PROBES_PER_SWEEP = 16 round-robin.
+        if let Ok(terminal_tasks) = self.list_terminal_tasks() {
+            for task in terminal_tasks {
+                if delivery_timeout_can_recover(&task) && task.can_probe_session_jsonl() {
+                    probe_candidates.entry(task.task_id.clone()).or_insert(task);
+                }
+            }
+        }
+
+        if probe_candidates.is_empty() {
+            if let Ok(mut cursor) = self.inner.jsonl_probe_sweep_cursor.lock() {
+                *cursor = None;
+            }
+        } else {
+            let last_id = self
+                .inner
+                .jsonl_probe_sweep_cursor
+                .lock()
+                .ok()
+                .and_then(|cursor| cursor.clone());
+            let ordered: Vec<(String, PromptTaskRecord)> = match last_id {
+                Some(ref last) => {
+                    use std::ops::Bound::{Excluded, Included, Unbounded};
+                    probe_candidates
+                        .range::<str, _>((Excluded(last.as_str()), Unbounded))
+                        .chain(
+                            probe_candidates.range::<str, _>((Unbounded, Included(last.as_str()))),
+                        )
+                        .map(|(id, task)| (id.clone(), task.clone()))
+                        .collect()
+                }
+                None => probe_candidates
+                    .iter()
+                    .map(|(id, task)| (id.clone(), task.clone()))
+                    .collect(),
+            };
+            let mut last_visited: Option<String> = None;
+            for (task_id, task) in ordered.into_iter().take(MAX_JSONL_PROBES_PER_SWEEP) {
+                pending_parent_notifications |=
+                    self.reconcile_tracker_task(&task, writes_before, true);
+                last_visited = Some(task_id);
+            }
+            if let Some(visited) = last_visited
+                && let Ok(mut cursor) = self.inner.jsonl_probe_sweep_cursor.lock()
+            {
+                *cursor = Some(visited);
+            }
+        }
+
         if pending_parent_notifications {
             self.sweep_pending_parent_notifications_bounded(
                 PARENT_NOTIFICATION_SWEEP_MAX_PARENTS_PER_ROUND,
@@ -3242,7 +3625,7 @@ impl PromptRegistry {
                 if !task.is_terminal()
                     && (task.target.starts_with("core:") || task.remote_machine.is_some())
                 {
-                    let _ = self.reconcile_task_inner(&task.task_id, false);
+                    let _ = self.reconcile_task_inner(&task.task_id, false, false);
                 }
             }
         }
@@ -4249,13 +4632,14 @@ impl PromptRegistry {
     /// The parent notification runs last and likewise keeps its RPCs
     /// lock-free (see `maybe_notify_parent`).
     fn reconcile_task(&self, task_id: &str) -> Result<Option<PromptTaskRecord>, String> {
-        self.reconcile_task_inner(task_id, true)
+        self.reconcile_task_inner(task_id, true, true)
     }
 
     fn reconcile_task_inner(
         &self,
         task_id: &str,
         notify_parent: bool,
+        allow_jsonl_probe: bool,
     ) -> Result<Option<PromptTaskRecord>, String> {
         #[cfg(test)]
         H3_PROMPT_CALLS.with(|a| {
@@ -4263,13 +4647,24 @@ impl PromptRegistry {
             a.set((r, n, t + 1));
         });
         let mut deferred = DeferredExcerpt::default();
+        let mut deferred_probe: Option<DeferredJsonlProbe> = None;
         let saved = {
             let _guard = self
                 .inner
                 .task_mutations
                 .lock()
                 .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
-            self.reconcile_task_locked(task_id, &mut deferred)?
+            self.reconcile_task_locked(
+                task_id,
+                &mut deferred,
+                allow_jsonl_probe,
+                &mut deferred_probe,
+            )?
+        };
+        let saved = if let Some(probe) = deferred_probe {
+            self.run_deferred_jsonl_probe(probe, &mut deferred)?
+        } else {
+            saved
         };
         let Some(saved) = saved else {
             return Ok(None);
@@ -4297,6 +4692,8 @@ impl PromptRegistry {
         &self,
         task_id: &str,
         deferred: &mut DeferredExcerpt,
+        allow_jsonl_probe: bool,
+        deferred_probe: &mut Option<DeferredJsonlProbe>,
     ) -> Result<Option<PromptTaskRecord>, String> {
         let Some(mut task) = self.load_task(task_id)? else {
             return Ok(None);
@@ -4395,11 +4792,120 @@ impl PromptRegistry {
             }
             return Ok(Some(task));
         }
+
+        let digest = cache.digest_since(task.last_cursor);
+
+        // #1009 Phase B Branch A: AwaitingActivity reached timeout and is eligible
+        // for off-lock JSONL verification. Run Phase A on a trial clone first:
+        // if same-turn EventCache events already recovered or sealed it, commit
+        // directly; otherwise defer DeliveryUncertain until after Phase 2.
+        if allow_jsonl_probe
+            && activity_timed_out
+            && task.can_probe_session_jsonl()
+            && let Some(baseline) = task.session_baseline.clone()
+        {
+            let mut trial = task.clone();
+            mark_delivery_uncertain(&mut trial, now, "activity_start_timeout");
+            self.apply_task_window(&mut trial, digest.cursor, &digest.events, deferred)?;
+            if !delivery_timeout_can_recover(&trial) {
+                self.save_task(&trial, None)?;
+                return Ok(Some(self.load_task(task_id)?.unwrap_or(trial)));
+            }
+            deferred.armed = false;
+            deferred.expected_state_change_seq = None;
+            match self.later_dispatch_window_cap(&task, &baseline) {
+                LaterWindowCap::Blocked => {
+                    task.session_jsonl_probe_sealed = Some(
+                        session_jsonl::ProbeSealReason::LaterDispatchOverlap
+                            .as_str()
+                            .to_owned(),
+                    );
+                    mark_delivery_uncertain(&mut task, now, "activity_start_timeout");
+                    self.apply_task_window(&mut task, digest.cursor, &digest.events, deferred)?;
+                    self.save_task(&task, None)?;
+                    return Ok(Some(self.load_task(task_id)?.unwrap_or(task)));
+                }
+                LaterWindowCap::Unbounded => {
+                    *deferred_probe = Some(DeferredJsonlProbe {
+                        mode: DeferredJsonlProbeMode::TimeoutTransition,
+                        snapshot: task.clone(),
+                        baseline,
+                        scan_cap_offset: None,
+                        timeout_now_ms: now,
+                    });
+                    return Ok(Some(task));
+                }
+                LaterWindowCap::Cap(cap) => {
+                    *deferred_probe = Some(DeferredJsonlProbe {
+                        mode: DeferredJsonlProbeMode::TimeoutTransition,
+                        snapshot: task.clone(),
+                        baseline,
+                        scan_cap_offset: Some(cap),
+                        timeout_now_ms: now,
+                    });
+                    return Ok(Some(task));
+                }
+            }
+        }
+
         if activity_timed_out {
             changed |= mark_delivery_uncertain(&mut task, now, "activity_start_timeout");
         }
-        let digest = cache.digest_since(task.last_cursor);
         changed |= self.apply_task_window(&mut task, digest.cursor, &digest.events, deferred)?;
+
+        // #1009 Phase B Branch B: already DeliveryUncertain(activity_start_timeout)
+        // after Phase A window check; schedule off-lock JSONL probe if eligible.
+        if allow_jsonl_probe
+            && delivery_timeout_can_recover(&task)
+            && task.can_probe_session_jsonl()
+            && let Some(baseline) = task.session_baseline.clone()
+        {
+            match self.later_dispatch_window_cap(&task, &baseline) {
+                LaterWindowCap::Blocked => {
+                    task.session_jsonl_probe_sealed = Some(
+                        session_jsonl::ProbeSealReason::LaterDispatchOverlap
+                            .as_str()
+                            .to_owned(),
+                    );
+                    task.updated_at_ms = now;
+                    self.save_task(&task, None)?;
+                    return Ok(Some(self.load_task(task_id)?.unwrap_or(task)));
+                }
+                LaterWindowCap::Unbounded => {
+                    if changed {
+                        self.save_task(&task, None)?;
+                        if let Some(reloaded) = self.load_task(task_id)? {
+                            task = reloaded;
+                        }
+                    }
+                    *deferred_probe = Some(DeferredJsonlProbe {
+                        mode: DeferredJsonlProbeMode::LateRecovery,
+                        snapshot: task.clone(),
+                        baseline,
+                        scan_cap_offset: None,
+                        timeout_now_ms: now,
+                    });
+                    return Ok(Some(task));
+                }
+                LaterWindowCap::Cap(cap) => {
+                    if changed {
+                        self.save_task(&task, None)?;
+                        if let Some(reloaded) = self.load_task(task_id)? {
+                            task = reloaded;
+                        }
+                    }
+                    *deferred_probe = Some(DeferredJsonlProbe {
+                        mode: DeferredJsonlProbeMode::LateRecovery,
+                        snapshot: task.clone(),
+                        baseline,
+                        scan_cap_offset: Some(cap),
+                        timeout_now_ms: now,
+                    });
+                    return Ok(Some(task));
+                }
+            }
+        }
+
         if changed {
             self.save_task(&task, None)?;
             if task.is_terminal()
@@ -4409,6 +4915,154 @@ impl PromptRegistry {
             }
         }
         Ok(Some(task))
+    }
+
+    fn run_deferred_jsonl_probe(
+        &self,
+        probe: DeferredJsonlProbe,
+        deferred: &mut DeferredExcerpt,
+    ) -> Result<Option<PromptTaskRecord>, String> {
+        let task_id = &probe.snapshot.task_id;
+        #[cfg(test)]
+        JSONL_PROBE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(task_id);
+            }
+        });
+
+        let expected_marker = if probe.baseline.injected_task_identity {
+            probe.snapshot.turn_id.as_deref().map(|turn_id| {
+                format!(
+                    "[herdr-task task_id={} dispatch_id={} turn_id={}]",
+                    probe.snapshot.task_id, probe.snapshot.dispatch_id, turn_id
+                )
+            })
+        } else {
+            None
+        };
+        let outcome = session_jsonl::probe_session_jsonl(
+            &probe.baseline,
+            probe.scan_cap_offset,
+            session_jsonl::SessionJsonlMatcher {
+                expected_marker: expected_marker.as_deref(),
+            },
+        );
+
+        let _guard = self
+            .inner
+            .task_mutations
+            .lock()
+            .map_err(|_| "agent task mutation lock unavailable".to_owned())?;
+        let Some(mut current) = self.load_task(task_id)? else {
+            return Ok(None);
+        };
+        if current.gate.is_some()
+            || current.worker_done_at_ms.is_some()
+            || current.superseded_by.is_some()
+            || current.steering_state.as_deref() == Some("superseded")
+        {
+            return Ok(Some(current));
+        }
+        if self.seal_recovery_fences(&mut current) {
+            self.save_task(&current, None)?;
+            return self.load_task(task_id);
+        }
+
+        let snapshot_matches = match probe.mode {
+            DeferredJsonlProbeMode::TimeoutTransition => {
+                current.lifecycle == PromptTaskLifecycle::AwaitingActivity
+                    && current.last_cursor == probe.snapshot.last_cursor
+                    && current.updated_at_ms == probe.snapshot.updated_at_ms
+                    && current.boot_epoch == probe.snapshot.boot_epoch
+                    && current.session_baseline == probe.snapshot.session_baseline
+                    && current.session_jsonl_probe_sealed.is_none()
+            }
+            DeferredJsonlProbeMode::LateRecovery => {
+                delivery_timeout_can_recover(&current)
+                    && current.terminal_at_ms == probe.snapshot.terminal_at_ms
+                    && current.last_cursor == probe.snapshot.last_cursor
+                    && current.boot_epoch == probe.snapshot.boot_epoch
+                    && current.session_baseline == probe.snapshot.session_baseline
+                    && current.session_jsonl_probe_sealed.is_none()
+            }
+        };
+        if !snapshot_matches {
+            return Ok(Some(current));
+        }
+
+        let Some(cache) = self.inner.cache.as_ref() else {
+            return Ok(Some(current));
+        };
+        let digest = cache.digest_since(current.last_cursor);
+
+        let final_outcome = match outcome {
+            session_jsonl::JsonlProbeOutcome::Matched { matched_end_offset } => {
+                let window_ok = match self.later_dispatch_window_cap(&current, &probe.baseline) {
+                    LaterWindowCap::Unbounded => true,
+                    LaterWindowCap::Cap(cap) => matched_end_offset <= cap,
+                    LaterWindowCap::Blocked => false,
+                };
+                if window_ok {
+                    session_jsonl::JsonlProbeOutcome::Matched { matched_end_offset }
+                } else {
+                    session_jsonl::JsonlProbeOutcome::Sealed(
+                        session_jsonl::ProbeSealReason::LaterDispatchOverlap,
+                    )
+                }
+            }
+            other => other,
+        };
+
+        match final_outcome {
+            session_jsonl::JsonlProbeOutcome::Matched { .. } => {
+                if probe.mode == DeferredJsonlProbeMode::LateRecovery {
+                    clear_receipt_for_recovery(&mut current);
+                }
+                current.lifecycle = PromptTaskLifecycle::Running;
+                current.activity_observed = true;
+                current.require_turn_identity_to_settle = true;
+                current.updated_at_ms = self.now_ms();
+                update_steering(&mut current);
+                self.apply_task_window(&mut current, digest.cursor, &digest.events, deferred)?;
+                self.save_task(&current, None)?;
+                self.load_task(task_id)
+            }
+            other => {
+                let mut changed = false;
+                if let session_jsonl::JsonlProbeOutcome::Sealed(reason) = other {
+                    current.session_jsonl_probe_sealed = Some(reason.as_str().to_owned());
+                    changed = true;
+                }
+                match probe.mode {
+                    DeferredJsonlProbeMode::TimeoutTransition => {
+                        changed |= mark_delivery_uncertain(
+                            &mut current,
+                            probe.timeout_now_ms,
+                            "activity_start_timeout",
+                        );
+                        changed |= self.apply_task_window(
+                            &mut current,
+                            digest.cursor,
+                            &digest.events,
+                            deferred,
+                        )?;
+                    }
+                    DeferredJsonlProbeMode::LateRecovery => {
+                        changed |= self.apply_task_window(
+                            &mut current,
+                            digest.cursor,
+                            &digest.events,
+                            deferred,
+                        )?;
+                    }
+                }
+                if changed {
+                    self.save_task(&current, None)?;
+                    return self.load_task(task_id);
+                }
+                Ok(Some(current))
+            }
+        }
     }
 
     /// #1113 F2: reconcile one active remote TUI task (`remote_machine` set)
@@ -5435,6 +6089,8 @@ const KNOWN_TASK_KEYS: &[&str] = &[
     "audit",
     "delivery_uncertain_reason",
     "require_turn_identity_to_settle",
+    "session_baseline",
+    "session_jsonl_probe_sealed",
 ];
 
 /// Overlay `new_json` onto the row's stored `result_json`, keeping only keys
@@ -8373,6 +9029,7 @@ pub fn run_with_caller_and_core_context(
                         request_id,
                         foreground_blocker: None,
                         audit: None,
+                        session_baseline: None,
                     },
                     CoreTaskInit {
                         managed_terminal: None,
@@ -8539,6 +9196,7 @@ pub fn run_with_caller_and_core_context(
                 request_id,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             },
             CoreTaskInit {
                 managed_terminal: Some(address),
@@ -8756,6 +9414,7 @@ pub fn run_with_caller_and_core_context(
                 request_id,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             },
             CoreTaskInit {
                 managed_terminal: None,
@@ -9115,6 +9774,8 @@ pub fn run_with_caller_and_core_context(
         append_task_identity(&mut dispatch_text, task_id, &dispatch_id, &turn_for_report);
     }
     let mut core_dispatch_init: Option<CoreTaskInit> = None;
+    let mut local_session_baseline: Option<session_jsonl::SessionJsonlBaseline> = None;
+    let mut in_flight_local_guard: Option<InFlightLocalDispatchGuard<'_>> = None;
     let mut result = if let Some(core_terminal) = core_target_terminal.as_deref() {
         let effective_expected_target = core_ref_binding
             .as_ref()
@@ -9412,6 +10073,37 @@ pub fn run_with_caller_and_core_context(
             }
         }
     } else {
+        // #1009 Phase B: capture local session JSONL baseline off-lock BEFORE
+        // `agent.prompt` and register the in-flight guard so concurrent/later
+        // dispatches cannot be stolen by an earlier DeliveryUncertain task.
+        let dispatch_seq = registry
+            .inner
+            .local_dispatch_seq
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let captured_at_ms = registry.now_ms();
+        let session_path = before
+            .as_ref()
+            .and_then(|state| state.session_path.clone())
+            .or_else(|| registry.session_path_for_pane(pane_id.unwrap_or(target)));
+        local_session_baseline = session_path.as_deref().and_then(|raw_path| {
+            session_jsonl::capture_session_jsonl_baseline(
+                raw_path,
+                &dispatch_text,
+                inject_task_identity,
+                captured_at_ms,
+                Some(dispatch_seq),
+            )
+        });
+        in_flight_local_guard = Some(registry.begin_in_flight_local_dispatch(
+            task_id,
+            target,
+            pane_id,
+            dispatch_seq,
+            captured_at_ms,
+            local_session_baseline.as_ref(),
+        ));
+
         // Native Herdr 0.9.x wait is lifecycle/status based and cannot identify the
         // prompt turn. Submit exactly once without native wait, then wait on the
         // Runtime-owned task ledger below.
@@ -9570,18 +10262,27 @@ pub fn run_with_caller_and_core_context(
             request_id,
             foreground_blocker,
             audit: dispatch_audit.clone(),
+            session_baseline: local_session_baseline,
         },
         core_dispatch_init.unwrap_or_default(),
     ) {
         Ok(Some(task)) => {
+            drop(in_flight_local_guard.take());
             if let Some(object) = result.as_object_mut() {
                 object.insert("task_tracking".to_owned(), json!(true));
                 object.insert("turn_id".to_owned(), json!(task.turn_id));
                 object.insert("task".to_owned(), task.public_json_at(registry.now_ms()));
             }
         }
-        Ok(None) => {}
+        Ok(None) => {
+            drop(in_flight_local_guard.take());
+        }
         Err(error) => {
+            if dispatch_definitely_not_delivered(&result) || submitted == Some(false) {
+                drop(in_flight_local_guard.take());
+            } else if let Some(guard) = in_flight_local_guard.take() {
+                guard.disarm();
+            }
             if let Some(object) = result.as_object_mut() {
                 object.insert("task_tracking".to_owned(), json!(false));
                 object.insert(
@@ -11918,6 +12619,22 @@ fn sanitize_foreground_process(
     Some(Value::Object(entry))
 }
 
+fn agent_session_path_from_value(value: &Value) -> Option<String> {
+    let agent = value
+        .get("agent")
+        .filter(|v| v.is_object())
+        .unwrap_or(value);
+    let session = agent.get("agent_session")?;
+    if session.get("kind").and_then(Value::as_str) != Some("path") {
+        return None;
+    }
+    session
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+}
+
 fn agent_state_from_value(value: &Value) -> Option<AgentState> {
     let agent = value.get("agent").unwrap_or(value);
     let state = AgentState {
@@ -11932,6 +12649,7 @@ fn agent_state_from_value(value: &Value) -> Option<AgentState> {
             .map(str::to_owned),
         state_change_seq: agent.get("state_change_seq").and_then(Value::as_u64),
         kind: agent.get("kind").and_then(Value::as_str).map(str::to_owned),
+        session_path: agent_session_path_from_value(agent),
     };
     (state.pane_id.is_some() || state.agent_status.is_some() || state.state_change_seq.is_some())
         .then_some(state)
@@ -12088,6 +12806,7 @@ fn agent_state_from_result(result: &Value) -> Option<AgentState> {
             .map(str::to_owned),
         state_change_seq: after.get("state_change_seq").and_then(Value::as_u64),
         kind: after.get("kind").and_then(Value::as_str).map(str::to_owned),
+        session_path: None,
     })
 }
 
@@ -12702,6 +13421,7 @@ mod tests {
             agent_status: Some("idle".to_owned()),
             state_change_seq: Some(1),
             kind: None,
+            session_path: None,
         };
         let same = before.clone();
         assert_eq!(
@@ -12730,6 +13450,7 @@ mod tests {
             agent_status: Some("idle".to_owned()),
             state_change_seq: Some(10),
             kind: None,
+            session_path: None,
         };
         let unchanged = dispatch_correlation(Some(&idle), Some(&idle), false, false, Some(true));
         assert_eq!(unchanged["mode"], "awaiting_activity");
@@ -13273,6 +13994,7 @@ mod tests {
                 request_id: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .expect("store present, so the task is registered");
@@ -15162,6 +15884,9 @@ mod tests {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -15470,6 +16195,7 @@ mod tests {
             agent_status: Some("working".to_owned()),
             state_change_seq: Some(10),
             kind: None,
+            session_path: None,
         };
         let after = before.clone();
         let task_id = "dispatch:prompt:task-lifecycle-test";
@@ -15492,6 +16218,7 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .unwrap();
@@ -15669,6 +16396,7 @@ mod tests {
             agent_status: Some("idle".to_owned()),
             state_change_seq: Some(20),
             kind: None,
+            session_path: None,
         };
         let task_id = "dispatch:prompt:activity-timeout-test";
         let mut task = registry
@@ -15690,6 +16418,7 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .unwrap();
@@ -15732,6 +16461,7 @@ mod tests {
             agent_status: Some("idle".to_owned()),
             state_change_seq: Some(40),
             kind: None,
+            session_path: None,
         };
         let result = prompt_failure(
             &client,
@@ -15765,6 +16495,7 @@ mod tests {
             agent_status: Some("idle".to_owned()),
             state_change_seq: Some(40),
             kind: None,
+            session_path: None,
         };
         let result = prompt_failure(
             &client,
@@ -15855,6 +16586,9 @@ mod tests {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -15877,12 +16611,14 @@ mod tests {
             agent_status: Some("idle".to_owned()),
             state_change_seq: Some(1),
             kind: None,
+            session_path: None,
         };
         let after = AgentState {
             pane_id: Some("w1:p1".to_owned()),
             agent_status: Some("working".to_owned()),
             state_change_seq: Some(2),
             kind: None,
+            session_path: None,
         };
         let initial = registry
             .register_task(RegisterTaskInput {
@@ -15903,6 +16639,7 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .unwrap();
@@ -16053,6 +16790,8 @@ mod tests {
             audit: None,
             delivery_uncertain_reason: None,
             require_turn_identity_to_settle: false,
+            session_baseline: None,
+            session_jsonl_probe_sealed: None,
         }
     }
 
@@ -17927,6 +18666,9 @@ mod tests {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -18097,6 +18839,8 @@ mod tests {
             audit: None,
             delivery_uncertain_reason: None,
             require_turn_identity_to_settle: false,
+            session_baseline: None,
+            session_jsonl_probe_sealed: None,
         }
     }
 
@@ -19122,6 +19866,9 @@ mod tests {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -19317,6 +20064,9 @@ mod tests {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -19363,6 +20113,7 @@ mod tests {
             agent_status: Some(status.to_owned()),
             state_change_seq: Some(seq),
             kind: None,
+            session_path: None,
         }
     }
 
@@ -19397,6 +20148,7 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .unwrap();
@@ -19433,6 +20185,7 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .unwrap();
@@ -19541,6 +20294,7 @@ mod tests {
             on_budget: None,
             foreground_blocker: None,
             audit: None,
+            session_baseline: None,
         };
 
         crate::state_store::test_hooks::inject_ledger_batch_failure_after(Some(1));
@@ -19617,6 +20371,7 @@ mod tests {
                 on_budget: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap()
             .unwrap();
@@ -19822,6 +20577,20 @@ mod tests {
         task.core_spawn_gap_since_ms = Some(1);
         task.delivery_uncertain_reason = Some("activity_start_timeout".to_owned());
         task.require_turn_identity_to_settle = true;
+        task.session_baseline = Some(session_jsonl::SessionJsonlBaseline {
+            canonical_path: "/tmp/key-coverage.jsonl".to_owned(),
+            baseline_offset: 12,
+            prompt_sha256: "a".repeat(64),
+            baseline_captured_at_ms: 1,
+            dispatch_seq: Some(1),
+            injected_task_identity: true,
+            file_dev: Some(1),
+            file_ino: Some(2),
+            created_ns: Some(3),
+            prefix_sha256: Some("b".repeat(64)),
+            tail_anchor_sha256: Some("c".repeat(64)),
+        });
+        task.session_jsonl_probe_sealed = Some("truncated".to_owned());
         let value: Value = serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
         let keys = value.as_object().unwrap();
         for key in keys.keys() {
@@ -20506,6 +21275,9 @@ mod tests {
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -24862,6 +25634,7 @@ exit 2
                     request_id: None,
                     foreground_blocker: None,
                     audit: None,
+                    session_baseline: None,
                 },
                 CoreTaskInit {
                     core_id: None,
@@ -24941,6 +25714,7 @@ exit 2
                     request_id: None,
                     foreground_blocker: None,
                     audit: None,
+                    session_baseline: None,
                 },
                 CoreTaskInit {
                     managed_terminal: Some("t7".to_owned()),
@@ -25148,6 +25922,9 @@ exit 2
                 notification_claims: Mutex::new(HashMap::new()),
                 notification_claim_seq: AtomicU64::new(0),
                 parent_sweep_cursor: Mutex::new(None),
+                jsonl_probe_sweep_cursor: Mutex::new(None),
+                in_flight_local_dispatches: Mutex::new(HashMap::new()),
+                local_dispatch_seq: AtomicU64::new(0),
                 task_activity_index: Mutex::new(None),
                 task_activity_writes: AtomicU64::new(0),
                 role_dispatches: Mutex::new(()),
@@ -25811,6 +26588,7 @@ exit 2
                 request_id: None,
                 foreground_blocker: None,
                 audit: None,
+                session_baseline: None,
             })
             .unwrap();
         assert!(registered.is_some());
@@ -28034,5 +28812,836 @@ exit 2
         );
         assert_eq!(timed_out.notification_state, "delivered");
         assert_eq!(plain_mock.call_count("terminal.send", Some("p0")), 1);
+    }
+
+    #[cfg(unix)]
+    struct JsonlProbeHookGuard;
+
+    #[cfg(unix)]
+    impl Drop for JsonlProbeHookGuard {
+        fn drop(&mut self) {
+            JSONL_PROBE_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_jsonl_probe_hook(hook: impl FnMut(&str) + 'static) -> JsonlProbeHookGuard {
+        JSONL_PROBE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        JsonlProbeHookGuard
+    }
+
+    #[cfg(unix)]
+    fn i1009b_temp_session_dir(
+        tag: &str,
+    ) -> (PathBuf, session_jsonl::TestAllowedSessionRootsGuard) {
+        let dir = env::temp_dir().join(format!(
+            "herdr-mcp-1009b-int-{tag}-{}-{}",
+            std::process::id(),
+            NEXT_DISPATCH_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let guard = session_jsonl::set_test_allowed_session_roots(vec![
+            session_jsonl::AllowedSessionRoot {
+                path: dir.clone(),
+                require_sessions_component: false,
+            },
+        ]);
+        (dir, guard)
+    }
+
+    #[cfg(unix)]
+    fn i1009b_make_jsonl_baseline(
+        path: &Path,
+        dispatch_text: &str,
+        injected_task_identity: bool,
+        captured_at_ms: u64,
+        dispatch_seq: Option<u64>,
+    ) -> session_jsonl::SessionJsonlBaseline {
+        session_jsonl::capture_session_jsonl_baseline(
+            path.to_str().unwrap(),
+            dispatch_text,
+            injected_task_identity,
+            captured_at_ms,
+            dispatch_seq,
+        )
+        .expect("expected valid session jsonl baseline")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t5_slow_first_response_jsonl_recovery_and_strict_turn_settlement() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t5");
+        let session_file = dir.join("pi-sess.jsonl");
+        fs::write(
+            &session_file,
+            "{\"role\":\"user\",\"content\":\"earlier\"}\n",
+        )
+        .unwrap();
+        let session_str = session_file.to_str().unwrap().to_owned();
+
+        for inject in [false, true] {
+            let core_mock = recovery_core_mock(&format!("1009b-t5-{inject}"), 1);
+            let socket = temp_socket();
+            let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&socket);
+            let listener = UnixListener::bind(&socket).unwrap();
+            let texts = Arc::new(Mutex::new(Vec::new()));
+            let server = scripted_dispatch_server(
+                listener,
+                vec![
+                    json!({"result": {"agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}),
+                    json!({"result": {"prompt": {"status": "submitted", "agent": {"pane_id": "w1:p1", "agent_status": "idle", "state_change_seq": 1}}}}),
+                ],
+                texts.clone(),
+            );
+            let client = HerdrClient::new(&socket);
+            let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+                "workspaces": [{"workspace_id": "w1"}],
+                "panes": [{
+                    "pane_id": "w1:p1",
+                    "workspace_id": "w1",
+                    "agent": "pi",
+                    "agent_status": "idle",
+                    "agent_session": {"agent": "pi", "kind": "path", "value": session_str}
+                }],
+            })));
+            let base_ms = now_ms();
+            let clock = Arc::new(AtomicU64::new(base_ms));
+            let registry =
+                recovery_test_registry(Some(cache.clone()), clock.clone(), Some(&core_mock));
+
+            // P2-3: before.session_path is absent in agent.get, so dispatch falls back to
+            // EventCache snapshot via `pane_id.unwrap_or(target)`.
+            let mut args = json!({
+                "target": "w1:p1",
+                "text": format!("run slow task {inject}"),
+                "parent_target": "core:p0",
+            });
+            if inject {
+                args["inject_task_identity"] = json!(true);
+            }
+            let dispatched = run(&client, &registry, &args);
+            assert_eq!(dispatched["ok"], true, "{dispatched}");
+            server.join().unwrap();
+
+            let task_id = dispatched["task_id"].as_str().unwrap().to_owned();
+            let initial = registry.load_task(&task_id).unwrap().unwrap();
+            assert!(
+                initial.session_baseline.is_some(),
+                "local TUI dispatch must capture session_baseline"
+            );
+
+            // Unrelated JSONL growth does NOT prevent timeout or recover DeliveryUncertain.
+            {
+                let mut f = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&session_file)
+                    .unwrap();
+                writeln!(f, "{{\"type\":\"heartbeat\"}}").unwrap();
+                writeln!(
+                    f,
+                    "{{\"role\":\"assistant\",\"content\":\"run slow task {inject}\"}}"
+                )
+                .unwrap();
+            }
+            clock.store(
+                base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+                Ordering::SeqCst,
+            );
+            registry.reconcile_activity_timeouts();
+            let uncertain = registry.load_task(&task_id).unwrap().unwrap();
+            assert_eq!(uncertain.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+            assert_eq!(
+                uncertain.delivery_uncertain_reason.as_deref(),
+                Some("activity_start_timeout")
+            );
+            assert_eq!(core_mock.call_count("terminal.send", Some("p0")), 1);
+
+            // Now append matching user entry to JSONL and tick reconcile_activity_timeouts.
+            let turn_id = uncertain.turn_id.clone().unwrap();
+            {
+                let mut f = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&session_file)
+                    .unwrap();
+                if inject {
+                    writeln!(
+                        f,
+                        "{{\"role\":\"user\",\"content\":\"wrapper\\n[herdr-task task_id={} dispatch_id={} turn_id={}]\\ntail\"}}",
+                        uncertain.task_id, uncertain.dispatch_id, turn_id
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        f,
+                        "{{\"role\":\"user\",\"content\":\"run slow task {inject}\"}}"
+                    )
+                    .unwrap();
+                }
+            }
+            clock.advance_or_set(base_ms + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1_000);
+            registry.reconcile_activity_timeouts();
+
+            let recovered = registry.load_task(&task_id).unwrap().unwrap();
+            assert_eq!(recovered.lifecycle, PromptTaskLifecycle::Running);
+            assert!(recovered.activity_observed);
+            assert!(recovered.require_turn_identity_to_settle);
+            assert_eq!(recovered.delivery_uncertain_reason, None);
+
+            // Unattributed done event & worker_done without turn_id must be rejected.
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+            }));
+            registry.reconcile_active_tasks();
+            assert_eq!(
+                registry.load_task(&task_id).unwrap().unwrap().lifecycle,
+                PromptTaskLifecycle::Running
+            );
+            let no_turn = task_call_with_parent_session(
+                &registry,
+                AGENT_TASK_REPORT_METHOD,
+                &json!({"task_id": task_id, "dispatch_id": recovered.dispatch_id, "kind": "worker_done"}),
+                None,
+            );
+            assert_eq!(no_turn["code"], "worker_done_turn_required");
+
+            // Matching same-turn done settles Completed.
+            cache.apply_event_for_test(json!({
+                "type": "pane.agent_status_changed",
+                "pane_id": "w1:p1",
+                "agent_status": "done",
+                "dispatch_id": recovered.dispatch_id,
+                "turn_id": turn_id,
+            }));
+            registry.reconcile_active_tasks();
+            let done = registry.load_task(&task_id).unwrap().unwrap();
+            assert_eq!(done.lifecycle, PromptTaskLifecycle::Completed);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    trait AtomicClockExt {
+        fn advance_or_set(&self, v: u64);
+    }
+
+    #[cfg(unix)]
+    impl AtomicClockExt for AtomicU64 {
+        fn advance_or_set(&self, v: u64) {
+            self.store(v, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t6_lock_split_probe_unlocked_and_event_driven_zero_io() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t6");
+        let session_file = dir.join("locksplit.jsonl");
+        fs::write(&session_file, "").unwrap();
+
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), None);
+
+        let mut task = recovery_test_task("dispatch:prompt:1009b-t6", &cache, None);
+        task.session_baseline = Some(i1009b_make_jsonl_baseline(
+            &session_file,
+            "t6 prompt",
+            false,
+            1_000,
+            Some(1),
+        ));
+        registry.save_task(&task, None).unwrap();
+
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let lock_free_in_hook = Arc::new(AtomicBool::new(false));
+        let hits_clone = hook_hits.clone();
+        let free_clone = lock_free_in_hook.clone();
+        let reg_clone = registry.clone();
+        let _hook = set_jsonl_probe_hook(move |_| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            if reg_clone.inner.task_mutations.try_lock().is_ok() {
+                free_clone.store(true, Ordering::SeqCst);
+            }
+        });
+
+        // P1-3: event-driven reconcile_active_tasks must pass allow_jsonl_probe=false (zero file I/O).
+        clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        registry.reconcile_active_tasks();
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        // Explicit reconcile_task / reconcile_activity_timeouts probes off-lock.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&session_file)
+                .unwrap();
+            writeln!(f, "{{\"role\":\"user\",\"content\":\"t6 prompt\"}}").unwrap();
+        }
+        registry.reconcile_activity_timeouts();
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            lock_free_in_hook.load(Ordering::SeqCst),
+            "task_mutations MUST be unlocked during Phase 2 JSONL probe"
+        );
+        assert_eq!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::Running
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t7_phase3_optimistic_concurrency_and_apply_task_window() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t7");
+
+        // Case A: concurrent worker_done during Phase 2 must NOT be overwritten by Phase 3.
+        let file_a = dir.join("t7a.jsonl");
+        fs::write(&file_a, "").unwrap();
+        let cache_a = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock_a = Arc::new(AtomicU64::new(1_000));
+        let reg_a = recovery_test_registry(Some(cache_a.clone()), clock_a.clone(), None);
+        let mut task_a = recovery_test_task("dispatch:prompt:1009b-t7a", &cache_a, None);
+        let turn_a = task_a.turn_id.clone().unwrap();
+        task_a.session_baseline = Some(i1009b_make_jsonl_baseline(
+            &file_a,
+            "t7a prompt",
+            false,
+            1_000,
+            Some(1),
+        ));
+        reg_a.save_task(&task_a, None).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&file_a).unwrap();
+            writeln!(f, "{{\"role\":\"user\",\"content\":\"t7a prompt\"}}").unwrap();
+        }
+        clock_a.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        {
+            let reg_hook = reg_a.clone();
+            let tid = task_a.task_id.clone();
+            let did = task_a.dispatch_id.clone();
+            let turn = turn_a.clone();
+            let _hook = set_jsonl_probe_hook(move |_| {
+                let res = task_call_with_parent_session(
+                    &reg_hook,
+                    AGENT_TASK_REPORT_METHOD,
+                    &json!({"task_id": tid, "dispatch_id": did, "turn_id": turn, "kind": "worker_done"}),
+                    None,
+                );
+                assert_eq!(res["ok"], true, "{res}");
+            });
+            let reconciled = reg_a.reconcile_task(&task_a.task_id).unwrap().unwrap();
+            assert_eq!(reconciled.lifecycle, PromptTaskLifecycle::Completed);
+            assert_eq!(reconciled.terminal_status.as_deref(), Some("worker_done"));
+        }
+
+        // Case B (P1-2): Phase 2 NoMatchYet while same-turn `working` lands in EventCache ->
+        // Phase 3 apply_task_window recovers directly without spurious delivery_uncertain notification.
+        let file_b = dir.join("t7b.jsonl");
+        fs::write(&file_b, "").unwrap();
+        let core_b = recovery_core_mock("1009b-t7b", 1);
+        let cache_b = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock_b = Arc::new(AtomicU64::new(1_000));
+        let reg_b = recovery_test_registry(Some(cache_b.clone()), clock_b.clone(), Some(&core_b));
+        let mut task_b = recovery_test_task("dispatch:prompt:1009b-t7b", &cache_b, Some("core:p0"));
+        let turn_b = task_b.turn_id.clone().unwrap();
+        task_b.session_baseline = Some(i1009b_make_jsonl_baseline(
+            &file_b,
+            "t7b prompt",
+            false,
+            1_000,
+            Some(1),
+        ));
+        reg_b.save_task(&task_b, None).unwrap();
+        clock_b.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        {
+            let cache_hook = cache_b.clone();
+            let did = task_b.dispatch_id.clone();
+            let turn = turn_b.clone();
+            let _hook = set_jsonl_probe_hook(move |_| {
+                cache_hook.apply_event_for_test(json!({
+                    "type": "pane.agent_status_changed",
+                    "pane_id": "w1:p1",
+                    "agent_status": "working",
+                    "dispatch_id": did,
+                    "turn_id": turn,
+                }));
+            });
+            let reconciled = reg_b.reconcile_task(&task_b.task_id).unwrap().unwrap();
+            assert_eq!(reconciled.lifecycle, PromptTaskLifecycle::Running);
+            assert!(reconciled.require_turn_identity_to_settle);
+            assert_eq!(core_b.call_count("terminal.send", Some("p0")), 0);
+        }
+
+        // Case C (P1-2): Phase 2 Matched while same-turn `done` lands in EventCache ->
+        // Phase 3 apply_task_window completes and notifies parent using Phase 3 record.
+        let file_c = dir.join("t7c.jsonl");
+        fs::write(&file_c, "").unwrap();
+        let core_c = recovery_core_mock("1009b-t7c", 1);
+        let cache_c = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock_c = Arc::new(AtomicU64::new(1_000));
+        let reg_c = recovery_test_registry(Some(cache_c.clone()), clock_c.clone(), Some(&core_c));
+        let mut task_c = recovery_test_task("dispatch:prompt:1009b-t7c", &cache_c, Some("core:p0"));
+        let turn_c = task_c.turn_id.clone().unwrap();
+        task_c.session_baseline = Some(i1009b_make_jsonl_baseline(
+            &file_c,
+            "t7c prompt",
+            false,
+            1_000,
+            Some(1),
+        ));
+        reg_c.save_task(&task_c, None).unwrap();
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&file_c).unwrap();
+            writeln!(f, "{{\"role\":\"user\",\"content\":\"t7c prompt\"}}").unwrap();
+        }
+        clock_c.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        {
+            let cache_hook = cache_c.clone();
+            let did = task_c.dispatch_id.clone();
+            let turn = turn_c.clone();
+            let _hook = set_jsonl_probe_hook(move |_| {
+                cache_hook.apply_event_for_test(json!({
+                    "type": "pane.agent_status_changed",
+                    "pane_id": "w1:p1",
+                    "agent_status": "done",
+                    "dispatch_id": did,
+                    "turn_id": turn,
+                }));
+            });
+            let reconciled = reg_c.reconcile_task(&task_c.task_id).unwrap().unwrap();
+            assert_eq!(reconciled.lifecycle, PromptTaskLifecycle::Completed);
+            assert_eq!(reconciled.notification_state, "delivered");
+            assert_eq!(core_c.call_count("terminal.send", Some("p0")), 1);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t8_later_dispatch_window_in_flight_blindspot_and_timestamp_inversion() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t8");
+        let session_file = dir.join("t8.jsonl");
+        fs::write(&session_file, "").unwrap();
+
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), None);
+
+        // Task A captured earlier (seq=1, captured_at=1000) but persisted later (created_at=2000).
+        let base_a =
+            i1009b_make_jsonl_baseline(&session_file, "same prompt", false, 1_000, Some(1));
+        let mut task_a = recovery_test_task("dispatch:prompt:1009b-t8-a", &cache, None);
+        task_a.created_at_ms = 2_000;
+        task_a.updated_at_ms = 2_000;
+        task_a.session_baseline = Some(base_a.clone());
+        registry.save_task(&task_a, None).unwrap();
+
+        // 1) In-flight blindspot (P1-1a): Task B is in `in_flight_local_dispatches` (not in DB yet)
+        // and wrote its prompt to JSONL. Task A must be blocked from stealing it.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&session_file)
+                .unwrap();
+            writeln!(f, "{{\"role\":\"user\",\"content\":\"same prompt\"}}").unwrap();
+        }
+        {
+            let mut inflight = registry.inner.in_flight_local_dispatches.lock().unwrap();
+            inflight.insert(
+                "dispatch:prompt:1009b-t8-b".to_owned(),
+                InFlightLocalDispatch {
+                    task_id: "dispatch:prompt:1009b-t8-b".to_owned(),
+                    target: "child".to_owned(),
+                    pane_id: Some("w1:p1".to_owned()),
+                    dispatch_seq: 2,
+                    captured_at_ms: 1_100,
+                    canonical_path: Some(base_a.canonical_path.clone()),
+                    baseline_offset: Some(0),
+                    file_dev: base_a.file_dev,
+                    file_ino: base_a.file_ino,
+                },
+            );
+        }
+        clock.store(
+            2_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        let res_a = registry.reconcile_task(&task_a.task_id).unwrap().unwrap();
+        assert_eq!(res_a.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        assert_eq!(
+            res_a.session_jsonl_probe_sealed.as_deref(),
+            Some("later_dispatch_overlap")
+        );
+
+        // 2) Timestamp inversion (P1-1b): Task B persists with created_at_ms=1200 < A.created_at_ms=2000,
+        // but B has dispatch_seq=2 > A.dispatch_seq=1 and B.captured_at=1100 > A.captured_at=1000.
+        // Task A must still be blocked even after removing B from in-flight.
+        registry
+            .inner
+            .in_flight_local_dispatches
+            .lock()
+            .unwrap()
+            .clear();
+        let mut task_a2 = recovery_test_task("dispatch:prompt:1009b-t8-a2", &cache, None);
+        task_a2.created_at_ms = 2_000;
+        task_a2.updated_at_ms = 2_000;
+        task_a2.session_baseline = Some(base_a.clone());
+        registry.save_task(&task_a2, None).unwrap();
+
+        let base_b =
+            i1009b_make_jsonl_baseline(&session_file, "same prompt", false, 1_100, Some(2));
+        let mut task_b = recovery_test_task("dispatch:prompt:1009b-t8-b", &cache, None);
+        task_b.created_at_ms = 1_200;
+        task_b.updated_at_ms = 1_200;
+        task_b.lifecycle = PromptTaskLifecycle::Completed;
+        task_b.terminal_status = Some("done".to_owned());
+        task_b.terminal_at_ms = Some(1_250);
+        task_b.session_baseline = Some(base_b);
+        registry.save_task(&task_b, None).unwrap();
+
+        let res_a2 = registry.reconcile_task(&task_a2.task_id).unwrap().unwrap();
+        assert_eq!(res_a2.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        assert_eq!(
+            res_a2.session_jsonl_probe_sealed.as_deref(),
+            Some("later_dispatch_overlap")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t9_truncation_rotation_seals_jsonl_but_preserves_phase_a_recovery() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t9");
+        let session_file = dir.join("t9.jsonl");
+        let prefill = "{\"role\":\"user\",\"content\":\"prior\"}\n".repeat(12);
+        fs::write(&session_file, &prefill).unwrap();
+
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), None);
+
+        let mut task = recovery_test_task("dispatch:prompt:1009b-t9", &cache, None);
+        let turn_id = task.turn_id.clone().unwrap();
+        task.session_baseline = Some(i1009b_make_jsonl_baseline(
+            &session_file,
+            "t9 prompt",
+            false,
+            1_000,
+            Some(1),
+        ));
+        registry.save_task(&task, None).unwrap();
+
+        // Truncate the session file, then advance past timeout.
+        fs::write(
+            &session_file,
+            "{\"role\":\"user\",\"content\":\"t9 prompt\"}\n",
+        )
+        .unwrap();
+        clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        let uncertain = registry.reconcile_task(&task.task_id).unwrap().unwrap();
+        assert_eq!(uncertain.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        assert_eq!(
+            uncertain.delivery_uncertain_reason.as_deref(),
+            Some("activity_start_timeout")
+        );
+        assert_eq!(
+            uncertain.session_jsonl_probe_sealed.as_deref(),
+            Some("truncated")
+        );
+
+        // Phase A late worker_done --turn-id still recovers to Completed.
+        let done = task_call_with_parent_session(
+            &registry,
+            AGENT_TASK_REPORT_METHOD,
+            &json!({
+                "task_id": task.task_id,
+                "dispatch_id": task.dispatch_id,
+                "turn_id": turn_id,
+                "kind": "worker_done"
+            }),
+            None,
+        );
+        assert_eq!(done["ok"], true, "{done}");
+        assert_eq!(
+            registry
+                .load_task(&task.task_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::Completed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t10_preserves_phase_a_fences() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t10");
+        let session_file = dir.join("t10.jsonl");
+        fs::write(&session_file, "").unwrap();
+        let baseline =
+            i1009b_make_jsonl_baseline(&session_file, "t10 prompt", false, 1_000, Some(1));
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&session_file)
+                .unwrap();
+            writeln!(f, "{{\"role\":\"user\",\"content\":\"t10 prompt\"}}").unwrap();
+        }
+
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(20_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock, None);
+
+        // 1. Non-activity_start_timeout DeliveryUncertain stays DeliveryUncertain.
+        let mut other_reason = recovery_test_task("dispatch:prompt:1009b-t10-other", &cache, None);
+        mark_delivery_uncertain(
+            &mut other_reason,
+            15_000,
+            "delivery_state_unknown_at_submit",
+        );
+        other_reason.session_baseline = Some(baseline.clone());
+        registry.save_task(&other_reason, None).unwrap();
+
+        // 2. Boot mismatch stays DeliveryUncertain.
+        let mut boot = recovery_test_task("dispatch:prompt:1009b-t10-boot", &cache, None);
+        mark_delivery_uncertain(&mut boot, 15_000, "activity_start_timeout");
+        boot.boot_epoch = Some("wrong-boot".to_owned());
+        boot.session_baseline = Some(baseline.clone());
+        registry.save_task(&boot, None).unwrap();
+
+        // 3. Terminal Completed stays Completed.
+        let mut completed = recovery_test_task("dispatch:prompt:1009b-t10-done", &cache, None);
+        completed.lifecycle = PromptTaskLifecycle::Completed;
+        completed.terminal_status = Some("done".to_owned());
+        completed.terminal_at_ms = Some(15_000);
+        completed.session_baseline = Some(baseline.clone());
+        registry.save_task(&completed, None).unwrap();
+
+        // 4. Event history gap (> 64 from cursor 0) seals recovery.
+        for _ in 0..66 {
+            cache.apply_event_for_test(json!({"type": "pane.updated", "pane_id": "w1:other"}));
+        }
+        let mut gap = recovery_test_task("dispatch:prompt:1009b-t10-gap", &cache, None);
+        mark_delivery_uncertain(&mut gap, 15_000, "activity_start_timeout");
+        gap.session_baseline = Some(baseline);
+        registry.save_task(&gap, None).unwrap();
+
+        for tid in [
+            &other_reason.task_id,
+            &boot.task_id,
+            &completed.task_id,
+            &gap.task_id,
+        ] {
+            let _ = registry.reconcile_task(tid).unwrap().unwrap();
+        }
+        assert_eq!(
+            registry
+                .load_task(&other_reason.task_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        assert_eq!(
+            registry
+                .load_task(&boot.task_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+        assert_eq!(
+            registry
+                .load_task(&completed.task_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle,
+            PromptTaskLifecycle::Completed
+        );
+        assert_eq!(
+            registry.load_task(&gap.task_id).unwrap().unwrap().lifecycle,
+            PromptTaskLifecycle::DeliveryUncertain
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i1009b_t11_unified_16_probe_round_robin_budget_and_non_baseline_exempt() {
+        let (dir, _roots_guard) = i1009b_temp_session_dir("t11");
+        let cache = Arc::new(EventCache::from_snapshot_for_test(json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1"}],
+        })));
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let registry = recovery_test_registry(Some(cache.clone()), clock.clone(), None);
+
+        // 4 non-baseline AwaitingActivity tasks must NOT consume the 16-probe budget.
+        for idx in 0..4 {
+            let mut plain = recovery_test_task(
+                &format!("dispatch:prompt:1009b-t11-plain-{idx:02}"),
+                &cache,
+                None,
+            );
+            plain.pane_id = Some(format!("w1:plain-{idx}"));
+            plain.target = format!("plain-{idx}");
+            registry.save_task(&plain, None).unwrap();
+        }
+
+        // 20 tasks with baselines (10 timed-out AwaitingActivity + 10 recoverable DeliveryUncertain).
+        let mut baseline_ids = Vec::new();
+        for idx in 0..20 {
+            let f = dir.join(format!("t11-{idx:02}.jsonl"));
+            fs::write(&f, "").unwrap();
+            let prompt = format!("t11 prompt {idx:02}");
+            let base = i1009b_make_jsonl_baseline(&f, &prompt, false, 1_000, Some(idx as u64 + 1));
+            {
+                let mut file = fs::OpenOptions::new().append(true).open(&f).unwrap();
+                writeln!(file, "{{\"role\":\"user\",\"content\":\"{prompt}\"}}").unwrap();
+            }
+            let tid = format!("dispatch:prompt:1009b-t11-b-{idx:02}");
+            let mut task = recovery_test_task(&tid, &cache, None);
+            task.pane_id = Some(format!("w1:p-{idx:02}"));
+            task.target = format!("t-{idx:02}");
+            task.session_baseline = Some(base);
+            if idx >= 10 {
+                mark_delivery_uncertain(&mut task, 15_000, "activity_start_timeout");
+            }
+            registry.save_task(&task, None).unwrap();
+            baseline_ids.push(tid);
+        }
+
+        clock.store(
+            1_000 + PROMPT_TASK_ACTIVITY_START_TIMEOUT_MS + 1,
+            Ordering::SeqCst,
+        );
+        registry.reconcile_activity_timeouts();
+
+        // All 4 non-baseline tasks transitioned to DeliveryUncertain without using the 16 budget.
+        for idx in 0..4 {
+            let row = registry
+                .load_task(&format!("dispatch:prompt:1009b-t11-plain-{idx:02}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.lifecycle, PromptTaskLifecycle::DeliveryUncertain);
+        }
+        let recovered_round1 = baseline_ids
+            .iter()
+            .filter(|id| {
+                registry.load_task(id).unwrap().unwrap().lifecycle == PromptTaskLifecycle::Running
+            })
+            .count();
+        assert_eq!(recovered_round1, 16);
+
+        // Second round rotates cursor and covers the remaining 4 tasks.
+        registry.reconcile_activity_timeouts();
+        let recovered_round2 = baseline_ids
+            .iter()
+            .filter(|id| {
+                registry.load_task(id).unwrap().unwrap().lifecycle == PromptTaskLifecycle::Running
+            })
+            .count();
+        assert_eq!(recovered_round2, 20);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i1009b_t12_additive_schema_backward_compat_and_zero_public_leakage() {
+        let mut task = excerpt_test_task("dispatch:prompt:1009b-t12");
+        task.session_baseline = Some(session_jsonl::SessionJsonlBaseline {
+            canonical_path: "/secret/local/path/session.jsonl".to_owned(),
+            baseline_offset: 64,
+            prompt_sha256: "f".repeat(64),
+            baseline_captured_at_ms: 1_000,
+            dispatch_seq: Some(1),
+            injected_task_identity: false,
+            file_dev: Some(1),
+            file_ino: Some(2),
+            created_ns: Some(3),
+            prefix_sha256: Some("a".repeat(64)),
+            tail_anchor_sha256: Some("b".repeat(64)),
+        });
+        task.session_jsonl_probe_sealed = Some("truncated".to_owned());
+
+        let public = task.public_json_at(2_000);
+        let obj = public.as_object().unwrap();
+        assert!(!obj.contains_key("session_baseline"));
+        assert!(!obj.contains_key("session_jsonl_probe_sealed"));
+        assert!(
+            !public
+                .to_string()
+                .contains("/secret/local/path/session.jsonl")
+        );
+
+        // Legacy JSON without new fields deserializes cleanly.
+        let mut legacy_val: Value =
+            serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("session_baseline");
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("session_jsonl_probe_sealed");
+        let decoded: PromptTaskRecord = serde_json::from_value(legacy_val).unwrap();
+        assert!(decoded.session_baseline.is_none());
+        assert!(decoded.session_jsonl_probe_sealed.is_none());
     }
 }
