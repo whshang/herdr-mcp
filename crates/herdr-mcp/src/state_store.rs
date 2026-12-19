@@ -12152,15 +12152,12 @@ impl StateStore {
         Ok(Some(transition))
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn active_runtime_generation(&self) -> Result<Option<RuntimeGenerationRecord>, String> {
         read_active_runtime_generation_in(&self.conn)
     }
 
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn runtime_generation(
         &self,
         generation_id: &str,
@@ -12559,10 +12556,7 @@ impl StateStore {
         self.claim_service_rollback(&record.rollback_id).map(Some)
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn latest_ready_service_rollback(&self) -> Result<Option<ServiceRollbackRecord>, String> {
         read_latest_ready_service_rollback_in(&self.conn)
     }
@@ -12635,10 +12629,7 @@ impl StateStore {
         })
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn service_rollback_by_id(
         &self,
         rollback_id: &str,

@@ -4071,6 +4071,8 @@ mod tests {
         let fx = MigrationFixture::new("reconcile-fail");
         let lease = fx.mutation_lease();
         set_link_enabled(&fx.paths, true).unwrap();
+        let edge_config_bytes = b"{\"runtime\":{\"port\":18772},\"edge\":{\"device_id\":\"dev_01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"public_origin\":\"https://edge.example\"}}\n";
+        fs::write(fx.paths.config_dir.join("config.json"), edge_config_bytes).unwrap();
         let orig_control = format!("{{\"desired_active\":\"{}\"}}\n", fx.legacy_gen).into_bytes();
         let orig_status = format!("{{\"active_generation\":\"{}\"}}\n", fx.legacy_gen).into_bytes();
         fs::write(fx.paths.runtime_control_path(), &orig_control).unwrap();
@@ -4098,7 +4100,7 @@ mod tests {
         );
         assert_eq!(
             fs::read(fx.paths.config_dir.join("config.json")).unwrap(),
-            fx.config_bytes
+            edge_config_bytes
         );
         assert!(!fx.paths.config_dir.join("state.db").exists());
         assert!(
@@ -4787,6 +4789,27 @@ mod tests {
         boundary.health_generation_override = Some(fx.new_gen.clone());
         let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
         assert!(err.contains("runtime_generation"), "got: {err}");
+        assert!(err.contains("was restored"), "got: {err}");
+        assert!(
+            StateStore::open_in_dir(&fx.paths.config_dir, "state")
+                .unwrap()
+                .latest_ready_service_rollback()
+                .unwrap()
+                .is_some()
+        );
+
+        boundary.health_generation_override = Some("rust-0000000000000000".to_owned());
+        let err = rollback_with(&fx.paths, &mut boundary).unwrap_err();
+        assert!(err.contains("runtime_generation"), "got: {err}");
         assert!(err.contains("failed to restore"), "got: {err}");
+        assert_eq!(
+            crate::state_store::read_incomplete_windows_service_rollback_readonly(
+                &fx.paths.config_dir
+            )
+            .unwrap()
+            .unwrap()
+            .state,
+            "rollback_failed"
+        );
     }
 }

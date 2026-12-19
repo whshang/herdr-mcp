@@ -29,10 +29,8 @@ pub(crate) struct WindowsRollbackMetadata {
 pub(crate) struct WindowsRollbackPlan {
     pub(crate) rollback_id: String,
     pub(crate) current_generation: String,
-    pub(crate) current_binary: PathBuf,
     pub(crate) current_sha256: String,
     pub(crate) target_generation: String,
-    pub(crate) target_binary: PathBuf,
     pub(crate) target_sha256: String,
     pub(crate) metadata: WindowsRollbackMetadata,
 }
@@ -423,21 +421,19 @@ pub(crate) fn plan_windows_rollback(
         ));
     }
     let metadata = decode_windows_rollback_metadata(record.server_plist_backup.as_deref())?;
-    let (target_binary, target_sha256) = verify_generation_binary_against_ledger(
+    let (_, target_sha256) = verify_generation_binary_against_ledger(
         config_dir,
         generations_dir,
         &target_generation,
         "rollback target",
     )?;
-    let (current_binary, current_sha256) =
+    let (_, current_sha256) =
         verify_generation_binary_against_ledger(config_dir, generations_dir, current, "current")?;
     Ok(WindowsRollbackPlan {
         rollback_id: record.rollback_id,
         current_generation: current.to_owned(),
-        current_binary,
         current_sha256,
         target_generation,
-        target_binary,
         target_sha256,
         metadata,
     })
