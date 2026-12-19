@@ -19,6 +19,8 @@ const RAW_HOST: &str = "raw.githubusercontent.com";
 const MAX_FILES: usize = 512;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 3;
+const GITHUB_RATE_LIMITED_CODE: &str = "github_rate_limited";
 /// GitHub connect and total-request bounds for the blocking client (#1048):
 /// a half-open TCP connect or a stalled response body must not wedge the
 /// install or updater staging paths on reqwest's unbounded defaults.
@@ -1755,7 +1757,16 @@ fn client_with_timeouts(
     crate::link::proxy::apply_blocking_outbound_proxy(
         Client::builder()
             .user_agent(concat!("herdr-mcp/", env!("CARGO_PKG_VERSION")))
-            .redirect(Policy::limited(3))
+            .redirect(Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many GitHub redirects");
+                }
+                if standalone_redirect_allowed(attempt.previous().last(), attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("GitHub request redirected to unexpected host")
+                }
+            }))
             .connect_timeout(connect_timeout)
             .timeout(request_timeout),
     )
@@ -1763,18 +1774,184 @@ fn client_with_timeouts(
     .map_err(|e| format!("cannot create GitHub client: {e}"))
 }
 
+fn github_api_auth_allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(API_HOST))
+}
+
+fn github_raw_allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(RAW_HOST))
+}
+
+fn expected_host_allowed(url: &Url, expected_host: &str) -> bool {
+    if expected_host.eq_ignore_ascii_case(API_HOST) {
+        github_api_auth_allowed(url)
+    } else if expected_host.eq_ignore_ascii_case(RAW_HOST) {
+        github_raw_allowed(url)
+    } else {
+        false
+    }
+}
+
+fn standalone_redirect_allowed(previous: Option<&Url>, target: &Url) -> bool {
+    let Some(prev) = previous else {
+        return false;
+    };
+    if github_api_auth_allowed(prev) {
+        github_api_auth_allowed(target)
+    } else if github_raw_allowed(prev) {
+        github_raw_allowed(target)
+    } else {
+        false
+    }
+}
+
+fn sensitive_bearer_header(token: &str) -> Option<reqwest::header::HeaderValue> {
+    let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
+fn authorized_get(
+    client: &Client,
+    url: &Url,
+    token: Option<&str>,
+) -> (reqwest::blocking::RequestBuilder, bool) {
+    let request = client.get(url.clone());
+    if !github_api_auth_allowed(url) {
+        return (request, false);
+    }
+    let request = request
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    match token.and_then(sensitive_bearer_header) {
+        Some(value) => (request.header(reqwest::header::AUTHORIZATION, value), true),
+        None => (request, false),
+    }
+}
+
+fn header_str<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn unix_seconds_rfc3339(seconds: i64) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()
+        .and_then(|value| {
+            value
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+}
+
+fn github_http_error(
+    status: u16,
+    expected_host: &str,
+    authenticated: bool,
+    remaining: Option<&str>,
+    reset_unix: Option<&str>,
+    retry_after: Option<&str>,
+    now_unix: i64,
+) -> String {
+    let remaining = remaining.map(str::trim).filter(|value| !value.is_empty());
+    let reset_unix = reset_unix.map(str::trim).filter(|value| !value.is_empty());
+    let retry_after = retry_after.map(str::trim).filter(|value| !value.is_empty());
+    let reset_at = reset_unix
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .or_else(|| {
+            retry_after
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|value| *value >= 0)
+                .map(|seconds| now_unix.saturating_add(seconds))
+        })
+        .and_then(unix_seconds_rfc3339);
+
+    if expected_host.eq_ignore_ascii_case(API_HOST) && (status == 403 || status == 429) {
+        let rate_limited = remaining == Some("0") || status == 429 || retry_after.is_some();
+        return match (authenticated, rate_limited, reset_at) {
+            (false, true, Some(reset_at)) => format!(
+                "{GITHUB_RATE_LIMITED_CODE}: GitHub API rate limit exhausted (HTTP {status}), resets at {reset_at}; set GH_TOKEN or GITHUB_TOKEN to raise the GitHub API limit, or retry later"
+            ),
+            (false, true, None) => format!(
+                "{GITHUB_RATE_LIMITED_CODE}: GitHub API rate limit exhausted (HTTP {status}); set GH_TOKEN or GITHUB_TOKEN to raise the GitHub API limit, or retry later"
+            ),
+            (false, false, _) => {
+                "GitHub request returned HTTP 403 (unauthenticated); set GH_TOKEN or GITHUB_TOKEN if GitHub API rate-limiting or access restrictions apply, or retry later"
+                    .to_owned()
+            }
+            (true, true, Some(reset_at)) => format!(
+                "{GITHUB_RATE_LIMITED_CODE}: authenticated GitHub API request rate-limited (HTTP {status}), resets at {reset_at}; wait for the token rate-limit window to reset or use a different GH_TOKEN/GITHUB_TOKEN"
+            ),
+            (true, true, None) => format!(
+                "{GITHUB_RATE_LIMITED_CODE}: authenticated GitHub API request rate-limited (HTTP {status}); wait for the token rate-limit window to reset or use a different GH_TOKEN/GITHUB_TOKEN"
+            ),
+            (true, false, _) => {
+                "GitHub API request returned HTTP 403 with configured GH_TOKEN/GITHUB_TOKEN; check token permissions/scope, SSO authorization, or rate limits"
+                    .to_owned()
+            }
+        };
+    }
+
+    if expected_host.eq_ignore_ascii_case(RAW_HOST) && status == 429 {
+        return match reset_at {
+            Some(reset_at) => {
+                format!(
+                    "GitHub request returned HTTP 429 (rate-limited), resets at {reset_at}; retry later"
+                )
+            }
+            None => "GitHub request returned HTTP 429 (rate-limited); retry later".to_owned(),
+        };
+    }
+
+    format!("GitHub request returned HTTP {status}")
+}
+
 fn get(client: &Client, url: &str, expected_host: &str) -> Result<Response, String> {
-    let response = client
-        .get(url)
+    let parsed = Url::parse(url).map_err(|_| "GitHub request URL is invalid".to_owned())?;
+    if !expected_host_allowed(&parsed, expected_host) {
+        return Err("GitHub request URL has unexpected host or scheme".to_owned());
+    }
+    let token = crate::updater::github_api_token();
+    let (request, authenticated) = authorized_get(client, &parsed, token.as_deref());
+    let response = request
         .send()
         .map_err(|e| format!("GitHub request failed: {e}"))?;
-    if response.url().host_str() != Some(expected_host) {
+    if !expected_host_allowed(response.url(), expected_host) {
         return Err("GitHub request redirected to unexpected host".to_owned());
     }
     if !response.status().is_success() {
-        return Err(format!(
-            "GitHub request returned HTTP {}",
-            response.status()
+        return Err(github_http_error(
+            response.status().as_u16(),
+            expected_host,
+            authenticated,
+            header_str(&response, "x-ratelimit-remaining"),
+            header_str(&response, "x-ratelimit-reset"),
+            header_str(&response, "retry-after"),
+            now_unix_seconds(),
         ));
     }
     Ok(response)
@@ -3730,5 +3907,361 @@ mod tests {
         assert_eq!(report.state, "not_installed");
         assert!(report.update_notice().is_none());
         let _ = fs::remove_dir_all(root);
+    }
+
+    struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            let previous = env::var_os(name);
+            unsafe { env::set_var(name, value) };
+            Self { name, previous }
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let previous = env::var_os(name);
+            unsafe { env::remove_var(name) };
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.as_ref() {
+                Some(value) => unsafe { env::set_var(self.name, value) },
+                None => unsafe { env::remove_var(self.name) },
+            }
+        }
+    }
+
+    #[test]
+    fn github_api_auth_attaches_headers_only_to_exact_api_origin() {
+        let client = Client::builder().build().unwrap();
+        let token = "ghp_standalone_test_token";
+
+        for exact in [
+            "https://api.github.com/repos/whshang/herdr-mcp/commits/main",
+            "https://api.github.com:443/repos/whshang/herdr-mcp/git/trees/abc",
+        ] {
+            let (builder, authenticated) =
+                super::authorized_get(&client, &Url::parse(exact).unwrap(), Some(token));
+            assert!(authenticated, "expected auth for {exact}");
+            let req = builder.build().unwrap();
+            let auth = req
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .expect("Authorization header");
+            assert_eq!(auth.to_str().unwrap(), format!("Bearer {token}"));
+            assert!(auth.is_sensitive());
+            assert!(!format!("{req:?}").contains(token));
+            assert_eq!(
+                req.headers()
+                    .get(reqwest::header::ACCEPT)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/vnd.github+json")
+            );
+            assert_eq!(
+                req.headers()
+                    .get("X-GitHub-Api-Version")
+                    .and_then(|v| v.to_str().ok()),
+                Some("2022-11-28")
+            );
+        }
+
+        let (unauth_builder, authenticated) = super::authorized_get(
+            &client,
+            &Url::parse("https://api.github.com/repos/whshang/herdr-mcp/commits/main").unwrap(),
+            None,
+        );
+        assert!(!authenticated);
+        let unauth_req = unauth_builder.build().unwrap();
+        assert!(
+            unauth_req
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .is_none()
+        );
+        assert_eq!(
+            unauth_req
+                .headers()
+                .get(reqwest::header::ACCEPT)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.github+json")
+        );
+        assert_eq!(
+            unauth_req
+                .headers()
+                .get("X-GitHub-Api-Version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2022-11-28")
+        );
+
+        for non_api in [
+            "https://raw.githubusercontent.com/whshang/herdr-mcp/abc/extension/manifest.json",
+            "http://api.github.com/repos/whshang/herdr-mcp/commits/main",
+            "https://user:pass@api.github.com/repos/whshang/herdr-mcp/commits/main",
+            "https://api.github.com:8443/repos/whshang/herdr-mcp/commits/main",
+            "https://api.github.com.example.test/repos",
+            "https://sub.api.github.com/repos",
+            "http://127.0.0.1:9000/repos",
+        ] {
+            let (builder, authenticated) =
+                super::authorized_get(&client, &Url::parse(non_api).unwrap(), Some(token));
+            assert!(!authenticated, "must not authenticate {non_api}");
+            let req = builder.build().unwrap();
+            assert!(
+                !req.headers()
+                    .get_all(reqwest::header::AUTHORIZATION)
+                    .into_iter()
+                    .any(|value| value.to_str().is_ok_and(|v| v.contains(token))),
+                "token leaked to {non_api}"
+            );
+            assert!(req.headers().get(reqwest::header::ACCEPT).is_none());
+            assert!(req.headers().get("X-GitHub-Api-Version").is_none());
+        }
+    }
+
+    #[test]
+    fn standalone_redirect_policy_blocks_cross_host_and_token_leakage() {
+        let api =
+            Url::parse("https://api.github.com/repos/whshang/herdr-mcp/commits/main").unwrap();
+        let api2 = Url::parse("https://api.github.com/repositories/123/commits/main").unwrap();
+        let raw =
+            Url::parse("https://raw.githubusercontent.com/whshang/herdr-mcp/abc/extension/m.json")
+                .unwrap();
+        let raw2 =
+            Url::parse("https://raw.githubusercontent.com/whshang/herdr-mcp/abc/extension/a.js")
+                .unwrap();
+
+        assert!(!super::standalone_redirect_allowed(None, &api));
+        assert!(!super::standalone_redirect_allowed(None, &raw));
+        assert!(super::standalone_redirect_allowed(Some(&api), &api2));
+        assert!(super::standalone_redirect_allowed(Some(&raw), &raw2));
+
+        for disallowed in [
+            &raw,
+            &Url::parse("https://github.com/whshang/herdr-mcp").unwrap(),
+            &Url::parse("https://objects.githubusercontent.com/a/b").unwrap(),
+            &Url::parse("https://example.com/a/b").unwrap(),
+            &Url::parse("http://api.github.com/repos/a/b").unwrap(),
+            &Url::parse("https://api.github.com:8443/repos/a/b").unwrap(),
+            &Url::parse("https://u:p@api.github.com/repos/a/b").unwrap(),
+            &Url::parse("http://127.0.0.1:9000/a/b").unwrap(),
+        ] {
+            assert!(
+                !super::standalone_redirect_allowed(Some(&api), disallowed),
+                "api redirect must block {disallowed}"
+            );
+        }
+        assert!(!super::standalone_redirect_allowed(Some(&raw), &api));
+        assert!(!super::standalone_redirect_allowed(
+            Some(&Url::parse("http://127.0.0.1:9000/a/b").unwrap()),
+            &api
+        ));
+
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+        target_listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if let Ok((_s, _)) = target_listener.accept() {
+                    target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let client =
+            super::client_with_timeouts(Duration::from_millis(200), Duration::from_secs(2))
+                .unwrap();
+        let err = client
+            .get(format!("http://{redirect_addr}/start"))
+            .send()
+            .unwrap_err();
+        assert!(
+            err.is_redirect() || err.to_string().contains("redirect"),
+            "{err}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn standalone_get_rejects_disallowed_initial_url_before_sending() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((_s, _)) = listener.accept() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let client =
+            super::client_with_timeouts(Duration::from_millis(200), Duration::from_secs(2))
+                .unwrap();
+        let err = super::get(&client, &format!("http://{addr}/x"), super::API_HOST).unwrap_err();
+        assert!(err.contains("unexpected host"), "{err}");
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        for bad in [
+            "https://user:pass@api.github.com/repos",
+            "https://api.github.com:8443/repos",
+            "https://raw.githubusercontent.com/a/b",
+        ] {
+            let err = super::get(&client, bad, super::API_HOST).unwrap_err();
+            assert!(err.contains("unexpected host"), "bad={bad} err={err}");
+        }
+    }
+
+    #[test]
+    fn github_http_error_distinguishes_unauth_and_auth_403_429_without_leaking_token() {
+        let secret = "ghp_secret_must_never_appear";
+        let unauth_rl = super::github_http_error(
+            403,
+            super::API_HOST,
+            false,
+            Some("0"),
+            Some("1761742080"),
+            None,
+            0,
+        );
+        assert!(unauth_rl.starts_with("github_rate_limited:"), "{unauth_rl}");
+        assert!(unauth_rl.contains("HTTP 403"));
+        assert!(unauth_rl.contains("2025-10-29T12:48:00Z"));
+        assert!(unauth_rl.contains("GH_TOKEN"));
+        assert!(unauth_rl.contains("GITHUB_TOKEN"));
+
+        let unauth_429 =
+            super::github_http_error(429, super::API_HOST, false, None, None, Some(" 60 "), 1_000);
+        assert!(
+            unauth_429.starts_with("github_rate_limited:"),
+            "{unauth_429}"
+        );
+        assert!(unauth_429.contains("HTTP 429"));
+        assert!(unauth_429.contains("1970-01-01T00:17:40Z"));
+        assert!(unauth_429.contains("GH_TOKEN"));
+
+        let unauth_403_blank_retry =
+            super::github_http_error(403, super::API_HOST, false, Some("5"), None, Some("   "), 0);
+        assert!(
+            !unauth_403_blank_retry.starts_with("github_rate_limited:"),
+            "{unauth_403_blank_retry}"
+        );
+        assert!(unauth_403_blank_retry.contains("(unauthenticated)"));
+        assert!(unauth_403_blank_retry.contains("GH_TOKEN"));
+
+        let auth_rl = super::github_http_error(
+            403,
+            super::API_HOST,
+            true,
+            Some("0"),
+            Some("1761742080"),
+            None,
+            0,
+        );
+        assert!(auth_rl.starts_with("github_rate_limited:"), "{auth_rl}");
+        assert!(auth_rl.contains("authenticated"));
+        assert!(auth_rl.contains("2025-10-29T12:48:00Z"));
+        assert!(auth_rl.contains("wait for the token rate-limit window"));
+
+        let auth_403 =
+            super::github_http_error(403, super::API_HOST, true, Some("59"), None, Some("   "), 0);
+        assert!(!auth_403.starts_with("github_rate_limited:"), "{auth_403}");
+        assert!(auth_403.contains("with configured GH_TOKEN/GITHUB_TOKEN"));
+        assert!(auth_403.contains("permissions/scope"));
+
+        let raw_429 =
+            super::github_http_error(429, super::RAW_HOST, false, None, None, Some("30"), 0);
+        assert!(raw_429.contains("HTTP 429"));
+        assert!(raw_429.contains("retry later"));
+        assert!(!raw_429.contains("GH_TOKEN"));
+
+        assert_eq!(
+            super::github_http_error(404, super::API_HOST, false, None, None, None, 0),
+            "GitHub request returned HTTP 404"
+        );
+        assert_eq!(
+            super::github_http_error(500, super::RAW_HOST, false, None, None, None, 0),
+            "GitHub request returned HTTP 500"
+        );
+        for msg in [
+            unauth_rl,
+            unauth_429,
+            unauth_403_blank_retry,
+            auth_rl,
+            auth_403,
+            raw_429,
+        ] {
+            assert!(!msg.contains(secret));
+        }
+    }
+
+    #[test]
+    fn github_api_token_respects_precedence_trimming_and_test_env_isolation() {
+        let _lock = crate::test_env::lock();
+        let _gh = EnvVarGuard::remove("GH_TOKEN");
+        let _github = EnvVarGuard::remove("GITHUB_TOKEN");
+        assert_eq!(crate::updater::github_api_token(), None);
+
+        let _gh2 = EnvVarGuard::set("GH_TOKEN", "  ghp_primary  ");
+        let _github2 = EnvVarGuard::set("GITHUB_TOKEN", "ghp_secondary");
+        assert_eq!(
+            crate::updater::github_api_token().as_deref(),
+            Some("ghp_primary")
+        );
+
+        let other_thread = std::thread::spawn(crate::updater::github_api_token)
+            .join()
+            .unwrap();
+        assert_eq!(
+            other_thread, None,
+            "unowned test threads must not observe ambient GH_TOKEN"
+        );
+
+        let _gh3 = EnvVarGuard::set("GH_TOKEN", "   ");
+        let _github3 = EnvVarGuard::set("GITHUB_TOKEN", "  ghp_secondary  ");
+        assert_eq!(
+            crate::updater::github_api_token().as_deref(),
+            Some("ghp_secondary")
+        );
+
+        let _github4 = EnvVarGuard::set("GITHUB_TOKEN", "");
+        assert_eq!(crate::updater::github_api_token(), None);
     }
 }

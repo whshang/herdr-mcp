@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const SKILL_NAME: &str = "herdr-mcp";
@@ -31,6 +31,15 @@ const MAX_SKILL_FILE_BYTES: usize = 512 * 1024;
 const MAX_SKILL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SKILL_FILES: usize = 16;
 const MAX_TREE_DEPTH: usize = 8;
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+const MAX_SKILL_SKIP_REASON_BYTES: usize = 120;
+const SKILL_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const SKILL_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SKILL_FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const SKILL_SYNC_OVERALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DEFAULT_AGENT_SKILL_LINK_DIRS: [&str; 3] =
     [".claude/skills", ".pi/agent/skills", ".codex/skills"];
@@ -169,21 +178,139 @@ pub(crate) fn run(command: AgentSkillCommand) -> Result<ExitCode, String> {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SkillSyncOutcome {
+    SkippedNamedInstance,
+    Synced,
+    SkippedError,
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkillSyncSummary {
+    pub(crate) outcome: SkillSyncOutcome,
+    pub(crate) removed_skills: Vec<String>,
+    pub(crate) skip_reason: Option<String>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+impl SkillSyncSummary {
+    pub(crate) fn from_sync_result(result: Result<Value, String>) -> Self {
+        match result {
+            Ok(value) => {
+                let mut removed_skills = value
+                    .get("skills")
+                    .and_then(Value::as_object)
+                    .map(|skills| {
+                        skills
+                            .iter()
+                            .filter(|(_, entry)| {
+                                entry.get("action").and_then(Value::as_str) == Some("removed")
+                            })
+                            .map(|(name, _)| name.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                removed_skills.sort();
+                Self {
+                    outcome: SkillSyncOutcome::Synced,
+                    removed_skills,
+                    skip_reason: None,
+                }
+            }
+            Err(error) => Self {
+                outcome: SkillSyncOutcome::SkippedError,
+                removed_skills: Vec::new(),
+                skip_reason: Some(truncate_utf8_with_ellipsis(
+                    &one_line(&error),
+                    MAX_SKILL_SKIP_REASON_BYTES,
+                )),
+            },
+        }
+    }
+
+    pub(crate) fn detail_clause(&self) -> Option<String> {
+        match self.outcome {
+            SkillSyncOutcome::SkippedNamedInstance => None,
+            SkillSyncOutcome::Synced => {
+                if self.removed_skills.is_empty() {
+                    None
+                } else {
+                    let quoted = self
+                        .removed_skills
+                        .iter()
+                        .map(|skill| format!("'{skill}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Some(format!(
+                        "removed local agent Skill {quoted}; to keep it, add it to agent_skill.targets in config.json (herdr-mcp config path)"
+                    ))
+                }
+            }
+            SkillSyncOutcome::SkippedError => self
+                .skip_reason
+                .as_deref()
+                .map(|reason| format!("local agent Skill refresh skipped: {reason}")),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn truncate_utf8_with_ellipsis(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        return value[..end].to_owned();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &value[..end])
+}
+
 /// Refresh the user-global local-agent Skills after a successful default-instance
 /// service install. Skill delivery is an additive developer surface, not part of
 /// the runtime transaction: a network/source/ownership failure must never roll
 /// back an otherwise healthy service upgrade. Every prior Skill that this
 /// runtime may not prove it owns stays exactly as it was.
-pub(crate) fn sync_after_install_best_effort() {
-    let Ok(paths) = RuntimePaths::discover() else {
-        return;
+pub(crate) fn sync_after_install_best_effort() -> SkillSyncSummary {
+    let paths = match RuntimePaths::discover() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("herdr-mcp: local agent Skill refresh skipped: {error}");
+            return SkillSyncSummary::from_sync_result(Err(error));
+        }
     };
     if paths.instance.is_named() {
-        return;
+        return SkillSyncSummary {
+            outcome: SkillSyncOutcome::SkippedNamedInstance,
+            removed_skills: Vec::new(),
+            skip_reason: None,
+        };
     }
-    match sync_from_runtime() {
-        Ok(result) => {
-            if let Some(skills) = result.get("skills").and_then(Value::as_object) {
+    let result = sync_from_runtime();
+    match &result {
+        Ok(value) => {
+            if let Some(skills) = value.get("skills").and_then(Value::as_object) {
                 for (name, entry) in skills {
                     if entry.get("action").and_then(Value::as_str) == Some("removed") {
                         eprintln!("{}", removal_notice(name));
@@ -193,6 +320,7 @@ pub(crate) fn sync_after_install_best_effort() {
         }
         Err(error) => eprintln!("herdr-mcp: local agent Skill refresh skipped: {error}"),
     }
+    SkillSyncSummary::from_sync_result(result)
 }
 
 fn removal_notice(skill: &str) -> String {
@@ -513,17 +641,21 @@ fn sync_from_runtime() -> Result<Value, String> {
         let client = crate::link::proxy::apply_blocking_outbound_proxy(
             Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(15))
+                .connect_timeout(SKILL_FETCH_CONNECT_TIMEOUT)
+                .timeout(SKILL_FETCH_REQUEST_TIMEOUT)
                 .user_agent(format!("herdr-mcp/{}", source.runtime_version)),
         )
         .build()
         .map_err(|error| format!("cannot create agent Skill fetch client: {error}"))?;
+        let deadline = Instant::now() + SKILL_SYNC_OVERALL_TIMEOUT;
         sync_all_with(
             &home,
             &config,
             &source,
             "release_repository",
-            |repo_path, max_bytes| fetch_repo_file(&client, &source_commit, repo_path, max_bytes),
+            |repo_path, max_bytes| {
+                fetch_repo_file(&client, &source_commit, repo_path, max_bytes, deadline)
+            },
         )
     }
 }
@@ -701,7 +833,8 @@ fn sync_disabled_with(home: &Path) -> Result<Value, String> {
 fn current_source_identity(config: &crate::config::Config) -> Result<SourceIdentity, String> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
+        .connect_timeout(SKILL_HEALTH_TIMEOUT)
+        .timeout(SKILL_HEALTH_TIMEOUT)
         .build()
         .map_err(|error| format!("cannot create local runtime identity client: {error}"))?;
     let response = client
@@ -937,15 +1070,32 @@ fn fetch_local_git_file(
     Ok(content_output.stdout)
 }
 
+fn remaining_fetch_timeout(deadline: Instant, now: Instant) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err("agent Skill refresh timed out".to_owned());
+    }
+    Ok(remaining.min(SKILL_FETCH_REQUEST_TIMEOUT))
+}
+
+fn build_raw_repo_request(
+    client: &Client,
+    url: &Url,
+    timeout: Duration,
+) -> reqwest::blocking::RequestBuilder {
+    client.get(url.clone()).timeout(timeout)
+}
+
 fn fetch_repo_file(
     client: &Client,
     source_commit: &str,
     repo_path: &str,
     max_bytes: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, String> {
+    let timeout = remaining_fetch_timeout(deadline, Instant::now())?;
     let url = raw_repo_url(source_commit, repo_path)?;
-    let response = client
-        .get(url.clone())
+    let response = build_raw_repo_request(client, &url, timeout)
         .send()
         .map_err(|error| format!("cannot fetch agent Skill source {url}: {error}"))?;
     if !response.status().is_success() {
@@ -3262,5 +3412,132 @@ mod tests {
         );
         assert_eq!(fs::read(&outside).unwrap(), marker_bytes);
         let _ = fs::remove_dir_all(root);
+    }
+
+    struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            let previous = env::var_os(name);
+            unsafe { env::set_var(name, value) };
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.as_ref() {
+                Some(value) => unsafe { env::set_var(self.name, value) },
+                None => unsafe { env::remove_var(self.name) },
+            }
+        }
+    }
+
+    #[test]
+    fn skill_sync_summary_captures_removed_companion_and_actionable_guidance() {
+        let root = test_dir("summary-removed");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let src = source();
+        let managed_herdr = home.join(".agents/skills/herdr");
+        let herdr_bundle = bundle_for(HERDR_SKILL_NAME, &[("SKILL.md", b"legacy-herdr")]);
+        install_bundle_for(&managed_herdr, HERDR_SPEC, &src, &herdr_bundle).unwrap();
+
+        let result = sync_all_with(
+            &home,
+            &default_config(),
+            &src,
+            "test",
+            repo_fetch(&repo_root),
+        );
+        let summary = SkillSyncSummary::from_sync_result(result);
+        assert_eq!(summary.outcome, SkillSyncOutcome::Synced);
+        assert_eq!(summary.removed_skills, vec!["herdr".to_owned()]);
+        assert_eq!(summary.skip_reason, None);
+        let clause = summary
+            .detail_clause()
+            .expect("removed companion skill must produce detail clause");
+        assert!(clause.contains("'herdr'"), "{clause}");
+        assert!(
+            clause.contains("agent_skill.targets in config.json"),
+            "{clause}"
+        );
+        assert!(clause.contains("herdr-mcp config path"), "{clause}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skill_sync_summary_is_silent_when_no_skill_removed_and_bounds_skip_errors() {
+        let root = test_dir("summary-silent-and-error");
+        let home = root.join("home");
+        let repo_root = repo_assets_root();
+        let result = sync_all_with(
+            &home,
+            &default_config(),
+            &source(),
+            "test",
+            repo_fetch(&repo_root),
+        );
+        let clean = SkillSyncSummary::from_sync_result(result);
+        assert_eq!(clean.outcome, SkillSyncOutcome::Synced);
+        assert!(clean.removed_skills.is_empty());
+        assert_eq!(clean.detail_clause(), None);
+
+        let named = SkillSyncSummary {
+            outcome: SkillSyncOutcome::SkippedNamedInstance,
+            removed_skills: Vec::new(),
+            skip_reason: None,
+        };
+        assert_eq!(named.detail_clause(), None);
+
+        let long_err = format!("line1\nline2 {}", "é".repeat(150));
+        let skipped = SkillSyncSummary::from_sync_result(Err(long_err));
+        assert_eq!(skipped.outcome, SkillSyncOutcome::SkippedError);
+        let clause = skipped.detail_clause().expect("skip error detail clause");
+        assert!(!clause.contains('\n'), "{clause}");
+        assert!(
+            clause.starts_with("local agent Skill refresh skipped: "),
+            "{clause}"
+        );
+        assert!(clause.len() <= 160, "len={}", clause.len());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_agent_skill_only_targets_raw_host_without_github_token() {
+        let _lock = crate::test_env::lock();
+        let _gh = EnvVarGuard::set("GH_TOKEN", "ghp_skill_never_send");
+        let _github = EnvVarGuard::set("GITHUB_TOKEN", "ghp_skill_never_send_2");
+
+        let url = raw_repo_url(&"a".repeat(40), SOURCE_MANIFEST).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("raw.githubusercontent.com"));
+        assert_ne!(url.host_str(), Some("api.github.com"));
+
+        let client = Client::builder().build().unwrap();
+        let req = build_raw_repo_request(&client, &url, Duration::from_secs(5))
+            .build()
+            .unwrap();
+        assert!(req.headers().get(reqwest::header::AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn skill_sync_remaining_timeout_enforces_hard_overall_deadline() {
+        let now = std::time::Instant::now();
+        assert_eq!(
+            remaining_fetch_timeout(now + Duration::from_secs(25), now).unwrap(),
+            SKILL_FETCH_REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            remaining_fetch_timeout(now + Duration::from_secs(4), now).unwrap(),
+            Duration::from_secs(4)
+        );
+        let at_deadline = remaining_fetch_timeout(now, now).unwrap_err();
+        assert!(at_deadline.contains("timed out"), "{at_deadline}");
+        let past_deadline = remaining_fetch_timeout(now, now + Duration::from_secs(1)).unwrap_err();
+        assert!(past_deadline.contains("timed out"), "{past_deadline}");
     }
 }
