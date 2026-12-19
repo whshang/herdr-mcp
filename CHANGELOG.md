@@ -12,7 +12,7 @@
 
 ## v1.6.0-rc.1 — 2026-12-17 (Release Candidate)
 
-> 完整升级指引与已知问题见 [docs/releases/v1.6.0-rc.1.md](docs/releases/v1.6.0-rc.1.md)。本预发布候选基于 `main` 并回合 `v1.5.4` 单宿主审批预检修复，供真机升级与 Gemini Enterprise OAuth 联调验收。
+> 本预发布候选（对应归档 tag `v1.6.0-rc.1`，升级与完整变更汇总已收口至 [docs/releases/v1.6.0.md](docs/releases/v1.6.0.md)）基于 `main` 并回合 `v1.5.4` 单宿主审批预检修复，供真机升级与 Gemini Enterprise OAuth 联调验收。
 
 - **受管 OAuth 2.0 客户端生命周期与第三方 MCP 兼容（#1330）：** 新增 `herdr-mcp connector client <create|list|inspect|rotate|revoke>` 与脱敏授权阶段诊断 `herdr-mcp connector inspect`，Cloudflare Edge 支持标准 `client_secret_post` / `client_secret_basic` 与 `S256` 授权码换取，兼容 Gemini Enterprise / Vertex AI Search 接入。
 - **能力四态与 `probe_reason` 统一（#1330）：** `terminal.list` 与 `herdr_inspect(terminal_providers=true)` 在五后端（`herdr-core` / `tui` / `pty` / `rex` / `tmux`）上统一返回实时四态能力与探测原因。
