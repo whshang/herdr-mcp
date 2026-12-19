@@ -178,8 +178,23 @@ pub(crate) fn run_host_migrate(
     execute: bool,
     force_tcc: bool,
     restore_split: bool,
+    restore_bare: bool,
     app: bool,
 ) -> Result<ExitCode, String> {
+    if restore_bare {
+        if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+            return Err(
+                "host migrate --restore-bare cannot run inside a managed herdr_exec session; run from an independent terminal"
+                    .to_owned(),
+            );
+        }
+        let paths = ServicePaths::discover()?;
+        let lease = ServiceMutationLease::acquire(&paths.config_dir)?;
+        let result =
+            app_tx::restore_pre_app_bare_host(&paths, &lease, &app_tx::RealAppTransactionOps)?;
+        print_json(&result)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if restore_split {
         if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
             return Err(

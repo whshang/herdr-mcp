@@ -53,6 +53,14 @@ impl<'a> LifecycleRequest<'a> {
             C::Update(U::Worker { job_id }) => Self::Worker { job_id },
             C::Dev(D::Rollback) => Self::Pending(P::DevRollback),
             C::Dev(D::Sync { dry_run: false, .. }) => Self::Pending(P::DevSync),
+            #[cfg(target_os = "macos")]
+            C::Dev(D::ActivateSingleHostWorker { trigger, .. }) => {
+                if trigger == "dev_rollback" {
+                    Self::Pending(P::DevRollback)
+                } else {
+                    Self::Pending(P::DevSync)
+                }
+            }
             C::Host(H::Migrate { execute: true, .. }) => Self::Pending(P::HostMigrate),
             C::Service(S::Install { .. }) => Self::Pending(P::ServiceInstall),
             C::Service(S::Rollback) => Self::DirectRollback,

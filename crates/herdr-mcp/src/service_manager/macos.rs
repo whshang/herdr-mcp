@@ -1683,6 +1683,135 @@ pub(crate) fn activate_staged_host_app_update(
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn activate_single_host_dev_payload(
+    payload: &Path,
+    payload_version: &str,
+    expected_source_commit: Option<&str>,
+    trigger: &str,
+    mutation_lock: &ServiceMutationLease,
+) -> Result<Value, String> {
+    let mut paths = ServicePaths::discover()?;
+    paths.source_binary = payload.to_path_buf();
+    activate_single_host_dev_payload_with_ops(
+        &paths,
+        payload,
+        payload_version,
+        expected_source_commit,
+        trigger,
+        mutation_lock,
+        &app_tx::RealAppTransactionOps,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn activate_single_host_dev_payload_in(
+    paths: &ServicePaths,
+    payload: &Path,
+    payload_version: &str,
+    expected_source_commit: Option<&str>,
+    trigger: &str,
+    mutation_lock: &ServiceMutationLease,
+) -> Result<Value, String> {
+    activate_single_host_dev_payload_with_ops(
+        paths,
+        payload,
+        payload_version,
+        expected_source_commit,
+        trigger,
+        mutation_lock,
+        &app_tx::RealAppTransactionOps,
+    )
+}
+
+fn activate_single_host_dev_payload_with_ops(
+    paths: &ServicePaths,
+    payload: &Path,
+    payload_version: &str,
+    expected_source_commit: Option<&str>,
+    trigger: &str,
+    mutation_lock: &ServiceMutationLease,
+    ops: &dyn app_tx::AppTransactionOps,
+) -> Result<Value, String> {
+    if env::var_os("HERDR_MCP_EXEC_ID").is_some() {
+        return Err(
+            "service mutations cannot run inside a managed herdr_exec session; run the command from an independent terminal so restarting dev.herdr-mcp.server cannot terminate its own upgrade transaction"
+                .to_owned(),
+        );
+    }
+    if !matches!(trigger, "dev_sync" | "dev_rollback") {
+        return Err(format!(
+            "invalid single-host DEV activation trigger '{trigger}' (expected dev_sync or dev_rollback)"
+        ));
+    }
+    app_tx::recover_unfinished_app_transaction_if_needed(paths, mutation_lock, ops)?;
+    crate::qualification::ensure_generation_change_allowed_in(&paths.config_dir, trigger)?;
+
+    let existing_bytes = read_optional_bounded(&paths.plist, 256 * 1024)?
+        .ok_or_else(|| "single-host service plist is missing".to_owned())?;
+    let existing = describe_service(Some(&existing_bytes), paths)?;
+    if existing.kind != ServiceKind::Rust {
+        return Err("single-host dev activation requires an owned Rust service".to_owned());
+    }
+    let mut paths = paths.clone();
+    paths.source_binary = payload.to_path_buf();
+
+    let mut result = match existing.layout {
+        Some(ServiceLayout::SingleHostV1) => install_transaction_with_options(
+            &paths,
+            false,
+            mutation_lock,
+            || false,
+            || false,
+            HostUpdateOptions {
+                host_update: true,
+                ensure_user_cli: true,
+                explicit_source_commit: expected_source_commit,
+                trigger_override: Some(trigger),
+            },
+        )?,
+        Some(ServiceLayout::SingleHostAppV1) => {
+            let mut value = app_tx::run_app_bundle_update_with_metadata(
+                &paths,
+                mutation_lock,
+                payload,
+                None,
+                payload_version,
+                expected_source_commit,
+                trigger,
+                ops,
+            )?;
+            if !paths.instance.is_named() {
+                let _ = maybe_ensure_user_cli(&paths)?;
+            }
+            if let Some(obj) = value.as_object_mut() {
+                insert_user_cli_fields(obj, &paths)?;
+            }
+            value
+        }
+        Some(ServiceLayout::SplitCandidateV1) | None => {
+            return Err(
+                "single-host dev activation requires an installed single_host_v1 or single_host_app_v1 service"
+                    .to_owned(),
+            );
+        }
+    };
+
+    let native_host_sync = if paths.instance.is_named() {
+        false
+    } else {
+        crate::native_host_install::sync_owned_runtime_from_active()
+            .map(|value| value.get("synced").and_then(Value::as_bool) == Some(true))
+            .unwrap_or(false)
+    };
+    if let Some(object) = result.as_object_mut() {
+        object.insert(
+            "native_host_runtime_synced".to_owned(),
+            json!(native_host_sync),
+        );
+    }
+    Ok(result)
+}
+
 pub(crate) fn activate_host_update(
     payload: &Path,
     mutation_lock: &ServiceMutationLease,
@@ -1759,6 +1888,25 @@ fn verify_non_health_watchdog_sidecars_absent_in(paths: &ServicePaths) -> Result
     verify_single_owner_sidecar_labels_absent(&single_owner_excluded_sidecars_in(paths, false))
 }
 
+#[derive(Clone, Copy)]
+struct HostUpdateOptions<'a> {
+    host_update: bool,
+    ensure_user_cli: bool,
+    explicit_source_commit: Option<&'a str>,
+    trigger_override: Option<&'a str>,
+}
+
+impl Default for HostUpdateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            host_update: false,
+            ensure_user_cli: true,
+            explicit_source_commit: None,
+            trigger_override: None,
+        }
+    }
+}
+
 fn install_with_noop_checks<Loaded, Healthy>(
     paths: &ServicePaths,
     adopt_node: bool,
@@ -1770,7 +1918,14 @@ where
     Loaded: FnOnce() -> bool,
     Healthy: FnOnce() -> bool,
 {
-    install_transaction(paths, adopt_node, mutation_lock, loaded, healthy, false)
+    install_transaction_with_options(
+        paths,
+        adopt_node,
+        mutation_lock,
+        loaded,
+        healthy,
+        HostUpdateOptions::default(),
+    )
 }
 
 fn install_transaction<Loaded, Healthy>(
@@ -1785,6 +1940,34 @@ where
     Loaded: FnOnce() -> bool,
     Healthy: FnOnce() -> bool,
 {
+    install_transaction_with_options(
+        paths,
+        adopt_node,
+        mutation_lock,
+        loaded,
+        healthy,
+        HostUpdateOptions {
+            host_update,
+            ensure_user_cli: !host_update,
+            explicit_source_commit: None,
+            trigger_override: None,
+        },
+    )
+}
+
+fn install_transaction_with_options<Loaded, Healthy>(
+    paths: &ServicePaths,
+    adopt_node: bool,
+    mutation_lock: &ServiceMutationLease,
+    loaded: Loaded,
+    healthy: Healthy,
+    options: HostUpdateOptions<'_>,
+) -> Result<Value, String>
+where
+    Loaded: FnOnce() -> bool,
+    Healthy: FnOnce() -> bool,
+{
+    let host_update = options.host_update;
     if paths.instance.is_named() && adopt_node {
         return Err(
             "service install --adopt-node is only valid for the default production instance"
@@ -1886,12 +2069,20 @@ where
         return Ok(json!({"ok": true, "generation": generation.generation_id, "unchanged": true}));
     }
     let previous_source_commit = running_source_commit(paths.port);
-    let new_source_commit = if paths.source_binary == paths.orchestrator_binary {
-        crate::runtime_meta::compiled_source_commit().map(str::to_owned)
-    } else {
-        None
-    };
-    let transition_trigger = crate::qualification::generation_trigger("service_install");
+    let new_source_commit = options
+        .explicit_source_commit
+        .map(str::to_owned)
+        .or_else(|| {
+            if paths.source_binary == paths.orchestrator_binary {
+                crate::runtime_meta::compiled_source_commit().map(str::to_owned)
+            } else {
+                None
+            }
+        });
+    let transition_trigger = options
+        .trigger_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::qualification::generation_trigger("service_install"));
     store.stage_runtime_generation(
         &generation.generation_id,
         &generation.binary.to_string_lossy(),
@@ -2032,7 +2223,7 @@ where
         // Point PATH entry at runtime/current before bootstrap so a failed
         // link rolls back with the rest of activation. The link always
         // resolves through `current`, so generation rollback stays valid.
-        user_cli_link = Some(if host_update {
+        user_cli_link = Some(if !options.ensure_user_cli {
             UserCliReport {
                 path: None,
                 target: None,
@@ -2058,12 +2249,15 @@ where
                 &paths.service_label,
             )?;
         }
+        let effective_new_source_commit = new_source_commit
+            .clone()
+            .or_else(|| running_source_commit(paths.port));
         let transition = GenerationTransitionRecord {
             timestamp_ms: now_ms_i64(),
             previous_generation: previous_generation.clone(),
             new_generation: Some(generation.generation_id.clone()),
             previous_source_commit: previous_source_commit.clone(),
-            new_source_commit: new_source_commit.clone(),
+            new_source_commit: effective_new_source_commit,
             trigger: transition_trigger.clone(),
         };
         store.activate_runtime_generation_with_transition(
@@ -2620,6 +2814,15 @@ where
         && let Some(object) = payload.as_object_mut()
     {
         object.insert("app_transaction".to_owned(), app_transaction);
+    }
+    if descriptor.layout == Some(ServiceLayout::SingleHostAppV1)
+        && let Some(object) = payload.as_object_mut()
+    {
+        let (bare_ready, bare_gen) = app_tx::inspect_pre_app_bare_restore_status(paths);
+        object.insert("pre_app_bare_restore_ready".to_owned(), json!(bare_ready));
+        if let Some(gen_id) = bare_gen {
+            object.insert("pre_app_bare_generation".to_owned(), json!(gen_id));
+        }
     }
     Ok(payload)
 }
@@ -3636,7 +3839,14 @@ fn prune_obsolete_generations(paths: &ServicePaths) -> Result<GenerationGcReport
     use crate::migration_journal::ResumeOutcome;
     let migration = crate::migration_journal::inspect_resume_state(&paths.config_dir);
     match migration.outcome {
-        ResumeOutcome::None | ResumeOutcome::AlreadyCommitted | ResumeOutcome::RolledBack => {}
+        ResumeOutcome::None | ResumeOutcome::RolledBack => {}
+        ResumeOutcome::AlreadyCommitted => {
+            let journal = migration
+                .journal
+                .ok_or("cannot prune generations with an unreadable committed migration journal")?
+                .journal;
+            protected.insert(journal.rollback.previous_generation);
+        }
         _ => {
             let journal = migration
                 .journal
@@ -3644,6 +3854,47 @@ fn prune_obsolete_generations(paths: &ServicePaths) -> Result<GenerationGcReport
                 .journal;
             protected.insert(journal.rollback.previous_generation);
             protected.insert(journal.target_generation);
+        }
+    }
+    if let Some(forward) =
+        crate::migration_journal::executor::latest_macos_forward_cutover(&paths.config_dir)?
+    {
+        protected.insert(forward.journal.rollback.previous_generation);
+    }
+    if let Some(channel_bytes) =
+        read_optional_bounded(&paths.runtime_root.join("channel.json"), 64 * 1024)?
+    {
+        let channel_val: Value = serde_json::from_slice(&channel_bytes)
+            .map_err(|error| format!("cannot parse runtime/channel.json during GC: {error}"))?;
+        if channel_val.get("schema_version").and_then(Value::as_u64) != Some(1) {
+            return Err("runtime/channel.json has unsupported schema version during GC".to_owned());
+        }
+        let channel = channel_val
+            .get("channel")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "runtime/channel.json is missing channel during GC".to_owned())?;
+        match channel {
+            "dev" => {
+                let prod_gen = channel_val
+                    .get("prod_generation")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "runtime/channel.json has DEV channel without prod_generation; refusing GC"
+                            .to_owned()
+                    })?;
+                if !crate::single_host::is_valid_managed_generation(prod_gen) {
+                    return Err(format!(
+                        "runtime/channel.json has invalid prod_generation '{prod_gen}'; refusing GC"
+                    ));
+                }
+                protected.insert(prod_gen.to_owned());
+            }
+            "prod" => {}
+            other => {
+                return Err(format!(
+                    "runtime/channel.json has invalid channel '{other}' during GC"
+                ));
+            }
         }
     }
     if let Some(target) = current_target(paths)? {
@@ -7200,5 +7451,281 @@ mod tests {
             |_| Some(4242),
             |_| Some(sup_crash_loop),
         ));
+    }
+
+    #[test]
+    fn single_host_dev_activation_preserves_bare_layout_even_when_signing_identity_exists() {
+        let (root, mut paths) = fixture();
+        let bare_old = "rust-1111111111111111";
+        let bare_dir = create_generation_dir(&paths, bare_old);
+        fs::write(bare_dir.join("herdr-mcp"), b"old-bare-bin").unwrap();
+        point_current(&paths, bare_old);
+        let payload = root.join("dev-payload");
+        fs::write(&payload, b"new-bare-bin").unwrap();
+        paths.source_binary = payload.clone();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("HERDR_MCP_SERVICE_IMPL".to_owned(), SERVICE_IMPL.to_owned());
+        env_map.insert("HERDR_MCP_TCC_BROKER".to_owned(), "1".to_owned());
+        env_map.insert(
+            "HERDR_MCP_RUNTIME_GENERATION".to_owned(),
+            bare_old.to_owned(),
+        );
+        env_map.insert("HERDR_MCP_TOKEN".to_owned(), "tok".to_owned());
+        let bare_plist =
+            encode_service_plist_for_layout(&paths, &env_map, ServiceLayout::SingleHostV1).unwrap();
+        fs::create_dir_all(paths.plist.parent().unwrap()).unwrap();
+        fs::write(&paths.plist, &bare_plist).unwrap();
+        // Presence of local-signing-identity.json must NEVER cause bare single_host_v1
+        // DEV activation to auto-promote to SingleHostAppV1.
+        fs::write(
+            paths.config_dir.join("local-signing-identity.json"),
+            b"{\"certificate_fingerprint\":\"aa\"}",
+        )
+        .unwrap();
+
+        let lease = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let err = activate_single_host_dev_payload_in(
+            &paths,
+            &payload,
+            "1.5.1-dev",
+            Some("deadbeef"),
+            "dev_sync",
+            &lease,
+        )
+        .unwrap_err();
+        // Must not fail with missing/invalid signing identity or App-promotion errors;
+        // in isolated fixture without launchd it reaches host PID/health check on bare path.
+        assert!(
+            err.contains("single-host update requires a running managed host")
+                || err.contains("running single host, generation pointer, and plist do not agree")
+                || err.contains("sidecar")
+                || err.contains("does not match"),
+            "unexpected error (should take bare single_host_v1 path): {err}"
+        );
+        assert!(!paths.stable_app_bundle.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_host_dev_activation_enforces_qualification_lock_and_independent_process() {
+        let (root, paths) = fixture();
+        let payload = root.join("dev-payload");
+        fs::write(&payload, b"new-bare-bin").unwrap();
+        let lease = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+
+        let _exec_guard = crate::test_env::lock();
+        unsafe { std::env::set_var("HERDR_MCP_EXEC_ID", "exec-test-123") };
+        let exec_err = activate_single_host_dev_payload_in(
+            &paths,
+            &payload,
+            "1.5.1-dev",
+            None,
+            "dev_sync",
+            &lease,
+        )
+        .unwrap_err();
+        unsafe { std::env::remove_var("HERDR_MCP_EXEC_ID") };
+        assert!(
+            exec_err.contains("herdr_exec") || exec_err.contains("independent"),
+            "unexpected exec guard error: {exec_err}"
+        );
+
+        let qual_dir = paths.config_dir.join("qualification");
+        fs::create_dir_all(&qual_dir).unwrap();
+        fs::write(
+            qual_dir.join("lock.json"),
+            r#"{"schema_version":1,"locked":true,"reason":"freeze","locked_at_ms":1}"#,
+        )
+        .unwrap();
+        let qual_err = activate_single_host_dev_payload_in(
+            &paths,
+            &payload,
+            "1.5.1-dev",
+            None,
+            "dev_sync",
+            &lease,
+        )
+        .unwrap_err();
+        assert!(
+            qual_err.contains("qualification") || qual_err.contains("locked"),
+            "unexpected qualification lock error: {qual_err}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_gc_protects_committed_forward_migration_previous_generation() {
+        use crate::migration_journal::{executor, tests::synthetic_valid_inventory};
+        use crate::single_host::MigrationStepKind;
+        let (root, paths) = fixture();
+        let current_gen = "rust-current00000001";
+        let committed_split_prev = "rust-splitprev000001";
+        let obsolete = "rust-obsolete0000001";
+        for gen_id in [current_gen, committed_split_prev, obsolete] {
+            create_generation_dir(&paths, gen_id);
+        }
+        point_current(&paths, current_gen);
+
+        let lease = ServiceMutationLease::acquire(&paths.config_dir).unwrap();
+        let opened = executor::open_planned(
+            &paths.config_dir,
+            &lease,
+            current_gen,
+            &synthetic_valid_inventory(committed_split_prev),
+            100,
+        )
+        .unwrap();
+        let mig_id = opened.journal.migration_id;
+        for step in [
+            MigrationStepKind::Inventory,
+            MigrationStepKind::StageGeneration,
+            MigrationStepKind::StageHostService,
+            MigrationStepKind::VerifyTccAuthorization,
+            MigrationStepKind::CutoverServices,
+            MigrationStepKind::VerifyPostCutover,
+        ] {
+            executor::begin_step(&paths.config_dir, &lease, &mig_id, step, None, 101).unwrap();
+            executor::complete_step(&paths.config_dir, &lease, &mig_id, step, None, 102).unwrap();
+        }
+        drop(lease);
+
+        let report = prune_obsolete_generations(&paths).unwrap();
+        assert!(report.retained.contains(&current_gen.to_owned()));
+        assert!(report.retained.contains(&committed_split_prev.to_owned()));
+        assert_eq!(report.pruned, vec![obsolete.to_owned()]);
+        assert!(paths.generations_dir.join(committed_split_prev).is_dir());
+        assert!(!paths.generations_dir.join(obsolete).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_gc_protects_pinned_pre_app_bare_and_previous_bare_generations() {
+        let (root, paths) = fixture();
+        let current_app = "rust-app000000000002";
+        let pre_app_bare = "rust-baredev00000001";
+        let prod_bare = "rust-bareprod0000001";
+        let obsolete = "rust-obsolete0000002";
+        for gen_id in [current_app, pre_app_bare, prod_bare, obsolete] {
+            create_generation_dir(&paths, gen_id);
+        }
+        point_current(&paths, current_app);
+
+        fs::write(
+            paths.runtime_root.join("pre-app-bare-restore.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "recorded_at_ms": 100,
+                "source_transaction_id": "aptx-1234567890",
+                "source_rollback_id": "rb-app-1",
+                "bare_generation_id": pre_app_bare,
+                "bare_binary_sha256": "aa",
+                "bare_plist_backup": "dev.herdr-mcp.server.rust-server.1.plist",
+                "bare_plist_sha256": "bb",
+                "bare_previous_generation_id": prod_bare
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let report = prune_obsolete_generations(&paths).unwrap();
+        assert!(report.retained.contains(&current_app.to_owned()));
+        assert!(report.retained.contains(&pre_app_bare.to_owned()));
+        assert!(report.retained.contains(&prod_bare.to_owned()));
+        assert_eq!(report.pruned, vec![obsolete.to_owned()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_gc_protects_dev_channel_prod_generation() {
+        let (root, paths) = fixture();
+        let dev_gen = "rust-dev000000000001";
+        let prod_gen = "rust-prod00000000001";
+        let obsolete = "rust-obsolete0000003";
+        for gen_id in [dev_gen, prod_gen, obsolete] {
+            create_generation_dir(&paths, gen_id);
+        }
+        point_current(&paths, dev_gen);
+        fs::write(
+            paths.runtime_root.join("channel.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "channel": "dev",
+                "target_version": "1.5.1-dev",
+                "source_dirty": false,
+                "prod_generation": prod_gen,
+                "prod_version": "1.5.1",
+                "prod_snapshot_binary": "/tmp/prod",
+                "prod_snapshot_sha256": "00",
+                "updated_at_ms": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let report = prune_obsolete_generations(&paths).unwrap();
+        assert!(report.retained.contains(&dev_gen.to_owned()));
+        assert!(report.retained.contains(&prod_gen.to_owned()));
+        assert_eq!(report.pruned, vec![obsolete.to_owned()]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_gc_fails_closed_on_dev_channel_with_invalid_prod_generation() {
+        let (root, paths) = fixture();
+        let dev_gen = "rust-dev000000000001";
+        let obsolete = "rust-obsolete0000004";
+        for gen_id in [dev_gen, obsolete] {
+            create_generation_dir(&paths, gen_id);
+        }
+        point_current(&paths, dev_gen);
+        fs::write(
+            paths.runtime_root.join("channel.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "channel": "dev",
+                "target_version": "1.5.1-dev",
+                "source_dirty": false,
+                "prod_generation": "invalid-gen",
+                "prod_version": "1.5.1",
+                "prod_snapshot_binary": "/tmp/prod",
+                "prod_snapshot_sha256": "00",
+                "updated_at_ms": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = prune_obsolete_generations(&paths).unwrap_err();
+        assert!(
+            err.contains("prod_generation") || err.contains("channel.json"),
+            "{err}"
+        );
+        assert!(paths.generations_dir.join(obsolete).is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_gc_fails_closed_on_corrupt_or_symlinked_pre_app_bare_anchor() {
+        let (root, paths) = fixture();
+        let current_gen = "rust-current00000002";
+        let obsolete = "rust-obsolete0000005";
+        for gen_id in [current_gen, obsolete] {
+            create_generation_dir(&paths, gen_id);
+        }
+        point_current(&paths, current_gen);
+
+        let anchor = paths.runtime_root.join("pre-app-bare-restore.json");
+        fs::write(&anchor, b"{not valid json").unwrap();
+        assert!(prune_obsolete_generations(&paths).is_err());
+        assert!(paths.generations_dir.join(obsolete).is_dir());
+
+        fs::remove_file(&anchor).unwrap();
+        let target = root.join("outside.json");
+        fs::write(&target, b"{}").unwrap();
+        symlink(&target, &anchor).unwrap();
+        assert!(prune_obsolete_generations(&paths).is_err());
+        assert!(paths.generations_dir.join(obsolete).is_dir());
+        fs::remove_dir_all(root).unwrap();
     }
 }
