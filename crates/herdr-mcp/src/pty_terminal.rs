@@ -566,11 +566,12 @@ mod engine {
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
             GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
             OpenProcessToken, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-            ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-            WaitForSingleObject,
+            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+            UpdateProcThreadAttribute, WaitForSingleObject,
         };
 
         const CLOSER_JOIN_BUDGET: Duration = Duration::from_millis(500);
+        const NATURAL_EXIT_CLOSE_GRACE: Duration = Duration::from_millis(50);
 
         pub(super) type PtyReader = OwnedHandle;
 
@@ -986,6 +987,10 @@ mod engine {
 
             let mut startup = STARTUPINFOEXW::default();
             startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = std::ptr::null_mut();
+            startup.StartupInfo.hStdOutput = std::ptr::null_mut();
+            startup.StartupInfo.hStdError = std::ptr::null_mut();
             startup.lpAttributeList = guard.attr_list.as_mut().unwrap().as_mut_ptr();
             let mut pi = PROCESS_INFORMATION::default();
             let created = unsafe {
@@ -1148,6 +1153,7 @@ mod engine {
             let mut parser = vte::Parser::new();
             let mut buffer = [0u8; 8192];
             let mut close_started_at: Option<Instant> = None;
+            let mut exit_quiet_since: Option<Instant> = None;
 
             loop {
                 let mut avail: u32 = 0;
@@ -1211,6 +1217,9 @@ mod engine {
                 let mut pending_hpcon: Option<OwnedHpcon> = None;
                 let mut should_break = false;
                 let more = chunk_len > 0;
+                if more {
+                    exit_quiet_since = None;
+                }
                 {
                     let mut state = session.lock().unwrap();
                     if chunk_len > 0 {
@@ -1226,7 +1235,7 @@ mod engine {
                     if state.refresh_exit().is_err() {
                         state.observation_gap = true;
                         should_break = true;
-                    } else if state.stopping || (state.exit.is_some() && !more) {
+                    } else if state.stopping {
                         if state.backend.hpcon.is_some() {
                             if close_started_at.is_none() {
                                 close_started_at = Some(Instant::now());
@@ -1237,6 +1246,21 @@ mod engine {
                             }
                         } else if close_started_at.is_none() {
                             close_started_at = Some(Instant::now());
+                        }
+                    } else if state.exit.is_some() && !more {
+                        let quiet_since = exit_quiet_since.get_or_insert_with(Instant::now);
+                        if quiet_since.elapsed() >= NATURAL_EXIT_CLOSE_GRACE {
+                            if state.backend.hpcon.is_some() {
+                                if close_started_at.is_none() {
+                                    close_started_at = Some(Instant::now());
+                                }
+                                if !state.backend.trigger_close_hpcon() {
+                                    pending_hpcon = state.backend.hpcon.take();
+                                    state.observation_gap = true;
+                                }
+                            } else if close_started_at.is_none() {
+                                close_started_at = Some(Instant::now());
+                            }
                         }
                     }
                     if eof
