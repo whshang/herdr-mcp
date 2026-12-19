@@ -175,12 +175,12 @@ const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// failed on Windows (no such path), so the probe uses the crate's own HTTP
 /// client: no executable discovery, no platform-specific path.
 fn fetch_health_body(health_url: &str) -> Result<String, EdgeContractError> {
-    let builder = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(HEALTH_PROBE_TIMEOUT)
-        .timeout(HEALTH_PROBE_TIMEOUT);
-    #[cfg(all(test, windows))]
-    let builder = builder.no_proxy();
+    let builder = super::proxy::apply_blocking_outbound_proxy(
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(HEALTH_PROBE_TIMEOUT)
+            .timeout(HEALTH_PROBE_TIMEOUT),
+    );
     let client = builder.build().map_err(|error| {
         EdgeContractError::TransportUnavailable(format!(
             "cannot build Edge /health probe client: {error}"
@@ -377,5 +377,52 @@ mod tests {
         assert!(
             !EdgeContractError::Message("epoch mismatch".to_owned()).is_transport_unavailable()
         );
+    }
+
+    #[test]
+    fn loopback_health_probe_bypasses_ambient_proxy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.1.take() {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+
+        let _guard = crate::test_env::lock();
+        let _prev_http = RestoreEnv("HTTP_PROXY", std::env::var_os("HTTP_PROXY"));
+        let _prev_https = RestoreEnv("HTTPS_PROXY", std::env::var_os("HTTPS_PROXY"));
+        unsafe {
+            std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+            std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            let body = r#"{"ok":true}"#;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        });
+
+        let body =
+            fetch_health_body(&format!("http://127.0.0.1:{}/health", address.port())).unwrap();
+        assert_eq!(body, r#"{"ok":true}"#);
+        handle.join().unwrap();
     }
 }

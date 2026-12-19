@@ -1752,13 +1752,15 @@ fn client_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Client, String> {
-    Client::builder()
-        .user_agent(concat!("herdr-mcp/", env!("CARGO_PKG_VERSION")))
-        .redirect(Policy::limited(3))
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .build()
-        .map_err(|e| format!("cannot create GitHub client: {e}"))
+    crate::link::proxy::apply_blocking_outbound_proxy(
+        Client::builder()
+            .user_agent(concat!("herdr-mcp/", env!("CARGO_PKG_VERSION")))
+            .redirect(Policy::limited(3))
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout),
+    )
+    .build()
+    .map_err(|e| format!("cannot create GitHub client: {e}"))
 }
 
 fn get(client: &Client, url: &str, expected_host: &str) -> Result<Response, String> {
