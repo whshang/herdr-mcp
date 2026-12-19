@@ -710,6 +710,7 @@ struct RoutingFingerprint {
 
 #[derive(Debug, Clone)]
 struct OrdinaryGitWitness {
+    #[cfg(target_os = "macos")]
     cwd: PathBuf,
     no_git_dirs: Vec<PathBuf>,
     git_root: Option<PathBuf>,
@@ -1403,6 +1404,7 @@ fn git_toplevel_with_witness(cwd: &Path) -> (Option<PathBuf>, OrdinaryGitWitness
         return (
             None,
             OrdinaryGitWitness {
+                #[cfg(target_os = "macos")]
                 cwd: cwd.to_path_buf(),
                 no_git_dirs,
                 git_root: None,
@@ -1415,6 +1417,7 @@ fn git_toplevel_with_witness(cwd: &Path) -> (Option<PathBuf>, OrdinaryGitWitness
             return (
                 None,
                 OrdinaryGitWitness {
+                    #[cfg(target_os = "macos")]
                     cwd: cwd.to_path_buf(),
                     no_git_dirs,
                     git_root: None,
@@ -1426,6 +1429,7 @@ fn git_toplevel_with_witness(cwd: &Path) -> (Option<PathBuf>, OrdinaryGitWitness
             return (
                 Some(current.clone()),
                 OrdinaryGitWitness {
+                    #[cfg(target_os = "macos")]
                     cwd: cwd.to_path_buf(),
                     no_git_dirs,
                     git_root: Some(current),
@@ -1442,6 +1446,7 @@ fn git_toplevel_with_witness(cwd: &Path) -> (Option<PathBuf>, OrdinaryGitWitness
     (
         None,
         OrdinaryGitWitness {
+            #[cfg(target_os = "macos")]
             cwd: cwd.to_path_buf(),
             no_git_dirs,
             git_root: None,
