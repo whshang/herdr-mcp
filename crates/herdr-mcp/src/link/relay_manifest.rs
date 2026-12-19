@@ -712,12 +712,14 @@ pub fn fetch_manifest(
     total_timeout: Duration,
 ) -> Result<Vec<u8>, ManifestError> {
     let parsed = validate_manifest_url(url)?;
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .timeout(total_timeout)
-        .build()
-        .map_err(|_| ManifestError::Fetch("client_build_failed"))?;
+    let client = super::proxy::apply_blocking_outbound_proxy(
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .timeout(total_timeout),
+    )
+    .build()
+    .map_err(|_| ManifestError::Fetch("client_build_failed"))?;
     let mut response = client
         .get(parsed)
         .send()

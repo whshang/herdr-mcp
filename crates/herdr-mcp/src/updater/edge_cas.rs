@@ -99,6 +99,8 @@ impl EdgeCasClient {
             .redirect(reqwest::redirect::Policy::none());
         if loopback {
             builder = builder.no_proxy();
+        } else {
+            builder = crate::link::proxy::apply_blocking_outbound_proxy(builder);
         }
         let client = builder
             .build()

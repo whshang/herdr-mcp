@@ -5545,22 +5545,24 @@ fn update_client() -> Result<Client, String> {
 }
 
 fn update_client_with_github_auth(github_auth_configured: bool) -> Result<Client, String> {
-    Client::builder()
-        .timeout(DOWNLOAD_TIMEOUT)
-        .user_agent(format!("herdr-mcp-updater/{}", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("too many update redirects");
-            }
-            let previous = attempt.previous().last();
-            if update_redirect_allowed(previous, attempt.url(), github_auth_configured) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .map_err(|error| format!("cannot create update HTTP client: {error}"))
+    crate::link::proxy::apply_blocking_outbound_proxy(
+        Client::builder()
+            .timeout(DOWNLOAD_TIMEOUT)
+            .user_agent(format!("herdr-mcp-updater/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    return attempt.error("too many update redirects");
+                }
+                let previous = attempt.previous().last();
+                if update_redirect_allowed(previous, attempt.url(), github_auth_configured) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            })),
+    )
+    .build()
+    .map_err(|error| format!("cannot create update HTTP client: {error}"))
 }
 
 /// The optional operator token used to lift GitHub's anonymous API quota.

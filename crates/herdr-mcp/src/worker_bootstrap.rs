@@ -601,11 +601,13 @@ struct Cloudflare<'a> {
 
 impl<'a> Cloudflare<'a> {
     fn new(token: &'a SecretBytes) -> Result<Self, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::limited(4))
-            .build()
-            .map_err(|error| format!("cannot create Cloudflare HTTP client: {error}"))?;
+        let client = crate::link::proxy::apply_blocking_outbound_proxy(
+            reqwest::blocking::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::limited(4)),
+        )
+        .build()
+        .map_err(|error| format!("cannot create Cloudflare HTTP client: {error}"))?;
         Ok(Self { client, token })
     }
 
@@ -2622,11 +2624,13 @@ fn verify_api_token(token: &SecretBytes) -> Result<(), String> {
 }
 
 fn acquire_device_flow(language: Locale) -> Result<(SecretBytes, Option<SecretBytes>), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .build()
-        .map_err(|error| format!("cannot create Cloudflare device-flow client: {error}"))?;
+    let client = crate::link::proxy::apply_blocking_outbound_proxy(
+        reqwest::blocking::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::limited(4)),
+    )
+    .build()
+    .map_err(|error| format!("cannot create Cloudflare device-flow client: {error}"))?;
     let body = form_body(&[
         ("client_id", CLOUDFLARE_CLIENT_ID),
         ("scope", CLOUDFLARE_SCOPES),
@@ -2990,12 +2994,14 @@ fn prepare_edge_bundle(source_commit: &str, runtime_version: &str) -> Result<Edg
     }
 
     let tag = format!("v{runtime_version}");
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent(format!("herdr-mcp-bootstrap/{runtime_version}"))
-        .build()
-        .map_err(|error| format!("cannot create Edge release download client: {error}"))?;
+    let client = crate::link::proxy::apply_blocking_outbound_proxy(
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .user_agent(format!("herdr-mcp-bootstrap/{runtime_version}")),
+    )
+    .build()
+    .map_err(|error| format!("cannot create Edge release download client: {error}"))?;
     let manifest_bytes = read_runtime_release_manifest(&client, &tag)?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("release manifest is invalid JSON: {error}"))?;

@@ -510,12 +510,14 @@ fn sync_from_runtime() -> Result<Value, String> {
             |repo_path, max_bytes| fetch_local_git_file(repo, &source_commit, repo_path, max_bytes),
         )
     } else {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .user_agent(format!("herdr-mcp/{}", source.runtime_version))
-            .build()
-            .map_err(|error| format!("cannot create agent Skill fetch client: {error}"))?;
+        let client = crate::link::proxy::apply_blocking_outbound_proxy(
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(15))
+                .user_agent(format!("herdr-mcp/{}", source.runtime_version)),
+        )
+        .build()
+        .map_err(|error| format!("cannot create agent Skill fetch client: {error}"))?;
         sync_all_with(
             &home,
             &config,

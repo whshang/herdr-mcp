@@ -362,7 +362,8 @@ fn current_project_url() -> String {
 fn fetch_text(config: &SkillConfig) -> Result<String, String> {
     let project_url = config.project_url.clone();
     let fetch_timeout = config.fetch_timeout;
-    thread::spawn(move || fetch_text_on_dedicated_thread(&project_url, fetch_timeout))
+    let proxy_config = crate::link::proxy::OutboundProxyConfig::discover();
+    thread::spawn(move || fetch_text_on_dedicated_thread(&project_url, fetch_timeout, proxy_config))
         .join()
         .map_err(|_| "skill fetch worker panicked".to_owned())?
 }
@@ -370,12 +371,16 @@ fn fetch_text(config: &SkillConfig) -> Result<String, String> {
 fn fetch_text_on_dedicated_thread(
     project_url: &str,
     fetch_timeout: Duration,
+    proxy_config: crate::link::proxy::OutboundProxyConfig,
 ) -> Result<String, String> {
-    let client = Client::builder()
-        .timeout(fetch_timeout)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|error| format!("cannot build skill HTTP client: {error}"))?;
+    let client = crate::link::proxy::apply_blocking_outbound_proxy_with_config(
+        Client::builder()
+            .timeout(fetch_timeout)
+            .redirect(reqwest::redirect::Policy::limited(10)),
+        proxy_config,
+    )
+    .build()
+    .map_err(|error| format!("cannot build skill HTTP client: {error}"))?;
     let mut response = client
         .get(project_url)
         .header(ACCEPT, "text/plain, text/markdown, */*")

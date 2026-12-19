@@ -6594,23 +6594,25 @@ fn load_classification_target_manifest(
 
 fn bridge_http_client() -> Result<Client, String> {
     let github_auth = super::github_api_token().is_some();
-    Client::builder()
-        .connect_timeout(BRIDGE_FETCH_CONNECT_TIMEOUT)
-        .timeout(BRIDGE_FETCH_TIMEOUT)
-        .user_agent(format!("herdr-mcp-updater/{}", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= super::MAX_REDIRECTS {
-                return attempt.error("too many update redirects");
-            }
-            let previous = attempt.previous().last();
-            if update_redirect_allowed(previous, attempt.url(), github_auth) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .map_err(|error| format!("cannot create bridge HTTP client: {error}"))
+    crate::link::proxy::apply_blocking_outbound_proxy(
+        Client::builder()
+            .connect_timeout(BRIDGE_FETCH_CONNECT_TIMEOUT)
+            .timeout(BRIDGE_FETCH_TIMEOUT)
+            .user_agent(format!("herdr-mcp-updater/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= super::MAX_REDIRECTS {
+                    return attempt.error("too many update redirects");
+                }
+                let previous = attempt.previous().last();
+                if update_redirect_allowed(previous, attempt.url(), github_auth) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            })),
+    )
+    .build()
+    .map_err(|error| format!("cannot create bridge HTTP client: {error}"))
 }
 
 fn fetch_bounded_once(
