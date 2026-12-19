@@ -588,6 +588,80 @@ fn stage_standalone_extension_after_update_with_policy(
     )
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const WORKER_DETAIL_MAX_BYTES: usize = 512;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn single_line_detail(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn truncate_utf8_with_ellipsis(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    if max_bytes <= 3 {
+        return truncate_utf8(value, max_bytes);
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &value[..end])
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn build_worker_finish_detail(
+    forced_host_update: bool,
+    staging: &Result<StagedExtension, String>,
+    skill_sync: Option<&crate::local_agent_skill::SkillSyncSummary>,
+) -> String {
+    let prefix = if forced_host_update {
+        "explicit update apply --force; service install committed and health gate passed; "
+    } else {
+        "service install committed and health gate passed; "
+    };
+    let ext_clause = match staging {
+        Ok(staged) => staged.summary(),
+        Err(error) => format!(
+            "extension staging did not complete: {}",
+            single_line_detail(error)
+        ),
+    };
+    let skill_clause =
+        skill_sync.and_then(crate::local_agent_skill::SkillSyncSummary::detail_clause);
+    let raw = match skill_clause {
+        None => format!("{prefix}{ext_clause}"),
+        Some(skill_clause) => {
+            let suffix = format!("; {skill_clause}");
+            let reserved = prefix.len().saturating_add(suffix.len());
+            if reserved + ext_clause.len() <= WORKER_DETAIL_MAX_BYTES {
+                format!("{prefix}{ext_clause}{suffix}")
+            } else if reserved < WORKER_DETAIL_MAX_BYTES {
+                let budget = WORKER_DETAIL_MAX_BYTES - reserved;
+                let bounded_ext = truncate_utf8_with_ellipsis(&ext_clause, budget);
+                format!("{prefix}{bounded_ext}{suffix}")
+            } else {
+                format!("{prefix}{ext_clause}{suffix}")
+            }
+        }
+    };
+    truncate_utf8(&raw, WORKER_DETAIL_MAX_BYTES)
+}
+
 /// Report the result of update-time extension staging without changing the
 /// Runtime update result.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1971,15 +2045,21 @@ fn major_apply_with_fence(fence: Option<&ContinuousStateWriteFence>) -> Result<E
     let install_ok = matches!(install, Ok(code) if code == ExitCode::SUCCESS);
     let migrated = read_raw_state_schema(&state_path).ok().flatten() == Some(SCHEMA_VERSION);
     if install_ok && migrated {
-        crate::local_agent_skill::sync_after_install_best_effort();
-        print_json(&json!({
+        let skill_sync = crate::local_agent_skill::sync_after_install_best_effort();
+        let mut payload = json!({
             "ok": true,
             "code": "major_update_succeeded",
             "source_state_schema": record.source_state_schema,
             "state_schema": SCHEMA_VERSION,
             "rollback_command": "herdr-mcp update major-rollback",
             "rollback_backup": record.state_backup,
-        }))?;
+        });
+        if let Some(notice) = skill_sync.detail_clause()
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("local_agent_skill_notice".to_owned(), json!(notice));
+        }
+        print_json(&payload)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -2074,13 +2154,19 @@ fn major_rollback() -> Result<ExitCode, String> {
             ));
         }
         recover_major_upgrade(&paths, &record)?;
-        crate::local_agent_skill::sync_after_install_best_effort();
-        print_json(&json!({
+        let skill_sync = crate::local_agent_skill::sync_after_install_best_effort();
+        let mut payload = json!({
             "ok": true,
             "code": "major_update_rolled_back",
             "state_schema": record.source_state_schema,
             "restored_binary": record.source_binary,
-        }))?;
+        });
+        if let Some(notice) = skill_sync.detail_clause()
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("local_agent_skill_notice".to_owned(), json!(notice));
+        }
+        print_json(&payload)?;
         Ok(ExitCode::SUCCESS)
     }
 }
@@ -4344,27 +4430,17 @@ pub(crate) fn worker_before_mutation(
                 !host_update && !broker_preflight_pending,
             );
             report_standalone_extension_staging(&staging);
-            let detail = match staging {
-                Ok(staged) => format!(
-                    "service install committed and health gate passed; {}",
-                    staged.summary()
-                ),
-                Err(error) => format!(
-                    "service install committed and health gate passed; extension staging did not complete: {error}"
-                ),
-            };
             if broker_preflight_pending {
                 eprintln!(
                     "[herdr-mcp update] The macOS Documents prompt is still unanswered; the Chrome load-path alias was not probed again, so the extension may report load_path_ready=false until `herdr-mcp extension standalone status` can confirm it."
                 );
             }
-            let detail = if host_update && job.detail.as_deref() == Some(STAGED_FORCED_UPDATE) {
-                format!("explicit update apply --force; {detail}")
-            } else {
-                detail
-            };
+            let forced_host_update =
+                host_update && job.detail.as_deref() == Some(STAGED_FORCED_UPDATE);
+            let skill_sync = crate::local_agent_skill::sync_after_install_best_effort();
+            let detail =
+                build_worker_finish_detail(forced_host_update, &staging, Some(&skill_sync));
             store.finish_install(job_id, &detail, now_ms_i64())?;
-            crate::local_agent_skill::sync_after_install_best_effort();
             cleanup_staging(&paths, &binary, job_id);
             Ok(ExitCode::SUCCESS)
         } else {
@@ -5571,7 +5647,11 @@ fn update_client_with_github_auth(github_auth_configured: bool) -> Result<Client
 /// value is used. The value is never logged, printed, embedded in an error, or
 /// exposed through `Debug`/doctor output: it only ever reaches
 /// [`authorized_get`], which attaches it to `api.github.com` requests.
-fn github_api_token() -> Option<String> {
+pub(crate) fn github_api_token() -> Option<String> {
+    #[cfg(test)]
+    if !crate::test_env::lock_is_owned_by_current_test() {
+        return None;
+    }
     for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
         let Ok(value) = env::var(name) else {
             continue;
@@ -8657,6 +8737,147 @@ mod tests {
             clean["job"]["detail"],
             "service install committed and health gate passed"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn worker_finish_detail_persists_skill_removal_notice_and_preserves_prefixes() {
+        let staging_not_installed = Ok(StagedExtension {
+            state: StagedExtensionState::NotInstalled,
+            reference: "v1.7.0".to_owned(),
+            source_commit: None,
+            extension_version: None,
+            previous_source_commit: None,
+            previous_extension_version: None,
+            load_unpacked_path: None,
+            load_path_ready: false,
+        });
+        let silent_sync = crate::local_agent_skill::SkillSyncSummary {
+            outcome: crate::local_agent_skill::SkillSyncOutcome::Synced,
+            removed_skills: Vec::new(),
+            skip_reason: None,
+        };
+        assert_eq!(
+            build_worker_finish_detail(false, &staging_not_installed, Some(&silent_sync)),
+            "service install committed and health gate passed; standalone extension not installed; not staged"
+        );
+        assert_eq!(
+            build_worker_finish_detail(true, &staging_not_installed, Some(&silent_sync)),
+            "explicit update apply --force; service install committed and health gate passed; standalone extension not installed; not staged"
+        );
+
+        let removed_sync = crate::local_agent_skill::SkillSyncSummary {
+            outcome: crate::local_agent_skill::SkillSyncOutcome::Synced,
+            removed_skills: vec!["herdr".to_owned()],
+            skip_reason: None,
+        };
+        let detail = build_worker_finish_detail(false, &staging_not_installed, Some(&removed_sync));
+        assert!(
+            detail.starts_with("service install committed and health gate passed; "),
+            "{detail}"
+        );
+        assert!(detail.contains("'herdr'"), "{detail}");
+        assert!(
+            detail.contains("agent_skill.targets in config.json"),
+            "{detail}"
+        );
+        assert!(detail.len() <= WORKER_DETAIL_MAX_BYTES);
+
+        let forced_detail =
+            build_worker_finish_detail(true, &staging_not_installed, Some(&removed_sync));
+        assert!(
+            forced_detail.starts_with(
+                "explicit update apply --force; service install committed and health gate passed; "
+            ),
+            "{forced_detail}"
+        );
+        assert!(forced_detail.contains("'herdr'"), "{forced_detail}");
+        assert!(
+            forced_detail.contains("agent_skill.targets in config.json"),
+            "{forced_detail}"
+        );
+        assert!(forced_detail.len() <= WORKER_DETAIL_MAX_BYTES);
+
+        let long_staging_err: Result<StagedExtension, String> =
+            Err(format!("下载失败: {}", "中".repeat(200)));
+        let bounded = build_worker_finish_detail(false, &long_staging_err, Some(&removed_sync));
+        assert!(
+            bounded.starts_with(
+                "service install committed and health gate passed; extension staging did not complete: "
+            ),
+            "{bounded}"
+        );
+        assert!(bounded.contains("'herdr'"), "{bounded}");
+        assert!(
+            bounded.contains("agent_skill.targets in config.json"),
+            "{bounded}"
+        );
+        assert!(bounded.len() <= WORKER_DETAIL_MAX_BYTES);
+
+        let huge_skip = crate::local_agent_skill::SkillSyncSummary {
+            outcome: crate::local_agent_skill::SkillSyncOutcome::SkippedError,
+            removed_skills: Vec::new(),
+            skip_reason: Some("中".repeat(200)),
+        };
+        let clamped = build_worker_finish_detail(false, &long_staging_err, Some(&huge_skip));
+        assert!(clamped.len() <= WORKER_DETAIL_MAX_BYTES);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn update_status_surfaces_persisted_skill_removal_notice_in_job_detail() {
+        let _lock = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-update-skill-detail-{}-{}",
+            std::process::id(),
+            now_ms_i64()
+        ));
+        let _config = crate::test_env::TuiConfigGuard::install(&root);
+        let paths = RuntimePaths::discover().unwrap();
+        let store = UpdateStore::open(&paths).unwrap();
+        let job = ordinary_update_job("upd-skill-notice");
+        store.create_update_job(&job).unwrap();
+
+        let staging: Result<StagedExtension, String> = Ok(StagedExtension {
+            state: StagedExtensionState::NotInstalled,
+            reference: "v1.7.0".to_owned(),
+            source_commit: None,
+            extension_version: None,
+            previous_source_commit: None,
+            previous_extension_version: None,
+            load_unpacked_path: None,
+            load_path_ready: false,
+        });
+        let removed_sync = crate::local_agent_skill::SkillSyncSummary {
+            outcome: crate::local_agent_skill::SkillSyncOutcome::Synced,
+            removed_skills: vec!["herdr".to_owned()],
+            skip_reason: None,
+        };
+        let detail = build_worker_finish_detail(false, &staging, Some(&removed_sync));
+        store
+            .finish_install(&job.job_id, &detail, now_ms_i64())
+            .unwrap();
+
+        let persisted = store.latest_update_job().unwrap().unwrap();
+        let view = update_status_view(
+            Some(&persisted),
+            "1.7.0",
+            json!({ "configured": false, "update_required": false }),
+        );
+        assert_eq!(view["ok"], true);
+        assert_eq!(view["runtime_outcome"], "succeeded");
+        assert!(view["notices"].as_array().unwrap().is_empty());
+        let persisted_detail = view["job"]["detail"].as_str().unwrap();
+        assert!(
+            persisted_detail.starts_with("service install committed and health gate passed; "),
+            "{persisted_detail}"
+        );
+        assert!(persisted_detail.contains("'herdr'"), "{persisted_detail}");
+        assert!(
+            persisted_detail.contains("agent_skill.targets in config.json"),
+            "{persisted_detail}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Given each durable job state
