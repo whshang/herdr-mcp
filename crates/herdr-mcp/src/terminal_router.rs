@@ -12833,13 +12833,13 @@ mod tests {
     // 1.5 Slice B4: Core write acceptance tests (isolated hc only)
     // -----------------------------------------------------------------------
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     struct RestoreEnvVar {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     impl RestoreEnvVar {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let previous = std::env::var_os(key);
@@ -12850,7 +12850,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "windows"))]
     impl Drop for RestoreEnvVar {
         fn drop(&mut self) {
             unsafe {
@@ -24484,6 +24484,7 @@ mod tests {
         ]
     }
 
+    #[cfg(any(unix, target_os = "windows"))]
     fn s2_admitted_config(
         root: &std::path::Path,
         backend: crate::config::RuntimeBackend,

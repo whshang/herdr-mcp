@@ -672,7 +672,7 @@ mod engine {
                         hpcon.raw() as *const core::ffi::c_void,
                         std::mem::size_of::<HPCON>(),
                         std::ptr::null_mut(),
-                        std::ptr::null_mut(),
+                        std::ptr::null(),
                     )
                 };
                 if ok == 0 {
