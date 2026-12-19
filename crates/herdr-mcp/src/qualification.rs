@@ -29,13 +29,13 @@ pub fn run(command: QualificationCommand) -> Result<ExitCode, String> {
             // service transaction holds the same mutation lease before it
             // checks this file, so either the generation change wins first or
             // this lock does; they cannot silently cross.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let _mutation_lease = crate::service_manager::acquire_mutation_lock()?;
             let (lock, already_locked) = lock_in_dir(&paths.config_dir)?;
             print_status(&paths.config_dir, Some(&lock), already_locked)?;
         }
         QualificationCommand::Unlock => {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let _mutation_lease = crate::service_manager::acquire_mutation_lock()?;
             let removed = unlock_in_dir(&paths.config_dir)?;
             println!(
@@ -76,7 +76,7 @@ pub fn ensure_generation_change_allowed_in(config_dir: &Path, trigger: &str) -> 
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn generation_trigger(default: &str) -> String {
     std::env::var("HERDR_MCP_GENERATION_TRIGGER")
         .ok()

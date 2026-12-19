@@ -369,22 +369,31 @@ pub(crate) fn read_split_link_stop_proof(
         return None;
     }
     let journal = &persisted.journal;
-    if journal.to_mode != HostOwnerMode::SingleHost {
-        return None;
-    }
-    let admitted = match journal.state {
-        MigrationJournalState::Committed => journal.cutover_committed,
-        MigrationJournalState::InProgress => {
-            !journal.cutover_committed
-                && journal.steps.iter().any(|record| {
-                    record.step == MigrationStepKind::CutoverServices
-                        && matches!(
-                            record.status,
-                            MigrationStepStatus::InProgress | MigrationStepStatus::Completed
-                        )
-                })
+    let admitted = if journal.to_mode == HostOwnerMode::SingleHost {
+        match journal.state {
+            MigrationJournalState::Committed => journal.cutover_committed,
+            MigrationJournalState::InProgress => {
+                !journal.cutover_committed
+                    && journal.steps.iter().any(|record| {
+                        record.step == MigrationStepKind::CutoverServices
+                            && matches!(
+                                record.status,
+                                MigrationStepStatus::InProgress | MigrationStepStatus::Completed
+                            )
+                    })
+            }
+            _ => false,
         }
-        _ => false,
+    } else if journal.from_mode == HostOwnerMode::SingleHost
+        && journal.to_mode == HostOwnerMode::SeparateWindowsOwners
+    {
+        !journal.cutover_committed
+            && matches!(
+                journal.state,
+                MigrationJournalState::RollingBack | MigrationJournalState::RolledBack
+            )
+    } else {
+        false
     };
     admitted.then_some(proof)
 }
@@ -2007,6 +2016,94 @@ pub(crate) mod executor {
         })
     }
 
+    /// Record a verified `SplitLinkStopProof` during a Windows reverse
+    /// migration abort (`RollingBack`) so single-host Link stays admitted.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn record_reverse_abort_split_link_stop_proof(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        proof: crate::link::handover::SplitLinkStopProof,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        if !proof.pid_exited {
+            return Err("reverse abort split_link_stop_proof requires pid_exited=true".to_owned());
+        }
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.from_mode != HostOwnerMode::SingleHost
+                || journal.to_mode != HostOwnerMode::SeparateWindowsOwners
+            {
+                return Err(
+                    "record_reverse_abort_split_link_stop_proof only applies to Windows reverse migrations"
+                        .to_owned(),
+                );
+            }
+            if journal.cutover_committed || journal.state != MigrationJournalState::RollingBack {
+                return Err(
+                    "reverse abort split_link_stop_proof requires an uncommitted rolling_back journal"
+                        .to_owned(),
+                );
+            }
+            persisted.split_link_stop_proof = Some(proof);
+            Ok(())
+        })
+    }
+
+    /// Mark an aborted Windows reverse migration `rolled_back` while
+    /// preserving its verified `SplitLinkStopProof`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn complete_reverse_pre_commit_abort(
+        config_dir: &Path,
+        lease: &ServiceMutationLease,
+        migration_id: &str,
+        detail: String,
+        now_ms: u64,
+    ) -> Result<PersistedMigrationJournal, String> {
+        mutate_journal(config_dir, lease, migration_id, now_ms, |persisted| {
+            let journal = &mut persisted.journal;
+            if journal.from_mode != HostOwnerMode::SingleHost
+                || journal.to_mode != HostOwnerMode::SeparateWindowsOwners
+            {
+                return Err(
+                    "complete_reverse_pre_commit_abort only applies to Windows reverse migrations"
+                        .to_owned(),
+                );
+            }
+            if journal.cutover_committed
+                || !journal.rollback.legacy_four_process_restore_allowed
+                || journal.state != MigrationJournalState::RollingBack
+            {
+                return Err(
+                    "complete_reverse_pre_commit_abort requires an uncommitted rolling_back journal"
+                        .to_owned(),
+                );
+            }
+            if !persisted
+                .split_link_stop_proof
+                .as_ref()
+                .is_some_and(|proof| proof.pid_exited)
+            {
+                return Err(
+                    "complete_reverse_pre_commit_abort requires a verified split_link_stop_proof"
+                        .to_owned(),
+                );
+            }
+            for record in &mut journal.steps {
+                if matches!(
+                    record.status,
+                    MigrationStepStatus::InProgress | MigrationStepStatus::Failed
+                ) {
+                    record.status = MigrationStepStatus::RolledBack;
+                    record.completed_at_ms = None;
+                    record.detail = Some(detail.clone());
+                }
+            }
+            journal.state = MigrationJournalState::RolledBack;
+            Ok(())
+        })
+    }
+
     /// Transition an uncommitted migration into `rolling_back`. Hard-refuses
     /// any journal whose cutover has committed.
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -3413,6 +3510,93 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(after_reverse.journal.to_mode, HostOwnerMode::SingleHost);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reverse_abort_preserves_split_link_stop_proof_only_for_windows_reverse_journal() {
+        let root = std::env::temp_dir().join(format!(
+            "herdr-mj-reverse-proof-{}-{}",
+            std::process::id(),
+            crate::tcc_auth::unix_now_ms()
+        ));
+        let config_dir = root.join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let lease = ServiceMutationLease::acquire(&config_dir).unwrap();
+        let mut ts = 1_700_000_000_000u64;
+
+        let reverse = executor::open_windows(
+            &lease,
+            "rust-0123456789abcdef",
+            "rust-fedcba9876543210".to_owned(),
+            HostOwnerMode::SingleHost,
+        )
+        .unwrap();
+        let reverse_id = reverse.journal.migration_id.clone();
+        executor::begin_step(
+            &config_dir,
+            &lease,
+            &reverse_id,
+            MigrationStepKind::Inventory,
+            None,
+            ts,
+        )
+        .unwrap();
+        ts += 1;
+
+        executor::begin_pre_commit_abort(
+            &config_dir,
+            &lease,
+            &reverse_id,
+            "reverse pre-cutover abort".to_owned(),
+            ts,
+        )
+        .unwrap();
+        let proof = crate::link::handover::SplitLinkStopProof {
+            captured_pid: Some(4242),
+            pid_exited: true,
+        };
+        executor::record_reverse_abort_split_link_stop_proof(
+            &config_dir,
+            &lease,
+            &reverse_id,
+            proof.clone(),
+            ts + 1,
+        )
+        .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof.clone()));
+
+        executor::complete_reverse_pre_commit_abort(
+            &config_dir,
+            &lease,
+            &reverse_id,
+            "single-host restored".to_owned(),
+            ts + 2,
+        )
+        .unwrap();
+        assert_eq!(read_split_link_stop_proof(&config_dir), Some(proof.clone()));
+
+        let probe = crate::link::handover::LegacyLinkHandoverProbe::with_probes(
+            true,
+            |_label| Some(false),
+            Some(Box::new(|| Some(false))),
+            read_split_link_stop_proof(&config_dir),
+        );
+        assert_eq!(
+            probe.assess(),
+            crate::link::handover::SplitToSingleHandover::Clear
+        );
+
+        // Retrying reverse open_windows after reverse RolledBack must succeed.
+        let retry = executor::open_windows(
+            &lease,
+            "rust-0123456789abcdef",
+            "rust-fedcba9876543210".to_owned(),
+            HostOwnerMode::SingleHost,
+        )
+        .unwrap();
+        assert_ne!(retry.journal.migration_id, reverse_id);
 
         let _ = fs::remove_dir_all(&root);
     }

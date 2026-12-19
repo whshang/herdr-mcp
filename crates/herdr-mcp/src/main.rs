@@ -128,6 +128,8 @@ mod tui_terminal;
 mod update_scheduler;
 mod updater;
 mod updater_store;
+#[cfg(any(target_os = "windows", test))]
+mod windows_rollback;
 #[cfg(target_os = "windows")]
 mod windows_service_manager;
 mod work_tailers;

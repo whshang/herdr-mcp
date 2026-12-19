@@ -202,13 +202,18 @@ fn canonical_config_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub(crate) fn acquire_mutation_lock() -> Result<ServiceMutationLease, String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err("service_manager_currently_requires_macos".to_owned())
-    }
     #[cfg(target_os = "macos")]
     {
         macos::acquire_mutation_lock()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let paths = crate::paths::RuntimePaths::discover()?;
+        ServiceMutationLease::acquire(&paths.config_dir)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("service_manager_currently_requires_macos".to_owned())
     }
 }
 
