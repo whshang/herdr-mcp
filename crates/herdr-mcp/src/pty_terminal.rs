@@ -3,7 +3,11 @@ use serde_json::Value;
 pub(crate) const ALIAS: &str = "pty";
 pub(crate) const REF_PREFIX: &str = "pty_ref_v1|";
 pub(crate) const GENERATION_PREFIX: &str = "ptygen_";
-pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+pub(crate) const fn is_supported_target_os(os: &str) -> bool {
+    matches!(os.as_bytes(), b"linux" | b"macos" | b"windows")
+}
+
+pub(crate) const SUPPORTED: bool = is_supported_target_os(std::env::consts::OS);
 
 pub(crate) fn selected(params: &Value) -> bool {
     [
@@ -21,8 +25,147 @@ pub(crate) fn selected(params: &Value) -> bool {
         .is_some_and(|alias| alias.trim() == ALIAS)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod unix {
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_PIPE_BUFFER_BYTES: u32 = crate::runtime_adapter::HC_TERMINAL_SEND_MAX_BYTES as u32;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn default_windows_shell(comspec: Option<&str>) -> String {
+    comspec
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.contains('\0') && !value.contains('"'))
+        .map_or_else(|| "cmd.exe".to_owned(), str::to_owned)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn quote_windows_exe(exe: &str) -> std::io::Result<String> {
+    if exe.trim().is_empty() || exe.contains('\0') || exe.contains('"') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "executable path must be non-empty without NUL or double quotes",
+        ));
+    }
+    if exe.chars().any(char::is_whitespace) {
+        Ok(format!("\"{exe}\""))
+    } else {
+        Ok(exe.to_owned())
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn quote_windows_arg(arg: &str) -> std::io::Result<String> {
+    if arg.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "argument must not contain NUL bytes",
+        ));
+    }
+    if arg.is_empty() {
+        return Ok("\"\"".to_owned());
+    }
+    if !arg.chars().any(|ch| ch == ' ' || ch == '\t' || ch == '"') {
+        return Ok(arg.to_owned());
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    Ok(out)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_command_line(argv: &[&str], comspec: Option<&str>) -> std::io::Result<Vec<u16>> {
+    let owned_default;
+    let (exe, rest) = match argv.split_first() {
+        Some((first, tail)) => (*first, tail),
+        None => {
+            owned_default = default_windows_shell(comspec);
+            (owned_default.as_str(), &[][..])
+        }
+    };
+    let mut cmdline = quote_windows_exe(exe)?;
+    for arg in rest {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_windows_arg(arg)?);
+    }
+    let mut wide: Vec<u16> = cmdline.encode_utf16().collect();
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn normalize_windows_spawn_cwd(cwd: &std::path::Path) -> std::io::Result<Vec<u16>> {
+    let raw = cwd.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "working directory must be non-empty without NUL bytes",
+        ));
+    }
+    let normalized = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        let is_drive = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\');
+        if is_drive && stripped.encode_utf16().count() < 260 {
+            stripped
+        } else {
+            raw.as_ref()
+        }
+    } else {
+        raw.as_ref()
+    };
+    let mut wide: Vec<u16> = normalized.encode_utf16().collect();
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_env_block(entries: &[(String, String)]) -> std::io::Result<Vec<u16>> {
+    let mut deduped: std::collections::BTreeMap<Vec<u16>, (String, String)> =
+        std::collections::BTreeMap::new();
+    for (key, value) in entries {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid Windows environment entry",
+            ));
+        }
+        let sort_key: Vec<u16> = key.to_uppercase().encode_utf16().collect();
+        deduped.insert(sort_key, (key.clone(), value.clone()));
+    }
+    if deduped.is_empty() {
+        return Ok(vec![0u16, 0u16]);
+    }
+    let mut block = Vec::new();
+    for (key, value) in deduped.into_values() {
+        block.extend(key.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod engine {
     use super::*;
     use crate::progressive_skills::*;
     use crate::tmux_terminal::{
@@ -31,28 +174,40 @@ mod unix {
     };
     use serde_json::{Map, json};
     use std::collections::BTreeMap;
-    use std::fs::File;
-    use std::io::{self, Read, Write};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::io;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
     const MAX_TERMINALS: usize = 32;
-    const MAX_BYTES: usize = 256 * 1024;
-    const MAX_LINES: usize = 2000;
+    pub(super) const MAX_BYTES: usize = 256 * 1024;
+    pub(super) const MAX_LINES: usize = 2000;
     const POLL: Duration = Duration::from_millis(10);
     const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
     type Error = TmuxError;
 
+    #[derive(Clone, Copy)]
+    struct PtyExit {
+        code: Option<i32>,
+    }
+
     #[derive(Default)]
-    struct History {
-        text: String,
-        removed_lines: usize,
-        discarded: bool,
+    pub(super) struct History {
+        pub(super) text: String,
+        pub(super) removed_lines: usize,
+        pub(super) discarded: bool,
         sequence: u64,
+        current_row: Option<u16>,
+    }
+
+    fn param_or_1(params: &vte::Params, index: usize) -> u16 {
+        params
+            .iter()
+            .nth(index)
+            .and_then(|sub| sub.first().copied())
+            .filter(|&value| value != 0)
+            .unwrap_or(1)
     }
 
     impl vte::Perform for History {
@@ -63,14 +218,51 @@ mod unix {
         }
 
         fn execute(&mut self, byte: u8) {
-            if matches!(byte, b'\n' | b'\t') {
-                self.text.push(char::from(byte));
+            match byte {
+                b'\n' => {
+                    self.text.push('\n');
+                    self.current_row = Some(self.current_row.unwrap_or(1).saturating_add(1));
+                }
+                b'\t' => self.text.push('\t'),
+                _ => {}
+            }
+        }
+
+        fn csi_dispatch(
+            &mut self,
+            params: &vte::Params,
+            intermediates: &[u8],
+            ignore: bool,
+            action: char,
+        ) {
+            if ignore || !intermediates.is_empty() {
+                return;
+            }
+            match action {
+                'H' | 'f' => {
+                    let row = param_or_1(params, 0);
+                    if self.current_row.is_some_and(|prev| row != prev)
+                        && !self.text.is_empty()
+                        && !self.text.ends_with('\n')
+                    {
+                        self.text.push('\n');
+                    }
+                    self.current_row = Some(row);
+                }
+                'B' | 'E' => {
+                    let delta = param_or_1(params, 0);
+                    if !self.text.is_empty() && !self.text.ends_with('\n') {
+                        self.text.push('\n');
+                    }
+                    self.current_row = Some(self.current_row.unwrap_or(1).saturating_add(delta));
+                }
+                _ => {}
             }
         }
     }
 
     impl History {
-        fn bound(&mut self) {
+        pub(super) fn bound(&mut self) {
             let line_start = self
                 .text
                 .match_indices('\n')
@@ -93,9 +285,8 @@ mod unix {
     }
 
     struct Session {
-        master: Option<File>,
-        child: Child,
-        exit: Option<ExitStatus>,
+        backend: backend::PtyBackend,
+        exit: Option<PtyExit>,
         stopping: bool,
         killed: bool,
         observation_gap: bool,
@@ -105,25 +296,22 @@ mod unix {
     impl Session {
         fn refresh_exit(&mut self) -> io::Result<()> {
             if self.exit.is_none() {
-                self.exit = self.child.try_wait()?;
+                self.exit = self.backend.try_wait()?;
             }
             Ok(())
+        }
+
+        fn has_input(&self) -> bool {
+            self.backend.has_input()
         }
 
         fn stop(&mut self) -> io::Result<()> {
             self.stopping = true;
             if self.exit.is_some() {
-                self.master.take();
+                self.backend.close_input();
                 return Ok(());
             }
-            let result = unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
-            let signal_error = (result != 0).then(io::Error::last_os_error);
-            self.master.take();
-            if let Some(error) = signal_error {
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            } else {
+            if self.backend.stop()? {
                 self.killed = true;
             }
             Ok(())
@@ -152,14 +340,7 @@ mod unix {
     }
 
     pub(crate) fn local_scope() -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let paths = crate::paths::RuntimePaths::discover().ok()?;
-        let directory = paths.config_dir.canonicalize().unwrap_or(paths.config_dir);
-        let digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
-        Some(format!(
-            "local-pty:{}:{digest:x}",
-            rustix::process::geteuid().as_raw()
-        ))
+        backend::local_scope()
     }
 
     fn host(slot: &mut Option<Host>) -> Result<&mut Host, Error> {
@@ -176,107 +357,930 @@ mod unix {
         Ok(slot.as_mut().expect("initialized above"))
     }
 
-    fn spawn(
-        argv: &[&str],
-        cwd: &std::path::Path,
-        agent_binding: Option<&crate::terminal_ops::AgentBindingSpec>,
-    ) -> io::Result<Session> {
-        use rustix::fs::{Mode, OFlags, open};
-        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod backend {
+        use super::{POLL, PtyExit, Session};
+        use std::fs::File;
+        use std::io::{self, Read, Write};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Mutex;
+        use std::thread;
 
-        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
-        #[cfg(target_os = "linux")]
-        let flags = flags | OpenptFlags::CLOEXEC;
-        let master = openpt(flags)?;
-        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
-        rustix::fs::fcntl_setfl(&master, OFlags::NONBLOCK)?;
-        grantpt(&master)?;
-        unlockpt(&master)?;
-        let slave = File::from(open(
-            ptsname(&master, Vec::new())?,
-            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        let mut command = Command::new(argv[0]);
-        command
-            .args(&argv[1..])
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("TERM", "dumb")
-            .envs(
-                ["HOME", "LANG"]
-                    .into_iter()
-                    .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
-            )
-            .stdin(Stdio::from(slave.try_clone()?))
-            .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave));
-        if let Some(binding) = agent_binding {
-            command
-                .env("HERDR_AGENT_KIND", &binding.agent_kind)
-                .env("HERDR_AGENT_STATE_FILE", &binding.state_file);
+        pub(super) type PtyReader = ();
+
+        pub(super) struct PtyBackend {
+            master: Option<File>,
+            child: Child,
         }
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1
-                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
-                {
+
+        pub(super) fn local_scope() -> Option<String> {
+            use sha2::{Digest, Sha256};
+            let paths = crate::paths::RuntimePaths::discover().ok()?;
+            let directory = paths.config_dir.canonicalize().unwrap_or(paths.config_dir);
+            let digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+            Some(format!(
+                "local-pty:{}:{digest:x}",
+                rustix::process::geteuid().as_raw()
+            ))
+        }
+
+        pub(super) fn spawn(
+            argv: &[&str],
+            cwd: &std::path::Path,
+            agent_binding: Option<&crate::terminal_ops::AgentBindingSpec>,
+        ) -> io::Result<(PtyBackend, PtyReader)> {
+            use rustix::fs::{Mode, OFlags, open};
+            use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+            let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+            #[cfg(target_os = "linux")]
+            let flags = flags | OpenptFlags::CLOEXEC;
+            let master = openpt(flags)?;
+            rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
+            rustix::fs::fcntl_setfl(&master, OFlags::NONBLOCK)?;
+            grantpt(&master)?;
+            unlockpt(&master)?;
+            let slave = File::from(open(
+                ptsname(&master, Vec::new())?,
+                OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let mut command = Command::new(argv[0]);
+            command
+                .args(&argv[1..])
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("TERM", "dumb")
+                .envs(
+                    ["HOME", "LANG"]
+                        .into_iter()
+                        .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+                )
+                .stdin(Stdio::from(slave.try_clone()?))
+                .stdout(Stdio::from(slave.try_clone()?))
+                .stderr(Stdio::from(slave));
+            if let Some(binding) = agent_binding {
+                command
+                    .env("HERDR_AGENT_KIND", &binding.agent_kind)
+                    .env("HERDR_AGENT_STATE_FILE", &binding.state_file);
+            }
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1
+                        || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn()?;
+            Ok((
+                PtyBackend {
+                    master: Some(File::from(master)),
+                    child,
+                },
+                (),
+            ))
+        }
+
+        impl PtyBackend {
+            pub(super) fn try_wait(&mut self) -> io::Result<Option<PtyExit>> {
+                Ok(self.child.try_wait()?.map(|status| PtyExit {
+                    code: status.code(),
+                }))
+            }
+
+            pub(super) fn has_input(&self) -> bool {
+                self.master.is_some()
+            }
+
+            pub(super) fn write_input(&mut self, data: &[u8]) -> io::Result<usize> {
+                let Some(master) = self.master.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "PTY master is closed",
+                    ));
+                };
+                master.write(data)
+            }
+
+            pub(super) fn close_input(&mut self) {
+                self.master.take();
+            }
+
+            pub(super) fn stop(&mut self) -> io::Result<bool> {
+                let result =
+                    unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+                let signal_error = (result != 0).then(io::Error::last_os_error);
+                self.master.take();
+                if let Some(error) = signal_error {
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error);
+                    }
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+        }
+
+        pub(super) fn consume(session: &Mutex<Session>, _reader: PtyReader) {
+            let mut parser = vte::Parser::new();
+            let mut buffer = [0; 8192];
+            loop {
+                let mut state = session.lock().unwrap();
+                let mut more = false;
+                if let Some(master) = &mut state.backend.master {
+                    match master.read(&mut buffer) {
+                        Ok(0) => {
+                            state.backend.master.take();
+                        }
+                        Ok(size) => {
+                            let Session { history, .. } = &mut *state;
+                            parser.advance(history, &buffer[..size]);
+                            history.sequence += 1;
+                            history.bound();
+                            more = true;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => more = true,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => {
+                            state.observation_gap |= error.raw_os_error() != Some(libc::EIO);
+                            state.backend.master.take();
+                        }
+                    }
+                }
+                if state.refresh_exit().is_err() {
+                    state.observation_gap = true;
+                    break;
+                }
+                if state.exit.is_some() && !more {
+                    state.backend.master.take();
+                    break;
+                }
+                drop(state);
+                if !more {
+                    thread::sleep(POLL);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    mod backend {
+        use super::{POLL, PtyExit, STOP_TIMEOUT, Session};
+        use crate::pty_terminal::{
+            WINDOWS_PIPE_BUFFER_BYTES, build_windows_command_line, build_windows_env_block,
+            normalize_windows_spawn_cwd,
+        };
+        use std::io;
+        use std::sync::Mutex;
+        use std::thread::{self, JoinHandle};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA,
+            ERROR_PIPE_NOT_CONNECTED, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, S_OK,
+            WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::Security::{
+            GetLengthSid, GetTokenInformation, IsValidSid, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+            TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+        use windows_sys::Win32::System::Console::{
+            COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON,
+        };
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
+        };
+        use windows_sys::Win32::System::Pipes::{
+            CreatePipe, PIPE_NOWAIT, PIPE_READMODE_BYTE, PeekNamedPipe, SetNamedPipeHandleState,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            OpenProcessToken, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+            ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
+        };
+
+        const CLOSER_JOIN_BUDGET: Duration = Duration::from_millis(500);
+
+        pub(super) type PtyReader = OwnedHandle;
+
+        pub(super) struct OwnedHandle(HANDLE);
+
+        unsafe impl Send for OwnedHandle {}
+
+        impl OwnedHandle {
+            fn from_raw(raw: HANDLE) -> io::Result<Self> {
+                if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(Self(raw))
+                }
+            }
+
+            fn raw(&self) -> HANDLE {
+                self.0
+            }
+        }
+
+        impl Drop for OwnedHandle {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+
+        struct OwnedHpcon(HPCON);
+
+        unsafe impl Send for OwnedHpcon {}
+
+        impl OwnedHpcon {
+            fn from_raw(raw: HPCON) -> io::Result<Self> {
+                if raw == 0 {
+                    Err(io::Error::other("CreatePseudoConsole returned null HPCON"))
+                } else {
+                    Ok(Self(raw))
+                }
+            }
+
+            fn raw(&self) -> HPCON {
+                self.0
+            }
+        }
+
+        impl Drop for OwnedHpcon {
+            fn drop(&mut self) {
+                unsafe {
+                    ClosePseudoConsole(self.0);
+                }
+            }
+        }
+
+        struct ProcThreadAttrList {
+            buf: Vec<usize>,
+            initialized: bool,
+        }
+
+        impl ProcThreadAttrList {
+            fn new_for_pseudoconsole() -> io::Result<Self> {
+                let mut size: usize = 0;
+                unsafe {
+                    InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+                }
+                if size == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let word_len = size.div_ceil(std::mem::size_of::<usize>());
+                let mut buf = vec![0usize; word_len];
+                let ok = unsafe {
+                    InitializeProcThreadAttributeList(
+                        buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                        1,
+                        0,
+                        &mut size,
+                    )
+                };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self {
+                    buf,
+                    initialized: true,
+                })
+            }
+
+            fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+                self.buf.as_mut_ptr().cast::<core::ffi::c_void>()
+            }
+
+            fn set_pseudoconsole(&mut self, hpcon: &OwnedHpcon) -> io::Result<()> {
+                let ok = unsafe {
+                    UpdateProcThreadAttribute(
+                        self.as_mut_ptr(),
+                        0,
+                        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                        hpcon.raw() as *const core::ffi::c_void,
+                        std::mem::size_of::<HPCON>(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
-            });
+            }
         }
-        let child = command.spawn()?;
-        Ok(Session {
-            master: Some(File::from(master)),
-            child,
-            exit: None,
-            stopping: false,
-            killed: false,
-            observation_gap: false,
-            history: History::default(),
-        })
-    }
 
-    fn consume(session: &Mutex<Session>) {
-        let mut parser = vte::Parser::new();
-        let mut buffer = [0; 8192];
-        loop {
-            let mut state = session.lock().unwrap();
-            let mut more = false;
-            if let Some(master) = &mut state.master {
-                match master.read(&mut buffer) {
-                    Ok(0) => {
-                        state.master.take();
+        impl Drop for ProcThreadAttrList {
+            fn drop(&mut self) {
+                if self.initialized {
+                    unsafe {
+                        DeleteProcThreadAttributeList(self.as_mut_ptr());
                     }
-                    Ok(size) => {
-                        parser.advance(&mut state.history, &buffer[..size]);
-                        state.history.sequence += 1;
-                        state.history.bound();
-                        more = true;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => more = true,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => {
-                        state.observation_gap |= error.raw_os_error() != Some(libc::EIO);
-                        state.master.take();
+                    self.initialized = false;
+                }
+            }
+        }
+
+        /// Guard for `spawn()` setup resources.
+        /// Field order is load-bearing: pipes (`host_in_write`, `host_out_read`)
+        /// drop BEFORE `hpcon` (`ClosePseudoConsole`), preventing error-path deadlocks.
+        struct SpawnConPtyGuard {
+            host_in_write: Option<OwnedHandle>,
+            host_out_read: Option<OwnedHandle>,
+            pty_in_read: Option<OwnedHandle>,
+            pty_out_write: Option<OwnedHandle>,
+            attr_list: Option<ProcThreadAttrList>,
+            hpcon: Option<OwnedHpcon>,
+            thread: Option<OwnedHandle>,
+            process: Option<OwnedHandle>,
+            job: Option<OwnedHandle>,
+        }
+
+        impl SpawnConPtyGuard {
+            fn empty() -> Self {
+                Self {
+                    host_in_write: None,
+                    host_out_read: None,
+                    pty_in_read: None,
+                    pty_out_write: None,
+                    attr_list: None,
+                    hpcon: None,
+                    thread: None,
+                    process: None,
+                    job: None,
+                }
+            }
+        }
+
+        impl Drop for SpawnConPtyGuard {
+            fn drop(&mut self) {
+                if let Some(process) = self.process.as_ref() {
+                    if let Some(job) = self.job.as_ref() {
+                        unsafe {
+                            TerminateJobObject(job.raw(), 1);
+                        }
+                    } else {
+                        unsafe {
+                            TerminateProcess(process.raw(), 1);
+                        }
                     }
                 }
             }
-            if state.refresh_exit().is_err() {
-                state.observation_gap = true;
-                break;
+        }
+
+        fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: std::ptr::null_mut(),
+                bInheritHandle: FALSE,
+            };
+            let mut read_raw: HANDLE = std::ptr::null_mut();
+            let mut write_raw: HANDLE = std::ptr::null_mut();
+            let ok = unsafe {
+                CreatePipe(
+                    &mut read_raw,
+                    &mut write_raw,
+                    &sa,
+                    WINDOWS_PIPE_BUFFER_BYTES,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
             }
-            if state.exit.is_some() && !more {
-                state.master.take();
-                break;
-            }
-            drop(state);
-            if !more {
+            Ok((
+                OwnedHandle::from_raw(read_raw)?,
+                OwnedHandle::from_raw(write_raw)?,
+            ))
+        }
+
+        fn join_closer_bounded(closer: JoinHandle<()>, budget: Duration) {
+            let deadline = Instant::now() + budget;
+            while !closer.is_finished() && Instant::now() < deadline {
                 thread::sleep(POLL);
             }
+            if closer.is_finished() {
+                let _ = closer.join();
+            }
         }
+
+        pub(super) struct PtyBackend {
+            host_in_write: Option<OwnedHandle>,
+            hpcon: Option<OwnedHpcon>,
+            closer: Option<JoinHandle<()>>,
+            process: OwnedHandle,
+            job: Option<OwnedHandle>,
+        }
+
+        impl Drop for PtyBackend {
+            fn drop(&mut self) {
+                self.host_in_write.take();
+                let alive = unsafe { WaitForSingleObject(self.process.raw(), 0) } != WAIT_OBJECT_0;
+                if alive {
+                    if let Some(job) = self.job.as_ref() {
+                        unsafe {
+                            TerminateJobObject(job.raw(), 1);
+                        }
+                    } else {
+                        unsafe {
+                            TerminateProcess(self.process.raw(), 1);
+                        }
+                    }
+                }
+                if self.hpcon.is_some() {
+                    let _ = self.trigger_close_hpcon();
+                    self.hpcon.take();
+                }
+                if let Some(closer) = self.closer.take() {
+                    join_closer_bounded(closer, CLOSER_JOIN_BUDGET);
+                }
+            }
+        }
+
+        pub(super) fn local_scope() -> Option<String> {
+            use sha2::{Digest, Sha256};
+
+            let paths = crate::paths::RuntimePaths::discover().ok()?;
+            let directory = paths.config_dir.canonicalize().unwrap_or(paths.config_dir);
+            let dir_digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+
+            let mut token_raw: HANDLE = std::ptr::null_mut();
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+            if ok == 0 {
+                return None;
+            }
+            let token = OwnedHandle::from_raw(token_raw).ok()?;
+
+            let mut needed: u32 = 0;
+            let first = unsafe {
+                GetTokenInformation(token.raw(), TokenUser, std::ptr::null_mut(), 0, &mut needed)
+            };
+            if first != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+            let min_size = std::mem::size_of::<TOKEN_USER>();
+            let needed_usize = needed as usize;
+            if needed_usize < min_size || needed_usize > 4096 {
+                return None;
+            }
+            let word_len = needed_usize.div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; word_len];
+            let buf_byte_len = buf.len() * std::mem::size_of::<usize>();
+            let mut returned: u32 = 0;
+            let ok = unsafe {
+                GetTokenInformation(
+                    token.raw(),
+                    TokenUser,
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    buf_byte_len as u32,
+                    &mut returned,
+                )
+            };
+            let returned_usize = returned as usize;
+            if ok == 0 || returned_usize < min_size || returned_usize > buf_byte_len {
+                return None;
+            }
+            let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+            let sid = token_user.User.Sid;
+            if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+                return None;
+            }
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            if sid_len == 0 || sid_len > 256 {
+                return None;
+            }
+            let buf_start = buf.as_ptr() as usize;
+            let buf_end = buf_start + returned_usize;
+            let sid_addr = sid as usize;
+            if sid_addr < buf_start || sid_addr.checked_add(sid_len)? > buf_end {
+                return None;
+            }
+            let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+            let sid_digest = Sha256::digest(sid_bytes);
+            let mut sid_hex = String::with_capacity(16);
+            for byte in &sid_digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut sid_hex, "{byte:02x}");
+            }
+            Some(format!("local-pty:win-{sid_hex}:{dir_digest:x}"))
+        }
+
+        pub(super) fn spawn(
+            argv: &[&str],
+            cwd: &std::path::Path,
+            agent_binding: Option<&crate::terminal_ops::AgentBindingSpec>,
+        ) -> io::Result<(PtyBackend, PtyReader)> {
+            let mut guard = SpawnConPtyGuard::empty();
+            let (pty_in_read, host_in_write) = create_pipe()?;
+            guard.pty_in_read = Some(pty_in_read);
+            guard.host_in_write = Some(host_in_write);
+
+            let (host_out_read, pty_out_write) = create_pipe()?;
+            guard.host_out_read = Some(host_out_read);
+            guard.pty_out_write = Some(pty_out_write);
+
+            let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+            let pipe_ok = unsafe {
+                SetNamedPipeHandleState(
+                    guard.host_in_write.as_ref().unwrap().raw(),
+                    &mode,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if pipe_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut raw_hpcon: HPCON = 0;
+            let hr = unsafe {
+                CreatePseudoConsole(
+                    COORD { X: 120, Y: 30 },
+                    guard.pty_in_read.as_ref().unwrap().raw(),
+                    guard.pty_out_write.as_ref().unwrap().raw(),
+                    0,
+                    &mut raw_hpcon,
+                )
+            };
+            if hr != S_OK {
+                return Err(io::Error::from_raw_os_error(hr));
+            }
+            guard.hpcon = Some(OwnedHpcon::from_raw(raw_hpcon)?);
+
+            let mut attr_list = ProcThreadAttrList::new_for_pseudoconsole()?;
+            attr_list.set_pseudoconsole(guard.hpcon.as_ref().unwrap())?;
+            guard.attr_list = Some(attr_list);
+
+            let job_raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if !job_raw.is_null() {
+                let job = OwnedHandle::from_raw(job_raw)?;
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set_ok = unsafe {
+                    SetInformationJobObject(
+                        job.raw(),
+                        JobObjectExtendedLimitInformation,
+                        (&raw const info).cast::<core::ffi::c_void>(),
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                };
+                if set_ok != 0 {
+                    guard.job = Some(job);
+                }
+            }
+
+            let comspec = std::env::var("COMSPEC").ok();
+            let mut cmdline = build_windows_command_line(argv, comspec.as_deref())?;
+            let cwd_w = normalize_windows_spawn_cwd(cwd)?;
+            let mut env_entries: Vec<(String, String)> = Vec::new();
+            for key in [
+                "SystemRoot",
+                "WINDIR",
+                "SystemDrive",
+                "COMSPEC",
+                "PATH",
+                "PATHEXT",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "ProgramData",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "CommonProgramFiles",
+                "OS",
+                "PROCESSOR_ARCHITECTURE",
+                "NUMBER_OF_PROCESSORS",
+                "USERNAME",
+                "USERDOMAIN",
+                "COMPUTERNAME",
+                "LANG",
+            ] {
+                if let Ok(value) = std::env::var(key) {
+                    env_entries.push((key.to_owned(), value));
+                }
+            }
+            env_entries.push(("TERM".to_owned(), "dumb".to_owned()));
+            if let Some(binding) = agent_binding {
+                env_entries.push(("HERDR_AGENT_KIND".to_owned(), binding.agent_kind.clone()));
+                env_entries.push((
+                    "HERDR_AGENT_STATE_FILE".to_owned(),
+                    binding.state_file.to_string_lossy().into_owned(),
+                ));
+            }
+            let env_block = build_windows_env_block(&env_entries)?;
+
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            startup.lpAttributeList = guard.attr_list.as_mut().unwrap().as_mut_ptr();
+            let mut pi = PROCESS_INFORMATION::default();
+            let created = unsafe {
+                CreateProcessW(
+                    std::ptr::null(),
+                    cmdline.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    FALSE,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                    env_block.as_ptr().cast::<core::ffi::c_void>(),
+                    cwd_w.as_ptr(),
+                    &raw const startup.StartupInfo,
+                    &raw mut pi,
+                )
+            };
+            if created == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            guard.process = Some(OwnedHandle::from_raw(pi.hProcess)?);
+            guard.thread = Some(OwnedHandle::from_raw(pi.hThread)?);
+
+            // Drop child-side pipe handles now that ConPTY owns them.
+            guard.pty_in_read.take();
+            guard.pty_out_write.take();
+
+            if let Some(job) = guard.job.as_ref() {
+                let assigned = unsafe {
+                    AssignProcessToJobObject(job.raw(), guard.process.as_ref().unwrap().raw())
+                };
+                if assigned == 0 {
+                    guard.job.take();
+                }
+            }
+
+            let resumed = unsafe { ResumeThread(guard.thread.as_ref().unwrap().raw()) };
+            if resumed == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            guard.thread.take();
+            guard.attr_list.take();
+
+            let reader_pipe = guard.host_out_read.take().expect("reader pipe initialized");
+            let backend = PtyBackend {
+                host_in_write: guard.host_in_write.take(),
+                hpcon: guard.hpcon.take(),
+                closer: None,
+                process: guard.process.take().expect("process initialized"),
+                job: guard.job.take(),
+            };
+            Ok((backend, reader_pipe))
+        }
+
+        impl PtyBackend {
+            fn trigger_close_hpcon(&mut self) -> bool {
+                if self.hpcon.is_none() {
+                    return true;
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel::<OwnedHpcon>(1);
+                match thread::Builder::new()
+                    .name("builtin-pty-close".into())
+                    .spawn(move || {
+                        if let Ok(hpcon) = rx.recv() {
+                            drop(hpcon);
+                        }
+                    }) {
+                    Ok(handle) => {
+                        let hpcon = self.hpcon.take().expect("checked above");
+                        let _ = tx.send(hpcon);
+                        self.closer = Some(handle);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+
+            pub(super) fn try_wait(&mut self) -> io::Result<Option<PtyExit>> {
+                let wait = unsafe { WaitForSingleObject(self.process.raw(), 0) };
+                if wait != WAIT_OBJECT_0 {
+                    return Ok(None);
+                }
+                let mut code: u32 = 0;
+                let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(PtyExit {
+                    code: Some(code as i32),
+                }))
+            }
+
+            pub(super) fn has_input(&self) -> bool {
+                self.host_in_write.is_some()
+            }
+
+            pub(super) fn write_input(&mut self, data: &[u8]) -> io::Result<usize> {
+                let Some(handle) = self.host_in_write.as_ref() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "PTY input pipe is closed",
+                    ));
+                };
+                let to_write = data.len().min(u32::MAX as usize) as u32;
+                let mut written: u32 = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        handle.raw(),
+                        data.as_ptr(),
+                        to_write,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    if written == 0 && to_write > 0 {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    return Ok(written as usize);
+                }
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NO_DATA {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
+
+            pub(super) fn close_input(&mut self) {
+                self.host_in_write.take();
+            }
+
+            pub(super) fn stop(&mut self) -> io::Result<bool> {
+                self.host_in_write.take();
+                let wait = unsafe { WaitForSingleObject(self.process.raw(), 0) };
+                if wait == WAIT_OBJECT_0 {
+                    let _ = self.trigger_close_hpcon();
+                    return Ok(false);
+                }
+                let terminated = if let Some(job) = self.job.as_ref() {
+                    unsafe { TerminateJobObject(job.raw(), 1) }
+                } else {
+                    unsafe { TerminateProcess(self.process.raw(), 1) }
+                };
+                if terminated == 0 {
+                    let err = io::Error::last_os_error();
+                    let wait_after = unsafe { WaitForSingleObject(self.process.raw(), 0) };
+                    if wait_after == WAIT_OBJECT_0 {
+                        let _ = self.trigger_close_hpcon();
+                        return Ok(false);
+                    }
+                    let _ = self.trigger_close_hpcon();
+                    return Err(err);
+                }
+                let _ = self.trigger_close_hpcon();
+                Ok(true)
+            }
+        }
+
+        pub(super) fn consume(session: &Mutex<Session>, reader_pipe: PtyReader) {
+            let mut reader_pipe = Some(reader_pipe);
+            let mut parser = vte::Parser::new();
+            let mut buffer = [0u8; 8192];
+            let mut close_started_at: Option<Instant> = None;
+
+            loop {
+                let mut avail: u32 = 0;
+                let mut eof = false;
+                let mut read_error = false;
+                let mut chunk_len = 0usize;
+
+                if let Some(pipe) = reader_pipe.as_ref() {
+                    let peek_ok = unsafe {
+                        PeekNamedPipe(
+                            pipe.raw(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if peek_ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        if matches!(
+                            err,
+                            ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA
+                        ) {
+                            eof = true;
+                        } else {
+                            read_error = true;
+                        }
+                    } else if avail > 0 {
+                        let want = (avail as usize).min(buffer.len()) as u32;
+                        let mut got: u32 = 0;
+                        let read_ok = unsafe {
+                            ReadFile(
+                                pipe.raw(),
+                                buffer.as_mut_ptr(),
+                                want,
+                                &mut got,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if read_ok == 0 {
+                            let err = unsafe { GetLastError() };
+                            if matches!(
+                                err,
+                                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA
+                            ) {
+                                eof = true;
+                            } else {
+                                read_error = true;
+                            }
+                        } else if got == 0 {
+                            eof = true;
+                        } else {
+                            chunk_len = got as usize;
+                        }
+                    }
+                } else {
+                    eof = true;
+                }
+
+                let mut pending_hpcon: Option<OwnedHpcon> = None;
+                let mut should_break = false;
+                let more = chunk_len > 0;
+                {
+                    let mut state = session.lock().unwrap();
+                    if chunk_len > 0 {
+                        let Session { history, .. } = &mut *state;
+                        parser.advance(history, &buffer[..chunk_len]);
+                        history.sequence += 1;
+                        history.bound();
+                    }
+                    if read_error {
+                        state.observation_gap = true;
+                        eof = true;
+                    }
+                    if state.refresh_exit().is_err() {
+                        state.observation_gap = true;
+                        should_break = true;
+                    } else if state.stopping || (state.exit.is_some() && !more) {
+                        if state.backend.hpcon.is_some() {
+                            if close_started_at.is_none() {
+                                close_started_at = Some(Instant::now());
+                            }
+                            if !state.backend.trigger_close_hpcon() {
+                                pending_hpcon = state.backend.hpcon.take();
+                                state.observation_gap = true;
+                            }
+                        } else if close_started_at.is_none() {
+                            close_started_at = Some(Instant::now());
+                        }
+                    }
+                    if eof
+                        || (state.exit.is_some()
+                            && avail == 0
+                            && close_started_at
+                                .is_some_and(|started| started.elapsed() >= STOP_TIMEOUT))
+                    {
+                        if !eof && state.exit.is_some() {
+                            state.observation_gap = true;
+                        }
+                        should_break = true;
+                    }
+                }
+
+                if let Some(hpcon) = pending_hpcon {
+                    // Fallback if closer thread spawn failed: close reader_pipe FIRST
+                    // so conhost unblocks with ERROR_BROKEN_PIPE, then drop hpcon off-lock.
+                    reader_pipe.take();
+                    drop(hpcon);
+                    break;
+                }
+                if should_break {
+                    break;
+                }
+                if !more {
+                    thread::sleep(POLL);
+                }
+            }
+
+            reader_pipe.take();
+            let closer = {
+                let mut state = session.lock().unwrap();
+                state.backend.close_input();
+                state.backend.closer.take()
+            };
+            if let Some(closer) = closer {
+                join_closer_bounded(closer, CLOSER_JOIN_BUDGET);
+            }
+        }
+    }
+
+    fn consume(session: &Mutex<Session>, reader: backend::PtyReader) {
+        backend::consume(session, reader);
     }
 
     pub(crate) fn shutdown() {
@@ -305,16 +1309,93 @@ mod unix {
         }
     }
 
-    fn metadata(host: &Host, id: &str, state: &Session) -> Value {
-        let reference = format!(
-            "{REF_PREFIX}{ALIAS}|{}|{}|{id}|{id}",
-            host.identity, host.generation
-        );
+    fn metadata_from_parts(identity: &str, generation: &str, id: &str, state: &Session) -> Value {
+        let reference = format!("{REF_PREFIX}{ALIAS}|{identity}|{generation}|{id}|{id}");
         json!({"ok": true, "runtime": ALIAS, "backend_kind": ALIAS, "backend_instance": ALIAS,
-            "endpoint_identity": host.identity, "endpoint_generation": host.generation, "object_generation": id,
+            "endpoint_identity": identity, "endpoint_generation": generation, "object_generation": id,
             "target": format!("pty:{id}"), "terminal_ref": reference, "pane_id": id, "is_terminal": true,
             "status": if state.exit.is_some() { "exited" } else { "running" },
-            "exit_code": state.exit.and_then(|status| status.code()), "fallback_allowed": false})
+            "exit_code": state.exit.and_then(|status| status.code), "fallback_allowed": false})
+    }
+
+    fn metadata(host: &Host, id: &str, state: &Session) -> Value {
+        metadata_from_parts(&host.identity, &host.generation, id, state)
+    }
+
+    fn write_session_bytes(
+        session: &Mutex<Session>,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<bool, Error> {
+        let mut written = 0usize;
+        loop {
+            let mut should_sleep = false;
+            {
+                let mut state = session.lock().unwrap();
+                state
+                    .refresh_exit()
+                    .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
+                if state.stopping || state.exit.is_some() || !state.has_input() {
+                    if written == 0 {
+                        return Err(Error::new(
+                            "terminal_not_running",
+                            "PTY terminal is stopping or has exited",
+                        ));
+                    }
+                    state.stopping = true;
+                    return Ok(false);
+                }
+                match state.backend.write_input(&bytes[written..]) {
+                    Ok(0) => {
+                        if written == 0 {
+                            return Err(Error::new(
+                                "pty_write_failed",
+                                "no bytes were written to the PTY",
+                            ));
+                        }
+                        state.stopping = true;
+                        return Ok(false);
+                    }
+                    Ok(count) => {
+                        written += count;
+                        if written == bytes.len() {
+                            return Ok(true);
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        should_sleep = true;
+                    }
+                    Err(_) => {
+                        if written == 0 {
+                            return Err(Error::new(
+                                "pty_write_failed",
+                                "no bytes were written to the PTY",
+                            ));
+                        }
+                        state.stopping = true;
+                        return Ok(false);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                if written == 0 {
+                    return Err(Error::new(
+                        "pty_write_failed",
+                        "no bytes were written to the PTY",
+                    ));
+                }
+                session.lock().unwrap().stopping = true;
+                return Ok(false);
+            }
+            if should_sleep {
+                thread::sleep(POLL);
+            }
+        }
     }
 
     pub(crate) fn list() -> Result<(String, String, Vec<Value>), Error> {
@@ -554,8 +1635,8 @@ mod unix {
                     return Err(Error::new("state_store_unavailable", error));
                 }
             };
-            let session = match spawn(&argv, &cwd, agent_binding.as_ref()) {
-                Ok(s) => Arc::new(Mutex::new(s)),
+            let (backend, reader_pipe) = match backend::spawn(&argv, &cwd, agent_binding.as_ref()) {
+                Ok(pair) => pair,
                 Err(error) => {
                     if let Some(spec) = managed_spec.as_ref() {
                         spec.cleanup();
@@ -566,11 +1647,19 @@ mod unix {
                     return Err(Error::new("spawn_failed", error.to_string()));
                 }
             };
+            let session = Arc::new(Mutex::new(Session {
+                backend,
+                exit: None,
+                stopping: false,
+                killed: false,
+                observation_gap: false,
+                history: History::default(),
+            }));
             let reader = {
                 let session = Arc::clone(&session);
                 thread::Builder::new()
                     .name("builtin-pty".into())
-                    .spawn(move || consume(&session))
+                    .spawn(move || consume(&session, reader_pipe))
             };
             let receipt_op_id = format!("pty_receipt:{id}");
             let mut response = metadata(host, &id, &session.lock().unwrap());
@@ -603,14 +1692,18 @@ mod unix {
                 if let Some(spec) = agent_binding.take() {
                     spec.cleanup();
                 }
-                let mut state = session.lock().unwrap();
-                let _ = state.stop();
+                let _ = session.lock().unwrap().stop();
                 let deadline = Instant::now() + STOP_TIMEOUT;
-                while state.exit.is_none() && Instant::now() < deadline {
-                    let _ = state.refresh_exit();
-                    if state.exit.is_none() {
-                        thread::sleep(POLL);
+                while Instant::now() < deadline {
+                    let exited = {
+                        let mut state = session.lock().unwrap();
+                        let _ = state.refresh_exit();
+                        state.exit.is_some()
+                    };
+                    if exited {
+                        break;
                     }
+                    thread::sleep(POLL);
                 }
                 return Ok(unknown(
                     method,
@@ -916,44 +2009,17 @@ mod unix {
             let job = crate::terminal_ops::stage_exec_job(&shell, &argv, &exec_cwd)
                 .map_err(|err| Error::new(err.code, err.message))?;
             let bytes = job.launch_line.as_bytes();
-            {
-                let mut state = session.lock().unwrap();
-                state
-                    .refresh_exit()
-                    .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
-                if state.stopping || state.exit.is_some() {
-                    job.cleanup_before_send();
-                    return Err(Error::new(
-                        "terminal_not_running",
-                        "PTY terminal is stopping or has exited",
-                    ));
-                }
-                let Some(master) = state.master.as_mut() else {
-                    job.cleanup_before_send();
-                    return Err(Error::new("terminal_not_running", "PTY master is closed"));
-                };
-                let mut written = 0;
-                while written < bytes.len() && Instant::now() < deadline {
-                    match master.write(&bytes[written..]) {
-                        Ok(0) => break,
-                        Ok(count) => written += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                if written == 0 {
-                    job.cleanup_before_send();
-                    return Err(Error::new(
-                        "pty_write_failed",
-                        "no bytes were written to the PTY",
-                    ));
-                }
-                if written != bytes.len() {
-                    state.stopping = true;
+            match write_session_bytes(&session, bytes, deadline) {
+                Ok(true) => {}
+                Ok(false) => {
                     return Ok(unknown(
                         method,
                         "only part of the exec launch reached the PTY",
                     ));
+                }
+                Err(err) => {
+                    job.cleanup_before_send();
+                    return Err(err);
                 }
             }
 
@@ -1155,98 +2221,90 @@ mod unix {
                 TERMINAL_KEYS_METHOD => key_bytes(object)?,
                 _ => Vec::new(),
             };
-            let mut slot = HOST.lock().unwrap();
-            let host = host(&mut slot)?;
-            if host.closing {
-                return Err(Error::new("pty_unavailable", "PTY host is closing"));
-            }
-            let (id, terminal) = resolve(host, object, true)?;
-            let mut state = terminal.session.lock().unwrap();
-            state
-                .refresh_exit()
-                .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
-            if state.stopping || state.exit.is_some() {
-                return Err(Error::new(
-                    "terminal_not_running",
-                    "PTY terminal is stopping or has exited",
-                ));
-            }
-            if method == TERMINAL_KILL_METHOD {
-                if state.stop().is_err() {
-                    return Ok(unknown(method, "PTY termination could not be verified"));
+            let (id, identity, generation, session) = {
+                let mut slot = HOST.lock().unwrap();
+                let host = host(&mut slot)?;
+                if host.closing {
+                    return Err(Error::new("pty_unavailable", "PTY host is closing"));
                 }
-                if !state.killed {
-                    return Err(Error::new(
-                        "terminal_not_running",
-                        "PTY child exited before it could be signalled",
-                    ));
+                let (id, terminal) = resolve(host, object, true)?;
+                (
+                    id.to_owned(),
+                    host.identity.clone(),
+                    host.generation.clone(),
+                    Arc::clone(&terminal.session),
+                )
+            };
+            if method == TERMINAL_KILL_METHOD {
+                {
+                    let mut state = session.lock().unwrap();
+                    state
+                        .refresh_exit()
+                        .map_err(|err| Error::new("pty_unavailable", err.to_string()))?;
+                    if state.stopping || state.exit.is_some() {
+                        return Err(Error::new(
+                            "terminal_not_running",
+                            "PTY terminal is stopping or has exited",
+                        ));
+                    }
+                    if state.stop().is_err() {
+                        return Ok(unknown(method, "PTY termination could not be verified"));
+                    }
+                    if !state.killed {
+                        return Err(Error::new(
+                            "terminal_not_running",
+                            "PTY child exited before it could be signalled",
+                        ));
+                    }
                 }
                 // The confirmation window is the caller's deadline, not a
                 // fixed 2s cap: the wait is a bounded poll on an event that
-                // already happened (SIGKILL was posted), and under parallel
-                // test-suite CPU starvation the kernel's process-teardown
-                // scheduling measurably exceeds two seconds. A delivered kill
-                // that is misreported unknown invites exactly the blind-resend
-                // hazard the confirmation exists to prevent.
+                // already happened (SIGKILL / TerminateJobObject was posted),
+                // and under parallel test-suite CPU starvation the kernel's
+                // process-teardown scheduling measurably exceeds two seconds.
+                // Release Session lock across sleeps so consume() can drain EOF.
                 let until = deadline;
-                while state.exit.is_none() && Instant::now() < until {
-                    if state.refresh_exit().is_err() {
+                loop {
+                    let done = {
+                        let mut state = session.lock().unwrap();
+                        if state.refresh_exit().is_err() {
+                            true
+                        } else {
+                            state.exit.is_some()
+                        }
+                    };
+                    if done || Instant::now() >= until {
                         break;
                     }
-                    if state.exit.is_none() {
-                        thread::sleep(POLL);
-                    }
+                    thread::sleep(POLL);
                 }
-                // Any observed exit confirms delivery: the terminal no longer
-                // runs. Requiring `signal() == SIGKILL` misreports a kill that
-                // raced the child's own death (SIGHUP from the terminal line
-                // discipline, or natural exit microseconds before the signal
-                // posted): `kill` on a zombie succeeds, but the wait status is
-                // the first fatal cause. Dead is delivered either way; only a
-                // child that is still running (or a wait failure) is genuinely
-                // unknown.
+                let state = session.lock().unwrap();
                 if state.exit.is_none() {
                     return Ok(unknown(
                         method,
                         "PTY child termination was not confirmed by wait",
                     ));
                 }
-            } else {
-                let master = state
-                    .master
-                    .as_mut()
-                    .ok_or_else(|| Error::new("terminal_not_running", "PTY master is closed"))?;
-                let mut written = 0;
-                while written < bytes.len() && Instant::now() < deadline {
-                    match master.write(&bytes[written..]) {
-                        Ok(0) => break,
-                        Ok(count) => written += count,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                if written == 0 {
-                    return Err(Error::new(
-                        "pty_write_failed",
-                        "no bytes were written to the PTY",
-                    ));
-                }
-                if written != bytes.len() {
-                    state.stopping = true;
+                let mut result = metadata_from_parts(&identity, &generation, &id, &state);
+                result["delivery_state"] = json!("delivered");
+                return Ok(result);
+            }
+            match write_session_bytes(&session, &bytes, deadline)? {
+                true => {}
+                false => {
                     return Ok(unknown(method, "only part of the input reached the PTY"));
                 }
             }
-            let mut result = metadata(host, id, &state);
+            let state = session.lock().unwrap();
+            let mut result = metadata_from_parts(&identity, &generation, &id, &state);
             result["delivery_state"] = json!("delivered");
-            if method != TERMINAL_KILL_METHOD {
-                result["bytes_written"] = json!(bytes.len());
-            }
+            result["bytes_written"] = json!(bytes.len());
             Ok(result)
         })();
         result.unwrap_or_else(|err| error(method, err))
     }
 
-    fn key_bytes(object: &Map<String, Value>) -> Result<Vec<u8>, Error> {
+    pub(super) fn key_bytes(object: &Map<String, Value>) -> Result<Vec<u8>, Error> {
         let submit = optional_bool(object, "allow_submit", false)?;
         let interrupt = optional_bool(object, "allow_interrupt", false)?;
         let keys = object
@@ -1288,8 +2346,14 @@ mod unix {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::*;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) use engine::*;
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+use engine::{History, MAX_BYTES, MAX_LINES, key_bytes};
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
@@ -2107,5 +3171,392 @@ mod tests {
         assert_eq!(after["code"], "target_not_found", "{after}");
         host.stop();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use serde_json::{Map, json};
+    use std::path::Path;
+    use vte::Parser;
+
+    #[test]
+    fn supported_target_os_gate_covers_linux_macos_windows_and_rejects_others() {
+        assert!(is_supported_target_os("linux"));
+        assert!(is_supported_target_os("macos"));
+        assert!(is_supported_target_os("windows"));
+        assert!(!is_supported_target_os("freebsd"));
+        assert!(!is_supported_target_os("openbsd"));
+        assert_eq!(SUPPORTED, is_supported_target_os(std::env::consts::OS));
+        assert_eq!(WINDOWS_PIPE_BUFFER_BYTES, 64 * 1024);
+    }
+
+    #[test]
+    fn default_windows_shell_uses_comspec_or_falls_back_to_cmd() {
+        assert_eq!(
+            default_windows_shell(Some(r"C:\Windows\System32\cmd.exe")),
+            r"C:\Windows\System32\cmd.exe"
+        );
+        assert_eq!(default_windows_shell(None), "cmd.exe");
+        assert_eq!(default_windows_shell(Some("")), "cmd.exe");
+        assert_eq!(default_windows_shell(Some("   ")), "cmd.exe");
+        assert_eq!(default_windows_shell(Some("bad\"cmd")), "cmd.exe");
+        assert_eq!(default_windows_shell(Some("bad\0cmd")), "cmd.exe");
+    }
+
+    #[test]
+    fn windows_command_line_quoting_and_validation() {
+        assert_eq!(quote_windows_exe("cmd.exe").unwrap(), "cmd.exe");
+        assert_eq!(
+            quote_windows_exe(r"C:\Program Files\Git\bin\sh.exe").unwrap(),
+            r#""C:\Program Files\Git\bin\sh.exe""#
+        );
+        assert!(quote_windows_exe("").is_err());
+        assert!(quote_windows_exe("bad\"exe").is_err());
+        assert!(quote_windows_exe("bad\0exe").is_err());
+
+        assert_eq!(quote_windows_arg("plain").unwrap(), "plain");
+        assert_eq!(quote_windows_arg("").unwrap(), "\"\"");
+        assert_eq!(quote_windows_arg("two words").unwrap(), "\"two words\"");
+        assert_eq!(quote_windows_arg(r#"a"b\c\"#).unwrap(), r#""a\"b\c\\""#);
+        assert!(quote_windows_arg("bad\0arg").is_err());
+
+        let cmd = build_windows_command_line(
+            &[r"C:\Program Files\app.exe", "", r"a\b\", "hello world"],
+            None,
+        )
+        .unwrap();
+        let decoded = String::from_utf16(&cmd[..cmd.len() - 1]).unwrap();
+        assert_eq!(cmd.last(), Some(&0));
+        assert_eq!(
+            decoded,
+            r#""C:\Program Files\app.exe" "" a\b\ "hello world""#
+        );
+
+        let fallback = build_windows_command_line(&[], Some(r"C:\Win\cmd.exe")).unwrap();
+        assert_eq!(
+            String::from_utf16(&fallback[..fallback.len() - 1]).unwrap(),
+            r"C:\Win\cmd.exe"
+        );
+    }
+
+    #[test]
+    fn normalize_windows_spawn_cwd_strips_short_verbatim_drive_only() {
+        let short = normalize_windows_spawn_cwd(Path::new(r"\\?\C:\Users\demo")).unwrap();
+        assert_eq!(short.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16(&short[..short.len() - 1]).unwrap(),
+            r"C:\Users\demo"
+        );
+
+        let unc = normalize_windows_spawn_cwd(Path::new(r"\\?\UNC\server\share")).unwrap();
+        assert_eq!(
+            String::from_utf16(&unc[..unc.len() - 1]).unwrap(),
+            r"\\?\UNC\server\share"
+        );
+
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        let long_out = normalize_windows_spawn_cwd(Path::new(&long_path)).unwrap();
+        assert_eq!(
+            String::from_utf16(&long_out[..long_out.len() - 1]).unwrap(),
+            long_path
+        );
+
+        assert!(normalize_windows_spawn_cwd(Path::new("C:\\bad\0dir")).is_err());
+    }
+
+    #[test]
+    fn build_windows_env_block_sorts_by_key_dedups_and_handles_empty() {
+        let empty = build_windows_env_block(&[]).unwrap();
+        assert_eq!(empty, vec![0u16, 0u16]);
+
+        assert!(build_windows_env_block(&[("".into(), "v".into())]).is_err());
+        assert!(build_windows_env_block(&[("A=B".into(), "v".into())]).is_err());
+        assert!(build_windows_env_block(&[("A\0B".into(), "v".into())]).is_err());
+        assert!(build_windows_env_block(&[("A".into(), "v\0".into())]).is_err());
+
+        let block = build_windows_env_block(&[
+            ("ProgramFiles(x86)".into(), r"C:\Program Files (x86)".into()),
+            ("Path".into(), "old".into()),
+            ("ProgramFiles".into(), r"C:\Program Files".into()),
+            ("PATH".into(), "new".into()),
+        ])
+        .unwrap();
+        assert_eq!(block[block.len() - 2..], [0u16, 0u16]);
+        let decoded = String::from_utf16(&block[..block.len() - 2]).unwrap();
+        let items: Vec<&str> = decoded.split('\0').collect();
+        assert_eq!(
+            items,
+            vec![
+                "PATH=new",
+                r"ProgramFiles=C:\Program Files",
+                r"ProgramFiles(x86)=C:\Program Files (x86)",
+            ]
+        );
+    }
+
+    #[test]
+    fn history_vte_handles_conpty_csi_rows_private_sequences_and_bounds() {
+        let mut history = History::default();
+        let mut parser = Parser::new();
+        // Private mode CSI ?25l must be ignored; CRLF -> LF; CSI 2J + CSI 1;1H separates lines;
+        // execute('\n') updates current_row so trailing CSI 2;1H does not double-newline.
+        let sample = b"\x1b]0;title\x07\x1b[?25lfirst\r\n\x1b[2;1Hsecond\x1b[2J\x1b[1;1Hthird\x1b[1Bfourth\x1b[1Efifth\x1b[0;0H";
+        parser.advance(&mut history, sample);
+        assert_eq!(history.text, "first\nsecond\nthird\nfourth\nfifth\n");
+        assert!(!history.text.contains("title"));
+
+        for i in 0..(MAX_LINES + 5) {
+            parser.advance(&mut history, format!("line-{i}\n").as_bytes());
+            history.bound();
+        }
+        assert!(history.discarded);
+        assert!(history.removed_lines > 0);
+        assert!(history.text.len() <= MAX_BYTES);
+    }
+
+    #[test]
+    fn key_bytes_enforces_authorizations_and_sequences() {
+        let no_submit: Map<String, Value> =
+            serde_json::from_value(json!({"keys": ["Enter"]})).unwrap();
+        assert_eq!(
+            key_bytes(&no_submit).unwrap_err().code,
+            "submit_key_authorization_required"
+        );
+        let submit: Map<String, Value> =
+            serde_json::from_value(json!({"keys": ["Enter"], "allow_submit": true})).unwrap();
+        assert_eq!(key_bytes(&submit).unwrap(), b"\r");
+
+        let no_int: Map<String, Value> =
+            serde_json::from_value(json!({"keys": ["Ctrl+C"]})).unwrap();
+        assert_eq!(
+            key_bytes(&no_int).unwrap_err().code,
+            "interrupt_key_authorization_required"
+        );
+        let int: Map<String, Value> =
+            serde_json::from_value(json!({"keys": ["C-c"], "allow_interrupt": true})).unwrap();
+        assert_eq!(key_bytes(&int).unwrap(), vec![3]);
+
+        let nav: Map<String, Value> = serde_json::from_value(
+            json!({"keys": ["Tab", "Backspace", "Escape", "Up", "Down", "Right", "Left", "a"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            key_bytes(&nav).unwrap(),
+            b"\t\x7f\x1b\x1b[A\x1b[B\x1b[C\x1b[Da"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+    use crate::progressive_skills::{
+        TERMINAL_GET_METHOD, TERMINAL_KEYS_METHOD, TERMINAL_KILL_METHOD, TERMINAL_LABEL_METHOD,
+        TERMINAL_RM_METHOD, TERMINAL_SEND_METHOD,
+    };
+    use crate::tmux_terminal::ReadSource;
+    use serde_json::{Map, Value, json};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    static WIN_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let seq = WIN_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("{prefix}-{}-{seq} with space", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            shutdown();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &std::path::Path) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn wait_read_contains(terminal_ref: &str, needle: &str) -> Value {
+        let obj: Map<String, Value> =
+            serde_json::from_value(json!({"terminal_ref": terminal_ref})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let res = read(&obj, ReadSource::History, 2000, 256 * 1024);
+            if res["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(needle))
+            {
+                return res;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for '{needle}'; last read={res}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_exited(terminal_ref: &str) -> Value {
+        let obj: Map<String, Value> =
+            serde_json::from_value(json!({"terminal_ref": terminal_ref})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let res = get(TERMINAL_GET_METHOD, &obj);
+            if res["status"] == "exited" {
+                return res;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for exit; last get={res}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn windows_conpty_natural_exit_eof_and_rm() {
+        let _env_lock = crate::test_env::lock();
+        let root = TempDirGuard::new("conpty-nat");
+        let state = root.0.join("state");
+        let work = root.0.join("work");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let _s = EnvGuard::set("HERDR_MCP_STATE_DIR", &state);
+        let _r = EnvGuard::set("HERDR_MCP_WRITE_ROOTS", &work);
+
+        let created = run(&json!({
+            "backend_instance": "pty",
+            "cwd": work.to_string_lossy(),
+            "argv": ["cmd.exe", "/C", "echo done-marker & exit /B 7"]
+        }));
+        assert_eq!(created["delivery_state"], "delivered", "{created}");
+        let tref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        let exited = wait_exited(&tref);
+        assert_eq!(exited["exit_code"], 7, "{exited}");
+
+        let snapshot = wait_read_contains(&tref, "done-marker");
+        assert_eq!(snapshot["ok"], true, "{snapshot}");
+
+        let searched = search(snapshot, "DONE-MARKER", false, 10);
+        assert_eq!(searched["match_count"], 1, "{searched}");
+
+        let removed = rm(TERMINAL_RM_METHOD, &json!({"terminal_ref": tref}));
+        assert_eq!(removed["delivery_state"], "delivered", "{removed}");
+        assert_eq!(removed["removed"], true, "{removed}");
+    }
+
+    #[test]
+    fn windows_conpty_interactive_large_send_label_kill_and_shutdown() {
+        let _env_lock = crate::test_env::lock();
+        let root = TempDirGuard::new("conpty-int");
+        let state = root.0.join("state");
+        let work = root.0.join("work dir");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let _s = EnvGuard::set("HERDR_MCP_STATE_DIR", &state);
+        let _r = EnvGuard::set("HERDR_MCP_WRITE_ROOTS", &work);
+
+        let created = run(&json!({
+            "backend_instance": "pty",
+            "cwd": work.to_string_lossy(),
+            "argv": ["cmd.exe", "/Q"]
+        }));
+        assert_eq!(created["delivery_state"], "delivered", "{created}");
+        let tref = created["terminal_ref"].as_str().unwrap().to_owned();
+
+        let (_, _, entries) = list().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["terminal_ref"], tref);
+
+        let labeled = label(
+            TERMINAL_LABEL_METHOD,
+            &json!({"terminal_ref": tref, "label": "win-conpty"}),
+        );
+        assert_eq!(labeled["delivery_state"], "delivered", "{labeled}");
+        assert_eq!(labeled["label"], "win-conpty", "{labeled}");
+
+        // Live rm must fail closed without implicit kill.
+        let live_rm = rm(TERMINAL_RM_METHOD, &json!({"terminal_ref": tref}));
+        assert_eq!(live_rm["code"], "terminal_not_finished", "{live_rm}");
+
+        // Large (> 8 KiB) write must complete within deadline without echo deadlock.
+        let large_payload = format!("echo {} & rem ", "x".repeat(9000));
+        let sent = write(
+            TERMINAL_SEND_METHOD,
+            &json!({"terminal_ref": tref, "text": large_payload}),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(sent["delivery_state"], "delivered", "{sent}");
+
+        let enter = write(
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": tref, "keys": ["Enter"], "allow_submit": true}),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(enter["delivery_state"], "delivered", "{enter}");
+
+        let interrupt = write(
+            TERMINAL_KEYS_METHOD,
+            &json!({"terminal_ref": tref, "keys": ["C-c"], "allow_interrupt": true}),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(interrupt["delivery_state"], "delivered", "{interrupt}");
+
+        let killed = write(
+            TERMINAL_KILL_METHOD,
+            &json!({"terminal_ref": tref}),
+            Instant::now() + Duration::from_secs(10),
+        );
+        assert_eq!(killed["delivery_state"], "delivered", "{killed}");
+        assert_eq!(killed["status"], "exited", "{killed}");
+
+        let removed = rm(TERMINAL_RM_METHOD, &json!({"terminal_ref": tref}));
+        assert_eq!(removed["delivery_state"], "delivered", "{removed}");
+
+        // Verify shutdown cleanly stops a live ConPTY session.
+        let live = run(&json!({
+            "backend_instance": "pty",
+            "cwd": work.to_string_lossy(),
+            "argv": ["cmd.exe"]
+        }));
+        assert_eq!(live["delivery_state"], "delivered", "{live}");
+        shutdown();
+        let (_, _, after_shutdown) = list().unwrap();
+        assert!(after_shutdown.is_empty(), "{after_shutdown:?}");
     }
 }

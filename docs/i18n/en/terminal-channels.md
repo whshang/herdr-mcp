@@ -10,7 +10,7 @@
 
 | `runtime.backend` value | Role | When to use |
 | --- | --- | --- |
-| `none` | **Standalone mode (no legacy primary terminal)** | No `tui` or `herdr-core` primary runtime; uses `workspace_roots`, local built-in `pty` (macOS/Linux), and explicitly registered `tmux` / `rex` endpoints |
+| `none` | **Standalone mode (no legacy primary terminal)** | No `tui` or `herdr-core` primary runtime; uses `workspace_roots`, local built-in `pty` (macOS/Linux/Windows), and explicitly registered `tmux` / `rex` endpoints |
 | `herdr-core` | **Herdr App (`hc`) mode** | Uses the `herdr-core` socket as the primary backend |
 | `tui` | **Herdr TUI mode** | Uses legacy `herdr` CLI and `herdr server` persistent workspaces |
 
@@ -35,8 +35,8 @@ What works in `none` mode:
 - `workspace_roots` entries must be non-empty, absolute, `..`-free, existing canonical directories (`HOME` root and its ancestors, secret paths, and macOS TCC-protected folders `Documents`, `Desktop`, `Downloads` are rejected);
 - **15 of 18 public tools run locally without any terminal**: `herdr_methods`, `herdr_inspect`, `herdr_call`, `herdr_fs_read`, `herdr_fs_list`, `herdr_fs_grep`, `herdr_fs_image`, `herdr_fs_write`, `herdr_fs_edit`, `herdr_fs_patch`, `herdr_git`, `herdr_exec`, `herdr_exec_start`, `herdr_exec_read`, and `herdr_exec_kill`;
 - Only the `3` legacy pane/agent lifecycle tools (`herdr_prompt`, `herdr_since`, `herdr_skill`) return `terminal_runtime_not_configured`;
-- **Built-in `pty` (macOS/Linux)**: works locally under `none` and is included in bare local `herdr_mcp.terminal.list` (Windows reports `pty_unsupported_platform`);
-- **Registered `tmux` / `rex` endpoints (`RexNone`)**: under `none`, explicitly registered `terminals.rex` and `terminals.tmux` endpoints keep the read and write verbs declared for each provider in the matrix below; `tmux` writes still require `terminals.tmux_write_opt_in`. Bare `terminal.list` and `terminal.search` fan out only to registered `tmux`/`rex` endpoints (plus `pty` on macOS/Linux for `list`), with built-in Core/TUI disabled.
+- **Built-in `pty` (macOS/Linux/Windows)**: works locally under `none` and is included in bare local `herdr_mcp.terminal.list` (other unsupported platforms report `pty_unsupported_platform`);
+- **Registered `tmux` / `rex` endpoints (`RexNone`)**: under `none`, explicitly registered `terminals.rex` and `terminals.tmux` endpoints keep the read and write verbs declared for each provider in the matrix below; `tmux` writes still require `terminals.tmux_write_opt_in`. Bare `terminal.list` and `terminal.search` fan out only to registered `tmux`/`rex` endpoints (plus `pty` on macOS/Linux/Windows for `list`), with built-in Core/TUI disabled.
 
 **Tightening note (`none_terminal_endpoint_admission`)**: `none` means no legacy primary terminal, never an open backdoor to Core or TUI:
 
@@ -83,8 +83,8 @@ In `terminal.list`, `herdr_methods`, and `herdr_inspect`, `delivery_state_max` r
 
 ### Provider details & safety boundaries
 
-- **Built-in PTY (`pty`, macOS/Linux only)**:
-  - Supported on macOS and Linux (`pty_terminal::SUPPORTED`); **Windows refuses PTY calls with `pty_unsupported_platform`** (ConPTY support is deferred). Local loopback only (`local_loopback_required` for remote/Edge callers).
+- **Built-in PTY (`pty`, macOS / Linux Unix PTY & Windows ConPTY)**:
+  - Supported on macOS, Linux, and Windows (`pty_terminal::SUPPORTED`); **other unsupported platforms refuse PTY calls with `pty_unsupported_platform`**. Local loopback only (`local_loopback_required` for remote/Edge callers). (`put`/`exec` remain Unix-only and fail closed with `put_unsupported_platform`/`exec_unsupported_platform` on non-Unix.)
   - Bounded in-process host: max `32` concurrent terminals, `2000` history lines / `256 KiB` buffer per terminal, stopped cleanly on host shutdown; host restart rotates `ptygen_*` so old `pty_ref_v1|*` references fail with `stale_target`.
   - `run` requires `backend_instance: "pty"`, `argv` (`1`–`64` non-NUL strings, up to `32 KiB` total; omitted when `managed_shell: true`), and an authorized `cwd`, writing a `pty_creation_receipt`. Writes (`send`, `keys`, `kill`, `label`, `rm`, `put`, `exec`) require a generation-bound `terminal_ref`; `keys` requires `allow_submit: true` for `Enter` (`submit_key_authorization_required`) and `allow_interrupt: true` for `C-c` / `Ctrl+C` (`interrupt_key_authorization_required`). `put` delivers bounded bytes atomically to a per-receipt inbox (`O_NOFOLLOW`), `exec` runs bounded `argv` in a verified `managed_shell=true` shell (`shell_busy`/`shell_state_unknown` fail closed before input), and `dispatch_agent` is unsupported (`agent_identity_unverifiable`): a PTY child is arbitrary caller-controlled code, so no OS fact proves it is the declared supported agent).
   - `wait`: waits on `text` (`1`–`512` bytes without NUL) and/or `state: "exited"` up to `timeout_ms` (`0`–`15000`, default `1000`); serialized one wait at a time; supports request cancellation (`request_cancelled`); returns `wait.outcome` (`matched`, `state_reached`, `exited`, or `checkpoint`) and sets `observation_gap: true` when snapshots are truncated/incomplete (never falsely reports `matched` on truncated history).
@@ -140,7 +140,7 @@ Remote and Edge caller admission rules:
 - **Non-loopback / Edge-relayed read calls** (`terminal.list`, `terminal.get`, `terminal.read`, `terminal.search`): Require a matching entry in `terminals.remote_read_allowlist`; empty by default, failing closed with `local_loopback_required`;
 - **Edge-relayed write calls**: Receipt-gated `terminal.run`, `terminal.send`, and `terminal.keys` are admitted for Core/TUI/Rex/opted-in tmux; `terminal.kill`, `terminal.rm`, `terminal.put`, `terminal.exec`, `terminal.dispatch_agent`, and all `pty` operations stay local-loopback-only (`local_loopback_required`);
 - **Explicit Core observation reads**: `herdr_mcp.core.status`, `herdr_mcp.core.terminals.list`, `herdr_mcp.core.terminals.get`, and `herdr_mcp.core.terminals.read` are admitted for Edge callers without `remote_read_allowlist`;
-- **`none` mode admission**: Under `runtime.backend` = `none`, built-in `pty` (macOS/Linux) and explicitly registered `tmux` / `rex` endpoints retain their supported capabilities (`tmux` writes still require `tmux_write_opt_in`), while `core:` / `tui:` selectors and bare/unregistered calls return `terminal_runtime_not_configured`.
+- **`none` mode admission**: Under `runtime.backend` = `none`, built-in `pty` (macOS/Linux/Windows) and explicitly registered `tmux` / `rex` endpoints retain their supported capabilities (`tmux` writes still require `tmux_write_opt_in`), while `core:` / `tui:` selectors and bare/unregistered calls return `terminal_runtime_not_configured`.
 
 ## Next Steps
 

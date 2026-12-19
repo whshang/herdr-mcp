@@ -1718,7 +1718,7 @@ fn tool_call(request: &Value, context: &RuntimeContext<'_>) -> Result<Value, Str
             return Ok(tool_result(refusal, true));
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     if name == "herdr_call"
         && let Some(method) = arguments.get("method").and_then(Value::as_str)
         && matches!(
@@ -2266,7 +2266,7 @@ fn herdr_call_with_request_ledger(
         .lock()
         .map_err(|_| "state store lock is poisoned".to_owned())?;
     let base_scope = durable_caller_scope(context, &store);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let base_scope = base_scope.or_else(|| {
         (!terminal_caller_is_remote_or_relay(context)
             && crate::progressive_skills::is_terminal_namespace_method(&method)
@@ -2538,7 +2538,7 @@ fn request_status_call(context: &RuntimeContext<'_>, params: &Value) -> Value {
             // scope embedded in its request_hash; foreign scopes get the same
             // miss as an unknown key, then fall through to the memory ledger.
             let scope = durable_caller_scope(context, &store);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             let scope = scope.or_else(|| {
                 (!terminal_caller_is_remote_or_relay(context))
                     .then(crate::pty_terminal::local_scope)
