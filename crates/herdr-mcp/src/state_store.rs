@@ -11156,7 +11156,10 @@ pub(crate) fn read_app_tx_commit_ownership_in(
     .transpose()
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn read_active_runtime_generation_in(
     conn: &Connection,
 ) -> Result<Option<RuntimeGenerationRecord>, String> {
@@ -11182,7 +11185,125 @@ pub(crate) fn read_active_runtime_generation_in(
     .map_err(|error| format!("cannot read active runtime generation: {error}"))
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn open_state_db_readonly(config_dir: &Path) -> Result<Option<Connection>, String> {
+    reject_symlink(config_dir, "state dir")?;
+    let state_db_path = config_dir.join("state.db");
+    match std::fs::symlink_metadata(&state_db_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(format!(
+                    "state database {} must be a regular file",
+                    state_db_path.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect state database {}: {error}",
+                state_db_path.display()
+            ));
+        }
+    }
+    let conn =
+        Connection::open_with_flags(&state_db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("cannot open state.db read-only: {error}"))?;
+    conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS as u64))
+        .map_err(|error| format!("cannot configure state.db read-only timeout: {error}"))?;
+    conn.pragma_update(None, "query_only", "ON")
+        .map_err(|error| format!("cannot enforce read-only query_only on state.db: {error}"))?;
+    Ok(Some(conn))
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn read_runtime_generation_in(
+    conn: &Connection,
+    generation_id: &str,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    conn.query_row(
+        "SELECT generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+         FROM runtime_generations WHERE generation_id = ?1",
+        [generation_id],
+        |row| {
+            Ok(RuntimeGenerationRecord {
+                generation_id: row.get(0)?,
+                runtime_path: row.get(1)?,
+                sha256: row.get(2)?,
+                source: row.get(3)?,
+                state: row.get(4)?,
+                installed_at: row.get(5)?,
+                activated_at: row.get(6)?,
+                deactivated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| format!("cannot read runtime generation {generation_id}: {error}"))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn read_runtime_generation_readonly(
+    config_dir: &Path,
+    generation_id: &str,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    let Some(conn) = open_state_db_readonly(config_dir)? else {
+        return Ok(None);
+    };
+    read_runtime_generation_in(&conn, generation_id)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn read_active_runtime_generation_readonly(
+    config_dir: &Path,
+) -> Result<Option<RuntimeGenerationRecord>, String> {
+    let Some(conn) = open_state_db_readonly(config_dir)? else {
+        return Ok(None);
+    };
+    read_active_runtime_generation_in(&conn)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn read_latest_ready_service_rollback_readonly(
+    config_dir: &Path,
+) -> Result<Option<ServiceRollbackRecord>, String> {
+    let Some(conn) = open_state_db_readonly(config_dir)? else {
+        return Ok(None);
+    };
+    read_latest_ready_service_rollback_in(&conn)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn read_incomplete_windows_service_rollback_readonly(
+    config_dir: &Path,
+) -> Result<Option<ServiceRollbackRecord>, String> {
+    let Some(conn) = open_state_db_readonly(config_dir)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT rollback_id, source_kind, activated_generation_id,
+                server_plist_backup, watchdog_plist_backup,
+                previous_current_target, server_was_loaded,
+                watchdog_was_loaded, created_at, state
+         FROM service_rollbacks
+         WHERE source_kind = 'windows-single-host'
+           AND state IN ('consuming', 'rollback_failed')
+         ORDER BY created_at DESC LIMIT 1",
+        [],
+        decode_service_rollback,
+    )
+    .optional()
+    .map_err(|error| format!("cannot read incomplete Windows service rollback: {error}"))
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn read_latest_ready_service_rollback_in(
     conn: &Connection,
 ) -> Result<Option<ServiceRollbackRecord>, String> {
@@ -12031,9 +12152,20 @@ impl StateStore {
         Ok(Some(transition))
     }
 
-    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub fn active_runtime_generation(&self) -> Result<Option<RuntimeGenerationRecord>, String> {
         read_active_runtime_generation_in(&self.conn)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn runtime_generation(
+        &self,
+        generation_id: &str,
+    ) -> Result<Option<RuntimeGenerationRecord>, String> {
+        read_runtime_generation_in(&self.conn, generation_id)
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -12427,7 +12559,10 @@ impl StateStore {
         self.claim_service_rollback(&record.rollback_id).map(Some)
     }
 
-    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub fn latest_ready_service_rollback(&self) -> Result<Option<ServiceRollbackRecord>, String> {
         read_latest_ready_service_rollback_in(&self.conn)
     }
@@ -12453,7 +12588,10 @@ impl StateStore {
             .map_err(|error| format!("cannot decode protected service rollback: {error}"))
     }
 
-    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub fn claim_service_rollback(
         &mut self,
         rollback_id: &str,
@@ -12497,7 +12635,10 @@ impl StateStore {
         })
     }
 
-    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub fn service_rollback_by_id(
         &self,
         rollback_id: &str,
@@ -12561,7 +12702,10 @@ impl StateStore {
         }
     }
 
-    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub fn finish_service_rollback(
         &self,
         rollback_id: &str,
@@ -12585,7 +12729,10 @@ impl StateStore {
         }
     }
 
-    #[cfg_attr(not(all(target_os = "macos", test)), allow(dead_code))] // macOS-only runtime-generation / service-rollback path
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
     pub fn complete_service_rollback(
         &mut self,
         rollback_id: &str,
@@ -13154,6 +13301,479 @@ pub(crate) mod test_hooks {
     pub(crate) fn ledger_batch_failure_after() -> Option<usize> {
         LEDGER_BATCH_FAIL_AFTER.with(Cell::get)
     }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsPreviousGenerationAdopt {
+    pub(crate) generation_id: String,
+    pub(crate) runtime_path: String,
+    pub(crate) sha256: String,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsLedgerGenerationSnapshot {
+    pub(crate) generation_id: String,
+    pub(crate) prior: Option<RuntimeGenerationRecord>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsLedgerRollbackSnapshot {
+    pub(crate) rollback_id: String,
+    pub(crate) state: String,
+    pub(crate) consumed_at: Option<i64>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WindowsLedgerRevertSnapshot {
+    pub(crate) generations: Vec<WindowsLedgerGenerationSnapshot>,
+    pub(crate) rollbacks: Vec<WindowsLedgerRollbackSnapshot>,
+}
+
+impl StateStore {
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn commit_windows_single_host_install(
+        &mut self,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+        adopt_previous: Option<&WindowsPreviousGenerationAdopt>,
+        new_rollback: Option<&ServiceRollbackRecord>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        if let Some(record) = new_rollback {
+            if record.source_kind != "windows-single-host" {
+                return Err(format!(
+                    "Windows install rollback record has unexpected source_kind '{}'",
+                    record.source_kind
+                ));
+            }
+            if record.activated_generation_id != generation_id {
+                return Err(format!(
+                    "Windows install rollback record targets {}, expected {generation_id}",
+                    record.activated_generation_id
+                ));
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin Windows single-host install commit: {error}"))?;
+        if let Some(existing) = read_runtime_generation_in(&tx, generation_id)?
+            && existing.sha256 != sha256
+        {
+            return Err(format!(
+                "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
+            ));
+        }
+        if let Some(prev) = adopt_previous {
+            if prev.generation_id == generation_id {
+                return Err("cannot adopt the newly installed generation as previous".to_owned());
+            }
+            if read_active_runtime_generation_in(&tx)?.is_some() {
+                return Err(format!(
+                    "cannot adopt pre-ledger generation {} while ledger already has an active generation",
+                    prev.generation_id
+                ));
+            }
+            if read_runtime_generation_in(&tx, &prev.generation_id)?.is_some() {
+                return Err(format!(
+                    "cannot adopt pre-ledger generation {} because it already exists in ledger",
+                    prev.generation_id
+                ));
+            }
+            tx.execute(
+                "INSERT INTO runtime_generations (
+                    generation_id, runtime_path, sha256, source, state,
+                    installed_at, activated_at, deactivated_at
+                 ) VALUES (?1, ?2, ?3, 'windows-adopt', 'previous', ?4, ?4, ?4)",
+                params![prev.generation_id, prev.runtime_path, prev.sha256, now_ms],
+            )
+            .map_err(|error| format!("cannot adopt previous Windows generation: {error}"))?;
+        }
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, generation_id],
+        )
+        .map_err(|error| format!("cannot demote active Windows generation: {error}"))?;
+        let changed = tx
+            .execute(
+                "INSERT INTO runtime_generations (
+                    generation_id, runtime_path, sha256, source, state,
+                    installed_at, activated_at, deactivated_at
+                 ) VALUES (?1, ?2, ?3, 'service-install', 'active', ?4, ?4, NULL)
+                 ON CONFLICT(generation_id) DO UPDATE SET
+                    runtime_path = excluded.runtime_path,
+                    sha256 = excluded.sha256,
+                    source = excluded.source,
+                    state = 'active',
+                    installed_at = MIN(runtime_generations.installed_at, excluded.installed_at),
+                    activated_at = COALESCE(runtime_generations.activated_at, excluded.activated_at),
+                    deactivated_at = NULL",
+                params![generation_id, runtime_path, sha256, now_ms],
+            )
+            .map_err(|error| format!("cannot activate Windows generation: {error}"))?;
+        if changed != 1 {
+            return Err(format!(
+                "Windows generation activation updated {changed} rows"
+            ));
+        }
+        tx.execute(
+            "UPDATE service_rollbacks
+             SET state = 'abandoned',
+                 consumed_at = COALESCE(consumed_at, ?1)
+             WHERE source_kind = 'windows-single-host'
+               AND state IN ('prepared', 'consuming', 'rollback_failed')",
+            [now_ms],
+        )
+        .map_err(|error| format!("cannot retire incomplete Windows rollbacks: {error}"))?;
+        if let Some(record) = new_rollback {
+            tx.execute(
+                "UPDATE service_rollbacks SET state = 'superseded'
+                 WHERE state = 'ready' AND rollback_id <> ?1",
+                [record.rollback_id.as_str()],
+            )
+            .map_err(|error| format!("cannot supersede prior Windows rollback: {error}"))?;
+            tx.execute(
+                "INSERT INTO service_rollbacks (
+                    rollback_id, source_kind, activated_generation_id,
+                    server_plist_backup, watchdog_plist_backup,
+                    previous_current_target, server_was_loaded,
+                    watchdog_was_loaded, created_at, state, consumed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ready', NULL)",
+                params![
+                    record.rollback_id,
+                    record.source_kind,
+                    record.activated_generation_id,
+                    record.server_plist_backup,
+                    record.watchdog_plist_backup,
+                    record.previous_current_target,
+                    i64::from(record.server_was_loaded),
+                    i64::from(record.watchdog_was_loaded),
+                    record.created_at,
+                ],
+            )
+            .map_err(|error| format!("cannot record ready Windows rollback: {error}"))?;
+        }
+        tx.commit()
+            .map_err(|error| format!("cannot commit Windows single-host install: {error}"))
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn commit_windows_split_cutover(
+        &mut self,
+        generation_id: &str,
+        runtime_path: &str,
+        sha256: &str,
+        adopt_previous: Option<&WindowsPreviousGenerationAdopt>,
+        now_ms: i64,
+    ) -> Result<WindowsLedgerRevertSnapshot, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin Windows split cutover commit: {error}"))?;
+        if let Some(existing) = read_runtime_generation_in(&tx, generation_id)?
+            && existing.sha256 != sha256
+        {
+            return Err(format!(
+                "immutable Windows generation {generation_id} ledger SHA-256 mismatch"
+            ));
+        }
+        let mut tracked_ids = Vec::new();
+        if let Some(active) = read_active_runtime_generation_in(&tx)? {
+            tracked_ids.push(active.generation_id);
+        }
+        if let Some(prev) = adopt_previous
+            && !tracked_ids.iter().any(|id| id == &prev.generation_id)
+        {
+            tracked_ids.push(prev.generation_id.clone());
+        }
+        if !tracked_ids.iter().any(|id| id == generation_id) {
+            tracked_ids.push(generation_id.to_owned());
+        }
+        let mut generations = Vec::with_capacity(tracked_ids.len());
+        for id in tracked_ids {
+            let prior = read_runtime_generation_in(&tx, &id)?;
+            generations.push(WindowsLedgerGenerationSnapshot {
+                generation_id: id,
+                prior,
+            });
+        }
+        let rollbacks = capture_windows_rollback_snapshots(&tx)?;
+
+        if let Some(prev) = adopt_previous {
+            if let Some(existing_prev) = read_runtime_generation_in(&tx, &prev.generation_id)? {
+                if existing_prev.sha256 != prev.sha256 {
+                    return Err(format!(
+                        "Windows previous generation {} ledger SHA-256 mismatch",
+                        prev.generation_id
+                    ));
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO runtime_generations (
+                        generation_id, runtime_path, sha256, source, state,
+                        installed_at, activated_at, deactivated_at
+                     ) VALUES (?1, ?2, ?3, 'windows-adopt', 'previous', ?4, ?4, ?4)",
+                    params![prev.generation_id, prev.runtime_path, prev.sha256, now_ms],
+                )
+                .map_err(|error| format!("cannot adopt previous Windows generation: {error}"))?;
+            }
+        }
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, generation_id],
+        )
+        .map_err(|error| format!("cannot demote active Windows generation: {error}"))?;
+        tx.execute(
+            "INSERT INTO runtime_generations (
+                generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+             ) VALUES (?1, ?2, ?3, 'service-install', 'active', ?4, ?4, NULL)
+             ON CONFLICT(generation_id) DO UPDATE SET
+                runtime_path = excluded.runtime_path,
+                sha256 = excluded.sha256,
+                source = excluded.source,
+                state = 'active',
+                installed_at = MIN(runtime_generations.installed_at, excluded.installed_at),
+                activated_at = COALESCE(runtime_generations.activated_at, excluded.activated_at),
+                deactivated_at = NULL",
+            params![generation_id, runtime_path, sha256, now_ms],
+        )
+        .map_err(|error| format!("cannot activate Windows split-cutover generation: {error}"))?;
+        retire_windows_rollbacks_across_split(&tx, now_ms)?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit Windows split cutover: {error}"))?;
+        Ok(WindowsLedgerRevertSnapshot {
+            generations,
+            rollbacks,
+        })
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn commit_windows_restore_split(
+        &mut self,
+        target_generation: &str,
+        target_path: &str,
+        target_sha256: &str,
+        now_ms: i64,
+    ) -> Result<WindowsLedgerRevertSnapshot, String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin Windows restore-split commit: {error}"))?;
+        if let Some(existing) = read_runtime_generation_in(&tx, target_generation)?
+            && existing.sha256 != target_sha256
+        {
+            return Err(format!(
+                "Windows split restore target {target_generation} failed SHA-256 verification against generation ledger"
+            ));
+        }
+        let mut tracked_ids = Vec::new();
+        if let Some(active) = read_active_runtime_generation_in(&tx)? {
+            tracked_ids.push(active.generation_id);
+        }
+        if !tracked_ids.iter().any(|id| id == target_generation) {
+            tracked_ids.push(target_generation.to_owned());
+        }
+        let mut generations = Vec::with_capacity(tracked_ids.len());
+        for id in tracked_ids {
+            let prior = read_runtime_generation_in(&tx, &id)?;
+            generations.push(WindowsLedgerGenerationSnapshot {
+                generation_id: id,
+                prior,
+            });
+        }
+        let rollbacks = capture_windows_rollback_snapshots(&tx)?;
+
+        tx.execute(
+            "UPDATE runtime_generations
+             SET state = 'previous', deactivated_at = ?1
+             WHERE state = 'active' AND generation_id <> ?2",
+            params![now_ms, target_generation],
+        )
+        .map_err(|error| format!("cannot demote active Windows generation: {error}"))?;
+        tx.execute(
+            "INSERT INTO runtime_generations (
+                generation_id, runtime_path, sha256, source, state,
+                installed_at, activated_at, deactivated_at
+             ) VALUES (?1, ?2, ?3, 'windows-restore-split', 'active', ?4, ?4, NULL)
+             ON CONFLICT(generation_id) DO UPDATE SET
+                runtime_path = excluded.runtime_path,
+                sha256 = excluded.sha256,
+                source = excluded.source,
+                state = 'active',
+                installed_at = MIN(runtime_generations.installed_at, excluded.installed_at),
+                activated_at = COALESCE(runtime_generations.activated_at, excluded.activated_at),
+                deactivated_at = NULL",
+            params![target_generation, target_path, target_sha256, now_ms],
+        )
+        .map_err(|error| format!("cannot activate Windows restore-split generation: {error}"))?;
+        retire_windows_rollbacks_across_split(&tx, now_ms)?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit Windows restore-split: {error}"))?;
+        Ok(WindowsLedgerRevertSnapshot {
+            generations,
+            rollbacks,
+        })
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn revert_windows_ledger(
+        &mut self,
+        snapshot: &WindowsLedgerRevertSnapshot,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot begin Windows ledger revert: {error}"))?;
+        for entry in &snapshot.generations {
+            if entry.prior.is_none() {
+                tx.execute(
+                    "DELETE FROM runtime_generations WHERE generation_id = ?1",
+                    [entry.generation_id.as_str()],
+                )
+                .map_err(|error| {
+                    format!(
+                        "cannot delete reverted Windows generation {}: {error}",
+                        entry.generation_id
+                    )
+                })?;
+            } else {
+                tx.execute(
+                    "UPDATE runtime_generations SET state = 'previous'
+                     WHERE generation_id = ?1 AND state = 'active'",
+                    [entry.generation_id.as_str()],
+                )
+                .map_err(|error| {
+                    format!(
+                        "cannot clear active state before reverting {}: {error}",
+                        entry.generation_id
+                    )
+                })?;
+            }
+        }
+        for entry in &snapshot.generations {
+            if let Some(prior) = &entry.prior {
+                tx.execute(
+                    "INSERT INTO runtime_generations (
+                        generation_id, runtime_path, sha256, source, state,
+                        installed_at, activated_at, deactivated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(generation_id) DO UPDATE SET
+                        runtime_path = excluded.runtime_path,
+                        sha256 = excluded.sha256,
+                        source = excluded.source,
+                        state = excluded.state,
+                        installed_at = excluded.installed_at,
+                        activated_at = excluded.activated_at,
+                        deactivated_at = excluded.deactivated_at",
+                    params![
+                        prior.generation_id,
+                        prior.runtime_path,
+                        prior.sha256,
+                        prior.source,
+                        prior.state,
+                        prior.installed_at,
+                        prior.activated_at,
+                        prior.deactivated_at,
+                    ],
+                )
+                .map_err(|error| {
+                    format!(
+                        "cannot restore Windows generation {}: {error}",
+                        prior.generation_id
+                    )
+                })?;
+            }
+        }
+        for rb in &snapshot.rollbacks {
+            tx.execute(
+                "UPDATE service_rollbacks SET state = 'abandoned'
+                 WHERE rollback_id = ?1 AND state = 'ready'",
+                [rb.rollback_id.as_str()],
+            )
+            .map_err(|error| {
+                format!(
+                    "cannot clear ready state before reverting rollback {}: {error}",
+                    rb.rollback_id
+                )
+            })?;
+        }
+        for rb in &snapshot.rollbacks {
+            tx.execute(
+                "UPDATE service_rollbacks SET state = ?2, consumed_at = ?3
+                 WHERE rollback_id = ?1",
+                params![rb.rollback_id, rb.state, rb.consumed_at],
+            )
+            .map_err(|error| {
+                format!(
+                    "cannot restore Windows rollback {}: {error}",
+                    rb.rollback_id
+                )
+            })?;
+        }
+        tx.commit()
+            .map_err(|error| format!("cannot commit Windows ledger revert: {error}"))
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn capture_windows_rollback_snapshots(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<Vec<WindowsLedgerRollbackSnapshot>, String> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT rollback_id, state, consumed_at
+             FROM service_rollbacks
+             WHERE source_kind = 'windows-single-host'
+               AND state IN ('prepared', 'consuming', 'rollback_failed', 'ready', 'superseded')",
+        )
+        .map_err(|error| format!("cannot prepare Windows rollback snapshot query: {error}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WindowsLedgerRollbackSnapshot {
+                rollback_id: row.get(0)?,
+                state: row.get(1)?,
+                consumed_at: row.get(2)?,
+            })
+        })
+        .map_err(|error| format!("cannot query Windows rollback snapshots: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot decode Windows rollback snapshot: {error}"))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn retire_windows_rollbacks_across_split(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE service_rollbacks
+         SET state = 'abandoned',
+             consumed_at = COALESCE(consumed_at, ?1)
+         WHERE source_kind = 'windows-single-host'
+           AND state IN ('prepared', 'consuming', 'rollback_failed')",
+        [now_ms],
+    )
+    .map_err(|error| format!("cannot retire incomplete Windows rollbacks across split: {error}"))?;
+    tx.execute(
+        "UPDATE service_rollbacks
+         SET state = 'invalidated_by_split',
+             consumed_at = COALESCE(consumed_at, ?1)
+         WHERE source_kind = 'windows-single-host'
+           AND state IN ('ready', 'superseded')",
+        [now_ms],
+    )
+    .map_err(|error| format!("cannot invalidate Windows rollbacks across split: {error}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -14339,6 +14959,337 @@ mod tests {
         assert_eq!(store.busy_timeout().unwrap(), BUSY_TIMEOUT_MS);
         assert_eq!(store.foreign_keys().unwrap(), 1);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn read_runtime_generation_and_ready_rollback_readonly_do_not_create_missing_db_and_reject_symlinks()
+     {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            read_runtime_generation_readonly(&dir, "rust-a")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_active_runtime_generation_readonly(&dir)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_latest_ready_service_rollback_readonly(&dir)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_incomplete_windows_service_rollback_readonly(&dir)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !dir.join("state.db").exists(),
+            "read-only query must not create missing state.db"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = temp_dir();
+            std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+            assert!(read_runtime_generation_readonly(&link_dir, "rust-a").is_err());
+            let _ = std::fs::remove_file(&link_dir);
+        }
+
+        let mut store = StateStore::open_in_dir(&dir, "state").unwrap();
+        store
+            .stage_runtime_generation("rust-a", "/runtime/a", "sha-a", "install", 10)
+            .unwrap();
+        store.activate_runtime_generation("rust-a", 15).unwrap();
+        store
+            .prepare_service_rollback(&ServiceRollbackRecord {
+                rollback_id: "rb-win-1".to_owned(),
+                source_kind: "windows-single-host".to_owned(),
+                activated_generation_id: "rust-a".to_owned(),
+                server_plist_backup: Some("{}".to_owned()),
+                watchdog_plist_backup: None,
+                previous_current_target: Some("generations/rust-prev".to_owned()),
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: 16,
+                state: "ready".to_owned(),
+            })
+            .unwrap();
+        store.mark_service_rollback_ready("rb-win-1").unwrap();
+        drop(store);
+
+        let active = read_active_runtime_generation_readonly(&dir)
+            .unwrap()
+            .expect("active generation should be readable");
+        assert_eq!(active.generation_id, "rust-a");
+        let gen_a = read_runtime_generation_readonly(&dir, "rust-a")
+            .unwrap()
+            .expect("generation a should be readable");
+        assert_eq!(gen_a.activated_at, Some(15));
+        let ready = read_latest_ready_service_rollback_readonly(&dir)
+            .unwrap()
+            .expect("ready rollback should be readable");
+        assert_eq!(ready.rollback_id, "rb-win-1");
+        assert!(
+            read_incomplete_windows_service_rollback_readonly(&dir)
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_windows_single_host_install_is_atomic_abandons_stale_incomplete_rows_and_never_leaves_staged()
+     {
+        let mut store = StateStore::open(":memory:").unwrap();
+        store
+            .prepare_service_rollback(&ServiceRollbackRecord {
+                rollback_id: "rb-win-stale".to_owned(),
+                source_kind: "windows-single-host".to_owned(),
+                activated_generation_id: "rust-old".to_owned(),
+                server_plist_backup: Some("{}".to_owned()),
+                watchdog_plist_backup: None,
+                previous_current_target: Some("generations/rust-older".to_owned()),
+                server_was_loaded: true,
+                watchdog_was_loaded: false,
+                created_at: 5,
+                state: "ready".to_owned(),
+            })
+            .unwrap();
+        store.mark_service_rollback_ready("rb-win-stale").unwrap();
+        store.claim_service_rollback("rb-win-stale").unwrap();
+        store
+            .finish_service_rollback("rb-win-stale", "rollback_failed", 6)
+            .unwrap();
+
+        let adopt = WindowsPreviousGenerationAdopt {
+            generation_id: "rust-1111111111111111".to_owned(),
+            runtime_path: "/generations/rust-1111111111111111/herdr-mcp.exe".to_owned(),
+            sha256: "a".repeat(64),
+        };
+        let new_rb = ServiceRollbackRecord {
+            rollback_id: "rb-win-2".to_owned(),
+            source_kind: "windows-single-host".to_owned(),
+            activated_generation_id: "rust-2222222222222222".to_owned(),
+            server_plist_backup: Some("{\"schema_version\":1}".to_owned()),
+            watchdog_plist_backup: None,
+            previous_current_target: Some("generations/rust-1111111111111111".to_owned()),
+            server_was_loaded: true,
+            watchdog_was_loaded: false,
+            created_at: 20,
+            state: "ready".to_owned(),
+        };
+        store
+            .commit_windows_single_host_install(
+                "rust-2222222222222222",
+                "/generations/rust-2222222222222222/herdr-mcp.exe",
+                &"b".repeat(64),
+                Some(&adopt),
+                Some(&new_rb),
+                20,
+            )
+            .unwrap();
+
+        let stale = store
+            .service_rollback_by_id("rb-win-stale")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.state, "abandoned");
+        let adopted = store
+            .runtime_generation("rust-1111111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.state, "previous");
+        assert!(adopted.activated_at.is_some());
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "rust-2222222222222222"
+        );
+        assert_eq!(
+            store
+                .latest_ready_service_rollback()
+                .unwrap()
+                .unwrap()
+                .rollback_id,
+            "rb-win-2"
+        );
+
+        // Conflicting SHA on existing generation must roll back the entire transaction.
+        let err = store
+            .commit_windows_single_host_install(
+                "rust-2222222222222222",
+                "/generations/rust-2222222222222222/herdr-mcp.exe",
+                &"c".repeat(64),
+                None,
+                None,
+                30,
+            )
+            .unwrap_err();
+        assert!(err.contains("mismatch"));
+    }
+
+    #[test]
+    fn split_cutover_and_restore_split_retire_rollbacks_as_invalidated_by_split_and_revert_symmetrically()
+     {
+        let mut store = StateStore::open(":memory:").unwrap();
+        // Pre-ledger split cutover followed by revert must leave zero generations.
+        let adopt = WindowsPreviousGenerationAdopt {
+            generation_id: "rust-1111111111111111".to_owned(),
+            runtime_path: "/generations/rust-1111111111111111/herdr-mcp.exe".to_owned(),
+            sha256: "1".repeat(64),
+        };
+        let revert_pre = store
+            .commit_windows_split_cutover(
+                "rust-2222222222222222",
+                "/generations/rust-2222222222222222/herdr-mcp.exe",
+                &"2".repeat(64),
+                Some(&adopt),
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "rust-2222222222222222"
+        );
+        store.revert_windows_ledger(&revert_pre).unwrap();
+        assert!(store.active_runtime_generation().unwrap().is_none());
+        assert!(
+            store
+                .runtime_generation("rust-1111111111111111")
+                .unwrap()
+                .is_none()
+        );
+
+        // Seed G1 -> G2 single-host upgrade (creates ready rollback rb-12), then split cutover.
+        store
+            .commit_windows_single_host_install(
+                "rust-2222222222222222",
+                "/generations/rust-2222222222222222/herdr-mcp.exe",
+                &"2".repeat(64),
+                Some(&adopt),
+                Some(&ServiceRollbackRecord {
+                    rollback_id: "rb-12".to_owned(),
+                    source_kind: "windows-single-host".to_owned(),
+                    activated_generation_id: "rust-2222222222222222".to_owned(),
+                    server_plist_backup: Some("{}".to_owned()),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some("generations/rust-1111111111111111".to_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 20,
+                    state: "ready".to_owned(),
+                }),
+                20,
+            )
+            .unwrap();
+        let revert_restore = store
+            .commit_windows_restore_split(
+                "rust-1111111111111111",
+                "/generations/rust-1111111111111111/herdr-mcp.exe",
+                &"1".repeat(64),
+                30,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .service_rollback_by_id("rb-12")
+                .unwrap()
+                .unwrap()
+                .state,
+            "invalidated_by_split"
+        );
+        assert!(store.latest_ready_service_rollback().unwrap().is_none());
+
+        // Reverting restore-split must restore active G2 and ready rb-12.
+        store.revert_windows_ledger(&revert_restore).unwrap();
+        assert_eq!(
+            store
+                .active_runtime_generation()
+                .unwrap()
+                .unwrap()
+                .generation_id,
+            "rust-2222222222222222"
+        );
+        assert_eq!(
+            store
+                .service_rollback_by_id("rb-12")
+                .unwrap()
+                .unwrap()
+                .state,
+            "ready"
+        );
+
+        // Re-commit restore-split, then re-install G2 and G3 and roll back G3 -> G2:
+        // rb-12 (invalidated_by_split) must NEVER be resurrected across split boundary.
+        store
+            .commit_windows_restore_split(
+                "rust-1111111111111111",
+                "/generations/rust-1111111111111111/herdr-mcp.exe",
+                &"1".repeat(64),
+                40,
+            )
+            .unwrap();
+        store
+            .commit_windows_single_host_install(
+                "rust-2222222222222222",
+                "/generations/rust-2222222222222222/herdr-mcp.exe",
+                &"2".repeat(64),
+                None,
+                None,
+                50,
+            )
+            .unwrap();
+        store
+            .commit_windows_single_host_install(
+                "rust-3333333333333333",
+                "/generations/rust-3333333333333333/herdr-mcp.exe",
+                &"3".repeat(64),
+                None,
+                Some(&ServiceRollbackRecord {
+                    rollback_id: "rb-23".to_owned(),
+                    source_kind: "windows-single-host".to_owned(),
+                    activated_generation_id: "rust-3333333333333333".to_owned(),
+                    server_plist_backup: Some("{}".to_owned()),
+                    watchdog_plist_backup: None,
+                    previous_current_target: Some("generations/rust-2222222222222222".to_owned()),
+                    server_was_loaded: true,
+                    watchdog_was_loaded: false,
+                    created_at: 60,
+                    state: "ready".to_owned(),
+                }),
+                60,
+            )
+            .unwrap();
+        store.claim_service_rollback("rb-23").unwrap();
+        store
+            .complete_service_rollback(
+                "rb-23",
+                "rust-3333333333333333",
+                Some("rust-2222222222222222"),
+                70,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .service_rollback_by_id("rb-12")
+                .unwrap()
+                .unwrap()
+                .state,
+            "invalidated_by_split"
+        );
+        assert!(store.latest_ready_service_rollback().unwrap().is_none());
     }
 
     #[test]
