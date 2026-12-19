@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.6.0 — 2026-12-19
+
+> 完整升级指引、变更列表与已知问题见 [docs/releases/v1.6.0.md](docs/releases/v1.6.0.md)。本版本基于 `main`（`6cbcb4db`），在 `v1.5.4` 与 `v1.6.0-rc.1`–`rc.3` 基础上合入受管 OAuth 2.0 客户端生命周期、S1–S6b 统一终端/机器路由、macOS `single_host_app_v1` 符号链接修复及 Gemini 扩展隔离修复。
+
+- **受管 OAuth 2.0 客户端生命周期与第三方 MCP 兼容（#1330 / #1332）：** 新增 `herdr-mcp connector client <create|list|inspect|rotate|revoke>` 与脱敏阶段诊断 `herdr-mcp connector inspect`，Cloudflare Edge 支持标准 `client_secret_post` / `client_secret_basic` 与 `S256` 授权码换取，兼容 Gemini Enterprise / Vertex AI Search 接入。
+- **能力四态、`terminal.run` 选路、Core 原生观测与 `hm`/Tailnet 收口（#1330 / #1339 / #1340 / #1343 / #1344 / #1346 / #1345）：** 完成 S1 能力四态与 `probe_reason`、S2 声明式 `terminal.run` 选路与 `none` 准入、S3 `machine_router` 本机路由与分区 `machine.list`、S4 Core Unix Socket `hc_machine` 远端机适配、S5 Rex 只读视图平面 `terminal.view.{format,blob_read}`、S6a Core 原生 `terminal.wait`/`events.subscribe`/`terminal.put` 零 RPC 预检与防伪造 `completed` 门禁，以及 S6b `hm` / Tailnet HTTP / `progressive_skills` schemas 对齐与只读白名单补齐。
+- **单宿主 `Herdr MCP.app` 修复、Skill 合并与扩展隔离（#1331 / #1333–#1338 / #1341 / #1342）：** 兼容 `single_host_app_v1` 相对符号链接代次校验、合并旧 `herdr` Skill 至 `herdr-mcp`（新增纯文本 CLI 发送、新工作区信任与默认可见窗格规则）、扩展切为右侧悬停小浮窗并阻止 Gemini 未水合错误页在切号窗口内误登记无效会话（扩展 `0.1.269`）。
+
 ## v1.6.0-rc.1 — 2026-12-17 (Release Candidate)
 
 > 完整升级指引与已知问题见 [docs/releases/v1.6.0-rc.1.md](docs/releases/v1.6.0-rc.1.md)。本预发布候选基于 `main` 并回合 `v1.5.4` 单宿主审批预检修复，供真机升级与 Gemini Enterprise OAuth 联调验收。
