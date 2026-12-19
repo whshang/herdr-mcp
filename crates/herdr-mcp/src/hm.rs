@@ -6806,7 +6806,7 @@ fn resolve_exec_workspace(
     }
 
     if let Some(cwd) = cwd_filter {
-        let topology = projects::derive_routing(snapshot);
+        let topology = projects::derive_routing_cached(snapshot);
         let cwd_canonical = std::fs::canonicalize(Path::new(cwd)).ok();
         let matching: Vec<String> = workspace_ids
             .iter()

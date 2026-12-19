@@ -392,7 +392,7 @@ fn candidate_within_root(candidate: &Path, root: &Path) -> CandidateWithinRoot {
 }
 
 fn resolve_scope(arguments: &Value, snapshot: &Value) -> Option<WorkScope> {
-    let topology = projects::derive_routing(snapshot);
+    let topology = projects::derive_routing_cached(snapshot);
     let mut candidates = BTreeSet::new();
     collect_path_candidates(arguments, &mut candidates);
 

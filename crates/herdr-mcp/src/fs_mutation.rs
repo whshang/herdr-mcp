@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::fs;
 
 pub fn edit(snapshot: &Value, args: &Value) -> Value {
-    let topology = projects::derive_routing(snapshot);
+    let topology = projects::derive_routing_cached(snapshot);
     edit_with_topology(snapshot, &topology, args)
 }
 
@@ -119,7 +119,7 @@ pub fn edit_with_topology(
 }
 
 pub fn write(snapshot: &Value, args: &Value) -> Value {
-    let topology = projects::derive_routing(snapshot);
+    let topology = projects::derive_routing_cached(snapshot);
     write_with_topology(snapshot, &topology, args)
 }
 
@@ -167,7 +167,7 @@ pub(crate) fn write_bytes(
     confirm_dirty: bool,
     confirm_busy: bool,
 ) -> Value {
-    let topology = projects::derive_routing(snapshot);
+    let topology = projects::derive_routing_cached(snapshot);
     write_bytes_with_topology(
         snapshot,
         &topology,

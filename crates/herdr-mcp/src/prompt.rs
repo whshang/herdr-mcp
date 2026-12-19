@@ -12378,7 +12378,7 @@ fn pane_worktree_from_snapshot(
             .map(str::to_owned)
     });
     from_metadata.or_else(|| {
-        crate::projects::derive_routing(snapshot)
+        crate::projects::derive_routing_cached(snapshot)
             .projects
             .values()
             .filter(|project| project.managed && project.pane_ids.iter().any(|p| p == pane_id))
