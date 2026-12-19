@@ -330,7 +330,14 @@ pub(crate) fn herdr_host_can_wrap(config_dir: &Path, herdr_binary: &Path) -> boo
 }
 
 fn broker_candidate_path() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("HERDR_MCP_TCC_BROKER_CANDIDATE") {
+    #[cfg(test)]
+    let candidate_override = crate::test_env::lock_is_owned_by_current_test()
+        .then(|| std::env::var_os("HERDR_MCP_TCC_BROKER_CANDIDATE"))
+        .flatten();
+    #[cfg(not(test))]
+    let candidate_override = std::env::var_os("HERDR_MCP_TCC_BROKER_CANDIDATE");
+
+    if let Some(path) = candidate_override {
         let path = PathBuf::from(path);
         if !path.is_file() {
             return Err(format!(
@@ -3128,14 +3135,40 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
+        static NEXT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "herdr-tcc-broker-test-{}-{}",
-            name,
-            std::process::id()
+            "herdr-tcc-broker-test-{name}-{}-{seq}",
+            std::process::id(),
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    struct BrokerCandidateEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl BrokerCandidateEnvGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("HERDR_MCP_TCC_BROKER_CANDIDATE");
+            unsafe {
+                std::env::set_var("HERDR_MCP_TCC_BROKER_CANDIDATE", path);
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for BrokerCandidateEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER_CANDIDATE", value),
+                    None => std::env::remove_var("HERDR_MCP_TCC_BROKER_CANDIDATE"),
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3401,6 +3434,30 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_non_locking_install_ignores_another_tests_broker_candidate_env() {
+        let _guard = crate::test_env::lock();
+        let dir = temp_dir("concurrent-non-locking-install");
+        let config = dir.join("config");
+        let target = broker_path(&config);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"legacy-v1-broker").unwrap();
+
+        let missing_candidate = dir.join("vanished-candidate-from-other-test");
+        let _env_guard = BrokerCandidateEnvGuard::set(&missing_candidate);
+
+        let worker_config = config.clone();
+        let error = std::thread::spawn(move || install(&worker_config, false).unwrap_err())
+            .join()
+            .unwrap();
+        assert!(
+            error.contains("revision 1 is installed"),
+            "unexpected error: {error}"
+        );
+        drop(_env_guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn explicit_reauthorization_migration_preserves_old_broker_until_verify() {
         let _guard = crate::test_env::lock();
         let dir = temp_dir("explicit-reauthorization");
@@ -3410,10 +3467,7 @@ mod tests {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, b"revision-one-broker").unwrap();
         fs::write(&candidate, b"revision-two-broker").unwrap();
-        let previous_candidate = std::env::var_os("HERDR_MCP_TCC_BROKER_CANDIDATE");
-        unsafe {
-            std::env::set_var("HERDR_MCP_TCC_BROKER_CANDIDATE", &candidate);
-        }
+        let _env_guard = BrokerCandidateEnvGuard::set(&candidate);
 
         assert!(migrate_for_explicit_reauthorization(&config).unwrap());
         assert_eq!(fs::read(&target).unwrap(), b"revision-two-broker");
@@ -3430,12 +3484,7 @@ mod tests {
         assert!(!previous_broker_path(&config).exists());
         assert!(!previous_broker_metadata_path(&config).exists());
 
-        unsafe {
-            match previous_candidate {
-                Some(value) => std::env::set_var("HERDR_MCP_TCC_BROKER_CANDIDATE", value),
-                None => std::env::remove_var("HERDR_MCP_TCC_BROKER_CANDIDATE"),
-            }
-        }
+        drop(_env_guard);
         let _ = fs::remove_dir_all(&dir);
     }
 
