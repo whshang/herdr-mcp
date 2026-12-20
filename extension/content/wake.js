@@ -9,7 +9,7 @@
 //   continue/handoff switches; other sites are watched during wake-up.
 // Status feedback uses the toolbar badge rather than an ambiguous in-page dot.
 // Keep this version aligned with H2W_SCRIPT_VERSION in background.js.
-const H2W_CONTENT_VERSION = "0.1.269";
+const H2W_CONTENT_VERSION = "0.1.270";
 
 function normalizeHerdrMentionAlias(value) {
   return String(value ?? "").trim().replace(/^@+/, "").replace(/\s+/g, " ");
@@ -2611,26 +2611,80 @@ function normalizeHerdrMentionAlias(value) {
       || body.includes(`[HERDR_CONTINUITY_REF id=${id} `);
   }
 
-  async function waitForHandoffTarget(transferId, timeoutMs = 25000) {
+  async function waitForHandoffTarget(transferId, timeoutMs = 25000, options = null) {
+    const expectedProjectId = typeof options?.expectedProjectId === "string" && options.expectedProjectId.trim()
+      ? options.expectedProjectId.trim().toLowerCase()
+      : null;
+    const sourceConvKey = typeof options?.sourceConvKey === "string" && options.sourceConvKey.trim()
+      ? options.sourceConvKey.trim()
+      : null;
+    const actuationGuard = options?.actuationGuard || null;
+    const isCurrent = typeof options?.isCurrent === "function" ? options.isCurrent : null;
+    const isConcreteTarget = (convKey) => {
+      if (!convKey) return false;
+      if (sourceConvKey && convKey === sourceConvKey) return false;
+      if (expectedProjectId) {
+        const match = String(convKey).match(/\/g\/(g-p-[0-9a-f]{32})\/c\/[^/]+$/i);
+        return Boolean(match && match[1].toLowerCase() === expectedProjectId);
+      }
+      return true;
+    };
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (!runtimeAlive()) return { ok: false, error: "context-invalidated" };
+      if (isCurrent && !isCurrent()) return { ok: false, error: "experimental-site-disabled" };
       const targetConvKey = ADAPTER.getConversationKey();
       const lastUser = lastMessageByRole("user");
-      if (targetConvKey && hasHandoffTransferMarker(lastUser, transferId)) {
+      if (isConcreteTarget(targetConvKey) && hasHandoffTransferMarker(lastUser, transferId)) {
+        if (actuationGuard && typeof actuationGuard.verify === "function") {
+          const check = await actuationGuard.verify({ allowRouteChange: true });
+          if (!check?.ok) {
+            return {
+              ok: false,
+              attempted: true,
+              uncertain: true,
+              identityInvalidated: true,
+              error: check?.reason || "handoff_account_mismatch",
+            };
+          }
+        }
         return {
           ok: true,
           targetConvKey,
-          targetUrl: location.href,
+          targetUrl: typeof location !== "undefined" ? location.href : null,
           seedConfirmed: true,
         };
       }
       await wait(250);
     }
+    if (!runtimeAlive()) return { ok: false, error: "context-invalidated" };
+    if (isCurrent && !isCurrent()) return { ok: false, error: "experimental-site-disabled" };
+    if (actuationGuard && typeof actuationGuard.verify === "function") {
+      const check = await actuationGuard.verify({ allowRouteChange: true });
+      if (!check?.ok) {
+        return {
+          ok: false,
+          attempted: true,
+          uncertain: true,
+          identityInvalidated: true,
+          error: check?.reason || "handoff_account_mismatch",
+        };
+      }
+    }
+    const finalConvKey = ADAPTER.getConversationKey();
+    const finalUrl = typeof location !== "undefined" ? location.href : null;
+    if (!isConcreteTarget(finalConvKey)) {
+      return {
+        ok: true,
+        targetConvKey: null,
+        targetUrl: finalUrl,
+        seedConfirmed: false,
+      };
+    }
     return {
       ok: true,
-      targetConvKey: ADAPTER.getConversationKey(),
-      targetUrl: location.href,
+      targetConvKey: finalConvKey,
+      targetUrl: finalUrl,
       seedConfirmed: hasHandoffTransferMarker(lastMessageByRole("user"), transferId),
     };
   }
@@ -3784,6 +3838,409 @@ function normalizeHerdrMentionAlias(value) {
     return "browser_dispatch_baseline_unavailable";
   }
 
+  async function readLiveAccountIdentityBounded(timeoutMs = 1500) {
+    const hasIdentity = typeof ADAPTER !== "undefined"
+      && (typeof ADAPTER.getAccountObservation === "function"
+        || typeof ADAPTER.getAccountNativeIdentity === "function");
+    if (!hasIdentity) return { supported: false, nativeIdentity: null, timedOut: false };
+    const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
+    const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
+    let timer = null;
+    let timedOut = false;
+    const readTask = (async () => {
+      if (typeof ADAPTER.getAccountObservation === "function") {
+        const observed = await ADAPTER.getAccountObservation(boundedMs);
+        return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
+          ? observed.nativeIdentity.trim()
+          : null;
+      }
+      const value = await ADAPTER.getAccountNativeIdentity(boundedMs);
+      return typeof value === "string" && value.trim() ? value.trim() : null;
+    })().catch(() => null);
+    try {
+      const nativeIdentity = hasTimers
+        ? await Promise.race([
+            readTask,
+            new Promise((resolve) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                resolve(null);
+              }, boundedMs);
+              timer?.unref?.();
+            }),
+          ])
+        : await readTask;
+      return { supported: true, nativeIdentity, timedOut };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  function verifyHandoffTargetRoute({
+    expectedProjectId = null,
+    expectedProjectHome = false,
+    expectedConvKey = null,
+    sourceConvKey = null,
+    allowRouteChange = false,
+    currentConvKey = null,
+    currentHref = "",
+  } = {}) {
+    const convKey = typeof currentConvKey === "string" && currentConvKey.trim()
+      ? currentConvKey.trim()
+      : null;
+    const href = typeof currentHref === "string" && currentHref.trim()
+      ? currentHref.trim()
+      : "";
+    if (sourceConvKey && convKey && convKey === sourceConvKey) {
+      return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+    }
+    if (expectedConvKey) {
+      if (convKey !== expectedConvKey) {
+        return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+      }
+      return { ok: true };
+    }
+    if (expectedProjectId) {
+      const wantedId = String(expectedProjectId).trim().toLowerCase();
+      let hrefPath = "";
+      if (href) {
+        try {
+          const u = new URL(href);
+          if (u.hostname !== "chatgpt.com" && u.hostname !== "chat.openai.com") {
+            return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+          }
+          hrefPath = u.pathname.replace(/\/+$/, "") || "/";
+        } catch (_) {
+          return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+        }
+      }
+      const keyMatch = convKey
+        ? convKey.match(/^https:\/\/chat(?:gpt\.com|\.openai\.com)\/g\/(g-p-[0-9a-f]{32})(?:\/c\/([^/]+))?$/i)
+        : null;
+      if (!keyMatch || keyMatch[1].toLowerCase() !== wantedId) {
+        return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+      }
+      const hasConvSegmentInKey = Boolean(keyMatch[2]);
+      if (!allowRouteChange && expectedProjectHome) {
+        if (hasConvSegmentInKey) {
+          return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+        }
+        if (hrefPath) {
+          const homeMatch = hrefPath.match(/^\/g\/(g-p-[0-9a-f]{32})(?:-[^/]*)?(?:\/project)?$/i);
+          if (!homeMatch || homeMatch[1].toLowerCase() !== wantedId) {
+            return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+          }
+        }
+      } else if (hrefPath) {
+        const projMatch = hrefPath.match(/^\/g\/(g-p-[0-9a-f]{32})(?:-[^/]*)?(?:\/(?:project|c\/[^/]+))?$/i);
+        if (!projMatch || projMatch[1].toLowerCase() !== wantedId) {
+          return { ok: false, kind: "mismatch", reason: "handoff_route_mismatch" };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  function buildIdentityActuationGuard(config = {}) {
+    const {
+      expectedSessionRef = null,
+      expectedAccountRef = null,
+      expectedGeneration = null,
+      expectedConvKey = null,
+      submitIdentity = null,
+      reasonPrefix = "browser_dispatch",
+      disabledReason = "experimental_site_disabled",
+      allowPostAttemptRouteChange = false,
+      requireAccountIdentity = true,
+      isCurrent = () => true,
+      getBaselineNativeIdentity = () => null,
+      verifyBeforeLive = null,
+      verifyAfterLive = null,
+      verifyRoute = null,
+      onAccountSwitch = null,
+    } = config;
+    const guard = {
+      ...(submitIdentity ? { submitIdentity } : {}),
+      expectedSessionRef,
+      expectedAccountRef,
+      expectedGeneration,
+      expectedConvKey,
+      getExpectedAccountNativeIdentity() {
+        return getBaselineNativeIdentity() || null;
+      },
+      attempted: false,
+      identityInvalidated: false,
+      failureKind: null,
+      failureReason: null,
+      noteAttempted() { this.attempted = true; },
+      noteFailure(check) {
+        this.identityInvalidated = true;
+        this.failureKind = check?.kind || "mismatch";
+        this.failureReason = check?.reason || `${reasonPrefix}_account_mismatch`;
+      },
+      async check(verifyOpts = null) {
+        const effectiveAllowRouteChange = Boolean(verifyOpts?.allowRouteChange)
+          || (allowPostAttemptRouteChange === true && this.attempted === true);
+        if (!isCurrent()) {
+          return { ok: false, kind: "disabled", reason: disabledReason };
+        }
+        if (typeof verifyRoute === "function") {
+          const routeCheck = verifyRoute({
+            allowRouteChange: effectiveAllowRouteChange,
+            attempted: this.attempted,
+          });
+          if (routeCheck && !routeCheck.ok) return routeCheck;
+        }
+        if (typeof verifyBeforeLive === "function") {
+          const preCheck = verifyBeforeLive({
+            allowRouteChange: effectiveAllowRouteChange,
+            attempted: this.attempted,
+          });
+          if (preCheck && !preCheck.ok) return preCheck;
+        }
+        if (!requireAccountIdentity) {
+          return { ok: true, nativeIdentity: null };
+        }
+        const live = await readLiveAccountIdentityBounded(1500);
+        if (!isCurrent()) {
+          return { ok: false, kind: "disabled", reason: disabledReason };
+        }
+        if (typeof verifyRoute === "function") {
+          const postRouteCheck = verifyRoute({
+            allowRouteChange: effectiveAllowRouteChange,
+            attempted: this.attempted,
+          });
+          if (postRouteCheck && !postRouteCheck.ok) return postRouteCheck;
+        }
+        if (!live.nativeIdentity) {
+          if (!effectiveAllowRouteChange && typeof onAccountSwitch === "function") {
+            onAccountSwitch(null);
+          }
+          return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
+        }
+        const baseline = getBaselineNativeIdentity();
+        if (baseline && live.nativeIdentity !== baseline) {
+          if (typeof onAccountSwitch === "function") onAccountSwitch(live.nativeIdentity);
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        }
+        if (typeof verifyAfterLive === "function") {
+          const postCheck = verifyAfterLive({
+            allowRouteChange: effectiveAllowRouteChange,
+            attempted: this.attempted,
+            liveIdentity: live.nativeIdentity,
+            baseline,
+          });
+          if (postCheck && !postCheck.ok) return postCheck;
+        }
+        return { ok: true, nativeIdentity: live.nativeIdentity };
+      },
+      async verify(verifyOpts = null) {
+        if (this.identityInvalidated) {
+          return {
+            ok: false,
+            kind: this.failureKind || "mismatch",
+            reason: this.failureReason || `${reasonPrefix}_account_mismatch`,
+          };
+        }
+        const outcome = await this.check(verifyOpts);
+        if (!outcome.ok) this.noteFailure(outcome);
+        return outcome;
+      },
+    };
+    return guard;
+  }
+
+  async function prepareHandoffActuationGuard({
+    expectedAccountRef = null,
+    expectedProjectId = null,
+    expectedProjectHome = false,
+    expectedConvKey = null,
+    sourceConvKey = null,
+    allowPostAttemptRouteChange = false,
+    isCurrent = () => true,
+  } = {}) {
+    const hasAdapterIdentity = typeof ADAPTER.getAccountObservation === "function"
+      || typeof ADAPTER.getAccountNativeIdentity === "function";
+    const hasRouteConstraints = Boolean(expectedProjectId || expectedConvKey || sourceConvKey);
+    const enforceAccount = Boolean(expectedAccountRef && hasAdapterIdentity);
+    if (!enforceAccount && !hasRouteConstraints) {
+      return { ok: true, guard: null };
+    }
+
+    const currentHref = () => (typeof location !== "undefined" && typeof location.href === "string"
+      ? location.href
+      : "");
+    const routeCheck = ({ allowRouteChange }) => verifyHandoffTargetRoute({
+      expectedProjectId,
+      expectedProjectHome,
+      expectedConvKey,
+      sourceConvKey,
+      allowRouteChange,
+      currentConvKey: ADAPTER.getConversationKey(),
+      currentHref: currentHref(),
+    });
+    const preRoute = routeCheck({ allowRouteChange: false });
+    if (!preRoute.ok) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          attempted: false,
+          identityInvalidated: true,
+          site: ADAPTER.name,
+          error: preRoute.reason || "handoff_route_mismatch",
+        },
+      };
+    }
+
+    let handoffBaselineAccount = null;
+    if (enforceAccount) {
+      const runBoundedHandoffRegister = async (timeoutMs = 4000) => {
+        if (typeof registerCurrentConversation !== "function" || !ADAPTER.getConversationKey()) return null;
+        let timer = null;
+        try {
+          return await Promise.race([
+            registerCurrentConversation("handoff-identity-check", { refreshObservation: true }).catch(() => null),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(null), timeoutMs);
+              timer?.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      };
+
+      if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+        const liveProbe = await readLiveAccountIdentityBounded(1500);
+        if (!isCurrent()) {
+          return { ok: false, response: { ok: false, error: "experimental-site-disabled" } };
+        }
+        if (!liveProbe.nativeIdentity) {
+          if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              attempted: false,
+              identityInvalidated: true,
+              site: ADAPTER.name,
+              error: "handoff_account_unavailable",
+            },
+          };
+        }
+        if (registeredAccountNativeIdentity && liveProbe.nativeIdentity === registeredAccountNativeIdentity) {
+          return {
+            ok: false,
+            response: {
+              ok: false,
+              attempted: false,
+              identityInvalidated: true,
+              site: ADAPTER.name,
+              error: "handoff_account_mismatch",
+            },
+          };
+        }
+        if (typeof resetRegistrationOnAccountSwitch === "function") {
+          resetRegistrationOnAccountSwitch(liveProbe.nativeIdentity);
+        }
+        await runBoundedHandoffRegister();
+      } else {
+        await runBoundedHandoffRegister();
+      }
+      if (!isCurrent()) {
+        return { ok: false, response: { ok: false, error: "experimental-site-disabled" } };
+      }
+      if (!registeredBrowserAccountRef || !registeredAccountNativeIdentity) {
+        return {
+          ok: false,
+          response: {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: "handoff_account_unavailable",
+          },
+        };
+      }
+      if (registeredBrowserAccountRef !== expectedAccountRef) {
+        return {
+          ok: false,
+          response: {
+            ok: false,
+            attempted: false,
+            identityInvalidated: true,
+            site: ADAPTER.name,
+            error: "handoff_account_mismatch",
+          },
+        };
+      }
+      handoffBaselineAccount = registeredAccountNativeIdentity;
+    }
+
+    const guard = buildIdentityActuationGuard({
+      expectedAccountRef,
+      expectedConvKey,
+      reasonPrefix: "handoff",
+      disabledReason: "experimental-site-disabled",
+      allowPostAttemptRouteChange,
+      requireAccountIdentity: enforceAccount,
+      isCurrent,
+      getBaselineNativeIdentity: () => handoffBaselineAccount || registeredAccountNativeIdentity || null,
+      verifyRoute: routeCheck,
+      verifyBeforeLive: enforceAccount
+        ? () => {
+            if (!handoffBaselineAccount) {
+              return { ok: false, kind: "unavailable", reason: "handoff_account_unavailable" };
+            }
+            if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+              return { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+            }
+            if (registeredAccountNativeIdentity && registeredAccountNativeIdentity !== handoffBaselineAccount) {
+              return { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+            }
+            return { ok: true };
+          }
+        : null,
+      verifyAfterLive: enforceAccount
+        ? ({ liveIdentity }) => {
+            if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+              return { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+            }
+            if (registeredAccountNativeIdentity && registeredAccountNativeIdentity !== liveIdentity) {
+              if (typeof resetRegistrationOnAccountSwitch === "function") {
+                resetRegistrationOnAccountSwitch(liveIdentity);
+              }
+              return { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
+            }
+            return { ok: true };
+          }
+        : null,
+      onAccountSwitch: (nextIdentity) => {
+        if (typeof resetRegistrationOnAccountSwitch === "function") {
+          resetRegistrationOnAccountSwitch(nextIdentity);
+        }
+      },
+    });
+    const preCheck = await guard.verify();
+    if (!isCurrent()) {
+      return { ok: false, response: { ok: false, error: "experimental-site-disabled" } };
+    }
+    if (!preCheck.ok) {
+      return {
+        ok: false,
+        response: {
+          ok: false,
+          attempted: false,
+          identityInvalidated: true,
+          site: ADAPTER.name,
+          error: preCheck.reason || "handoff_account_mismatch",
+        },
+      };
+    }
+    return { ok: true, guard };
+  }
+
   async function performBrowserActuationCommand(command) {
     const dispatchId = typeof command?.dispatch_id === "string" ? command.dispatch_id : "";
     const expectedGeneration = Number(command?.expected_generation || 0);
@@ -3832,39 +4289,7 @@ function normalizeHerdrMentionAlias(value) {
     let baselineAccountNativeIdentity = null;
     const expectedRouteConvKey = command?.expectedConvKey || ADAPTER.getConversationKey() || null;
 
-    const readLiveAccountIdentity = async (timeoutMs = 1500) => {
-      if (!adapterHasAccountIdentity) return { supported: false, nativeIdentity: null, timedOut: false };
-      const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1500;
-      const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
-      let timer = null;
-      let timedOut = false;
-      const readTask = (async () => {
-        if (typeof ADAPTER.getAccountObservation === "function") {
-          const observed = await ADAPTER.getAccountObservation(boundedMs);
-          return typeof observed?.nativeIdentity === "string" && observed.nativeIdentity.trim()
-            ? observed.nativeIdentity.trim()
-            : null;
-        }
-        const value = await ADAPTER.getAccountNativeIdentity(boundedMs);
-        return typeof value === "string" && value.trim() ? value.trim() : null;
-      })().catch(() => null);
-      try {
-        const nativeIdentity = hasTimers
-          ? await Promise.race([
-              readTask,
-              new Promise((resolve) => {
-                timer = setTimeout(() => {
-                  timedOut = true;
-                  resolve(null);
-                }, boundedMs);
-              }),
-            ])
-          : await readTask;
-        return { supported: true, nativeIdentity, timedOut };
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
-    };
+    const readLiveAccountIdentity = async (timeoutMs = 1500) => readLiveAccountIdentityBounded(timeoutMs);
 
     const raceBoundedPromise = async (promise, timeoutMs = 4000) => {
       const hasTimers = typeof setTimeout === "function" && typeof clearTimeout === "function";
@@ -4006,11 +4431,24 @@ function normalizeHerdrMentionAlias(value) {
       return { ok: true, nativeIdentity: live.nativeIdentity };
     };
 
-    const recheckActuationIdentity = async ({ allowRouteChange = false } = {}) => {
-      if (!isActuationCurrent()) {
-        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
-      }
-      if (!allowRouteChange) {
+    const actuationGuard = buildIdentityActuationGuard({
+      ...(ADAPTER.policy?.exactTurnReference === true ? {
+        submitIdentity: { dispatchId, generation: expectedGeneration, sessionRef: expectedSessionRef || registeredBrowserSessionRef },
+      } : {}),
+      expectedSessionRef,
+      expectedAccountRef,
+      expectedGeneration,
+      expectedConvKey: expectedRouteConvKey,
+      reasonPrefix,
+      disabledReason: "experimental_site_disabled",
+      allowPostAttemptRouteChange: false,
+      requireAccountIdentity: adapterHasAccountIdentity,
+      isCurrent: isActuationCurrent,
+      getBaselineNativeIdentity: () => baselineAccountNativeIdentity
+        || (hasRegisteredAccountTracking ? registeredAccountNativeIdentity : null)
+        || null,
+      verifyBeforeLive: ({ allowRouteChange }) => {
+        if (allowRouteChange) return { ok: true };
         if (expectedRouteConvKey && ADAPTER.getConversationKey() !== expectedRouteConvKey) {
           return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
         }
@@ -4023,77 +4461,33 @@ function normalizeHerdrMentionAlias(value) {
             && registeredBrowserGeneration !== expectedGeneration) {
           return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_generation_mismatch` };
         }
-      }
-      if (!adapterHasAccountIdentity) {
-        return { ok: true, nativeIdentity: null };
-      }
-      const live = await readLiveAccountIdentity(1500);
-      if (!isActuationCurrent()) {
-        return { ok: false, kind: "disabled", reason: "experimental_site_disabled" };
-      }
-      if (!allowRouteChange && expectedRouteConvKey && ADAPTER.getConversationKey() !== expectedRouteConvKey) {
-        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
-      }
-      if (!live.nativeIdentity) {
-        if (!allowRouteChange && typeof resetRegistrationOnAccountSwitch === "function") {
-          resetRegistrationOnAccountSwitch(null);
+        return { ok: true };
+      },
+      verifyRoute: ({ allowRouteChange }) => {
+        if (!allowRouteChange && expectedRouteConvKey && ADAPTER.getConversationKey() !== expectedRouteConvKey) {
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_identity_mismatch` };
         }
-        return { ok: false, kind: "unavailable", reason: `${reasonPrefix}_account_unavailable` };
-      }
-      if (baselineAccountNativeIdentity && live.nativeIdentity !== baselineAccountNativeIdentity) {
+        return { ok: true };
+      },
+      verifyAfterLive: ({ allowRouteChange, liveIdentity }) => {
+        if (!allowRouteChange
+            && hasRegisteredAccountTracking
+            && registeredAccountNativeIdentity
+            && registeredAccountNativeIdentity !== liveIdentity) {
+          if (typeof resetRegistrationOnAccountSwitch === "function") {
+            resetRegistrationOnAccountSwitch(liveIdentity);
+          }
+          return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
+        }
+        return { ok: true };
+      },
+      onAccountSwitch: (nextIdentity) => {
         if (typeof resetRegistrationOnAccountSwitch === "function") {
-          resetRegistrationOnAccountSwitch(live.nativeIdentity);
+          resetRegistrationOnAccountSwitch(nextIdentity);
         }
-        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
-      }
-      if (!allowRouteChange
-          && hasRegisteredAccountTracking
-          && registeredAccountNativeIdentity
-          && registeredAccountNativeIdentity !== live.nativeIdentity) {
-        if (typeof resetRegistrationOnAccountSwitch === "function") {
-          resetRegistrationOnAccountSwitch(live.nativeIdentity);
-        }
-        return { ok: false, kind: "mismatch", reason: `${reasonPrefix}_account_mismatch` };
-      }
-      return { ok: true, nativeIdentity: live.nativeIdentity };
-    };
-
-    const actuationGuard = {
-      ...(ADAPTER.policy?.exactTurnReference === true ? {
-        submitIdentity: { dispatchId, generation: expectedGeneration, sessionRef: expectedSessionRef || registeredBrowserSessionRef },
-      } : {}),
-      expectedSessionRef,
-      expectedAccountRef,
-      expectedGeneration,
-      expectedConvKey: expectedRouteConvKey,
-      getExpectedAccountNativeIdentity() {
-        return baselineAccountNativeIdentity
-          || (hasRegisteredAccountTracking ? registeredAccountNativeIdentity : null)
-          || null;
       },
-      attempted: false,
-      identityInvalidated: false,
-      failureKind: null,
-      failureReason: null,
-      noteAttempted() { this.attempted = true; },
-      noteFailure(check) {
-        this.identityInvalidated = true;
-        this.failureKind = check?.kind || "mismatch";
-        this.failureReason = check?.reason || `${reasonPrefix}_account_mismatch`;
-      },
-      async verify(verifyOpts = null) {
-        if (this.identityInvalidated) {
-          return {
-            ok: false,
-            kind: this.failureKind || "mismatch",
-            reason: this.failureReason || `${reasonPrefix}_account_mismatch`,
-          };
-        }
-        const check = await recheckActuationIdentity(verifyOpts || {});
-        if (!check.ok) this.noteFailure(check);
-        return check;
-      },
-    };
+    });
+    const recheckActuationIdentity = async ({ allowRouteChange = false } = {}) => actuationGuard.check({ allowRouteChange });
 
     if (creatingSession) {
       const reservationRef = typeof commandParams.reservation_ref === "string"
@@ -5782,6 +6176,23 @@ function normalizeHerdrMentionAlias(value) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
             return;
           }
+          const expectedAccountRef = typeof msg?.expectedAccountRef === "string" && msg.expectedAccountRef.trim()
+            ? msg.expectedAccountRef.trim()
+            : null;
+          const expectedConvKey = typeof msg?.expectedConvKey === "string" && msg.expectedConvKey.trim()
+            ? msg.expectedConvKey.trim()
+            : null;
+          const preparedGuard = await prepareHandoffActuationGuard({
+            expectedAccountRef,
+            expectedConvKey,
+            allowPostAttemptRouteChange: false,
+            isCurrent,
+          });
+          if (!preparedGuard.ok) {
+            sendResponse(preparedGuard.response);
+            return;
+          }
+          const handoffGuard = preparedGuard.guard;
           await ensureConversationHealth();
           if (!isCurrent()) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
@@ -5793,6 +6204,7 @@ function normalizeHerdrMentionAlias(value) {
             template: msg.template || "",
             autoAllow: false,
             handoff: true,
+            ...(handoffGuard ? { actuationGuard: handoffGuard } : {}),
             requiredApps: Array.isArray(msg.requiredApps) ? msg.requiredApps : currentHerdrRequiredApps(),
             _siteEpoch: siteEpoch,
           });
@@ -5838,200 +6250,26 @@ function normalizeHerdrMentionAlias(value) {
           const expectedAccountRef = typeof msg?.expectedAccountRef === "string" && msg.expectedAccountRef.trim()
             ? msg.expectedAccountRef.trim()
             : null;
-          const hasAdapterIdentity = typeof ADAPTER.getAccountObservation === "function"
-            || typeof ADAPTER.getAccountNativeIdentity === "function";
-          let handoffGuard = null;
-          if (expectedAccountRef && hasAdapterIdentity) {
-            const readLiveHandoffIdentity = async (timeoutMs = 1500) => {
-              let timer = null;
-              try {
-                const readPromise = typeof ADAPTER.getAccountObservation === "function"
-                  ? Promise.resolve(ADAPTER.getAccountObservation()).then((obs) => (
-                    typeof obs?.nativeIdentity === "string" && obs.nativeIdentity.trim()
-                      ? obs.nativeIdentity.trim()
-                      : null
-                  ))
-                  : Promise.resolve(ADAPTER.getAccountNativeIdentity()).then((val) => (
-                    typeof val === "string" && val.trim() ? val.trim() : null
-                  ));
-                return await Promise.race([
-                  readPromise.catch(() => null),
-                  new Promise((resolve) => {
-                    timer = setTimeout(() => resolve(null), timeoutMs);
-                    timer?.unref?.();
-                  }),
-                ]);
-              } finally {
-                if (timer !== null) clearTimeout(timer);
-              }
-            };
-            const runBoundedHandoffRegister = async (timeoutMs = 4000) => {
-              if (typeof registerCurrentConversation !== "function" || !ADAPTER.getConversationKey()) return null;
-              let timer = null;
-              try {
-                return await Promise.race([
-                  registerCurrentConversation("handoff-identity-check", { refreshObservation: true }).catch(() => null),
-                  new Promise((resolve) => {
-                    timer = setTimeout(() => resolve(null), timeoutMs);
-                    timer?.unref?.();
-                  }),
-                ]);
-              } finally {
-                if (timer !== null) clearTimeout(timer);
-              }
-            };
-            if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
-              const liveProbe = await readLiveHandoffIdentity(1500);
-              if (!isCurrent()) {
-                sendResponse({ ok: false, error: "experimental-site-disabled" });
-                return;
-              }
-              if (!liveProbe) {
-                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
-                sendResponse({
-                  ok: false,
-                  attempted: false,
-                  identityInvalidated: true,
-                  site: ADAPTER.name,
-                  error: "handoff_account_unavailable",
-                });
-                return;
-              }
-              if (registeredAccountNativeIdentity && liveProbe === registeredAccountNativeIdentity) {
-                sendResponse({
-                  ok: false,
-                  attempted: false,
-                  identityInvalidated: true,
-                  site: ADAPTER.name,
-                  error: "handoff_account_mismatch",
-                });
-                return;
-              }
-              if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(liveProbe);
-              await runBoundedHandoffRegister();
-            } else {
-              await runBoundedHandoffRegister();
-            }
-            if (!isCurrent()) {
-              sendResponse({ ok: false, error: "experimental-site-disabled" });
-              return;
-            }
-            if (!registeredBrowserAccountRef || !registeredAccountNativeIdentity) {
-              sendResponse({
-                ok: false,
-                attempted: false,
-                identityInvalidated: true,
-                site: ADAPTER.name,
-                error: "handoff_account_unavailable",
-              });
-              return;
-            }
-            if (registeredBrowserAccountRef !== expectedAccountRef) {
-              sendResponse({
-                ok: false,
-                attempted: false,
-                identityInvalidated: true,
-                site: ADAPTER.name,
-                error: "handoff_account_mismatch",
-              });
-              return;
-            }
-            const handoffBaselineAccount = registeredAccountNativeIdentity;
-            handoffGuard = {
-              expectedAccountRef,
-              getExpectedAccountNativeIdentity() {
-                return handoffBaselineAccount || registeredAccountNativeIdentity || null;
-              },
-              attempted: false,
-              identityInvalidated: false,
-              failureKind: null,
-              failureReason: null,
-              noteAttempted() { this.attempted = true; },
-              noteFailure(check) {
-                this.identityInvalidated = true;
-                this.failureKind = check?.kind || "mismatch";
-                this.failureReason = check?.reason || "handoff_account_mismatch";
-              },
-              async verify() {
-                if (this.identityInvalidated) {
-                  return {
-                    ok: false,
-                    kind: this.failureKind || "mismatch",
-                    reason: this.failureReason || "handoff_account_mismatch",
-                  };
-                }
-                if (!isCurrent()) {
-                  const fail = { ok: false, kind: "disabled", reason: "experimental-site-disabled" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (!handoffBaselineAccount) {
-                  const fail = { ok: false, kind: "unavailable", reason: "handoff_account_unavailable" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
-                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (registeredAccountNativeIdentity && registeredAccountNativeIdentity !== handoffBaselineAccount) {
-                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                const liveIdentity = await readLiveHandoffIdentity(1500);
-                if (!isCurrent()) {
-                  const fail = { ok: false, kind: "disabled", reason: "experimental-site-disabled" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (!liveIdentity) {
-                  if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
-                  const fail = { ok: false, kind: "unavailable", reason: "handoff_account_unavailable" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (liveIdentity !== handoffBaselineAccount) {
-                  if (typeof resetRegistrationOnAccountSwitch === "function") {
-                    resetRegistrationOnAccountSwitch(liveIdentity);
-                  }
-                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
-                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                if (registeredAccountNativeIdentity && registeredAccountNativeIdentity !== liveIdentity) {
-                  if (typeof resetRegistrationOnAccountSwitch === "function") {
-                    resetRegistrationOnAccountSwitch(liveIdentity);
-                  }
-                  const fail = { ok: false, kind: "mismatch", reason: "handoff_account_mismatch" };
-                  this.noteFailure(fail);
-                  return fail;
-                }
-                return { ok: true, nativeIdentity: liveIdentity };
-              },
-            };
-            const preHandoffIdentity = await handoffGuard.verify();
-            if (!isCurrent()) {
-              sendResponse({ ok: false, error: "experimental-site-disabled" });
-              return;
-            }
-            if (!preHandoffIdentity.ok) {
-              sendResponse({
-                ok: false,
-                attempted: false,
-                identityInvalidated: true,
-                site: ADAPTER.name,
-                error: preHandoffIdentity.reason || "handoff_account_mismatch",
-              });
-              return;
-            }
+          const expectedProjectId = typeof msg?.expectedProjectId === "string" && msg.expectedProjectId.trim()
+            ? msg.expectedProjectId.trim()
+            : null;
+          const expectedProjectHome = msg?.expectedProjectHome === true;
+          const sourceConvKey = typeof msg?.sourceConvKey === "string" && msg.sourceConvKey.trim()
+            ? msg.sourceConvKey.trim()
+            : null;
+          const preparedGuard = await prepareHandoffActuationGuard({
+            expectedAccountRef,
+            expectedProjectId,
+            expectedProjectHome,
+            sourceConvKey,
+            allowPostAttemptRouteChange: true,
+            isCurrent,
+          });
+          if (!preparedGuard.ok) {
+            sendResponse(preparedGuard.response);
+            return;
           }
+          const handoffGuard = preparedGuard.guard;
           await ensureConversationHealth();
           if (!isCurrent()) {
             sendResponse({ ok: false, error: "experimental-site-disabled" });
@@ -6053,24 +6291,98 @@ function normalizeHerdrMentionAlias(value) {
           if (ADAPTER.name === "chatgpt" && CONVERSATION_HEALTH && conversationHealth) {
             markConversationState(CONVERSATION_HEALTH.markReplyWaiting(conversationHealth));
           }
-          const confirmed = await waitForHandoffTarget(msg.transferId);
+          const confirmed = await waitForHandoffTarget(msg.transferId, 25000, {
+            expectedProjectId,
+            sourceConvKey,
+            actuationGuard: handoffGuard,
+            isCurrent,
+          });
           sendResponse({ ...result, ...confirmed });
         })();
         return true;
       }
       if (msg?.type === "h2w_handoff_probe") {
-        const inputEl = ADAPTER.getInputEl();
-        sendResponse({
-          ok: true,
-          targetConvKey: ADAPTER.getConversationKey(),
-          targetUrl: location.href,
-          seedConfirmed: hasHandoffTransferMarker(lastMessageByRole("user"), msg.transferId),
+        (async () => {
+          const expectedAccountRef = typeof msg?.expectedAccountRef === "string" && msg.expectedAccountRef.trim()
+            ? msg.expectedAccountRef.trim()
+            : null;
+          const hasAdapterIdentity = typeof ADAPTER.getAccountObservation === "function"
+            || typeof ADAPTER.getAccountNativeIdentity === "function";
+          const targetConvKey = ADAPTER.getConversationKey();
+          const targetUrl = typeof location !== "undefined" ? location.href : null;
+          const inputEl = ADAPTER.getInputEl();
+          const seedConfirmed = hasHandoffTransferMarker(lastMessageByRole("user"), msg.transferId);
           // A ChatGPT Project-home navigation can report tab load complete before
           // the SPA mounts its composer. Background waits on this bounded signal
           // before it injects a handoff seed.
-          composerReady: Boolean(inputEl && elementVisible(inputEl)),
-        });
-        return;
+          const composerReady = Boolean(inputEl && elementVisible(inputEl));
+          if (expectedAccountRef && hasAdapterIdentity) {
+            if (registeredBrowserAccountRef && registeredBrowserAccountRef !== expectedAccountRef) {
+              const liveProbe = await readLiveAccountIdentityBounded(1500);
+              if (!liveProbe.nativeIdentity) {
+                if (typeof resetRegistrationOnAccountSwitch === "function") resetRegistrationOnAccountSwitch(null);
+                sendResponse({
+                  ok: false,
+                  identityInvalidated: true,
+                  error: "handoff_account_unavailable",
+                  seedConfirmed: false,
+                  composerReady: false,
+                });
+                return;
+              }
+              if (registeredAccountNativeIdentity && liveProbe.nativeIdentity === registeredAccountNativeIdentity) {
+                sendResponse({
+                  ok: false,
+                  identityInvalidated: true,
+                  error: "handoff_account_mismatch",
+                  seedConfirmed: false,
+                  composerReady: false,
+                });
+                return;
+              }
+              if (typeof resetRegistrationOnAccountSwitch === "function") {
+                resetRegistrationOnAccountSwitch(liveProbe.nativeIdentity);
+              }
+              sendResponse({
+                ok: true,
+                accountPending: true,
+                targetConvKey,
+                targetUrl,
+                seedConfirmed: false,
+                composerReady: false,
+              });
+              return;
+            }
+            if (!registeredBrowserAccountRef) {
+              sendResponse({
+                ok: true,
+                accountPending: true,
+                targetConvKey,
+                targetUrl,
+                seedConfirmed: false,
+                composerReady: false,
+              });
+              return;
+            }
+            sendResponse({
+              ok: true,
+              accountVerified: true,
+              targetConvKey,
+              targetUrl,
+              seedConfirmed,
+              composerReady,
+            });
+            return;
+          }
+          sendResponse({
+            ok: true,
+            targetConvKey,
+            targetUrl,
+            seedConfirmed,
+            composerReady,
+          });
+        })();
+        return true;
       }
       if (msg?.type === "h2w_handoff_committed" || msg?.type === "h2w_handoff_moved") {
         if (usesOperationalHud()) void refreshPageHud();
