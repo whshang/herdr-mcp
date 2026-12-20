@@ -331,6 +331,7 @@ impl DeviceAuthMaterial {
         Ok(Self::BearerSecret(out))
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn validate_transport_secret(&self) -> Result<(), String> {
         match self {
             Self::BearerSecret(secret) => validate_transport_secret_str(secret),
