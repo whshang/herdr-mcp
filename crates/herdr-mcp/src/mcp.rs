@@ -2616,6 +2616,46 @@ fn execute_native_fs_read(
                 is_error: true,
             }),
         }
+    } else if herdr_core.is_some() && op == "fs_read" && arguments.get("reads").is_some() {
+        let entries = match fs_tools::validate_read_batch_args(arguments) {
+            Ok(entries) => entries,
+            Err(error) => return Ok(error),
+        };
+        let mut pre_results: Vec<Option<Value>> = Vec::with_capacity(entries.len());
+        let mut any_passing = false;
+        for entry in &entries {
+            if !entry.is_object() {
+                pre_results.push(Some(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "message": "reads[] entries must be objects",
+                })));
+            } else if entry.get("reads").is_some() {
+                pre_results.push(Some(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "message": "nested reads[] inside a reads[] entry is not allowed",
+                })));
+            } else if let Some(refusal) =
+                crate::tcc_auth::check_protected_root_single_host_fs_git_request("fs_read", entry)
+            {
+                pre_results.push(Some(crate::macos_permissions::map_fs_git_result(refusal)));
+            } else {
+                any_passing = true;
+                pre_results.push(None);
+            }
+        }
+        if !any_passing {
+            let results: Vec<Value> = pre_results.into_iter().flatten().collect();
+            return Ok(json!({"ok": false, "reads": results}));
+        }
+        match fs_snapshot_for_backend(herdr_core, snapshot, context.prompt) {
+            Ok(fs_snapshot) => Ok(route_fs_git(op, fs_snapshot.as_ref(), arguments)),
+            Err(error) => Err(AdmittedToolResult::Raw {
+                output: error,
+                is_error: true,
+            }),
+        }
     } else if herdr_core.is_some()
         && let Some(refusal) =
             crate::tcc_auth::check_protected_root_single_host_fs_git_request(op, arguments)
@@ -2813,6 +2853,57 @@ fn execute_native_exec(
     }
 }
 
+/// Parse the additive `herdr_inspect` inputs (runtime-exec contract v7):
+/// `workspace` (id or label), `since_cursor` (non-negative integer embedding
+/// the since-digest) and `view` ("full" default, or "compact").
+fn inspect_params(arguments: &Value) -> Result<native_tools::InspectParams<'_>, Value> {
+    let workspace = match arguments.get("workspace") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(workspace) => Some(workspace),
+            None => {
+                return Err(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "message": "workspace must be a workspace_id or label string",
+                }));
+            }
+        },
+    };
+    let since_cursor = match arguments.get("since_cursor") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(cursor) => Some(cursor),
+            None => {
+                return Err(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "message": "since_cursor must be a non-negative integer",
+                }));
+            }
+        },
+    };
+    let compact = match arguments.get("view") {
+        None => false,
+        Some(value) => match value.as_str() {
+            Some("full") => false,
+            Some("compact") => true,
+            _ => {
+                return Err(json!({
+                    "ok": false,
+                    "code": "invalid_params",
+                    "message": "view must be \"full\" or \"compact\"",
+                }));
+            }
+        },
+    };
+    Ok(native_tools::InspectParams {
+        workspace,
+        since_cursor,
+        compact,
+    })
+}
+
 fn admitted_tool_output(
     name: &str,
     arguments: Value,
@@ -2885,12 +2976,22 @@ fn admitted_tool_output(
             }
         }
         "herdr_inspect" => {
+            let inspect_params = match inspect_params(&arguments) {
+                Ok(params) => params,
+                Err(error) => {
+                    return Ok(AdmittedToolResult::Raw {
+                        output: error,
+                        is_error: true,
+                    });
+                }
+            };
             let mut view = native_tools::inspect_with_selection(
                 context.client,
                 Some(context.cache),
                 Some(context.exec),
                 route.selection(),
                 herdr_core,
+                &inspect_params,
             );
             // MP4a: explicit opt-in and local caller only. Discovery runs here,
             // after the normal response exists, so the default answer is
@@ -4329,6 +4430,7 @@ fn workstation_preflight_call(
         Some(context.exec),
         selection,
         core_client,
+        &native_tools::InspectParams::default(),
     );
     // #768 Phase 2 slice 3: target/PID and backend-drift failures from the Core
     // inspect must never be wrapped into a successful preflight. The Core
@@ -17534,6 +17636,44 @@ pub(crate) fn route_fs_git_with_topology(
     topology: &crate::projects::ProjectTopology,
     arguments: &Value,
 ) -> Value {
+    if op == "fs_read" && arguments.get("reads").is_some() {
+        let entries = match fs_tools::validate_read_batch_args(arguments) {
+            Ok(entries) => entries,
+            Err(error) => return error,
+        };
+        let results = entries
+            .iter()
+            .map(|entry| {
+                if !entry.is_object() {
+                    return json!({
+                        "ok": false,
+                        "code": "invalid_params",
+                        "message": "reads[] entries must be objects",
+                    });
+                }
+                if entry.get("reads").is_some() {
+                    return json!({
+                        "ok": false,
+                        "code": "invalid_params",
+                        "message": "nested reads[] inside a reads[] entry is not allowed",
+                    });
+                }
+                route_fs_git_with_topology_single("fs_read", topology, entry)
+            })
+            .collect::<Vec<_>>();
+        let ok = results
+            .iter()
+            .all(|entry| entry.get("ok").and_then(Value::as_bool) == Some(true));
+        return json!({"ok": ok, "reads": results});
+    }
+    route_fs_git_with_topology_single(op, topology, arguments)
+}
+
+fn route_fs_git_with_topology_single(
+    op: &str,
+    topology: &crate::projects::ProjectTopology,
+    arguments: &Value,
+) -> Value {
     if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
         return refusal;
     }
@@ -17552,7 +17692,7 @@ pub(crate) fn route_fs_git_with_topology(
     let args = normalized.as_ref();
     let empty_snapshot = json!({});
     let value = match op {
-        "fs_read" => fs_tools::read_with_topology(topology, args),
+        "fs_read" => fs_tools::read_one_with_topology(topology, args),
         "fs_list" => fs_tools::list_with_topology(topology, args),
         "fs_grep" => fs_tools::grep_with_topology(topology, args),
         "fs_edit" => fs_mutation::edit_with_topology(&empty_snapshot, topology, args),
@@ -17570,12 +17710,46 @@ pub(crate) fn route_fs_git_with_topology(
 /// routing is enabled, the broker result is returned as the tool result value
 /// (or an error value on broker failure).
 pub(crate) fn route_fs_git(op: &str, snapshot: &Value, arguments: &Value) -> Value {
+    if op == "fs_read" && arguments.get("reads").is_some() {
+        let entries = match fs_tools::validate_read_batch_args(arguments) {
+            Ok(entries) => entries,
+            Err(error) => return error,
+        };
+        let results = entries
+            .iter()
+            .map(|entry| {
+                if !entry.is_object() {
+                    return json!({
+                        "ok": false,
+                        "code": "invalid_params",
+                        "message": "reads[] entries must be objects",
+                    });
+                }
+                if entry.get("reads").is_some() {
+                    return json!({
+                        "ok": false,
+                        "code": "invalid_params",
+                        "message": "nested reads[] inside a reads[] entry is not allowed",
+                    });
+                }
+                route_fs_git_single("fs_read", snapshot, entry)
+            })
+            .collect::<Vec<_>>();
+        let ok = results
+            .iter()
+            .all(|entry| entry.get("ok").and_then(Value::as_bool) == Some(true));
+        return json!({"ok": ok, "reads": results});
+    }
+    route_fs_git_single(op, snapshot, arguments)
+}
+
+fn route_fs_git_single(op: &str, snapshot: &Value, arguments: &Value) -> Value {
     if let Some(refusal) = crate::tcc_auth::check_protected_root_fs_request(op, arguments) {
         return refusal;
     }
     let value = match tcc_broker::route_fs_git(op, snapshot, arguments) {
         None => match op {
-            "fs_read" => fs_tools::read(snapshot, arguments),
+            "fs_read" => fs_tools::read_one(snapshot, arguments),
             "fs_list" => fs_tools::list(snapshot, arguments),
             "fs_grep" => fs_tools::grep(snapshot, arguments),
             "fs_edit" => fs_mutation::edit(snapshot, arguments),
@@ -18498,7 +18672,7 @@ mod tests {
         assert_eq!(result["protocolVersion"], "2025-06-18");
         assert_eq!(result["serverInfo"]["name"], "herdr-mcp");
         assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
-        assert_eq!(result["_meta"]["herdr_contract_epoch"], 6);
+        assert_eq!(result["_meta"]["herdr_contract_epoch"], 7);
         let instructions = result["instructions"].as_str().unwrap();
         assert!(instructions.contains("delivery, idempotency, and retryability evidence"));
         assert!(instructions.contains("current-state facts"));
@@ -19170,12 +19344,78 @@ mod tests {
     }
 
     #[test]
+    fn inspect_params_parses_additive_v7_inputs_and_rejects_bad_shapes() {
+        let empty = json!({});
+        let params = inspect_params(&empty).unwrap();
+        assert!(params.workspace.is_none());
+        assert!(params.since_cursor.is_none());
+        assert!(!params.compact);
+
+        let full_args = json!({
+            "workspace": "w1",
+            "since_cursor": 42,
+            "view": "compact",
+        });
+        let params = inspect_params(&full_args).unwrap();
+        assert_eq!(params.workspace, Some("w1"));
+        assert_eq!(params.since_cursor, Some(42));
+        assert!(params.compact);
+
+        for args in [
+            json!({"workspace": 3}),
+            json!({"since_cursor": -1}),
+            json!({"since_cursor": "0"}),
+            json!({"view": "minimal"}),
+            json!({"view": 1}),
+        ] {
+            let error = inspect_params(&args).unwrap_err();
+            assert_eq!(error["code"], "invalid_params", "{error}");
+        }
+        assert!(!inspect_params(&json!({"view": "full"})).unwrap().compact);
+    }
+
+    #[test]
+    fn fs_read_nested_reads_entries_are_rejected_without_bypassing_tcc_or_reading_inner_files() {
+        let base =
+            std::env::temp_dir().join(format!("herdr-mcp-nested-reads-{}", std::process::id()));
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("secret.txt");
+        std::fs::write(&file, "should-not-be-read\n").unwrap();
+
+        let snapshot = json!({
+            "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "cwd": root}],
+            "agents": [],
+        });
+        let topology = crate::projects::derive_routing(&snapshot);
+        let nested = json!({
+            "reads": [
+                {"reads": [{"path": file}]}
+            ]
+        });
+
+        let direct = route_fs_git("fs_read", &snapshot, &nested);
+        assert_eq!(direct["ok"], false, "{direct}");
+        assert_eq!(direct["reads"][0]["ok"], false);
+        assert_eq!(direct["reads"][0]["code"], "invalid_params");
+        assert!(direct["reads"][0].get("content").is_none());
+
+        let topo = route_fs_git_with_topology("fs_read", &topology, &nested);
+        assert_eq!(topo["ok"], false, "{topo}");
+        assert_eq!(topo["reads"][0]["ok"], false);
+        assert_eq!(topo["reads"][0]["code"], "invalid_params");
+        assert!(topo["reads"][0].get("content").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn discover_advertises_current_native_identity_and_versions() {
         let result = discover_result(None);
         assert_eq!(result["resultType"], "complete");
         assert_eq!(result["supportedVersions"][0], SDK_WIRE_PROTOCOL);
         assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
-        assert_eq!(result["_meta"]["herdr_contract_epoch"], 6);
+        assert_eq!(result["_meta"]["herdr_contract_epoch"], 7);
         assert!(result["_meta"]["herdr_device_id"].is_null());
         let result = discover_result(Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"));
         assert_eq!(
@@ -24095,7 +24335,7 @@ mod tests {
         assert_eq!(remote_consent["code"], "unknown_local_method");
 
         let identity = contract::identity().unwrap();
-        assert_eq!(identity.epoch, 6);
+        assert_eq!(identity.epoch, 7);
         assert_eq!(identity.tool_count, 18);
     }
 
