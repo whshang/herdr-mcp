@@ -58,11 +58,17 @@ pub(crate) fn mutation_lock_path(config_dir: &std::path::Path) -> std::path::Pat
 #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub(crate) struct ServiceMutationLease {
     config_dir: std::path::PathBuf,
-    /// Held for its lifetime: dropping it closes the descriptor/handle (and on
-    /// Windows explicitly calls `UnlockFileEx`), which releases the advisory
-    /// or mandatory byte-range lock. Only the macOS guardian reads the raw fd.
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    /// Held for its lifetime: dropping it unlocks (`flock(LOCK_UN)` on Unix
+    /// unless handed to the macOS guardian; `UnlockFileEx` on Windows) and
+    /// closes the descriptor/handle.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     file: std::fs::File,
+    /// Set when `fd()` hands this open file description to a macOS guardian
+    /// child via `dup2(..., GUARDIAN_LOCK_FD)`. While set, `Drop` skips
+    /// `LOCK_UN` and closes only the parent descriptor so the guardian retains
+    /// the inherited `flock` across parent unwind/exit.
+    #[cfg(target_os = "macos")]
+    shared_with_guardian: std::sync::atomic::AtomicBool,
 }
 
 #[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
@@ -102,6 +108,8 @@ impl ServiceMutationLease {
             Ok(Self {
                 config_dir: canonical_config_dir(config_dir),
                 file,
+                #[cfg(target_os = "macos")]
+                shared_with_guardian: std::sync::atomic::AtomicBool::new(false),
             })
         }
         #[cfg(windows)]
@@ -171,7 +179,36 @@ impl ServiceMutationLease {
     pub(super) fn fd(&self) -> i32 {
         use std::os::unix::io::AsRawFd;
 
+        self.shared_with_guardian
+            .store(true, std::sync::atomic::Ordering::Release);
         self.file.as_raw_fd()
+    }
+
+    /// Duplicate the underlying lock descriptor in Unix tests to deterministically
+    /// simulate a concurrent `fork()->exec()` child inheriting the same OFD.
+    #[cfg(all(unix, test))]
+    pub(crate) fn clone_fd_for_test(&self) -> std::fs::File {
+        self.file
+            .try_clone()
+            .expect("duplicate service mutation lease descriptor for test")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ServiceMutationLease {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+
+        #[cfg(target_os = "macos")]
+        if self
+            .shared_with_guardian
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
     }
 }
 
@@ -1096,6 +1133,63 @@ mod mutation_lease_tests {
                 Err(error) => panic!("service mutation lock was not released: {error}"),
             }
         };
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_mutation_lease_drop_unlocks_even_with_duplicated_fd() {
+        let root = unique_lease_dir("drop-unlock-dup");
+        let lease = ServiceMutationLease::acquire(&root).unwrap();
+        let dup_fd = lease.clone_fd_for_test();
+
+        let err = ServiceMutationLease::acquire(&root)
+            .err()
+            .expect("second holder on same config dir must fail while lease is active");
+        assert!(
+            err.contains("another service mutation is in progress"),
+            "unexpected error: {err}"
+        );
+
+        drop(lease);
+        let reacquired = ServiceMutationLease::acquire(&root)
+            .expect("drop must release flock even when a duplicated FD remains open");
+        drop(reacquired);
+        drop(dup_fd);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn service_mutation_lease_preserves_flock_after_guardian_fd_handoff() {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let root = unique_lease_dir("guardian-handoff");
+        let lease = ServiceMutationLease::acquire(&root).unwrap();
+        let raw_fd = lease.fd();
+        let guardian_fd = unsafe {
+            let dup = libc::dup(raw_fd);
+            assert!(dup >= 0, "dup failed: {}", std::io::Error::last_os_error());
+            std::fs::File::from_raw_fd(dup)
+        };
+
+        drop(lease);
+        let err = ServiceMutationLease::acquire(&root)
+            .err()
+            .expect("flock must stay held for macOS guardian after parent lease drops");
+        assert!(
+            err.contains("another service mutation is in progress"),
+            "unexpected error: {err}"
+        );
+
+        unsafe {
+            let _ = libc::flock(guardian_fd.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(guardian_fd);
+
+        let reacquired = ServiceMutationLease::acquire(&root)
+            .expect("lock must be acquirable once guardian exits");
         drop(reacquired);
         let _ = std::fs::remove_dir_all(&root);
     }

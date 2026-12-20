@@ -1844,6 +1844,60 @@ mod tests {
     }
 
     #[test]
+    fn host_start_converges_after_lease_drop_even_with_duplicated_fd() {
+        let fixture = Fixture::new("host-start-dup-fd");
+        let boundary = FakeSystemdBoundary::new(fixture.paths.clone());
+        let (split_svc, split_link) = boundary.setup_split_systemd_baseline(&fixture);
+        let protected = write_protected_business_files(&fixture);
+        let config = Config::load(&fixture.paths.config_dir.join("config.json")).unwrap();
+        boundary.set_crash_at(Some(CutoverCheckpoint::RewriteUnitAndCurrent));
+
+        let active_lease = fixture.lease();
+        let err = activate_with(
+            &fixture.paths,
+            &active_lease,
+            LinuxBackend::SystemdUser,
+            HOST_GENERATION,
+            &config,
+            &boundary,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("SIGKILL simulated"), "{err}");
+        boundary.set_crash_at(None);
+
+        let inherited_fork_fd = active_lease.clone_fd_for_test();
+        assert_eq!(
+            recover_interrupted_on_host_start_with(&fixture.paths, true, &boundary).unwrap(),
+            LinuxHostStartAction::Proceed
+        );
+
+        drop(active_lease);
+        assert_eq!(
+            recover_interrupted_on_host_start_with(&fixture.paths, true, &boundary).unwrap(),
+            LinuxHostStartAction::ConvergedToBaseline
+        );
+        assert_eq!(
+            fs::read_to_string(&fixture.paths.service_unit).unwrap(),
+            split_svc
+        );
+        assert_eq!(
+            fs::read_to_string(&fixture.paths.link_unit).unwrap(),
+            split_link
+        );
+        assert_eq!(
+            fixture.current_target(),
+            Path::new("generations").join(SPLIT_GENERATION)
+        );
+        assert_eq!(
+            migration_journal::inspect_resume_state(&fixture.paths.config_dir).outcome,
+            ResumeOutcome::RolledBack
+        );
+        assert_protected_business_files_untouched(&fixture, &protected);
+        drop(inherited_fork_fd);
+    }
+
+    #[test]
     fn interrupted_cutover_convergence_failure_reports_blocked_state_not_half_migrated() {
         // Subcase A: tampered/corrupt backup fails closed and leaves journal blocked.
         let fixture = Fixture::new("fail-backup");

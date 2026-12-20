@@ -540,6 +540,137 @@ pub(crate) fn execute_rollback_transaction(
     Ok(plan)
 }
 
+/// Move the currently installed `herdr-mcp.exe` aside so a new image can take
+/// its place (or be cleared while mapped), returning the parked path so a
+/// failed activation or marker cleanup can restore it.
+pub(crate) fn rename_replaced_binary(current: &Path) -> Result<PathBuf, std::io::Error> {
+    let mut last = None;
+    for suffix in ["old".to_owned(), format!("old-{}", std::process::id())] {
+        let parked = sibling_with_suffix(current, &suffix);
+        // Best effort: a still-running previous image keeps its parked file.
+        let _ = fs::remove_file(&parked);
+        match fs::rename(current, &parked) {
+            Ok(()) => return Ok(parked),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.expect("at least one parked name is attempted"))
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Best-effort removal of parked `.old` images left by earlier activations.
+pub(crate) fn retire_old_binaries(current: &Path) {
+    let Some(directory) = current.parent() else {
+        return;
+    };
+    let prefix = sibling_with_suffix(current, "old")
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == prefix || name.starts_with(&format!("{prefix}-")) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn validate_regular_file_if_present(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Err(format!("{label} is not a regular file: {}", path.display()))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot inspect {label} {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Clear `runtime/current/herdr-mcp.exe` and its `generation` marker without
+/// swallowing non-`NotFound` errors or leaving a binary/marker mismatch.
+pub(crate) fn clear_current_generation_files(
+    current_binary: &Path,
+    current_generation: &Path,
+) -> Result<(), String> {
+    clear_current_generation_files_with(current_binary, current_generation, |path| {
+        fs::remove_file(path)
+    })
+}
+
+fn clear_current_generation_files_with<F>(
+    current_binary: &Path,
+    current_generation: &Path,
+    remove_marker: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
+    let binary_present =
+        validate_regular_file_if_present(current_binary, "Windows runtime/current binary")?;
+    let marker_present = validate_regular_file_if_present(
+        current_generation,
+        "Windows runtime/current generation marker",
+    )?;
+
+    let parked_binary = if binary_present {
+        match rename_replaced_binary(current_binary) {
+            Ok(parked) => Some(parked),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(format!(
+                    "cannot clear Windows runtime/current binary {}: {error}",
+                    current_binary.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    if marker_present {
+        match remove_marker(current_generation) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let restore_note = if let Some(parked) = parked_binary {
+                    match fs::rename(&parked, current_binary) {
+                        Ok(()) => String::new(),
+                        Err(restore_err) => {
+                            format!("; additionally failed to restore parked binary: {restore_err}")
+                        }
+                    }
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "cannot remove Windows runtime/current generation marker {}: {error}{restore_note}",
+                    current_generation.display()
+                ));
+            }
+        }
+    }
+
+    if let Some(parked) = parked_binary {
+        // Non-running images are deleted immediately; a still-running Windows
+        // executable image stays parked at `.old` for the next sweep.
+        let _ = fs::remove_file(&parked);
+    }
+    retire_old_binaries(current_binary);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,6 +1260,148 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("--restore-split"), "got: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_current_generation_files_removes_both_files_and_sweeps_old_without_residue() {
+        let root = unique_dir("clear-both");
+        let current_dir = root.join("current");
+        fs::create_dir_all(&current_dir).unwrap();
+        let current_binary = current_dir.join("herdr-mcp.exe");
+        let current_generation = current_dir.join("generation");
+        let stale_old = current_dir.join("herdr-mcp.exe.old");
+        fs::write(&current_binary, b"bin").unwrap();
+        fs::write(&current_generation, b"rust-1111111111111111\n").unwrap();
+        fs::write(&stale_old, b"stale").unwrap();
+
+        clear_current_generation_files(&current_binary, &current_generation).unwrap();
+        assert!(!current_binary.exists());
+        assert!(!current_generation.exists());
+        assert!(!stale_old.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_current_generation_files_treats_not_found_as_ok_for_missing_files() {
+        let root = unique_dir("clear-not-found");
+        let current_dir = root.join("current");
+        fs::create_dir_all(&current_dir).unwrap();
+        let current_binary = current_dir.join("herdr-mcp.exe");
+        let current_generation = current_dir.join("generation");
+
+        clear_current_generation_files(&current_binary, &current_generation).unwrap();
+        assert!(!current_binary.exists());
+        assert!(!current_generation.exists());
+
+        fs::write(&current_binary, b"bin").unwrap();
+        clear_current_generation_files(&current_binary, &current_generation).unwrap();
+        assert!(!current_binary.exists());
+        assert!(!current_generation.exists());
+
+        fs::write(&current_generation, b"rust-1111111111111111\n").unwrap();
+        clear_current_generation_files(&current_binary, &current_generation).unwrap();
+        assert!(!current_binary.exists());
+        assert!(!current_generation.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_current_generation_files_rejects_non_regular_files_without_touching_sibling() {
+        let root = unique_dir("clear-non-regular");
+        let current_dir = root.join("current");
+        fs::create_dir_all(&current_dir).unwrap();
+        let current_binary = current_dir.join("herdr-mcp.exe");
+        let current_generation = current_dir.join("generation");
+
+        fs::create_dir_all(&current_binary).unwrap();
+        fs::write(&current_generation, b"rust-1111111111111111\n").unwrap();
+        let err = clear_current_generation_files(&current_binary, &current_generation).unwrap_err();
+        assert!(err.contains("not a regular file"), "got: {err}");
+        assert!(current_binary.is_dir());
+        assert_eq!(
+            fs::read(&current_generation).unwrap(),
+            b"rust-1111111111111111\n"
+        );
+
+        fs::remove_dir_all(&current_binary).unwrap();
+        fs::write(&current_binary, b"bin").unwrap();
+        fs::remove_file(&current_generation).unwrap();
+        fs::create_dir_all(&current_generation).unwrap();
+        let err = clear_current_generation_files(&current_binary, &current_generation).unwrap_err();
+        assert!(err.contains("not a regular file"), "got: {err}");
+        assert_eq!(fs::read(&current_binary).unwrap(), b"bin");
+        assert!(current_generation.is_dir());
+
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&current_generation).unwrap();
+            let target = root.join("outside.exe");
+            fs::write(&target, b"outside").unwrap();
+            fs::remove_file(&current_binary).unwrap();
+            std::os::unix::fs::symlink(&target, &current_binary).unwrap();
+            fs::write(&current_generation, b"rust-1111111111111111\n").unwrap();
+            let err =
+                clear_current_generation_files(&current_binary, &current_generation).unwrap_err();
+            assert!(err.contains("not a regular file"), "got: {err}");
+            assert!(current_generation.is_file());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_current_generation_files_surfaces_binary_error_and_preserves_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = unique_dir("clear-readonly-dir");
+        let current_dir = root.join("current");
+        fs::create_dir_all(&current_dir).unwrap();
+        let current_binary = current_dir.join("herdr-mcp.exe");
+        let current_generation = current_dir.join("generation");
+        fs::write(&current_binary, b"bin").unwrap();
+        fs::write(&current_generation, b"rust-1111111111111111\n").unwrap();
+
+        fs::set_permissions(&current_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let res = clear_current_generation_files(&current_binary, &current_generation);
+        fs::set_permissions(&current_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = res.expect_err("unremovable binary in 0o500 dir must fail closed");
+        assert!(
+            err.contains("cannot clear Windows runtime/current binary"),
+            "got: {err}"
+        );
+        assert!(current_binary.exists());
+        assert!(current_generation.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_current_generation_files_restores_parked_binary_when_marker_removal_fails() {
+        let root = unique_dir("clear-marker-fail");
+        let current_dir = root.join("current");
+        fs::create_dir_all(&current_dir).unwrap();
+        let current_binary = current_dir.join("herdr-mcp.exe");
+        let current_generation = current_dir.join("generation");
+        fs::write(&current_binary, b"new-binary").unwrap();
+        fs::write(&current_generation, b"rust-aaaa\n").unwrap();
+
+        let err = clear_current_generation_files_with(&current_binary, &current_generation, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated marker lock",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("generation marker"), "got: {err}");
+        assert!(err.contains("simulated marker lock"), "got: {err}");
+        assert_eq!(fs::read(&current_binary).unwrap(), b"new-binary");
+        assert!(!current_dir.join("herdr-mcp.exe.old").exists());
+        assert!(current_generation.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
