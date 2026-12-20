@@ -354,6 +354,7 @@ fn start_with_mode_and_topology(
             workspace_id,
             &managed.real,
             &rendered,
+            crate::exec_sessions::MAX_STREAM_BUFFER_PER_STREAM,
         )
     } else {
         let started = match &invocation {

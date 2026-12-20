@@ -1305,7 +1305,7 @@ mod tests {
                 json!("not-a-dedupe"),
             ]),
             version: "1.5.0".to_owned(),
-            contract_epoch: 6,
+            contract_epoch: crate::link::local_mcp::LOCAL_MCP_CONTRACT_EPOCH,
         })
         .await;
         let endpoint_b = serve_runtime(DiscoverFixture {
@@ -1313,7 +1313,7 @@ mod tests {
             generation_header: Some("gen-b".to_owned()),
             capabilities: Some(vec![json!("runtime_identity_fence.v1"), json!(patch)]),
             version: "1.5.0".to_owned(),
-            contract_epoch: 6,
+            contract_epoch: crate::link::local_mcp::LOCAL_MCP_CONTRACT_EPOCH,
         })
         .await;
         let hash = compute_contract_hash(&catalog()).unwrap();
@@ -1383,7 +1383,7 @@ mod tests {
             generation_header: Some("gen-a".to_owned()),
             capabilities: None,
             version: "9.9.9".to_owned(),
-            contract_epoch: 6,
+            contract_epoch: crate::link::local_mcp::LOCAL_MCP_CONTRACT_EPOCH,
         })
         .await;
         let runner = LinkRunnerCore::new(
