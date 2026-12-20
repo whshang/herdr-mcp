@@ -1,6 +1,7 @@
 import {
   bindRelaySockets,
   classifyPairingUpstreamError,
+  COMPATIBLE_RUNTIME_CONTRACTS,
   connectUpstreamWebSocket,
   createPairingRateLimiter,
   DEFAULT_PAIRING_ALLOWED_UPSTREAMS,
@@ -53,6 +54,7 @@ Deno.test("health endpoint returns ok JSON", async () => {
   const json = await res.json();
   assertEquals(json.status, "ok");
   assertEquals(json.service, RELAY_SERVICE_NAME);
+  assertEquals(json.compatibleRuntimeContractEpochs, [7, 6, 5, 4, 2]);
 });
 
 Deno.test("rejects non-GET methods", async () => {
@@ -373,6 +375,7 @@ Deno.test("health endpoint supports a provider path prefix", async () => {
   const body = await response.json();
   assertEquals(body.status, "ok");
   assertEquals(body.service, RELAY_SERVICE_NAME);
+  assertEquals(body.compatibleRuntimeContractEpochs, [7, 6, 5, 4, 2]);
 });
 
 Deno.test("provider path prefix preserves Relay v1 validation", async () => {
@@ -452,6 +455,131 @@ Deno.test("relay expected runtime contract matches authoritative contracts/runti
   const fixture = JSON.parse(text);
   assertEquals(EXPECTED_RUNTIME_CONTRACT_EPOCH, fixture.contract_epoch);
   assertEquals(EXPECTED_RUNTIME_CONTRACT_HASH, fixture.contract_hash);
+});
+
+Deno.test("verifyUpstreamHealth accepts compatible runtime contracts {7, 6, 5, 4, 2} and rejects mismatched hashes or unsupported epochs", async () => {
+  const expectedContracts = [
+    {
+      epoch: 7,
+      hash:
+        "sha256:6fa3ce18830cacf928fd9b5a22bcbead949510dea33c3d2e799e2c9cbad075e1",
+    },
+    {
+      epoch: 6,
+      hash:
+        "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
+    },
+    {
+      epoch: 5,
+      hash:
+        "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030",
+    },
+    {
+      epoch: 4,
+      hash:
+        "sha256:1f4d272cedb3334b3e17e08080793f6ed81a03dccffba2f6434f149b10e2e135",
+    },
+    {
+      epoch: 2,
+      hash:
+        "sha256:7da23ad2ec8e7703d6380062126ba797218bde9e7711138c6b3e0ca6592efbf8",
+    },
+  ];
+  assertEquals(COMPATIBLE_RUNTIME_CONTRACTS, expectedContracts);
+
+  for (const entry of expectedContracts) {
+    const twoStageFetch: typeof fetch = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            service: "herdr-edge-prod",
+            runtimeContractEpoch: 2,
+            runtimeContractHash:
+              "sha256:7da23ad2ec8e7703d6380062126ba797218bde9e7711138c6b3e0ca6592efbf8",
+            currentRuntimeContractEpoch: entry.epoch,
+            currentRuntimeContractHash: entry.hash,
+          }),
+          { status: 200 },
+        ),
+      );
+    const twoStageRes = await verifyUpstreamHealth("target.workers.dev", {
+      mockFetch: twoStageFetch,
+    });
+    assertEquals(twoStageRes.ok, true);
+
+    const legacyFetch: typeof fetch = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            service: "herdr-edge-prod",
+            runtimeContractEpoch: entry.epoch,
+            runtimeContractHash: entry.hash,
+          }),
+          { status: 200 },
+        ),
+      );
+    const legacyRes = await verifyUpstreamHealth("target.workers.dev", {
+      mockFetch: legacyFetch,
+    });
+    assertEquals(legacyRes.ok, true);
+  }
+
+  const rejectedPayloads = [
+    {
+      epoch: 7,
+      hash:
+        "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
+    },
+    {
+      epoch: 6,
+      hash:
+        "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030",
+    },
+    {
+      epoch: 3,
+      hash:
+        "sha256:05350993b3e964ab28c8b586c3fdbffa5fa615025bc7f3e93eb6aa960c901fc5",
+    },
+    {
+      epoch: 8,
+      hash:
+        "sha256:6fa3ce18830cacf928fd9b5a22bcbead949510dea33c3d2e799e2c9cbad075e1",
+    },
+  ];
+  for (const bad of rejectedPayloads) {
+    const badFetch: typeof fetch = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            service: "herdr-edge-prod",
+            currentRuntimeContractEpoch: bad.epoch,
+            currentRuntimeContractHash: bad.hash,
+          }),
+          { status: 200 },
+        ),
+      );
+    const badRes = await verifyUpstreamHealth("target.workers.dev", {
+      mockFetch: badFetch,
+    });
+    assertEquals(badRes.ok, false);
+  }
+});
+
+Deno.test("relay compatible runtime contracts match authoritative repo descriptors for epochs 6, 5, 4, and 2", async () => {
+  const descriptorPaths = [
+    "../../contracts/runtime-exec-v6.json",
+    "../../contracts/runtime-exec-v5.json",
+    "../../contracts/runtime-exec-v4.json",
+    "../../contracts/epoch2.json",
+  ];
+  for (const relPath of descriptorPaths) {
+    const text = await Deno.readTextFile(new URL(relPath, import.meta.url));
+    const fixture = JSON.parse(text);
+    const matched = COMPATIBLE_RUNTIME_CONTRACTS.find(
+      (entry) => entry.epoch === fixture.contract_epoch,
+    );
+    assertEquals(matched?.hash, fixture.contract_hash);
+  }
 });
 
 Deno.test("pairing static allowlist ships with default production Edge hosts and rejects wildcards", () => {

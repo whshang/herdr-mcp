@@ -51,9 +51,19 @@ export const DEFAULT_PAIRING_RATE_LIMITS = {
 export const EXPECTED_RUNTIME_CONTRACT_EPOCH = 5;
 export const EXPECTED_RUNTIME_CONTRACT_HASH =
   "sha256:fb1925844e873f12b609232890788c6297474433ac4bc7f003d73b1a3a60f030";
-/** Runtime baselines accepted during the Edge rollout window (current, the
- *  immediately previous epoch 4, and the frozen epoch 2). */
+/** Runtime baselines accepted during the Edge rollout window (epochs 7 and 6,
+ *  the live v5 baseline, epoch 4, and frozen epoch 2). */
 export const COMPATIBLE_RUNTIME_CONTRACTS = [
+  {
+    epoch: 7,
+    hash:
+      "sha256:6fa3ce18830cacf928fd9b5a22bcbead949510dea33c3d2e799e2c9cbad075e1",
+  },
+  {
+    epoch: 6,
+    hash:
+      "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e",
+  },
   {
     epoch: EXPECTED_RUNTIME_CONTRACT_EPOCH,
     hash: EXPECTED_RUNTIME_CONTRACT_HASH,
@@ -69,6 +79,7 @@ export const COMPATIBLE_RUNTIME_CONTRACTS = [
       "sha256:7da23ad2ec8e7703d6380062126ba797218bde9e7711138c6b3e0ca6592efbf8",
   },
 ] as const;
+const COMPATIBLE_EPOCHS = COMPATIBLE_RUNTIME_CONTRACTS.map((c) => c.epoch);
 
 // Relay Protocol v1 workstation identity grammar. This intentionally accepts
 // legacy installed ids such as `prod-real-runtime` as well as canonical
@@ -1413,6 +1424,7 @@ export async function handleRequest(
         status: "ok",
         service: RELAY_SERVICE_NAME,
         version: RELAY_SERVICE_VERSION,
+        compatibleRuntimeContractEpochs: COMPATIBLE_EPOCHS,
       }),
       {
         status: 200,
