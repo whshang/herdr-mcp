@@ -197,8 +197,7 @@ herdr-mcp webchat send \
   --message "next instruction" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID] \
-  [--required-app APP_KEYWORD]
+  [--work-chain-id WORK_CHAIN_ID]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
 herdr-mcp webchat dispatch-status --work-chain-id WORK_CHAIN_ID

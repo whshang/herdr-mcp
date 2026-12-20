@@ -248,3 +248,16 @@ test("user follows built-in Skill and multilingual CLI guidance | Given the herd
     }
   }
 });
+
+test("user does not pass --required-app to webchat send | Given trilingual local-agent-webchat-control docs | When Workflow B create and Workflow C send examples are inspected | Then webchat create documents --required-app and webchat send never includes --required-app", () => {
+  for (const locale of LOCALES) {
+    const doc = read(`docs/i18n/${locale}/local-agent-webchat-control.md`);
+    const createBlock = doc.match(/herdr-mcp webchat create \\[\s\S]*?(?=\n```)/);
+    assert.ok(createBlock, `${locale}/local-agent-webchat-control.md missing webchat create code block`);
+    assert.match(createBlock[0], /--required-app/, `${locale}/local-agent-webchat-control.md webchat create must document --required-app`);
+
+    const sendBlock = doc.match(/herdr-mcp webchat send \\[\s\S]*?(?=\nherdr-mcp webchat dispatch-status|\n```)/);
+    assert.ok(sendBlock, `${locale}/local-agent-webchat-control.md missing webchat send code block`);
+    assert.doesNotMatch(sendBlock[0], /--required-app/, `${locale}/local-agent-webchat-control.md webchat send must not include --required-app`);
+  }
+});
