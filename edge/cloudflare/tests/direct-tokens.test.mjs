@@ -18,8 +18,8 @@ import {
 
 const TEST_PEPPER = "test-pepper-link-shared-secret-high-entropy-32b";
 const TEST_DEV_BEARER = "test-dev-operator-bearer-secret-32b";
-const EXPECTED_RUNTIME_CONTRACT_EPOCH = 6;
-const EXPECTED_RUNTIME_CONTRACT_HASH = "sha256:9221eb8c46009ed68f447b00fd3581ad7c9bd02d69053bd799f541937047ba6e";
+const EXPECTED_RUNTIME_CONTRACT_EPOCH = 7;
+const EXPECTED_RUNTIME_CONTRACT_HASH = "sha256:6fa3ce18830cacf928fd9b5a22bcbead949510dea33c3d2e799e2c9cbad075e1";
 
 class FakeStorage {
   constructor() {
