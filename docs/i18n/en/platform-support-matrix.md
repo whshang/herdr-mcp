@@ -20,9 +20,9 @@ The current ChatGPT path is tested as a stateless Streamable HTTP client: `opena
 
 ## Standalone runtime and terminal channel support
 
-`herdr-mcp` (current Cargo version `1.4.1`; `1.5` is the upcoming release on `main`) is decoupled from any single terminal: a fresh install defaults to `tui` only when a local `herdr` executable is present, and otherwise selects standalone `none` mode, with zero silent fallback between channels. See [Terminal channels & standalone mode](terminal-channels.md).
+`herdr-mcp` (Cargo version `1.6.0`) is decoupled from any single terminal: a fresh install defaults to `tui` only when a local `herdr` executable is present, and otherwise selects standalone `none` mode, with zero silent fallback between channels. See [Terminal channels & standalone mode](terminal-channels.md).
 
-| Runtime / terminal channel | Current `main` (heading toward 1.5) | Notes |
+| Runtime / terminal channel | Current `1.6.0` status | Notes |
 | --- | --- | --- |
 | Standalone mode (`runtime.backend = "none"`) | **Default when `herdr` is absent** | Serves `15` / `18` public tools locally via `workspace_roots` (files, Git, native `herdr_exec*`, `herdr_inspect`, `herdr_methods`, `herdr_call`); `herdr_prompt`/`herdr_since`/`herdr_skill`, reserved `core:`/`tui:` targets, and unselected calls return `terminal_runtime_not_configured`, while built-in `pty` (macOS/Linux/Windows) and registered `tmux`/`rex` endpoints keep their supported capabilities. |
 | Built-in PTY (`pty`) | **macOS, Linux & Windows (`delivered` core writes)** | In-process Unix PTY (macOS/Linux) and Windows ConPTY (`pty:<id>`, `pty_ref_v1|*`) supporting all `12` core verbs (`list`, `get`, `read`, `search`, `wait`, `events`, `run`, `send`, `keys`, `kill`, `label`, `rm`) with shared `toc1.` cursor and `delivered` grade (`put`/`exec` remain Unix-only and return `put_unsupported_platform`/`exec_unsupported_platform` on non-Unix); local loopback only; other unsupported platforms fail closed with `pty_unsupported_platform`. |

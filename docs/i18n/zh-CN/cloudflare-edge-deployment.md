@@ -25,15 +25,15 @@ Herdr / Git / shell
 
 ## 先记住三个原则
 
-### 1. 新安装先用 `workers.dev` bootstrap；有 active zone 时在客户端接入前优先 Custom Domain
+**1. 新安装先用 `workers.dev` bootstrap；有 active zone 时在客户端接入前优先 Custom Domain**
 
 没有域名也能完整安装。Cloudflare Account 已有合适 active zone 时，推荐在 ChatGPT Connector/OAuth 固化前使用专用 Custom Domain；Cloudflare 会自动创建对应 DNS 记录和证书，不需要手工 DNS 配置。
 
-### 2. 工作站只建立出站连接
+**2. 工作站只建立出站连接**
 
 公网不能直接访问本机 `127.0.0.1:8772`。Edge 通过已经认证的 workstation link 把请求送回正确机器。
 
-### 3. 公网 identity 要稳定
+**3. 公网 identity 要稳定**
 
 ChatGPT Connector、OAuth issuer 和 MCP resource 都依赖 public origin。第一次验证成功以后，不要把 Worker 名称或 Custom Domain 当成随手可改的临时变量。
 
@@ -79,13 +79,7 @@ MCP endpoint：
 https://<worker>.<account-subdomain>.workers.dev/mcp
 ```
 
-bootstrap 阶段主要用这个 hostname 证明 Worker 代码健康。如果准备使用 Custom Domain，此时不要先注册最终 ChatGPT Connector；OAuth issuer / `HERDR_MCP_BASE_URL` 必须在客户端接入前与最终 canonical origin 保持一致。
-
-```text
-https://<worker>.<account-subdomain>.workers.dev
-```
-
-不要给 base URL 加 `/mcp`。
+bootstrap 阶段主要用这个 hostname 证明 Worker 代码健康。如果准备使用 Custom Domain，此时不要先注册最终 ChatGPT Connector；OAuth issuer / `HERDR_MCP_BASE_URL` 必须在客户端接入前与最终 canonical origin 保持一致（例如 `https://<worker>.<account-subdomain>.workers.dev`，不要给 base URL 加 `/mcp`）。
 
 ### 部署
 
@@ -109,7 +103,7 @@ pattern = "herdr-mcp.example.com"
 custom_domain = true
 ```
 
-把 `OAUTH_ISSUER` 设置为 `https://herdr-mcp.example.com`，重新部署，并在创建 ChatGPT Connector 前验证该 Custom Domain 的 `/health`、未认证 `/mcp`、OAuth discovery。Cloudflare 会自动创建 DNS 记录与证书。这个 hostname 必须属于 active Cloudflare zone，并且不能与已有 CNAME 或不兼容的 Worker/DNS 用途冲突。
+把 `OAUTH_ISSUER=https://herdr-mcp.example.com` 写入配置后重新部署，并在创建 ChatGPT Connector 前验证该 Custom Domain 的 `/health`、未认证 `/mcp`、OAuth discovery。Cloudflare 会自动创建 DNS 记录与证书。这个 hostname 必须属于 active Cloudflare zone，并且不能与已有 CNAME 或不兼容的 Worker/DNS 用途冲突。
 
 如果没有合适 zone 或用户不想使用域名，则继续把 `workers.dev` 固化为 canonical public origin；这是完整支持的配置，不是安装失败。
 
@@ -254,6 +248,13 @@ local runtime
 ```bash
 bin/herdr-custom-domain-cutover preflight
 bin/herdr-custom-domain-cutover run
+```
+
+如旧 DNS cutover 需要一次性、仅限目标 zone 的 `DNS Write` 临时凭据，可通过以下 helper 管理与回收：
+
+```bash
+bin/herdr-cloudflare-dns-token --verify-only
+bin/herdr-cloudflare-dns-token --revoke
 ```
 
 这里最大的安全要求仍然是：**不对投递状态未知的 DNS/domain mutation 盲重试，而是重新读取 Cloudflare 的真实状态。**

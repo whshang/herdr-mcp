@@ -132,7 +132,7 @@ The private method `herdr_mcp.browser_endpoint.inspect` additionally exposes the
 
 | Operation | CLI | State |
 | --- | --- | --- |
-| `browser_session.create` (ChatGPT, no reasoning effort, no required apps) | `herdr-mcp webchat create` | supported |
+| `browser_session.create` (ChatGPT, no `reasoning_effort`; optional `required_apps` via `--required-app`) | `herdr-mcp webchat create` | supported |
 | `browser_dispatch.submit` (plain message) | `herdr-mcp webchat send` | supported |
 | `browser_dispatch.status` | `herdr-mcp webchat dispatch-status` | supported (read-only) |
 | `browser_session.archive` | `herdr-mcp webchat archive` | supported |
@@ -174,7 +174,8 @@ herdr-mcp webchat create \
   --message "first message for the new conversation" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID]
+  [--work-chain-id WORK_CHAIN_ID] \
+  [--required-app APP_KEYWORD]
 ```
 
 Notes:
@@ -196,9 +197,11 @@ herdr-mcp webchat send \
   --message "next instruction" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID]
+  [--work-chain-id WORK_CHAIN_ID] \
+  [--required-app APP_KEYWORD]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat dispatch-status --work-chain-id WORK_CHAIN_ID
 herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 

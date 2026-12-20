@@ -124,7 +124,7 @@ A candidate becomes active only after validation:
 5. optional runtime version checks pass;
 6. observation checks remain healthy when required.
 
-The current first-party DEV/PROD public Edge contract is **epoch 8 / 19 actions**, while the workstation Runtime Execution Contract is **epoch 5 / 18 tools**. The immediately previous frozen epoch-4 contract and the frozen epoch-2 catalog remain only as bounded rollback/compatibility baselines; epoch 3 is historical only, and the public Edge epoch-3 identity remains a bounded non-DEV/PROD baseline. Exact build hashes are release evidence, not long-lived documentation facts. Activation follows the current frozen contract definitions.
+The current first-party DEV/PROD public Edge contract is **epoch 8 / 19 actions**, while the workstation Runtime Execution Contract is **epoch 6 / 18 tools**. The immediately previous frozen epoch-5 and epoch-4 contracts and the frozen epoch-2 catalog remain only as bounded rollback/compatibility baselines; epoch 3 is historical only, and the public Edge epoch-3 identity remains a bounded non-DEV/PROD baseline. Exact build hashes are release evidence, not long-lived documentation facts. Activation follows the current frozen contract definitions.
 
 ## Runtime upgrade and contract migration are different
 
@@ -194,7 +194,7 @@ The second step still depends on the planned `contract_migration` admission rule
 `herdr-mcp rollback` re-activates the previously installed generation (for example 1.1 → v1.0.4). It is a service rollback, so the platform boundary matters:
 
 - on macOS, a successful install/activation records a ready service rollback (the previous service definition and the previous generation) and `herdr-mcp rollback` revalidates and re-activates it;
-- Linux writes no post-success service rollback record. `herdr-mcp rollback` is macOS-only.
+- on Windows, public `herdr-mcp service rollback` uses `state.db` (`runtime_generations` and `service_rollbacks`) as the single source of truth; Linux writes no post-success service rollback record (`herdr-mcp service rollback --restore-split` handles explicit Linux/Windows topology reversal).
 
 Both sides use state schema 15, so no database restore is needed, and durable state written after the update is not rewound. Inspect the real service/state before relying on it.
 
@@ -400,11 +400,11 @@ From `v1.1.0-rc.9` onward `update apply` is runtime-only: Worker drift is a
 non-fatal `worker_update_required` notice with `next_action:
 herdr-mcp worker update`, and the top-level result reports `ok: true`.
 
-## 1.5 Upgrade Notes: tmux Write Opt-In & Single-Process Service Migration
+## Upgrade Notes: tmux Write Opt-In & Single-Process Service Migration
 
 ### Behavior change: tmux writes are off by default
 
-Starting in 1.5, `herdr_mcp.terminal.{run,send,keys,kill}` against registered `terminals.tmux` endpoints are **disabled by default**. Any write without an explicit opt-in fails closed with `write_opt_in_required`, and capability summaries report write verbs as `unavailable` (`write_opt_in: false`).
+Starting in 1.5+, `herdr_mcp.terminal.{run,send,keys,kill}` against registered `terminals.tmux` endpoints are **disabled by default**. Any write without an explicit opt-in fails closed with `write_opt_in_required`, and capability summaries report write verbs as `unavailable` (`write_opt_in: false`).
 
 If your existing `config.json` already configures `terminals.tmux` and you intend to permit managed pane writes, add those aliases to `terminals.tmux_write_opt_in`:
 
@@ -421,9 +421,9 @@ If your existing `config.json` already configures `terminals.tmux` and you inten
 }
 ```
 
-### Single-process service migration (macOS & Linux)
+### Single-process service migration (macOS, Linux & Windows)
 
-1.5 introduces an explicit single-host layout (`herdr-mcp host run`) that consolidates the legacy split background processes (server, Link, Herdr supervisor, and watchdog) into one protected host process while retaining the macOS TCC broker (`broker_retirement_state`: `retained_compatibility`).
+`herdr-mcp` provides an explicit single-host layout (`herdr-mcp host run`) that consolidates the legacy split background processes (server, Link, Herdr supervisor, and watchdog) into one protected host process while retaining the macOS TCC broker (`broker_retirement_state`: `retained_compatibility`).
 
 **Production migration is owner-run** from an independent local terminal—never from inside a managed `herdr_exec` session (`HERDR_MCP_EXEC_ID` is rejected) and never triggered automatically by CI or an unattended agent.
 
@@ -434,12 +434,14 @@ herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
 herdr-mcp host migrate --execute --app
+herdr-mcp host migrate --restore-bare
 herdr-mcp host migrate --restore-split
 ```
 
-Linux explicit topology rollback (`crates/herdr-mcp/src/linux_service_manager/migration.rs`):
+Linux & Windows explicit rollback (`crates/herdr-mcp/src/linux_service_manager/migration.rs`, `crates/herdr-mcp/src/windows_rollback.rs`):
 
 ```bash
+herdr-mcp service rollback
 herdr-mcp service rollback --restore-split
 ```
 
@@ -448,7 +450,8 @@ Command behavior:
 - `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`: read-only preflight inventory (`preflight_ok`, `preflight_issues`), LaunchAgent/TCC check, and migration journal summary; makes no service changes.
 - `herdr-mcp host migrate --execute`: journaled split-to-single-host cutover. Stages the target generation and single-host plist, backs up the split plists and forward archive, checks TCC authorization (pausing with `tcc_authorization_required` unless granted or overridden with `--force`), stops the old Link/server/supervisor with exit proof before starting the single host, and verifies health and single Link before committing. Any pre-commit failure automatically aborts and restores the split topology; once `cutover_committed=true`, it never auto-restores split.
 - `herdr-mcp host migrate --execute --app`: explicit opt-in switch on macOS (from `split_candidate_v1` or bare `single_host_v1`) to locally signed `~/Applications/Herdr MCP.app` (`single_host_app_v1`; requires `--execute` and cannot combine with `--dry-run`, `--force`, or `--restore-split`). Pauses on the first switch with `authorization_required` (exit code 2) for a one-time Full Disk Access grant via `herdr-mcp permissions grant`; re-running `herdr-mcp host migrate --execute --app` commits the switch, and subsequent updates keep the same local signing identity and TCC authorization.
-- `herdr-mcp host migrate --restore-split`: explicit post-commit reverse migration (cannot combine with `--dry-run`, `--execute`, or `--force`). Uses an independent reverse journal, the forward archive, and a single-host recovery backup to stop the single host, restore split plists, verify plist hashes, MCP, TCC, and single Link, and write non-secret evidence with a production drill checklist; a mid-way failure restores the exact single-host state. Crossing a TCC boundary may require re-authorizing protected-folder access. On Linux, `host migrate` is unsupported; `herdr-mcp service rollback --restore-split` performs the explicit Linux topology reversal.
+- `herdr-mcp host migrate --restore-bare`: explicit macOS recovery from `single_host_app_v1` back to the saved pre-app bare `single_host_v1` generation (cannot combine with `--dry-run`, `--execute`, `--force`, `--app`, or `--restore-split`).
+- `herdr-mcp host migrate --restore-split`: explicit post-commit reverse migration (cannot combine with `--dry-run`, `--execute`, or `--force`). Uses an independent reverse journal, the forward archive, and a single-host recovery backup to stop the single host, restore split plists, verify plist hashes, MCP, TCC, and single Link, and write non-secret evidence with a production drill checklist; a mid-way failure restores the exact single-host state. Crossing a TCC boundary may require re-authorizing protected-folder access. On Linux and Windows, `host migrate` is unsupported; `herdr-mcp service rollback --restore-split` performs the explicit topology reversal, and Windows also exposes `herdr-mcp service rollback` backed by `state.db` (`runtime_generations` + `service_rollbacks`).
 - Windows physical-machine migration constraint: commands invoked via `hc exec` / `hc run` run inside a Job Object that terminates descendant processes spawned by `install` when the command exits; live Windows `install` runs must detach from that job via `Win32_Process::Create` (for example `Invoke-CimMethod Win32_Process Create`).
 
 ## Acceptance criteria

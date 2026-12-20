@@ -37,53 +37,13 @@ ChatGPT 发起请求，服务器返回结果。
 10:20  测试完成
 ```
 
-10:20 时，原来的网页回合已经结束。MCP 本身不会主动打开一个新的 ChatGPT 回合。
-
-## 两条连接组成完整系统
-
-herdr-mcp 有两条方向相反的通道：
-
-### 下行：能力通道
+10:20 时，原来的网页回合已经结束。MCP 本身不会主动打开一个新的 ChatGPT 回合。herdr-mcp 通过两条方向相反的通道组成完整系统：下行能力通道（`ChatGPT → MCP + OAuth → Edge → herdr-mcp → 本地工作站`）负责文件读取、Patch、Git、Shell 与 Agent 调度；上行连续性通道（`Herdr → events → runtime → local IPC → Browser extension → 网页会话`）负责 Agent working 进度、settled 收工通知、页面恢复、长对话接力与自动继续。
 
 ```text
-ChatGPT
-  ↓
-MCP + OAuth
-  ↓
-Edge
-  ↓
-herdr-mcp
-  ↓
-本地工作站
+ChatGPT ──(MCP + OAuth / Edge / herdr-mcp)──► 本地工作站
+   ▲                                              │
+   └──── Browser extension ◄── local IPC ◄── Herdr events
 ```
-
-负责：
-
-- 文件读取；
-- Patch；
-- Git；
-- Shell；
-- Agent 调度。
-
-### 上行：连续性通道
-
-```text
-Herdr
-  ↓ events
-runtime
-  ↓ local IPC
-Browser extension
-  ↓
-网页会话
-```
-
-负责：
-
-- Agent working 进度；
-- settled 收工通知；
-- 页面恢复；
-- 长对话接力；
-- 自动继续。
 
 ## 扩展不是第二个 Agent
 
@@ -97,11 +57,21 @@ Browser extension
 
 真正的推理仍然由 Web AI 或本地 Agent 完成。
 
+## 为什么绑定的是 workspace，而不是 Agent
+
+扩展绑定的是整个 Herdr workspace，而不是某个易逝的单个 Agent 进程，因此跨多个 pane 的协同工作能共享同一上下文边界。
+
+## Progress 与 Settled 事件
+
 这也是浏览器扩展最核心的存在理由。ChatGPT 在一个工具回合里可以把任务派给 Agent，但助手回复发出后，Web Planner 不能继续在后台轮询；Herdr 也不能直接反向启动新的模型推理回合。因此扩展把本机状态变化当作“继续推理”的触发信号：有真实新输出时可以发送有界 progress；`working → idle/done/blocked` 只唤醒一次；浏览器或 runtime 暂时断开时，重连还能补发离线期间发生的 settle。收到 wake 后，Web Planner 必须重新读取实时 Herdr/Git 状态，审查 Agent 产出和 diff；独立 branch/worktree 的完成结果在确认后再 cherry-pick/合并，并运行当前任务需要的验收。阻塞、失败、超时类结果继续诊断；wake 本身不能作为“任务已完成”的证据。
 
 这套行为也是 Rust/runtime 迭代必须保持的兼容契约。只要修改本地 runtime、Native Messaging 或事件传输，就要继续保证 browser binding、settle 单次唤醒、progress 去重、旧 source 拒绝、Native Messaging 信任边界、handoff/queue 迁移和扩展版本一致性这些回归项。
 
+## 浏览器恢复
+
 ChatGPT Project 里，连续性的 binding 不再依赖某一个 conversation。workspace 直接绑定稳定 `project_id`，所以可以在 Project 首页先绑定；具体 `/c/<id>` 只作为当前 `active_conv_key`，决定 progress/continue 应投递到哪里。接力时 Project binding 与 continuity id 都不搬家，只在新 seed 确认后切换 active target。
+
+## 会话接力（Rollover）
 
 从 0.4.2 开始，已绑定会话的 finalized user / assistant turn 会通过 Native Messaging 增量写入本机 Rust `state.db` 的 Continuity Journal。浏览器准备接力时会实时向 Rust 确认当前 `continuity_id` 仍存在；确认成功后，新会话只需要携带这个 ID，并通过现有 `herdr_call(method="continuity.resume", ...)` 恢复有界的最近工作上下文，再重新检查实时 Herdr、runtime 与 Git 状态。
 
@@ -143,43 +113,7 @@ herdr-mcp runtime
 
 浏览器不保存 Herdr bearer，也不需要把扩展连接暴露到公网 Worker。
 
-公网 Edge 服务的是 ChatGPT → workstation；本机 IPC 服务的是 browser → local runtime。
-
-## 长任务工作流
-
-推荐模式：
-
-```text
-提出目标
- ↓
-ChatGPT 分析
- ↓
-修改代码 / 派 Agent
- ↓
-离开电脑
- ↓
-Agent 完成
- ↓
-浏览器收到状态
- ↓
-继续当前工作
-```
-
-这让几个小时的软件任务可以保持连续，而不是要求人一直盯着终端。
-
-## 自动化边界
-
-自动继续不是无限循环点击。
-
-系统会检查：
-
-- workspace 是否绑定；
-- Agent 是否真的发生状态变化；
-- 是否存在未确认 mutation；
-- 页面是否仍在生成；
-- 是否满足 Project / conversation Auto 设置。
-
-高风险动作保持显式边界。
+公网 Edge 服务的是 ChatGPT → workstation；本机 IPC 服务的是 browser → local runtime。几个小时的软件任务可以借助这两条通道保持连续，而自动化也会检查 workspace 绑定、状态变化、未确认 mutation、页面生成态以及 Project / conversation Auto 设置，对高风险动作保持显式边界。
 
 ## Continuity 只是扩展的一个产品面
 
@@ -249,19 +183,7 @@ Herdr workspace
 
 某个 pane settled，但同 workspace 还有其他 Agent working，属于**局部进展**；整个 workspace 不再有 working Agent 时，才是范围收工。
 
-收工事件会停止 progress timer，并唤醒网页 planner 重新检查 Git、测试和 Agent 输出。
-
-## 为什么回推不是“直接告诉模型已经成功”
-
-Herdr 事件只证明本地状态变化，不证明任务满足验收标准。
-
-扩展注入的继续消息应该促使 Web planner：
-
-1. 重新读取 live state；
-2. 检查具体输出 / Git / tests；
-3. 决定继续实现、返工、提交还是收尾。
-
-所以 continuity 是调度信号，不是业务结论。
+收工事件会停止 progress timer，并唤醒网页 planner 重新检查 Git、测试和 Agent 输出。Herdr 事件只证明本地状态变化，不证明任务满足验收标准：扩展注入的继续消息应该促使 Web planner 重新读取 live state，检查具体输出 / Git / tests，再决定继续实现、返工、提交还是收尾（continuity 是调度信号，不是业务结论）。
 
 ## HUD 的人工控制
 
@@ -398,23 +320,13 @@ Goal 模式直接由 LLM Goal Supervisor 在 Work Memory/TODO evidence 与确定
 - 同源 conversation snapshot 的 `current_node` / assistant message；
 - message id、文本长度、状态和更新时间。
 
-### server ahead
+**server ahead**：服务端 message 更晚，或者同一 message 的服务端文本明显更长，说明浏览器视图陈旧。安全条件满足时只 reload 一次，目的是同步已经存在的服务端结果，不是重新提交任务。
 
-服务端 message 更晚，或者同一 message 的服务端文本明显更长，说明浏览器视图陈旧。
+**server stalled**：服务端自己也显示 assistant 尚未完成，而且一段时间没有更新。扩展会更保守地等待，再允许一次 reload。
 
-安全条件满足时只 reload 一次，目的是同步已经存在的服务端结果，不是重新提交任务。
+**synced**：服务端和 DOM 一致且回合已结束，不执行恢复，交给正常 LLM 判断 / settled 流程。
 
-### server stalled
-
-服务端自己也显示 assistant 尚未完成，而且一段时间没有更新。扩展会更保守地等待，再允许一次 reload。
-
-### synced
-
-服务端和 DOM 一致且回合已结束，不执行恢复，交给正常 LLM 判断 / settled 流程。
-
-### unknown
-
-snapshot 接口失败、超时或结构不确定时 fail closed，不凭时间差猜测。
+**unknown**：snapshot 接口失败、超时或结构不确定时 fail closed，不凭时间差猜测。
 
 ## ChatGPT 显式“消息发送超时”
 
@@ -454,7 +366,7 @@ ChatGPT 还会虚拟化旧 DOM，所以“当前页面只挂着 5 条消息”�
 扩展使用保守的压力估算：
 
 - 可见用户/助手文本的近似 token；
-- `[data-testid="conversation-turn-N"]` 的最大绝对 turn 序号；
+- `[data-testid="conversation-turn-N"]`（`conversation-turn-N`）的最大绝对 turn 序号；
 - 持久化的只增不减 message-count floor；
 - 为 Project/system/tool payload 等不可见上下文预留余量。
 

@@ -26,7 +26,7 @@ browser continuity
 
 ## macOS のファイルアクセスと画面収録の権限
 
-macOS はデスクトップ、書類、ダウンロードなどの保護された場所へのファイルアクセスやフルディスクアクセスと、画面収録の権限を別々に管理します。file/Git tool が `macos_tcc_access_blocked` を返した場合は `herdr-mcp permissions status` を確認し、`needs_setup` なら `herdr-mcp permissions setup` を実行して、指示に従いシステム設定で `herdr-mcp-broker` を許可した後、`herdr-mcp permissions verify` を実行します。`not_found` だけではファイルが存在しないと断定できません。デスクトップ、書類、ダウンロードなど保護されたパスでは、rotating runtime は設計上そのパスを解決できないため、同じアクセス遮断が `not_found` として現れることがあります。パスが無いと判断する前に `herdr-mcp permissions status` で権限状態を確認してください。固定された broker revision は既存のファイルアクセス許可を維持できますが、Herdr TUI の画面収録は許可しません。
+macOS はデスクトップ、書類、ダウンロードなどの保護された場所へのファイルアクセスやフルディスクアクセスと、画面収録の権限を別々に管理します。file/Git tool が `macos_tcc_access_blocked` を返した場合は `herdr-mcp permissions status` を確認し、`needs_setup` なら `herdr-mcp permissions grant`（または `herdr-mcp permissions setup`）を実行して、指示に従いシステム設定で `herdr-mcp-broker` を許可した後、`herdr-mcp permissions verify` を実行します。`not_found` だけではファイルが存在しないと断定できません。デスクトップ、書類、ダウンロードなど保護されたパスでは、rotating runtime は設計上そのパスを解決できないため、同じアクセス遮断が `not_found` として現れることがあります。パスが無いと判断する前に `herdr-mcp permissions status` で権限状態を確認してください。固定された broker revision は既存のファイルアクセス許可を維持できますが、Herdr TUI の画面収録は許可しません。
 
 更新後に Herdr TUI の画面収録が動かなくなった場合は、まず使用中の実行ファイルとリンク先を確認します。
 
@@ -101,6 +101,7 @@ Link は環境にすでに存在するプロキシを再利用します。解決
 ```text
 HERDR_LINK_PROXY > HTTPS_PROXY/https_proxy > HTTP_PROXY/http_proxy > ALL_PROXY/all_proxy
   > macOS system proxy (scutil --proxy: HTTPS, then HTTP, then SOCKS)
+  > Windows system proxy (WinHTTP / Internet Settings)
 ```
 
 `workers.dev` に到達できないときに重要な詳細：
@@ -399,7 +400,7 @@ updater は `api.github.com` から release メタデータと attestation を�
 | `delivery_accepted` | 上限グレードが `accepted` のプロバイダ（TUI 書き込み、または Rex の `keys`/`kill`）で書き込みが受理された | 誠実な結果グレード（`ok: false`、`delivery_state: "accepted"`）です。盲目的に再試行せず、live 状態／出力を確認してください |
 | `pty_unsupported_platform` | 非対応 OS 上で組み込み `pty` プロバイダを指定した | 組み込み `pty` は macOS・Linux・Windows（ConPTY）に対応しています。その他の非対応プラットフォームでは `workspace_roots`・`herdr-core`・`tui`・`herdr_exec*` を利用してください |
 | `creation_receipt_missing` | 既存または置換済みのペイン／ブロック／端末に対し、有効な作成受領証なしで `send`/`keys`/`kill`/`label`/`rm` を実行した | 本ランタイムが `terminal.run` で作成した対象のみ操作できます。TUI では同じ `pane_id` を再利用する置換後ペインも拒否されます |
-| `write_refused` | 対象プロバイダがその動詞に未対応（非 `pty` での `wait`/`events`/`label`、または `tui`/`tmux`/`rex` での `rm` 等）、または書き込みセレクタが未指定 | [端末チャネルと単体動作モード](terminal-channels.md)の `TERMINAL_VERB_DESCRIPTORS` マトリクスを確認してください。暗黙フォールバックは行われません |
+| `write_refused` | 対象プロバイダがその動詞に未対応（`tui` での `label`、`tui`/`tmux`/`rex` での `rm`、非 `tui` での `dispatch_agent`、非 `rex` での `view.format`/`view.blob_read` 等）、または書き込みセレクタが未指定 | [端末チャネルと単体動作モード](terminal-channels.md)の `TERMINAL_VERB_DESCRIPTORS` マトリクスを確認してください。暗黙フォールバックは行われません |
 | `tmux_hooks_present` | 登録済み `tmux` エンドポイントに禁止された `after-*` hook が設定されている | 対象 tmux サーバーの `after-*` hook を除去してから再試行してください |
 | `cross_machine_unsupported` | `herdr_mcp.terminal.*` に空でない `machine` パラメータを渡した | マシン間のルーティングには `machine` ではなく Edge 層の `device_id` を使用してください |
 

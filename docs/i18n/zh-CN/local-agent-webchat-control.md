@@ -132,7 +132,7 @@ herdr-mcp webchat inspect SESSION_REF
 
 | 操作 | CLI | 状态 |
 | --- | --- | --- |
-| `browser_session.create`（ChatGPT，不带 reasoning effort、不带 required apps） | `herdr-mcp webchat create` | 支持 |
+| `browser_session.create`（ChatGPT，不支持 `reasoning_effort`；支持可选 `required_apps` / `--required-app`） | `herdr-mcp webchat create` | 支持 |
 | `browser_dispatch.submit`（普通消息） | `herdr-mcp webchat send` | 支持 |
 | `browser_dispatch.status` | `herdr-mcp webchat dispatch-status` | 支持（只读） |
 | `browser_session.archive` | `herdr-mcp webchat archive` | 支持 |
@@ -174,7 +174,8 @@ herdr-mcp webchat create \
   --message "新会话的第一条消息" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID]
+  [--work-chain-id WORK_CHAIN_ID] \
+  [--required-app APP_KEYWORD]
 ```
 
 说明：
@@ -196,9 +197,11 @@ herdr-mcp webchat send \
   --message "下一条指令" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID]
+  [--work-chain-id WORK_CHAIN_ID] \
+  [--required-app APP_KEYWORD]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat dispatch-status --work-chain-id WORK_CHAIN_ID
 herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 

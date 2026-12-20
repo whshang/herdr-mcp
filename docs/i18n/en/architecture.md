@@ -18,7 +18,7 @@ Cloudflare Edge (OAuth · device_id routing)
       ▼
 herdr-mcp local service (18 public tools · safety gates · durable ledger)
       ├── workspace_roots: files / Git / native exec (works in none mode)
-      ├── herdr_mcp.terminal.*: built-in pty: (macOS/Linux) + core: / tui: / rex: / tmux:
+      ├── herdr_mcp.terminal.*: built-in pty: (macOS/Linux/Windows) + core: / tui: / rex: / tmux:
       └── Native Messaging (0600 socket) ──► optional browser extension
 ```
 
@@ -47,7 +47,7 @@ The workstation Runtime Execution Contract is **epoch 6 / 18 tools**, and the fi
 
 | Category | Public tools | Standalone `none` mode |
 | --- | --- | --- |
-| Inspection & discovery | `herdr_inspect`, `herdr_methods`, `herdr_call` | Fully available (`herdr_call` includes built-in `pty` on macOS/Linux and registered `tmux`/`rex` endpoints) |
+| Inspection & discovery | `herdr_inspect`, `herdr_methods`, `herdr_call` | Fully available (`herdr_call` includes built-in `pty` on macOS/Linux/Windows and registered `tmux`/`rex` endpoints) |
 | Files & search | `herdr_fs_read`, `herdr_fs_list`, `herdr_fs_grep`, `herdr_fs_image`, `herdr_fs_write`, `herdr_fs_edit`, `herdr_fs_patch` | Fully available over validated `workspace_roots` |
 | Git & execution | `herdr_git`, `herdr_exec`, `herdr_exec_start`, `herdr_exec_read`, `herdr_exec_kill` | Fully available over validated `workspace_roots` + native `ExecRegistry` |
 | Legacy terminal agent lifecycle | `herdr_prompt`, `herdr_since`, `herdr_skill` | Returns `terminal_runtime_not_configured` (requires `tui` or `herdr-core`) |

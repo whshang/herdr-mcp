@@ -143,7 +143,7 @@ Epoch 8 验收：查询当前 Connector 指向的 Worker `/info`，确认 `publi
 
 Herdr 原生 Socket API 有大量方法。把每个方法都变成 MCP tool，会让 ChatGPT 每轮携带大量 schema，也让工具选择变得困难。
 
-ChatGPT 常用的是：
+ChatGPT 常用的是：`herdr_inspect`、`herdr_since`、`herdr_fs_*`、`herdr_git`、`herdr_exec*`、`herdr_prompt`（以及按需调用的 `herdr_methods` / `herdr_call`）：
 
 ```text
 herdr_inspect
@@ -154,7 +154,7 @@ herdr_exec*
 herdr_prompt
 ```
 
-低频 Herdr 原生能力再由 `herdr_methods` → `herdr_call` 动态发现。
+低频 Herdr 原生能力再由 `herdr_methods` → `herdr_call` 动态发现（整体边界见 [架构](architecture.md)）。
 
 所以 `tools/list` 很短，但能力并没有被裁掉。
 
@@ -194,17 +194,15 @@ ChatGPT 对写入或有风险的 App action 可能显示确认 UI。这个行为
 
 详见 [浏览器连续工作](browser-continuity.md) 与 [自动继续、恢复和接力](browser-continuity.md)。
 
-## Streamable HTTP 与 ChatGPT 兼容层
+**Streamable HTTP 与 ChatGPT 兼容层**（以下属于维护者参考，普通用户不需要为了连接成功理解全部细节。）
 
-下面属于维护者参考，普通用户不需要为了连接成功理解全部细节。
-
-### ChatGPT 路径保持无状态
+**ChatGPT 路径保持无状态**
 
 herdr-mcp 对 ChatGPT 的 MCP HTTP 路径不依赖长期 `Mcp-Session-Id`。实践中，runtime 重启后客户端继续复用 stale session id 会产生 `Session terminated` 一类假故障。
 
 长命令状态由 `herdr_exec_start/read/kill` 独立管理，不需要绑定 MCP HTTP session 生命周期。
 
-### initialize / tools/list
+**initialize / tools/list**
 
 ChatGPT MCP 客户端对协议版本和响应形态有明确兼容需求。项目的兼容层负责：
 
@@ -216,7 +214,7 @@ ChatGPT MCP 客户端对协议版本和响应形态有明确兼容需求。项�
 
 不要为了修一个客户端兼容问题把公共 tool schema 随意改掉。
 
-### schema 是一个整体
+**schema 是一个整体**
 
 一个不兼容的 `inputSchema` 可能导致 ChatGPT 拒绝整份 tool catalog。历史上需要特别谨慎的 JSON Schema 结构包括自由对象、某些 `additionalProperties` 形态以及客户端不接受的约束关键字。
 

@@ -22,7 +22,7 @@ herdr_inspect
 ローカルの事実に基づく回答
 ```
 
-単体 `none` モードでは、`herdr_inspect` が検証済み `workspace_roots` の構成を返します。`herdr_call` で `herdr_mcp.terminal.list` を呼ぶと、組み込み `pty`（macOS/Linux）や有効な `herdr-core`・`tui`・登録済み `tmux` / `rex` エンドポイントを一覧できます。`workstation_offline`、0 tools、OAuth ループ、`terminal_runtime_not_configured` が出た場合は先に[トラブルシューティング](troubleshooting.md)を確認してください。
+単体 `none` モードでは、`herdr_inspect` が検証済み `workspace_roots` の構成を返します。`herdr_call` で `herdr_mcp.terminal.list` を呼ぶと、組み込み `pty`（macOS/Linux/Windows）や有効な `herdr-core`・`tui`・登録済み `tmux` / `rex` エンドポイントを一覧できます（ローカルでは `hm ls` / `hm read` / `hm status` でも同じ端末操作を行えます）。`workstation_offline`、0 tools、OAuth ループ、`terminal_runtime_not_configured` が出た場合は先に[トラブルシューティング](troubleshooting.md)を確認してください。
 
 ## 2. 決定的で小さな修正を行う
 

@@ -95,7 +95,12 @@ Side Panel 隐藏时会减少无意义 DOM 工作；重新可见或事件流重�
 | Pinned Target | Control Center 下一条人工控制明确针对哪个 pane / Agent | **不会** |
 | Herdr Focus | 人当前在 Herdr 桌面里看的是哪个 pane | 会 |
 
-例如：ChatGPT Project 可以绑定 `wD7`，但你在 Control Center 里明确 pin `wD7:p2`。
+例如：ChatGPT Project 可以绑定 `wD7`，但你在 Control Center 里明确 pin `wD7:p2`（pane `p2`）：
+
+```text
+Pinned target: wD7:p2
+即使 Herdr Focus 切换到 wD7:p3，Control Center 下一条人工控制仍指向 p2
+```
 
 即使随后人在 Herdr 中点击了 `wD7:p3`，控制中心也不能偷偷把目标改成 `p3`。
 
@@ -191,7 +196,7 @@ Prompt 还复用 `agent.prompt` 已有的持久化 idempotency/op record，而�
 
 `调整当前任务`比 Prompt 更严格：只有 runtime 的 `control_capabilities.steer.available` 为 true 时 UI 才显示它。它**不会**在 steer 失败时偷偷退化成 `agent.prompt`，再把结果写成“已 steer”。
 
-对于 Codex，provider-native 同一 active turn 的 `turn/steer` 至少需要把所选 Herdr pane 权威映射到 app-server control endpoint、`threadId` 和当前 `expectedTurnId`。当前 Herdr pane/session metadata 并没有这些关联。因此目前 UI 通常不会显示“调整当前任务”。
+对于 Codex，provider-native 同一 active turn 的 `turn/steer` 至少需要把所选 Herdr pane 权威映射到 app-server control endpoint、`threadId` 和当前 `expectedTurnId`（否则返回 `no_active_turn` 或 `unsupported_provider`）。当前 Herdr pane/session metadata 并没有这些关联。因此目前 UI 通常不会显示“调整当前任务”。
 
 仅看到 `~/.codex/ipc/ipc.sock` 文件不能证明可 steer：socket 可能已经 stale、可能属于别的 client/session，而且它本身既不标识目标 thread，也不提供 expected active turn。只有这些身份能够端到端证明时，才会开放真正的 provider steer。
 

@@ -199,3 +199,52 @@ test("user checks the terminal provider capability matrix | Given TERMINAL_VERB_
     }
   }
 });
+
+test("user follows built-in Skill and multilingual CLI guidance | Given the herdr-mcp Skill assets and trilingual docs | When command, version, and safety facts are checked | Then hm CLI, loopback_open, required-app, pipe refs, write_refused, Windows proxy/PTY, and 1.6.0 facts stay aligned", () => {
+  const resources = read("assets/local-agent-skill/herdr-mcp/references/resources.md");
+  assert.doesNotMatch(resources, /~\/\.agents\/skills\/herdr\/SKILL\.md/);
+  assert.match(resources, /references\/herdr-runtime\.md/);
+
+  const runtimeRef = read("assets/local-agent-skill/herdr-mcp/references/herdr-runtime.md");
+  const webchatRef = read("assets/local-agent-skill/herdr-mcp/references/webchat-control.md");
+  const browserRef = read("assets/local-agent-skill/herdr-mcp/references/browser-control.md");
+  for (const [name, content] of [
+    ["herdr-runtime.md", runtimeRef],
+    ["webchat-control.md", webchatRef],
+    ["browser-control.md", browserRef],
+  ]) {
+    assert.doesNotMatch(content, /#1111|#617|2026-10-11/, `${name} must not expose internal issue numbers or timestamps`);
+  }
+
+  for (const badPrefix of ["core_ref_v1:", "tui_ref_v1:", "tmux_ref_v1:", "rex_ref_v1:"]) {
+    assert.equal(runtimeRef.includes(badPrefix), false, `herdr-runtime.md must use pipe separator instead of ${badPrefix}`);
+  }
+  for (const token of ["core_ref_v1|*", "pty_ref_v1|*", "hm ls", "herdr-mcp mcp-stdio", "Windows"]) {
+    assert.ok(runtimeRef.includes(token), `herdr-runtime.md must document ${token}`);
+  }
+
+  assert.doesNotMatch(webchatRef, /webchat create`? or `?webchat send/);
+  assert.match(webchatRef, /webchat create[^\n]*--required-app|--required-app[^\n]*webchat create/);
+  assert.match(webchatRef, /dispatch_submit|dispatch\.submit|webchat send/);
+
+  for (const locale of LOCALES) {
+    const webchatDoc = read(`docs/i18n/${locale}/local-agent-webchat-control.md`);
+    assert.doesNotMatch(webchatDoc, /browser_session\.create[^\n]*no required apps/);
+    assert.match(webchatDoc, /required_apps/);
+
+    const cliDoc = read(`docs/i18n/${locale}/cli-reference.md`);
+    for (const token of ["hm ", "loopback_open", "host migrate --restore-bare", "mcp-stdio"]) {
+      assert.ok(cliDoc.includes(token), `${locale}/cli-reference.md must document ${token}`);
+    }
+    assert.doesNotMatch(cliDoc, /\(1\.5 [^)]*\)/);
+
+    const triage = read(`docs/i18n/${locale}/troubleshooting.md`);
+    assert.doesNotMatch(triage, /wait`?\/`?events`?\/`?label/);
+    assert.match(triage, /Windows/);
+
+    for (const slug of ["terminal-channels", "overview", "platform-support-matrix"]) {
+      const doc = read(`docs/i18n/${locale}/${slug}.md`);
+      assert.doesNotMatch(doc, /1\.4\.1|upcoming 1\.5|heading toward 1\.5|即将发布的 1\.5|公開予定の 1\.5/);
+    }
+  }
+});

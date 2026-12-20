@@ -1,8 +1,8 @@
 # 端末チャネルと単体動作モード
 
-*herdr-mcp 1.5 は特定のターミナルに依存しない汎用サービスです。単体で導入・実行でき、組み込み `pty`・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux を誠実な結果グレード付きで統合します。*
+*herdr-mcp 1.6.0 は特定のターミナルに依存しない汎用サービスです。単体で導入・実行でき、組み込み `pty`・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux を誠実な結果グレード付きで統合します。*
 
-> **バージョン注記:** 現在の Cargo パッケージバージョンは `1.4.1` であり、`1.5` は `main` ブランチで予定されている次期リリースです。本ページに記載の技術仕様はすべて現在の `main` ソースコードで確認済みです（`crates/herdr-mcp/src/terminal_router.rs` の `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs`、`crates/herdr-mcp/src/runtime_adapter.rs`）。
+> **バージョン注記:** Cargo パッケージバージョンは `1.6.0` です。本ページに記載の技術仕様はすべて現在の `main` ソースコードで確認済みです（`crates/herdr-mcp/src/terminal_router.rs` の `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs`、`crates/herdr-mcp/src/runtime_adapter.rs`）。
 
 ## 単体汎用サービス：`runtime.backend` と `workspace_roots`
 
@@ -46,7 +46,7 @@
 
 ## プロバイダ中立エントリ：`herdr_mcp.terminal.*`
 
-5 つの端末プロバイダは `herdr_mcp.terminal.*` 名前空間の単一ルータを共有します：
+5 つの端末プロバイダは `herdr_mcp.terminal.*` 名前空間の単一ルータを共有します（ローカルの日常操作は `hm` CLI の `hm ls` / `hm read` / `hm run` / `hm send` / `hm keys` / `hm attach` / `hm wait` でも利用できます）：
 
 - **読み取り動詞**：`list`、`get`、`read`、`search`、`wait`、`events`（集約ファンアウトは `15` 秒の共通デッドラインを持ち、単一エンドポイント障害時は部分結果を返し、単一ターゲット呼び出しは fail-closed で失敗します。`terminal.get` は本文を読まずメタデータと世代のみを返します）；
 - **書き込み動詞**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex`、`pty` が対応）、`rm`（`herdr-core` と `pty`）、`put`、`exec`（5 プロバイダ共通）、および `dispatch_agent`（`tui` のみ）。`put`、`exec`、`dispatch_agent` でターゲットセレクタ（`target`、`terminal_ref`、`backend_instance`、`expected_generation`）を指定する場合は、`herdr_call` のトップレベル引数として安定した `client_request_id`（`method` や `params` と同階層、`params` 内にネストしない）が必須であり、未指定時は `invalid_params` / `not_delivered` で fail-closed 拒否されます；

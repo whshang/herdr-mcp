@@ -132,7 +132,7 @@ herdr-mcp webchat inspect SESSION_REF
 
 | 操作 | CLI | 状態 |
 | --- | --- | --- |
-| `browser_session.create`（ChatGPT、reasoning effort なし、required apps なし） | `herdr-mcp webchat create` | 対応 |
+| `browser_session.create`（ChatGPT、`reasoning_effort` 非対応、任意の `required_apps` は `--required-app` で対応） | `herdr-mcp webchat create` | 対応 |
 | `browser_dispatch.submit`（通常メッセージ） | `herdr-mcp webchat send` | 対応 |
 | `browser_dispatch.status` | `herdr-mcp webchat dispatch-status` | 対応（読み取り専用） |
 | `browser_session.archive` | `herdr-mcp webchat archive` | 対応 |
@@ -174,7 +174,8 @@ herdr-mcp webchat create \
   --message "新しい会話の最初のメッセージ" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID]
+  [--work-chain-id WORK_CHAIN_ID] \
+  [--required-app APP_KEYWORD]
 ```
 
 補足：
@@ -196,9 +197,11 @@ herdr-mcp webchat send \
   --message "次の指示" \
   --expected-generation OBSERVATION_GENERATION \
   --idempotency-key ONE_STABLE_KEY \
-  [--work-chain-id WORK_CHAIN_ID]
+  [--work-chain-id WORK_CHAIN_ID] \
+  [--required-app APP_KEYWORD]
 
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat dispatch-status --work-chain-id WORK_CHAIN_ID
 herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 
