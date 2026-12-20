@@ -17,7 +17,7 @@ use crate::instance::{DEFAULT_RUNTIME_PORT, InstanceId};
 use crate::paths::RuntimePaths;
 
 use super::daemon::{
-    DaemonConfigError, LinkDaemonConfig, read_link_daemon_config, run_link_daemon,
+    DaemonConfigError, LinkDaemonConfig, read_link_daemon_config_with_auth, run_link_daemon,
 };
 use super::local_mcp::{default_endpoint_for_port, endpoint_targets_port};
 
@@ -42,16 +42,17 @@ const SERVER_PLIST_REL: &str = "Library/LaunchAgents/dev.herdr-mcp.server.plist"
 pub fn run() -> Result<ExitCode, String> {
     #[cfg(target_os = "macos")]
     precheck_bridge_admission_from_env(&env_map_from_process())?;
-    let config = load_link_run_config().map_err(|error| error.to_string())?;
+    let mut config = load_link_run_config().map_err(|error| error.to_string())?;
     let lock_dir = config
         .runtime_control_path
         .parent()
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     #[cfg(target_os = "macos")]
-    crate::updater::precheck_bridge_admission_for_link_start(&[lock_dir])
+    crate::updater::precheck_bridge_admission_for_link_start(&[lock_dir.as_path()])
         .map_err(|error| format!("herdr-mcp link run: {error}"))?;
     let _owner_lock = match super::ownership::LinkOwnerLock::try_acquire(
-        lock_dir,
+        &lock_dir,
         "link_run",
         &config.workstation_id,
         None,
@@ -88,6 +89,7 @@ pub fn run() -> Result<ExitCode, String> {
             return Err(format!("herdr-mcp link run: {error}"));
         }
     }
+    maybe_self_claim_on_startup_in(&lock_dir, &mut config);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -294,18 +296,111 @@ fn load_link_config_for_host_from_env(
     {
         env_map.insert("HERDR_LINK_UPSTREAM_ORIGIN".to_owned(), upstream);
     }
-    if optional_trimmed(&env_map, "HERDR_LINK_TOKEN").is_none() {
-        let token = if let Some(instance_name) = paths.instance.name() {
-            load_isolated_link_token(&env_map, instance_name, Some(&paths.config_dir))
+    let preloaded_auth = if optional_trimmed(&env_map, "HERDR_LINK_TOKEN").is_none() {
+        let auth = if let Some(instance_name) = paths.instance.name() {
+            load_isolated_link_auth(&env_map, instance_name, Some(&paths.config_dir))
                 .map_err(|error| format!("host link config: {error}"))?
         } else {
-            load_link_token_from_keychain(&env_map).map_err(|error| error.to_string())?
+            load_link_auth_from_keychain(&env_map).map_err(|error| error.to_string())?
         };
-        env_map.insert("HERDR_LINK_TOKEN".to_owned(), token);
-    }
-    read_link_daemon_config(&env_map)
+        Some(auth)
+    } else {
+        None
+    };
+    read_link_daemon_config_with_auth(&env_map, preloaded_auth)
         .map(Some)
         .map_err(|error| error.to_string())
+}
+
+pub(crate) fn maybe_self_claim_on_startup_in(config_dir: &Path, config: &mut LinkDaemonConfig) {
+    let origin = config
+        .public_origin
+        .as_deref()
+        .filter(|value| value.starts_with("https://"))
+        .map(str::to_owned)
+        .or_else(|| {
+            let mut url = url::Url::parse(&config.edge_url).ok()?;
+            if url.scheme() != "wss" {
+                return None;
+            }
+            url.set_scheme("https").ok()?;
+            let host = url.host_str()?.to_owned();
+            let port_suffix = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            Some(format!("https://{host}{port_suffix}"))
+        });
+    let Some(edge_origin) = origin else {
+        return;
+    };
+    let account = current_username();
+    let isolated = env::var("HERDR_MCP_INSTANCE")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "default");
+    maybe_self_claim_on_startup_with_origin(config_dir, &edge_origin, &account, isolated, config);
+}
+
+pub(crate) fn maybe_self_claim_on_startup_with_origin(
+    config_dir: &Path,
+    edge_origin: &str,
+    account: &str,
+    isolated: bool,
+    config: &mut LinkDaemonConfig,
+) {
+    let Some(bearer) = config.device_auth.bearer_secret().map(str::to_owned) else {
+        return;
+    };
+    if config.device_auth.ed25519_keypair().is_some() {
+        return;
+    }
+    if crate::device_auth::validate_canonical_device_secret_str(&bearer).is_err() {
+        return;
+    }
+    if crate::config::normalize_device_id(&config.workstation_id).is_err() {
+        return;
+    }
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    match crate::device_auth::self_claim_public_key_blocking(
+        &client,
+        edge_origin,
+        &config.workstation_id,
+        &bearer,
+        config_dir,
+        account,
+        isolated,
+    ) {
+        Ok((crate::device_auth::SelfClaimOutcome::Claimed { .. }, Some(kp))) => {
+            if let Ok(upgraded) =
+                crate::device_auth::DeviceAuthMaterial::from_bearer_and_ed25519(bearer, kp)
+            {
+                config.device_auth = upgraded;
+            }
+        }
+        Ok((
+            crate::device_auth::SelfClaimOutcome::HijackConflict {
+                existing_key_fingerprint,
+                attempted_key_fingerprint,
+                alert_id,
+            },
+            _,
+        )) => {
+            eprintln!(
+                "[herdr-link] warn self-claim rejected (409 public_key_already_bound): device={} existing_fingerprint={} attempted_fingerprint={} alert_id={}; keeping existing bearer auth",
+                config.workstation_id,
+                existing_key_fingerprint.as_deref().unwrap_or("unknown"),
+                attempted_key_fingerprint.as_deref().unwrap_or("unknown"),
+                alert_id.as_deref().unwrap_or("none"),
+            );
+        }
+        Ok((crate::device_auth::SelfClaimOutcome::UnsupportedDowngradeToBearer { .. }, _))
+        | Ok((_, None))
+        | Err(_) => {}
+    }
 }
 
 /// Preflight Edge `/health` for single-host Link task.
@@ -335,8 +430,8 @@ pub fn load_link_run_config() -> Result<LinkDaemonConfig, DaemonConfigError> {
 fn load_link_run_config_from_env(
     mut env_map: HashMap<String, String>,
 ) -> Result<LinkDaemonConfig, DaemonConfigError> {
-    enrich_macos_credentials(&mut env_map)?;
-    read_link_daemon_config(&env_map)
+    let preloaded_auth = enrich_macos_credentials(&mut env_map)?;
+    read_link_daemon_config_with_auth(&env_map, preloaded_auth)
 }
 
 fn env_map_from_process() -> HashMap<String, String> {
@@ -375,7 +470,7 @@ pub(crate) fn instance_config_dir(
 /// Fill Edge/workstation defaults and resolve link/MCP secrets without printing them.
 fn enrich_macos_credentials(
     env_map: &mut HashMap<String, String>,
-) -> Result<(), DaemonConfigError> {
+) -> Result<Option<crate::device_auth::DeviceAuthMaterial>, DaemonConfigError> {
     let instance = resolve_link_instance(env_map)?;
     let config_dir = instance_config_dir(env_map, &instance);
     if let (Some(instance_name), Some(dir)) = (instance.name(), config_dir.as_deref()) {
@@ -412,7 +507,13 @@ fn enrich_macos_credentials_with_config(
     if let (Some(instance_name), Some(dir)) = (instance.name(), config_dir.as_deref()) {
         reject_production_config_dir(dir, env_map, instance_name)?;
     }
-    enrich_macos_credentials_for_instance(env_map, &instance, config_dir.as_deref(), configured)
+    let _ = enrich_macos_credentials_for_instance(
+        env_map,
+        &instance,
+        config_dir.as_deref(),
+        configured,
+    )?;
+    Ok(())
 }
 
 fn enrich_macos_credentials_for_instance(
@@ -420,7 +521,7 @@ fn enrich_macos_credentials_for_instance(
     instance: &InstanceId,
     config_dir: Option<&Path>,
     configured: Option<&Config>,
-) -> Result<(), DaemonConfigError> {
+) -> Result<Option<crate::device_auth::DeviceAuthMaterial>, DaemonConfigError> {
     // `link run` targets `runtime.port` from the loaded config, and falls back
     // to the instance default when no config supplied one — the same shared
     // resolution `candidate` uses, with each entrypoint's own fallback.
@@ -521,14 +622,16 @@ fn enrich_macos_credentials_for_instance(
         env_map.insert("HERDR_DEVICE_NAME".to_owned(), name);
     }
 
-    if optional_trimmed(env_map, "HERDR_LINK_TOKEN").is_none() {
-        let token = if let Some(instance_name) = instance.name() {
-            load_isolated_link_token(env_map, instance_name, config_dir)?
+    let preloaded_auth = if optional_trimmed(env_map, "HERDR_LINK_TOKEN").is_none() {
+        let auth = if let Some(instance_name) = instance.name() {
+            load_isolated_link_auth(env_map, instance_name, config_dir)?
         } else {
-            load_link_token_from_keychain(env_map)?
+            load_link_auth_from_keychain(env_map)?
         };
-        env_map.insert("HERDR_LINK_TOKEN".to_owned(), token);
-    }
+        Some(auth)
+    } else {
+        None
+    };
 
     if optional_trimmed(env_map, "HERDR_PUBLIC_ORIGIN").is_none()
         && let Some(origin) = configured.and_then(|config| config.edge_public_origin.clone())
@@ -547,7 +650,7 @@ fn enrich_macos_credentials_for_instance(
         env_map.insert("HERDR_MCP_TOKEN".to_owned(), token);
     }
 
-    Ok(())
+    Ok(preloaded_auth)
 }
 
 /// Resolve the Keychain service name to read for the Link token.
@@ -779,11 +882,11 @@ fn resolve_isolated_config_dir_for_link(
 /// directory via `credential_store::load_in_config_dir` (matching A5f's
 /// `worker connect --isolated-config-dir`). Fails closed on any missing or
 /// unreadable credential and never falls back to production credential items.
-fn load_isolated_link_token(
+fn load_isolated_link_auth(
     env_map: &HashMap<String, String>,
     instance_name: &str,
     config_dir: Option<&Path>,
-) -> Result<String, DaemonConfigError> {
+) -> Result<crate::device_auth::DeviceAuthMaterial, DaemonConfigError> {
     let service = resolved_link_keychain_service(env_map)?;
     if service == MACOS_LINK_KEYCHAIN_SERVICE {
         return Err(DaemonConfigError::Message(format!(
@@ -803,7 +906,6 @@ fn load_isolated_link_token(
             &service,
             &username,
         )
-        .map(|auth| auth.expose_bearer_for_store().to_owned())
         .map_err(|error| {
             DaemonConfigError::Message(format!(
                 "refusing to start Link for named instance '{instance_name}': isolated device credential ({service}) in {} is unavailable ({error}); never falling back to the production link credential ({MACOS_LINK_KEYCHAIN_SERVICE})",
@@ -820,9 +922,9 @@ fn load_isolated_link_token(
     }
 }
 
-fn load_link_token_from_keychain(
+fn load_link_auth_from_keychain(
     env_map: &HashMap<String, String>,
-) -> Result<String, DaemonConfigError> {
+) -> Result<crate::device_auth::DeviceAuthMaterial, DaemonConfigError> {
     let service = resolved_link_keychain_service(env_map)?;
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
@@ -833,7 +935,6 @@ fn load_link_token_from_keychain(
         };
         let username = optional_trimmed(env_map, env_key).unwrap_or_else(current_username);
         crate::device_auth::DeviceCredentialStore::load_default(&service, &username)
-            .map(|auth| auth.expose_bearer_for_store().to_owned())
             .map_err(DaemonConfigError::Message)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -971,9 +1072,11 @@ fn current_username() -> String {
 pub const LINK_RUN_WIRED: bool = true;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::link::daemon::{PUBLIC_CONTRACT_EPOCH, PUBLIC_CONTRACT_HASH};
+    use crate::link::daemon::{
+        PUBLIC_CONTRACT_EPOCH, PUBLIC_CONTRACT_HASH, read_link_daemon_config,
+    };
 
     fn base_env() -> HashMap<String, String> {
         HashMap::from([
@@ -1482,7 +1585,8 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn install_fake_macos_credential_helper(
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_fake_macos_credential_helper(
         config_dir: &Path,
         touch_marker: Option<&Path>,
     ) -> PathBuf {
@@ -2082,5 +2186,194 @@ mod tests {
         assert!(!prod_touched.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn startup_self_claim_upgrades_200_keeps_bearer_on_409_and_downgrades_on_404() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-link-run-self-claim-{}-{}",
+            std::process::id(),
+            crate::device_auth::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let bearer = "devsec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let account = "testuser";
+        #[cfg(target_os = "macos")]
+        let _ = install_fake_macos_credential_helper(&dir, None);
+        crate::device_auth::DeviceCredentialStore::store_in_config_dir(
+            &dir,
+            &crate::device_auth::device_credential_service(dev),
+            account,
+            &crate::device_auth::DeviceAuthMaterial::BearerSecret(bearer.to_owned()),
+        )
+        .unwrap();
+
+        let make_daemon_cfg = |port: u16| LinkDaemonConfig {
+            edge_url: format!("ws://127.0.0.1:{port}/ws/{dev}"),
+            workstation_id: dev.to_owned(),
+            device_name: None,
+            device_auth: crate::device_auth::DeviceAuthMaterial::BearerSecret(bearer.to_owned()),
+            runtime_token: "rt".to_owned(),
+            runtime_endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
+            runtime_generation: "gen-1".to_owned(),
+            runtime_version: None,
+            contract_epoch: 6,
+            contract_hash: PUBLIC_CONTRACT_HASH.to_owned(),
+            runtime_control_path: dir.join("rc.json"),
+            runtime_status_path: dir.join("rs.json"),
+            runtime_control_poll_ms: 100,
+            public_origin: Some(format!("http://127.0.0.1:{port}")),
+            link_upstream_origin: None,
+            preferred_route_kind: None,
+            ladder: None,
+        };
+
+        let read_req = |stream: &mut std::net::TcpStream| -> (String, Vec<u8>) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_owned();
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                let t = h.trim_end_matches(['\r', '\n']);
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            (path, body)
+        };
+        let write_resp = |stream: &mut std::net::TcpStream, status: u16, body: &str| {
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        };
+
+        // 1) 404 on challenge -> stays BearerSecret.
+        let l404 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p404 = l404.local_addr().unwrap().port();
+        let h404 = std::thread::spawn(move || {
+            let (mut s, _) = l404.accept().unwrap();
+            let _ = read_req(&mut s);
+            write_resp(&mut s, 404, r#"{"ok":false,"error":"not_found"}"#);
+        });
+        let mut cfg = make_daemon_cfg(p404);
+        maybe_self_claim_on_startup_with_origin(
+            &dir,
+            &format!("http://127.0.0.1:{p404}"),
+            account,
+            true,
+            &mut cfg,
+        );
+        assert!(matches!(
+            cfg.device_auth,
+            crate::device_auth::DeviceAuthMaterial::BearerSecret(_)
+        ));
+        h404.join().unwrap();
+
+        // 2) 409 on self-claim -> keeps BearerSecret, never upgrades.
+        let l409 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p409 = l409.local_addr().unwrap().port();
+        let h409 = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut s, _) = l409.accept().unwrap();
+                let (path, _) = read_req(&mut s);
+                if idx == 0 {
+                    assert_eq!(path, "/auth/challenge");
+                    write_resp(
+                        &mut s,
+                        200,
+                        &format!(
+                            r#"{{"ok":true,"challenge_id":"chl_00112233445566778899aabbccddeeff","nonce":"n","workstation_id":"{dev}","host":"127.0.0.1","purpose":"self_claim"}}"#
+                        ),
+                    );
+                } else {
+                    assert_eq!(path, "/devices/self-claim");
+                    write_resp(
+                        &mut s,
+                        409,
+                        r#"{"ok":false,"code":"public_key_already_bound"}"#,
+                    );
+                }
+            }
+        });
+        maybe_self_claim_on_startup_with_origin(
+            &dir,
+            &format!("http://127.0.0.1:{p409}"),
+            account,
+            true,
+            &mut cfg,
+        );
+        assert!(matches!(
+            cfg.device_auth,
+            crate::device_auth::DeviceAuthMaterial::BearerSecret(_)
+        ));
+        h409.join().unwrap();
+
+        // 3) 200 on self-claim -> upgrades in-memory LinkDaemonConfig to BearerAndEd25519.
+        let l200 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p200 = l200.local_addr().unwrap().port();
+        let h200 = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut s, _) = l200.accept().unwrap();
+                let (path, body) = read_req(&mut s);
+                if idx == 0 {
+                    assert_eq!(path, "/auth/challenge");
+                    write_resp(
+                        &mut s,
+                        200,
+                        &format!(
+                            r#"{{"ok":true,"challenge_id":"chl_00112233445566778899aabbccddeeff","nonce":"n2","workstation_id":"{dev}","host":"127.0.0.1","purpose":"self_claim"}}"#
+                        ),
+                    );
+                } else {
+                    assert_eq!(path, "/devices/self-claim");
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let pk = v["public_key"].as_str().unwrap();
+                    let raw = crate::device_auth::decode_canonical_b64u_fixed::<32>(pk).unwrap();
+                    let fp = crate::device_auth::sha256_hex_bytes(&raw);
+                    write_resp(
+                        &mut s,
+                        200,
+                        &format!(r#"{{"ok":true,"public_key_fingerprint":"{fp}"}}"#),
+                    );
+                }
+            }
+        });
+        maybe_self_claim_on_startup_with_origin(
+            &dir,
+            &format!("http://127.0.0.1:{p200}"),
+            account,
+            true,
+            &mut cfg,
+        );
+        assert!(matches!(
+            cfg.device_auth,
+            crate::device_auth::DeviceAuthMaterial::BearerAndEd25519 { .. }
+        ));
+        h200.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

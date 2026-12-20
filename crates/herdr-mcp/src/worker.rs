@@ -97,6 +97,7 @@ fn pairing_create_request_body(
     ttl_seconds: u64,
     name: Option<&str>,
     recover_device_id: Option<&str>,
+    direct_only: bool,
 ) -> Value {
     let mut body = json!({ "ttl_seconds": ttl_seconds });
     if let Some(name) = name {
@@ -104,6 +105,9 @@ fn pairing_create_request_body(
     }
     if let Some(device_id) = recover_device_id {
         body["recover_device_id"] = json!(device_id);
+    }
+    if direct_only {
+        body["transport_policy"] = json!("direct_only");
     }
     body
 }
@@ -640,11 +644,13 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
             ttl_seconds,
             name,
             recover_device_id,
+            direct_only,
         } => create_pairing(
             &paths,
             ttl_seconds,
             name.as_deref(),
             recover_device_id.as_deref(),
+            direct_only,
             language,
         ),
         WorkerCommand::Enroll {
@@ -653,6 +659,7 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
             name,
             recover_device_id,
             pairing_via_relay,
+            direct_only,
             isolated_config_dir,
             remote_binary,
         } => enroll_worker_on_machine(
@@ -662,6 +669,7 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
             name.as_deref(),
             recover_device_id.as_deref(),
             pairing_via_relay,
+            direct_only,
             isolated_config_dir.as_deref(),
             remote_binary.as_deref(),
             language,
@@ -671,6 +679,7 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
             pairing_stdin,
             name,
             pairing_via_relay,
+            direct_only,
             isolated_config_dir,
         } => {
             let name = name.or_else(crate::device_name::system_device_display_name);
@@ -678,16 +687,24 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
                 pairing_via_relay,
                 env::var(PAIRING_VIA_RELAY_ENV).ok().as_deref(),
             );
+            if direct_only && pairing_via_relay {
+                return Err(
+                    "direct-only pairing cannot be combined with --pairing-via-relay or HERDR_MCP_PAIRING_VIA_RELAY=1"
+                        .to_owned(),
+                );
+            }
             run_connect_command(
                 &paths,
                 pairing_address.as_deref(),
                 pairing_stdin,
                 name.as_deref(),
                 pairing_via_relay,
+                direct_only,
                 isolated_config_dir.as_deref(),
                 language,
             )
         }
+        WorkerCommand::SelfClaim { json } => run_self_claim(&paths, json),
         WorkerCommand::Rename { name } => rename_current_device(&paths, &name),
         WorkerCommand::Revoke {
             device_id,
@@ -818,7 +835,7 @@ fn prepare_device_credential_repair(paths: &RuntimePaths) -> Result<ExitCode, St
     let account = current_account()?;
     let staging_service = crate::device_auth::recovery_credential_service(&device_id);
     let auth = crate::device_auth::DeviceAuthMaterial::generate_canonical_bearer()?;
-    auth.validate_canonical_device_secret()?;
+    auth.validate_canonical_enrolled_material()?;
     crate::device_auth::DeviceCredentialStore::store_default(&staging_service, &account, &auth)?;
     let verifier = auth.verifier_sha256();
     print_json(&json!({
@@ -859,20 +876,19 @@ fn rebind_device_credential_verifier(
                 .to_owned(),
         );
     }
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(
-            &identity.edge_origin,
-            "/devices/credential-rebind",
-        )?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let url = endpoint(&identity.edge_origin, "/devices/credential-rebind")?;
+    let response = send_identity_post(
+        &client,
         identity,
-    )?
-    .json(&json!({
-        "device_id": device_id,
-        "credential_verifier_sha256": verifier,
-    }))
-    .send()
+        url,
+        &json!({
+            "device_id": device_id,
+            "credential_verifier_sha256": verifier,
+        }),
+    )
     .map_err(|error| format!("cannot apply device credential repair: {error}"))?;
-    parse_json_response(response, "device credential repair")
+    parse_device_json_response(response, "device credential repair")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -920,7 +936,7 @@ fn finalize_device_credential_repair(paths: &RuntimePaths) -> Result<ExitCode, S
     let staging_service = crate::device_auth::recovery_credential_service(&device_id);
     let auth = crate::device_auth::DeviceCredentialStore::load_default(&staging_service, &account)
         .map_err(|error| format!("cannot load staged credential repair secret: {error}"))?;
-    auth.validate_canonical_device_secret()?;
+    auth.validate_canonical_enrolled_material()?;
 
     crate::device_auth::DeviceCredentialStore::store_default(&target_service, &account, &auth)
         .map_err(|error| {
@@ -1067,13 +1083,11 @@ fn fetch_device_inventory(
     let request_url = endpoint(&owner.edge_origin, "/devices")?;
     let requested_origin = canonical_origin(&request_url)
         .ok_or_else(|| "cannot canonicalize the Worker device inventory origin".to_owned())?;
-    let response = apply_identity_auth(client.get(request_url), owner)?
-        .send()
+    let response = send_identity_get(client, owner, request_url)
         .map_err(|error| format!("cannot read Worker device inventory: {error}"))?;
-    let status = response.status();
-    let final_origin = canonical_origin(response.url());
-    let payload: Value = response
-        .json()
+    let status = response.status;
+    let final_origin = canonical_origin(&response.url);
+    let payload: Value = serde_json::from_slice(&response.body)
         .map_err(|_| format!("Worker device inventory returned non-JSON HTTP {status}"))?;
     let ok = status.is_success() && payload.get("ok").and_then(Value::as_bool) == Some(true);
     Ok(DeviceInventoryFetch {
@@ -1277,6 +1291,7 @@ struct CreatedPairing {
     pairing_id: String,
     code: String,
     expires_at_ms: u64,
+    direct_only: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -1309,17 +1324,27 @@ fn request_pairing_creation(
     ttl_seconds: u64,
     name: Option<&str>,
     recover_device_id: Option<&str>,
+    direct_only: bool,
 ) -> Result<CreatedPairing, String> {
+    if direct_only && !(60..=600).contains(&ttl_seconds) {
+        return Err("direct-only pairing ttl_seconds must be between 60 and 600".to_owned());
+    }
     let endpoint = endpoint(&owner.edge_origin, "/devices/pairings")?;
-    let response = apply_identity_auth(client.post(endpoint), owner)?
-        .json(&pairing_create_request_body(
-            ttl_seconds,
-            name,
-            recover_device_id,
-        ))
-        .send()
-        .map_err(|error| format!("cannot create device pairing: {error}"))?;
-    let payload = parse_json_response(response, "device pairing creation")?;
+    let response = send_identity_post(
+        client,
+        owner,
+        endpoint,
+        &pairing_create_request_body(ttl_seconds, name, recover_device_id, direct_only),
+    )
+    .map_err(|error| format!("cannot create device pairing: {error}"))?;
+    let payload = parse_device_json_response(response, "device pairing creation")?;
+    if direct_only && payload.get("transport_policy").and_then(Value::as_str) != Some("direct_only")
+    {
+        return Err(
+            "Edge Worker did not confirm transport_policy=direct_only (update Edge Worker before using --direct-only)"
+                .to_owned(),
+        );
+    }
     let pairing_id = payload
         .get("pairing_id")
         .and_then(Value::as_str)
@@ -1339,6 +1364,7 @@ fn request_pairing_creation(
         pairing_id: pairing_id.to_owned(),
         code: code.to_owned(),
         expires_at_ms,
+        direct_only,
     })
 }
 
@@ -1348,14 +1374,27 @@ fn create_pairing(
     ttl_seconds: u64,
     name: Option<&str>,
     recover_device_id: Option<&str>,
+    direct_only: bool,
     language: Locale,
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let owner = resolve_fleet_link_identity(paths, &config)?;
     let client = client_for_origin(&owner.edge_origin)?;
-    let pairing = request_pairing_creation(&owner, &client, ttl_seconds, name, recover_device_id)?;
+    let pairing = request_pairing_creation(
+        &owner,
+        &client,
+        ttl_seconds,
+        name,
+        recover_device_id,
+        direct_only,
+    )?;
     let pairing_address = pairing.pairing_address();
     let expires_at = format_pairing_expiry(pairing.expires_at_ms);
+    if pairing.direct_only {
+        println!(
+            "Direct-only Ed25519 window (max 10 min, no relay/devsec_ fallback): herdr-mcp worker connect --direct-only \"{pairing_address}\""
+        );
+    }
     print!(
         "{}",
         pairing_created_text(
@@ -2037,6 +2076,7 @@ fn probe_remote_connect_capability(
     channel: &dyn RemoteEnrollChannel,
     machine: &str,
     resolved: &ResolvedRemoteBinary,
+    direct_only: bool,
 ) -> Result<(), String> {
     let binary_label = resolved.argv0.as_str();
     let binary_for_error = resolved
@@ -2059,7 +2099,9 @@ fn probe_remote_connect_capability(
         ));
     }
     if response.exit_code == Some(0) {
-        if remote_help_supports_pairing_stdin(&response.stdout) {
+        let supports_stdin = remote_help_supports_pairing_stdin(&response.stdout);
+        let supports_direct = !direct_only || response.stdout.contains("--direct-only");
+        if supports_stdin && supports_direct {
             return Ok(());
         }
         let version = resolved
@@ -2067,6 +2109,11 @@ fn probe_remote_connect_capability(
             .clone()
             .or_else(|| probe_remote_version(channel, machine, binary_label))
             .unwrap_or_else(|| "unknown".to_owned());
+        if !supports_direct {
+            return Err(format!(
+                "remote binary '{binary_label}' on '{machine}' (version {version}) does not support `worker connect --direct-only`; update it on '{machine}' with `herdr-mcp update apply` (no pairing was created)"
+            ));
+        }
         return Err(format_unsupported_remote_error(
             machine,
             binary_for_error,
@@ -2099,6 +2146,7 @@ fn build_remote_connect_argv(
     remote_binary: &str,
     name: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     isolated_config_dir: Option<&Path>,
 ) -> Vec<String> {
     let mut argv = vec![
@@ -2113,6 +2161,9 @@ fn build_remote_connect_argv(
     }
     if pairing_via_relay {
         argv.push("--pairing-via-relay".to_owned());
+    }
+    if direct_only {
+        argv.push("--direct-only".to_owned());
     }
     if let Some(dir) = isolated_config_dir {
         argv.push("--isolated-config-dir".to_owned());
@@ -2146,6 +2197,7 @@ fn enroll_worker_on_machine_with<ResolveOwner, MakeClient>(
     name: Option<&str>,
     recover_device_id: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     isolated_config_dir: Option<&Path>,
     remote_binary: Option<&Path>,
     resolve_owner: ResolveOwner,
@@ -2156,6 +2208,11 @@ where
     ResolveOwner: FnOnce(&RuntimePaths) -> Result<FleetLinkIdentity, String>,
     MakeClient: FnOnce(&str) -> Result<Client, String>,
 {
+    if direct_only && pairing_via_relay {
+        return Err(
+            "worker enroll --direct-only cannot be combined with --pairing-via-relay".to_owned(),
+        );
+    }
     let machine = machine.trim();
     if machine.is_empty()
         || machine.len() > 128
@@ -2190,13 +2247,21 @@ where
         },
         None => resolve_default_remote_binary(channel, &target.name)?,
     };
-    probe_remote_connect_capability(channel, &target.name, &resolved_binary)?;
+    probe_remote_connect_capability(channel, &target.name, &resolved_binary, direct_only)?;
 
-    let pairing = request_pairing_creation(&owner, &client, ttl_seconds, name, recover_device_id)?;
+    let pairing = request_pairing_creation(
+        &owner,
+        &client,
+        ttl_seconds,
+        name,
+        recover_device_id,
+        direct_only,
+    )?;
     let argv = build_remote_connect_argv(
         &resolved_binary.argv0,
         name,
         pairing_via_relay,
+        direct_only,
         isolated_config_dir,
     );
     let mut request = RemoteExecRequest {
@@ -2354,6 +2419,7 @@ fn enroll_worker_on_machine(
     _name: Option<&str>,
     _recover_device_id: Option<&str>,
     _pairing_via_relay: bool,
+    _direct_only: bool,
     _isolated_config_dir: Option<&Path>,
     _remote_binary: Option<&Path>,
     language: Locale,
@@ -2376,6 +2442,7 @@ fn enroll_worker_on_machine(
     name: Option<&str>,
     recover_device_id: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     isolated_config_dir: Option<&Path>,
     remote_binary: Option<&Path>,
     _language: Locale,
@@ -2388,6 +2455,7 @@ fn enroll_worker_on_machine(
         name,
         recover_device_id,
         pairing_via_relay,
+        direct_only,
         isolated_config_dir,
         remote_binary,
         |paths| {
@@ -2402,12 +2470,14 @@ fn enroll_worker_on_machine(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[allow(clippy::too_many_arguments)]
 fn run_connect_command(
     _paths: &RuntimePaths,
     _pairing_address: Option<&str>,
     _pairing_stdin: bool,
     _name: Option<&str>,
     _pairing_via_relay: bool,
+    _direct_only: bool,
     _isolated_config_dir: Option<&Path>,
     language: Locale,
 ) -> Result<ExitCode, String> {
@@ -2420,16 +2490,123 @@ fn run_connect_command(
         .to_owned())
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn run_self_claim(_paths: &RuntimePaths, _json_output: bool) -> Result<ExitCode, String> {
+    Err("worker self-claim is unsupported on this platform".to_owned())
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn run_self_claim(paths: &RuntimePaths, json_output: bool) -> Result<ExitCode, String> {
+    let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
+    let device_id = config
+        .edge_device_id
+        .as_deref()
+        .ok_or_else(|| "worker self-claim requires an enrolled edge.device_id".to_owned())
+        .and_then(crate::config::normalize_device_id)?;
+    let edge_origin = config
+        .edge_public_origin
+        .as_deref()
+        .ok_or_else(|| "worker self-claim requires edge.public_origin".to_owned())
+        .and_then(normalize_edge_origin)?;
+    let account = current_account()?;
+    let service = crate::device_auth::device_credential_service(&device_id);
+    let auth = crate::device_auth::DeviceCredentialStore::load_default(&service, &account)?;
+    let bearer = auth.bearer_secret().ok_or_else(|| {
+        "device has no bearer secret; already enrolled in pure Ed25519 mode".to_owned()
+    })?;
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| format!("cannot build self-claim HTTP client: {error}"))?;
+    let (outcome, _) = crate::device_auth::self_claim_public_key_blocking(
+        &client,
+        &edge_origin,
+        &device_id,
+        bearer,
+        &paths.config_dir,
+        &account,
+        false,
+    )?;
+    match outcome {
+        crate::device_auth::SelfClaimOutcome::Claimed {
+            device_id,
+            fingerprint,
+            bound_at_ms,
+            already_bound,
+            idempotent_replay,
+        } => {
+            if json_output {
+                print_json(&json!({
+                    "ok": true,
+                    "action": "worker_self_claim",
+                    "status": "claimed",
+                    "device_id": device_id,
+                    "auth_mode": "bearer+ed25519",
+                    "public_key_fingerprint": fingerprint,
+                    "public_key_bound_at_ms": bound_at_ms,
+                    "already_bound": already_bound,
+                    "idempotent_replay": idempotent_replay,
+                }))?;
+            } else {
+                println!(
+                    "Self-claim succeeded for {device_id}: mode=bearer+ed25519 fingerprint={fingerprint}"
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        crate::device_auth::SelfClaimOutcome::UnsupportedDowngradeToBearer { status, code } => {
+            if json_output {
+                print_json(&json!({
+                    "ok": true,
+                    "action": "worker_self_claim",
+                    "status": "downgraded_to_bearer",
+                    "device_id": device_id,
+                    "auth_mode": "bearer",
+                    "http_status": status.as_u16(),
+                    "code": code,
+                }))?;
+            } else {
+                println!(
+                    "Edge does not support Ed25519 self-claim (HTTP {} code={}); continuing with bearer authentication",
+                    status.as_u16(),
+                    code.as_deref().unwrap_or("none")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        crate::device_auth::SelfClaimOutcome::HijackConflict {
+            existing_key_fingerprint,
+            attempted_key_fingerprint,
+            alert_id,
+        } => Err(format!(
+            "self-claim rejected (409 public_key_already_bound): device {device_id} already has a different public key bound (existing_fingerprint={} attempted_fingerprint={} alert_id={}); refusing to overwrite local key and keeping bearer authentication intact",
+            existing_key_fingerprint.as_deref().unwrap_or("unknown"),
+            attempted_key_fingerprint.as_deref().unwrap_or("unknown"),
+            alert_id.as_deref().unwrap_or("none"),
+        )),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 fn run_connect_command(
     paths: &RuntimePaths,
     pairing_address: Option<&str>,
     pairing_stdin: bool,
     name: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     isolated_config_dir: Option<&Path>,
     language: Locale,
 ) -> Result<ExitCode, String> {
+    if direct_only && pairing_via_relay {
+        return Err(
+            "direct-only pairing cannot be combined with --pairing-via-relay or HERDR_MCP_PAIRING_VIA_RELAY=1"
+                .to_owned(),
+        );
+    }
     if pairing_stdin {
         let stdin = io::stdin();
         let mut reader = io::BufReader::new(stdin.lock());
@@ -2441,12 +2618,18 @@ fn run_connect_command(
                 &address,
                 name,
                 pairing_via_relay,
+                direct_only,
                 || read_pairing_code_from(&mut reader),
             )
         } else {
-            connect_existing_worker(paths, &address, name, pairing_via_relay, || {
-                read_pairing_code_from(&mut reader)
-            })
+            connect_existing_worker(
+                paths,
+                &address,
+                name,
+                pairing_via_relay,
+                direct_only,
+                || read_pairing_code_from(&mut reader),
+            )
         }
     } else {
         let address = pairing_address
@@ -2458,10 +2641,11 @@ fn run_connect_command(
                 address,
                 name,
                 pairing_via_relay,
+                direct_only,
                 || read_pairing_code_tty(language),
             )
         } else {
-            connect_existing_worker(paths, address, name, pairing_via_relay, || {
+            connect_existing_worker(paths, address, name, pairing_via_relay, direct_only, || {
                 read_pairing_code_tty(language)
             })
         }
@@ -2474,6 +2658,7 @@ fn connect_existing_worker<R>(
     pairing_address: &str,
     name: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     read_code: R,
 ) -> Result<ExitCode, String>
 where
@@ -2489,17 +2674,16 @@ where
         &pairing_id,
         &code,
         name,
-        |service, account, secret| {
-            let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
-            crate::device_auth::DeviceCredentialStore::store_default(service, account, &auth)
-        },
+        crate::device_auth::DeviceCredentialStore::store_default,
         Config::load_for_instance,
         write_config_atomic,
         revoke_self,
         crate::device_auth::DeviceCredentialStore::delete_default,
         activate_connected_runtime_after_pairing,
         |_paths| crate::windows_service_manager::reconcile_link(),
-        move |origin, id, code, name| consume_pairing(origin, id, code, name, pairing_via_relay),
+        move |origin, id, code, name| {
+            consume_pairing_with_direct_only(origin, id, code, name, pairing_via_relay, direct_only)
+        },
         false,
     )
 }
@@ -2510,6 +2694,7 @@ fn connect_existing_worker<R>(
     pairing_address: &str,
     name: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     read_code: R,
 ) -> Result<ExitCode, String>
 where
@@ -2530,13 +2715,7 @@ where
                 pairing_id,
                 code,
                 name,
-                |service, account, secret| {
-                    let auth =
-                        crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
-                    crate::device_auth::DeviceCredentialStore::store_default(
-                        service, account, &auth,
-                    )
-                },
+                crate::device_auth::DeviceCredentialStore::store_default,
                 Config::load_for_instance,
                 write_config_atomic,
                 revoke_self,
@@ -2544,7 +2723,14 @@ where
                 activate_connected_runtime_after_pairing,
                 |_paths| crate::linux_service_manager::reconcile_link(),
                 move |origin, id, code, name| {
-                    consume_pairing(origin, id, code, name, pairing_via_relay)
+                    consume_pairing_with_direct_only(
+                        origin,
+                        id,
+                        code,
+                        name,
+                        pairing_via_relay,
+                        direct_only,
+                    )
                 },
                 false,
             )
@@ -2558,6 +2744,7 @@ fn connect_existing_worker<R>(
     pairing_address: &str,
     name: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     read_code: R,
 ) -> Result<ExitCode, String>
 where
@@ -2578,13 +2765,7 @@ where
                 pairing_id,
                 code,
                 name,
-                |service, account, secret| {
-                    let auth =
-                        crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
-                    crate::device_auth::DeviceCredentialStore::store_default(
-                        service, account, &auth,
-                    )
-                },
+                crate::device_auth::DeviceCredentialStore::store_default,
                 Config::load_for_instance,
                 write_config_atomic,
                 revoke_self,
@@ -2592,7 +2773,14 @@ where
                 activate_connected_runtime_after_pairing,
                 crate::link::reconcile_after_service_generation_change,
                 move |origin, id, code, name| {
-                    consume_pairing(origin, id, code, name, pairing_via_relay)
+                    consume_pairing_with_direct_only(
+                        origin,
+                        id,
+                        code,
+                        name,
+                        pairing_via_relay,
+                        direct_only,
+                    )
                 },
                 false,
             )
@@ -2882,10 +3070,10 @@ fn write_isolated_config_atomic(paths: &RuntimePaths, config: &Config) -> Result
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn resolve_isolated_device_identity<L>(
     config: &Config,
-    load_secret: L,
+    load_auth: L,
 ) -> Result<FleetLinkIdentity, String>
 where
-    L: FnOnce(&str, &str) -> Result<String, String>,
+    L: FnOnce(&str, &str) -> Result<crate::device_auth::DeviceAuthMaterial, String>,
 {
     let raw_device_id = config
         .edge_device_id
@@ -2899,27 +3087,27 @@ where
     let edge_origin = normalize_edge_origin(raw_origin)?;
     let credential_service = crate::device_auth::device_credential_service(&device_id);
     let account = current_account()?;
-    let credential = load_secret(&credential_service, &account).map_err(|error| {
+    let auth = load_auth(&credential_service, &account).map_err(|error| {
         format!("isolated device credential ({credential_service}) is unavailable: {error}")
     })?;
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id: device_id,
-        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential),
+        auth,
     })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn isolated_device_inventory_with<L, C>(
     config: &Config,
-    load_secret: L,
+    load_auth: L,
     client_for: C,
 ) -> Result<Value, String>
 where
-    L: FnOnce(&str, &str) -> Result<String, String>,
+    L: FnOnce(&str, &str) -> Result<crate::device_auth::DeviceAuthMaterial, String>,
     C: FnOnce(&str) -> Result<Client, String>,
 {
-    let owner = resolve_isolated_device_identity(config, load_secret)?;
+    let owner = resolve_isolated_device_identity(config, load_auth)?;
     let client = client_for(&owner.edge_origin)?;
     let fetch = fetch_device_inventory(&owner, &client)?;
     if !fetch.ok {
@@ -2948,8 +3136,8 @@ fn connect_isolated_worker_with<Inv, R, Store, Rev, Del, Act, Rec, Cons>(
 where
     Inv: FnOnce(&RuntimePaths, &Config, &str) -> Result<Value, String>,
     R: FnOnce() -> Result<String, String>,
-    Store: Fn(&str, &str, &str) -> Result<(), String>,
-    Rev: Fn(&str, &str, &str) -> Result<bool, String>,
+    Store: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<(), String>,
+    Rev: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String>,
     Del: Fn(&str, &str) -> Result<(), String>,
     Act: Fn(&RuntimePaths, bool, &str, &str) -> Result<(), String>,
     Rec: Fn(&RuntimePaths) -> Result<(), String>,
@@ -3009,6 +3197,7 @@ fn connect_isolated_worker_with_code_reader<R>(
     pairing_address: &str,
     name: Option<&str>,
     pairing_via_relay: bool,
+    direct_only: bool,
     read_code: R,
 ) -> Result<ExitCode, String>
 where
@@ -3032,16 +3221,14 @@ where
                     crate::device_auth::DeviceCredentialStore::load_in_config_dir(
                         &load_dir, service, account,
                     )
-                    .map(|auth| auth.expose_bearer_for_store().to_owned())
                 },
                 client_for_origin,
             )
         },
         read_code,
-        move |service, account, secret| {
-            let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
+        move |service, account, auth| {
             crate::device_auth::DeviceCredentialStore::store_in_config_dir(
-                &store_dir, service, account, &auth,
+                &store_dir, service, account, auth,
             )
         },
         revoke_self,
@@ -3054,7 +3241,9 @@ where
         },
         |_, _, _, _| Ok(()),
         |_| Ok(()),
-        move |origin, id, code, name| consume_pairing(origin, id, code, name, pairing_via_relay),
+        move |origin, id, code, name| {
+            consume_pairing_with_direct_only(origin, id, code, name, pairing_via_relay, direct_only)
+        },
     )?;
     print_json(&output)?;
     Ok(ExitCode::SUCCESS)
@@ -3189,7 +3378,7 @@ pub(crate) fn stored_bootstrap_credential(
             "bootstrap device credential is unavailable; refusing enrollment or activation"
                 .to_owned()
         })?;
-    auth.validate_canonical_device_secret()?;
+    auth.validate_canonical_enrolled_material()?;
     Ok(EnrolledCredential {
         workstation_id: device_id.clone(),
         device_id,
@@ -3226,12 +3415,12 @@ fn recording_revoke<'a, R>(
     device_id: String,
     revoked: &'a std::cell::Cell<bool>,
     revoke: R,
-) -> impl Fn(&str, &str, &str) -> Result<bool, String> + 'a
+) -> impl Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String> + 'a
 where
-    R: Fn(&str, &str, &str) -> Result<bool, String> + 'a,
+    R: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String> + 'a,
 {
-    move |origin, target, credential| {
-        let outcome = revoke(origin, target, credential);
+    move |origin, target, auth| {
+        let outcome = revoke(origin, target, auth);
         if target == device_id && matches!(outcome, Ok(true)) {
             revoked.set(true);
         }
@@ -3262,10 +3451,7 @@ where
         "bootstrap-enrollment",
         "000000",
         None,
-        |service, account, secret| {
-            let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
-            crate::device_auth::DeviceCredentialStore::store_default(service, account, &auth)
-        },
+        crate::device_auth::DeviceCredentialStore::store_default,
         Config::load_for_instance,
         write_config_atomic,
         recording_revoke(device_id, &revoked, revoke_self),
@@ -3347,14 +3533,14 @@ fn revoke_isolated_device_with<L, C, D>(
     isolated_dir: &Path,
     prod_config_dirs: &[PathBuf],
     device_id: &str,
-    load_secret: L,
+    load_auth: L,
     client_for: C,
     delete_secret: D,
 ) -> Result<Value, String>
 where
-    L: FnOnce(&str, &str) -> Result<String, String>,
+    L: FnOnce(&str, &str) -> Result<crate::device_auth::DeviceAuthMaterial, String>,
     C: FnOnce(&str) -> Result<Client, String>,
-    D: FnOnce(&str, &str) -> Result<(), String>,
+    D: Fn(&str, &str) -> Result<(), String>,
 {
     let device_id = crate::config::normalize_device_id(device_id)?;
     let canon_dir = validate_isolated_config_dir(isolated_dir, prod_config_dirs)?;
@@ -3376,22 +3562,26 @@ where
             config_file.display()
         ));
     }
-    let identity = resolve_isolated_device_identity(&config, load_secret)?;
+    let identity = resolve_isolated_device_identity(&config, load_auth)?;
     let keychain_service = crate::device_auth::device_credential_service(&device_id);
     let account = current_account()?;
-    let response = crate::device_auth::apply_blocking_device_auth(
-        client_for(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/devices/revoke-self")?),
+    let client = client_for(&identity.edge_origin)?;
+    let body_bytes = serde_json::to_vec(&json!({ "workstation_id": device_id }))
+        .map_err(|error| format!("cannot encode isolated device revoke: {error}"))?;
+    let response = crate::device_auth::send_blocking_device_request(
+        &client,
+        client
+            .post(endpoint(&identity.edge_origin, "/devices/revoke-self")?)
+            .body(body_bytes),
         &identity.auth,
         crate::device_auth::DeviceHttpAuthRequest {
-            workstation_id: None,
+            workstation_id: Some(&device_id),
             json_content_type: true,
         },
-    )?
-    .json(&json!({ "workstation_id": device_id }))
-    .send()
+        crate::device_auth::DEFAULT_DEVICE_HTTP_MAX_RESPONSE_BYTES,
+    )
     .map_err(|error| format!("cannot revoke isolated Worker device: {error}"))?;
-    let payload = parse_json_response(response, "isolated device revoke")?;
+    let payload = parse_device_json_response(response, "isolated device revoke")?;
     let revoked_device_id = required_string(&payload, "device_id")?;
     if crate::config::normalize_device_id(&revoked_device_id)? != device_id {
         return Err(format!(
@@ -3400,7 +3590,18 @@ where
     }
     let (local_credential_deleted, local_credential_delete_error) =
         match delete_secret(&keychain_service, &account) {
-            Ok(()) => (true, Value::Null),
+            Ok(()) => {
+                let _ = delete_secret(
+                    &crate::device_auth::device_ed25519_key_service(&device_id),
+                    &account,
+                );
+                let _ = delete_secret(
+                    &crate::device_auth::device_ed25519_pending_key_service(&device_id),
+                    &account,
+                );
+                crate::device_auth::remove_device_auth_meta(&canon_dir);
+                (true, Value::Null)
+            }
             Err(error) => (false, Value::String(error)),
         };
     Ok(json!({
@@ -3434,7 +3635,6 @@ fn revoke_isolated_device(
             crate::device_auth::DeviceCredentialStore::load_in_config_dir(
                 &load_dir, service, account,
             )
-            .map(|auth| auth.expose_bearer_for_store().to_owned())
         },
         client_for_origin,
         move |service, account| {
@@ -3462,16 +3662,25 @@ fn revoke_device(paths: &RuntimePaths, device_id: &str) -> Result<ExitCode, Stri
     let device_id = crate::config::normalize_device_id(device_id)?;
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/devices/revoke")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "device_id": device_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/devices/revoke")?,
+        &json!({ "device_id": device_id }),
+    )
     .map_err(|error| format!("cannot revoke Worker device: {error}"))?;
-    let payload = parse_json_response(response, "device revoke")?;
+    let payload = parse_device_json_response(response, "device revoke")?;
     let revoked_device_id = required_string(&payload, "device_id")?;
+    if config.edge_device_id.as_deref() == Some(revoked_device_id.as_str()) {
+        if let Ok(account) = current_account() {
+            let _ = crate::device_auth::DeviceCredentialStore::delete_device_credentials_default(
+                &revoked_device_id,
+                &account,
+            );
+        }
+        crate::device_auth::remove_device_auth_meta(&paths.config_dir);
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -3575,14 +3784,14 @@ fn approve_connector(
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
     let client = client_for_origin(&identity.edge_origin)?;
-    let inspect = apply_identity_auth(
-        client.post(endpoint(&identity.edge_origin, "/connectors/inspect")?),
+    let inspect = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "request_id": request_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/inspect")?,
+        &json!({ "request_id": request_id }),
+    )
     .map_err(|error| format!("cannot inspect Connector approval: {error}"))?;
-    let details = parse_json_response(inspect, "connector approval inspection")?;
+    let details = parse_device_json_response(inspect, "connector approval inspection")?;
     eprintln!(
         "{}",
         language.text(
@@ -3632,14 +3841,14 @@ fn approve_connector(
         );
     }
     let code = read_pairing_code_tty(language)?;
-    let response = apply_identity_auth(
-        client.post(endpoint(&identity.edge_origin, "/connectors/approve")?),
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "request_id": request_id, "code": code }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/approve")?,
+        &json!({ "request_id": request_id, "code": code }),
+    )
     .map_err(|error| format!("cannot approve Connector: {error}"))?;
-    let payload = parse_json_response(response, "connector approval")?;
+    let payload = parse_device_json_response(response, "connector approval")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -3669,15 +3878,15 @@ fn cancel_connector(paths: &RuntimePaths, request_id: &str) -> Result<ExitCode, 
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/cancel")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "request_id": request_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/cancel")?,
+        &json!({ "request_id": request_id }),
+    )
     .map_err(|error| format!("cannot cancel Connector approval: {error}"))?;
-    let payload = parse_json_response(response, "connector approval cancel")?;
+    let payload = parse_device_json_response(response, "connector approval cancel")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -3707,15 +3916,15 @@ fn revoke_connector(paths: &RuntimePaths, connector_id: &str) -> Result<ExitCode
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/revoke")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&connector_revoke_request_body(connector_id))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/revoke")?,
+        &connector_revoke_request_body(connector_id),
+    )
     .map_err(|error| format!("cannot revoke Connector: {error}"))?;
-    let payload = parse_json_response(response, "connector revoke")?;
+    let payload = parse_device_json_response(response, "connector revoke")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -3744,15 +3953,15 @@ fn revoke_connector_client(paths: &RuntimePaths, client_id: &str) -> Result<Exit
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/revoke")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&connector_client_revoke_request_body(client_id))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/revoke")?,
+        &connector_client_revoke_request_body(client_id),
+    )
     .map_err(|error| format!("cannot revoke Connector client: {error}"))?;
-    let payload = parse_json_response(response, "connector client revoke")?;
+    let payload = parse_device_json_response(response, "connector client revoke")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -3782,17 +3991,15 @@ fn connector_planner_control(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/planner-control",
-        )?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "action": action, "request_id": request_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/planner-control")?,
+        &json!({ "action": action, "request_id": request_id }),
+    )
     .map_err(|error| format!("cannot manage planner control: {error}"))?;
-    let payload = parse_json_response(response, "planner control")?;
+    let payload = parse_device_json_response(response, "planner control")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&payload)
@@ -3831,23 +4038,19 @@ fn connector_page_assist_orphans(
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
     let client = client_for_origin(&identity.edge_origin)?;
-    let response = apply_identity_auth(
-        client.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/page-assist/orphans",
-        )?),
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&body)
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/page-assist/orphans")?,
+        &body,
+    )
     .map_err(|error| format!("cannot read Connector Page Assist orphans: {error}"))?;
-    let mut payload = parse_json_response(response, "connector Page Assist orphans")?;
+    let mut payload = parse_device_json_response(response, "connector Page Assist orphans")?;
     if from.is_none() && to.is_none() {
         let mut active_ids = std::collections::BTreeSet::new();
         if let Ok(inv_url) = endpoint(&identity.edge_origin, "/connectors")
-            && let Ok(inv_req) = apply_identity_auth(client.get(inv_url), &identity)
-            && let Ok(inv_resp) = inv_req.send()
-            && let Ok(inv_json) = parse_json_response(inv_resp, "connector inventory")
+            && let Ok(inv_resp) = send_identity_get(&client, &identity, inv_url)
+            && let Ok(inv_json) = parse_device_json_response(inv_resp, "connector inventory")
             && let Some(conns) = inv_json.get("connectors").and_then(Value::as_array)
         {
             for conn in conns {
@@ -3916,17 +4119,14 @@ fn connector_page_assist_migrate(
         }
         None => {
             let plan_body = crate::grant_migration::orphans_request_body(Some(from), Some(to))?;
-            let plan_response = apply_identity_auth(
-                client.post(endpoint(
-                    &identity.edge_origin,
-                    "/connectors/page-assist/orphans",
-                )?),
+            let plan_response = send_identity_post(
+                &client,
                 &identity,
-            )?
-            .json(&plan_body)
-            .send()
+                endpoint(&identity.edge_origin, "/connectors/page-assist/orphans")?,
+                &plan_body,
+            )
             .map_err(|error| format!("cannot read migrate dry-run plan: {error}"))?;
-            let plan = parse_json_response(plan_response, "migrate dry-run plan")?;
+            let plan = parse_device_json_response(plan_response, "migrate dry-run plan")?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&plan)
@@ -3954,17 +4154,14 @@ fn connector_page_assist_migrate(
         "plan_digest": plan_digest,
         "idempotency_key": key,
     });
-    let response = apply_identity_auth(
-        client.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/page-assist/migrate",
-        )?),
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&confirm_body)
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/page-assist/migrate")?,
+        &confirm_body,
+    )
     .map_err(|error| format!("cannot apply connector Page Assist migrate: {error}"))?;
-    let payload = parse_json_response(response, "connector Page Assist migrate")?;
+    let payload = parse_device_json_response(response, "connector Page Assist migrate")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&payload)
@@ -4066,14 +4263,14 @@ fn resolve_connector_selector(
     if explicit_connector_id(selector) {
         return Ok(selector.to_owned());
     }
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .get(endpoint(&identity.edge_origin, "/connectors")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_get(
+        &client,
         identity,
-    )?
-    .send()
+        endpoint(&identity.edge_origin, "/connectors")?,
+    )
     .map_err(|error| format!("cannot resolve platform account {selector}: {error}"))?;
-    let inventory = parse_json_response(response, "connector inventory")?;
+    let inventory = parse_device_json_response(response, "connector inventory")?;
     select_active_connector_id(selector, &inventory)
 }
 
@@ -4099,14 +4296,14 @@ fn edge_feature_unsupported(status: u16) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_edge_feature_response(
-    response: Response,
+    response: crate::device_auth::DeviceHttpResponse,
     operation: &str,
     unsupported: &str,
 ) -> Result<Value, String> {
-    if edge_feature_unsupported(response.status().as_u16()) {
+    if edge_feature_unsupported(response.status.as_u16()) {
         return Err(unsupported.to_owned());
     }
-    parse_json_response(response, operation)
+    parse_device_json_response(response, operation)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -4192,15 +4389,13 @@ fn set_connector_webchat_control(
             "allowed": allowed,
         })
     };
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/webchat-control",
-        )?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&body)
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/webchat-control")?,
+        &body,
+    )
     .map_err(|error| format!("cannot change Connector WebChat Control grant: {error}"))?;
     let payload = if device_wide {
         // Device scope needs an Edge that understands `scope: "device"`.
@@ -4210,7 +4405,7 @@ fn set_connector_webchat_control(
             DEVICE_GRANT_REQUIRES_EDGE_SUPPORT,
         )?
     } else {
-        parse_json_response(response, "connector WebChat Control")?
+        parse_device_json_response(response, "connector WebChat Control")?
     };
     println!(
         "{}",
@@ -4256,16 +4451,16 @@ fn label_connector(
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/label")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({
-        "connector_id": connector_id,
-        "platform_account": platform_account,
-    }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/label")?,
+        &json!({
+            "connector_id": connector_id,
+            "platform_account": platform_account,
+        }),
+    )
     .map_err(|error| format!("cannot label connector: {error}"))?;
     let payload = parse_edge_feature_response(
         response,
@@ -4322,20 +4517,20 @@ fn set_connector_page_assist(
     if !explicit_connector_id(&connector_id) {
         return Err("connector id is invalid".to_owned());
     }
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/page-assist")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({
-        "connector_id": connector_id,
-        "device_id": device_id,
-        "endpoint_ref": endpoint_ref,
-        "allowed": allowed,
-    }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/page-assist")?,
+        &json!({
+            "connector_id": connector_id,
+            "device_id": device_id,
+            "endpoint_ref": endpoint_ref,
+            "allowed": allowed,
+        }),
+    )
     .map_err(|error| format!("cannot change Connector Page Assist grant: {error}"))?;
-    let payload = parse_json_response(response, "connector Page Assist")?;
+    let payload = parse_device_json_response(response, "connector Page Assist")?;
     let effective_allowed = payload
         .get("allowed")
         .and_then(Value::as_bool)
@@ -4379,15 +4574,15 @@ fn list_connectors(_paths: &RuntimePaths, _include_all: bool) -> Result<ExitCode
 fn list_connectors(paths: &RuntimePaths, include_all: bool) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .get(endpoint(&identity.edge_origin, "/connectors")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_get(
+        &client,
         &identity,
-    )?
-    .send()
+        endpoint(&identity.edge_origin, "/connectors")?,
+    )
     .map_err(|error| format!("cannot list Connectors: {error}"))?;
     let payload = render_connector_inventory(
-        parse_json_response(response, "connector inventory")?,
+        parse_device_json_response(response, "connector inventory")?,
         inventory_now_ms(),
         include_all,
     );
@@ -4420,13 +4615,13 @@ fn prune_stale_connectors(
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
     let client = client_for_origin(&identity.edge_origin)?;
-    let response = apply_identity_auth(
-        client.get(endpoint(&identity.edge_origin, "/connectors")?),
+    let response = send_identity_get(
+        &client,
         &identity,
-    )?
-    .send()
+        endpoint(&identity.edge_origin, "/connectors")?,
+    )
     .map_err(|error| format!("cannot list Connectors: {error}"))?;
-    let inventory = parse_json_response(response, "connector inventory")?;
+    let inventory = parse_device_json_response(response, "connector inventory")?;
     let candidates = plan_stale_connector_prune(&inventory, inventory_now_ms(), idle_days);
     if !confirm {
         println!(
@@ -4450,14 +4645,14 @@ fn prune_stale_connectors(
         let Some(conn_id) = candidate.get("connector_id").and_then(Value::as_str) else {
             continue;
         };
-        let revoke_resp = apply_identity_auth(
-            client.post(endpoint(&identity.edge_origin, "/connectors/revoke")?),
+        let revoke_resp = send_identity_post(
+            &client,
             &identity,
-        )?
-        .json(&connector_revoke_request_body(conn_id))
-        .send()
+            endpoint(&identity.edge_origin, "/connectors/revoke")?,
+            &connector_revoke_request_body(conn_id),
+        )
         .map_err(|error| format!("cannot revoke stale Connector {conn_id}: {error}"))?;
-        let _ = parse_json_response(revoke_resp, "connector revoke")?;
+        let _ = parse_device_json_response(revoke_resp, "connector revoke")?;
         revoked.push(conn_id.to_owned());
     }
     println!(
@@ -4489,12 +4684,11 @@ fn connector_inspect_unsupported_on_edge(status: u16, code: Option<&str>, target
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_oauth_client_management_response(
-    response: Response,
+    response: crate::device_auth::DeviceHttpResponse,
     operation: &str,
 ) -> Result<Value, String> {
-    let status = response.status();
-    let payload: Value = response
-        .json()
+    let status = response.status;
+    let payload: Value = serde_json::from_slice(&response.body)
         .map_err(|_| format!("{operation} returned non-JSON HTTP {status}"))?;
     let code = payload.get("code").and_then(Value::as_str);
     if oauth_client_route_missing_on_edge(status.as_u16(), code) {
@@ -4511,13 +4705,12 @@ fn parse_oauth_client_management_response(
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn parse_connector_inspect_response(
-    response: Response,
+    response: crate::device_auth::DeviceHttpResponse,
     operation: &str,
     target_id: &str,
 ) -> Result<Value, String> {
-    let status = response.status();
-    let payload: Value = response
-        .json()
+    let status = response.status;
+    let payload: Value = serde_json::from_slice(&response.body)
         .map_err(|_| format!("{operation} returned non-JSON HTTP {status}"))?;
     let code = payload.get("code").and_then(Value::as_str);
     if connector_inspect_unsupported_on_edge(status.as_u16(), code, target_id) {
@@ -4940,13 +5133,13 @@ fn inspect_connector_stage(
     } else {
         json!({ "target_id": target_id, "request_id": target_id })
     };
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/inspect")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&body)
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/inspect")?,
+        &body,
+    )
     .map_err(|error| format!("cannot inspect Connector: {error}"))?;
     let payload = parse_connector_inspect_response(response, "connector inspect", target_id)?;
     if json_output {
@@ -4985,17 +5178,17 @@ fn create_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/connectors/clients")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({
-        "name": name,
-        "redirect_uris": redirect_uris,
-        "token_endpoint_auth_method": token_auth,
-    }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/clients")?,
+        &json!({
+            "name": name,
+            "redirect_uris": redirect_uris,
+            "token_endpoint_auth_method": token_auth,
+        }),
+    )
     .map_err(|error| format!("cannot create managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client creation")?;
@@ -5036,12 +5229,9 @@ fn list_managed_oauth_clients(
     if include_all {
         url.set_query(Some("all=1"));
     }
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.get(url),
-        &identity,
-    )?
-    .send()
-    .map_err(|error| format!("cannot list managed OAuth clients: {error}"))?;
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_get(&client, &identity, url)
+        .map_err(|error| format!("cannot list managed OAuth clients: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client inventory")?;
     if json_output {
@@ -5077,15 +5267,13 @@ fn inspect_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/clients/inspect",
-        )?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "client_id": client_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/clients/inspect")?,
+        &json!({ "client_id": client_id }),
+    )
     .map_err(|error| format!("cannot inspect managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client inspection")?;
@@ -5122,15 +5310,13 @@ fn rotate_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/clients/rotate",
-        )?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "client_id": client_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/clients/rotate")?,
+        &json!({ "client_id": client_id }),
+    )
     .map_err(|error| format!("cannot rotate managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client secret rotation")?;
@@ -5177,15 +5363,13 @@ fn revoke_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(
-            &identity.edge_origin,
-            "/connectors/clients/revoke",
-        )?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "client_id": client_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/connectors/clients/revoke")?,
+        &json!({ "client_id": client_id }),
+    )
     .map_err(|error| format!("cannot revoke managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client revocation")?;
@@ -5225,15 +5409,15 @@ fn create_automation(
 fn create_automation(paths: &RuntimePaths, name: &str, device: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/automations")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&automation_create_request_body(name, device))
-    .send()
+        endpoint(&identity.edge_origin, "/automations")?,
+        &automation_create_request_body(name, device),
+    )
     .map_err(|error| format!("cannot create automation credential: {error}"))?;
-    let payload = parse_json_response(response, "automation credential creation")?;
+    let payload = parse_device_json_response(response, "automation credential creation")?;
     let client_id = required_string(&payload, "client_id")?;
     let client_secret = required_string(&payload, "client_secret")?;
     let token_endpoint = required_string(&payload, "token_endpoint")?;
@@ -5272,15 +5456,15 @@ fn list_automations(_paths: &RuntimePaths) -> Result<ExitCode, String> {
 fn list_automations(paths: &RuntimePaths) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .get(endpoint(&identity.edge_origin, "/automations")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_get(
+        &client,
         &identity,
-    )?
-    .send()
+        endpoint(&identity.edge_origin, "/automations")?,
+    )
     .map_err(|error| format!("cannot list automation credentials: {error}"))?;
     let payload = render_automation_inventory(
-        parse_json_response(response, "automation credential inventory")?,
+        parse_device_json_response(response, "automation credential inventory")?,
         inventory_now_ms(),
     );
     println!(
@@ -5300,15 +5484,15 @@ fn rotate_automation(_paths: &RuntimePaths, _client_id: &str) -> Result<ExitCode
 fn rotate_automation(paths: &RuntimePaths, client_id: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/automations/rotate")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "client_id": client_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/automations/rotate")?,
+        &json!({ "client_id": client_id }),
+    )
     .map_err(|error| format!("cannot rotate automation credential: {error}"))?;
-    let payload = parse_json_response(response, "automation credential rotation")?;
+    let payload = parse_device_json_response(response, "automation credential rotation")?;
     let secret = required_string(&payload, "client_secret")?;
     println!(
         "{}",
@@ -5334,15 +5518,15 @@ fn revoke_automation(_paths: &RuntimePaths, _client_id: &str) -> Result<ExitCode
 fn revoke_automation(paths: &RuntimePaths, client_id: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/automations/revoke")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({ "client_id": client_id }))
-    .send()
+        endpoint(&identity.edge_origin, "/automations/revoke")?,
+        &json!({ "client_id": client_id }),
+    )
     .map_err(|error| format!("cannot revoke automation credential: {error}"))?;
-    let payload = parse_json_response(response, "automation credential revoke")?;
+    let payload = parse_device_json_response(response, "automation credential revoke")?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -5367,18 +5551,18 @@ fn rename_current_device(_paths: &RuntimePaths, _name: &str) -> Result<ExitCode,
 fn rename_current_device(paths: &RuntimePaths, name: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_enrolled_device_identity(paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?
-            .post(endpoint(&identity.edge_origin, "/devices/rename-self")?),
+    let client = client_for_origin(&identity.edge_origin)?;
+    let response = send_identity_post(
+        &client,
         &identity,
-    )?
-    .json(&json!({
-        "workstation_id": identity.workstation_id,
-        "name": name,
-    }))
-    .send()
+        endpoint(&identity.edge_origin, "/devices/rename-self")?,
+        &json!({
+            "workstation_id": identity.workstation_id,
+            "name": name,
+        }),
+    )
     .map_err(|error| format!("cannot rename current device: {error}"))?;
-    let payload = parse_json_response(response, "device rename")?;
+    let payload = parse_device_json_response(response, "device rename")?;
     let device_id = required_string(&payload, "device_id")?;
     let renamed = required_string(&payload, "name")?;
     println!(
@@ -5549,17 +5733,58 @@ fn activate_connected_runtime_inner(paths: &RuntimePaths, home: &Path) -> Result
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn delete_all_device_slots(
+    device_id: &str,
+    keychain_service: &str,
+    account: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
+    delete: &dyn Fn(&str, &str) -> Result<(), String>,
+) -> bool {
+    match device_auth {
+        crate::device_auth::DeviceAuthMaterial::Ed25519(_) => {
+            let _ = delete(
+                &crate::device_auth::device_ed25519_pending_key_service(device_id),
+                account,
+            );
+            delete(
+                &crate::device_auth::device_ed25519_key_service(device_id),
+                account,
+            )
+            .is_ok()
+        }
+        crate::device_auth::DeviceAuthMaterial::BearerSecret(_) => {
+            delete(keychain_service, account).is_ok()
+        }
+        crate::device_auth::DeviceAuthMaterial::BearerAndEd25519 { .. } => {
+            let bearer_deleted = delete(keychain_service, account).is_ok();
+            let ed_deleted = delete(
+                &crate::device_auth::device_ed25519_key_service(device_id),
+                account,
+            )
+            .is_ok();
+            let _ = delete(
+                &crate::device_auth::device_ed25519_pending_key_service(device_id),
+                account,
+            );
+            bearer_deleted && ed_deleted
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn compensate_after_store(
     edge_origin: &str,
     device_id: &str,
     keychain_service: &str,
     account: &str,
-    device_secret: &str,
-    revoke: &dyn Fn(&str, &str, &str) -> Result<bool, String>,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
+    revoke: &dyn Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String>,
     delete: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> (bool, bool) {
-    let revoked = revoke(edge_origin, device_id, device_secret).unwrap_or(false);
-    let deleted = delete(keychain_service, account).is_ok();
+    let revoked = revoke(edge_origin, device_id, device_auth).unwrap_or(false);
+    let deleted =
+        delete_all_device_slots(device_id, keychain_service, account, device_auth, delete);
     (revoked, deleted)
 }
 
@@ -5582,7 +5807,7 @@ fn rollback_after_reconcile_failure<H, I, J, K>(
     device_id: &str,
     keychain_service: &str,
     account: &str,
-    device_secret: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
     paths: &RuntimePaths,
     previous_config: &Config,
     write_config: &H,
@@ -5592,7 +5817,7 @@ fn rollback_after_reconcile_failure<H, I, J, K>(
 ) -> ReconcileRollbackEvidence
 where
     H: Fn(&RuntimePaths, &Config) -> Result<(), String>,
-    I: Fn(&str, &str, &str) -> Result<bool, String>,
+    I: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String>,
     J: Fn(&str, &str) -> Result<(), String>,
     K: Fn(&RuntimePaths) -> Result<(), String>,
 {
@@ -5601,10 +5826,11 @@ where
         device_id,
         keychain_service,
         account,
-        device_secret,
+        device_auth,
         revoke_fn,
         delete_secret,
     );
+    crate::device_auth::remove_device_auth_meta(&paths.config_dir);
     let (config_restored, restore_error) = match write_config(paths, previous_config) {
         Ok(()) => (true, None),
         Err(error) => (false, Some(error)),
@@ -5669,10 +5895,10 @@ fn connect_macos_inner<F, G, H, I, J, K, L, M>(
     preserve_bootstrap_binding: bool,
 ) -> Result<ExitCode, String>
 where
-    F: Fn(&str, &str, &str) -> Result<(), String>,
+    F: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<(), String>,
     G: Fn(&Path, &InstanceId) -> Result<Config, String>,
     H: Fn(&RuntimePaths, &Config) -> Result<(), String>,
-    I: Fn(&str, &str, &str) -> Result<bool, String>,
+    I: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String>,
     J: Fn(&str, &str) -> Result<(), String>,
     K: Fn(&RuntimePaths, bool, &str, &str) -> Result<(), String>,
     L: Fn(&RuntimePaths) -> Result<(), String>,
@@ -5720,10 +5946,10 @@ fn connect_macos_inner_with_mode<F, G, H, I, J, K, L, M>(
     mode: &ConnectMode,
 ) -> Result<Value, String>
 where
-    F: Fn(&str, &str, &str) -> Result<(), String>,
+    F: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<(), String>,
     G: Fn(&Path, &InstanceId) -> Result<Config, String>,
     H: Fn(&RuntimePaths, &Config) -> Result<(), String>,
-    I: Fn(&str, &str, &str) -> Result<bool, String>,
+    I: Fn(&str, &str, &crate::device_auth::DeviceAuthMaterial) -> Result<bool, String>,
     J: Fn(&str, &str) -> Result<(), String>,
     K: Fn(&RuntimePaths, bool, &str, &str) -> Result<(), String>,
     L: Fn(&RuntimePaths) -> Result<(), String>,
@@ -5744,10 +5970,9 @@ where
     let recovered_existing = enrolled.recovered_existing
         || previous_config.edge_device_id.as_deref() == Some(device_id.as_str());
     let via_relay = matches!(enrolled.pairing_transport, Some(PairingTransport::Relay(_)));
-    let enrolled_secret = enrolled.auth.expose_bearer_for_store();
     if enrolled.workstation_id != device_id {
         if !recovered_existing && !via_relay {
-            let _ = revoke_fn(edge_origin, &enrolled.workstation_id, enrolled_secret);
+            let _ = revoke_fn(edge_origin, &enrolled.workstation_id, &enrolled.auth);
         }
         let base =
             "Worker returned a workstation identity that does not match the immutable device_id";
@@ -5759,9 +5984,9 @@ where
         }
         return Err(base.to_owned());
     }
-    if let Err(error) = enrolled.auth.validate_canonical_device_secret() {
+    if let Err(error) = enrolled.auth.validate_canonical_enrolled_material() {
         if !recovered_existing && !via_relay {
-            let _ = revoke_fn(edge_origin, &device_id, enrolled_secret);
+            let _ = revoke_fn(edge_origin, &device_id, &enrolled.auth);
         }
         if via_relay {
             return Err(format!(
@@ -5776,7 +6001,7 @@ where
             Ok(origin) => Some(origin),
             Err(error) => {
                 if !recovered_existing && !via_relay {
-                    let _ = revoke_fn(edge_origin, &device_id, enrolled_secret);
+                    let _ = revoke_fn(edge_origin, &device_id, &enrolled.auth);
                 }
                 if via_relay {
                     return Err(format!(
@@ -5801,7 +6026,14 @@ where
     };
     let post_store_failure = |stage: &str, error: &str| -> String {
         if via_relay {
-            let deleted = delete_secret(&keychain_service, &account).is_ok();
+            let deleted = delete_all_device_slots(
+                &device_id,
+                &keychain_service,
+                &account,
+                &enrolled.auth,
+                &delete_secret,
+            );
+            crate::device_auth::remove_device_auth_meta(&paths.config_dir);
             return format!(
                 "{stage} for {device_id}: {error}; compensation revoked=false keychain_deleted={deleted}; {}",
                 relay_local_failure_guidance(edge_origin, &device_id)
@@ -5812,15 +6044,16 @@ where
             &device_id,
             &keychain_service,
             &account,
-            enrolled_secret,
+            &enrolled.auth,
             &revoke_fn,
             &delete_secret,
         );
+        crate::device_auth::remove_device_auth_meta(&paths.config_dir);
         format!(
             "{stage} for {device_id}: {error}; compensation revoked={revoked} keychain_deleted={deleted}"
         )
     };
-    if let Err(error) = store_secret(&keychain_service, &account, enrolled_secret) {
+    if let Err(error) = store_secret(&keychain_service, &account, &enrolled.auth) {
         if recovered_existing {
             let suffix = if via_relay {
                 "; delivery_state=remote_registered_local_not_ready"
@@ -5846,10 +6079,59 @@ where
                 relay_local_failure_guidance(edge_origin, &device_id)
             ));
         }
-        let revoked = revoke_fn(edge_origin, &device_id, enrolled_secret).unwrap_or(false);
+        let revoked = revoke_fn(edge_origin, &device_id, &enrolled.auth).unwrap_or(false);
         return Err(format!(
             "cannot persist the new device credential; remote compensation revoked={revoked}: {error}"
         ));
+    }
+
+    match &enrolled.auth {
+        crate::device_auth::DeviceAuthMaterial::Ed25519(kp) => {
+            let _ = delete_secret(
+                &crate::device_auth::device_ed25519_pending_key_service(&device_id),
+                &account,
+            );
+            if recovered_existing {
+                let _ = delete_secret(&keychain_service, &account);
+            }
+            let now = crate::device_auth::unix_now_ms();
+            let _ = crate::device_auth::write_device_auth_meta(
+                &paths.config_dir,
+                &crate::device_auth::DeviceAuthMeta {
+                    schema_version: 1,
+                    device_id: device_id.clone(),
+                    auth_mode: "ed25519".to_owned(),
+                    public_key_b64u: Some(kp.public_key_b64u()),
+                    public_key_fingerprint: Some(kp.public_key_fingerprint()),
+                    public_key_bound_at_ms: Some(now),
+                    updated_at_ms: now,
+                },
+            );
+        }
+        crate::device_auth::DeviceAuthMaterial::BearerSecret(_) => {
+            // Switching or reconnecting to standard Bearer clears any stale Ed25519 sidecar
+            // (without invoking `delete_secret` during bootstrap/recovery flows).
+            crate::device_auth::remove_device_auth_meta(&paths.config_dir);
+        }
+        crate::device_auth::DeviceAuthMaterial::BearerAndEd25519 { ed25519, .. } => {
+            let _ = delete_secret(
+                &crate::device_auth::device_ed25519_pending_key_service(&device_id),
+                &account,
+            );
+            let now = crate::device_auth::unix_now_ms();
+            let _ = crate::device_auth::write_device_auth_meta(
+                &paths.config_dir,
+                &crate::device_auth::DeviceAuthMeta {
+                    schema_version: 1,
+                    device_id: device_id.clone(),
+                    auth_mode: "bearer+ed25519".to_owned(),
+                    public_key_b64u: Some(ed25519.public_key_b64u()),
+                    public_key_fingerprint: Some(ed25519.public_key_fingerprint()),
+                    public_key_bound_at_ms: Some(now),
+                    updated_at_ms: now,
+                },
+            );
+        }
     }
 
     // New-device enrollment failures after durable secret storage revoke the
@@ -5965,13 +6247,16 @@ where
         // Rollback failures are reported, never hidden, and no secret is ever printed.
         // The pairing is already consumed server-side, so it is never reusable.
         let evidence = if via_relay {
-            let no_revoke = |_: &str, _: &str, _: &str| -> Result<bool, String> { Ok(false) };
+            let no_revoke = |_: &str,
+                             _: &str,
+                             _: &crate::device_auth::DeviceAuthMaterial|
+             -> Result<bool, String> { Ok(false) };
             rollback_after_reconcile_failure(
                 edge_origin,
                 &device_id,
                 &keychain_service,
                 &account,
-                enrolled_secret,
+                &enrolled.auth,
                 paths,
                 &previous_config,
                 &write_config,
@@ -5985,7 +6270,7 @@ where
                 &device_id,
                 &keychain_service,
                 &account,
-                enrolled_secret,
+                &enrolled.auth,
                 paths,
                 &previous_config,
                 &write_config,
@@ -6330,6 +6615,270 @@ fn parse_enrolled_credential_from_payload(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn consume_pairing_with_direct_only(
+    edge_origin: &str,
+    pairing_id: &str,
+    code: &str,
+    name: Option<&str>,
+    pairing_via_relay: bool,
+    direct_only: bool,
+) -> Result<EnrolledCredential, String> {
+    if direct_only {
+        let env_relay = std::env::var("HERDR_MCP_PAIRING_VIA_RELAY").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+        if pairing_via_relay || env_relay {
+            return Err(
+                "--direct-only cannot be combined with --pairing-via-relay or HERDR_MCP_PAIRING_VIA_RELAY"
+                    .to_owned(),
+            );
+        }
+        let options = crate::worker_bootstrap::PairingClientOptions::production();
+        let client =
+            crate::worker_bootstrap::client_for_edge_origin_for_pairing(edge_origin, &options)
+                .map_err(|error| {
+                    format!(
+                        "direct-only Edge preflight failed (relay fallback is forbidden under --direct-only): {}",
+                        error.message
+                    )
+                })?;
+        return consume_direct_only_pairing_with_client(
+            &client,
+            edge_origin,
+            pairing_id,
+            code,
+            name,
+            None,
+        );
+    }
+    consume_pairing(edge_origin, pairing_id, code, name, pairing_via_relay).map_err(|error| {
+        if error.contains("direct_only_pairing_required")
+            || error.contains("direct_only_public_key_required")
+        {
+            format!("{error}; retry with `--direct-only` on a direct path to the Edge Worker")
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", target_os = "windows"),
+    not(test)
+))]
+fn normalize_direct_only_origin(value: &str) -> Result<String, String> {
+    normalize_edge_origin(value)
+}
+
+#[cfg(test)]
+fn normalize_direct_only_origin(value: &str) -> Result<String, String> {
+    match normalize_edge_origin(value) {
+        Ok(origin) => Ok(origin),
+        Err(err) => {
+            let parsed = Url::parse(value.trim()).map_err(|_| err.clone())?;
+            if parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && (parsed.path().is_empty() || parsed.path() == "/")
+            {
+                return Ok(parsed.as_str().trim_end_matches('/').to_owned());
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn extract_direct_only_worker_context(payload: &Value) -> Result<String, String> {
+    let service = payload
+        .get("service")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Worker /health is missing `service` for direct-only PoP".to_owned())?;
+    let edge_env = ["edgeEnv", "stage", "edge_env"]
+        .into_iter()
+        .find_map(|key| {
+            payload
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("dev");
+    Ok(format!("{service}@{edge_env}"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn fetch_direct_only_worker_context(client: &Client, edge_origin: &str) -> Result<String, String> {
+    let mut url = Url::parse(&normalize_direct_only_origin(edge_origin)?)
+        .map_err(|error| format!("invalid Worker origin: {error}"))?;
+    url.set_path("/health");
+    url.set_query(None);
+    url.set_fragment(None);
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|error| format!("cannot fetch Worker /health for direct-only PoP: {error}"))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "Worker /health returned unexpected redirect HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let bytes = read_bounded_response_bytes(response, PAIRING_CONSUME_MAX_RESPONSE_BYTES)
+        .map_err(|error| format!("cannot read Worker /health response: {error}"))?;
+    if !status.is_success() {
+        return Err(format!("Worker /health returned HTTP {}", status.as_u16()));
+    }
+    let payload: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("Worker /health returned non-JSON HTTP {status}"))?;
+    extract_direct_only_worker_context(&payload)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+fn consume_direct_only_pairing_with_client(
+    client: &Client,
+    edge_origin: &str,
+    pairing_id: &str,
+    code: &str,
+    name: Option<&str>,
+    worker_context_override: Option<&str>,
+) -> Result<EnrolledCredential, String> {
+    let normalized_origin = normalize_direct_only_origin(edge_origin)?;
+    let parsed_origin = Url::parse(&normalized_origin)
+        .map_err(|error| format!("invalid Worker origin: {error}"))?;
+    let signing_host = parsed_origin
+        .host_str()
+        .ok_or_else(|| "Worker origin must include a host".to_owned())?
+        .to_ascii_lowercase();
+
+    let worker_context = match worker_context_override {
+        Some(ctx) => ctx.trim().to_owned(),
+        None => fetch_direct_only_worker_context(client, &normalized_origin)?,
+    };
+    if worker_context.is_empty() {
+        return Err("Worker context for direct-only PoP must not be empty".to_owned());
+    }
+
+    let keypair = crate::device_auth::Ed25519Keypair::generate()?;
+    let public_key_b64u = keypair.public_key_b64u();
+    let expected_fingerprint = keypair.public_key_fingerprint();
+    let pop_input = crate::device_auth::build_direct_pair_pop_signing_input(
+        &signing_host,
+        &worker_context,
+        pairing_id,
+        &public_key_b64u,
+    );
+    let pop_signature = keypair.sign_b64u(&pop_input);
+
+    let mut body = pairing_consume_request_body(pairing_id, code, name);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("public_key".to_owned(), Value::String(public_key_b64u));
+        obj.insert("public_key_proof".to_owned(), Value::String(pop_signature));
+    }
+    let body_bytes = serde_json::to_vec(&body)
+        .map_err(|error| format!("cannot encode direct-only pairing consume request: {error}"))?;
+    if body_bytes.len() > PAIRING_CONSUME_MAX_REQUEST_BYTES {
+        return Err(format!(
+            "pairing consume request exceeds {PAIRING_CONSUME_MAX_REQUEST_BYTES} bytes (delivery_state=not_sent)"
+        ));
+    }
+
+    let mut consume_url = parsed_origin;
+    consume_url.set_path("/devices/pairings/consume");
+    consume_url.set_query(None);
+    consume_url.set_fragment(None);
+    let response = client
+        .post(consume_url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body_bytes)
+        .send()
+        .map_err(|error| format!("cannot consume direct-only device pairing: {error}"))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "direct-only device pairing consumption returned unexpected redirect HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let bytes = read_bounded_response_bytes(response, PAIRING_CONSUME_MAX_RESPONSE_BYTES)
+        .map_err(|error| format!("cannot read direct-only pairing response: {error}"))?;
+    let payload: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("direct-only device pairing returned non-JSON HTTP {status}"))?;
+    if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code_label = payload
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("remote_error");
+        return Err(format!(
+            "direct-only device pairing consumption failed with HTTP {status} code={code_label}"
+        ));
+    }
+
+    if payload
+        .get("credential_id")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(
+            "direct-only pairing response unexpectedly included credential_id; refusing enrollment"
+                .to_owned(),
+        );
+    }
+    if payload
+        .get("device_secret")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(
+            "direct-only pairing response unexpectedly included device_secret; refusing enrollment"
+                .to_owned(),
+        );
+    }
+    if payload.get("public_key_bound").and_then(Value::as_bool) != Some(true) {
+        return Err(
+            "direct-only pairing response did not confirm public_key_bound=true".to_owned(),
+        );
+    }
+    if payload.get("transport_policy").and_then(Value::as_str) != Some("direct_only") {
+        return Err(
+            "direct-only pairing response did not confirm transport_policy=direct_only".to_owned(),
+        );
+    }
+    let remote_fingerprint = payload
+        .get("public_key_fingerprint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "direct-only pairing response is missing public_key_fingerprint".to_owned()
+        })?;
+    if !crate::device_auth::constant_time_str_eq(remote_fingerprint, &expected_fingerprint) {
+        return Err(
+            "direct-only pairing response public_key_fingerprint does not match local keypair"
+                .to_owned(),
+        );
+    }
+
+    Ok(EnrolledCredential {
+        device_id: required_string(&payload, "device_id")?,
+        workstation_id: required_string(&payload, "workstation_id")?,
+        auth: crate::device_auth::DeviceAuthMaterial::Ed25519(keypair),
+        recovered_existing: payload
+            .get("recovered_existing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        credential_persisted: false,
+        pairing_transport: Some(PairingTransport::Direct),
+        link_upstream_origin: parse_optional_link_upstream_origin(&payload)?,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn consume_pairing_legacy_with_client(
     client: &Client,
     edge_origin: &str,
@@ -6658,20 +7207,28 @@ fn consume_pairing_with_options(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn revoke_self(edge_origin: &str, workstation_id: &str, credential: &str) -> Result<bool, String> {
-    let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential);
-    let response = crate::device_auth::apply_blocking_device_auth(
-        client_for_origin(edge_origin)?.post(endpoint(edge_origin, "/devices/revoke-self")?),
-        &auth,
+fn revoke_self(
+    edge_origin: &str,
+    workstation_id: &str,
+    auth: &crate::device_auth::DeviceAuthMaterial,
+) -> Result<bool, String> {
+    let client = client_for_origin(edge_origin)?;
+    let url = endpoint(edge_origin, "/devices/revoke-self")?;
+    let req = client
+        .post(url)
+        .json(&json!({ "workstation_id": workstation_id }));
+    let response = crate::device_auth::send_blocking_device_request(
+        &client,
+        req,
+        auth,
         crate::device_auth::DeviceHttpAuthRequest {
-            workstation_id: None,
+            workstation_id: Some(workstation_id),
             json_content_type: true,
         },
-    )?
-    .json(&json!({ "workstation_id": workstation_id }))
-    .send()
+        crate::device_auth::DEFAULT_DEVICE_HTTP_MAX_RESPONSE_BYTES,
+    )
     .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
-    Ok(response.status().is_success())
+    Ok(response.status.is_success())
 }
 
 #[cfg(target_os = "macos")]
@@ -6716,10 +7273,12 @@ fn resolve_owner_link_identity(
         return resolve_enrolled_device_identity(paths, config);
     }
     let home = env::var_os("HOME").ok_or("HOME is required to locate the production Link plist")?;
-    resolve_default_owner_identity(Path::new(&home), paths, config, |service, account| {
-        crate::device_auth::DeviceCredentialStore::load_default(service, account)
-            .map(|auth| auth.expose_bearer_for_store().to_owned())
-    })
+    resolve_default_owner_identity(
+        Path::new(&home),
+        paths,
+        config,
+        crate::device_auth::DeviceCredentialStore::load_default,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -6727,7 +7286,7 @@ fn resolve_default_owner_identity(
     home: &Path,
     paths: &RuntimePaths,
     config: &Config,
-    load: impl FnOnce(&str, &str) -> Result<String, String>,
+    load: impl FnOnce(&str, &str) -> Result<crate::device_auth::DeviceAuthMaterial, String>,
 ) -> Result<FleetLinkIdentity, String> {
     if let Some(host) = crate::service_manager::single_host_link_overrides(home, paths) {
         // A migrated host may carry explicit Link settings. Never blend them
@@ -6764,12 +7323,12 @@ fn resolve_default_owner_identity(
     let (workstation_id, credential_service, edge_origin) =
         resolve_owner_link_fields(config, &plist_env)?;
     let account = current_account()?;
-    let credential = load(&credential_service, &account)
+    let auth = load(&credential_service, &account)
         .map_err(|error| format!("owner credential is unavailable: {error}"))?;
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
-        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential),
+        auth,
     })
 }
 
@@ -6801,19 +7360,19 @@ fn resolve_enrolled_device_identity(
         None
     };
     let fields = resolve_fleet_link_fields(config, plist_env.as_ref())?;
-    load_enrolled_device_identity(fields, |service, account| {
-        crate::device_auth::DeviceCredentialStore::load_default(service, account)
-            .map(|auth| auth.expose_bearer_for_store().to_owned())
-    })
+    load_enrolled_device_identity(
+        fields,
+        crate::device_auth::DeviceCredentialStore::load_default,
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn load_enrolled_device_identity(
     (workstation_id, credential_service, edge_origin): (String, String, String),
-    load: impl FnOnce(&str, &str) -> Result<String, String>,
+    load: impl FnOnce(&str, &str) -> Result<crate::device_auth::DeviceAuthMaterial, String>,
 ) -> Result<FleetLinkIdentity, String> {
     let account = current_account()?;
-    let credential = load(&credential_service, &account).map_err(|error| {
+    let auth = load(&credential_service, &account).map_err(|error| {
         enrolled_device_required_error(&format!(
             "the enrolled device credential is unavailable: {error}"
         ))
@@ -6821,7 +7380,7 @@ fn load_enrolled_device_identity(
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
-        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential),
+        auth,
     })
 }
 
@@ -7107,16 +7666,14 @@ pub(crate) fn semantic_proxy_capabilities() -> SemanticProxyCapabilities {
     let Ok(url) = endpoint(&identity.edge_origin, "/semantic/status") else {
         return SemanticProxyCapabilities::default();
     };
-    let Ok(request) = apply_identity_auth(client.get(url), &identity) else {
+    let request = client.get(url).timeout(std::time::Duration::from_secs(2));
+    let Ok(response) = send_identity_request(&client, &identity, request, false) else {
         return SemanticProxyCapabilities::default();
     };
-    let Ok(response) = request.timeout(std::time::Duration::from_secs(2)).send() else {
-        return SemanticProxyCapabilities::default();
-    };
-    if !response.status().is_success() {
+    if !response.status.is_success() {
         return SemanticProxyCapabilities::default();
     }
-    let Ok(payload) = response.json::<Value>() else {
+    let Ok(payload) = serde_json::from_slice::<Value>(&response.body) else {
         return SemanticProxyCapabilities::default();
     };
     SemanticProxyCapabilities {
@@ -7156,23 +7713,20 @@ fn semantic_proxy_request_to(
     let paths = RuntimePaths::discover()?;
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_enrolled_device_identity(&paths, &config)?;
-    let response = apply_identity_auth(
-        client_for_origin(&identity.edge_origin)?.post(endpoint(&identity.edge_origin, path)?),
-        &identity,
-    )?
-    .timeout(timeout)
-    .json(payload)
-    .send()
-    .map_err(|error| {
-        if error.is_timeout() {
+    let client = client_for_origin(&identity.edge_origin)?;
+    let url = endpoint(&identity.edge_origin, path)?;
+    let body_bytes = serde_json::to_vec(payload)
+        .map_err(|error| format!("cannot encode semantic proxy request: {error}"))?;
+    let request = client.post(url).timeout(timeout).body(body_bytes);
+    let response = send_identity_request(&client, &identity, request, true).map_err(|error| {
+        if error.contains("timed out") {
             format!("edge_proxy_timeout: {error}")
         } else {
             format!("semantic proxy request failed: {error}")
         }
     })?;
-    let status = response.status();
-    let payload: Value = response
-        .json()
+    let status = response.status;
+    let payload: Value = serde_json::from_slice(&response.body)
         .map_err(|_| format!("semantic proxy returned non-JSON HTTP {status}"))?;
     if !status.is_success() {
         let code = payload
@@ -7203,18 +7757,62 @@ fn client_for_origin(edge_origin: &str) -> Result<Client, String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn apply_identity_auth(
-    builder: reqwest::blocking::RequestBuilder,
+fn send_identity_request(
+    client: &Client,
     identity: &FleetLinkIdentity,
-) -> Result<reqwest::blocking::RequestBuilder, String> {
-    crate::device_auth::apply_blocking_device_auth(
-        builder,
+    request: reqwest::blocking::RequestBuilder,
+    json_content_type: bool,
+) -> Result<crate::device_auth::DeviceHttpResponse, String> {
+    crate::device_auth::send_blocking_device_request(
+        client,
+        request,
         &identity.auth,
         crate::device_auth::DeviceHttpAuthRequest {
             workstation_id: Some(&identity.workstation_id),
-            json_content_type: true,
+            json_content_type,
         },
+        crate::device_auth::DEFAULT_DEVICE_HTTP_MAX_RESPONSE_BYTES,
     )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn send_identity_get(
+    client: &Client,
+    identity: &FleetLinkIdentity,
+    url: Url,
+) -> Result<crate::device_auth::DeviceHttpResponse, String> {
+    send_identity_request(client, identity, client.get(url), false)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn send_identity_post(
+    client: &Client,
+    identity: &FleetLinkIdentity,
+    url: Url,
+    body_json: &Value,
+) -> Result<crate::device_auth::DeviceHttpResponse, String> {
+    let body_bytes = serde_json::to_vec(body_json)
+        .map_err(|error| format!("cannot encode device request body: {error}"))?;
+    let request = client.post(url).body(body_bytes);
+    send_identity_request(client, identity, request, true)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn parse_device_json_response(
+    response: crate::device_auth::DeviceHttpResponse,
+    operation: &str,
+) -> Result<Value, String> {
+    let status = response.status;
+    let payload: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| format!("{operation} returned non-JSON HTTP {status}"))?;
+    if !status.is_success() || payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = payload
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("remote_error");
+        return Err(format!("{operation} failed with HTTP {status} code={code}"));
+    }
+    Ok(payload)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -7878,6 +8476,7 @@ mod tests {
                 pairing_stdin: false,
                 name: None,
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
             }
         ));
@@ -7888,6 +8487,7 @@ mod tests {
                 name: None,
                 recover_device_id: None,
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
                 remote_binary: None,
             }
@@ -7897,6 +8497,7 @@ mod tests {
                 ttl_seconds: 600,
                 name: None,
                 recover_device_id: None,
+                direct_only: false,
             }
         ));
         assert!(worker_command_requires_supported_workstation(
@@ -8062,7 +8663,11 @@ mod tests {
         with_owner_host(|home, paths, config| {
             let identity = resolve_default_owner_identity(home, paths, config, |service, _| {
                 assert_eq!(service, format!("herdr-edge-link-{LOCAL_CONTEXT_DEVICE}"));
-                Ok("fixture-credential".to_owned())
+                Ok(
+                    crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        "fixture-credential",
+                    ),
+                )
             })
             .unwrap();
             assert_eq!(identity.workstation_id, LOCAL_CONTEXT_DEVICE);
@@ -8733,15 +9338,15 @@ mod tests {
 
     #[test]
     fn pairing_request_bodies_omit_unspecified_name_and_preserve_explicit_name() {
-        let unnamed_create = pairing_create_request_body(600, None, None);
+        let unnamed_create = pairing_create_request_body(600, None, None, false);
         assert_eq!(unnamed_create["ttl_seconds"], 600);
         assert!(unnamed_create.get("name").is_none());
 
-        let named_create = pairing_create_request_body(600, Some("Nathan Mac"), None);
+        let named_create = pairing_create_request_body(600, Some("Nathan Mac"), None, false);
         assert_eq!(named_create["name"], "Nathan Mac");
 
         let recovery_create =
-            pairing_create_request_body(600, None, Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+            pairing_create_request_body(600, None, Some("dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"), false);
         assert_eq!(
             recovery_create["recover_device_id"],
             "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV"
@@ -9121,11 +9726,14 @@ mod tests {
         let order_rev = order.clone();
         let order_del = order.clone();
 
-        let revoke = move |edge: &str, device: &str, secret: &str| -> Result<bool, String> {
+        let revoke = move |edge: &str,
+                           device: &str,
+                           secret: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<bool, String> {
             assert_eq!(edge, "https://edge.example");
             assert_eq!(device, "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV");
             assert_eq!(
-                secret,
+                secret.expose_bearer_for_store(),
                 "devsec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             );
             order_rev.borrow_mut().push("revoke".to_owned());
@@ -9138,12 +9746,15 @@ mod tests {
             Ok(())
         };
 
+        let revoke_auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+            "devsec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
         let (revoked, deleted) = compensate_after_store(
             "https://edge.example",
             "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "herdr-edge-link-dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "testuser",
-            "devsec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &revoke_auth,
             &revoke,
             &delete,
         );
@@ -9189,18 +9800,24 @@ mod tests {
             written_clone.borrow_mut().push(config.clone());
             Ok(())
         };
-        let revoke = |_: &str, _: &str, _: &str| -> Result<bool, String> { Ok(true) };
+        let revoke = |_: &str,
+                      _: &str,
+                      _: &crate::device_auth::DeviceAuthMaterial|
+         -> Result<bool, String> { Ok(true) };
         let delete = |_: &str, _: &str| -> Result<(), String> { Ok(()) };
         let reconcile = |_paths: &RuntimePaths| -> Result<(), String> {
             Err("simulated reconcile failure".to_owned())
         };
 
+        let revoke_auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+            format!("devsec_{}", "b".repeat(64)),
+        );
         let evidence = rollback_after_reconcile_failure(
             "https://edge.example",
             NEW_DEVICE_ID,
             &format!("herdr-edge-link-{NEW_DEVICE_ID}"),
             "testuser",
-            &format!("devsec_{}", "b".repeat(64)),
+            &revoke_auth,
             &paths,
             &previous_config,
             &write_config,
@@ -9262,18 +9879,24 @@ mod tests {
         let write_config = |_paths: &RuntimePaths, _config: &Config| -> Result<(), String> {
             Err("restore write failed".to_owned())
         };
-        let revoke = |_: &str, _: &str, _: &str| -> Result<bool, String> { Ok(true) };
+        let revoke = |_: &str,
+                      _: &str,
+                      _: &crate::device_auth::DeviceAuthMaterial|
+         -> Result<bool, String> { Ok(true) };
         let delete = |_: &str, _: &str| -> Result<(), String> { Ok(()) };
         let reconcile = |_paths: &RuntimePaths| -> Result<(), String> {
             Err("simulated reconcile failure".to_owned())
         };
 
+        let revoke_auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+            format!("devsec_{}", "b".repeat(64)),
+        );
         let evidence = rollback_after_reconcile_failure(
             "https://edge.example",
             "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "herdr-edge-link-dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
             "testuser",
-            &format!("devsec_{}", "b".repeat(64)),
+            &revoke_auth,
             &paths,
             &previous_config,
             &write_config,
@@ -9326,7 +9949,7 @@ mod tests {
             "000000",
             None,
             |_, _, secret| {
-                *stored.borrow_mut() = Some(secret.to_owned());
+                *stored.borrow_mut() = Some(secret.expose_bearer_for_store().to_owned());
                 Ok(())
             },
             |_, _| Ok(previous.clone()),
@@ -9559,10 +10182,11 @@ mod tests {
 
         let revoked = Cell::new(false);
         let other = recording_revoke(DEVICE.to_owned(), &revoked, |_, _, _| Ok(true));
+        let other_auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(SECRET);
         other(
             "https://edge.example",
             "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW",
-            SECRET,
+            &other_auth,
         )
         .unwrap();
         assert!(!revoked.get(), "revoking another identity is not proof");
@@ -9619,7 +10243,10 @@ mod tests {
         let reconcile_calls_hook = reconcile_calls.clone();
         let writes_hook = writes.clone();
 
-        let store_secret = move |service: &str, acct: &str, _secret: &str| -> Result<(), String> {
+        let store_secret = move |service: &str,
+                                 acct: &str,
+                                 _secret: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<(), String> {
             assert_eq!(service, format!("herdr-edge-link-{NEW_DEVICE_ID}"));
             assert_eq!(acct, account_for_store);
             Ok(())
@@ -9631,10 +10258,13 @@ mod tests {
             writes_hook.borrow_mut().push(config.clone());
             Ok(())
         };
-        let revoke = move |origin: &str, device: &str, secret: &str| -> Result<bool, String> {
+        let revoke = move |origin: &str,
+                           device: &str,
+                           secret: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<bool, String> {
             assert_eq!(origin, "https://edge.example");
             assert_eq!(device, NEW_DEVICE_ID);
-            assert_eq!(secret, DEVICE_SECRET);
+            assert_eq!(secret.expose_bearer_for_store(), DEVICE_SECRET);
             *revoke_calls_hook.borrow_mut() += 1;
             Ok(true)
         };
@@ -9760,11 +10390,15 @@ mod tests {
         let revoke_calls_hook = revoke_calls.clone();
         let delete_calls_hook = delete_calls.clone();
         let load_config = move |_: &Path, _: &InstanceId| Ok(previous_config.clone());
-        let store_secret = |_: &str, _: &str, _: &str| -> Result<(), String> {
-            Err("simulated Keychain write failure".to_owned())
-        };
+        let store_secret =
+            |_: &str, _: &str, _: &crate::device_auth::DeviceAuthMaterial| -> Result<(), String> {
+                Err("simulated Keychain write failure".to_owned())
+            };
         let write_config = |_: &RuntimePaths, _: &Config| Ok(());
-        let revoke = move |_: &str, _: &str, _: &str| -> Result<bool, String> {
+        let revoke = move |_: &str,
+                           _: &str,
+                           _: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<bool, String> {
             revoke_calls_hook.set(revoke_calls_hook.get() + 1);
             Ok(true)
         };
@@ -9847,9 +10481,12 @@ mod tests {
         let delete_hook = delete_calls.clone();
         let reconcile_hook = reconcile_calls.clone();
         let load_config = move |_: &Path, _: &InstanceId| Ok(previous_config.clone());
-        let store_secret = move |service: &str, _: &str, secret: &str| -> Result<(), String> {
+        let store_secret = move |service: &str,
+                                 _: &str,
+                                 secret: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<(), String> {
             assert_eq!(service, format!("herdr-edge-link-{DEVICE_ID}"));
-            assert_eq!(secret, DEVICE_SECRET);
+            assert_eq!(secret.expose_bearer_for_store(), DEVICE_SECRET);
             store_hook.set(store_hook.get() + 1);
             Ok(())
         };
@@ -9857,7 +10494,10 @@ mod tests {
             assert_eq!(config.edge_device_id.as_deref(), Some(DEVICE_ID));
             Ok(())
         };
-        let revoke = move |_: &str, _: &str, _: &str| -> Result<bool, String> {
+        let revoke = move |_: &str,
+                           _: &str,
+                           _: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<bool, String> {
             revoke_hook.set(revoke_hook.get() + 1);
             Ok(true)
         };
@@ -9953,10 +10593,13 @@ mod tests {
         let consume_calls_hook = consume_calls.clone();
         let writes_hook = writes.clone();
 
-        let store_secret = move |service: &str, acct: &str, secret: &str| -> Result<(), String> {
+        let store_secret = move |service: &str,
+                                 acct: &str,
+                                 secret: &crate::device_auth::DeviceAuthMaterial|
+              -> Result<(), String> {
             assert_eq!(service, format!("herdr-edge-link-{NEW_DEVICE_ID}"));
             assert_eq!(acct, account_for_store);
-            assert_eq!(secret, DEVICE_SECRET);
+            assert_eq!(secret.expose_bearer_for_store(), DEVICE_SECRET);
             Ok(())
         };
         let load_config = |path: &Path, instance: &InstanceId| -> Result<Config, String> {
@@ -9966,7 +10609,10 @@ mod tests {
             writes_hook.borrow_mut().push(config.clone());
             Ok(())
         };
-        let revoke = |_: &str, _: &str, _: &str| -> Result<bool, String> { Ok(true) };
+        let revoke = |_: &str,
+                      _: &str,
+                      _: &crate::device_auth::DeviceAuthMaterial|
+         -> Result<bool, String> { Ok(true) };
         let delete = |_: &str, _: &str| -> Result<(), String> { Ok(()) };
         let activate =
             |_: &RuntimePaths, _: bool, _: &str, _: &str| -> Result<(), String> { Ok(()) };
@@ -10956,7 +11602,7 @@ mod pairing_via_relay_tests {
             Some("linux-dsw"),
             move |service, account, secret| {
                 let path = cred_dir_store.join(format!("{service}__{account}.cred"));
-                fs::write(path, secret).map_err(|e| e.to_string())
+                fs::write(path, secret.expose_bearer_for_store()).map_err(|e| e.to_string())
             },
             Config::load_for_instance,
             write_config_atomic,
@@ -11920,7 +12566,7 @@ mod pairing_via_relay_tests {
                 assert_ne!(service, LEGACY_LINK_KEYCHAIN_SERVICE);
                 fs::write(
                     cred_store_write.join(format!("{service}__{account}.cred")),
-                    secret,
+                    secret.expose_bearer_for_store(),
                 )
                 .map_err(|error| error.to_string())
             },
@@ -11998,6 +12644,11 @@ mod pairing_via_relay_tests {
                     cfg,
                     move |service, account| {
                         fs::read_to_string(cred_dir.join(format!("{service}__{account}.cred")))
+                            .map(|raw| {
+                                crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                                    raw,
+                                )
+                            })
                             .map_err(|error| error.to_string())
                     },
                     move |origin| {
@@ -12049,6 +12700,9 @@ mod pairing_via_relay_tests {
             TEST_DEVICE_ID,
             move |service, account| {
                 fs::read_to_string(cred_store_rev_load.join(format!("{service}__{account}.cred")))
+                    .map(|raw| {
+                        crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(raw)
+                    })
                     .map_err(|error| error.to_string())
             },
             move |origin| {
@@ -12245,6 +12899,7 @@ mod pairing_via_relay_tests {
                 ttl_seconds: 600,
                 name: None,
                 recover_device_id: None,
+                direct_only: false,
             },
             WorkerCommand::Rename {
                 name: "x".to_owned(),
@@ -12254,6 +12909,7 @@ mod pairing_via_relay_tests {
                 pairing_stdin: false,
                 name: None,
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
             },
             WorkerCommand::Enroll {
@@ -12262,6 +12918,7 @@ mod pairing_via_relay_tests {
                 name: None,
                 recover_device_id: None,
                 pairing_via_relay: false,
+                direct_only: false,
                 isolated_config_dir: None,
                 remote_binary: None,
             },
@@ -12377,7 +13034,7 @@ mod pairing_via_relay_tests {
                     name,
                     move |service, account, secret| {
                         let path = cred_dir_store.join(format!("{service}__{account}.cred"));
-                        fs::write(path, secret).map_err(|e| e.to_string())
+                        fs::write(path, secret.expose_bearer_for_store()).map_err(|e| e.to_string())
                     },
                     Config::load_for_instance,
                     write_config_atomic,
@@ -12519,25 +13176,29 @@ mod pairing_via_relay_tests {
         };
 
         // Prove direct /devices/revoke-self is genuinely unreachable under the direct-Edge blackhole.
-        let blackholed_revoke_probe = |origin: &str, workstation_id: &str, credential: &str| {
-            let client = crate::worker_bootstrap::build_pairing_http_client(&opts)?;
-            let auth =
-                crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential);
-            let response = crate::device_auth::apply_blocking_device_auth(
-                client.post(endpoint(origin, "/devices/revoke-self")?),
-                &auth,
-                crate::device_auth::DeviceHttpAuthRequest {
-                    workstation_id: None,
-                    json_content_type: true,
-                },
-            )?
-            .json(&json!({ "workstation_id": workstation_id }))
-            .send()
-            .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
-            Ok(response.status().is_success())
-        };
+        let blackholed_revoke_probe =
+            |origin: &str, workstation_id: &str, auth: &crate::device_auth::DeviceAuthMaterial| {
+                let client = crate::worker_bootstrap::build_pairing_http_client(&opts)?;
+                let req = client
+                    .post(endpoint(origin, "/devices/revoke-self")?)
+                    .json(&json!({ "workstation_id": workstation_id }));
+                let response = crate::device_auth::send_blocking_device_request(
+                    &client,
+                    req,
+                    auth,
+                    crate::device_auth::DeviceHttpAuthRequest {
+                        workstation_id: None,
+                        json_content_type: true,
+                    },
+                    crate::device_auth::DEFAULT_DEVICE_HTTP_MAX_RESPONSE_BYTES,
+                )
+                .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
+                Ok(response.status.is_success())
+            };
+        let blackhole_auth =
+            crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(TEST_DEVICE_SECRET);
         assert!(
-            blackholed_revoke_probe(&blocked_origin, TEST_DEVICE_ID, TEST_DEVICE_SECRET).is_err(),
+            blackholed_revoke_probe(&blocked_origin, TEST_DEVICE_ID, &blackhole_auth).is_err(),
             "direct revoke_self must be unreachable under the direct-Edge blackhole"
         );
 
@@ -12568,7 +13229,7 @@ mod pairing_via_relay_tests {
             None,
             move |service, account, secret| {
                 let path = cred_store_a.join(format!("{service}__{account}.cred"));
-                fs::write(path, secret).map_err(|e| e.to_string())
+                fs::write(path, secret.expose_bearer_for_store()).map_err(|e| e.to_string())
             },
             Config::load_for_instance,
             |_, _| Err("simulated config write failure".to_owned()),
@@ -12692,7 +13353,7 @@ mod pairing_via_relay_tests {
             None,
             move |service, account, secret| {
                 let path = cred_store_c.join(format!("{service}__{account}.cred"));
-                fs::write(path, secret).map_err(|e| e.to_string())
+                fs::write(path, secret.expose_bearer_for_store()).map_err(|e| e.to_string())
             },
             Config::load_for_instance,
             |_, _| Err("simulated config write failure during recovery".to_owned()),
@@ -12911,7 +13572,7 @@ mod pairing_via_relay_tests {
             None,
             move |service, account, secret| {
                 let path = cred_store_half.join(format!("{service}__{account}.cred"));
-                fs::write(path, secret).map_err(|e| e.to_string())
+                fs::write(path, secret.expose_bearer_for_store()).map_err(|e| e.to_string())
             },
             Config::load_for_instance,
             |_, _| Err("simulated config write failure".to_owned()),
@@ -13084,7 +13745,7 @@ mod pairing_via_relay_tests {
             || Ok(TEST_CODE.to_owned()),
             move |service, account, secret| {
                 assert_eq!(service, format!("herdr-edge-link-{TEST_DEVICE_ID}"));
-                assert_eq!(secret, TEST_DEVICE_SECRET);
+                assert_eq!(secret.expose_bearer_for_store(), TEST_DEVICE_SECRET);
                 *stored_account_hook.lock().unwrap() = Some(account.to_owned());
                 Ok(())
             },
@@ -13716,6 +14377,7 @@ mod pairing_via_relay_tests {
             Some("remote-box"),
             None,
             true,
+            false,
             Some(&remote_iso_dir),
             None,
             move |_| {
@@ -13930,6 +14592,7 @@ mod pairing_via_relay_tests {
             None,
             None,
             false,
+            false,
             None,
             None,
             make_owner(),
@@ -13948,6 +14611,7 @@ mod pairing_via_relay_tests {
             300,
             None,
             None,
+            false,
             false,
             None,
             None,
@@ -13973,6 +14637,7 @@ mod pairing_via_relay_tests {
                 None,
                 None,
                 false,
+                false,
                 None,
                 None,
                 make_owner(),
@@ -13992,6 +14657,7 @@ mod pairing_via_relay_tests {
             300,
             None,
             None,
+            false,
             false,
             None,
             None,
@@ -14144,6 +14810,7 @@ mod pairing_via_relay_tests {
             300,
             Some("remote-box"),
             None,
+            false,
             false,
             Some(Path::new("/tmp/remote-iso")),
             Some(Path::new(custom_bin)),
@@ -14299,6 +14966,7 @@ mod pairing_via_relay_tests {
                 None,
                 None,
                 false,
+                false,
                 None,
                 Some(Path::new(bad_path)),
                 make_owner(),
@@ -14318,6 +14986,7 @@ mod pairing_via_relay_tests {
             300,
             None,
             None,
+            false,
             false,
             None,
             None,
@@ -14356,6 +15025,7 @@ mod pairing_via_relay_tests {
             300,
             None,
             None,
+            false,
             false,
             None,
             Some(Path::new(custom_old_bin)),
@@ -14528,6 +15198,7 @@ mod pairing_via_relay_tests {
             Some("macbook-remote"),
             None,
             false,
+            false,
             Some(Path::new("/tmp/remote-iso")),
             None,
             make_owner(),
@@ -14644,6 +15315,7 @@ mod pairing_via_relay_tests {
             300,
             Some("macbook-remote"),
             None,
+            false,
             false,
             Some(Path::new("/tmp/remote-iso")),
             None,
@@ -14784,6 +15456,7 @@ mod pairing_via_relay_tests {
             None,
             None,
             false,
+            false,
             None,
             None,
             make_owner(),
@@ -14871,6 +15544,7 @@ mod pairing_via_relay_tests {
             300,
             None,
             None,
+            false,
             false,
             None,
             None,
@@ -14987,7 +15661,7 @@ mod pairing_via_relay_tests {
                     move |service, account, secret| {
                         fs::write(
                             cred_store.join(format!("{service}__{account}.cred")),
-                            secret,
+                            secret.expose_bearer_for_store(),
                         )
                         .map_err(|e| e.to_string())
                     },
@@ -15070,7 +15744,7 @@ mod pairing_via_relay_tests {
                     move |service, account, secret| {
                         fs::write(
                             cred_store2.join(format!("{service}__{account}.cred")),
-                            secret,
+                            secret.expose_bearer_for_store(),
                         )
                         .map_err(|e| e.to_string())
                     },
@@ -15280,5 +15954,287 @@ mod pairing_via_relay_tests {
         }
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn direct_only_pairing_pop_consume_rejection_and_sidecar_lifecycle() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        // 1) pairing_create_request_body + build_remote_connect_argv direct_only flags.
+        let body_direct = pairing_create_request_body(300, Some("w1"), None, true);
+        assert_eq!(body_direct["transport_policy"], "direct_only");
+        let argv = build_remote_connect_argv("herdr-mcp", Some("w1"), false, true, None);
+        assert!(argv.contains(&"--direct-only".to_owned()), "argv: {argv:?}");
+
+        assert_eq!(
+            extract_direct_only_worker_context(&json!({
+                "service": "herdr-edge-prod",
+                "edgeEnv": "prod",
+                "stage": "stage-fallback",
+                "edge_env": "legacy"
+            }))
+            .unwrap(),
+            "herdr-edge-prod@prod"
+        );
+        assert_eq!(
+            extract_direct_only_worker_context(&json!({
+                "service": "herdr-edge",
+                "stage": "staging",
+                "edge_env": "legacy"
+            }))
+            .unwrap(),
+            "herdr-edge@staging"
+        );
+        assert_eq!(
+            extract_direct_only_worker_context(&json!({ "service": "herdr-edge" })).unwrap(),
+            "herdr-edge@dev"
+        );
+
+        // 2) consume_pairing_with_direct_only rejects relay flag & HERDR_MCP_PAIRING_VIA_RELAY=1.
+        let relay_err = consume_pairing_with_direct_only(
+            "https://edge.example",
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(relay_err.contains("--direct-only"), "got: {relay_err}");
+
+        {
+            let _env_lock = crate::test_env::lock();
+            let _scoped = ScopedEnvGuard::set(&[("HERDR_MCP_PAIRING_VIA_RELAY", Some("1"))]);
+            let env_err = consume_pairing_with_direct_only(
+                "https://edge.example",
+                TEST_PAIRING_ID,
+                TEST_CODE,
+                None,
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                env_err.contains("HERDR_MCP_PAIRING_VIA_RELAY"),
+                "got: {env_err}"
+            );
+        }
+
+        // 3) Mock Edge HTTP server for consume_direct_only_pairing_with_client:
+        //    (a) valid /health + PoP strict verify + credential_id: null -> Ed25519
+        //    (b) unexpected device_secret in response -> fail closed
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let srv = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let t = line.trim_end_matches(['\r', '\n']);
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = t.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut req_body = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut req_body).unwrap();
+                }
+                let resp_body = match idx {
+                    0 | 2 => {
+                        assert_eq!(path, "/health");
+                        r#"{"ok":true,"service":"herdr-edge-prod","edgeEnv":"prod","stage":"prod"}"#
+                            .to_owned()
+                    }
+                    1 => {
+                        assert_eq!(path, "/devices/pairings/consume");
+                        let v: Value = serde_json::from_slice(&req_body).unwrap();
+                        let pk = v["public_key"].as_str().unwrap();
+                        let sig = v["public_key_proof"].as_str().unwrap();
+                        let pop_input = crate::device_auth::build_direct_pair_pop_signing_input(
+                            "127.0.0.1",
+                            "herdr-edge-prod@prod",
+                            TEST_PAIRING_ID,
+                            pk,
+                        );
+                        crate::device_auth::verify_ed25519_strict(pk, sig, &pop_input)
+                            .expect("direct-only PoP must verify strictly");
+                        let pk_raw =
+                            crate::device_auth::decode_canonical_b64u_fixed::<32>(pk).unwrap();
+                        let fp = crate::device_auth::sha256_hex_bytes(&pk_raw);
+                        json!({
+                            "ok": true,
+                            "device_id": dev,
+                            "workstation_id": dev,
+                            "credential_id": Value::Null,
+                            "public_key_bound": true,
+                            "transport_policy": "direct_only",
+                            "public_key_fingerprint": fp,
+                            "recovered_existing": false,
+                        })
+                        .to_string()
+                    }
+                    3 => {
+                        assert_eq!(path, "/devices/pairings/consume");
+                        let v: Value = serde_json::from_slice(&req_body).unwrap();
+                        let pk = v["public_key"].as_str().unwrap();
+                        let pk_raw =
+                            crate::device_auth::decode_canonical_b64u_fixed::<32>(pk).unwrap();
+                        let fp = crate::device_auth::sha256_hex_bytes(&pk_raw);
+                        json!({
+                            "ok": true,
+                            "device_id": dev,
+                            "workstation_id": dev,
+                            "credential_id": Value::Null,
+                            "device_secret": "devsec_unexpected",
+                            "public_key_bound": true,
+                            "transport_policy": "direct_only",
+                            "public_key_fingerprint": fp,
+                        })
+                        .to_string()
+                    }
+                    _ => unreachable!(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let enrolled = consume_direct_only_pairing_with_client(
+            &client,
+            &origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            Some("direct-box"),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            enrolled.auth,
+            crate::device_auth::DeviceAuthMaterial::Ed25519(_)
+        ));
+
+        let bad_secret_err = consume_direct_only_pairing_with_client(
+            &client,
+            &origin,
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            Some("direct-box"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            bad_secret_err.contains("device_secret"),
+            "got: {bad_secret_err}"
+        );
+        srv.join().unwrap();
+
+        // 4) connect_macos_inner writes device-auth-meta.json on Ed25519,
+        //    and a subsequent standard Bearer connect clears stale sidecar/Ed25519 slots.
+        let dir = env::temp_dir().join(format!(
+            "herdr-direct-sidecar-connect-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths {
+            config_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            dev_state_dir: dir.join("dev-state"),
+            herdr_socket: None,
+            instance: InstanceId::default_instance(),
+        };
+        let kp = crate::device_auth::Ed25519Keypair::generate().unwrap();
+        let ed_res = connect_macos_inner(
+            &paths,
+            "https://edge.example",
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            |_, _, auth| {
+                assert!(matches!(
+                    auth,
+                    crate::device_auth::DeviceAuthMaterial::Ed25519(_)
+                ));
+                Ok(())
+            },
+            Config::load_for_instance,
+            write_config_atomic,
+            |_, _, _| panic!("must not revoke"),
+            |_, _| Ok(()),
+            |_, _, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _, _| {
+                Ok(EnrolledCredential {
+                    device_id: dev.to_owned(),
+                    workstation_id: dev.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::Ed25519(kp.clone()),
+                    recovered_existing: false,
+                    credential_persisted: false,
+                    pairing_transport: Some(PairingTransport::Direct),
+                    link_upstream_origin: None,
+                })
+            },
+            false,
+        );
+        assert!(ed_res.is_ok(), "ed connect failed: {ed_res:?}");
+        let meta = crate::device_auth::read_device_auth_meta(&dir)
+            .expect("Ed25519 connect must persist device-auth-meta.json");
+        assert_eq!(meta.auth_mode, "ed25519");
+
+        let bearer_res = connect_macos_inner(
+            &paths,
+            "https://edge.example",
+            TEST_PAIRING_ID,
+            TEST_CODE,
+            None,
+            |_, _, _| Ok(()),
+            Config::load_for_instance,
+            write_config_atomic,
+            |_, _, _| panic!("must not revoke"),
+            |_, _| Ok(()),
+            |_, _, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _, _| {
+                Ok(EnrolledCredential {
+                    device_id: dev.to_owned(),
+                    workstation_id: dev.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
+                    recovered_existing: true,
+                    credential_persisted: false,
+                    pairing_transport: None,
+                    link_upstream_origin: None,
+                })
+            },
+            false,
+        );
+        assert!(bearer_res.is_ok(), "bearer connect failed: {bearer_res:?}");
+        assert!(
+            crate::device_auth::read_device_auth_meta(&dir).is_none(),
+            "standard Bearer connect must clear stale device-auth-meta.json"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

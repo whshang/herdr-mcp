@@ -387,19 +387,18 @@ fn ensure_rustls_crypto_provider() {
     }
 }
 
-fn client_request(
+fn client_request_with_protocol(
     edge_url: &str,
-    application_protocol: &str,
-    device_auth: &crate::device_auth::DeviceAuthMaterial,
+    protocol_header: HeaderValue,
     device_name: Option<&str>,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, SocketDriverError> {
     validate_wss_url(edge_url)?;
     let mut request = edge_url
         .into_client_request()
         .map_err(|_| SocketDriverError::InvalidUrl)?;
-    let header = crate::device_auth::ws_auth_protocol_header(application_protocol, device_auth)
-        .map_err(|_| SocketDriverError::InvalidSubprotocol)?;
-    request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, header);
+    request
+        .headers_mut()
+        .insert(SEC_WEBSOCKET_PROTOCOL, protocol_header);
     if let Some(name) = device_name.and_then(crate::device_name::normalize_device_display_name) {
         let encoded = URL_SAFE_NO_PAD.encode(name.as_bytes());
         if let Ok(header) = HeaderValue::from_str(&encoded) {
@@ -407,6 +406,85 @@ fn client_request(
         }
     }
     Ok(request)
+}
+
+#[cfg(test)]
+fn client_request(
+    edge_url: &str,
+    application_protocol: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
+    device_name: Option<&str>,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, SocketDriverError> {
+    let header = crate::device_auth::ws_auth_protocol_header(application_protocol, device_auth)
+        .map_err(|_| SocketDriverError::InvalidSubprotocol)?;
+    client_request_with_protocol(edge_url, header, device_name)
+}
+
+fn build_ws_challenge_client(
+    proxy: Option<&ResolvedProxy>,
+    timeout: Duration,
+) -> Result<reqwest::Client, SocketDriverError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .no_proxy();
+    if let Some(resolved) = proxy {
+        let reqwest_proxy =
+            reqwest::Proxy::all(&resolved.url).map_err(|_| SocketDriverError::ConnectFailed)?;
+        builder = builder.proxy(reqwest_proxy);
+    }
+    builder
+        .build()
+        .map_err(|_| SocketDriverError::ConnectFailed)
+}
+
+async fn resolve_ws_auth_protocol_header(
+    edge_url: &str,
+    application_protocol: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
+    connect_timeout: Duration,
+    proxy: Option<&ResolvedProxy>,
+) -> Result<HeaderValue, SocketDriverError> {
+    if let Some(kp) = device_auth.ed25519_keypair() {
+        let target = crate::device_auth::derive_ws_challenge_target(edge_url)
+            .map_err(|_| SocketDriverError::InvalidUrl)?;
+        let client = build_ws_challenge_client(proxy, connect_timeout)?;
+        match crate::device_auth::fetch_auth_challenge_async(
+            &client,
+            &target.challenge_url,
+            &target.workstation_id,
+            &target.signing_host,
+            crate::device_auth::ChallengePurpose::WsLink,
+        )
+        .await
+        {
+            Ok(challenge) => {
+                let signing_input = crate::device_auth::build_device_auth_signing_input(
+                    crate::device_auth::ChallengePurpose::WsLink,
+                    &target.signing_host,
+                    "GET",
+                    &target.signing_path,
+                    &target.workstation_id,
+                    &challenge.challenge_id,
+                    &challenge.nonce,
+                    crate::device_auth::EMPTY_BODY_SHA256,
+                );
+                let sig_b64u = kp.sign_b64u(&signing_input);
+                return crate::device_auth::ws_signed_protocol_header(
+                    application_protocol,
+                    &challenge.challenge_id,
+                    &sig_b64u,
+                )
+                .map_err(|_| SocketDriverError::InvalidSubprotocol);
+            }
+            Err(crate::device_auth::ChallengeFetchError::UnsupportedOrDisabled { .. })
+                if device_auth.bearer_secret().is_some() => {}
+            Err(_) => return Err(SocketDriverError::ConnectFailed),
+        }
+    }
+    crate::device_auth::ws_auth_protocol_header(application_protocol, device_auth)
+        .map_err(|_| SocketDriverError::InvalidSubprotocol)
 }
 
 fn verify_selected_protocol(
@@ -575,7 +653,16 @@ pub async fn connect_socket_attempt_with_proxy(
 ) -> Result<SocketAttemptHandle, SocketDriverError> {
     ensure_rustls_crypto_provider();
     let config = config.normalized();
-    let request = client_request(edge_url, application_protocol, device_auth, device_name)?;
+    let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
+    let protocol_header = resolve_ws_auth_protocol_header(
+        edge_url,
+        application_protocol,
+        device_auth,
+        connect_timeout,
+        proxy,
+    )
+    .await?;
+    let request = client_request_with_protocol(edge_url, protocol_header, device_name)?;
     let proxy_target = if let Some(proxy) = proxy {
         let (target_host, target_port) =
             wss_target(edge_url).ok_or(SocketDriverError::InvalidUrl)?;
@@ -588,7 +675,6 @@ pub async fn connect_socket_attempt_with_proxy(
     } else {
         None
     };
-    let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
     let (socket, response) = tokio::time::timeout(connect_timeout, async {
         if let Some((proxy, target_host, target_port)) = proxy_target {
             let tcp = connect_via_proxy(&proxy.url, &target_host, target_port)
@@ -1559,5 +1645,136 @@ mod tests {
                 panic!("dns_resolver_fails_fast_when_permits_saturated timed out: {err}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ws_mode_b_protocol_header_and_relay_downgrade_match_pr1367() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let kp = crate::device_auth::Ed25519Keypair::generate().unwrap();
+        let pub_b64u = kp.public_key_b64u();
+        let dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let bearer = "devsec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1) Relay WS URL (/v1/<edge-host>/ws/<id>): challenge hits /v1/auth/<edge-host>/challenge,
+        //    Mode B protocol header has herdr-sig.v1.<chl>.<sig> (no devsec_ / herdr-auth.),
+        //    and signature verifies against signing_host == edge-host.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut buf = BufReader::new(reader);
+            let mut req_line = String::new();
+            buf.read_line(&mut req_line).await.unwrap();
+            assert!(
+                req_line.starts_with("POST /v1/auth/herdr-edge.acct.workers.dev/challenge "),
+                "unexpected challenge path: {req_line}"
+            );
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                buf.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                use tokio::io::AsyncReadExt;
+                buf.read_exact(&mut body).await.unwrap();
+            }
+            let req_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req_json["purpose"], "ws_link");
+            assert_eq!(req_json["workstation_id"], dev);
+            let resp_body = format!(
+                r#"{{"ok":true,"challenge_id":"chl_00112233445566778899aabbccddeeff","nonce":"ws-nonce","workstation_id":"{dev}","host":"herdr-edge.acct.workers.dev","purpose":"ws_link"}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            writer.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let ed_auth = crate::device_auth::DeviceAuthMaterial::Ed25519(kp.clone());
+        let header = super::resolve_ws_auth_protocol_header(
+            &format!("ws://127.0.0.1:{port}/v1/herdr-edge.acct.workers.dev/ws/{dev}"),
+            "herdr-link.v1",
+            &ed_auth,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap();
+        let header_str = header.to_str().unwrap();
+        assert!(!header_str.contains("devsec_"));
+        assert!(!header_str.contains("herdr-auth."));
+        let token = header_str
+            .strip_prefix("herdr-link.v1, herdr-sig.v1.chl_00112233445566778899aabbccddeeff.")
+            .expect("expected Mode B herdr-sig.v1.<chl>.<sig> subprotocol");
+        let signing_input = crate::device_auth::build_device_auth_signing_input(
+            crate::device_auth::ChallengePurpose::WsLink,
+            "herdr-edge.acct.workers.dev",
+            "GET",
+            &format!("/ws/{dev}"),
+            dev,
+            "chl_00112233445566778899aabbccddeeff",
+            "ws-nonce",
+            crate::device_auth::EMPTY_BODY_SHA256,
+        );
+        crate::device_auth::verify_ed25519_strict(&pub_b64u, token, &signing_input)
+            .expect("Mode B WS signature must verify strictly");
+        srv.await.unwrap();
+
+        // 2) Dual-mode BearerAndEd25519 downgrades to herdr-auth.<hex> when challenge returns 404.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut buf = BufReader::new(reader);
+            loop {
+                let mut line = String::new();
+                buf.read_line(&mut line).await.unwrap();
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            let resp_body = r#"{"ok":false,"error":"not_found"}"#;
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            writer.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let dual_auth = crate::device_auth::DeviceAuthMaterial::BearerAndEd25519 {
+            bearer: bearer.to_owned(),
+            ed25519: kp,
+        };
+        let downgraded = super::resolve_ws_auth_protocol_header(
+            &format!("ws://127.0.0.1:{port2}/ws/{dev}"),
+            "herdr-link.v1",
+            &dual_auth,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            downgraded
+                .to_str()
+                .unwrap()
+                .starts_with("herdr-link.v1, herdr-auth."),
+            "expected legacy herdr-auth.<hex> fallback on 404, got: {:?}",
+            downgraded
+        );
+        srv2.await.unwrap();
     }
 }

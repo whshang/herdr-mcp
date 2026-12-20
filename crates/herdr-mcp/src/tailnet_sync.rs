@@ -305,30 +305,27 @@ impl EdgeTailnetClient {
 
     async fn fetch_revocation_sync(&self) -> Result<EdgeRevocationSyncEnvelope, TailnetSyncError> {
         let url = self.fixed_url(EDGE_DIRECT_TOKENS_SYNC_PATH)?;
-        let request = crate::device_auth::apply_async_device_auth(
-            self.client.get(url),
+        let response = crate::device_auth::send_async_device_request(
+            &self.client,
+            self.client.get(url).header(ACCEPT, "application/json"),
             &self.device_auth,
             crate::device_auth::DeviceHttpAuthRequest {
                 workstation_id: Some(&self.workstation_id),
                 json_content_type: false,
             },
+            MAX_SYNC_RESPONSE_BYTES,
         )
-        .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))?
-        .header(ACCEPT, "application/json");
-        let response = request
-            .send()
-            .await
-            .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
+        .await
+        .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
 
-        let (status, bytes) = read_bounded_bytes(response, MAX_SYNC_RESPONSE_BYTES)
-            .await
-            .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
+        let status = response.status.as_u16();
         if status != 200 {
-            let code = extract_json_code(&bytes);
+            let code = extract_json_code(&response.body);
             return Err(TailnetSyncError::EdgeHttp { status, code });
         }
-        let parsed: EdgeRevocationSyncEnvelope =
-            serde_json::from_slice(&bytes).map_err(|_| TailnetSyncError::EdgeMalformedResponse)?;
+        let parsed: EdgeRevocationSyncEnvelope = response
+            .json()
+            .map_err(|_| TailnetSyncError::EdgeMalformedResponse)?;
         if !parsed.ok || parsed.snapshot_envelope.trim().is_empty() || parsed.public_keys.is_empty()
         {
             return Err(TailnetSyncError::EdgeMalformedResponse);
@@ -349,27 +346,25 @@ impl EdgeTailnetClient {
         let url = self.fixed_url(EDGE_TAILNET_BINDING_PATH)?;
         let body = serde_json::to_vec(request)
             .map_err(|_| TailnetSyncError::Config("cannot serialize tailnet binding".to_owned()))?;
-        let request = crate::device_auth::apply_async_device_auth(
-            self.client.post(url),
+        let response = crate::device_auth::send_async_device_request(
+            &self.client,
+            self.client
+                .post(url)
+                .header(ACCEPT, "application/json")
+                .body(body),
             &self.device_auth,
             crate::device_auth::DeviceHttpAuthRequest {
                 workstation_id: Some(&self.workstation_id),
                 json_content_type: true,
             },
+            MAX_SYNC_RESPONSE_BYTES,
         )
-        .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))?
-        .header(ACCEPT, "application/json")
-        .body(body);
-        let response = request
-            .send()
-            .await
-            .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
+        .await
+        .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
 
-        let (status, bytes) = read_bounded_bytes(response, MAX_SYNC_RESPONSE_BYTES)
-            .await
-            .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
+        let status = response.status.as_u16();
         if status != 200 {
-            let code = extract_json_code(&bytes);
+            let code = extract_json_code(&response.body);
             return Err(TailnetSyncError::EdgeHttp { status, code });
         }
         Ok(())
@@ -382,29 +377,27 @@ impl EdgeTailnetClient {
             endpoint: None,
         })
         .map_err(|_| TailnetSyncError::Config("cannot serialize binding withdraw".to_owned()))?;
-        let request = crate::device_auth::apply_async_device_auth(
-            self.client.post(url),
+        let response = crate::device_auth::send_async_device_request(
+            &self.client,
+            self.client
+                .post(url)
+                .header(ACCEPT, "application/json")
+                .body(body),
             &self.device_auth,
             crate::device_auth::DeviceHttpAuthRequest {
                 workstation_id: Some(&self.workstation_id),
                 json_content_type: true,
             },
+            MAX_SYNC_RESPONSE_BYTES,
         )
-        .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))?
-        .header(ACCEPT, "application/json")
-        .body(body);
-        let response = request
-            .send()
-            .await
-            .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
+        .await
+        .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
 
-        let (status, bytes) = read_bounded_bytes(response, MAX_SYNC_RESPONSE_BYTES)
-            .await
-            .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
+        let status = response.status.as_u16();
         if status == 200 {
             return Ok(());
         }
-        let code = extract_json_code(&bytes);
+        let code = extract_json_code(&response.body);
         // Revoked/suspended devices already had their Edge binding cleared atomically on revoke.
         if status == 403 && matches!(code.as_deref(), Some("device_revoked" | "device_suspended")) {
             return Ok(());

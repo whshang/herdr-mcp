@@ -481,11 +481,32 @@ pub fn print_status(
     println!("{}", semantic_status_line(language));
     let webchat_grants = crate::webchat_grants::snapshot(paths);
     println!("{}", webchat_grants.one_line_summary(language));
+    let device_auth =
+        crate::device_auth::inspect_device_auth_observability(&paths.config_dir, config);
+    println!(
+        "{}",
+        format_device_auth_status_line(&device_auth, false, language)
+    );
     println!();
     println!(
         "{}: herdr-mcp status --verbose | --json",
         language.text("Details", "详细信息", "詳細")
     );
+}
+
+fn format_device_auth_status_line(
+    obs: &crate::device_auth::DeviceAuthObservability,
+    verbose: bool,
+    language: crate::locale::Locale,
+) -> String {
+    let label = language.text("Device auth", "设备鉴权", "デバイス認証");
+    match obs.public_key_fingerprint.as_deref() {
+        Some(fp) => {
+            let shown = if verbose { fp } else { &fp[..fp.len().min(16)] };
+            format!("{label}: {} (pubkey_fp={shown})", obs.mode)
+        }
+        None => format!("{label}: {}", obs.mode),
+    }
 }
 
 pub(crate) fn print_status_json(paths: &RuntimePaths, config: &Config) {
@@ -496,6 +517,8 @@ pub(crate) fn print_status_json(paths: &RuntimePaths, config: &Config) {
     let runtime_tcc_auth =
         crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, config.runtime_port);
     let webchat_grants = crate::webchat_grants::snapshot(paths);
+    let device_auth =
+        crate::device_auth::inspect_device_auth_observability(&paths.config_dir, config);
     let payload = json!({
         "ok": matches!(report.runtime, RuntimeHealth::Healthy(_)),
         "version": crate::runtime_meta::runtime_version(),
@@ -506,6 +529,7 @@ pub(crate) fn print_status_json(paths: &RuntimePaths, config: &Config) {
         "runtime_backend": runtime_backend_json,
         "tcc_authorization": runtime_tcc_auth.as_health_json(),
         "webchat_grants": webchat_grants.as_json(),
+        "device_auth": device_auth.as_json(),
     });
     println!(
         "{}",
@@ -716,6 +740,12 @@ fn print_status_verbose(paths: &RuntimePaths, config: &Config, language: crate::
         println!("{line}");
     }
     println!("{grants_hint}");
+    let device_auth =
+        crate::device_auth::inspect_device_auth_observability(&paths.config_dir, config);
+    println!(
+        "{}",
+        format_device_auth_status_line(&device_auth, true, language)
+    );
     let herdr_core = crate::herdr_core::probe();
     let tui_selected = crate::runtime_adapter::resolve_backend_selection(config)
         .map(|sel| sel.backend == crate::runtime_adapter::RuntimeBackend::Tui)
@@ -1257,6 +1287,17 @@ pub fn print_doctor(
         "LAYER webchat-grants-summary {}",
         crate::webchat_grants::summary_line(&webchat_grants, language)
     );
+    let device_auth =
+        crate::device_auth::inspect_device_auth_observability(&paths.config_dir, config);
+    println!(
+        "LAYER device-auth mode={} source={} pubkey_fp={}",
+        device_auth.mode,
+        device_auth.source,
+        device_auth
+            .public_key_fingerprint
+            .as_deref()
+            .unwrap_or("none"),
+    );
     println!("{}", continuity_journal_layer(&continuity_journal));
     println!("{}", bootstrap_journal_layer(&bootstrap_journal));
     println!("{}", mutation_leases_layer(&mutation_leases));
@@ -1359,6 +1400,7 @@ pub fn print_doctor(
             json!([])
         },
         "webchat_grants": webchat_grants.as_json(),
+        "device_auth": device_auth.as_json(),
         "continuity_journal": continuity_journal_json(&continuity_journal),
         "bootstrap_journal": bootstrap_journal_json(&bootstrap_journal),
         "mutation_leases": mutation_leases_json(&mutation_leases),
@@ -1511,6 +1553,10 @@ pub fn print_doctor(
         );
         std::println!("Edge: {} · {edge_host}", diagnostic_label(remote_summary));
         std::println!("{}", webchat_grants.one_line_summary(language));
+        std::println!(
+            "{}",
+            format_device_auth_status_line(&device_auth, false, language)
+        );
         std::println!(
             "{}: SKIP ({})",
             language.text("Remote MCP auth", "远程 MCP 认证", "リモート MCP 認証"),
@@ -5063,5 +5109,81 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&empty_cfg);
         assert!(line.contains("semantic setup --help"), "{line}");
+    }
+
+    #[test]
+    fn device_auth_observability_covers_all_four_states_without_secret_leakage() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-status-device-auth-{}-{}",
+            std::process::id(),
+            crate::device_auth::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+        // 1) unconfigured (no device_id, no sidecar)
+        let unconf_cfg = crate::config::Config::default();
+        let obs_unconf = crate::device_auth::inspect_device_auth_observability(&dir, &unconf_cfg);
+        assert_eq!(obs_unconf.mode, "unconfigured");
+
+        // 2) bearer (device_id set, no sidecar)
+        let mut dev_cfg = crate::config::Config::default();
+        dev_cfg.set_edge_device_id(dev).unwrap();
+        let obs_bearer = crate::device_auth::inspect_device_auth_observability(&dir, &dev_cfg);
+        assert_eq!(obs_bearer.mode, "bearer");
+        assert_eq!(obs_bearer.source, "config-default");
+
+        // 3) bearer+ed25519
+        let kp = crate::device_auth::Ed25519Keypair::generate().unwrap();
+        let fp = kp.public_key_fingerprint();
+        crate::device_auth::write_device_auth_meta(
+            &dir,
+            &crate::device_auth::DeviceAuthMeta {
+                schema_version: 1,
+                device_id: dev.to_owned(),
+                auth_mode: "bearer+ed25519".to_owned(),
+                public_key_b64u: Some(kp.public_key_b64u()),
+                public_key_fingerprint: Some(fp.clone()),
+                public_key_bound_at_ms: Some(1_700_000_000_000),
+                updated_at_ms: 1_700_000_000_000,
+            },
+        )
+        .unwrap();
+        let obs_dual = crate::device_auth::inspect_device_auth_observability(&dir, &dev_cfg);
+        assert_eq!(obs_dual.mode, "bearer+ed25519");
+        assert_eq!(
+            obs_dual.public_key_fingerprint.as_deref(),
+            Some(fp.as_str())
+        );
+        let dual_str = serde_json::to_string(&obs_dual.as_json()).unwrap();
+        assert!(!dual_str.contains("devsec_"));
+        assert!(!dual_str.contains("ed25519sk_v1:"));
+
+        // 4) ed25519 (direct-only)
+        crate::device_auth::write_device_auth_meta(
+            &dir,
+            &crate::device_auth::DeviceAuthMeta {
+                schema_version: 1,
+                device_id: dev.to_owned(),
+                auth_mode: "ed25519".to_owned(),
+                public_key_b64u: Some(kp.public_key_b64u()),
+                public_key_fingerprint: Some(fp),
+                public_key_bound_at_ms: Some(1_700_000_000_100),
+                updated_at_ms: 1_700_000_000_100,
+            },
+        )
+        .unwrap();
+        let obs_ed = crate::device_auth::inspect_device_auth_observability(&dir, &dev_cfg);
+        assert_eq!(obs_ed.mode, "ed25519");
+        let ed_str = serde_json::to_string(&obs_ed.as_json()).unwrap();
+        assert!(!ed_str.contains("devsec_"));
+        assert!(!ed_str.contains("ed25519sk_v1:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
