@@ -602,6 +602,7 @@ export class DeviceRegistryDO {
     if (pepper === null) return json({ ok: false, code: "pairing_rejected" }, 401);
 
     const viaRelay = body.via_relay === true;
+    const enforceDirectOnly = body.enforce_direct_only === true;
     const requestHost = typeof body.request_host === "string" ? body.request_host.trim().toLowerCase() : null;
     const rawPublicKey = body.public_key;
     const rawPublicKeyProof = body.public_key_proof;
@@ -634,6 +635,15 @@ export class DeviceRegistryDO {
 
       const policy = record.transport_policy ?? "any";
       const recoveryDeviceId = record.recover_device_id ?? null;
+
+      if (enforceDirectOnly && policy !== "direct_only") {
+        return {
+          ok: false as const,
+          status: 403,
+          code: "direct_only_pairing_required" as const,
+          fallback_allowed: false as const,
+        };
+      }
 
       if (policy === "direct_only") {
         if (viaRelay) {

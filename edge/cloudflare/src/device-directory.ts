@@ -124,6 +124,7 @@ export async function consumePairingSession(
     request_host?: string;
     public_key?: string;
     public_key_proof?: string;
+    enforce_direct_only?: boolean;
   },
 ): Promise<{ ok: true; credential: PairedDeviceCredential } | { ok: false; code: string; status: number; fallback_allowed?: boolean }> {
   const response = await registry.fetch(new Request("https://registry.internal/internal/devices/pairings/consume", {

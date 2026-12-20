@@ -1211,6 +1211,7 @@ export default {
         worker_context: string;
         via_relay: boolean;
         request_host: string;
+        enforce_direct_only: boolean;
         public_key?: string;
         public_key_proof?: string;
       } = {
@@ -1219,6 +1220,7 @@ export default {
         worker_context: pairingWorkerContext(env),
         via_relay: viaRelay,
         request_host: url.hostname.toLowerCase(),
+        enforce_direct_only: modeRes.mode === "enforce",
       };
       if (parsed.value.name !== undefined) input.name = parsed.value.name as string;
       if (typeof parsed.value.public_key === "string") input.public_key = parsed.value.public_key;

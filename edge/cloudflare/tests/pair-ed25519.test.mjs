@@ -803,3 +803,58 @@ test("user retains DEFAULT_WORKSTATION_ID owner model with single-consume Ed2551
   assert.equal(invalidChallenge.res.status, 503);
   assert.equal(invalidChallenge.body.code, "invalid_device_auth_mode");
 });
+
+test("user enforces direct-only pairing before writing any device in enforce mode | Given an any-transport pairing created in accept mode alongside a pubkey-bound fleet | When the pairing is consumed after switching DEVICE_AUTH_MODE to enforce | Then consume returns 403 direct_only_pairing_required with zero new devices written and enforce_ready stays true", async () => {
+  const { env, registryStorage } = makeHarness();
+  const key = await generateEd25519Key();
+  await pairDirectOnlyDevice(env, key, "pubkey-only-1");
+
+  // Create an `any` pairing session while in `accept` mode.
+  const createRes = await worker.fetch(
+    new Request("https://edge.example/devices/pairings", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_DEV_BEARER}` },
+      body: JSON.stringify({ name: "should-not-enroll" }),
+    }),
+    env,
+  );
+  assert.equal(createRes.status, 200);
+  const created = await createRes.json();
+
+  const devicesBefore = [...registryStorage.map.keys()].filter((k) => k.startsWith("device:")).length;
+  const writesBefore = registryStorage.writeCount;
+  assert.equal(devicesBefore, 1);
+
+  // Switch to `enforce` mode and attempt to consume the `any` pairing.
+  const enforceEnv = { ...env, DEVICE_AUTH_MODE: "enforce" };
+  const consumeRes = await worker.fetch(
+    new Request("https://edge.example/devices/pairings/consume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pairing_id: created.pairing_id, code: created.code }),
+    }),
+    enforceEnv,
+  );
+  assert.equal(consumeRes.status, 403);
+  const consumeBody = await consumeRes.json();
+  assert.equal(consumeBody.code, "direct_only_pairing_required");
+  assert.equal(consumeBody.fallback_allowed, false);
+
+  // Zero devices written, writeCount unchanged, and enforce_ready remains true.
+  const devicesAfter = [...registryStorage.map.keys()].filter((k) => k.startsWith("device:")).length;
+  assert.equal(devicesAfter, 1);
+  assert.equal(registryStorage.writeCount, writesBefore);
+
+  const auditRes = await worker.fetch(
+    new Request("https://edge.example/devices/auth-audit", {
+      method: "GET",
+      headers: { authorization: `Bearer ${TEST_DEV_BEARER}` },
+    }),
+    enforceEnv,
+  );
+  assert.equal(auditRes.status, 200);
+  const auditBody = await auditRes.json();
+  assert.equal(auditBody.enforce_ready, true);
+  assert.equal(auditBody.counts.active_bearer_only, 0);
+  assert.equal(auditBody.counts.active_pubkey_bound, 1);
+});
