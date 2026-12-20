@@ -558,7 +558,7 @@ test("user builds the site or Edge locally | Given the local build state | When 
 });
 
 // Safety guard: tracked markdown must never leak personal workstation identity.
-test("user keeps personal workstation identifiers out of public documentation | Given tracked markdown under docs/ and the top-level READMEs | When release-surface hygiene scans the content | Then personal machine names, home paths, and email literals are absent", async () => {
+test("user keeps personal workstation identifiers out of public docs and skills | Given tracked markdown under docs/, assets/, and the top-level READMEs | When release-surface hygiene scans the content | Then personal machine names, home paths, and email literals are absent", async () => {
   async function collectMarkdown(dir, acc = []) {
     const entries = await readdir(join(ROOT, dir), { withFileTypes: true });
     for (const entry of entries) {
@@ -568,7 +568,7 @@ test("user keeps personal workstation identifiers out of public documentation | 
     }
     return acc;
   }
-  const mdFiles = [...(await collectMarkdown("docs")), "README.md", "README.en.md", "README.ja.md", "CHANGELOG.md"];
+  const mdFiles = [...(await collectMarkdown("docs")), ...(await collectMarkdown("assets")), "README.md", "README.en.md", "README.ja.md", "CHANGELOG.md"];
   const forbiddenTokens = [
     ["yitai", "diannao"].join(""),
     ["qingxian", "-macbook"].join(""),

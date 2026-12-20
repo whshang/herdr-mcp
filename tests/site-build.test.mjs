@@ -125,6 +125,15 @@ test("Japanese docs mirror the canonical English structure, commands, links, ide
   );
 });
 
+test("user reads Simplified Chinese documentation without technical drift | Given the canonical English docs and zh-CN translations | When i18n parity runs on zh-CN | Then headings, fences, commands, identifiers, links, and numbers match", async () => {
+  const report = await checkLocale({ root: ROOT, locale: "zh-CN" });
+  assert.equal(
+    formatReport("zh-CN", report),
+    "",
+    "every zh-CN document must mirror the canonical English structure, commands, links, identifiers and numbers"
+  );
+});
+
 test("documentation site build publishes every logical doc x 3 locales under locale-aware URLs", async () => {
   await rm(OUT, { recursive: true, force: true });
   const env = {

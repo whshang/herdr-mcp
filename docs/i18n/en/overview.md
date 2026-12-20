@@ -2,7 +2,7 @@
 
 herdr-mcp is a **standalone, general-purpose local execution service**: it connects **Web AI reasoning and planning** to your own computers so you can read/write project files, use Git, and run commands with zero terminal dependencies—or plug in multiple modern terminal channels on demand.
 
-> **Version note:** The current Cargo package version is `1.4.1`, and `1.5` is the upcoming release on `main`.
+> **Version note:** The current Cargo package version is `1.6.0`.
 
 ## What It Is: Standalone Core + Pluggable Terminal Channels
 
@@ -17,14 +17,14 @@ Cloudflare Edge
       ▼
 herdr-mcp (standalone local service)
       ├─ workspace_roots: files / Git / exec (zero terminal prerequisite)
-      ├─ herdr_mcp.terminal.*: built-in pty (macOS/Linux) + herdr-core (hc) / TUI / Rex / tmux
+      ├─ herdr_mcp.terminal.*: built-in pty (macOS/Linux/Windows) + herdr-core (hc) / TUI / Rex / tmux
       └─ optional browser extension: Control Center / Continuity / WebChat
 ```
 
 Unlike earlier releases, **herdr-mcp is no longer tied to Herdr TUI**:
 
 - **Standalone out of the box**: When no terminal runtime is installed, a fresh install selects `runtime.backend` = `none`; with `workspace_roots` configured in `config.json`, 15 of 18 public tools execute locally.
-- **Terminal channels are user-chosen**: When you want live panes, interactive shells, or agent dispatch, use the built-in `pty` channel (macOS/Linux) or explicitly pick Herdr App (`herdr-core` / `hc`), legacy Herdr TUI, Superlogical Rex, or tmux (`3.3`+) with honest result grades and zero silent fallback between providers.
+- **Terminal channels are user-chosen**: When you want live panes, interactive shells, or agent dispatch, use the built-in `pty` channel (macOS/Linux/Windows) or explicitly pick Herdr App (`herdr-core` / `hc`), legacy Herdr TUI, Superlogical Rex, or tmux (`3.3`+) with honest result grades and zero silent fallback between providers. Day-to-day local terminal operations also ship as the `hm` CLI beside `herdr-mcp` (see [CLI reference](cli-reference.md)).
 - **Inbound-closed multi-machine fleet**: Each workstation opens an outbound encrypted WSS Link to your Cloudflare Worker—no open inbound ports—and routes explicitly by immutable `device_id`.
 
 ## Request Flow & Where Truth Lives

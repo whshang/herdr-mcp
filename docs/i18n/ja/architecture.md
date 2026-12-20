@@ -18,7 +18,7 @@ Cloudflare Edge (OAuth · device_id routing)
       ▼
 herdr-mcp ローカルサービス (18 公開ツール · 安全ゲート · 冪等台帳)
       ├── workspace_roots: ファイル / Git / exec (none モードで完結)
-      ├── herdr_mcp.terminal.*: 組み込み pty: (macOS/Linux) + 任意の core: / tui: / rex: / tmux:
+      ├── herdr_mcp.terminal.*: 組み込み pty: (macOS/Linux/Windows) + 任意の core: / tui: / rex: / tmux:
       └── Native Messaging (0600 socket) ──► 任意のブラウザ拡張
 ```
 
@@ -47,7 +47,7 @@ herdr-mcp ローカルサービス (18 公開ツール · 安全ゲート · 冪
 
 | カテゴリ | 公開ツール | 単体 `none` モード |
 | --- | --- | --- |
-| 観測・発見 | `herdr_inspect`、`herdr_methods`、`herdr_call` | すべて利用可能（`herdr_call` は macOS/Linux 組み込み `pty` と登録済み `tmux`/`rex` を含む） |
+| 観測・発見 | `herdr_inspect`、`herdr_methods`、`herdr_call` | すべて利用可能（`herdr_call` は macOS/Linux/Windows 組み込み `pty` と登録済み `tmux`/`rex` を含む） |
 | ファイル・検索 | `herdr_fs_read`、`herdr_fs_list`、`herdr_fs_grep`、`herdr_fs_image`、`herdr_fs_write`、`herdr_fs_edit`、`herdr_fs_patch` | 検証済み `workspace_roots` 上ですべて利用可能 |
 | Git・実行 | `herdr_git`、`herdr_exec`、`herdr_exec_start`、`herdr_exec_read`、`herdr_exec_kill` | 検証済み `workspace_roots` とネイティブ `ExecRegistry` 上で利用可能 |
 | 従来型端末 Agent ライフサイクル | `herdr_prompt`、`herdr_since`、`herdr_skill` | `terminal_runtime_not_configured` を返す（`tui` または `herdr-core` が必要） |

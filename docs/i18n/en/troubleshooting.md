@@ -26,7 +26,7 @@ If one layer is broken, do not start by reconfiguring a later one.
 
 ## macOS file access and screen recording permissions
 
-macOS manages access to protected locations such as Desktop, Documents and Downloads, and Full Disk Access, separately from Screen Recording. If file/Git tools return `macos_tcc_access_blocked`, run `herdr-mcp permissions status`; when it reports `needs_setup`, run `herdr-mcp permissions setup`, authorize `herdr-mcp-broker` in System Settings as directed, then run `herdr-mcp permissions verify`. A `not_found` result alone does not prove the file is absent: on a protected Desktop, Documents or Downloads path the rotating runtime cannot resolve the path by design, so the same access block can surface as `not_found`. Check `herdr-mcp permissions status` before treating such a path as missing. A fixed broker revision can retain its file-access grant; that grant does not authorize Herdr TUI to record the screen.
+macOS manages access to protected locations such as Desktop, Documents and Downloads, and Full Disk Access, separately from Screen Recording. If file/Git tools return `macos_tcc_access_blocked`, run `herdr-mcp permissions status`; when it reports `needs_setup`, run `herdr-mcp permissions grant` (or `herdr-mcp permissions setup`), authorize `herdr-mcp-broker` in System Settings as directed, then run `herdr-mcp permissions verify`. A `not_found` result alone does not prove the file is absent: on a protected Desktop, Documents or Downloads path the rotating runtime cannot resolve the path by design, so the same access block can surface as `not_found`. Check `herdr-mcp permissions status` before treating such a path as missing. A fixed broker revision can retain its file-access grant; that grant does not authorize Herdr TUI to record the screen.
 
 If Herdr TUI screen recording stops working after an update, first identify the executable in use and where its links point:
 
@@ -101,6 +101,7 @@ The Link reuses proxies that already exist in the environment. Resolution order:
 ```text
 HERDR_LINK_PROXY > HTTPS_PROXY/https_proxy > HTTP_PROXY/http_proxy > ALL_PROXY/all_proxy
   > macOS system proxy (scutil --proxy: HTTPS, then HTTP, then SOCKS)
+  > Windows system proxy (WinHTTP / Internet Settings)
 ```
 
 Details that matter when `workers.dev` is unreachable:
@@ -399,7 +400,7 @@ The updater reads release metadata and attestations from `api.github.com` anonym
 | `delivery_accepted` | Write succeeded at the RPC boundary on a provider whose max grade is `accepted` (TUI writes, or Rex `keys`/`kill`) | Expected honest grade (`ok: false`, `delivery_state: "accepted"`); read live terminal output/state before deciding next steps—never blindly retry |
 | `pty_unsupported_platform` | Selected the built-in `pty` provider on an unsupported OS | Built-in `pty` supports macOS, Linux, and Windows (ConPTY); on other unsupported platforms, use `workspace_roots`, `herdr-core`, `tui`, or `herdr_exec*` |
 | `creation_receipt_missing` | Attempted `send`/`keys`/`kill`/`label`/`rm` on a pre-existing or replaced pane/block/terminal with no active creation receipt | Only objects created by this runtime via `terminal.run` can be mutated; TUI also rejects replaced panes reusing the same `pane_id` |
-| `write_refused` | Selected verb is unsupported for that provider (e.g. `wait`/`events`/`label` on non-`pty`, or `rm` on `tui`/`tmux`/`rex`) or write selector was omitted | Check the `TERMINAL_VERB_DESCRIPTORS` matrix in [Terminal channels & standalone mode](terminal-channels.md); channels never fall back silently |
+| `write_refused` | Selected verb is unsupported for that provider (e.g. `label` on `tui`, `rm` on `tui`/`tmux`/`rex`, `dispatch_agent` on non-`tui`, or `view.format`/`view.blob_read` on non-`rex`) or write selector was omitted | Check the `TERMINAL_VERB_DESCRIPTORS` matrix in [Terminal channels & standalone mode](terminal-channels.md); channels never fall back silently |
 | `tmux_hooks_present` | A registered `tmux` endpoint defines forbidden `after-*` hooks | Remove the `after-*` hook on that trusted tmux server before probing |
 | `cross_machine_unsupported` | A non-empty `machine` parameter was passed to `herdr_mcp.terminal.*` | Route across machines at the Edge layer via `device_id` instead of passing `machine` |
 

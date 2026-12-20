@@ -22,7 +22,7 @@ herdr_inspect
 answer grounded in live local facts
 ```
 
-In standalone `none` mode, `herdr_inspect` surfaces your validated `workspace_roots` topology; `herdr_call` with `herdr_mcp.terminal.list` lists built-in `pty` (macOS/Linux) plus any enabled `herdr-core`, `tui`, `tmux`, or `rex` channels. If you hit `workstation_offline`, 0 tools, an OAuth loop, or `terminal_runtime_not_configured`, check [Troubleshooting](troubleshooting.md) first.
+In standalone `none` mode, `herdr_inspect` surfaces your validated `workspace_roots` topology; `herdr_call` with `herdr_mcp.terminal.list` lists built-in `pty` (macOS/Linux/Windows) plus any enabled `herdr-core`, `tui`, `tmux`, or `rex` channels (on the local machine, `hm ls` / `hm read` / `hm status` offer the same terminal surface). If you hit `workstation_offline`, 0 tools, an OAuth loop, or `terminal_runtime_not_configured`, check [Troubleshooting](troubleshooting.md) first.
 
 ## 2. Make a deterministic small edit
 
