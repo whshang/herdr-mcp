@@ -52,7 +52,7 @@ import {
   queuedInsertStatus,
 } from "./queued-insert-core.js";
 
-const H2W_SCRIPT_VERSION = "0.1.269";
+const H2W_SCRIPT_VERSION = "0.1.270";
 const BROWSER_CREATE_CONTENT_TIMEOUT_MS = 43_000;
 // Dispatch has a 22s initial Runtime wait and a 60s exact late-completion
 // fence. Keep listening for the ORIGINAL content reply within that fence;
@@ -5669,19 +5669,21 @@ async function handoffMessageWithRequiredApps(site, message) {
   return requiredApps.length === 1 ? { ...message, requiredApps } : message;
 }
 
-async function sendHandoffTabMessage(tabId, site, message) {
+async function sendHandoffTabMessage(tabId, site, message, options = {}) {
   if (getProviderEntry(site)?.tier === "experimental" && !experimentalSiteEnabled(site)) {
     throw new Error("experimental-site-disabled");
   }
   const outbound = await handoffMessageWithRequiredApps(site, message);
-  if (site === "chatgpt") return sendChatGptTabMessage(tabId, outbound);
+  const maxAttempts = Number.isInteger(options?.maxAttempts) && options.maxAttempts > 0
+    ? options.maxAttempts
+    : (String(outbound?.type || "") === "h2w_handoff_probe" ? 3 : 20);
   let lastError = null;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       return await chrome.tabs.sendMessage(tabId, outbound);
     } catch (error) {
       lastError = error;
-      if (!missingReceiverError(error)) throw error;
+      if (!missingReceiverError(error) || attempt + 1 >= maxAttempts) throw error;
       await sleep(100);
     }
   }
@@ -10464,6 +10466,9 @@ function handoffTargetInfoForTransfer(transfer, targetConvKey, targetUrl = null)
     if (!info?.project_id || info.project_id !== transfer.project_id) {
       return { ok: false, error: "target_project_mismatch" };
     }
+    if (!info.conversation_id) {
+      return { ok: false, error: "target_conversation_invalid" };
+    }
     return { ok: true, info };
   }
   if (site === "z.ai") {
@@ -10551,12 +10556,18 @@ async function commitHandoffTransfer(transferId, targetConvKey, targetTabId, tar
   }
   if (sourceAccountRef) {
     if (!targetActor.accountRef || targetActor.accountRef !== sourceAccountRef) {
-      const errorCode = targetActor.accountRef
-        ? "target_account_mismatch"
-        : (targetActor.identityStatus === "missing" || targetActor.identityStatus === "switching"
-          ? "target_account_unavailable"
-          : "target_account_unobserved");
-      await markTransfer(transferId, { status: "failed", error: errorCode });
+      if (targetActor.accountRef) {
+        await markTransfer(transferId, { status: "failed", error: "target_account_mismatch" });
+        return { ok: false, error: "target_account_mismatch" };
+      }
+      const errorCode = targetActor.identityStatus === "missing" || targetActor.identityStatus === "switching"
+        ? "target_account_unavailable"
+        : "target_account_unobserved";
+      await markTransfer(transferId, {
+        status: "seed_uncertain",
+        target_tab_id: effectiveTargetTabId,
+        error: errorCode,
+      });
       return { ok: false, error: errorCode };
     }
   } else if (targetActor.accountRef) {
@@ -10837,12 +10848,17 @@ function handoffSeedFailureIsDeliveryUncertain(error) {
   return [
     "insert-failed",
     "submit-failed",
+    "submit-unconfirmed",
+    "submit-uncertain",
     "no-response",
     "context-invalidated",
   ].includes(String(error || ""));
 }
 
 async function probeHandoffTargetSeed(transfer, targetTabId, timeoutMs = 8000) {
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
   const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
   do {
     let probe = null;
@@ -10850,9 +10866,24 @@ async function probeHandoffTargetSeed(transfer, targetTabId, timeoutMs = 8000) {
       probe = await sendHandoffTabMessage(targetTabId, transfer.site || "chatgpt", {
         type: "h2w_handoff_probe",
         transferId: transfer.id,
-      });
+        ...(expectedAccountRef ? { expectedAccountRef } : {}),
+      }, { maxAttempts: 1 });
     } catch (_) {}
-    if (probe?.seedConfirmed && probe?.targetConvKey) return probe;
+    if (probe?.identityInvalidated === true) {
+      return {
+        ok: false,
+        identityInvalidated: true,
+        error: probe.error || "handoff_account_mismatch",
+      };
+    }
+    if (probe?.ok !== false && !probe?.accountPending && probe?.seedConfirmed && probe?.targetConvKey) {
+      if (typeof handoffTargetInfoForTransfer === "function") {
+        const check = handoffTargetInfoForTransfer(transfer, probe.targetConvKey, probe.targetUrl || null);
+        if (check.ok && check.info.convKey !== transfer.source_conv_key) return probe;
+      } else {
+        return probe;
+      }
+    }
     if (Date.now() >= deadline) break;
     await sleep(500);
   } while (true);
@@ -10868,6 +10899,9 @@ async function probeHandoffTargetSeed(transfer, targetTabId, timeoutMs = 8000) {
 const HANDOFF_COMPOSER_READY_TIMEOUT_MS = 20000;
 const HANDOFF_COMPOSER_READY_POLL_MS = 300;
 async function waitForHandoffTargetComposer(transfer, targetTabId, timeoutMs = HANDOFF_COMPOSER_READY_TIMEOUT_MS) {
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
   const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
   do {
     let probe = null;
@@ -10875,8 +10909,18 @@ async function waitForHandoffTargetComposer(transfer, targetTabId, timeoutMs = H
       probe = await sendHandoffTabMessage(targetTabId, transfer.site || "chatgpt", {
         type: "h2w_handoff_probe",
         transferId: transfer.id,
-      });
+        ...(expectedAccountRef ? { expectedAccountRef } : {}),
+      }, { maxAttempts: 1 });
     } catch (_) {}
+    if (probe?.identityInvalidated === true) {
+      return {
+        ready: false,
+        already: false,
+        identityInvalidated: true,
+        error: probe.error || "handoff_account_mismatch",
+        probe,
+      };
+    }
     const targetInfo = chatGptConversationInfo(probe?.targetUrl || probe?.targetConvKey || "");
     const sameProject = targetInfo?.project_id === transfer?.project_id;
     const freshTargetConversation = Boolean(
@@ -10885,10 +10929,10 @@ async function waitForHandoffTargetComposer(transfer, targetTabId, timeoutMs = H
       && targetInfo?.convKey
       && targetInfo.convKey !== transfer?.source_conv_key
     );
-    if (probe?.seedConfirmed && probe?.targetConvKey && freshTargetConversation) {
+    if (!probe?.accountPending && probe?.seedConfirmed && probe?.targetConvKey && freshTargetConversation) {
       return { ready: true, already: true, probe };
     }
-    if (probe?.composerReady && sameProject && targetInfo?.is_project_home === true) {
+    if (!probe?.accountPending && probe?.composerReady && sameProject && targetInfo?.is_project_home === true) {
       return { ready: true, already: false, probe };
     }
     if (Date.now() >= deadline) break;
@@ -10949,11 +10993,19 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
     error: null,
     seed_kind: durableAvailable ? "continuity_reference" : "handoff_v1",
   });
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
   if (manualChatGptProjectHandoff(transfer)) {
     // Current-tab Project navigation destroys the source content script before
     // ChatGPT mounts the new composer. Wait only on this manual Project path;
     // z.ai and automatic handoff retain their existing delivery timing.
     const ready = await waitForHandoffTargetComposer(transfer, targetTabId);
+    if (ready.identityInvalidated === true) {
+      const error = ready.error || "handoff_account_mismatch";
+      await markTransfer(transferId, { status: "failed", error });
+      return { ok: false, error };
+    }
     if (ready.already && ready.probe?.seedConfirmed && ready.probe?.targetConvKey) {
       return commitHandoffTransfer(
         transferId,
@@ -10971,9 +11023,63 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
       return { ok: false, error: "target_composer_timeout" };
     }
   }
-  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
-    ? transfer.source_account_ref.trim()
-    : null;
+  if (transfer.site === "chatgpt"
+      && transfer.project_id
+      && typeof chrome?.tabs?.get === "function"
+      && typeof chatGptConversationInfo === "function") {
+    let liveTab = null;
+    try { liveTab = await chrome.tabs.get(targetTabId); } catch (_) {}
+    if (!liveTab?.url) {
+      await markTransfer(transferId, {
+        status: "seed_uncertain",
+        target_tab_id: targetTabId,
+        error: "target_tab_unavailable",
+      });
+      return { ok: false, error: "target_tab_unavailable" };
+    }
+    const liveInfo = chatGptConversationInfo(liveTab.url);
+    if (!(liveInfo?.project_id === transfer.project_id && liveInfo?.is_project_home === true)) {
+      if (liveInfo?.project_id === transfer.project_id
+          && liveInfo?.conversation_id
+          && liveInfo.convKey !== transfer.source_conv_key) {
+        let probe = null;
+        let probeThrew = false;
+        try {
+          probe = await sendHandoffTabMessage(targetTabId, transfer.site || "chatgpt", {
+            type: "h2w_handoff_probe",
+            transferId,
+            ...(expectedAccountRef ? { expectedAccountRef } : {}),
+          }, { maxAttempts: 1 });
+        } catch (_) {
+          probeThrew = true;
+        }
+        if (!probeThrew && probe?.ok !== false && !probe?.accountPending && probe?.seedConfirmed === true && probe?.targetConvKey) {
+          return commitHandoffTransfer(transferId, probe.targetConvKey, targetTabId, probe.targetUrl || liveTab.url || null);
+        }
+        if (!probeThrew && probe?.identityInvalidated === true) {
+          const error = probe.error || "handoff_account_mismatch";
+          await markTransfer(transferId, { status: "failed", error });
+          return { ok: false, error };
+        }
+        if (!probeThrew && probe?.ok === true && !probe?.accountPending && !probe?.seedConfirmed) {
+          await markTransfer(transferId, { status: "failed", error: "target_route_mismatch" });
+          return { ok: false, error: "target_route_mismatch" };
+        }
+        const pendingOrProbeError = probe?.accountPending === true
+          ? "seed_delivery_uncertain:handoff_account_unavailable"
+          : "target_probe_failed";
+        const returnError = probe?.accountPending === true ? "seed_delivery_uncertain" : "target_probe_failed";
+        await markTransfer(transferId, {
+          status: "seed_uncertain",
+          target_tab_id: targetTabId,
+          error: pendingOrProbeError,
+        });
+        return { ok: false, error: returnError };
+      }
+      await markTransfer(transferId, { status: "failed", error: "target_route_mismatch" });
+      return { ok: false, error: "target_route_mismatch" };
+    }
+  }
   let result;
   try {
     result = await sendHandoffTabMessage(targetTabId, transfer.site || "chatgpt", {
@@ -10981,6 +11087,9 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
       transferId,
       template: seed,
       ...(expectedAccountRef ? { expectedAccountRef } : {}),
+      ...(transfer.project_id ? { expectedProjectId: transfer.project_id } : {}),
+      ...(transfer.source_conv_key ? { sourceConvKey: transfer.source_conv_key } : {}),
+      ...(transfer.site === "chatgpt" && transfer.project_id ? { expectedProjectHome: true } : {}),
     });
   } catch (e) {
     await markTransfer(transferId, { status: "seed_uncertain", error: `seed_delivery_unknown:${e.message}` });
@@ -11001,10 +11110,28 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
       return { ok: false, error: "seed_delivery_uncertain" };
     }
     const error = result?.error || result?.blocked || "seed_not_submitted";
+    const deliveryUncertain = result?.uncertain === true
+      || result?.attempted === true
+      || result?.delivery_unknown === true
+      || result?.blocked === "submit-uncertain"
+      || handoffSeedFailureIsDeliveryUncertain(error);
     // ChatGPT's controlled editor can report an insertion/submit false-negative
     // after the user message has already materialized and the route has acquired
     // a real conversation id. Probe before classifying the delivery as failed.
     const confirmed = await probeHandoffTargetSeed(transfer, targetTabId);
+    if (confirmed?.identityInvalidated === true) {
+      const acctError = confirmed.error || "handoff_account_mismatch";
+      if (deliveryUncertain) {
+        await markTransfer(transferId, {
+          status: "seed_uncertain",
+          target_tab_id: targetTabId,
+          error: `seed_delivery_uncertain:${acctError}`,
+        });
+        return { ok: false, error: "seed_delivery_uncertain" };
+      }
+      await markTransfer(transferId, { status: "failed", error: acctError });
+      return { ok: false, error: acctError };
+    }
     if (confirmed?.seedConfirmed && confirmed?.targetConvKey) {
       return commitHandoffTransfer(
         transferId,
@@ -11013,7 +11140,7 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
         confirmed.targetUrl || null,
       );
     }
-    if (handoffSeedFailureIsDeliveryUncertain(error)) {
+    if (deliveryUncertain) {
       await markTransfer(transferId, {
         status: "seed_uncertain",
         target_tab_id: targetTabId,
@@ -11029,7 +11156,7 @@ async function seedHandoffIntoTarget(transferId, targetTabId) {
   if (!result?.targetConvKey || !result?.seedConfirmed) {
     await markTransfer(transferId, {
       status: "seed_uncertain",
-      target_conv_key: result?.targetConvKey || null,
+      target_tab_id: targetTabId,
       error: "seed_submit_unconfirmed",
     });
     return { ok: false, error: "seed_submit_unconfirmed" };
@@ -11073,6 +11200,10 @@ async function launchHandoffTarget(transferId) {
     }
   }
   const manualProject = manualChatGptProjectHandoff(transfer);
+  const preTouchTransfer = transfer;
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
   if (manualProject) {
     // #835: this branch is the only place that navigates an EXISTING tab, and a
     // non-terminal transfer can outlive the conversation it was created from
@@ -11085,9 +11216,25 @@ async function launchHandoffTarget(transferId) {
       await markTransfer(transferId, { status: "seed_uncertain", error: "target_tab_gone" });
       return { ok: false, error: "target_tab_gone" };
     }
+    if (expectedAccountRef && typeof queuedInsertActorAccountRef === "function") {
+      let actor = queuedInsertActorAccountRef(sourceTabId);
+      if (!actor.accountRef && actor.identityStatus === "unobserved" && typeof conversationInfoForTab === "function") {
+        await conversationInfoForTab(sourceTabId, {
+          refreshObservation: true,
+          allowReload: false,
+          failOnTimeout: true,
+        }).catch(() => null);
+        actor = queuedInsertActorAccountRef(sourceTabId);
+      }
+      if (!actor.accountRef || actor.accountRef !== expectedAccountRef) {
+        const acctError = actor.accountRef ? "handoff_account_mismatch" : "handoff_account_unavailable";
+        await markTransfer(transferId, { status: "failed", error: acctError });
+        return { ok: false, error: acctError };
+      }
+    }
     let liveTab = null;
     try { liveTab = await chrome.tabs.get(sourceTabId); } catch (_) {}
-    const navigationBlock = handoffSourceNavigationBlock({ transfer, liveUrl: liveTab?.url || null });
+    const navigationBlock = handoffSourceNavigationBlock({ transfer: preTouchTransfer, liveUrl: liveTab?.url || null });
     if (navigationBlock) {
       await markTransfer(transferId, { status: "failed", error: navigationBlock });
       return { ok: false, error: navigationBlock };
@@ -11101,6 +11248,24 @@ async function launchHandoffTarget(transferId) {
     // by navigation (expected); the handoff packet is already persisted in
     // background storage and the new page's content script restores readiness.
     const sourceTabId = transfer.source_tab_id;
+    let recheckedTab = null;
+    try { recheckedTab = await chrome.tabs.get(sourceTabId); } catch (_) {}
+    const recheckedNavBlock = handoffSourceNavigationBlock({
+      transfer: preTouchTransfer,
+      liveUrl: recheckedTab?.url || null,
+    });
+    if (recheckedNavBlock) {
+      await markTransfer(transferId, { status: "failed", error: recheckedNavBlock });
+      return { ok: false, error: recheckedNavBlock };
+    }
+    if (expectedAccountRef && typeof queuedInsertActorAccountRef === "function") {
+      const syncActor = queuedInsertActorAccountRef(sourceTabId);
+      if (!syncActor.accountRef || syncActor.accountRef !== expectedAccountRef) {
+        const acctError = syncActor.accountRef ? "handoff_account_mismatch" : "handoff_account_unavailable";
+        await markTransfer(transferId, { status: "failed", error: acctError });
+        return { ok: false, error: acctError };
+      }
+    }
     try {
       await chrome.tabs.update(sourceTabId, { url: launchUrl, active: true });
     } catch (e) {
@@ -11164,15 +11329,82 @@ async function resumeUncertainHandoff(transfer) {
     });
     return launchHandoffTarget(transfer.id);
   }
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
+  const probePayload = {
+    type: "h2w_handoff_probe",
+    transferId: transfer.id,
+    ...(expectedAccountRef ? { expectedAccountRef } : {}),
+  };
   let probe = null;
   try {
-    probe = await sendHandoffTabMessage(transfer.target_tab_id, transfer.site || "chatgpt", {
-      type: "h2w_handoff_probe",
-      transferId: transfer.id,
+    probe = await sendHandoffTabMessage(transfer.target_tab_id, transfer.site || "chatgpt", probePayload, { maxAttempts: 1 });
+  } catch (_) {
+    await markTransfer(transfer.id, { status: "seed_uncertain", error: "target_probe_failed" });
+    return { ok: false, error: "target_probe_failed" };
+  }
+  if (probe?.identityInvalidated === true) {
+    const error = probe.error || "handoff_account_mismatch";
+    await markTransfer(transfer.id, {
+      status: "seed_uncertain",
+      error: `seed_delivery_uncertain:${error}`,
     });
-  } catch (_) {}
-  if (probe?.seedConfirmed && probe?.targetConvKey) {
+    return { ok: false, error: "seed_delivery_uncertain" };
+  }
+  if (!probe || probe.ok !== true) {
+    await markTransfer(transfer.id, { status: "seed_uncertain", error: "target_probe_failed" });
+    return { ok: false, error: "target_probe_failed" };
+  }
+  if (probe.accountPending === true && expectedAccountRef) {
+    if (typeof conversationInfoForTab === "function") {
+      await conversationInfoForTab(transfer.target_tab_id, {
+        refreshObservation: true,
+        allowReload: false,
+        failOnTimeout: true,
+      }).catch(() => null);
+    }
+    try {
+      probe = await sendHandoffTabMessage(transfer.target_tab_id, transfer.site || "chatgpt", probePayload, { maxAttempts: 1 });
+    } catch (_) {
+      probe = null;
+    }
+    if (probe?.identityInvalidated === true) {
+      const error = probe.error || "handoff_account_mismatch";
+      await markTransfer(transfer.id, {
+        status: "seed_uncertain",
+        error: `seed_delivery_uncertain:${error}`,
+      });
+      return { ok: false, error: "seed_delivery_uncertain" };
+    }
+    if (!probe || probe.ok !== true || probe.accountPending === true) {
+      await markTransfer(transfer.id, {
+        status: "seed_uncertain",
+        error: "seed_delivery_uncertain:handoff_account_unavailable",
+      });
+      return { ok: false, error: "seed_delivery_uncertain" };
+    }
+  }
+  if (probe.seedConfirmed && probe.targetConvKey) {
     return commitHandoffTransfer(transfer.id, probe.targetConvKey, transfer.target_tab_id, probe.targetUrl || null);
+  }
+  if (transfer.site === "chatgpt" && transfer.project_id) {
+    const probeInfo = chatGptConversationInfo(probe.targetUrl || probe.targetConvKey || "");
+    if (manualChatGptProjectHandoff(transfer) && probeInfo?.convKey === transfer.source_conv_key) {
+      await markTransfer(transfer.id, { status: "summary_ready", error: null });
+      return launchHandoffTarget(transfer.id);
+    }
+    if (!(probeInfo?.project_id === transfer.project_id && probeInfo?.is_project_home === true)) {
+      await markTransfer(transfer.id, { status: "seed_uncertain", error: "target_route_mismatch" });
+      return { ok: false, error: "target_route_mismatch" };
+    }
+  } else if (transfer.site === "z.ai") {
+    const probeUrl = String(probe.targetUrl || probe.targetConvKey || "");
+    const isZAiTarget = /^https:\/\/chat\.z\.ai\b/i.test(probeUrl);
+    if (!isZAiTarget || (probe.targetConvKey && probe.targetConvKey === transfer.source_conv_key)) {
+      await markTransfer(transfer.id, { status: "seed_uncertain", error: "target_route_mismatch" });
+      return { ok: false, error: "target_route_mismatch" };
+    }
   }
   // The user explicitly asked to resume and the target page does not show our
   // transfer marker, so retrying the seed is an intentional operation rather
@@ -11299,10 +11531,15 @@ async function resumeSummaryRequested(transfer) {
   });
   const retried = await markTransfer(transfer.id, { status: "summary_requested", error: null });
   try {
+    const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+      ? transfer.source_account_ref.trim()
+      : null;
     const result = await sendHandoffTabMessage(tabId, transfer.site || "chatgpt", {
       type: "h2w_handoff_prompt",
       transferId: transfer.id,
       template: prompt,
+      ...(transfer.source_conv_key ? { expectedConvKey: transfer.source_conv_key } : {}),
+      ...(expectedAccountRef ? { expectedAccountRef } : {}),
     });
     if (!result?.ok) {
       const failed = await markTransfer(transfer.id, {
@@ -11323,20 +11560,52 @@ async function resumeSummaryRequested(transfer) {
 const HANDOFF_SEED_EVIDENCE_STATUSES = ["target_opening", "seed_submitting", "seed_uncertain"];
 
 async function handoffTabCarriesTransferSeed(tabId, transfer) {
-  if (!HANDOFF_SEED_EVIDENCE_STATUSES.includes(String(transfer?.status || ""))) return false;
-  if (String(transfer?.site || "chatgpt") !== "chatgpt") return false;
+  if (!HANDOFF_SEED_EVIDENCE_STATUSES.includes(String(transfer?.status || ""))) return { status: "absent" };
+  if (String(transfer?.site || "chatgpt") !== "chatgpt") return { status: "absent" };
+  const expectedAccountRef = typeof transfer?.source_account_ref === "string" && transfer.source_account_ref.trim()
+    ? transfer.source_account_ref.trim()
+    : null;
+  const probePayload = {
+    type: "h2w_handoff_probe",
+    transferId: transfer.id,
+    ...(expectedAccountRef ? { expectedAccountRef } : {}),
+  };
   // Deliberately a single read-only probe: sendHandoffTabMessage's missing
   // receiver recovery reloads the tab, which must never happen while deciding
   // whether the tab belongs to this transfer at all.
+  let probe = null;
   try {
-    const probe = await chrome.tabs.sendMessage(tabId, {
-      type: "h2w_handoff_probe",
-      transferId: transfer.id,
-    });
-    return probe?.seedConfirmed === true;
+    probe = await chrome.tabs.sendMessage(tabId, probePayload);
   } catch (_) {
-    return false;
+    return { status: "failed", error: "target_probe_failed" };
   }
+  if (probe?.accountPending === true && expectedAccountRef) {
+    if (typeof conversationInfoForTab === "function") {
+      await conversationInfoForTab(tabId, {
+        refreshObservation: true,
+        allowReload: false,
+        failOnTimeout: true,
+      }).catch(() => null);
+    }
+    try {
+      probe = await chrome.tabs.sendMessage(tabId, probePayload);
+    } catch (_) {
+      return { status: "failed", error: "target_probe_failed" };
+    }
+  }
+  if (probe?.identityInvalidated === true) {
+    return { status: "failed", error: probe.error || "handoff_account_mismatch" };
+  }
+  if (!probe || probe.ok === false) {
+    return { status: "failed", error: "target_probe_failed" };
+  }
+  if (probe.accountPending === true) {
+    return { status: "pending", error: "handoff_account_unavailable" };
+  }
+  if (probe.seedConfirmed === true) {
+    return { status: "confirmed" };
+  }
+  return { status: "absent" };
 }
 
 async function resumeHandoffForCurrentTab(tabId) {
@@ -11347,13 +11616,34 @@ async function resumeHandoffForCurrentTab(tabId) {
   const tid = Number(tabId);
   if (!Number.isInteger(tid)) return null;
   const transfers = await loadHandoffTransfers();
-  const matches = Object.values(transfers || {}).filter((row) => (
+  let matches = Object.values(transfers || {}).filter((row) => (
     row
     && manualChatGptProjectHandoff(row)
     && handoffStatusIsActive(row.status)
     && (Number(row.source_tab_id || -1) === tid || Number(row.target_tab_id || -1) === tid)
   ));
   if (!matches.length) return null;
+  const hasScopedMatches = matches.some((row) => typeof row?.source_account_ref === "string" && row.source_account_ref.trim());
+  if (hasScopedMatches && typeof queuedInsertActorAccountRef === "function") {
+    let actor = queuedInsertActorAccountRef(tid);
+    if (!actor.accountRef && actor.identityStatus === "unobserved" && typeof conversationInfoForTab === "function") {
+      await conversationInfoForTab(tid, {
+        refreshObservation: true,
+        allowReload: false,
+        failOnTimeout: true,
+      }).catch(() => null);
+      actor = queuedInsertActorAccountRef(tid);
+    }
+    if (!actor.accountRef) {
+      return { ok: false, error: "handoff_account_unavailable" };
+    }
+    matches = matches.filter((row) => (
+      typeof transferOwnedByAccount === "function"
+        ? transferOwnedByAccount(row, { accountRef: actor.accountRef })
+        : (!row.source_account_ref || row.source_account_ref === actor.accountRef)
+    ));
+    if (!matches.length) return null;
+  }
   // #835: a tab id is not an owner identity. Partition the matches against the
   // tab's LIVE url before any resume navigates or seeds into it; a transfer that
   // no longer owns this tab is failed so it can never act on it again, and a tab
@@ -11368,8 +11658,12 @@ async function resumeHandoffForCurrentTab(tabId) {
       // a crash between submit and commit, leaves the transfer without a target
       // conversation while the page is already the target. Only positive page
       // evidence re-allows it; a foreign conversation never reports the marker.
-      const seedConfirmed = await handoffTabCarriesTransferSeed(tid, row);
-      if (seedConfirmed) block = handoffSourceNavigationBlock({ transfer: row, liveUrl, seedConfirmed });
+      const seedEvidence = await handoffTabCarriesTransferSeed(tid, row);
+      if (seedEvidence?.status === "confirmed") {
+        block = handoffSourceNavigationBlock({ transfer: row, liveUrl, seedConfirmed: true });
+      } else if (seedEvidence?.status === "pending" || seedEvidence?.status === "failed") {
+        return { ok: false, error: "handoff_account_unavailable" };
+      }
     }
     if (block) {
       await markTransfer(row.id, { status: "failed", error: block });
@@ -11470,8 +11764,9 @@ async function startHandoffForTab(tabId, trigger = "manual") {
   } catch (_) {}
   if (working) return { ok: false, error: "workspace_busy" };
 
+  const transferOwnerFilter = { accountRef: scopeCheck.actorAccountRef };
   const transfers = await loadHandoffTransfers();
-  const active = activeTransferFromSource(transfers, convInfo.convKey);
+  const active = activeTransferFromSource(transfers, convInfo.convKey, transferOwnerFilter);
   // #835: a manual Project transfer navigates the source tab, so it may only be
   // resumed while this tab still shows a page that transfer owns. An abandoned
   // one is failed here and the request falls through to a fresh transfer.
@@ -11505,7 +11800,7 @@ async function startHandoffForTab(tabId, trigger = "manual") {
   // Older extension builds could mark ChatGPT editor false-negatives as a hard
   // seed failure even after the target conversation had materialized. Recover
   // that exact transfer first instead of opening another target conversation.
-  const recoverableSeedFailure = recoverableFailedSeedTransferFromSource(transfers, convInfo.convKey);
+  const recoverableSeedFailure = recoverableFailedSeedTransferFromSource(transfers, convInfo.convKey, transferOwnerFilter);
   if (recoverableSeedFailure) {
     const uncertain = await markTransfer(recoverableSeedFailure.id, {
       status: "seed_uncertain",
@@ -11517,7 +11812,7 @@ async function startHandoffForTab(tabId, trigger = "manual") {
   // A valid summary may arrive after an older build prematurely classified the
   // pre-handoff assistant body as malformed. Recover that exact packet before
   // creating another transfer or submitting another summary request.
-  const recoverableFailed = recoverableFailedTransferFromSource(transfers, convInfo.convKey);
+  const recoverableFailed = recoverableFailedTransferFromSource(transfers, convInfo.convKey, transferOwnerFilter);
   if (recoverableFailed) {
     const recovered = await recoverExistingHandoffPacket(recoverableFailed);
     if (recovered) return recovered;
@@ -11668,6 +11963,8 @@ async function startHandoffForTab(tabId, trigger = "manual") {
       type: "h2w_handoff_prompt",
       transferId,
       template: prompt,
+      ...(convInfo.convKey ? { expectedConvKey: convInfo.convKey } : {}),
+      ...(handoffAccountRef ? { expectedAccountRef: handoffAccountRef } : {}),
     });
   } catch (e) {
     if ((await runtimeSemanticCapabilities()).chat_available) {
