@@ -137,12 +137,13 @@ pub(crate) fn lock_token_if_owned() -> Option<LockToken> {
 #[cfg(test)]
 pub(crate) struct AdoptedLock {
     previous: Option<u64>,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 #[cfg(test)]
 impl Drop for AdoptedLock {
     fn drop(&mut self) {
-        ADOPTED_GUARD.with(|cell| cell.set(self.previous));
+        let _ = ADOPTED_GUARD.try_with(|cell| cell.set(self.previous));
     }
 }
 
@@ -154,7 +155,10 @@ pub(crate) fn adopt_lock_token(token: Option<LockToken>) -> Option<AdoptedLock> 
         return None;
     }
     let previous = ADOPTED_GUARD.with(|cell| cell.replace(Some(token.guard)));
-    Some(AdoptedLock { previous })
+    Some(AdoptedLock {
+        previous,
+        _not_send: std::marker::PhantomData,
+    })
 }
 
 /// Whether this thread is the test that holds [`lock`], or a worker that
@@ -166,6 +170,44 @@ pub(crate) fn adopt_lock_token(token: Option<LockToken>) -> Option<AdoptedLock> 
 #[cfg(test)]
 pub(crate) fn lock_is_owned_by_current_test() -> bool {
     lock_token_if_owned().is_some()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static RUNTIME_ADOPTED_LOCK: std::cell::RefCell<Option<AdoptedLock>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Configures a Tokio runtime builder so every worker and blocking thread
+/// started by that runtime inherits the calling test's live `LockToken` (if
+/// any) and releases it on thread stop.
+///
+/// When the caller does not hold or adopt [`lock`], returns `builder`
+/// unchanged without installing hooks.
+#[cfg(test)]
+pub(crate) fn configure_runtime_lock_inheritance(
+    builder: &mut tokio::runtime::Builder,
+) -> &mut tokio::runtime::Builder {
+    let Some(lock_token) = lock_token_if_owned() else {
+        return builder;
+    };
+    builder
+        .on_thread_start(move || {
+            // Drop any previous AdoptedLock before adopting the new one so
+            // ADOPTED_GUARD restores in strict LIFO order.
+            RUNTIME_ADOPTED_LOCK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            let adopted = adopt_lock_token(Some(lock_token));
+            RUNTIME_ADOPTED_LOCK.with(|slot| {
+                *slot.borrow_mut() = adopted;
+            });
+        })
+        .on_thread_stop(|| {
+            let _ = RUNTIME_ADOPTED_LOCK.try_with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        })
 }
 
 /// Hold [`lock`] for a call that resolves state from process env, unless this
@@ -1144,6 +1186,53 @@ mod tests {
             "a previous holder's token must not authorize the next test"
         );
         drop(next);
+    }
+
+    #[test]
+    fn user_runtime_lock_inheritance_adopts_on_workers_and_never_spoofs_without_lock() {
+        let _guard = super::lock();
+        let expected = super::lock_token_if_owned();
+        assert!(expected.is_some());
+
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2).enable_all();
+        super::configure_runtime_lock_inheritance(&mut builder);
+        let rt = builder.build().unwrap();
+        rt.block_on(async {
+            assert_eq!(
+                tokio::spawn(async { super::lock_token_if_owned() })
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                tokio::task::spawn_blocking(super::lock_token_if_owned)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        });
+        drop(rt);
+
+        let (stranger_async, stranger_blocking) = std::thread::spawn(|| {
+            let mut stranger_builder = tokio::runtime::Builder::new_multi_thread();
+            stranger_builder.worker_threads(2).enable_all();
+            super::configure_runtime_lock_inheritance(&mut stranger_builder);
+            let stranger_rt = stranger_builder.build().unwrap();
+            stranger_rt.block_on(async {
+                let async_tok = tokio::spawn(async { super::lock_token_if_owned() })
+                    .await
+                    .unwrap();
+                let blocking_tok = tokio::task::spawn_blocking(super::lock_token_if_owned)
+                    .await
+                    .unwrap();
+                (async_tok, blocking_tok)
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stranger_async, None);
+        assert_eq!(stranger_blocking, None);
     }
 
     /// user operator | Given the crate-wide env mutex was poisoned by a

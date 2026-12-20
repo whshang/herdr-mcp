@@ -1395,6 +1395,8 @@ impl BusinessBlockingGate {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        #[cfg(test)]
+        let lock_token = crate::test_env::lock_token_if_owned();
         let permit = match self.active.try_acquire() {
             Ok(permit) => permit,
             Err(_) => {
@@ -1410,6 +1412,8 @@ impl BusinessBlockingGate {
         };
         Ok(tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            #[cfg(test)]
+            let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
             work()
         })
         .await)
@@ -12569,6 +12573,57 @@ mod tests {
         assert_eq!(overloaded_mcp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn user_business_blocking_gate_propagates_test_env_lock_token_and_releases_on_panic() {
+        static TEST_LOCK_GATE: BusinessBlockingGate = BusinessBlockingGate::new(2, 2);
+
+        let _env_guard = crate::test_env::lock();
+        let expected = crate::test_env::lock_token_if_owned();
+        assert!(expected.is_some());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let observed = TEST_LOCK_GATE
+                .run_on(crate::test_env::lock_token_if_owned)
+                .await
+                .ok()
+                .unwrap()
+                .unwrap();
+            assert_eq!(observed, expected);
+
+            let panicked = TEST_LOCK_GATE
+                .run_on(move || {
+                    assert_eq!(crate::test_env::lock_token_if_owned(), expected);
+                    panic!("simulated business blocking panic");
+                })
+                .await
+                .ok()
+                .unwrap();
+            assert!(panicked.is_err());
+        });
+
+        let stranger_observed = std::thread::spawn(|| {
+            let stranger_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            stranger_rt.block_on(async {
+                TEST_LOCK_GATE
+                    .run_on(crate::test_env::lock_token_if_owned)
+                    .await
+                    .ok()
+                    .unwrap()
+                    .unwrap()
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stranger_observed, None);
     }
 
     /// user distinguishes transient overload from config drift | Given an admission

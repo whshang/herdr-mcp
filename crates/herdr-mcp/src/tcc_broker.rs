@@ -121,8 +121,8 @@ pub const IN_PROCESS_READONLY_OPS: [&str; 5] = ["fs_read", "fs_list", "fs_grep",
 static IN_PROCESS_READONLY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-static IN_PROCESS_READONLY_ACTIVE: std::sync::Mutex<(bool, Option<crate::test_env::LockToken>)> =
-    std::sync::Mutex::new((false, None));
+static IN_PROCESS_READONLY_ACTIVE: std::sync::Mutex<Option<crate::test_env::LockToken>> =
+    std::sync::Mutex::new(None);
 static IN_PROCESS_REQUESTS_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static IN_PROCESS_REQUESTS_DENIED: std::sync::atomic::AtomicU64 =
@@ -138,11 +138,15 @@ pub(crate) struct InProcessTccGuard {
     #[cfg(not(test))]
     previous: bool,
     #[cfg(test)]
-    previous: (bool, Option<crate::test_env::LockToken>),
+    previous: Option<crate::test_env::LockToken>,
 }
 
 impl InProcessTccGuard {
     pub(crate) fn activate() -> Self {
+        #[cfg(test)]
+        let owner = crate::test_env::lock_token_if_owned().expect(
+            "InProcessTccGuard::activate requires holding or adopting crate::test_env::lock()",
+        );
         IN_PROCESS_REQUESTS_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
         IN_PROCESS_REQUESTS_DENIED.store(0, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
@@ -156,8 +160,7 @@ impl InProcessTccGuard {
             let mut state = IN_PROCESS_READONLY_ACTIVE
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let previous =
-                std::mem::replace(&mut *state, (true, crate::test_env::lock_token_if_owned()));
+            let previous = state.replace(owner);
             Self { previous }
         }
     }
@@ -189,8 +192,7 @@ pub(crate) fn in_process_readonly_enabled() -> bool {
         let state = IN_PROCESS_READONLY_ACTIVE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let (active, owner) = *state;
-        active && owner.is_some_and(|token| crate::test_env::lock_token_if_owned() == Some(token))
+        state.is_some_and(|token| crate::test_env::lock_token_if_owned() == Some(token))
     }
 }
 
@@ -4393,5 +4395,64 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "InProcessTccGuard::activate requires holding or adopting crate::test_env::lock()"
+    )]
+    fn user_in_process_tcc_guard_panics_when_activated_without_test_env_lock() {
+        let _guard = InProcessTccGuard::activate();
+    }
+
+    #[test]
+    fn user_in_process_tcc_guard_panic_leaves_owner_state_counters_and_lock_intact() {
+        let env_guard = crate::test_env::lock();
+        let owner_guard = InProcessTccGuard::activate();
+        let _ = dispatch_in_process_readonly("exec", &json!({}), &json!({}));
+        assert_eq!(in_process_tcc_stats(), (1, 1));
+
+        let stranger_err = std::thread::spawn(|| {
+            let _guard = InProcessTccGuard::activate();
+        })
+        .join()
+        .expect_err("stranger thread activating InProcessTccGuard must panic");
+        let panic_msg = if let Some(s) = stranger_err.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = stranger_err.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::new()
+        };
+        assert!(
+            panic_msg.contains(
+                "InProcessTccGuard::activate requires holding or adopting crate::test_env::lock()"
+            ),
+            "unexpected panic message: {panic_msg}"
+        );
+
+        assert!(!IN_PROCESS_READONLY_ACTIVE.is_poisoned());
+        assert!(in_process_readonly_enabled());
+        assert_eq!(
+            in_process_tcc_stats(),
+            (1, 1),
+            "panic on unowned InProcessTccGuard::activate must not zero counters"
+        );
+
+        let token = crate::test_env::lock_token_if_owned();
+        assert!(token.is_some());
+        drop(owner_guard);
+        drop(env_guard);
+
+        let stale_res = std::thread::spawn(move || {
+            let _stale = crate::test_env::adopt_lock_token(token);
+            assert!(_stale.is_none());
+            let _guard = InProcessTccGuard::activate();
+        })
+        .join();
+        assert!(
+            stale_res.is_err(),
+            "stale lock token after TestEnvGuard drop must panic"
+        );
     }
 }
