@@ -151,13 +151,28 @@ impl std::error::Error for DaemonConfigError {}
 pub fn read_link_daemon_config(
     env_map: &HashMap<String, String>,
 ) -> Result<LinkDaemonConfig, DaemonConfigError> {
+    read_link_daemon_config_with_auth(env_map, None)
+}
+
+/// Read daemon config from an env map, accepting preloaded `DeviceAuthMaterial`
+/// (including pure Ed25519 keys) without placing private key material into
+/// environment variables. Explicit `HERDR_LINK_TOKEN` still takes precedence.
+pub(crate) fn read_link_daemon_config_with_auth(
+    env_map: &HashMap<String, String>,
+    preloaded_auth: Option<crate::device_auth::DeviceAuthMaterial>,
+) -> Result<LinkDaemonConfig, DaemonConfigError> {
     let instance = super::run::resolve_link_instance(env_map)?;
     let edge_url = required(env_map, "HERDR_EDGE_URL")?;
     let workstation_id = required(env_map, "HERDR_WORKSTATION_ID")?;
     let device_name = optional_trimmed(env_map, "HERDR_DEVICE_NAME")
         .and_then(|value| crate::device_name::normalize_device_display_name(&value));
-    let link_token = required(env_map, "HERDR_LINK_TOKEN")?;
-    let device_auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(link_token);
+    let device_auth = if let Some(link_token) = optional_trimmed(env_map, "HERDR_LINK_TOKEN") {
+        crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(link_token)
+    } else if let Some(auth) = preloaded_auth {
+        auth
+    } else {
+        return Err(DaemonConfigError::Missing("HERDR_LINK_TOKEN".to_owned()));
+    };
     let runtime_token = required(env_map, "HERDR_MCP_TOKEN")?;
     let runtime_endpoint = optional_trimmed(env_map, "HERDR_MCP_ENDPOINT")
         .unwrap_or_else(|| default_endpoint_for_instance(&instance));

@@ -138,6 +138,7 @@ const EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_EXPIRY_SAFETY_MARGIN: Duration = Duration::from_secs(10);
 /// One stdio frame or one forwarded response body.
 const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = MAX_FRAME_BYTES as usize;
 /// Stdin lines above the frame cap are rejected without buffering the full line.
 const MAX_STDIN_LINE_BYTES: usize = MAX_FRAME_BYTES as usize;
 
@@ -967,27 +968,26 @@ fn dispatch_with_tailnet(
             is_notification,
             &request_id,
         ),
-        Route::EdgeMcp => match edge_headers(shim) {
-            Some(headers) => forward_edge_mcp(
-                edge_client,
-                shim,
-                &headers,
-                &clamped,
-                is_notification,
-                &request_id,
-            ),
-            None => Ok(tool_error_envelope(
-                "edge_credential_unsupported",
-                "the enrolled device credential is unavailable; fleet-control calls must use the Edge path",
-            )),
-        },
-        Route::EdgeDevices => match edge_headers(shim) {
-            Some(headers) => forward_edge_devices(edge_client, shim, &headers),
-            None => Ok(tool_error_envelope(
-                "edge_credential_unsupported",
-                "the enrolled device credential is unavailable; herdr_devices must use the Edge path",
-            )),
-        },
+        Route::EdgeMcp => {
+            if has_edge_auth(shim) {
+                forward_edge_mcp(edge_client, shim, &clamped, is_notification, &request_id)
+            } else {
+                Ok(tool_error_envelope(
+                    "edge_credential_unsupported",
+                    "the enrolled device credential is unavailable; fleet-control calls must use the Edge path",
+                ))
+            }
+        }
+        Route::EdgeDevices => {
+            if has_edge_auth(shim) {
+                forward_edge_devices(edge_client, shim)
+            } else {
+                Ok(tool_error_envelope(
+                    "edge_credential_unsupported",
+                    "the enrolled device credential is unavailable; herdr_devices must use the Edge path",
+                ))
+            }
+        }
         Route::Reject(payload) => Ok(tool_error_value(&payload)),
     };
 
@@ -1562,17 +1562,12 @@ fn clamp_timeout_field(params: &mut serde_json::Map<String, Value>) -> bool {
     }
 }
 
-fn edge_headers(shim: &ShimConfig) -> Option<Vec<(String, String)>> {
-    shim.edge_origin.as_ref()?;
-    let auth = shim.device_auth.as_ref()?;
-    crate::device_auth::http_auth_header_pairs(
-        auth,
-        crate::device_auth::DeviceHttpAuthRequest {
-            workstation_id: Some(&shim.device_id),
-            json_content_type: false,
-        },
-    )
-    .ok()
+fn has_edge_auth(shim: &ShimConfig) -> bool {
+    shim.edge_origin.is_some()
+        && shim
+            .device_auth
+            .as_ref()
+            .is_some_and(|auth| !auth.is_empty_or_whitespace())
 }
 
 fn forward_loopback(
@@ -1605,20 +1600,49 @@ fn forward_loopback(
 fn forward_edge_mcp(
     client: &reqwest::blocking::Client,
     shim: &ShimConfig,
-    headers: &[(String, String)],
     request: &Value,
     is_notification: bool,
     request_id: &Value,
 ) -> Result<ResponseBody, TransportError> {
     let origin = shim.edge_origin.as_deref().unwrap_or_default();
-    let parsed = post_json(
+    let auth = shim.device_auth.as_ref().ok_or_else(|| {
+        TransportError::not_delivered(false, "enrolled device credential is unavailable")
+    })?;
+    let body_bytes = serde_json::to_vec(request)
+        .map_err(|error| TransportError::not_delivered(false, error.to_string()))?;
+    let response = crate::device_auth::send_blocking_device_request(
         client,
-        &format!("{origin}/mcp"),
-        headers,
-        request,
-        EDGE_TIMEOUT,
-        IdentityFence::Ignore,
-    )?;
+        client
+            .post(format!("{origin}/mcp"))
+            .timeout(EDGE_TIMEOUT)
+            .body(body_bytes),
+        auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: Some(&shim.device_id),
+            json_content_type: true,
+        },
+        MAX_RESPONSE_BYTES,
+    )
+    .map_err(TransportError::unknown)?;
+    let status = response.status;
+    if status.is_redirection() {
+        return Err(TransportError::unknown(format!(
+            "upstream returned forbidden redirect (HTTP {status})"
+        )));
+    }
+    let parsed: Value = response.json().map_err(|_| {
+        TransportError::unknown(format!("upstream returned a non-JSON body (HTTP {status})"))
+    })?;
+    if status.is_server_error() {
+        return Err(TransportError::unknown(format!(
+            "upstream returned server error (HTTP {status}); delivery state is unknown"
+        )));
+    }
+    if !status.is_success() {
+        return Err(TransportError::unknown(format!(
+            "upstream returned HTTP {status}"
+        )));
+    }
     verify_upstream_response(&parsed, is_notification, request_id)?;
     Ok(ResponseBody::JsonRpc(parsed))
 }
@@ -1683,47 +1707,24 @@ fn forward_tailnet_or_edge(
     is_notification: bool,
     request_id: &Value,
 ) -> Result<ResponseBody, TransportError> {
-    let Some(edge_hdrs) = edge_headers(shim) else {
+    if !has_edge_auth(shim) {
         return Ok(tool_error_envelope(
             "edge_credential_unsupported",
             "the enrolled device credential is unavailable; cross-device calls require Edge authorization",
         ));
-    };
+    }
 
     tailnet.last_route_evidence = None;
     let now = Instant::now();
     if tailnet.is_in_cooldown(target_device_id, now) {
         tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
-        return forward_edge_mcp(
-            edge_client,
-            shim,
-            &edge_hdrs,
-            request,
-            is_notification,
-            request_id,
-        );
+        return forward_edge_mcp(edge_client, shim, request, is_notification, request_id);
     }
 
-    if ensure_peer_session(
-        edge_client,
-        shim,
-        &edge_hdrs,
-        tailnet,
-        target_device_id,
-        now,
-    )
-    .is_err()
-    {
+    if ensure_peer_session(edge_client, shim, tailnet, target_device_id, now).is_err() {
         tailnet.mark_cooldown(target_device_id, Instant::now());
         tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
-        return forward_edge_mcp(
-            edge_client,
-            shim,
-            &edge_hdrs,
-            request,
-            is_notification,
-            request_id,
-        );
+        return forward_edge_mcp(edge_client, shim, request, is_notification, request_id);
     }
 
     let mut refreshed_token = false;
@@ -1734,14 +1735,7 @@ fn forward_tailnet_or_edge(
             let Some(peer) = tailnet.peers.get(target_device_id) else {
                 tailnet.mark_cooldown(target_device_id, Instant::now());
                 tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
-                return forward_edge_mcp(
-                    edge_client,
-                    shim,
-                    &edge_hdrs,
-                    request,
-                    is_notification,
-                    request_id,
-                );
+                return forward_edge_mcp(edge_client, shim, request, is_notification, request_id);
             };
             check_peer_write_dedupe_gate(request, &peer.advertised_dedupe_kinds)
         };
@@ -1751,14 +1745,7 @@ fn forward_tailnet_or_edge(
                 // Peer is healthy but does not advertise this write tool's
                 // durable dedupe kind; fall back to Edge without cooldown.
                 tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
-                return forward_edge_mcp(
-                    edge_client,
-                    shim,
-                    &edge_hdrs,
-                    request,
-                    is_notification,
-                    request_id,
-                );
+                return forward_edge_mcp(edge_client, shim, request, is_notification, request_id);
             }
             PeerWriteGate::Reject(payload) => return Ok(tool_error_value(&payload)),
         }
@@ -1824,7 +1811,6 @@ fn forward_tailnet_or_edge(
                 if refresh_peer_token_and_maybe_handshake(
                     edge_client,
                     shim,
-                    &edge_hdrs,
                     tailnet,
                     target_device_id,
                 )
@@ -1835,7 +1821,6 @@ fn forward_tailnet_or_edge(
                     return forward_edge_mcp(
                         edge_client,
                         shim,
-                        &edge_hdrs,
                         request,
                         is_notification,
                         request_id,
@@ -1850,7 +1835,6 @@ fn forward_tailnet_or_edge(
                     return forward_edge_mcp(
                         edge_client,
                         shim,
-                        &edge_hdrs,
                         request,
                         is_notification,
                         request_id,
@@ -1865,14 +1849,7 @@ fn forward_tailnet_or_edge(
             ) => {
                 tailnet.mark_cooldown(target_device_id, Instant::now());
                 tailnet.last_route_evidence = Some(RemoteRouteEvidence::edge(true));
-                return forward_edge_mcp(
-                    edge_client,
-                    shim,
-                    &edge_hdrs,
-                    request,
-                    is_notification,
-                    request_id,
-                );
+                return forward_edge_mcp(edge_client, shim, request, is_notification, request_id);
             }
             Err(TailnetPostError::PostSendUnknown(message)) => {
                 return Err(TransportError::unknown(format!(
@@ -1886,7 +1863,6 @@ fn forward_tailnet_or_edge(
 fn ensure_peer_session(
     edge_client: &reqwest::blocking::Client,
     shim: &ShimConfig,
-    edge_hdrs: &[(String, String)],
     tailnet: &mut TailnetRouter,
     target_device_id: &str,
     now: Instant,
@@ -1908,7 +1884,6 @@ fn ensure_peer_session(
             let _ = refresh_peer_token_and_maybe_handshake(
                 edge_client,
                 shim,
-                edge_hdrs,
                 tailnet,
                 target_device_id,
             );
@@ -1916,13 +1891,12 @@ fn ensure_peer_session(
         return Ok(());
     }
 
-    establish_peer_session(edge_client, shim, edge_hdrs, tailnet, target_device_id, now)
+    establish_peer_session(edge_client, shim, tailnet, target_device_id, now)
 }
 
 fn establish_peer_session(
     edge_client: &reqwest::blocking::Client,
     shim: &ShimConfig,
-    edge_hdrs: &[(String, String)],
     tailnet: &mut TailnetRouter,
     target_device_id: &str,
     now: Instant,
@@ -1930,13 +1904,7 @@ fn establish_peer_session(
     let local_status = tailnet
         .local_tailnet_status(now, true)
         .ok_or_else(|| "local Tailscale LocalAPI is unavailable or not running".to_owned())?;
-    let issued = issue_direct_token(
-        edge_client,
-        shim,
-        edge_hdrs,
-        target_device_id,
-        &local_status,
-    )?;
+    let issued = issue_direct_token(edge_client, shim, target_device_id, &local_status)?;
     let canonical_host = format!("{}:{}", issued.endpoint_ip, issued.endpoint_port);
     let dial_url = tailnet.resolve_dial_url(&canonical_host);
     let client = build_tailnet_client()?;
@@ -1970,7 +1938,6 @@ fn establish_peer_session(
 fn refresh_peer_token_and_maybe_handshake(
     edge_client: &reqwest::blocking::Client,
     shim: &ShimConfig,
-    edge_hdrs: &[(String, String)],
     tailnet: &mut TailnetRouter,
     target_device_id: &str,
 ) -> Result<(), String> {
@@ -1978,13 +1945,7 @@ fn refresh_peer_token_and_maybe_handshake(
     let local_status = tailnet
         .local_tailnet_status(now, true)
         .ok_or_else(|| "local Tailscale LocalAPI is unavailable or not running".to_owned())?;
-    let issued = issue_direct_token(
-        edge_client,
-        shim,
-        edge_hdrs,
-        target_device_id,
-        &local_status,
-    )?;
+    let issued = issue_direct_token(edge_client, shim, target_device_id, &local_status)?;
     let same_endpoint = tailnet.peers.get(target_device_id).is_some_and(|peer| {
         peer.endpoint_ip == issued.endpoint_ip && peer.endpoint_port == issued.endpoint_port
     });
@@ -2049,7 +2010,6 @@ fn rehandshake_existing_peer(
 fn issue_direct_token(
     edge_client: &reqwest::blocking::Client,
     shim: &ShimConfig,
-    edge_hdrs: &[(String, String)],
     target_device_id: &str,
     local_status: &TailnetStatus,
 ) -> Result<IssuedDirectToken, String> {
@@ -2057,25 +2017,36 @@ fn issue_direct_token(
         .edge_origin
         .as_deref()
         .ok_or_else(|| "edge_origin is not configured".to_owned())?;
-    let deadline = Instant::now() + EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT;
-    let headers = single_value_headers(edge_hdrs).map_err(|err| err.message)?;
-    let response = edge_client
-        .post(format!("{origin}/devices/direct-tokens/issue"))
-        .timeout(EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT)
-        .headers(headers)
-        .json(&json!({
-            "target_device_id": target_device_id,
-            "caller_tailnet_node_id": local_status.self_node_stable_id,
-            "caller_tailnet_user_id": local_status.self_user_id,
-        }))
-        .send()
-        .map_err(|err| format!("edge direct-tokens/issue request failed: {err}"))?;
-    let status = response.status();
+    let auth = shim
+        .device_auth
+        .as_ref()
+        .ok_or_else(|| "enrolled device credential is unavailable".to_owned())?;
+    let body_bytes = serde_json::to_vec(&json!({
+        "target_device_id": target_device_id,
+        "caller_tailnet_node_id": local_status.self_node_stable_id,
+        "caller_tailnet_user_id": local_status.self_user_id,
+    }))
+    .map_err(|err| format!("cannot encode direct-tokens/issue request: {err}"))?;
+    let response = crate::device_auth::send_blocking_device_request(
+        edge_client,
+        edge_client
+            .post(format!("{origin}/devices/direct-tokens/issue"))
+            .timeout(EDGE_DIRECT_TOKEN_ISSUE_TIMEOUT)
+            .body(body_bytes),
+        auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: Some(&shim.device_id),
+            json_content_type: true,
+        },
+        MAX_RESPONSE_BYTES,
+    )
+    .map_err(|err| format!("edge direct-tokens/issue request failed: {err}"))?;
+    let status = response.status;
     if status != StatusCode::OK {
         return Err(format!("edge direct-tokens/issue returned HTTP {status}"));
     }
-    let body = read_capped(response, deadline).map_err(|err| err.message)?;
-    let payload: Value = serde_json::from_slice(&body)
+    let payload: Value = response
+        .json()
         .map_err(|_| "edge direct-tokens/issue returned non-JSON body".to_owned())?;
     if payload.get("ok") != Some(&Value::Bool(true)) {
         return Err("edge direct-tokens/issue returned ok!=true".to_owned());
@@ -2413,17 +2384,25 @@ fn is_jsonrpc_error_object(error: &Value) -> bool {
 fn forward_edge_devices(
     client: &reqwest::blocking::Client,
     shim: &ShimConfig,
-    headers: &[(String, String)],
 ) -> Result<ResponseBody, TransportError> {
     let origin = shim.edge_origin.as_deref().unwrap_or_default();
-    let deadline = Instant::now() + EDGE_TIMEOUT;
-    let response = client
-        .get(format!("{origin}/devices"))
-        .timeout(EDGE_TIMEOUT)
-        .headers(single_value_headers(headers)?)
-        .send()
-        .map_err(|error| classify_reqwest_error("edge /devices", &error))?;
-    let status = response.status();
+    let auth = shim.device_auth.as_ref().ok_or_else(|| {
+        TransportError::not_delivered(false, "enrolled device credential is unavailable")
+    })?;
+    let response = crate::device_auth::send_blocking_device_request(
+        client,
+        client
+            .get(format!("{origin}/devices"))
+            .timeout(EDGE_TIMEOUT),
+        auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: Some(&shim.device_id),
+            json_content_type: false,
+        },
+        MAX_RESPONSE_BYTES,
+    )
+    .map_err(TransportError::unknown)?;
+    let status = response.status;
     if status.is_redirection() {
         return Err(TransportError::unknown(format!(
             "edge /devices returned forbidden redirect (HTTP {status})"
@@ -2434,8 +2413,8 @@ fn forward_edge_devices(
             "edge /devices returned HTTP {status}"
         )));
     }
-    let body = read_capped(response, deadline)?;
-    let payload: Value = serde_json::from_slice(&body)
+    let payload: Value = response
+        .json()
         .map_err(|_| TransportError::unknown("edge /devices returned a non-JSON body"))?;
     let is_error = payload.get("ok") != Some(&Value::Bool(true));
     Ok(ResponseBody::ToolResult(tool_result(payload, is_error)))
@@ -2862,12 +2841,12 @@ pub(crate) fn acquire_direct_attach_endpoint(
         retryable: false,
     };
     let shim = cfg.to_shim_config();
-    let Some(edge_hdrs) = edge_headers(&shim) else {
+    if !has_edge_auth(&shim) {
         return Err(fail(
             "edge_credential_unsupported",
             "enrolled device credential is unavailable; cross-device attach requires Edge authorization".into(),
         ));
-    };
+    }
     let Some(local_status) = tailnet.0.local_tailnet_status(Instant::now(), true) else {
         return Err(fail(
             "runtime_capability_unsupported",
@@ -2875,8 +2854,7 @@ pub(crate) fn acquire_direct_attach_endpoint(
         ));
     };
     let edge_client = build_edge_client().map_err(|m| fail("transport_error", m))?;
-    let issued =
-        issue_direct_token(&edge_client, &shim, &edge_hdrs, target_device_id, &local_status)
+    let issued = issue_direct_token(&edge_client, &shim, target_device_id, &local_status)
             .map_err(|reason| {
                 fail(
                     "runtime_capability_unsupported",
@@ -2900,21 +2878,21 @@ pub(crate) fn fetch_cross_device_inventory(
     cfg: &CrossDeviceClientConfig,
 ) -> Result<Value, RemoteTransportFailure> {
     let shim = cfg.to_shim_config();
-    let Some(headers) = edge_headers(&shim) else {
+    if !has_edge_auth(&shim) {
         return Err(RemoteTransportFailure {
             code: "edge_credential_unsupported",
             message: "enrolled device credential is unavailable; cross-device reads require Edge authorization".to_owned(),
             delivery_state: "not_delivered",
             retryable: false,
         });
-    };
+    }
     let client = build_edge_client().map_err(|message| RemoteTransportFailure {
         code: "transport_error",
         message,
         delivery_state: "not_delivered",
         retryable: false,
     })?;
-    match forward_edge_devices(&client, &shim, &headers) {
+    match forward_edge_devices(&client, &shim) {
         Ok(ResponseBody::ToolResult(result)) => {
             let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str) else {
                 return Err(RemoteTransportFailure {
@@ -3027,21 +3005,21 @@ pub(crate) fn call_cross_device_edge_rpc(
     request_id: &Value,
 ) -> Result<RemoteCallOutcome, RemoteTransportFailure> {
     let shim = cfg.to_shim_config();
-    let Some(headers) = edge_headers(&shim) else {
+    if !has_edge_auth(&shim) {
         return Err(RemoteTransportFailure {
             code: "edge_credential_unsupported",
             message: "the enrolled device credential is unavailable; cross-device calls require Edge authorization".to_owned(),
             delivery_state: "not_delivered",
             retryable: false,
         });
-    };
+    }
     let client = build_edge_client().map_err(|message| RemoteTransportFailure {
         code: "transport_error",
         message,
         delivery_state: "not_delivered",
         retryable: false,
     })?;
-    match forward_edge_mcp(&client, &shim, &headers, request, false, request_id) {
+    match forward_edge_mcp(&client, &shim, request, false, request_id) {
         Ok(ResponseBody::JsonRpc(response)) => Ok(RemoteCallOutcome {
             response,
             route: RemoteRouteEvidence::edge(false),
@@ -5668,5 +5646,139 @@ mod tests {
         local_runtime.stop();
         peer_runtime.stop();
         edge.stop();
+    }
+
+    #[test]
+    fn ed25519_per_request_challenge_signing_on_mcp_devices_and_direct_tokens() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let kp = crate::device_auth::Ed25519Keypair::generate().unwrap();
+        let pub_b64u = kp.public_key_b64u();
+        let dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let target_dev = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAW";
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let method = parts[0].to_owned();
+                let path = parts[1].to_owned();
+                let mut headers = Vec::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let t = line.trim_end_matches(['\r', '\n']);
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = t.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let val = v.trim().to_owned();
+                        if kl == "content-length" {
+                            len = val.parse().unwrap_or(0);
+                        }
+                        headers.push((kl, val));
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+
+                let resp_body = if path == "/auth/challenge" {
+                    format!(
+                        r#"{{"ok":true,"challenge_id":"chl_00112233445566778899aabbccddeeff","nonce":"shim-nonce","workstation_id":"{dev}","host":"127.0.0.1","purpose":"authenticate"}}"#
+                    )
+                } else {
+                    seen_paths.push(path.clone());
+                    assert!(
+                        headers.iter().all(|(k, _)| k != "authorization"),
+                        "Ed25519 shim request must not send Authorization header: {headers:?}"
+                    );
+                    let chl = headers
+                        .iter()
+                        .find(|(k, _)| k == crate::device_auth::ED25519_AUTH_CHALLENGE_HEADER)
+                        .unwrap()
+                        .1
+                        .clone();
+                    let sig = headers
+                        .iter()
+                        .find(|(k, _)| k == crate::device_auth::ED25519_AUTH_SIGNATURE_HEADER)
+                        .unwrap()
+                        .1
+                        .clone();
+                    let body_sha = crate::device_auth::sha256_hex_bytes(&body);
+                    let signing_input = crate::device_auth::build_device_auth_signing_input(
+                        crate::device_auth::ChallengePurpose::Authenticate,
+                        "127.0.0.1",
+                        &method,
+                        &path,
+                        dev,
+                        &chl,
+                        "shim-nonce",
+                        &body_sha,
+                    );
+                    crate::device_auth::verify_ed25519_strict(&pub_b64u, &sig, &signing_input)
+                        .expect("shim Ed25519 signature must verify strictly");
+                    match path.as_str() {
+                        "/mcp" => r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_owned(),
+                        "/devices" => r#"{"ok":true,"devices":[]}"#.to_owned(),
+                        "/devices/direct-tokens/issue" => {
+                            format!(
+                                r#"{{"ok":true,"token":"dt1.aaaaaaaaaaaaaaaa","target_device_id":"{target_dev}","iat_ms":1700000000000,"exp_ms":1700000060000,"target_tailnet_endpoint":{{"ip":"100.64.1.20","port":8772}}}}"#
+                            )
+                        }
+                        other => panic!("unexpected path: {other}"),
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            seen_paths
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let shim = ShimConfig {
+            endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
+            device_id: dev.to_owned(),
+            instance: "default".to_owned(),
+            expected_runtime_generation: None,
+            edge_origin: Some(format!("http://127.0.0.1:{port}")),
+            device_auth: Some(crate::device_auth::DeviceAuthMaterial::Ed25519(kp)),
+            contract_epoch: 6,
+            contract_hash: crate::link::daemon::PUBLIC_CONTRACT_HASH.to_owned(),
+            loopback_fast_path: false,
+            advertised_dedupe_kinds: Vec::new(),
+        };
+
+        let mcp_req = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+        let mcp_resp = forward_edge_mcp(&client, &shim, &mcp_req, false, &json!(1)).unwrap();
+        assert!(matches!(mcp_resp, ResponseBody::JsonRpc(_)));
+
+        let dev_resp = forward_edge_devices(&client, &shim).unwrap();
+        assert!(matches!(dev_resp, ResponseBody::ToolResult(_)));
+
+        let local_status = running_local_tailnet_status();
+        let issued = issue_direct_token(&client, &shim, target_dev, &local_status).unwrap();
+        assert_eq!(issued.token.as_str(), "dt1.aaaaaaaaaaaaaaaa");
+
+        let seen = srv.join().unwrap();
+        assert_eq!(
+            seen,
+            vec!["/mcp", "/devices", "/devices/direct-tokens/issue"]
+        );
     }
 }

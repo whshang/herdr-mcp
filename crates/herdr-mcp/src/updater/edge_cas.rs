@@ -277,35 +277,23 @@ impl EdgeCasClient {
         }))
         .map_err(|_| "cannot encode edge CAS request".to_owned())?;
 
-        let response = crate::device_auth::apply_blocking_device_auth(
-            self.client.post(url),
+        let response = crate::device_auth::send_blocking_device_request(
+            &self.client,
+            self.client
+                .post(url)
+                .header(ACCEPT, "application/json")
+                .body(payload),
             &self.device_auth,
             crate::device_auth::DeviceHttpAuthRequest {
                 workstation_id: Some(&self.workstation_id),
                 json_content_type: true,
             },
+            MAX_RESPONSE_BYTES,
         )
-        .map_err(|_| "invalid edge CAS credential or workstation header".to_owned())?
-        .header(ACCEPT, "application/json")
-        .body(payload)
-        .send()
-        .map_err(|error| format!("edge CAS request failed: {}", super::error_kind(&error)))?;
-        let status = response.status().as_u16();
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err("edge CAS response exceeded size limit".to_owned());
-        }
-        let mut bytes = Vec::new();
-        response
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("cannot read edge CAS response: {error}"))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err("edge CAS response exceeded size limit".to_owned());
-        }
-        let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("edge CAS request failed: {error}"))?;
+        let status = response.status.as_u16();
+        let value: Value = response
+            .json()
             .map_err(|_| format!("edge CAS returned malformed JSON (HTTP {status})"))?;
         Ok((status, value))
     }
