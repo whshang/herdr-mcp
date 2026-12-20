@@ -2450,7 +2450,7 @@ static ACTIVE_HOST_TCC: RwLock<Option<Arc<HostTccController>>> = RwLock::new(Non
 #[derive(Clone)]
 struct ActiveHostTccSlot {
     controller: Arc<HostTccController>,
-    owner: Option<crate::test_env::LockToken>,
+    owner: crate::test_env::LockToken,
 }
 
 #[cfg(test)]
@@ -2481,10 +2481,10 @@ impl HostTccActiveGuard {
         }
         #[cfg(test)]
         {
-            let slot = ActiveHostTccSlot {
-                controller,
-                owner: crate::test_env::lock_token_if_owned(),
-            };
+            let owner = crate::test_env::lock_token_if_owned().expect(
+                "HostTccActiveGuard::activate requires holding or adopting crate::test_env::lock()",
+            );
+            let slot = ActiveHostTccSlot { controller, owner };
             let mut guard = ACTIVE_HOST_TCC
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
@@ -2517,8 +2517,8 @@ pub(crate) fn active_host_tcc() -> Option<Arc<HostTccController>> {
             .read()
             .unwrap_or_else(|error| error.into_inner());
         let slot = guard.as_ref()?;
-        let owner = slot.owner?;
-        (crate::test_env::lock_token_if_owned() == Some(owner)).then(|| slot.controller.clone())
+        (crate::test_env::lock_token_if_owned() == Some(slot.owner))
+            .then(|| slot.controller.clone())
     }
 }
 
@@ -5015,5 +5015,105 @@ mod tests {
         assert!(adopted_managed);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "HostTccActiveGuard::activate requires holding or adopting crate::test_env::lock()"
+    )]
+    fn user_host_tcc_active_guard_panics_when_activated_without_test_env_lock() {
+        let controller = Arc::new(HostTccController::with_injected(
+            true,
+            std::env::temp_dir().join("herdr-tcc-guard-panic-unused"),
+            None,
+            None,
+            "dev.herdr-mcp.host".to_owned(),
+            std::process::id(),
+            "panic-test".to_owned(),
+            None,
+            5_000,
+            Arc::new(|| BoundedProbeOutcome::Granted),
+            Arc::new(|| 1_700_000_000_000),
+        ));
+        let _guard = HostTccActiveGuard::activate(controller);
+    }
+
+    #[test]
+    fn user_host_tcc_active_guard_panic_leaves_owner_slot_and_lock_intact() {
+        let env_guard = crate::test_env::lock();
+        let make_controller = |boot_id: &str| {
+            Arc::new(HostTccController::with_injected(
+                true,
+                std::env::temp_dir().join(format!("herdr-tcc-guard-panic-{boot_id}")),
+                None,
+                None,
+                "dev.herdr-mcp.host".to_owned(),
+                std::process::id(),
+                boot_id.to_owned(),
+                None,
+                5_000,
+                Arc::new(|| BoundedProbeOutcome::Granted),
+                Arc::new(|| 1_700_000_000_000),
+            ))
+        };
+        let owner_controller = make_controller("owner");
+        let stranger_controller = make_controller("stranger");
+        let worker_controller = make_controller("worker");
+        let stale_controller = make_controller("stale");
+
+        let owner_guard = HostTccActiveGuard::activate(owner_controller.clone());
+
+        let stranger_err = std::thread::spawn(move || {
+            let _guard = HostTccActiveGuard::activate(stranger_controller);
+        })
+        .join()
+        .expect_err("stranger thread activating HostTccActiveGuard must panic");
+        let panic_msg = if let Some(s) = stranger_err.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = stranger_err.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::new()
+        };
+        assert!(
+            panic_msg.contains(
+                "HostTccActiveGuard::activate requires holding or adopting crate::test_env::lock()"
+            ),
+            "unexpected panic message: {panic_msg}"
+        );
+
+        assert!(!ACTIVE_HOST_TCC.is_poisoned());
+        let active = active_host_tcc().expect("owner controller must remain active");
+        assert!(Arc::ptr_eq(&active, &owner_controller));
+
+        let token = crate::test_env::lock_token_if_owned();
+        assert!(token.is_some());
+
+        std::thread::spawn(move || {
+            let _adopted = crate::test_env::adopt_lock_token(token);
+            let worker_guard = HostTccActiveGuard::activate(worker_controller.clone());
+            let worker_active = active_host_tcc().expect("adopted worker must observe its guard");
+            assert!(Arc::ptr_eq(&worker_active, &worker_controller));
+            drop(worker_guard);
+        })
+        .join()
+        .expect("adopted worker must succeed");
+
+        let restored = active_host_tcc().expect("owner controller must be restored on worker drop");
+        assert!(Arc::ptr_eq(&restored, &owner_controller));
+
+        drop(owner_guard);
+        drop(env_guard);
+
+        let stale_res = std::thread::spawn(move || {
+            let _stale = crate::test_env::adopt_lock_token(token);
+            assert!(_stale.is_none());
+            let _guard = HostTccActiveGuard::activate(stale_controller);
+        })
+        .join();
+        assert!(
+            stale_res.is_err(),
+            "stale lock token after TestEnvGuard drop must panic"
+        );
     }
 }

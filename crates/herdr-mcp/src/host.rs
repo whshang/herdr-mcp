@@ -525,24 +525,24 @@ struct HostTestHooks {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) async fn run_host_for_bridge_takeover_test<F>(
+pub(crate) fn run_host_for_bridge_takeover_test<F>(
     port: u16,
     runtime_backend: RuntimeBackendSelection,
     shutdown: F,
-) -> Result<ExitCode, String>
+) -> impl Future<Output = Result<ExitCode, String>> + Send
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    run_host_async_inner(port, runtime_backend, shutdown, None).await
+    run_host_async_inner(port, runtime_backend, shutdown, None)
 }
 
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) async fn run_host_for_precommit_test<F>(
+pub(crate) fn run_host_for_precommit_test<F>(
     port: u16,
     runtime_backend: RuntimeBackendSelection,
     action: crate::service_manager::HostStartRecoveryAction,
     shutdown: F,
-) -> Result<ExitCode, String>
+) -> impl Future<Output = Result<ExitCode, String>> + Send
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -559,7 +559,6 @@ where
             precommit_action: Some(action),
         }),
     )
-    .await
 }
 
 #[cfg(target_os = "macos")]
@@ -741,38 +740,58 @@ where
     }
     #[cfg(not(test))]
     {
-        run_host_async_inner(port, runtime_backend, shutdown).await
+        run_host_async_inner_with_lock(port, runtime_backend, shutdown).await
     }
 }
 
-async fn run_host_async_inner<F>(
+#[cfg(test)]
+fn run_host_async_inner<F>(
+    port: u16,
+    runtime_backend: RuntimeBackendSelection,
+    shutdown: F,
+    test_hooks: Option<HostTestHooks>,
+) -> impl Future<Output = Result<ExitCode, String>> + Send
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let test_lock_token = crate::test_env::lock_token_if_owned();
+    run_host_async_inner_with_lock(port, runtime_backend, shutdown, test_hooks, test_lock_token)
+}
+
+async fn run_host_async_inner_with_lock<F>(
     port: u16,
     runtime_backend: RuntimeBackendSelection,
     shutdown: F,
     #[cfg(test)] mut test_hooks: Option<HostTestHooks>,
+    #[cfg(test)] test_lock_token: Option<crate::test_env::LockToken>,
 ) -> Result<ExitCode, String>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let host_status = Arc::new(RwLock::new(HostRuntimeStatus::new(std::process::id())));
-    let tcc_guard = InProcessTccGuard::activate();
-    let runtime_paths = RuntimePaths::discover()?;
-    // Capture and validate the running binary's generation once, before any
-    // readiness or Link work, so no Link attempt can re-derive a different one.
-    let host_generation = std::env::current_exe()
-        .map(|executable| {
-            crate::link::daemon::managed_host_generation_for_config(
-                &executable,
-                &runtime_paths.config_dir,
-                crate::runtime_meta::runtime_generation().as_deref(),
-            )
-        })
-        .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
-    let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
-        &runtime_paths,
-        &host_generation,
-    ));
-    let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
+    let (tcc_guard, host_generation, host_tcc, host_tcc_guard) = {
+        #[cfg(test)]
+        let _adopted_test_lock = crate::test_env::adopt_lock_token(test_lock_token);
+        let tcc_guard = InProcessTccGuard::activate();
+        let runtime_paths = RuntimePaths::discover()?;
+        // Capture and validate the running binary's generation once, before any
+        // readiness or Link work, so no Link attempt can re-derive a different one.
+        let host_generation = std::env::current_exe()
+            .map(|executable| {
+                crate::link::daemon::managed_host_generation_for_config(
+                    &executable,
+                    &runtime_paths.config_dir,
+                    crate::runtime_meta::runtime_generation().as_deref(),
+                )
+            })
+            .unwrap_or_else(|_| crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned());
+        let host_tcc = Arc::new(crate::tcc_auth::HostTccController::new_for_host(
+            &runtime_paths,
+            &host_generation,
+        ));
+        let host_tcc_guard = crate::tcc_auth::HostTccActiveGuard::activate(host_tcc.clone());
+        (tcc_guard, host_generation, host_tcc, host_tcc_guard)
+    };
     update_status(&host_status, |status| {
         status.tcc = Some(host_tcc.clone());
     });
@@ -861,7 +880,11 @@ where
 
     let initial_tcc_probe = tokio::task::spawn_blocking({
         let controller = host_tcc.clone();
-        move || controller.verify_now()
+        move || {
+            #[cfg(test)]
+            let _adopted_test_lock = crate::test_env::adopt_lock_token(test_lock_token);
+            controller.verify_now()
+        }
     });
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -905,6 +928,8 @@ where
             host_status.clone(),
             supervisor_stop_rx,
             escalation_tx.clone(),
+            #[cfg(test)]
+            test_lock_token,
         )))
     } else {
         let backend_label = prepared.runtime_backend.backend.as_str();
@@ -977,6 +1002,9 @@ where
                             return Err("host shut down before takeover finalization".to_owned());
                         }
                         let join_res = tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            let _adopted_test_lock =
+                                crate::test_env::adopt_lock_token(test_lock_token);
                             crate::updater::finalize_bridge_owner_takeover(
                                 &takeover,
                                 &bridge_state_store,
@@ -1522,9 +1550,13 @@ where
         );
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let lock_token = crate::test_env::lock_token_if_owned();
     if let Err(error) = std::thread::Builder::new()
         .name("herdr-link-edge-probe".to_owned())
         .spawn(move || {
+            #[cfg(test)]
+            let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
             let _permit = permit;
             let _ = tx.send(probe_fn(&probe_cfg));
         })
@@ -1813,6 +1845,7 @@ async fn supervise_supervisor_task(
     host_status: Arc<RwLock<HostRuntimeStatus>>,
     stop_rx: watch::Receiver<bool>,
     escalation_tx: watch::Sender<Option<HostEscalation>>,
+    #[cfg(test)] test_lock_token: Option<crate::test_env::LockToken>,
 ) {
     let budget = RestartBudget::default_budget();
     let status_for_events = host_status.clone();
@@ -1879,6 +1912,8 @@ async fn supervise_supervisor_task(
                         });
                     });
                 let result = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    let _adopted_test_lock = crate::test_env::adopt_lock_token(test_lock_token);
                     herdr_supervisor::run_in_process_loop(
                         paths,
                         allow_spawn_herdr,
@@ -2194,9 +2229,15 @@ where
 {
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_for_thread = Arc::clone(&stop);
+    #[cfg(test)]
+    let lock_token = crate::test_env::lock_token_if_owned();
     let thread = std::thread::Builder::new()
         .name("herdr-mcp-watchdog".to_owned())
-        .spawn(move || run_mcp_watchdog_loop(config, stop_for_thread, on_trigger));
+        .spawn(move || {
+            #[cfg(test)]
+            let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
+            run_mcp_watchdog_loop(config, stop_for_thread, on_trigger);
+        });
     match thread {
         Ok(handle) => McpWatchdogHandle {
             stop,
@@ -3024,11 +3065,10 @@ pub(crate) mod tests {
         let (cfg_dir, _scoped_env) =
             setup_isolated_host_env(&root, "p12panic", device_id, runtime_token);
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder.worker_threads(2).enable_all();
+        crate::test_env::configure_runtime_lock_inheritance(&mut rt_builder);
+        let rt = rt_builder.build().unwrap();
 
         rt.block_on(async {
             let (bound_port_tx, bound_port_rx) = tokio::sync::oneshot::channel();
@@ -4063,11 +4103,10 @@ pub(crate) mod tests {
         let (cfg_dir, _scoped_env) =
             setup_isolated_host_env(&root, "p12loop", device_id, runtime_token);
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder.worker_threads(2).enable_all();
+        crate::test_env::configure_runtime_lock_inheritance(&mut rt_builder);
+        let rt = rt_builder.build().unwrap();
 
         rt.block_on(async {
             let (status_tx, status_rx) = tokio::sync::oneshot::channel();
@@ -4746,9 +4785,11 @@ pub(crate) mod tests {
         F: FnOnce() + Send + 'static,
     {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let lock_token = crate::test_env::lock_token_if_owned();
         let handle = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
+                let _adopted_test_lock = crate::test_env::adopt_lock_token(lock_token);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
                 let _ = done_tx.send(outcome);
             })
@@ -5139,5 +5180,137 @@ pub(crate) mod tests {
                 let _ = fs::remove_dir_all(&root);
             });
         });
+    }
+
+    #[test]
+    fn user_spawned_run_host_async_inner_panics_without_test_env_lock_and_preserves_owner_tcc() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc-guard-host-panic");
+        let (_cfg_dir, _scoped_env) = setup_isolated_host_env(
+            &root,
+            "tccpanic",
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "tcc-panic-token",
+        );
+
+        let _tcc_guard = InProcessTccGuard::activate();
+        let _ = tcc_broker::dispatch_in_process_readonly("exec", &json!({}), &json!({}));
+        assert_eq!(tcc_broker::in_process_tcc_stats(), (1, 1));
+
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let factory: LinkAttemptFactory = Box::new(|mut stop_rx, _status, _on_state| {
+                    Box::pin(async move {
+                        wait_until_stopped(&mut stop_rx).await;
+                        Ok(LinkExitKind::Stopped)
+                    })
+                });
+                let hooks = HostTestHooks {
+                    bound_port_tx: None,
+                    status_tx: None,
+                    link_budget: None,
+                    link_attempt_factory: Some(factory),
+                    handover_probe: None,
+                    #[cfg(target_os = "macos")]
+                    precommit_action: Some(
+                        crate::service_manager::HostStartRecoveryAction::HandedOffToService,
+                    ),
+                };
+                let join_res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::spawn(run_host_async_inner(
+                        0,
+                        crate::test_env::tui_backend_selection(),
+                        async {},
+                        Some(hooks),
+                    )),
+                )
+                .await
+                .expect("spawned run_host_async_inner must not hang");
+                let Err(join_err) = join_res else {
+                    panic!("expected spawned run_host_async_inner without test_env::lock to panic");
+                };
+                assert!(join_err.is_panic());
+                let payload = join_err.into_panic();
+                let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    String::new()
+                };
+                assert!(
+                    panic_msg.contains(
+                        "InProcessTccGuard::activate requires holding or adopting crate::test_env::lock()"
+                    ),
+                    "unexpected panic message: {panic_msg}"
+                );
+            });
+        })
+        .join()
+        .unwrap();
+
+        assert!(tcc_broker::in_process_readonly_enabled());
+        assert_eq!(tcc_broker::in_process_tcc_stats(), (1, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn user_spawned_run_host_async_inner_inherits_test_env_lock_on_plain_multi_thread_runtime() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("herdr-tcc-guard-host-inherit");
+        let (_cfg_dir, _scoped_env) = setup_isolated_host_env(
+            &root,
+            "tccinherit",
+            "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "tcc-inherit-token",
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let factory: LinkAttemptFactory = Box::new(|mut stop_rx, _status, _on_state| {
+                Box::pin(async move {
+                    wait_until_stopped(&mut stop_rx).await;
+                    Ok(LinkExitKind::Stopped)
+                })
+            });
+            let hooks = HostTestHooks {
+                bound_port_tx: None,
+                status_tx: None,
+                link_budget: None,
+                link_attempt_factory: Some(factory),
+                handover_probe: None,
+                #[cfg(target_os = "macos")]
+                precommit_action: Some(
+                    crate::service_manager::HostStartRecoveryAction::HandedOffToService,
+                ),
+            };
+            let res = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::spawn(run_host_async_inner(
+                    0,
+                    crate::test_env::tui_backend_selection(),
+                    async {},
+                    Some(hooks),
+                )),
+            )
+            .await
+            .expect("spawned run_host_async_inner must not hang");
+            let exit = res
+                .expect("spawned run_host_async_inner must not panic")
+                .expect("spawned run_host_async_inner must succeed");
+            assert_eq!(exit, ExitCode::SUCCESS);
+        });
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -630,11 +630,10 @@ fn run_candidate_entry(
         &RuntimePaths::discover()?.config_dir,
         &RuntimePaths::discover()?.effective_candidate_state_dir(),
     )?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.worker_threads(2).enable_all();
+    crate::test_env::configure_runtime_lock_inheritance(&mut rt_builder);
+    let rt = rt_builder.build().unwrap();
     rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let waiter = tokio::spawn(async move {
@@ -662,11 +661,10 @@ fn run_host_entry(
         &paths.config_dir,
         &paths.effective_candidate_state_dir(),
     )?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.worker_threads(2).enable_all();
+    crate::test_env::configure_runtime_lock_inheritance(&mut rt_builder);
+    let rt = rt_builder.build().unwrap();
     rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let waiter = tokio::spawn(async move {
@@ -1292,11 +1290,10 @@ fn legacy_owner_host_precheck_refuses_before_reaper_across_state_dir_and_precomm
     )
     .unwrap();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.worker_threads(2).enable_all();
+    crate::test_env::configure_runtime_lock_inheritance(&mut rt_builder);
+    let rt = rt_builder.build().unwrap();
     let action = crate::service_manager::HostStartRecoveryAction::PrecommitHealthOnly {
         transaction_id: tx_id.to_owned(),
         generation_id: gen_id.to_owned(),
