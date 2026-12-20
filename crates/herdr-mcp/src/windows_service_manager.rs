@@ -14,12 +14,12 @@ use crate::tcc_auth::unix_now_ms;
 pub(crate) use crate::windows_rollback::file_sha256;
 use crate::windows_rollback::{
     WINDOWS_ROLLBACK_META_SCHEMA, WINDOWS_ROLLBACK_SOURCE_KIND, WindowsRollbackMetadata,
-    WindowsRollbackOps, encode_windows_rollback_metadata, execute_rollback_transaction,
-    format_previous_generation_target, generation_rollback_available,
+    WindowsRollbackOps, clear_current_generation_files, encode_windows_rollback_metadata,
+    execute_rollback_transaction, format_previous_generation_target, generation_rollback_available,
     host_link_configured_for_config, is_activated_generation_record, new_windows_rollback_id,
-    plan_link_recovery, rollback_generation_after_install,
-    valid_windows_generation_id as valid_generation_id, verify_single_host_install_preflight,
-    verify_split_migration_preflight,
+    plan_link_recovery, rename_replaced_binary, retire_old_binaries,
+    rollback_generation_after_install, valid_windows_generation_id as valid_generation_id,
+    verify_single_host_install_preflight, verify_split_migration_preflight,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -241,6 +241,7 @@ trait WindowsLifecycleBoundary {
         generation_id: &str,
         expected_sha: &str,
     ) -> Result<(), String>;
+    fn clear_current_generation(&mut self, paths: &WindowsPaths) -> Result<(), String>;
     fn ensure_startup_shortcut(&mut self, paths: &WindowsPaths) -> Result<(), String>;
     fn read_run_value(&self, name: &str) -> Result<Option<String>, String>;
     fn delete_run_value(&mut self, name: &str) -> Result<(), String>;
@@ -312,6 +313,10 @@ impl WindowsLifecycleBoundary for RealWindowsBoundary {
         expected_sha: &str,
     ) -> Result<(), String> {
         activate_generation(paths, generation_binary, generation_id, expected_sha)
+    }
+
+    fn clear_current_generation(&mut self, paths: &WindowsPaths) -> Result<(), String> {
+        clear_current_generation_files(&paths.current_binary, &paths.current_generation)
     }
 
     fn ensure_startup_shortcut(&mut self, paths: &WindowsPaths) -> Result<(), String> {
@@ -2940,49 +2945,6 @@ fn activate_generation(
     write_generation_marker(&paths.current_generation, generation_id)
 }
 
-/// Move the currently installed `herdr-mcp.exe` aside so a new image can take
-/// its place, returning the parked path so a failed activation can restore it.
-fn rename_replaced_binary(current: &Path) -> Result<PathBuf, std::io::Error> {
-    let mut last = None;
-    for suffix in ["old".to_owned(), format!("old-{}", std::process::id())] {
-        let parked = sibling_with_suffix(current, &suffix);
-        // Best effort: a still-running previous image keeps its parked file.
-        let _ = fs::remove_file(&parked);
-        match fs::rename(current, &parked) {
-            Ok(()) => return Ok(parked),
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(last.expect("at least one parked name is attempted"))
-}
-
-fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(suffix);
-    path.with_file_name(name)
-}
-
-/// Best-effort removal of parked `.old` images left by earlier activations.
-fn retire_old_binaries(current: &Path) {
-    let Some(directory) = current.parent() else {
-        return;
-    };
-    let prefix = sibling_with_suffix(current, "old")
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == prefix || name.starts_with(&format!("{prefix}-")) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 fn restore_generation_with(
     paths: &WindowsPaths,
     generation: Option<&str>,
@@ -2990,9 +2952,7 @@ fn restore_generation_with(
     boundary: &mut dyn WindowsLifecycleBoundary,
 ) -> Result<(), String> {
     let Some(generation) = generation else {
-        let _ = fs::remove_file(&paths.current_binary);
-        let _ = fs::remove_file(&paths.current_generation);
-        return Ok(());
+        return boundary.clear_current_generation(paths);
     };
     if !valid_generation_id(generation) {
         return Err("cannot restore invalid Windows generation id".to_owned());
@@ -3366,6 +3326,8 @@ mod tests {
         stops: Vec<(PathBuf, String)>,
         fail_new_host_start: Option<String>,
         fail_activate_for_generation: Option<(String, String)>,
+        fail_clear_current_generation: Option<String>,
+        clear_current_generation_calls: usize,
         fail_legacy_candidate_start: Option<String>,
         fail_reconcile_link_after_control_write: Option<String>,
         fail_reconcile_link: Option<String>,
@@ -3394,6 +3356,8 @@ mod tests {
                 stops: Vec::new(),
                 fail_new_host_start: None,
                 fail_activate_for_generation: None,
+                fail_clear_current_generation: None,
+                clear_current_generation_calls: 0,
                 fail_legacy_candidate_start: None,
                 fail_reconcile_link_after_control_write: None,
                 fail_reconcile_link: None,
@@ -3610,6 +3574,14 @@ mod tests {
                 return Err(err.clone());
             }
             activate_generation(paths, generation_binary, generation_id, expected_sha)
+        }
+
+        fn clear_current_generation(&mut self, paths: &WindowsPaths) -> Result<(), String> {
+            self.clear_current_generation_calls += 1;
+            if let Some(err) = &self.fail_clear_current_generation {
+                return Err(err.clone());
+            }
+            clear_current_generation_files(&paths.current_binary, &paths.current_generation)
         }
 
         fn ensure_startup_shortcut(&mut self, paths: &WindowsPaths) -> Result<(), String> {
@@ -4811,5 +4783,112 @@ mod tests {
             .state,
             "rollback_failed"
         );
+    }
+
+    #[test]
+    fn windows_first_install_rollback_clears_generation_and_propagates_clear_failure() {
+        let fx = MigrationFixture::new("first-install-clear");
+        let _ = fs::remove_file(&fx.paths.current_binary);
+        let _ = fs::remove_file(&fx.paths.current_generation);
+
+        let mut boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        boundary.fail_new_host_start = Some("host failed".to_owned());
+        {
+            let lease = fx.mutation_lease();
+            let ctx = InstallContext {
+                paths: &fx.paths,
+                generation_binary: &fx.new_bin,
+                generation_id: &fx.new_gen,
+                sha: &fx.new_sha,
+                previous_generation: None,
+                adopt_previous: None,
+                previous_startup_shortcut: false,
+                previous_run_value: None,
+                previous_link_enabled: false,
+                lease: &lease,
+                migration: None,
+            };
+            let err = install_cutover_with(ctx, &mut boundary).unwrap_err();
+            assert!(
+                err.contains("previous active generation was restored"),
+                "got: {err}"
+            );
+            assert_eq!(boundary.clear_current_generation_calls, 1);
+            assert!(!fx.paths.current_binary.exists());
+            assert!(!fx.paths.current_generation.exists());
+        }
+
+        let mut fail_boundary =
+            FakeWindowsBoundary::new(&fx.legacy_gen, &fx.new_gen, &fx.legacy_bytes, &fx.new_bytes);
+        fail_boundary.fail_new_host_start = Some("host failed".to_owned());
+        fail_boundary.fail_clear_current_generation = Some("simulated os error 5".to_owned());
+        {
+            let lease = fx.mutation_lease();
+            let ctx = InstallContext {
+                paths: &fx.paths,
+                generation_binary: &fx.new_bin,
+                generation_id: &fx.new_gen,
+                sha: &fx.new_sha,
+                previous_generation: None,
+                adopt_previous: None,
+                previous_startup_shortcut: false,
+                previous_run_value: None,
+                previous_link_enabled: false,
+                lease: &lease,
+                migration: None,
+            };
+            let err = install_cutover_with(ctx, &mut fail_boundary).unwrap_err();
+            assert!(
+                err.contains("failed to restore previous active generation"),
+                "got: {err}"
+            );
+            assert!(err.contains("simulated os error 5"), "got: {err}");
+            assert_eq!(fail_boundary.clear_current_generation_calls, 1);
+            assert!(fx.paths.current_binary.exists());
+            assert!(fx.paths.current_generation.exists());
+        }
+    }
+
+    #[test]
+    fn windows_restore_generation_none_fails_closed_on_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let fx = MigrationFixture::new("restore-none-sharing");
+        fs::write(&fx.paths.current_binary, &fx.new_bytes).unwrap();
+        fs::write(&fx.paths.current_generation, format!("{}\n", fx.new_gen)).unwrap();
+
+        let locked_bin = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&fx.paths.current_binary)
+            .unwrap();
+        let err = restore_generation(&fx.paths, None).unwrap_err();
+        assert!(
+            err.contains("cannot clear Windows runtime/current binary"),
+            "got: {err}"
+        );
+        assert!(fx.paths.current_binary.exists());
+        assert!(fx.paths.current_generation.exists());
+        drop(locked_bin);
+
+        let locked_marker = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&fx.paths.current_generation)
+            .unwrap();
+        let err = restore_generation(&fx.paths, None).unwrap_err();
+        assert!(
+            err.contains("cannot remove Windows runtime/current generation marker"),
+            "got: {err}"
+        );
+        assert_eq!(fs::read(&fx.paths.current_binary).unwrap(), fx.new_bytes);
+        assert!(fx.paths.current_generation.exists());
+        assert!(!fx.paths.current_dir.join("herdr-mcp.exe.old").exists());
+        drop(locked_marker);
+
+        restore_generation(&fx.paths, None).unwrap();
+        assert!(!fx.paths.current_binary.exists());
+        assert!(!fx.paths.current_generation.exists());
     }
 }
