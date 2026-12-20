@@ -1202,3 +1202,90 @@ Deno.test("pairing consume enforces per-IP, per-upstream, and global concurrency
   assertEquals((await p2).status, 200);
   assertEquals(upstreamCalls, 5);
 });
+
+Deno.test("auth challenge route forwards allowlisted requests, enforces strict Origin/schema, and supports Ed25519 WS passthrough", async () => {
+  const challengeId = "chl_0123456789abcdef0123456789abcdef";
+  const sigB64u = "A".repeat(86);
+  let capturedUrl = "";
+  let capturedHeaders = new Headers();
+
+  const res = await handleRequest(
+    new Request(
+      "https://relay.herdr-mcp.deno.net/v1/auth/allowed-edge.example/challenge",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer strip-me",
+          "x-herdr-workstation": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "x-herdr-auth-scheme": "ed25519-v1",
+          "x-herdr-auth-challenge": challengeId,
+          "x-herdr-auth-signature": sigB64u,
+        },
+        body: JSON.stringify({
+          workstation_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          purpose: "authenticate",
+          ttl_seconds: 60,
+        }),
+      },
+    ),
+    {
+      pairingAllowedHosts: ["allowed-edge.example"],
+      pairingRateLimiter: createPairingRateLimiter(),
+      pairingFetch: (input, init) => {
+        capturedUrl = String(input);
+        capturedHeaders = new Headers(init?.headers);
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, challenge_id: challengeId }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      },
+    },
+  );
+  assertEquals(res.status, 200);
+  assertEquals(capturedUrl, "https://allowed-edge.example/auth/challenge");
+  assertEquals(capturedHeaders.get("authorization"), null);
+  assertEquals(capturedHeaders.get("x-herdr-auth-scheme"), "ed25519-v1");
+  assertEquals(res.headers.get("x-herdr-relay-path"), "auth-challenge.v1");
+
+  const badOrigin = await handleRequest(
+    new Request(
+      "https://relay.herdr-mcp.deno.net/v1/auth/allowed-edge.example/challenge",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://allowed-edge.example",
+        },
+        body: JSON.stringify({ workstation_id: "ws1" }),
+      },
+    ),
+    {
+      pairingAllowedHosts: ["allowed-edge.example"],
+      pairingRateLimiter: createPairingRateLimiter(),
+    },
+  );
+  assertEquals(badOrigin.status, 403);
+
+  const wsModeC = validateRelayRequest(
+    new URL(
+      "https://relay.herdr-mcp.deno.net/v1/my-team.workers.dev/ws/dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    ),
+    new Headers({
+      "sec-websocket-protocol": "herdr-link.v1",
+      "x-herdr-workstation": "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "x-herdr-auth-scheme": "ed25519-v1",
+      "x-herdr-auth-challenge": challengeId,
+      "x-herdr-auth-signature": sigB64u,
+    }),
+  );
+  assertEquals(wsModeC.ok, true);
+  if (wsModeC.ok) {
+    assertEquals(wsModeC.protocols, [
+      "herdr-link.v1",
+      `herdr-sig.v1.${challengeId}.${sigB64u}`,
+    ]);
+  }
+});

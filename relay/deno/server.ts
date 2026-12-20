@@ -19,6 +19,8 @@ export const RELAY_SERVICE_NAME = "herdr-relay-deno";
 export const RELAY_SERVICE_VERSION = "0.4.5";
 export const LINK_SUBPROTOCOL = "herdr-link.v1";
 export const AUTH_SUBPROTOCOL_PREFIX = "herdr-auth.";
+export const SIG_SUBPROTOCOL_PREFIX = "herdr-sig.v1.";
+export const ED25519_AUTH_SCHEME = "ed25519-v1";
 export const WORKERS_DEV_SUFFIX = ".workers.dev";
 export const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_AUTH_HEX_LEN = 1024; // 512 bytes * 2 hex chars
@@ -26,10 +28,13 @@ export const HEALTH_PROBE_TIMEOUT_MS = 3_000;
 export const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024;
 export const PAIRING_RELAY_PATH_HEADER = "x-herdr-relay-path";
 export const PAIRING_RELAY_PATH_VALUE = "pairing.v1";
+export const AUTH_CHALLENGE_RELAY_PATH_VALUE = "auth-challenge.v1";
 export const MAX_PAIRING_BODY_BYTES = 8 * 1024; // 8 KiB
+export const MAX_AUTH_CHALLENGE_BODY_BYTES = 4 * 1024; // 4 KiB
 export const MAX_PAIRING_RESPONSE_BYTES = 64 * 1024; // 64 KiB
 export const PAIRING_UPSTREAM_TIMEOUT_MS = 15_000;
 export const PAIRING_ALLOWED_HOSTS_ENV = "HERDR_RELAY_PAIRING_ALLOWED_HOSTS";
+export const AUTH_ALLOWED_HOSTS_ENV = "HERDR_RELAY_AUTH_ALLOWED_HOSTS";
 /**
  * Deployer-owned static allowlist of production Edge hosts served by the
  * embedded relay pool (`default_embedded_relays` consumers). Override or clear
@@ -94,6 +99,16 @@ const AUTH_HEX_REGEX = /^[0-9a-fA-F]+$/;
 const BARE_HOSTNAME_REGEX =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const PAIRING_ALLOWED_BODY_KEYS = new Set(["pairing_id", "code", "name"]);
+const AUTH_CHALLENGE_ALLOWED_BODY_KEYS = new Set([
+  "workstation_id",
+  "purpose",
+  "ttl_seconds",
+]);
+const EDGE_WORKSTATION_ID_REGEX = /^[A-Za-z0-9_.-]{1,64}$/;
+const SIG_SUBPROTOCOL_REGEX =
+  /^herdr-sig\.v1\.(chl_[0-9a-f]{32})\.([A-Za-z0-9_-]{86})$/;
+const CHALLENGE_ID_REGEX = /^chl_[0-9a-f]{32}$/;
+const ED25519_SIG_B64U_REGEX = /^[A-Za-z0-9_-]{86}$/;
 
 export interface PairingRateLimitConfig {
   windowMs?: number;
@@ -224,6 +239,7 @@ export function createPairingRateLimiter(
 }
 
 const defaultPairingRateLimiter = createPairingRateLimiter();
+const defaultAuthChallengeRateLimiter = createPairingRateLimiter();
 
 export function normalizeBareHostname(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase();
@@ -301,6 +317,167 @@ function pairingJsonResponse(
 
 function isPairingPath(pathname: string): boolean {
   return pathname === "/v1/pairing" || pathname.startsWith("/v1/pairing/");
+}
+
+function isAuthChallengePath(pathname: string): boolean {
+  return pathname === "/v1/auth" || pathname.startsWith("/v1/auth/");
+}
+
+export function resolveAuthChallengeAllowedHosts(
+  overrideHosts?: readonly string[],
+  pairingFallbackHosts?: readonly string[],
+): Set<string> {
+  if (overrideHosts !== undefined) {
+    return resolvePairingAllowedHosts(overrideHosts);
+  }
+  if (pairingFallbackHosts !== undefined) {
+    return resolvePairingAllowedHosts(pairingFallbackHosts);
+  }
+  const envVal = readEnvSafe(AUTH_ALLOWED_HOSTS_ENV);
+  if (envVal !== undefined) {
+    return resolvePairingAllowedHosts(envVal.split(","));
+  }
+  return resolvePairingAllowedHosts(undefined);
+}
+
+function authChallengeJsonResponse(
+  body: Record<string, unknown>,
+  status: number,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const headers = new Headers({
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    "pragma": "no-cache",
+    [PAIRING_RELAY_PATH_HEADER]: AUTH_CHALLENGE_RELAY_PATH_VALUE,
+  });
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      headers.set(key, value);
+    }
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function isAllowedRelayOrigin(
+  originHeader: string | null,
+  requestUrl: URL,
+  upstreamHost: string,
+  allowLoopbackForTest = false,
+): boolean {
+  if (originHeader === null) return true;
+  const trimmed = originHeader.trim();
+  if (!trimmed || trimmed.toLowerCase() === "null") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.origin !== trimmed ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return false;
+  }
+  if (requestUrl.protocol === "https:") {
+    if (parsed.protocol !== "https:") return false;
+  } else if (requestUrl.protocol === "http:") {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.protocol === "http:" && !allowLoopbackForTest) return false;
+  } else {
+    return false;
+  }
+  const originHost = parsed.hostname.toLowerCase();
+  return originHost === requestUrl.hostname.toLowerCase() ||
+    originHost === upstreamHost;
+}
+
+function validateAuthChallengePayload(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return false;
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (
+    parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
+  ) {
+    return false;
+  }
+  const record = parsed as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!AUTH_CHALLENGE_ALLOWED_BODY_KEYS.has(key)) {
+      return false;
+    }
+  }
+  if (
+    typeof record.workstation_id !== "string" ||
+    !EDGE_WORKSTATION_ID_REGEX.test(record.workstation_id)
+  ) {
+    return false;
+  }
+  if (
+    record.purpose !== undefined &&
+    record.purpose !== "authenticate" &&
+    record.purpose !== "ws_link" &&
+    record.purpose !== "self_claim"
+  ) {
+    return false;
+  }
+  if (record.ttl_seconds !== undefined) {
+    if (
+      typeof record.ttl_seconds !== "number" ||
+      !Number.isSafeInteger(record.ttl_seconds) ||
+      record.ttl_seconds < 15 ||
+      record.ttl_seconds > 120
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractOptionalEd25519ForwardHeaders(
+  headers: Headers,
+): { ok: true; forward: Record<string, string> } | { ok: false } {
+  const forward: Record<string, string> = {};
+  const ws = headers.get("x-herdr-workstation");
+  if (ws !== null) {
+    const trimmedWs = ws.trim();
+    if (!EDGE_WORKSTATION_ID_REGEX.test(trimmedWs)) return { ok: false };
+    forward["x-herdr-workstation"] = trimmedWs;
+  }
+  const scheme = headers.get("x-herdr-auth-scheme");
+  const challenge = headers.get("x-herdr-auth-challenge");
+  const signature = headers.get("x-herdr-auth-signature");
+  if (scheme !== null || challenge !== null || signature !== null) {
+    const s = scheme?.trim() ?? "";
+    const c = challenge?.trim() ?? "";
+    const g = signature?.trim() ?? "";
+    if (
+      s !== ED25519_AUTH_SCHEME ||
+      !CHALLENGE_ID_REGEX.test(c) ||
+      !ED25519_SIG_B64U_REGEX.test(g)
+    ) {
+      return { ok: false };
+    }
+    forward["x-herdr-auth-scheme"] = s;
+    forward["x-herdr-auth-challenge"] = c;
+    forward["x-herdr-auth-signature"] = g;
+  }
+  return { ok: true, forward };
 }
 
 function hasValidJsonContentType(headerValue: string | null): boolean {
@@ -566,6 +743,7 @@ export interface ValidationSuccess {
   upstreamHost: string;
   upstreamWsUrl: string;
   authProtocol: string;
+  authMode: "bearer" | "ed25519";
   protocols: [string, string];
 }
 
@@ -658,7 +836,8 @@ export function validateRelayRequest(
     Boolean,
   );
   let hasLinkProtocol = false;
-  let authProtocol: string | null = null;
+  let bearerProtocol: string | null = null;
+  let sigProtocol: string | null = null;
   let extraProtocols = false;
 
   for (const proto of rawProtocols) {
@@ -668,7 +847,7 @@ export function validateRelayRequest(
       }
       hasLinkProtocol = true;
     } else if (proto.startsWith(AUTH_SUBPROTOCOL_PREFIX)) {
-      if (authProtocol !== null) {
+      if (bearerProtocol !== null) {
         extraProtocols = true; // Duplicate auth protocol
       }
       const hex = proto.slice(AUTH_SUBPROTOCOL_PREFIX.length);
@@ -686,24 +865,89 @@ export function validateRelayRequest(
           message: "Auth protocol format is invalid",
         };
       }
-      authProtocol = proto;
+      bearerProtocol = proto;
+    } else if (proto.startsWith(SIG_SUBPROTOCOL_PREFIX)) {
+      if (sigProtocol !== null) {
+        extraProtocols = true;
+      }
+      if (!SIG_SUBPROTOCOL_REGEX.test(proto)) {
+        return {
+          ok: false,
+          status: 400,
+          code: "invalid_auth_protocol_format",
+          message: "Ed25519 signature protocol format is invalid",
+        };
+      }
+      sigProtocol = proto;
     } else {
       extraProtocols = true;
     }
   }
 
+  // Check optional Mode C HTTP headers (`x-herdr-auth-*`) and `x-herdr-workstation`.
+  const headerWs = headers.get("x-herdr-workstation");
+  if (headerWs !== null && headerWs.trim() !== deviceId) {
+    return {
+      ok: false,
+      status: 400,
+      code: "workstation_id_mismatch",
+      message: "x-herdr-workstation header must match path workstation id",
+    };
+  }
+  const hScheme = headers.get("x-herdr-auth-scheme");
+  const hChallenge = headers.get("x-herdr-auth-challenge");
+  const hSignature = headers.get("x-herdr-auth-signature");
+  const hasAnyEdHeader = hScheme !== null || hChallenge !== null ||
+    hSignature !== null;
+  let headerSigProtocol: string | null = null;
+  if (hasAnyEdHeader) {
+    const scheme = hScheme?.trim() ?? "";
+    const challenge = hChallenge?.trim() ?? "";
+    const signature = hSignature?.trim() ?? "";
+    if (
+      scheme !== ED25519_AUTH_SCHEME ||
+      !CHALLENGE_ID_REGEX.test(challenge) ||
+      !ED25519_SIG_B64U_REGEX.test(signature)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_auth_protocol_format",
+        message: "Invalid or incomplete Ed25519 auth headers",
+      };
+    }
+    headerSigProtocol = `${SIG_SUBPROTOCOL_PREFIX}${challenge}.${signature}`;
+  }
+
   if (
-    !hasLinkProtocol || !authProtocol || extraProtocols ||
-    rawProtocols.length !== 2
+    !hasLinkProtocol ||
+    extraProtocols ||
+    (bearerProtocol !== null && (sigProtocol !== null || hasAnyEdHeader)) ||
+    (sigProtocol !== null && hasAnyEdHeader)
   ) {
     return {
       ok: false,
       status: 400,
       code: "invalid_subprotocols",
       message:
-        `Subprotocols must contain exactly '${LINK_SUBPROTOCOL}' and a valid '${AUTH_SUBPROTOCOL_PREFIX}<hex>'`,
+        `Subprotocols must contain '${LINK_SUBPROTOCOL}' and exactly one valid auth credential`,
     };
   }
+
+  const resolvedAuthProtocol = bearerProtocol ?? sigProtocol ??
+    headerSigProtocol;
+  if (!resolvedAuthProtocol) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_subprotocols",
+      message:
+        `Subprotocols must contain '${LINK_SUBPROTOCOL}' and a valid auth credential`,
+    };
+  }
+  const authMode: "bearer" | "ed25519" = bearerProtocol !== null
+    ? "bearer"
+    : "ed25519";
 
   const upstreamScheme = isLoopbackTest ? "ws" : "wss";
   const upstreamPortSuffix = isLoopbackTest && options?.mockUpstreamPort
@@ -719,8 +963,9 @@ export function validateRelayRequest(
     deviceId,
     upstreamHost: rawHost,
     upstreamWsUrl,
-    authProtocol,
-    protocols: [LINK_SUBPROTOCOL, authProtocol],
+    authProtocol: resolvedAuthProtocol,
+    authMode,
+    protocols: [LINK_SUBPROTOCOL, resolvedAuthProtocol],
   };
 }
 
@@ -1082,6 +1327,9 @@ export interface HandleRequestOptions {
   pairingHttpClient?: unknown;
   pairingUpstreamTimeoutMs?: number;
   pairingRateLimiter?: PairingRateLimiter;
+  authAllowedHosts?: readonly string[];
+  authUpstreamOriginOverrides?: Readonly<Record<string, string>>;
+  authChallengeRateLimiter?: PairingRateLimiter;
 }
 
 async function handlePairingConsumeRequest(
@@ -1268,6 +1516,7 @@ async function handlePairingConsumeRequest(
       "content-type": "application/json",
       "accept": "application/json",
       "user-agent": `${RELAY_SERVICE_NAME}/${RELAY_SERVICE_VERSION}`,
+      [PAIRING_RELAY_PATH_HEADER]: PAIRING_RELAY_PATH_VALUE,
     });
 
     const fetchFn = options?.pairingFetch ?? fetch;
@@ -1397,6 +1646,301 @@ async function handlePairingConsumeRequest(
   }
 }
 
+function resolveAuthChallengeUpstreamUrl(
+  upstreamHost: string,
+  overrides?: Readonly<Record<string, string>>,
+): string | null {
+  const override = overrides?.[upstreamHost];
+  if (override !== undefined) {
+    let parsed: URL;
+    try {
+      parsed = new URL(override);
+    } catch {
+      return null;
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      (parsed.pathname !== "/" && parsed.pathname !== "") ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    return `${parsed.origin}/auth/challenge`;
+  }
+  return `https://${upstreamHost}/auth/challenge`;
+}
+
+async function handleAuthChallengeRequest(
+  req: Request,
+  url: URL,
+  options?: HandleRequestOptions,
+): Promise<Response> {
+  if (req.method !== "POST") {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "method_not_allowed" },
+      405,
+      { allow: "POST" },
+    );
+  }
+
+  if (url.search !== "" || req.url.split("#")[0].includes("?")) {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "query_not_allowed" },
+      400,
+    );
+  }
+
+  // Exact path shape: /v1/auth/<edge-host>/challenge
+  const parts = url.pathname.split("/");
+  if (
+    parts.length !== 5 ||
+    parts[0] !== "" ||
+    parts[1] !== "v1" ||
+    parts[2] !== "auth" ||
+    parts[3].length === 0 ||
+    parts[4] !== "challenge"
+  ) {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "invalid_auth_challenge_path" },
+      400,
+    );
+  }
+
+  const upstreamHost = normalizeBareHostname(parts[3]);
+  const allowedHosts = resolveAuthChallengeAllowedHosts(
+    options?.authAllowedHosts,
+    options?.pairingAllowedHosts,
+  );
+  if (upstreamHost === null || !allowedHosts.has(upstreamHost)) {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "auth_upstream_not_allowed" },
+      403,
+    );
+  }
+
+  if (
+    !isAllowedRelayOrigin(
+      req.headers.get("origin"),
+      url,
+      upstreamHost,
+      options?.allowLoopbackForTest === true,
+    )
+  ) {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "origin_not_allowed" },
+      403,
+    );
+  }
+
+  const forwardHeaders = extractOptionalEd25519ForwardHeaders(req.headers);
+  if (!forwardHeaders.ok) {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "invalid_ed25519_auth_headers" },
+      400,
+    );
+  }
+
+  if (!hasValidJsonContentType(req.headers.get("content-type"))) {
+    await req.body?.cancel().catch(() => {});
+    return authChallengeJsonResponse(
+      { ok: false, code: "unsupported_media_type" },
+      415,
+    );
+  }
+
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const trimmedLength = contentLengthHeader.trim();
+    if (!/^\d+$/.test(trimmedLength)) {
+      await req.body?.cancel().catch(() => {});
+      return authChallengeJsonResponse(
+        { ok: false, code: "bad_request" },
+        400,
+      );
+    }
+    if (Number(trimmedLength) > MAX_AUTH_CHALLENGE_BODY_BYTES) {
+      await req.body?.cancel().catch(() => {});
+      return authChallengeJsonResponse(
+        { ok: false, code: "payload_too_large" },
+        413,
+      );
+    }
+  }
+
+  const bodyRead = await readStreamBounded(
+    req.body,
+    MAX_AUTH_CHALLENGE_BODY_BYTES,
+  );
+  if (!bodyRead.ok) {
+    if (bodyRead.reason === "too_large") {
+      return authChallengeJsonResponse(
+        { ok: false, code: "payload_too_large" },
+        413,
+      );
+    }
+    return authChallengeJsonResponse(
+      { ok: false, code: "bad_request" },
+      400,
+    );
+  }
+
+  if (!validateAuthChallengePayload(bodyRead.bytes)) {
+    return authChallengeJsonResponse(
+      { ok: false, code: "bad_request" },
+      400,
+    );
+  }
+
+  const upstreamUrl = resolveAuthChallengeUpstreamUrl(
+    upstreamHost,
+    options?.authUpstreamOriginOverrides ??
+      options?.pairingUpstreamOriginOverrides,
+  );
+  if (upstreamUrl === null) {
+    return authChallengeJsonResponse(
+      { ok: false, code: "auth_upstream_not_allowed" },
+      403,
+    );
+  }
+
+  const limiter = options?.authChallengeRateLimiter ??
+    options?.pairingRateLimiter ??
+    defaultAuthChallengeRateLimiter;
+  const clientIp = resolvePairingClientIp(options);
+  const lease = limiter.acquire(clientIp, upstreamHost);
+  if (!lease.ok) {
+    return authChallengeJsonResponse(
+      { ok: false, code: "auth_rate_limited" },
+      429,
+      { "retry-after": String(lease.retryAfterSeconds) },
+    );
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = options?.pairingUpstreamTimeoutMs ??
+    PAIRING_UPSTREAM_TIMEOUT_MS;
+  const timeoutId = setTimeout(
+    () =>
+      controller.abort(new DOMException("upstream timeout", "TimeoutError")),
+    timeoutMs,
+  );
+
+  try {
+    const outboundHeaders = new Headers({
+      "content-type": "application/json",
+      "accept": "application/json",
+      "user-agent": `${RELAY_SERVICE_NAME}/${RELAY_SERVICE_VERSION}`,
+      [PAIRING_RELAY_PATH_HEADER]: AUTH_CHALLENGE_RELAY_PATH_VALUE,
+    });
+    for (const [k, v] of Object.entries(forwardHeaders.forward)) {
+      outboundHeaders.set(k, v);
+    }
+
+    const fetchFn = options?.pairingFetch ?? fetch;
+    const oneShotBody = createOneShotPairingBody(bodyRead.bytes);
+    const fetchInit: RequestInit & { client?: unknown } = {
+      method: "POST",
+      headers: outboundHeaders,
+      body: oneShotBody.stream,
+      redirect: "manual",
+      signal: controller.signal,
+    };
+    if (options?.pairingHttpClient !== undefined) {
+      fetchInit.client = options.pairingHttpClient;
+    }
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetchFn(upstreamUrl, fetchInit);
+    } catch (err) {
+      const kind = classifyPairingUpstreamError(err);
+      if (kind === "connect_before_send") {
+        return authChallengeJsonResponse(
+          { ok: false, code: "relay_upstream_unreachable" },
+          502,
+        );
+      }
+      return authChallengeJsonResponse(
+        { ok: false, code: "relay_upstream_unknown" },
+        504,
+      );
+    }
+
+    if (oneShotBody.pullCount() > 1) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return authChallengeJsonResponse(
+        { ok: false, code: "relay_upstream_unknown" },
+        504,
+      );
+    }
+
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return authChallengeJsonResponse(
+        { ok: false, code: "relay_upstream_redirect_not_allowed" },
+        504,
+      );
+    }
+
+    const upstreamContentLength = upstreamRes.headers.get("content-length");
+    if (
+      upstreamContentLength !== null &&
+      Number.isFinite(Number(upstreamContentLength)) &&
+      Number(upstreamContentLength) > MAX_PAIRING_RESPONSE_BYTES
+    ) {
+      await upstreamRes.body?.cancel().catch(() => {});
+      return authChallengeJsonResponse(
+        { ok: false, code: "relay_upstream_response_too_large" },
+        504,
+      );
+    }
+
+    const responseRead = await readStreamBounded(
+      upstreamRes.body,
+      MAX_PAIRING_RESPONSE_BYTES,
+    );
+    if (!responseRead.ok) {
+      if (responseRead.reason === "too_large") {
+        return authChallengeJsonResponse(
+          { ok: false, code: "relay_upstream_response_too_large" },
+          504,
+        );
+      }
+      return authChallengeJsonResponse(
+        { ok: false, code: "relay_upstream_unknown" },
+        504,
+      );
+    }
+
+    const responseHeaders = new Headers({
+      "cache-control": "no-store",
+      "pragma": "no-cache",
+      [PAIRING_RELAY_PATH_HEADER]: AUTH_CHALLENGE_RELAY_PATH_VALUE,
+    });
+    const upstreamContentType = upstreamRes.headers.get("content-type");
+    if (upstreamContentType) {
+      responseHeaders.set("content-type", upstreamContentType);
+    }
+
+    return new Response(responseRead.bytes, {
+      status: upstreamRes.status,
+      headers: responseHeaders,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+    lease.release();
+  }
+}
+
 /**
  * Handle incoming HTTP & WebSocket requests in Deno.
  */
@@ -1439,6 +1983,11 @@ export async function handleRequest(
   // Narrow first-time pairing consume route: POST /v1/pairing/<edge-host>/consume
   if (isPairingPath(url.pathname)) {
     return await handlePairingConsumeRequest(req, url, options);
+  }
+
+  // Narrow Ed25519 challenge route: POST /v1/auth/<edge-host>/challenge
+  if (isAuthChallengePath(url.pathname)) {
+    return await handleAuthChallengeRequest(req, url, options);
   }
 
   // Reject non-GET

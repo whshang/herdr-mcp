@@ -1,12 +1,18 @@
+import { isValidEd25519PublicKeyB64uStrict } from "./device-ed25519.js";
+
 export const DEVICE_ID_PREFIX = "dev_" as const;
 
 const DEVICE_ULID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
 const WORKSTATION_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const FINGERPRINT_SHA256_RE = /^[0-9a-f]{64}$/;
 const CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const MAX_ULID_TIME_MS = 0xffffffffffff;
 
 export type DeviceAuthorization = "active" | "suspended" | "revoked";
 export type DeviceScheduling = "enabled" | "draining" | "paused";
+export type DevicePublicKeyAlgorithm = "ed25519";
+export type DeviceAuthMethod = "bearer" | "ed25519";
+export type DeviceAuthBindingKind = "pubkey_bound" | "bearer_only" | "legacy_uncredentialed";
 
 /** Durable identity/desired-state record. Realtime connection state belongs to WorkstationDO. */
 export interface DeviceRecord {
@@ -21,6 +27,25 @@ export interface DeviceRecord {
   enrolled_at_ms: number;
   updated_at_ms: number;
   revoked_at_ms: number | null;
+  /** Incremental Pair-Ed25519 fields (optional for 1.6.0 / r5c 1.5.4 compatibility). */
+  public_key_b64u?: string;
+  public_key_alg?: DevicePublicKeyAlgorithm;
+  public_key_fingerprint?: string;
+  public_key_bound_at_ms?: number;
+  last_auth_method?: DeviceAuthMethod;
+  last_auth_at_ms?: number;
+}
+
+export function classifyDeviceAuthBinding(
+  record: Pick<DeviceRecord, "public_key_b64u" | "credential_id">,
+): DeviceAuthBindingKind {
+  if (typeof record.public_key_b64u === "string" && record.public_key_b64u.length > 0) {
+    return "pubkey_bound";
+  }
+  if (typeof record.credential_id === "string" && record.credential_id.length > 0) {
+    return "bearer_only";
+  }
+  return "legacy_uncredentialed";
 }
 
 /**
@@ -135,5 +160,38 @@ export function validateDeviceRecord(record: DeviceRecord): string | null {
   }
   if (record.authorization === "revoked" && record.revoked_at_ms === null) return "missing_revoked_at";
   if (record.authorization !== "revoked" && record.revoked_at_ms !== null) return "unexpected_revoked_at";
+  if (record.public_key_b64u !== undefined) {
+    if (!isValidEd25519PublicKeyB64uStrict(record.public_key_b64u)) return "invalid_public_key";
+    if (record.public_key_alg !== undefined && record.public_key_alg !== "ed25519") {
+      return "invalid_public_key_alg";
+    }
+    if (
+      record.public_key_fingerprint !== undefined &&
+      (typeof record.public_key_fingerprint !== "string" || !FINGERPRINT_SHA256_RE.test(record.public_key_fingerprint))
+    ) {
+      return "invalid_public_key_fingerprint";
+    }
+    if (
+      record.public_key_bound_at_ms !== undefined &&
+      (!Number.isSafeInteger(record.public_key_bound_at_ms) || record.public_key_bound_at_ms < 0)
+    ) {
+      return "invalid_public_key_bound_at";
+    }
+  } else if (
+    record.public_key_alg !== undefined ||
+    record.public_key_fingerprint !== undefined ||
+    record.public_key_bound_at_ms !== undefined
+  ) {
+    return "unexpected_public_key_metadata";
+  }
+  if (record.last_auth_method !== undefined && record.last_auth_method !== "bearer" && record.last_auth_method !== "ed25519") {
+    return "invalid_last_auth_method";
+  }
+  if (
+    record.last_auth_at_ms !== undefined &&
+    (!Number.isSafeInteger(record.last_auth_at_ms) || record.last_auth_at_ms < 0)
+  ) {
+    return "invalid_last_auth_at";
+  }
   return null;
 }

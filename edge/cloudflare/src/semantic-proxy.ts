@@ -9,8 +9,7 @@
  * dispatches these paths here.
  */
 
-import { extractLinkCredential } from "./auth.js";
-import { authenticateDeviceCredential } from "./device-directory.js";
+import { authenticateModeAwareDevice } from "./device-directory.js";
 import type { Env } from "./env.js";
 import { byteLengthOf, readBodyBounded } from "./payload.js";
 
@@ -518,14 +517,13 @@ export async function handleSemanticProxy(
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(workstationId)) {
     return noStoreJsonResponse({ ok: false, code: "bad_request" }, 400);
   }
-  const extracted = extractLinkCredential(request);
-  if (!extracted.ok) {
-    return noStoreJsonResponse({ ok: false, code: "link_auth_failed" }, 401);
-  }
-  const registry = env.DEVICE_REGISTRY_DO.get(env.DEVICE_REGISTRY_DO.idFromName("devices-v1"));
-  const authenticated = await authenticateDeviceCredential(registry, workstationId, extracted.credential);
+  const authenticated = await authenticateModeAwareDevice(request, env, { workstationId });
   if (!authenticated.ok) {
-    return noStoreJsonResponse({ ok: false, code: authenticated.code }, 401);
+    // 5A status contract: semantic proxy keeps public 401 on device auth failure.
+    const status = authenticated.status === 503 || authenticated.status === 413 || authenticated.status === 400
+      ? authenticated.status
+      : 401;
+    return noStoreJsonResponse({ ok: false, code: authenticated.code }, status);
   }
 
   const configured = semanticRoutes(env);
