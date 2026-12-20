@@ -20,7 +20,7 @@ ad-hoc browser automation are separate stacks and carry none of those guarantees
 | Inspect, click, fill, verify, or author a project-local Browser Adapter for a user-approved page | `references/browser-control.md` |
 | Create/continue/resume/hand off/observe a ChatGPT or WebChat conversation | `references/webchat-control.md` |
 | Install or inspect the extension bridge, or check the WebChat CLI surface | `references/webchat.md` |
-| Detect the hosting Herdr runtime, locate your own pane/terminal, or read neighboring work | `references/herdr-runtime.md` |
+| Detect the hosting Herdr runtime, locate your own pane/terminal, or use `hm` / neighboring panes | `references/herdr-runtime.md` |
 | Coordinate agents, own and clean up Herdr resources | `references/resources.md` |
 
 If no row matches, this Skill does not apply. Do not search history merely
@@ -31,7 +31,10 @@ one is installed.
 
 ```bash
 herdr-mcp status            # runtime, Edge/Link, extension bridge, Skill state
+hm status                   # active terminal backend, session/Link health
+hm ls                       # list terminals (metadata only; no screen body)
 herdr-mcp --help            # authoritative command surface for this build
+hm --help                   # daily terminal CLI surface (26 commands)
 herdr-mcp agent-skill status
 ```
 
@@ -67,13 +70,15 @@ herdr-mcp webchat inspect REF
 ## Herdr runtime
 
 `HC_TERMINAL_ID` (Herdr app / `herdr-core`) and `HERDR_ENV=1` (legacy Herdr TUI)
-identify which native Herdr runtime hosts this session. Explicit-target
+identify which native Herdr runtime hosts this session. For everyday terminal
+operations (`hm run`, `hm ls`, `hm read`, `hm send`, `hm keys`, `hm attach`,
+`hm wait`, `hm doctor`), prefer `hm` alongside `herdr-mcp`. Explicit-target
 cross-runtime calls are allowed while both runtimes coexist; guessing bare IDs
 across runtimes, or silently falling back after a failure, is not. Details,
-native CLI discovery, yolo-mode launch flags, workspace trust prompt handling,
-CLI send hygiene, loopback `/mcp`, `device list`, `agent dispatch`, and the
-explicit `herdr_mcp.core.*` / `herdr_mcp.terminal.*` methods are in
-`references/herdr-runtime.md`, which is installed with this Skill.
+native CLI discovery, `hm` command summary, yolo-mode launch flags, workspace
+trust prompt handling, CLI send hygiene, loopback `/mcp`, `device list`,
+`agent dispatch`, and the explicit `herdr_mcp.core.*` / `herdr_mcp.terminal.*`
+methods are in `references/herdr-runtime.md`, which is installed with this Skill.
 
 Never create, edit, or delete another agent's Skill directory.
 

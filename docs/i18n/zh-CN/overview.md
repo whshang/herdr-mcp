@@ -2,7 +2,7 @@
 
 herdr-mcp 是一套**独立运行的通用本地开发服务**：它把 **Web AI 的推理与规划能力**接到你自己的开发机，无需绑定任何特定终端即可读写项目文件、操作 Git、运行本地命令，并按需兼容多个现代终端渠道。
 
-> **版本说明：** 当前 Cargo 包版本为 `1.4.1`，`1.5` 是 `main` 分支上即将发布的版本。
+> **版本说明：** 当前 Cargo 包版本为 `1.6.0`。
 
 ## 它是什么：独立核心 + 可插拔终端渠道
 
@@ -17,14 +17,14 @@ Cloudflare Edge
       ▼
 herdr-mcp（独立本地服务）
       ├─ workspace_roots：文件 / Git / 命令执行（零终端依赖）
-      ├─ herdr_mcp.terminal.*：内置 pty（macOS/Linux）+ 可选 herdr-core (hc) / TUI / Rex / tmux
+      ├─ herdr_mcp.terminal.*：内置 pty（macOS/Linux/Windows）+ 可选 herdr-core (hc) / TUI / Rex / tmux
       └─ 可选浏览器扩展：Control Center / Continuity / WebChat 编排
 ```
 
 与早期版本不同，**herdr-mcp 不再与 Herdr TUI 绑定**：
 
 - **零终端即可独立使用**：本机不装任何终端运行时时，全新安装自动选用 `runtime.backend` = `none`；配合 `config.json` 的 `workspace_roots`，18 个公共工具中的 15 个直接在本机执行。
-- **终端渠道完全可选**：需要实时窗格、交互式终端或本地 Coding Agent 派发时，可直接使用内置 `pty`（macOS/Linux），或显式选择 Herdr App（`herdr-core` / `hc`）、传统 Herdr TUI、Superlogical Rex 或 tmux（`3.3`+），绝不在不同渠道间静默回退并诚实报告结果等级。
+- **终端渠道完全可选**：需要实时窗格、交互式终端或本地 Coding Agent 派发时，可直接使用内置 `pty`（macOS/Linux/Windows），或显式选择 Herdr App（`herdr-core` / `hc`）、传统 Herdr TUI、Superlogical Rex 或 tmux（`3.3`+），绝不在不同渠道间静默回退并诚实报告结果等级。日常本地终端操作也可直接使用与 `herdr-mcp` 同包提供的 `hm` CLI（见 [CLI 参考](cli-reference.md)）。
 - **多机无入站端口**：工作站主动向你自己的 Cloudflare Worker 发起出站加密 WSS 连接，无需暴露公网端口，用不可变 `device_id` 显式路由多台电脑。
 
 ## 一次请求如何流转、事实存放在哪里

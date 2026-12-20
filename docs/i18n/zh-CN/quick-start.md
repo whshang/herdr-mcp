@@ -22,7 +22,7 @@ herdr_inspect
 基于本机事实回答
 ```
 
-在独立 `none` 模式下，`herdr_inspect` 会展示已验证的 `workspace_roots` 拓扑；通过 `herdr_call` 调 `herdr_mcp.terminal.list` 可列出内置 `pty`（macOS/Linux）以及已启用的 `herdr-core`、`tui`、已登记 `tmux` 或 `rex` 端点。如果出现 `workstation_offline`、0 tools、OAuth 循环或 `terminal_runtime_not_configured`，先按 [故障排查](troubleshooting.md) 定位对应层。
+在独立 `none` 模式下，`herdr_inspect` 会展示已验证的 `workspace_roots` 拓扑；通过 `herdr_call` 调 `herdr_mcp.terminal.list` 可列出内置 `pty`（macOS/Linux/Windows）以及已启用的 `herdr-core`、`tui`、已登记 `tmux` 或 `rex` 端点（本机终端操作也可直接使用 `hm ls` / `hm read` / `hm status`）。如果出现 `workstation_offline`、0 tools、OAuth 循环或 `terminal_runtime_not_configured`，先按 [故障排查](troubleshooting.md) 定位对应层。
 
 ## 2. 做一次确定性小修改
 

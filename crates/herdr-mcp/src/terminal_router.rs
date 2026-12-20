@@ -513,6 +513,11 @@ pub(crate) fn core_endpoint_capabilities_json(
     endpoint_capabilities(TerminalBackendKind::Core, &states)
 }
 
+pub(crate) fn tui_endpoint_capabilities_json(write_enabled: bool) -> Value {
+    let states = provider_capabilities_json(TerminalBackendKind::Tui, true, write_enabled);
+    endpoint_capabilities(TerminalBackendKind::Tui, &states)
+}
+
 fn probe_reasons(
     kind: TerminalBackendKind,
     caps: &Value,
@@ -1078,7 +1083,11 @@ fn remote_endpoint_not_allowed_json(method: &str, alias: &str) -> Value {
     })
 }
 
-fn remote_object_not_allowed_json(method: &str, alias: &str, object_hint: &str) -> Value {
+pub(crate) fn remote_object_not_allowed_json(
+    method: &str,
+    alias: &str,
+    object_hint: &str,
+) -> Value {
     let sanitized_alias: String = alias.chars().filter(|c| !c.is_control()).take(64).collect();
     let sanitized_obj: String = object_hint
         .chars()
@@ -1979,42 +1988,51 @@ fn terminal_namespace_call_inner(
                         "explicit",
                         "explicit_backend_instance",
                     );
-                    return resp;
+                    return settle_write_outcome(method, resp);
                 }
                 if method == TERMINAL_LABEL_METHOD {
-                    return pty_terminal::label(method, params);
+                    return settle_write_outcome(method, pty_terminal::label(method, params));
                 }
                 if method == TERMINAL_RM_METHOD {
-                    return pty_terminal::rm(method, params);
+                    return settle_write_outcome(method, pty_terminal::rm(method, params));
                 }
                 if method == TERMINAL_PUT_METHOD {
-                    return pty_terminal::put(method, params);
+                    return settle_write_outcome(method, pty_terminal::put(method, params));
                 }
                 if method == TERMINAL_EXEC_METHOD {
-                    return pty_terminal::exec(
+                    return settle_write_outcome(
                         method,
-                        params,
-                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                        pty_terminal::exec(
+                            method,
+                            params,
+                            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                        ),
                     );
                 }
                 if method == TERMINAL_DISPATCH_AGENT_METHOD {
-                    return pty_terminal::dispatch_agent(
+                    return settle_write_outcome(
                         method,
-                        params,
-                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                        pty_terminal::dispatch_agent(
+                            method,
+                            params,
+                            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                        ),
                     );
                 }
                 if matches!(
                     method,
                     TERMINAL_SEND_METHOD | TERMINAL_KEYS_METHOD | TERMINAL_KILL_METHOD
                 ) {
-                    return pty_terminal::write(
+                    return settle_write_outcome(
                         method,
-                        params,
-                        Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                        pty_terminal::write(
+                            method,
+                            params,
+                            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+                        ),
                     );
                 }
-                return terminal_write_refusal(method);
+                return settle_write_outcome(method, terminal_write_refusal(method));
             }
             if method == TERMINAL_GET_METHOD {
                 return pty_get(method, params);
@@ -2924,17 +2942,156 @@ fn tui_terminal_write(
     if let Err(refusal) = crate::mutation::check_global(method) {
         return refusal;
     }
-    let TuiEndpointConfig::Configured(socket_path) = config else {
-        return tui_terminal::TuiError::new(
-            "tui_unconfigured",
-            "Herdr TUI socket path is not configured",
-        )
-        .into_json(method);
+    if let Err(err) = reject_cross_machine(object) {
+        return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+    }
+    let socket_path = match config {
+        TuiEndpointConfig::Configured(path) => path.as_path(),
+        TuiEndpointConfig::Unconfigured(reason) => {
+            return tui_terminal::TuiError::new("herdr_tui_socket_unconfigured", reason)
+                .into_json(method);
+        }
+        TuiEndpointConfig::Disabled => {
+            return tui_terminal::TuiError::new(
+                "endpoint_not_registered",
+                "built-in tui endpoint is not enabled in this router context",
+            )
+            .into_json(method);
+        }
     };
     if Instant::now() >= deadline {
         return tui_terminal::TuiError::deadline_exceeded("terminal write deadline exceeded")
             .into_json(method);
     }
+    let prevalidated_keys: Option<Vec<String>> = match method {
+        TERMINAL_KEYS_METHOD => {
+            for key in object.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "machine"
+                        | "backend_instance"
+                        | "target"
+                        | "terminal_ref"
+                        | "expected_generation"
+                        | "keys"
+                        | "allow_submit"
+                        | "allow_interrupt"
+                ) {
+                    return tui_terminal::TuiError::new(
+                        "invalid_params",
+                        format!("{method} does not accept parameter '{key}'"),
+                    )
+                    .into_json(method);
+                }
+            }
+            let allow_submit = match object.get("allow_submit") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return tui_terminal::TuiError::new(
+                        "invalid_params",
+                        "herdr_mcp.terminal.keys 'allow_submit' must be a boolean",
+                    )
+                    .into_json(method);
+                }
+            };
+            let allow_interrupt = match object.get("allow_interrupt") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return tui_terminal::TuiError::new(
+                        "invalid_params",
+                        "herdr_mcp.terminal.keys 'allow_interrupt' must be a boolean",
+                    )
+                    .into_json(method);
+                }
+            };
+            match core_terminal::validate_keys_tokens(object, allow_submit, allow_interrupt) {
+                Ok(keys) => Some(keys),
+                Err((code, msg)) => {
+                    return tui_terminal::TuiError::new(code, msg).into_json(method);
+                }
+            }
+        }
+        TERMINAL_SEND_METHOD => {
+            for key in object.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "machine"
+                        | "backend_instance"
+                        | "target"
+                        | "terminal_ref"
+                        | "expected_generation"
+                        | "text"
+                        | "force"
+                        | "wait"
+                ) {
+                    return tui_terminal::TuiError::new(
+                        "invalid_params",
+                        format!("{method} does not accept parameter '{key}'"),
+                    )
+                    .into_json(method);
+                }
+            }
+            for flag in ["force", "wait"] {
+                match object.get(flag) {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => {
+                        return tui_terminal::TuiError::new(
+                            "invalid_params",
+                            format!("{method} '{flag}=true' is unsupported"),
+                        )
+                        .into_json(method);
+                    }
+                    Some(_) => {
+                        return tui_terminal::TuiError::new(
+                            "invalid_params",
+                            format!("{method} '{flag}' must be a boolean"),
+                        )
+                        .into_json(method);
+                    }
+                }
+            }
+            let Some(text) = object.get("text").and_then(Value::as_str) else {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.send requires non-empty string 'text'",
+                )
+                .into_json(method);
+            };
+            if text.is_empty()
+                || text.len() > crate::runtime_adapter::HC_TERMINAL_SEND_MAX_BYTES
+                || text.contains('\0')
+            {
+                return tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.send 'text' must be non-empty, NUL-free, and within size limit",
+                )
+                .into_json(method);
+            }
+            None
+        }
+        TERMINAL_KILL_METHOD => {
+            for key in object.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "machine"
+                        | "backend_instance"
+                        | "target"
+                        | "terminal_ref"
+                        | "expected_generation"
+                ) {
+                    return tui_terminal::TuiError::new(
+                        "invalid_params",
+                        format!("{method} does not accept parameter '{key}'"),
+                    )
+                    .into_json(method);
+                }
+            }
+            None
+        }
+        _ => None,
+    };
     let mut store = match core_terminal::open_default_state_store() {
         Ok(store) => store,
         Err(error) => return router_error_json(method, "state_store_unavailable", error),
@@ -3100,7 +3257,8 @@ fn tui_terminal_write(
             json!({"pane_id": pane_id, "text": job.launch_line}),
             deadline.saturating_duration_since(Instant::now()),
         ) {
-            return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+            return tui_terminal::TuiError::from_herdr_write_error(err, socket_path, deadline)
+                .into_json(method);
         }
         let conf =
             crate::terminal_ops::await_exec_start_confirmation(&job, confirm_timeout, deadline);
@@ -3182,7 +3340,8 @@ fn tui_terminal_write(
         ) {
             Ok(info) => info,
             Err(err) => {
-                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+                return tui_terminal::TuiError::from_herdr_read_error(err, socket_path, deadline)
+                    .into_json(method);
             }
         };
         let Some(agent_obj) = agent_info.get("agent").and_then(Value::as_object) else {
@@ -3253,7 +3412,8 @@ fn tui_terminal_write(
         ) {
             Ok(resp) => resp,
             Err(err) => {
-                return tui_terminal::TuiError::new(err.code, err.message).into_json(method);
+                return tui_terminal::TuiError::from_herdr_write_error(err, socket_path, deadline)
+                    .into_json(method);
             }
         };
         let has_prompt_receipt = prompt_resp
@@ -3336,7 +3496,8 @@ fn tui_terminal_write(
                 json!({"pane_id": receipt["pane_id"], "text": format!("{cmd}\n")}),
                 deadline.saturating_duration_since(Instant::now()),
             );
-            let mut resp = tui_write_response(method, &receipt, response, "run");
+            let mut resp =
+                tui_write_response(method, socket_path, deadline, &receipt, response, "run");
             resp["managed_shell"] = json!(true);
             return resp;
         }
@@ -3362,7 +3523,7 @@ fn tui_terminal_write(
             json!({"pane_id": receipt["pane_id"], "text": format!("{command}\n")}),
             deadline.saturating_duration_since(Instant::now()),
         );
-        let mut resp = tui_write_response(method, &receipt, response, "run");
+        let mut resp = tui_write_response(method, socket_path, deadline, &receipt, response, "run");
         if let Some(kind) = receipt.get("agent_kind").and_then(Value::as_str) {
             resp["agent_kind"] = json!(kind);
         }
@@ -3385,13 +3546,7 @@ fn tui_terminal_write(
             )
         }
         TERMINAL_KEYS_METHOD => {
-            let Some(keys) = object.get("keys").and_then(Value::as_array) else {
-                return tui_terminal::TuiError::new(
-                    "invalid_params",
-                    "terminal.keys requires keys[]",
-                )
-                .into_json(method);
-            };
+            let keys = prevalidated_keys.unwrap_or_default();
             client.call_with_timeout(
                 "pane.send_keys",
                 json!({"pane_id": pane_id, "keys": keys}),
@@ -3407,6 +3562,8 @@ fn tui_terminal_write(
     };
     tui_write_response(
         method,
+        socket_path,
+        deadline,
         &receipt,
         response,
         method.rsplit('.').next().unwrap_or("write"),
@@ -3421,6 +3578,24 @@ fn tui_creation_receipt(
     deadline: Instant,
 ) -> Result<Value, Value> {
     if method == TERMINAL_RUN_METHOD {
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "machine"
+                    | "backend_instance"
+                    | "workspace_id"
+                    | "argv"
+                    | "cwd"
+                    | "managed_shell"
+                    | "agent_kind"
+            ) {
+                return Err(tui_terminal::TuiError::new(
+                    "invalid_params",
+                    format!("{method} does not accept parameter '{key}'"),
+                )
+                .into_json(method));
+            }
+        }
         let Some(workspace_id) = object.get("workspace_id").and_then(Value::as_str) else {
             return Err(tui_terminal::TuiError::new(
                 "invalid_params",
@@ -3482,6 +3657,54 @@ fn tui_creation_receipt(
             )
             .into_json(method));
         }
+        if !managed_shell {
+            let Some(argv) = object.get("argv").and_then(Value::as_array) else {
+                return Err(tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.run requires argv[]",
+                )
+                .into_json(method));
+            };
+            if argv.is_empty() || argv.len() > 64 {
+                return Err(tui_terminal::TuiError::new(
+                    "invalid_params",
+                    "terminal.run argv must have 1..=64 items",
+                )
+                .into_json(method));
+            }
+            let mut total_bytes = 0usize;
+            for (idx, item) in argv.iter().enumerate() {
+                let Some(arg) = item.as_str() else {
+                    return Err(tui_terminal::TuiError::new(
+                        "invalid_params",
+                        "terminal.run argv entries must be strings",
+                    )
+                    .into_json(method));
+                };
+                if idx == 0 && arg.trim().is_empty() {
+                    return Err(tui_terminal::TuiError::new(
+                        "invalid_params",
+                        "terminal.run argv[0] must be non-empty",
+                    )
+                    .into_json(method));
+                }
+                if arg.contains('\0') || arg.len() > 16 * 1024 {
+                    return Err(tui_terminal::TuiError::new(
+                        "invalid_params",
+                        "terminal.run argv entry is invalid",
+                    )
+                    .into_json(method));
+                }
+                total_bytes = total_bytes.saturating_add(arg.len());
+                if total_bytes > 32 * 1024 {
+                    return Err(tui_terminal::TuiError::new(
+                        "invalid_params",
+                        "terminal.run total argv size exceeds 32768 bytes",
+                    )
+                    .into_json(method));
+                }
+            }
+        }
         let mut agent_binding = if let Some(ref kind) = agent_kind {
             Some(
                 crate::terminal_ops::prepare_agent_binding(kind).map_err(|err| {
@@ -3537,9 +3760,12 @@ fn tui_creation_receipt(
                 if let Some(binding) = agent_binding.take() {
                     binding.cleanup();
                 }
-                return Err(
-                    tui_terminal::TuiError::new(error.code, error.message).into_json(method)
-                );
+                return Err(tui_terminal::TuiError::from_herdr_write_error(
+                    error,
+                    socket_path,
+                    deadline,
+                )
+                .into_json(method));
             }
         };
         let pane = created
@@ -3621,7 +3847,7 @@ fn tui_creation_receipt(
             )
             .into_json(method));
         };
-        let op_id = format!("tui_run_{}", now_epoch_ms_i64());
+        let op_id = generate_tui_run_op_id();
         let mut receipt = json!({"op_id": op_id, "pane_id": pane_id, "terminal_id": terminal_id, "socket": tui_terminal::endpoint_identity_for_path(socket_path), "endpoint_generation": endpoint_generation, "object_generation": object_generation});
         if let Some(cwd) = validated_cwd {
             receipt["cwd"] = json!(cwd);
@@ -3672,6 +3898,13 @@ fn tui_creation_receipt(
     }
     let resolved = tui_terminal::resolve_single_pane(socket_path, object, deadline)
         .map_err(|error| error.into_json(method))?;
+    if resolved.endpoint_generation_changed {
+        return Err(tui_terminal::TuiError::new(
+            "stale_generation",
+            "TUI endpoint generation changed since terminal_ref was issued; refusing write",
+        )
+        .into_json(method));
+    }
     let pane_id = resolved.record.pane_id.as_str();
     let rows = store
         .operation_ledgers_by_phase(TUI_CREATION_RECEIPT_KIND, "active")
@@ -3707,17 +3940,34 @@ fn tui_creation_receipt(
     )
 }
 
+fn generate_tui_run_op_id() -> String {
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ms = now_epoch_ms_i64();
+    let mut rand_bytes = [0u8; 16];
+    let hex: String = if getrandom::fill(&mut rand_bytes).is_ok() {
+        rand_bytes.iter().map(|b| format!("{b:02x}")).collect()
+    } else {
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{:016x}{:016x}", ms as u64, seq)
+    };
+    format!("tui_run_{ms}_{hex}")
+}
+
 fn tui_write_response(
     method: &str,
+    socket_path: &std::path::Path,
+    deadline: Instant,
     receipt: &Value,
     response: Result<Value, crate::herdr::HerdrError>,
     action: &str,
 ) -> Value {
     match response {
         Ok(_) => {
-            json!({"ok": false, "code": "delivery_accepted", "method": method, "runtime": "tui", "delivery_state": "accepted", "retryable": false, "fallback_allowed": false, "action": action, "target": format!("tui:{}", receipt["pane_id"]), "creation_receipt_op_id": receipt["op_id"]})
+            let pane_id = receipt["pane_id"].as_str().unwrap_or_default();
+            json!({"ok": false, "code": "delivery_accepted", "method": method, "runtime": "tui", "delivery_state": "accepted", "retryable": false, "fallback_allowed": false, "action": action, "target": format!("tui:{pane_id}"), "creation_receipt_op_id": receipt["op_id"]})
         }
-        Err(error) => tui_terminal::TuiError::new(error.code, error.message).into_json(method),
+        Err(error) => tui_terminal::TuiError::from_herdr_write_error(error, socket_path, deadline)
+            .into_json(method),
     }
 }
 
@@ -7385,13 +7635,28 @@ fn handle_read_with_tmux_override(
         Err(err) => return err.into_json(method),
     };
 
+    let write_enabled = access.writes_allowed();
     match route {
-        SingleRoute::Core => {
-            core_terminal::handle_read(core_config, object, source, lines, max_bytes, deadline)
-        }
-        SingleRoute::Tui => {
-            tui_terminal::handle_read(tui_config, object, source, lines, max_bytes, deadline)
-        }
+        SingleRoute::Core => core_terminal::handle_read(
+            core_config,
+            object,
+            source,
+            lines,
+            max_bytes,
+            deadline,
+            write_enabled,
+            |id| access.allows_object(CORE_BUILTIN_ALIAS, id),
+        ),
+        SingleRoute::Tui => tui_terminal::handle_read(
+            tui_config,
+            object,
+            source,
+            lines,
+            max_bytes,
+            deadline,
+            write_enabled,
+            |id| access.allows_object(TUI_BUILTIN_ALIAS, id),
+        ),
         SingleRoute::Pty => pty_read(object, source, lines, max_bytes, access),
         SingleRoute::Tmux => {
             let tmux_bin = match tmux_bin_override {
@@ -8152,6 +8417,7 @@ fn handle_search_single(
             max_bytes,
             max_matches,
             deadline,
+            |id| access.allows_object(CORE_BUILTIN_ALIAS, id),
         ),
         SingleRoute::Tui => tui_terminal::handle_search_single(
             tui_config,
@@ -8163,6 +8429,7 @@ fn handle_search_single(
             max_bytes,
             max_matches,
             deadline,
+            |id| access.allows_object(TUI_BUILTIN_ALIAS, id),
         ),
         SingleRoute::Pty => {
             let snapshot = pty_read(object, source, lines, max_bytes, access);
@@ -8189,6 +8456,7 @@ fn handle_search_single(
             let mut errors: Vec<Value> = Vec::new();
             let mut deadline_exceeded = false;
             let mut matches: Vec<Value> = Vec::new();
+            let mut matches_truncated = false;
             let mut truncated_panes = 0usize;
             let searched_panes;
             match capture_pane_snapshot(
@@ -8201,6 +8469,7 @@ fn handle_search_single(
                     }
                     for hit in search_literal_lines(&snapshot.text, query, case_sensitive) {
                         if matches.len() >= max_matches {
+                            matches_truncated = true;
                             break;
                         }
                         matches.push(json!({
@@ -8235,7 +8504,6 @@ fn handle_search_single(
                     }));
                 }
             }
-            let matches_truncated = matches.len() >= max_matches;
             let incomplete =
                 deadline_exceeded || matches_truncated || truncated_panes > 0 || !errors.is_empty();
             json!({
@@ -12188,10 +12456,17 @@ mod tests {
             assert_eq!(refused["code"], json!("write_refused"), "{verb}: {refused}");
             assert_eq!(refused["delivery_state"], json!("not_delivered"));
         }
-        let missing_receipt = terminal_namespace_call(
+        let stale_write = terminal_namespace_call(
             Some(&admitted),
             TERMINAL_SEND_METHOD,
             &json!({"terminal_ref": old_ref, "text": "nope"}),
+        );
+        assert_eq!(stale_write["code"], json!("stale_generation"));
+        assert_eq!(stale_write["delivery_state"], json!("not_delivered"));
+        let missing_receipt = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"target": "tui:w1:p1", "text": "nope"}),
         );
         assert_eq!(missing_receipt["code"], json!("creation_receipt_missing"));
         assert_eq!(missing_receipt["delivery_state"], json!("not_delivered"));
@@ -12294,7 +12569,7 @@ mod tests {
             ),
             (
                 TERMINAL_KEYS_METHOD,
-                json!({"terminal_ref": owned_ref, "keys": ["enter"]}),
+                json!({"terminal_ref": owned_ref, "keys": ["enter"], "allow_submit": true}),
             ),
             (TERMINAL_KILL_METHOD, json!({"terminal_ref": owned_ref})),
         ] {
@@ -12329,7 +12604,7 @@ mod tests {
             ),
             (
                 TERMINAL_KEYS_METHOD,
-                json!({"terminal_ref": owned_ref, "keys": ["enter"]}),
+                json!({"terminal_ref": owned_ref, "keys": ["enter"], "allow_submit": true}),
             ),
             (TERMINAL_KILL_METHOD, json!({"terminal_ref": owned_ref})),
         ] {
@@ -12342,7 +12617,7 @@ mod tests {
             );
             assert_eq!(
                 response["code"],
-                json!("creation_receipt_missing"),
+                json!("stale_generation"),
                 "{method}: {response}"
             );
         }
@@ -17124,8 +17399,7 @@ mod tests {
                     );
                 }
                 1 => {
-                    let mut expected = tui_terminal::capabilities_json();
-                    expected["run"] = json!("supported");
+                    let expected = tui_terminal::capabilities_json();
                     assert_eq!(got["capabilities"], expected, "{target}: {got}");
                 }
                 3 => assert_eq!(
@@ -21609,11 +21883,7 @@ mod tests {
             }),
         );
         assert_eq!(refused["ok"], json!(false), "{refused}");
-        assert_eq!(
-            refused["code"],
-            json!("creation_receipt_missing"),
-            "{refused}"
-        );
+        assert_eq!(refused["code"], json!("stale_generation"), "{refused}");
         assert_eq!(refused["delivery_state"], json!("not_delivered"));
         drop(replacement);
         let _ = std::fs::remove_dir_all(&root);
@@ -22581,11 +22851,7 @@ mod tests {
             }),
         );
         assert_eq!(replaced["ok"], json!(false), "{replaced}");
-        assert_eq!(
-            replaced["code"],
-            json!("creation_receipt_missing"),
-            "{replaced}"
-        );
+        assert_eq!(replaced["code"], json!("stale_generation"), "{replaced}");
         assert_eq!(replacement.write_rpc_count(), 0);
         drop(replacement);
         let _ = std::fs::remove_dir_all(&root);
@@ -23213,11 +23479,7 @@ mod tests {
             }),
         );
         assert_eq!(replaced["ok"], json!(false), "{replaced}");
-        assert_eq!(
-            replaced["code"],
-            json!("creation_receipt_missing"),
-            "{replaced}"
-        );
+        assert_eq!(replaced["code"], json!("stale_generation"), "{replaced}");
         assert_eq!(replacement.write_rpc_count(), 0);
         drop(replacement);
         let _ = std::fs::remove_dir_all(&root);
@@ -24284,18 +24546,26 @@ mod tests {
         let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &root);
         let st = FakeTuiState {
             panes: vec![sample_tui_pane("t1")],
-            read_text_by_pane: vec![],
+            read_text_by_pane: vec![("w1:p1".to_owned(), "ok".to_owned())],
         };
         let fake = FakeTuiServer::start(&sock, st);
         let tui = TuiEndpointConfig::Configured(sock);
         let grant = json!({"remote_read_allowlist": {"tui": {"objects": ["w1:p1"]}}});
         let cfg: TerminalsConfig = serde_json::from_value(grant).unwrap();
         let allow = RemoteTerminalAllowlist::from_config(&cfg).unwrap();
-        let mut rw = tui_terminal::capabilities_json();
-        rw["run"] = json!("supported");
+        let rw = tui_terminal::capabilities_json();
         let mut ro = rw.clone();
-        ro["run"] = json!("unavailable");
-        (ro["exec"], ro["dispatch_agent"]) = (json!("unavailable"), json!("unavailable"));
+        for verb in [
+            "run",
+            "send",
+            "keys",
+            "kill",
+            "put",
+            "exec",
+            "dispatch_agent",
+        ] {
+            ro[verb] = json!("unavailable");
+        }
         let f = terminal_readonly_call_with_access_and_deadline;
         let dl = r16_core_cap::dl(false);
         use TerminalReadAccess::*;
@@ -24308,7 +24578,8 @@ mod tests {
             let c = |m, p| f(&cfg, &CoreEndpointConfig::Disabled, &tui, acc, m, &p, dl);
             let l = c(TERMINAL_LIST_METHOD, json!({"backend_instance": "tui"}));
             let g = c(TERMINAL_GET_METHOD, json!({"target": "tui:w1:p1"}));
-            for s in [&l["endpoints"][0], &l["terminals"][0], &g] {
+            let r = c(TERMINAL_READ_METHOD, json!({"target": "tui:w1:p1"}));
+            for s in [&l["endpoints"][0], &l["terminals"][0], &g, &r] {
                 assert_eq!(&s["capabilities"], want, "{lbl}: {s}");
             }
         }
@@ -27437,6 +27708,845 @@ mod tests {
         assert_eq!(server2.put_rpcs.load(Ordering::SeqCst), 0);
 
         drop(server2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_keys_enforces_submit_interrupt_and_validation_gates() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-keys-gates");
+        let sock = root.join("tui.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _wr = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _hs = RestoreEnvVar::set("HERDR_SOCKET_PATH", &sock);
+
+        let fake = FakeTuiServer::start(
+            &sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_keys_1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let terminals = TerminalsConfig::default();
+        let (_, admitted) = mp2_config(
+            &root,
+            crate::config::RuntimeBackend::Tui,
+            Some(&sock),
+            &terminals,
+        );
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "hi"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["delivery_state"], json!("accepted"), "{created}");
+        let writes_before = fake.write_rpc_count();
+
+        let target = "tui:w1:p1";
+        for (params, expected_code) in [
+            (
+                json!({"target": target, "keys": ["enter"]}),
+                "submit_key_authorization_required",
+            ),
+            (
+                json!({"target": target, "keys": ["shift+enter"]}),
+                "submit_key_authorization_required",
+            ),
+            (
+                json!({"target": target, "keys": ["ctrl+c"]}),
+                "interrupt_key_authorization_required",
+            ),
+            (
+                json!({"target": target, "keys": ["ctrl+d"]}),
+                "interrupt_key_authorization_required",
+            ),
+            (json!({"target": target, "keys": []}), "invalid_params"),
+            (
+                json!({"target": target, "keys": ["bad key"]}),
+                "invalid_params",
+            ),
+            (
+                json!({"target": target, "keys": vec!["a"; 65]}),
+                "invalid_params",
+            ),
+            (
+                json!({"target": target, "keys": ["a"], "extra": 1}),
+                "invalid_params",
+            ),
+            (
+                json!({"target": target, "keys": ["enter"], "allow_submit": "yes"}),
+                "invalid_params",
+            ),
+        ] {
+            let res = terminal_namespace_call(Some(&admitted), TERMINAL_KEYS_METHOD, &params);
+            assert_eq!(res["ok"], json!(false), "{params}: {res}");
+            assert_eq!(res["code"], json!(expected_code), "{params}: {res}");
+            assert_eq!(
+                res["delivery_state"],
+                json!("not_delivered"),
+                "{params}: {res}"
+            );
+        }
+        assert_eq!(
+            fake.write_rpc_count(),
+            writes_before,
+            "rejected keys calls must issue zero write RPCs"
+        );
+
+        let allowed = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_KEYS_METHOD,
+            &json!({"target": target, "keys": ["enter"], "allow_submit": true}),
+        );
+        assert_eq!(allowed["delivery_state"], json!("accepted"), "{allowed}");
+        assert_eq!(fake.write_rpc_count(), writes_before + 1);
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_send_enforces_max_bytes_nul_and_param_allowlist() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-send-gates");
+        let sock = root.join("tui.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _wr = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _hs = RestoreEnvVar::set("HERDR_SOCKET_PATH", &sock);
+
+        let fake = FakeTuiServer::start(
+            &sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_send_1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let terminals = TerminalsConfig::default();
+        let (_, admitted) = mp2_config(
+            &root,
+            crate::config::RuntimeBackend::Tui,
+            Some(&sock),
+            &terminals,
+        );
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "hi"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        let writes_before = fake.write_rpc_count();
+        let oversized = "x".repeat(crate::runtime_adapter::HC_TERMINAL_SEND_MAX_BYTES + 1);
+
+        for params in [
+            json!({"target": "tui:w1:p1", "text": ""}),
+            json!({"target": "tui:w1:p1", "text": "a\0b"}),
+            json!({"target": "tui:w1:p1", "text": oversized}),
+            json!({"target": "tui:w1:p1", "text": "hi", "force": true}),
+            json!({"target": "tui:w1:p1", "text": "hi", "wait": true}),
+            json!({"target": "tui:w1:p1", "text": "hi", "force": "nope"}),
+            json!({"target": "tui:w1:p1", "text": "hi", "wait": 123}),
+            json!({"target": "tui:w1:p1", "text": "hi", "if": "idle"}),
+        ] {
+            let res = terminal_namespace_call(Some(&admitted), TERMINAL_SEND_METHOD, &params);
+            assert_eq!(res["ok"], json!(false), "{params}: {res}");
+            assert_eq!(res["code"], json!("invalid_params"), "{params}: {res}");
+            assert_eq!(
+                res["delivery_state"],
+                json!("not_delivered"),
+                "{params}: {res}"
+            );
+        }
+        assert_eq!(fake.write_rpc_count(), writes_before);
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_and_tui_read_and_search_enforce_post_resolution_remote_allowlist() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, FakeCoreWriteExt};
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("read-search-allowlist");
+        let core_sock = root.join("core.sock");
+        let tui_sock = root.join("tui.sock");
+        let _cg = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tg = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+
+        let core_server = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                ],
+                terminals: vec![
+                    json!({
+                        "address": "t1",
+                        "name": "allowed_name",
+                        "created_ms": 1_796_354_951_470u64,
+                        "state": "live",
+                    }),
+                    json!({
+                        "address": "t2",
+                        "name": "secret_alias",
+                        "created_ms": 1_796_354_951_471u64,
+                        "state": "live",
+                    }),
+                ],
+                hidden_finished: 0,
+                screen_by_addr: vec![
+                    ("t1".to_owned(), "ALLOWED_BODY".to_owned()),
+                    ("t2".to_owned(), "SECRET_BODY".to_owned()),
+                ],
+            },
+            FakeCoreWriteExt::default(),
+        );
+
+        let mut p2 = sample_tui_pane("term_p2");
+        p2["pane_id"] = json!("w1:p2");
+        let tui_server = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_p1"), p2],
+                read_text_by_pane: vec![
+                    ("w1:p1".to_owned(), "TUI_ALLOWED".to_owned()),
+                    ("w1:p2".to_owned(), "TUI_SECRET".to_owned()),
+                ],
+            },
+        );
+
+        let cfg: TerminalsConfig = serde_json::from_value(json!({
+            "remote_read_allowlist": {
+                "core": {"objects": ["t1"]},
+                "tui": {"objects": ["w1:p1"]}
+            }
+        }))
+        .unwrap();
+        let allow = RemoteTerminalAllowlist::from_config(&cfg).unwrap();
+        let core_cfg = CoreEndpointConfig::Configured(core_sock);
+        let tui_cfg = TuiEndpointConfig::Configured(tui_sock);
+        let dl = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+
+        for (method, params) in [
+            (TERMINAL_READ_METHOD, json!({"target": "core:secret_alias"})),
+            (TERMINAL_READ_METHOD, json!({"target": "core:t2"})),
+            (TERMINAL_READ_METHOD, json!({"target": "tui:w1:p2"})),
+            (
+                TERMINAL_SEARCH_METHOD,
+                json!({"target": "core:secret_alias", "query": "SECRET"}),
+            ),
+            (
+                TERMINAL_SEARCH_METHOD,
+                json!({"target": "core:t2", "query": "SECRET"}),
+            ),
+            (
+                TERMINAL_SEARCH_METHOD,
+                json!({"target": "tui:w1:p2", "query": "SECRET"}),
+            ),
+        ] {
+            let res = terminal_readonly_call_with_access_and_deadline(
+                &cfg,
+                &core_cfg,
+                &tui_cfg,
+                TerminalReadAccess::RemoteAllowlist(&allow),
+                method,
+                &params,
+                dl,
+            );
+            assert_eq!(res["ok"], json!(false), "{method} {params}: {res}");
+            assert_eq!(
+                res["code"],
+                json!("remote_object_not_allowed"),
+                "{method} {params}: {res}"
+            );
+            assert_eq!(
+                res["delivery_state"],
+                json!("not_delivered"),
+                "{method} {params}: {res}"
+            );
+        }
+        assert_eq!(
+            tui_server.read_rpc_count(),
+            0,
+            "disallowed TUI targets must issue zero pane.read RPCs"
+        );
+        assert!(!core_server.state.lock().map(|_| false).unwrap_or(false),);
+
+        // Allowed targets succeed
+        let ok_core = terminal_readonly_call_with_access_and_deadline(
+            &cfg,
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::RemoteAllowlist(&allow),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1"}),
+            dl,
+        );
+        assert_eq!(ok_core["ok"], json!(true), "{ok_core}");
+        let ok_tui = terminal_readonly_call_with_access_and_deadline(
+            &cfg,
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::RemoteAllowlist(&allow),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w1:p1"}),
+            dl,
+        );
+        assert_eq!(ok_tui["ok"], json!(true), "{ok_tui}");
+
+        drop(tui_server);
+        drop(core_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_write_response_formats_unquoted_target() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-target-format");
+        let sock = root.join("tui.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _wr = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _hs = RestoreEnvVar::set("HERDR_SOCKET_PATH", &sock);
+
+        let fake = FakeTuiServer::start(
+            &sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_fmt_1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let terminals = TerminalsConfig::default();
+        let (_, admitted) = mp2_config(
+            &root,
+            crate::config::RuntimeBackend::Tui,
+            Some(&sock),
+            &terminals,
+        );
+        let created = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "hi"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        assert_eq!(created["target"], json!("tui:w1:p1"), "{created}");
+
+        let sent = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"target": created["target"], "text": "hello"}),
+        );
+        assert_eq!(sent["target"], json!("tui:w1:p1"), "{sent}");
+        assert_eq!(sent["delivery_state"], json!("accepted"), "{sent}");
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_run_validates_argv_and_params_before_tab_create() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-run-precheck");
+        let sock = root.join("tui.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _wr = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _hs = RestoreEnvVar::set("HERDR_SOCKET_PATH", &sock);
+
+        let fake = FakeTuiServer::start(
+            &sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_pre_1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let terminals = TerminalsConfig::default();
+        let (_, admitted) = mp2_config(
+            &root,
+            crate::config::RuntimeBackend::Tui,
+            Some(&sock),
+            &terminals,
+        );
+
+        for bad_run in [
+            json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": [],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "a\0b"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+            json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "ok"],
+                "cwd": work_dir.to_string_lossy(),
+                "bogus": 1,
+            }),
+        ] {
+            let res = terminal_namespace_call(Some(&admitted), TERMINAL_RUN_METHOD, &bad_run);
+            assert_eq!(res["ok"], json!(false), "{bad_run}: {res}");
+            assert_eq!(res["code"], json!("invalid_params"), "{bad_run}: {res}");
+            assert_eq!(
+                res["delivery_state"],
+                json!("not_delivered"),
+                "{bad_run}: {res}"
+            );
+        }
+        assert_eq!(
+            fake.write_rpc_count(),
+            0,
+            "invalid terminal.run must not call tab.create"
+        );
+        let receipts = crate::state_store::StateStore::open_in_dir(&state_dir, "state.db")
+            .unwrap()
+            .operation_ledgers_by_phase(TUI_CREATION_RECEIPT_KIND, "active")
+            .unwrap();
+        assert!(
+            receipts.is_empty(),
+            "invalid terminal.run must not persist creation receipts: {receipts:?}"
+        );
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_run_op_id_contains_random_nonce_without_same_ms_collision() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-op-id-nonce");
+        let sock = root.join("tui.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _wr = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _hs = RestoreEnvVar::set("HERDR_SOCKET_PATH", &sock);
+
+        let fake = FakeTuiServer::start(
+            &sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_nonce_1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let terminals = TerminalsConfig::default();
+        let (_, admitted) = mp2_config(
+            &root,
+            crate::config::RuntimeBackend::Tui,
+            Some(&sock),
+            &terminals,
+        );
+
+        let req = json!({
+            "backend_instance": "tui",
+            "workspace_id": "w1",
+            "argv": ["/bin/echo", "hi"],
+            "cwd": work_dir.to_string_lossy(),
+        });
+        let r1 = terminal_namespace_call(Some(&admitted), TERMINAL_RUN_METHOD, &req);
+        let r2 = terminal_namespace_call(Some(&admitted), TERMINAL_RUN_METHOD, &req);
+        let id1 = r1["creation_receipt_op_id"].as_str().unwrap();
+        let id2 = r2["creation_receipt_op_id"].as_str().unwrap();
+        assert_ne!(id1, id2);
+        let parts1: Vec<&str> = id1.split('_').collect();
+        assert_eq!(parts1.len(), 4, "expected tui_run_<ms>_<32-hex>: {id1}");
+        assert_eq!(parts1[3].len(), 32, "expected 16-byte hex nonce: {id1}");
+        assert!(parts1[3].bytes().all(|b| b.is_ascii_hexdigit()), "{id1}");
+
+        drop(fake);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_and_core_read_capabilities_and_unconfigured_code_align() {
+        use crate::hm::tests::fake_core::{FakeCoreServer, FakeCoreState, FakeCoreWriteExt};
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("read-cap-align");
+        let core_sock = root.join("core.sock");
+        let tui_sock = root.join("tui.sock");
+        let _cg = crate::test_env::TempUnixSocketGuard::file(&core_sock);
+        let _tg = crate::test_env::TempUnixSocketGuard::file(&tui_sock);
+
+        // 1. TUI static capabilities_json includes run/send/keys/kill/put/exec/dispatch_agent
+        let tui_caps = tui_terminal::capabilities_json();
+        for verb in [
+            "run",
+            "send",
+            "keys",
+            "kill",
+            "put",
+            "exec",
+            "dispatch_agent",
+        ] {
+            assert_eq!(tui_caps[verb], json!("supported"), "{verb}: {tui_caps}");
+        }
+        assert_eq!(tui_caps["label"], json!("unsupported"), "{tui_caps}");
+        assert_eq!(tui_caps["rm"], json!("unsupported"), "{tui_caps}");
+
+        // 2. Core read omits terminal.put in hello.methods -> capabilities.put == unsupported
+        let core_server = FakeCoreServer::start_with_write(
+            &core_sock,
+            FakeCoreState {
+                core_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                methods: vec![
+                    "terminal.list".to_owned(),
+                    "terminal.get".to_owned(),
+                    "terminal.read".to_owned(),
+                ],
+                terminals: vec![json!({
+                    "address": "t1",
+                    "created_ms": 1_796_354_951_470u64,
+                    "state": "live",
+                })],
+                hidden_finished: 0,
+                screen_by_addr: vec![("t1".to_owned(), "HELLO".to_owned())],
+            },
+            FakeCoreWriteExt::default(),
+        );
+        let tui_server = FakeTuiServer::start(
+            &tui_sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_cap_1")],
+                read_text_by_pane: vec![("w1:p1".to_owned(), "TUI_HELLO".to_owned())],
+            },
+        );
+        let cfg: TerminalsConfig = serde_json::from_value(json!({
+            "remote_read_allowlist": {
+                "core": {"objects": ["t1"]},
+                "tui": {"objects": ["w1:p1"]}
+            }
+        }))
+        .unwrap();
+        let allow = RemoteTerminalAllowlist::from_config(&cfg).unwrap();
+        let core_cfg = CoreEndpointConfig::Configured(core_sock);
+        let tui_cfg = TuiEndpointConfig::Configured(tui_sock);
+        let dl = Instant::now() + TERMINAL_OVERALL_DEADLINE;
+
+        let core_rw = terminal_readonly_call_with_access_and_deadline(
+            &cfg,
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::LoopbackUnrestricted,
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1"}),
+            dl,
+        );
+        assert_eq!(core_rw["ok"], json!(true), "{core_rw}");
+        assert_eq!(
+            core_rw["capabilities"]["put"],
+            json!("unsupported"),
+            "{core_rw}"
+        );
+
+        let core_ro = terminal_readonly_call_with_access_and_deadline(
+            &cfg,
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::RemoteAllowlist(&allow),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "core:t1"}),
+            dl,
+        );
+        assert_eq!(core_ro["ok"], json!(true), "{core_ro}");
+        assert_eq!(
+            core_ro["capabilities"]["put"],
+            json!("unavailable"),
+            "{core_ro}"
+        );
+        assert_eq!(
+            core_ro["capabilities"]["run"],
+            json!("unavailable"),
+            "{core_ro}"
+        );
+
+        let tui_ro = terminal_readonly_call_with_access_and_deadline(
+            &cfg,
+            &core_cfg,
+            &tui_cfg,
+            TerminalReadAccess::RemoteAllowlist(&allow),
+            TERMINAL_READ_METHOD,
+            &json!({"target": "tui:w1:p1"}),
+            dl,
+        );
+        assert_eq!(tui_ro["ok"], json!(true), "{tui_ro}");
+        for verb in [
+            "run",
+            "send",
+            "keys",
+            "kill",
+            "put",
+            "exec",
+            "dispatch_agent",
+        ] {
+            assert_eq!(
+                tui_ro["capabilities"][verb],
+                json!("unavailable"),
+                "{verb}: {tui_ro}"
+            );
+        }
+
+        // 3. TUI unconfigured write uses herdr_tui_socket_unconfigured
+        let unconf = tui_terminal_write(
+            &TuiEndpointConfig::Unconfigured("missing".to_owned()),
+            TERMINAL_SEND_METHOD,
+            json!({"target": "tui:w1:p1", "text": "hi"})
+                .as_object()
+                .unwrap(),
+            dl,
+        );
+        assert_eq!(
+            unconf["code"],
+            json!("herdr_tui_socket_unconfigured"),
+            "{unconf}"
+        );
+
+        drop(tui_server);
+        drop(core_server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tmux_search_single_exact_max_matches_is_not_truncated() {
+        let Some(tmux_bin) = b7_tmux_binary_or_skip() else {
+            return;
+        };
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tmux-exact-max");
+        let sock = root.join("tmux.sock");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+
+        let _ = std::process::Command::new(&tmux_bin)
+            .args([
+                "-S",
+                sock.to_str().unwrap(),
+                "new-session",
+                "-d",
+                "-s",
+                "s1",
+                "/bin/sh -c 'printf \"HIT_ONE\\nHIT_TWO\\n\"; sleep 30'",
+            ])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+
+        let mut cfg = TerminalsConfig::default();
+        cfg.tmux
+            .insert("tm".to_owned(), sock.to_string_lossy().into_owned());
+        let list = terminal_readonly_call_with_config(
+            &cfg,
+            TERMINAL_LIST_METHOD,
+            &json!({"backend_instance": "tm"}),
+        );
+        let pane_target = list["terminals"][0]["target"].as_str().unwrap().to_owned();
+
+        let exact = handle_search_single(
+            &cfg,
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            TerminalReadAccess::LoopbackUnrestricted,
+            json!({"target": pane_target, "query": "HIT_"})
+                .as_object()
+                .unwrap(),
+            "HIT_",
+            true,
+            tmux_terminal::ReadSource::History,
+            120,
+            32 * 1024,
+            2,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            Some(&tmux_bin),
+        );
+        assert_eq!(exact["ok"], json!(true), "{exact}");
+        assert_eq!(exact["match_count"], json!(2), "{exact}");
+        assert_eq!(exact["matches_truncated"], json!(false), "{exact}");
+        assert_eq!(exact["incomplete"], json!(false), "{exact}");
+
+        let truncated = handle_search_single(
+            &cfg,
+            &CoreEndpointConfig::Disabled,
+            &TuiEndpointConfig::Disabled,
+            TerminalReadAccess::LoopbackUnrestricted,
+            json!({"target": pane_target, "query": "HIT_"})
+                .as_object()
+                .unwrap(),
+            "HIT_",
+            true,
+            tmux_terminal::ReadSource::History,
+            120,
+            32 * 1024,
+            1,
+            Instant::now() + TERMINAL_OVERALL_DEADLINE,
+            Some(&tmux_bin),
+        );
+        assert_eq!(truncated["match_count"], json!(1), "{truncated}");
+        assert_eq!(truncated["matches_truncated"], json!(true), "{truncated}");
+        assert_eq!(truncated["incomplete"], json!(true), "{truncated}");
+
+        let _ = std::process::Command::new(&tmux_bin)
+            .args(["-S", sock.to_str().unwrap(), "kill-server"])
+            .status();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_write_after_restart_reports_stale_generation() {
+        use crate::hm::tests::fake_endpoints::{FakeTuiServer, FakeTuiState, sample_tui_pane};
+        let _env = crate::test_env::lock();
+        let root = crate::hm::tests::fake_core::temp_socket_dir("tui-stale-gen");
+        let sock = root.join("tui.sock");
+        let staging = root.join("tui.staging.sock");
+        let _sg = crate::test_env::TempUnixSocketGuard::file(&sock);
+        let state_dir = root.join("state");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _st = RestoreEnvVar::set("HERDR_MCP_STATE_DIR", &state_dir);
+        let _wr = RestoreEnvVar::set("HERDR_MCP_WRITE_ROOTS", &root);
+        let _hs = RestoreEnvVar::set("HERDR_SOCKET_PATH", &sock);
+
+        let fake = FakeTuiServer::start(
+            &sock,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_gen_1")],
+                read_text_by_pane: vec![],
+            },
+        );
+        let terminals = TerminalsConfig::default();
+        let (_, admitted) = mp2_config(
+            &root,
+            crate::config::RuntimeBackend::Tui,
+            Some(&sock),
+            &terminals,
+        );
+        let _ = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_RUN_METHOD,
+            &json!({
+                "backend_instance": "tui",
+                "workspace_id": "w1",
+                "argv": ["/bin/echo", "hi"],
+                "cwd": work_dir.to_string_lossy(),
+            }),
+        );
+        let got = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_GET_METHOD,
+            &json!({"target": "tui:w1:p1"}),
+        );
+        let old_ref = got["terminal_ref"].as_str().unwrap().to_owned();
+        drop(fake);
+
+        let replacement = FakeTuiServer::start_replacing(
+            &sock,
+            &staging,
+            FakeTuiState {
+                panes: vec![sample_tui_pane("term_gen_2")],
+                read_text_by_pane: vec![],
+            },
+        );
+
+        for (method, params) in [
+            (
+                TERMINAL_SEND_METHOD,
+                json!({"terminal_ref": old_ref, "text": "hi"}),
+            ),
+            (
+                TERMINAL_KEYS_METHOD,
+                json!({"terminal_ref": old_ref, "keys": ["enter"], "allow_submit": true}),
+            ),
+            (TERMINAL_KILL_METHOD, json!({"terminal_ref": old_ref})),
+            (
+                TERMINAL_PUT_METHOD,
+                json!({"terminal_ref": old_ref, "content_base64": "aGk=", "name": "a.txt"}),
+            ),
+        ] {
+            let res = terminal_namespace_call(Some(&admitted), method, &params);
+            assert_eq!(res["ok"], json!(false), "{method}: {res}");
+            assert_eq!(res["code"], json!("stale_generation"), "{method}: {res}");
+            assert_eq!(
+                res["delivery_state"],
+                json!("not_delivered"),
+                "{method}: {res}"
+            );
+        }
+        assert_eq!(replacement.write_rpc_count(), 0);
+
+        let unreceipted = terminal_namespace_call(
+            Some(&admitted),
+            TERMINAL_SEND_METHOD,
+            &json!({"target": "tui:w1:p1", "text": "hi"}),
+        );
+        assert_eq!(
+            unreceipted["code"],
+            json!("creation_receipt_missing"),
+            "{unreceipted}"
+        );
+
+        drop(replacement);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

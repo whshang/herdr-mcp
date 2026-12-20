@@ -113,13 +113,11 @@ bin/herdr-runtime-generation register \
   --endpoint http://127.0.0.1:8773/mcp \
   --runtime-version <version>
 
-bin/herdr-runtime-generation activate \
-  --generation candidate-<id>
+bin/herdr-runtime-generation activate --generation candidate-<id>
 
 bin/herdr-runtime-generation rollback
 
-bin/herdr-runtime-generation remove \
-  --generation candidate-<id>
+bin/herdr-runtime-generation remove --generation candidate-<id>
 ```
 
 生命周期 mutation 禁止使用 `launchctl submit`。launchd 的 inferred job 可能在命令退出后继续 replay，导致 rollback/update 等破坏性操作重复执行。需要独立进程时使用受管 lifecycle 命令；确需 launchd one-shot job 时，必须使用显式 plist，并设置 `RunAtLoad=true`、`KeepAlive=false`。
@@ -147,7 +145,7 @@ Candidate 只有在真实 loopback endpoint 上通过验证后才允许切流。
 5. 如果声明 expected runtime version，则版本一致；
 6. 必要时连续多个 observation window 保持健康。
 
-当前 first-party DEV/PROD 的公共 Edge contract 是 **epoch 8 / 19 actions**，workstation Runtime Execution Contract 是 **epoch 5 / 18 tools**。紧邻上一代冻结的 epoch 4 与冻结的 epoch 2 catalog 仅作为有界的 rollback/compatibility 基线保留，epoch 3 仅属历史，公共 Edge epoch 3 身份仍作为非 DEV/PROD 的有界基线保留。具体 canonical hash 属于构建/发布事实，不应该作为一篇长期教程里的常量；实际激活以当前运行配置和冻结 contract 定义为准。
+当前 first-party DEV/PROD 的公共 Edge contract 是 **epoch 8 / 19 actions**，workstation Runtime Execution Contract 是 **epoch 6 / 18 tools**。紧邻上一代冻结的 epoch 5、epoch 4 与冻结的 epoch 2 catalog 仅作为有界的 rollback/compatibility 基线保留，epoch 3 仅属历史，公共 Edge epoch 3 身份仍作为非 DEV/PROD 的有界基线保留。具体 canonical hash 属于构建/发布事实，不应该作为一篇长期教程里的常量；实际激活以当前运行配置和冻结 contract 定义为准。
 
 ## 为什么 contract epoch 和 Runtime A/B 必须分开
 
@@ -219,7 +217,7 @@ v1.0.4 一旦发布，已发布的 v1.0.0–v1.0.3 可以正常更新到它。�
 `herdr-mcp rollback` 重新激活上一个已安装的 generation（例如 1.1 → v1.0.4）。它属于 service 回滚，因此平台边界很重要：
 
 - 在 macOS 上，一次成功的 install/activation 会记录一份 ready service rollback（上一份 service 定义和上一个 generation），`herdr-mcp rollback` 会重新校验并重新激活它；
-- Linux 不写入成功之后的 service rollback 记录。`herdr-mcp rollback` 仅限 macOS。
+- 在 Windows 上，公开 `herdr-mcp service rollback` 以 `state.db`（`runtime_generations` 与 `service_rollbacks`）作为单一事实源；Linux 不写入成功后的 service rollback 记录（`herdr-mcp service rollback --restore-split` 用于显式的 Linux/Windows 拓扑回退）。
 
 两侧都是 state schema 15，所以不需要数据库恢复，但更新之后写入的持久状态不会被回退。在依赖它之前，先检查真实 service/state。
 
@@ -437,11 +435,11 @@ herdr-mcp worker update
 `worker_update_required` 提示，带 `next_action: herdr-mcp worker update`，顶层结果
 仍为 `ok: true`。
 
-## 1.5 升级说明：tmux 写入默认关闭与单进程服务迁移
+## 升级说明：tmux 写入默认关闭与单进程服务迁移
 
 ### 行为变更：tmux 写入默认关闭
 
-自 1.5 起，针对已登记 `terminals.tmux` 端点的 `herdr_mcp.terminal.{run,send,keys,kill}` **默认关闭**。未显式授权写入时，所有写调用一律以 `write_opt_in_required` 失败关闭，能力摘要中写动词显示 `unavailable`（`write_opt_in: false`）。
+自 1.5+ 起，针对已登记 `terminals.tmux` 端点的 `herdr_mcp.terminal.{run,send,keys,kill}` **默认关闭**。未显式授权写入时，所有写调用一律以 `write_opt_in_required` 失败关闭，能力摘要中写动词显示 `unavailable`（`write_opt_in: false`）。
 
 如果现有 `config.json` 已配置 `terminals.tmux` 且你确实需要允许受管窗格写入，请将对应别名加入 `terminals.tmux_write_opt_in`：
 
@@ -458,9 +456,9 @@ herdr-mcp worker update
 }
 ```
 
-### 单进程服务迁移（macOS 与 Linux）
+### 单进程服务迁移（macOS、Linux 与 Windows）
 
-1.5 引入了显式单宿主服务形态（`herdr-mcp host run`），将原有的 3–4 个拆分后台进程（server、Link、Herdr supervisor、watchdog）收敛为单一受保护宿主进程，同时保留 macOS TCC broker 不变（`broker_retirement_state`: `retained_compatibility`）。
+`herdr-mcp` 提供了显式单宿主服务形态（`herdr-mcp host run`），将原有的 3–4 个拆分后台进程（server、Link、Herdr supervisor、watchdog）收敛为单一受保护宿主进程，同时保留 macOS TCC broker 不变（`broker_retirement_state`: `retained_compatibility`）。
 
 **生产环境迁移必须由主人从独立本地终端手动执行**——绝不能在受管 `herdr_exec` 会话内运行（检测到 `HERDR_MCP_EXEC_ID` 会拒绝），也不能由 CI 或无人值守 Agent 自动执行。
 
@@ -471,12 +469,14 @@ herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
 herdr-mcp host migrate --execute --app
+herdr-mcp host migrate --restore-bare
 herdr-mcp host migrate --restore-split
 ```
 
-Linux 显式拓扑回退（`crates/herdr-mcp/src/linux_service_manager/migration.rs`）：
+Linux 与 Windows 显式回滚（`crates/herdr-mcp/src/linux_service_manager/migration.rs`、`crates/herdr-mcp/src/windows_rollback.rs`）：
 
 ```bash
+herdr-mcp service rollback
 herdr-mcp service rollback --restore-split
 ```
 
@@ -485,7 +485,8 @@ herdr-mcp service rollback --restore-split
 - `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`：只读盘点与预检（`preflight_ok`、`preflight_issues`）、LaunchAgent/TCC 状态检查及迁移日志摘要，不改动任何服务文件。
 - `herdr-mcp host migrate --execute`：带持久化日志的 split→单宿主切换。暂存目标代际与单宿主 plist、备份拆分 plist 与 forward archive、校验 TCC 授权（未就绪时以 `tcc_authorization_required` 暂停，除非显式传 `--force`）、先停止旧 Link/server/supervisor 并留下退出证明后再启动单宿主，并通过健康与单 Link 校验后提交。提交前任意失败都会自动中止并回退到拆分拓扑；一旦 `cutover_committed=true` 则绝不自动回退。
 - `herdr-mcp host migrate --execute --app`：在 macOS 上显式选择从 `split_candidate_v1` 或裸 `single_host_v1` 切换至本机签名的 `~/Applications/Herdr MCP.app`（`single_host_app_v1`；必须配合 `--execute`，不可与 `--dry-run`、`--force` 或 `--restore-split` 混用）。首次切换会以 `authorization_required`（退出码 2）暂停，按提示运行 `herdr-mcp permissions grant` 完成一次性完全磁盘访问授权后，再次运行 `herdr-mcp host migrate --execute --app` 即可提交切换，后续更新将沿用同一本机签名身份并保持 TCC 授权。
-- `herdr-mcp host migrate --restore-split`：提交后的显式反向迁移（不可与 `--dry-run`、`--execute`、`--force` 混用）。使用独立反向日志、forward archive 与单宿主恢复备份停止单宿主、恢复拆分 plist、核验文件哈希/MCP/TCC/单 Link，并生成不含秘密的生产演练核对单证据；中途失败会精确恢复为单宿主状态。跨越 TCC 边界后可能需要重新授予受保护目录权限。Linux 不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 执行显式拓扑回退。
+- `herdr-mcp host migrate --restore-bare`：在 macOS 上显式从 `single_host_app_v1` 恢复至已保存的 App 前裸 `single_host_v1` 代次（不可与 `--dry-run`、`--execute`、`--force`、`--app` 或 `--restore-split` 混用）。
+- `herdr-mcp host migrate --restore-split`：提交后的显式反向迁移（不可与 `--dry-run`、`--execute`、`--force` 混用）。使用独立反向日志、forward archive 与单宿主恢复备份停止单宿主、恢复拆分 plist、核验文件哈希/MCP/TCC/单 Link，并生成不含秘密的生产演练核对单证据；中途失败会精确恢复为单宿主状态。跨越 TCC 边界后可能需要重新授予受保护目录权限。Linux 与 Windows 不支持 `host migrate`，通过 `herdr-mcp service rollback --restore-split` 执行显式拓扑回退；Windows 另提供基于 `state.db`（`runtime_generations` + `service_rollbacks`）的公开 `herdr-mcp service rollback`。
 - Windows 实机迁移操作约束：经 `hc exec` / `hc run` 运行的命令处于作业对象（Job Object）内，命令退出时会杀掉 `install` 拉起的后代进程；Windows 实机执行 `install` 必须通过 `Win32_Process::Create`（如 `Invoke-CimMethod Win32_Process Create`）脱离作业运行。
 
 ## 验收标准

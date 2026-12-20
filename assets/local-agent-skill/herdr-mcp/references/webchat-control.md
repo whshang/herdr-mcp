@@ -40,7 +40,7 @@ herdr-mcp webchat create \
 ```
 
 To make a WebChat child actually eligible to use the **provider-owned** Herdr App,
-pass `--required-app herdr` to `webchat create` or `webchat send`.
+pass `--required-app herdr` to `herdr-mcp webchat create` (`webchat send` / `browser_dispatch.submit` does **not** support `--required-app` and rejects non-empty `required_apps` with `code: "unsupported"`).
 The value is a provider App keyword, not Markdown text or a fabricated App pill.
 The Extension resolves candidates only inside the popup its own composer owns
 (`aria-controls` / `aria-owns`), requires an exact provider `data-keyword`
@@ -69,6 +69,7 @@ Dispatch and observe:
 herdr-mcp webchat send --session-ref SESSION_REF --message MESSAGE \
   --expected-generation N --idempotency-key KEY [--work-chain-id WORK_CHAIN_ID]
 herdr-mcp webchat dispatch-status DISPATCH_ID
+herdr-mcp webchat dispatch-status --work-chain-id WORK_CHAIN_ID
 herdr-mcp webchat stop DISPATCH_ID [--expected-generation N] [--idempotency-key KEY]
 ```
 
@@ -162,7 +163,7 @@ narrows the match; `deny` removes every grant for that endpoint + provider. Call
 exact device/endpoint, tab ownership, origin and sensitive-field checks are unchanged.
 
 `connector list` may show `platform_account` (`<platform>-<email>`, for example
-`grokbot-whshang@gmail.com`) beside `connector_id`. Grant commands accept that label only
+`grokbot-user@example.com`) beside `connector_id`. Grant commands accept that label only
 when it matches one active connector. `client_name` such as `Cursor` is not the account,
 and a label is not a shared grant. Set it with `herdr-mcp connector label <connector-id> <platform-account>`.
 
@@ -196,7 +197,7 @@ still authorizes nothing until a later runtime change verifies the Edge's owner 
 `*` locally, because an older Edge would store that row and derive full device-wide WebChat
 control from it at forward time.
 
-**Provider wildcard and Page Assist implication (2026-10-11 23:03).** A grant may use
+**Provider wildcard and Page Assist implication.** A grant may use
 provider `*` (exact endpoint, any provider). Edge derives a `*` WebChat control grant at
 forward time from every Page Assist endpoint grant for the routed device, so
 `connector page-assist allow` also authorizes WebChat send/status/stop for all providers on

@@ -143,11 +143,11 @@ fn optional_nonempty_str<'a>(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || raw.contains('\0') {
                 Err(refusal_json(
                     method,
                     "invalid_params",
-                    format!("{method} parameter '{key}' must not be empty"),
+                    format!("{method} parameter '{key}' must be non-empty and NUL-free"),
                 ))
             } else {
                 Ok(Some(trimmed))
@@ -286,6 +286,15 @@ fn parse_hc_remote_request(
                                 format!("{method} parameter 'argv' items must be strings"),
                             ));
                         };
+                        if s.contains('\0') {
+                            return Err(refusal_json(
+                                method,
+                                "invalid_params",
+                                format!(
+                                    "{method} parameter 'argv' items must not contain NUL bytes"
+                                ),
+                            ));
+                        }
                         total_bytes = total_bytes.saturating_add(s.len());
                         if total_bytes > HC_EXEC_MAX_TOTAL_ARGV_BYTES {
                             return Err(refusal_json(
@@ -1470,4 +1479,166 @@ pub(crate) fn handle_list(
         "hc_machines": hc_machines,
         "hc_probe": hc_probe,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn parse_hc_remote_request_validation_and_exec_contract_tests() {
+        // Invalid hc_machine tokens and enrolled dev_* rejection
+        for bad in ["", "bad space", "bad/slash", "bad|pipe", "dev_abc123"] {
+            let err = parse_hc_remote_request(
+                ps::MACHINE_EXEC_METHOD,
+                bad,
+                &map(json!({"command": "echo hi"})),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err["code"], json!("invalid_params"), "{bad}: {err}");
+        }
+
+        // exec: command vs argv mutual exclusion, cwd vs project_root, timeout_ms, unsupported fields, NUL
+        let both = parse_hc_remote_request(
+            ps::MACHINE_EXEC_METHOD,
+            "r5c",
+            &map(json!({"command": "echo", "argv": ["echo"]})),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(both["code"], json!("invalid_params"));
+
+        let neither = parse_hc_remote_request(ps::MACHINE_EXEC_METHOD, "r5c", &map(json!({})))
+            .err()
+            .unwrap();
+        assert_eq!(neither["code"], json!("invalid_params"));
+
+        let cwd_conflict = parse_hc_remote_request(
+            ps::MACHINE_EXEC_METHOD,
+            "r5c",
+            &map(json!({"command": "pwd", "cwd": "/tmp", "project_root": "/tmp"})),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(cwd_conflict["code"], json!("invalid_params"));
+
+        for bad_to in [json!(0), json!(HC_EXEC_MAX_TIMEOUT_MS + 1), json!("1000")] {
+            let err = parse_hc_remote_request(
+                ps::MACHINE_EXEC_METHOD,
+                "r5c",
+                &map(json!({"command": "pwd", "timeout_ms": bad_to})),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err["code"], json!("invalid_params"));
+        }
+
+        let nul_cmd = parse_hc_remote_request(
+            ps::MACHINE_EXEC_METHOD,
+            "r5c",
+            &map(json!({"command": "echo\0hi"})),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(nul_cmd["code"], json!("invalid_params"), "{nul_cmd}");
+
+        let nul_argv = parse_hc_remote_request(
+            ps::MACHINE_EXEC_METHOD,
+            "r5c",
+            &map(json!({"argv": ["echo", "a\0b"]})),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(nul_argv["code"], json!("invalid_params"), "{nul_argv}");
+
+        let ok_exec = parse_hc_remote_request(
+            ps::MACHINE_EXEC_METHOD,
+            "r5c",
+            &map(json!({"argv": ["echo", "ok"], "cwd": "/tmp", "timeout_ms": 5000})),
+        )
+        .unwrap_or_else(|e| panic!("unexpected err: {e}"));
+        assert_eq!(ok_exec.rpc_method, "machine.exec");
+        assert_eq!(ok_exec.rpc_params["on"], json!("r5c"));
+
+        // file.read bounds & NUL
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_READ_METHOD,
+                "r5c",
+                &map(json!({"path": "a.txt", "start_line": 0})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_READ_METHOD,
+                "r5c",
+                &map(json!({"path": "a.txt", "start_line": 5, "end_line": 3})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_READ_METHOD,
+                "r5c",
+                &map(json!({"path": "a\0.txt"})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+
+        // file.write overwrite=false & NUL cwd
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_WRITE_METHOD,
+                "r5c",
+                &map(json!({"path": "a.txt", "content": "hi", "overwrite": false})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_WRITE_METHOD,
+                "r5c",
+                &map(json!({"path": "a.txt", "content": "hi", "cwd": "/tmp\0x"})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+
+        // file.edit empty old_string & unsupported confirm_dirty
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_EDIT_METHOD,
+                "r5c",
+                &map(json!({"path": "a.txt", "old_string": "", "new_string": "x"})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+        assert_eq!(
+            parse_hc_remote_request(
+                ps::MACHINE_FILE_EDIT_METHOD,
+                "r5c",
+                &map(json!({"path": "a.txt", "old_string": "a", "new_string": "b", "confirm_dirty": true})),
+            )
+            .err()
+            .unwrap()["code"],
+            json!("invalid_params")
+        );
+    }
 }

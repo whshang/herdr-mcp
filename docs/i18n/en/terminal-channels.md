@@ -1,8 +1,8 @@
 # Terminal Channels & Standalone Mode
 
-*herdr-mcp 1.5 is a general service across modern terminal channels—no longer tied to Herdr TUI: it installs standalone and drives built-in `pty`, Herdr App (`herdr-core`), Herdr TUI, Rex, and tmux with honest result grades.*
+*herdr-mcp 1.6.0 is a general service across modern terminal channels—no longer tied to Herdr TUI: it installs standalone and drives built-in `pty`, Herdr App (`herdr-core`), Herdr TUI, Rex, and tmux with honest result grades.*
 
-> **Version note:** The current Cargo package version is `1.4.1`, and `1.5` is the upcoming release on `main`. Every technical behavior on this page is verified against the current `main` source code (`TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/terminal_router.rs`, `crates/herdr-mcp/src/pty_terminal.rs`, `crates/herdr-mcp/src/config.rs`, and `crates/herdr-mcp/src/runtime_adapter.rs`).
+> **Version note:** Cargo package version `1.6.0`. Every technical behavior on this page is verified against the current `main` source code (`TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/terminal_router.rs`, `crates/herdr-mcp/src/pty_terminal.rs`, `crates/herdr-mcp/src/config.rs`, and `crates/herdr-mcp/src/runtime_adapter.rs`).
 
 ## Standalone General Service: `runtime.backend` & `workspace_roots`
 
@@ -46,7 +46,7 @@ What works in `none` mode:
 
 ## Provider-Neutral Entry: `herdr_mcp.terminal.*`
 
-All five terminal providers share one router under `herdr_mcp.terminal.*`:
+All five terminal providers share one router under `herdr_mcp.terminal.*` (also exposed locally via the `hm` daily terminal CLI, e.g. `hm ls`, `hm read`, `hm run`, `hm send`, `hm keys`, `hm attach`, `hm wait`):
 
 - **Read verbs**: `list`, `get`, `read`, `search`, `wait`, and `events` (fan-out aggregation shares a `15`-second deadline; single-endpoint failure degrades to a partial result, while single-target calls fail closed; `terminal.get` returns one target's metadata and generations without reading bodies);
 - **Write verbs**: `run`, `send`, `keys`, `kill`, `label` (supported by `herdr-core`, `tmux`, `rex`, and `pty`), `rm` (`herdr-core` and `pty`), `put`, `exec` (all five providers), and `dispatch_agent` (`tui` only). Whenever `put`, `exec`, or `dispatch_agent` supplies a target selector (`target`, `terminal_ref`, `backend_instance`, or `expected_generation`), the call requires a stable top-level `herdr_call` `client_request_id` (sibling of `method` and `params`, not nested inside `params`), failing closed with `invalid_params` / `not_delivered` when omitted;

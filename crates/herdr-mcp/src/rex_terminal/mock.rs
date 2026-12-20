@@ -1994,3 +1994,172 @@ async fn live_isolated_server_full_read_and_search_cycle() {
         .expect_err("dead server must fail");
     assert_eq!(error.kind, "endpoint_unavailable");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_endpoint_rejects_swapped_socket_inode_before_ws_traffic() {
+    let server_a = MockServer::start(|_sock| MockBehavior {
+        server_oldest_revision: 1,
+        server_newest_revision: 1,
+        drop_after_welcome: false,
+        handler: Arc::new(|_, _| Responder::payload(json!({}))),
+        received: Arc::new(Mutex::new(Vec::new())),
+    })
+    .await;
+    let sock_path = server_a.socket_path.clone();
+    let fingerprint_a = admit_socket(&sock_path, "mock").expect("admit server_a");
+
+    // Start server_b while server_a is still alive so the OS cannot reuse
+    // server_a's freed inode on Linux ext4/tmpfs, then atomically replace.
+    let sock_path_b = sock_path.with_extension("swapped.sock");
+    let server_b = MockServer::start_at(sock_path_b.clone(), |_| MockBehavior {
+        server_oldest_revision: 1,
+        server_newest_revision: 1,
+        drop_after_welcome: false,
+        handler: Arc::new(|_, _| Responder::payload(json!({}))),
+        received: Arc::new(Mutex::new(Vec::new())),
+    })
+    .await;
+    drop(server_a);
+    std::fs::rename(&sock_path_b, &sock_path).expect("rename swapped socket over original path");
+    assert_ne!(
+        admit_socket(&sock_path, "mock").expect("admit server_b"),
+        fingerprint_a
+    );
+
+    let endpoint_b = RexEndpoint::new("mock", sock_path.clone()).expect("endpoint_b");
+    let err = ControlConnection::connect_with_fingerprint(&endpoint_b, fingerprint_a)
+        .await
+        .err()
+        .expect("swapped socket inode must be rejected");
+    assert_eq!(err.kind, "endpoint_mismatch", "{}", err.message);
+    assert!(
+        server_b.received.lock().unwrap().is_empty(),
+        "no WS frames may be sent to swapped socket"
+    );
+    drop(server_b);
+    let _ = std::fs::remove_file(&sock_path);
+    if let Some(dir) = sock_path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rex_op_exec_put_label_refuse_inactive_receipt_not_delivered() {
+    let server = MockServer::start(|_| MockBehavior {
+        server_oldest_revision: 1,
+        server_newest_revision: 1,
+        drop_after_welcome: false,
+        handler: Arc::new(|_, _| Responder::payload(json!({}))),
+        received: Arc::new(Mutex::new(Vec::new())),
+    })
+    .await;
+    let endpoint = server.endpoint();
+    let endpoint_identity = endpoint.hashed_endpoint_identity();
+    let mut store = crate::state_store::StateStore::open(":memory:").unwrap();
+
+    for (phase, expected_code, block_suffix) in [
+        ("kill_accepted", "kill_already_accepted", "111111111111"),
+        ("kill_unknown", "kill_outcome_unknown", "222222222222"),
+    ] {
+        let block_id = format!("block:01a23511-92d6-7eff-9bfd-{block_suffix}");
+        let op_id = format!("rex_run_{phase}");
+        let receipt = RexCreationReceipt {
+            schema_version: 1,
+            op_id: op_id.clone(),
+            source: "terminal_run".to_owned(),
+            backend_instance: "mock".to_owned(),
+            endpoint_identity: endpoint_identity.clone(),
+            endpoint_generation: "rexgen_1_1_1_1".to_owned(),
+            instance_id: MOCK_INSTANCE.to_owned(),
+            session_id: SESSION_ID.to_owned(),
+            block_id: block_id.clone(),
+            flavor: "terminal".to_owned(),
+            created_session: true,
+            cwd: "/tmp".to_owned(),
+            recorded_at_ms: 1_700_000_000_000,
+        };
+        store
+            .put_operation_ledger(crate::state_store::OperationLedgerInput {
+                op_id: &op_id,
+                kind: REX_CREATION_RECEIPT_KIND,
+                idempotency_key: None,
+                request_hash: None,
+                phase,
+                state: phase,
+                result_json: &serde_json::to_string(&receipt).unwrap(),
+                now_ms: 1_700_000_000_000,
+                expires_at: None,
+            })
+            .unwrap();
+        let target_str = format!("rex:{SESSION_ID}/{block_id}");
+
+        let exec_res = op_exec(
+            &endpoint,
+            &store,
+            json!({"backend_instance": "mock", "target": target_str, "argv": ["/bin/echo", "hi"]})
+                .as_object()
+                .unwrap(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(exec_res["ok"], json!(false), "{exec_res}");
+        assert_eq!(exec_res["code"], json!(expected_code), "{exec_res}");
+        assert_eq!(
+            exec_res["delivery_state"],
+            json!("not_delivered"),
+            "{exec_res}"
+        );
+        assert_eq!(exec_res["retryable"], json!(false), "{exec_res}");
+
+        let put_res = op_put(
+            &endpoint,
+            &store,
+            json!({
+                "backend_instance": "mock",
+                "target": target_str,
+                "content_base64": "aGk=",
+                "name": "a.txt"
+            })
+            .as_object()
+            .unwrap(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(put_res["ok"], json!(false), "{put_res}");
+        assert_eq!(put_res["code"], json!(expected_code), "{put_res}");
+        assert_eq!(
+            put_res["delivery_state"],
+            json!("not_delivered"),
+            "{put_res}"
+        );
+        assert_eq!(put_res["retryable"], json!(false), "{put_res}");
+
+        let label_res = op_label(
+            &endpoint,
+            &mut store,
+            json!({
+                "backend_instance": "mock",
+                "target": target_str,
+                "label": "lbl"
+            })
+            .as_object()
+            .unwrap(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(label_res["ok"], json!(false), "{label_res}");
+        assert_eq!(label_res["code"], json!(expected_code), "{label_res}");
+        assert_eq!(
+            label_res["delivery_state"],
+            json!("not_delivered"),
+            "{label_res}"
+        );
+        assert_eq!(label_res["retryable"], json!(false), "{label_res}");
+    }
+
+    assert!(
+        server.received.lock().unwrap().is_empty(),
+        "inactive receipt refusals must not open WS traffic"
+    );
+    drop(server);
+}

@@ -26,7 +26,7 @@ browser continuity
 
 ## macOS 文件访问与屏幕录制权限
 
-macOS 将桌面、文稿、下载等受保护位置的文件访问和完全磁盘访问权限，与屏幕录制权限分别管理。文件/Git 工具返回 `macos_tcc_access_blocked` 时，先运行 `herdr-mcp permissions status`；若显示 `needs_setup`，执行 `herdr-mcp permissions setup`，按提示在系统设置中授权 `herdr-mcp-broker`，再运行 `herdr-mcp permissions verify`。仅凭 `not_found` 不能断定文件不存在：在桌面、文稿、下载等受保护路径下，rotating runtime 按设计无法解析该路径，同一种访问拦截会以 `not_found` 的形式出现。判断路径缺失前先运行 `herdr-mcp permissions status` 确认权限状态。固定版本的 broker 可以保留已有文件访问授权；它不会替 Herdr TUI 授予屏幕录制权限。
+macOS 将桌面、文稿、下载等受保护位置的文件访问和完全磁盘访问权限，与屏幕录制权限分别管理。文件/Git 工具返回 `macos_tcc_access_blocked` 时，先运行 `herdr-mcp permissions status`；若显示 `needs_setup`，执行 `herdr-mcp permissions grant`（或 `herdr-mcp permissions setup`），按提示在系统设置中授权 `herdr-mcp-broker`，再运行 `herdr-mcp permissions verify`。仅凭 `not_found` 不能断定文件不存在：在桌面、文稿、下载等受保护路径下，rotating runtime 按设计无法解析该路径，同一种访问拦截会以 `not_found` 的形式出现。判断路径缺失前先运行 `herdr-mcp permissions status` 确认权限状态。固定版本的 broker 可以保留已有文件访问授权；它不会替 Herdr TUI 授予屏幕录制权限。
 
 如果 Herdr TUI 的屏幕录制在更新后失效，先确认实际运行的可执行文件及链接指向：
 
@@ -97,6 +97,7 @@ Link 复用环境里已有的代理配置，解析顺序：
 ```text
 HERDR_LINK_PROXY > HTTPS_PROXY/https_proxy > HTTP_PROXY/http_proxy > ALL_PROXY/all_proxy
   > macOS 系统代理（scutil --proxy：HTTPS、HTTP、SOCKS）
+  > Windows 系统代理（WinHTTP / Internet Settings）
 ```
 
 `workers.dev` 不可达时，这些细节值得先确认：
@@ -111,6 +112,20 @@ HERDR_LINK_PROXY > HTTPS_PROXY/https_proxy > HTTP_PROXY/http_proxy > ALL_PROXY/a
 当前 first-party DEV/PROD 的 ChatGPT 公共 contract 是 **epoch 8 / 19 actions**。workstation execution 是 **epoch 6 / 18 tools**，其中包含 `herdr_skill`；额外的公共 action 是只在 Edge 执行的 `herdr_devices`。紧邻上一代冻结的 epoch 5 与冻结的 epoch 2 catalog 仅作为有界的 rollback/compatibility 基线保留，epoch 3 仅属历史，公共 Edge epoch 3 身份仍作为非 DEV/PROD 的有界基线保留。
 
 旧聊天可能保留旧 `tools/list` 快照。确认服务端版本后，优先刷新 App/Connector actions（如果当前 ChatGPT UI 提供）并**新开会话**，不要先重装本机 runtime。
+
+## 症状：Cloudflare API 在 Token 验证有效时仍返回 403
+
+`/user/tokens/verify` 只能证明 Token 处于激活状态。特定接口返回 403 通常指向缺失某项具体权限：
+
+- `GET .../accounts/<id>/workers/subdomain` 失败 → 缺少 **Account Settings Read**；
+- Worker 脚本部署调用失败 → 缺少 **Workers Scripts Edit**；
+- R2 配置失败 → 未授予可选的 **Workers R2 Storage Edit**（核心安装不需要 R2，仅在用户显式启用 artifact relay 时才会触发）。
+
+请按缺失项精确补充权限后重试，不要盲目放大 Token 作用域或笼统报成通用部署失败。
+
+## 症状：同一 Worker 的一个域名失败而另一个域名正常
+
+若 `*.workers.dev` 超时或 DNS/TLS 失败，而同一 Worker 的 Custom Domain 返回 `/health` 200（或反之），说明 Worker 代码本身健康，问题出在具体域名/DNS/网络路径。不要重新部署 Worker，也不要另建新的 Worker/R2/Connector。当用户拥有自有域名时优先使用 Custom Domain 作为稳定生产入口，否则保留 `workers.dev`。两种情况下，只要配置了已知的 `*.workers.dev` 上游，Link 传输都会按序回退（直连 Custom Domain → 直连 `workers.dev` → 经校验的本地代理 → 仅指向该 Worker `*.workers.dev` 域名的共享 Relay 作为最后兜底）。
 
 ## 症状：Connector 添加失败或 OAuth 循环
 
@@ -155,8 +170,8 @@ HERDR_LINK_PROXY > HTTPS_PROXY/https_proxy > HTTP_PROXY/http_proxy > ALL_PROXY/a
 “可以恢复”不等于“mutation 可以盲重放”，判断以 `delivery_state` 为准：
 
 - `not_delivered`：请求明确没有送到 workstation；链路恢复后可以再次发送，有 idempotency key 时复用原 key。
-- `delivery_unknown`：只读调用在明确 `retryable=true` 时可以安全重读；mutation 必须先查状态/evidence，确认没有应用后才能重放。
-- `delivered` 或没有明确 non-delivery 证据：不能仅因为后续断线就再次发送 mutation。
+- `delivery_state=delivery_unknown`：只读调用在明确 `retryable=true` 时可以安全重读；mutation 必须先查状态/evidence，确认没有应用后才能重放。
+- `delivery_state=delivered` 或没有明确 non-delivery 证据：不能仅因为后续断线就再次发送 mutation。
 
 本机按这个顺序检查：
 
@@ -324,7 +339,7 @@ Control Center 的`发送指令`会走本地可信控制链真实执行；`调�
 - 本机 MCP catalog 是否可取；
 - 当前 conversation identity 是否稳定；
 - assistant 最后一条真实消息是否仍是 tool-call JSON；
-- bridge round 是否有工具结果回填；
+- 是否有 `TOOL_RESULT` 回填；
 - 页面刷新后是否仍保留足够 bridge context 进行恢复。
 
 不要把内部 tool-call JSON 当作最终自然语言答案。详见 [JSON → MCP Bridge](extension.md)。
@@ -383,7 +398,7 @@ updater 匿名读取 `api.github.com` 的 release 元数据与 attestation，共
 | `delivery_accepted` | 在最高等级为 `accepted` 的渠道（TUI 写入或 Rex 的 `keys`/`kill`）发起了写入 | 这是诚实结果等级（`ok: false`、`delivery_state: "accepted"`）；请先读取终端实时输出/状态再决定下一步，切勿盲目重发 |
 | `pty_unsupported_platform` | 在不支持的系统上选择了内置 `pty` 提供者 | 内置 `pty` 支持 macOS、Linux 与 Windows（ConPTY）；其余不支持平台请使用 `workspace_roots`、`herdr-core`、`tui` 或 `herdr_exec*` |
 | `creation_receipt_missing` | 对已有或已被替换的窗格/块/终端调用 `send`/`keys`/`kill`/`label`/`rm` 时缺少有效创建回执 | 仅允许操作本 runtime 经 `terminal.run` 创建的对象；TUI 还会拦截复用同一 `pane_id` 的替换窗格 |
-| `write_refused` | 目标渠道不支持该动词（如非 `pty` 渠道调用 `wait`/`events`/`label`，或 `tui`/`tmux`/`rex` 调用 `rm`）或未传写入选择器 | 对照[终端渠道与独立模式](terminal-channels.md)的 `TERMINAL_VERB_DESCRIPTORS` 矩阵，绝不静默切换后端 |
+| `write_refused` | 目标渠道不支持该动词（如 `tui` 不支持 `label`，`tui`/`tmux`/`rex` 不支持 `rm`，非 `tui` 不支持 `dispatch_agent`，非 `rex` 不支持 `view.format`/`view.blob_read`）或未传写入选择器 | 对照[终端渠道与独立模式](terminal-channels.md)的 `TERMINAL_VERB_DESCRIPTORS` 矩阵，绝不静默切换后端 |
 | `tmux_hooks_present` | 已登记的 `tmux` 端点存在 `after-*` hook | 在受信任前先清理对应 `after-*` hook，避免探测命令触发意外副作用 |
 | `cross_machine_unsupported` | 在 `herdr_mcp.terminal.*` 中传入了非空 `machine` 参数 | 多机路由应在 Edge 层通过 `device_id` 选择目标工作站，不要传 `machine` |
 

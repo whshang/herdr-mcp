@@ -1,8 +1,8 @@
 # 终端渠道与独立运行模式
 
-*herdr-mcp 1.5 是面向多种现代终端渠道的通用服务，不再绑定 Herdr TUI：可独立安装运行，并按统一协议接入内置 `pty`、Herdr App（`herdr-core`）、Herdr TUI、Rex 与 tmux，同时诚实区分结果等级。*
+*herdr-mcp 1.6.0 是面向多种现代终端渠道的通用服务，不再绑定 Herdr TUI：可独立安装运行，并按统一协议接入内置 `pty`、Herdr App（`herdr-core`）、Herdr TUI、Rex 与 tmux，同时诚实区分结果等级。*
 
-> **版本说明：** 当前 Cargo 包版本为 `1.4.1`，`1.5` 是 `main` 分支上即将发布的版本。本页说明的技术行为均已对照当前 `main` 源码核对（`crates/herdr-mcp/src/terminal_router.rs` 的 `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs` 与 `crates/herdr-mcp/src/runtime_adapter.rs`）。
+> **版本说明：** Cargo 包版本为 `1.6.0`。本页说明的技术行为均已对照当前 `main` 源码核对（`crates/herdr-mcp/src/terminal_router.rs` 的 `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs` 与 `crates/herdr-mcp/src/runtime_adapter.rs`）。
 
 ## 独立通用服务：`runtime.backend` 与 `workspace_roots`
 
@@ -46,7 +46,7 @@
 
 ## 提供商中立入口：`herdr_mcp.terminal.*`
 
-五大终端提供者共用 `herdr_mcp.terminal.*` 命名空间下的同一套路由器：
+五大终端提供者共用 `herdr_mcp.terminal.*` 命名空间下的同一套路由器（本地日常操作也可通过 `hm` CLI 调用，例如 `hm ls`、`hm read`、`hm run`、`hm send`、`hm keys`、`hm attach`、`hm wait`）：
 
 - **只读动词**：`list`、`get`、`read`、`search`、`wait` 与 `events`（跨端点聚合共享 `15` 秒总截止时间，单端点故障降级为部分结果，单目标调用失败关闭；`terminal.get` 只返回单个目标的元数据与代际，不读正文）；
 - **写入动词**：`run`、`send`、`keys`、`kill`、`label`（`herdr-core`、`tmux`、`rex` 与 `pty` 支持）、`rm`（`herdr-core` 与 `pty`）、`put`、`exec`（五大提供者均支持）与 `dispatch_agent`（仅 `tui`）。当 `put`、`exec` 或 `dispatch_agent` 传入目标选择器（`target`、`terminal_ref`、`backend_instance` 或 `expected_generation`）时，必须在 `herdr_call` 顶层携带稳定的 `client_request_id`（与 `method` 和 `params` 同级，不可嵌套在 `params` 内），缺失时以 `invalid_params` / `not_delivered` 失败关闭；

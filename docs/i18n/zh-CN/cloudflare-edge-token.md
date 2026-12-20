@@ -24,6 +24,15 @@
 
 它不会为了方便默认申请全账号管理员权限，也不会默认申请 R2 权限。私有 R2 artifact relay 是显式可选能力：只有用户明确启用并接受 Cloudflare 的 R2 订阅/支付步骤后，才使用单独具备 **Workers R2 Storage Write** 能力的部署凭据进行 bucket provisioning。
 
+### 核心安装与可选 artifact relay
+
+按产品能力边界拆分权限：
+
+- **核心安装**只需账号级的 **Workers Scripts Write**（手动创建 Token 时还需携带 Account Settings Read、Memberships Read、User Details Read）。核心部署仅使用 `workers.dev` 上的 Workers + Durable Objects，在 Workers Free 上即可成功，不需要 R2、不需要绑卡，也不需要 R2 权限。
+- **可选 artifact relay**仅在用户明确启用 artifact relay 并完成 Cloudflare R2 订阅/计费步骤时才添加 **Workers R2 Storage Write**，不要提前推测申请。
+
+如果 Token 验证为有效但某次调用返回 403，说明缺少特定权限而非 Token 损坏：`GET .../workers/subdomain` 对应 Account Settings Read；Worker 脚本部署对应 Workers Scripts Write；R2 配置对应可选 Workers R2 Storage Write。明确点出缺失权限并补齐后重试，不要笼统报成部署失败。
+
 如果首次部署只使用 `workers.dev`，是否需要 zone route 权限取决于你实际走的部署路径；本 helper 主要服务既有 Edge/cutover 工作流和 Custom Domain/route 场景。不要因为文档列出了权限，就给无关资源扩大作用域。
 
 ## 使用项目 helper

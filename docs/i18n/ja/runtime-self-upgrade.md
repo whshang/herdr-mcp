@@ -124,7 +124,7 @@ candidate は検証を通過した後にのみ active になります。
 5. 任意の runtime version チェックを通過する
 6. 必要な場合、observation チェックが healthy なままである
 
-現在の first-party DEV/PROD の public Edge contract は **epoch 8 / 19 actions**、ワークステーションの Runtime Execution Contract は **epoch 5 / 18 tools** です。直前の凍結された epoch-4 contract と凍結された epoch-2 catalog は、有界な rollback/compatibility ベースラインとしてのみ残ります。epoch 3 は historical only であり、public Edge の epoch-3 identity は非 DEV/PROD の有界なベースラインとして残ります。正確な build hash は Release の証拠であり、長期にわたるドキュメント上の事実ではありません。activation は現在の凍結された contract 定義に従います。
+現在の first-party DEV/PROD の public Edge contract は **epoch 8 / 19 actions**、ワークステーションの Runtime Execution Contract は **epoch 6 / 18 tools** です。直前の凍結された epoch 5・epoch 4 contract と凍結された epoch 2 catalog は、有界な rollback/compatibility ベースラインとしてのみ残ります。epoch 3 は historical only であり、public Edge の epoch 3 identity は非 DEV/PROD の有界なベースラインとして残ります。正確な build hash は Release の証拠であり、長期にわたるドキュメント上の事実ではありません。activation は現在の凍結された contract 定義に従います。
 
 ## Runtime のアップグレードと contract migration は別物
 
@@ -194,7 +194,7 @@ v1.0.4 が公開されれば、公開済みの v1.0.0–v1.0.3 は通常の更�
 `herdr-mcp rollback` は直前のインストール済み generation を再アクティブ化します（例: 1.1 → v1.0.4）。これは service rollback なのでプラットフォーム境界が重要です:
 
 - macOS では、成功した install/activation が ready な service rollback（以前の service 定義と以前の generation）を記録し、`herdr-mcp rollback` がそれを再検証して再アクティブ化します;
-- Linux は成功後の service rollback レコードを書き込みません。`herdr-mcp rollback` は macOS 限定です。
+- Windows では公開 `herdr-mcp service rollback` が `state.db`（`runtime_generations` と `service_rollbacks`）を唯一の信頼源（SSOT）として使用します。Linux は成功後の service rollback レコードを書き込みません（`herdr-mcp service rollback --restore-split` で Linux/Windows の明示的なトポロジ戻しを行います）。
 
 両側とも state schema 15 なのでデータベースの復元は不要であり、更新後に書き込まれた durable state は巻き戻りません。依拠する前に実際の service/state を確認してください。
 
@@ -399,11 +399,11 @@ herdr-mcp worker update
 でない `worker_update_required` 通知（`next_action: herdr-mcp worker update` 付き）と
 なり、トップレベルの結果は `ok: true` のままです。
 
-## 1.5 アップグレード注記：tmux 書き込み既定無効と単一プロセス移行
+## アップグレード注記：tmux 書き込み既定無効と単一プロセス移行
 
 ### 動作変更：tmux 書き込みは既定で無効
 
-1.5 から、登録済み `terminals.tmux` エンドポイントへの `herdr_mcp.terminal.{run,send,keys,kill}` は**既定で無効**になります。明示的オプトインがない場合、すべての書き込みは `write_opt_in_required` で fail-closed 拒否され、機能要約では `unavailable`（`write_opt_in: false`）と報告されます。
+1.5 以降、登録済み `terminals.tmux` エンドポイントへの `herdr_mcp.terminal.{run,send,keys,kill}` は**既定で無効**になります。明示的オプトインがない場合、すべての書き込みは `write_opt_in_required` で fail-closed 拒否され、機能要約では `unavailable`（`write_opt_in: false`）と報告されます。
 
 既存の `config.json` で `terminals.tmux` を設定済みであり、管理対象ペインへの書き込みを許可する場合は、対象エイリアスを `terminals.tmux_write_opt_in` に明示追加してください：
 
@@ -420,9 +420,9 @@ herdr-mcp worker update
 }
 ```
 
-### 単一プロセスサービス移行（macOS・Linux）
+### 単一プロセスサービス移行（macOS・Linux・Windows）
 
-1.5 では従来の 3〜4 分割バックグラウンドプロセス（server・Link・Herdr supervisor・watchdog）を 1 つの保護されたホストプロセス（`herdr-mcp host run`）へ統合する単一ホスト構成を導入します（macOS TCC broker は `broker_retirement_state`: `retained_compatibility` として維持されます）。
+`herdr-mcp` は従来の 3〜4 分割バックグラウンドプロセス（server・Link・Herdr supervisor・watchdog）を 1 つの保護されたホストプロセス（`herdr-mcp host run`）へ統合する単一ホスト構成を提供しています（macOS TCC broker は `broker_retirement_state`: `retained_compatibility` として維持されます）。
 
 **本番移行は必ずオーナーが独立したローカル端末から手動実行してください**。管理された `herdr_exec` セッション内からの実行（`HERDR_MCP_EXEC_ID` 検出時は拒否）および CI／無人エージェントによる自動実行は禁止されています。
 
@@ -433,12 +433,14 @@ herdr-mcp host migrate --dry-run
 herdr-mcp host migrate --execute
 herdr-mcp host migrate --execute --force
 herdr-mcp host migrate --execute --app
+herdr-mcp host migrate --restore-bare
 herdr-mcp host migrate --restore-split
 ```
 
-Linux 明示トポロジロールバック（`crates/herdr-mcp/src/linux_service_manager/migration.rs`）：
+Linux・Windows 明示トポロジロールバック（`crates/herdr-mcp/src/linux_service_manager/migration.rs`、`crates/herdr-mcp/src/windows_rollback.rs`）：
 
 ```bash
+herdr-mcp service rollback
 herdr-mcp service rollback --restore-split
 ```
 
@@ -447,7 +449,8 @@ herdr-mcp service rollback --restore-split
 - `herdr-mcp host migrate` / `herdr-mcp host migrate --dry-run`：読み取り専用の事前インベントリ確認（`preflight_ok`・`preflight_issues`）、LaunchAgent/TCC 状態、移行ジャーナル要約を表示し、サービス設定は変更しません。
 - `herdr-mcp host migrate --execute`：ジャーナル付きの split→単一ホスト切替を実行します。対象 generation と単一ホスト plist をステージングし、split plist と forward archive をバックアップし、TCC 認可を確認（未認可時は `--force` 指定がない限り `tcc_authorization_required` で一時停止）したうえで、旧 Link/server/supervisor を終了証明付きで停止してから単一ホストを起動し、ヘルスと単一 Link を検証してコミットします。コミット前の失敗は自動で中止・split 復元され、`cutover_committed=true` 以降は自動復元しません。
 - `herdr-mcp host migrate --execute --app`：macOS で `split_candidate_v1` または素の `single_host_v1` からローカル署名済み `~/Applications/Herdr MCP.app`（`single_host_app_v1`）へ明示的に切り替えます（`--execute` 必須、`--dry-run`・`--force`・`--restore-split` とは併用不可）。初回切替時は `authorization_required`（終了コード 2）で一時停止するため、`herdr-mcp permissions grant` で 1 回だけフルディスクアクセスを許可したうえで `herdr-mcp host migrate --execute --app` を再実行すると切替がコミットされ、以降の更新では同一ローカル署名 ID により TCC 認可が維持されます。
-- `herdr-mcp host migrate --restore-split`：コミット後の明示的な逆移行を実行します（`--dry-run`・`--execute`・`--force` とは併用不可）。独立した逆移行ジャーナル、forward archive、単一ホスト復旧バックアップを用いて単一ホストを停止し、split plist の復元とハッシュ・MCP・TCC・単一 Link を検証し、シークレットを含まない本番演習チェックリスト付きエビデンスを出力します。途中の失敗時は正確な単一ホスト状態に復旧します。TCC 境界を跨ぐ場合は保護フォルダの再認可が必要になることがあります。Linux では `host migrate` は非対応で、代わりに `herdr-mcp service rollback --restore-split` で明示的にトポロジを戻します。
+- `herdr-mcp host migrate --restore-bare`：macOS で `single_host_app_v1` から保存済みの App 導入前 bare `single_host_v1` 世代へ明示的に復元します（`--dry-run`・`--execute`・`--force`・`--app`・`--restore-split` と併用不可）。
+- `herdr-mcp host migrate --restore-split`：コミット後の明示的な逆移行を実行します（`--dry-run`・`--execute`・`--force` とは併用不可）。独立した逆移行ジャーナル、forward archive、単一ホスト復旧バックアップを用いて単一ホストを停止し、split plist の復元とハッシュ・MCP・TCC・単一 Link を検証し、シークレットを含まない本番演習チェックリスト付きエビデンスを出力します。途中の失敗時は正確な単一ホスト状態に復旧します。TCC 境界を跨ぐ場合は保護フォルダの再認可が必要になることがあります。Linux と Windows では `host migrate` は非対応で、代わりに `herdr-mcp service rollback --restore-split` で明示的にトポロジを戻し、Windows では `state.db`（`runtime_generations` + `service_rollbacks`）に基づく公開 `herdr-mcp service rollback` も利用できます。
 - Windows 実機移行の運用制約：`hc exec` / `hc run` で実行したコマンドはジョブオブジェクト（Job Object）内で動作するため、コマンド終了時に `install` が起動した子孫プロセスが終了させられます。Windows 実機で `install` を実行する際は `Win32_Process::Create`（例：`Invoke-CimMethod Win32_Process Create`）経由でジョブから切り離して起動してください。
 
 ## 受け入れ基準
