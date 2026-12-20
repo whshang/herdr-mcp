@@ -3543,6 +3543,12 @@ test(
       "\n  function mainWorldCommitted(",
       "activeActuationGuardUtils",
     );
+    const sharedGuardBuilderSource = sliceFrom(
+      wakeSource,
+      "  async function readLiveAccountIdentityBounded(",
+      "\n  async function performBrowserActuationCommand(",
+      "sharedGuardBuilder",
+    );
     const performWakeSource = sliceFrom(
       wakeSource,
       "  async function performWake(data) {",
@@ -3768,6 +3774,7 @@ test(
       };
       const waitForHandoffTarget = async () => ({ seedConfirmed: true, targetConvKey: ${JSON.stringify(conv + "-target")} });
       ${guardUtilsSource}
+      ${sharedGuardBuilderSource}
       ${performWakeSource}
       async function dispatchHandoffSeed(msg) {
         registeredBrowserAccountRef = state.registeredAccountRef;
