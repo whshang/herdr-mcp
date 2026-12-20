@@ -2007,9 +2007,11 @@ async fn registered_endpoint_rejects_swapped_socket_inode_before_ws_traffic() {
     .await;
     let sock_path = server_a.socket_path.clone();
     let fingerprint_a = admit_socket(&sock_path, "mock").expect("admit server_a");
-    drop(server_a);
 
-    let server_b = MockServer::start_at(sock_path.clone(), |_| MockBehavior {
+    // Start server_b while server_a is still alive so the OS cannot reuse
+    // server_a's freed inode on Linux ext4/tmpfs, then atomically replace.
+    let sock_path_b = sock_path.with_extension("swapped.sock");
+    let server_b = MockServer::start_at(sock_path_b.clone(), |_| MockBehavior {
         server_oldest_revision: 1,
         server_newest_revision: 1,
         drop_after_welcome: false,
@@ -2017,7 +2019,14 @@ async fn registered_endpoint_rejects_swapped_socket_inode_before_ws_traffic() {
         received: Arc::new(Mutex::new(Vec::new())),
     })
     .await;
-    let endpoint_b = server_b.endpoint();
+    drop(server_a);
+    std::fs::rename(&sock_path_b, &sock_path).expect("rename swapped socket over original path");
+    assert_ne!(
+        admit_socket(&sock_path, "mock").expect("admit server_b"),
+        fingerprint_a
+    );
+
+    let endpoint_b = RexEndpoint::new("mock", sock_path.clone()).expect("endpoint_b");
     let err = ControlConnection::connect_with_fingerprint(&endpoint_b, fingerprint_a)
         .await
         .err()
@@ -2028,6 +2037,10 @@ async fn registered_endpoint_rejects_swapped_socket_inode_before_ws_traffic() {
         "no WS frames may be sent to swapped socket"
     );
     drop(server_b);
+    let _ = std::fs::remove_file(&sock_path);
+    if let Some(dir) = sock_path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
