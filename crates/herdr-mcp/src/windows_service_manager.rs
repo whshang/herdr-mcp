@@ -1454,10 +1454,10 @@ fn restore_single_host_topology(
             boundary,
         )?;
     } else {
-        restore_generation_with(paths, None, None, boundary)?;
         restore_startup_shortcut_with(paths, ctx.previous_startup_shortcut, boundary)?;
         boundary.restore_run_value(&paths.run_value_name, ctx.previous_run_value)?;
         set_link_enabled(paths, ctx.previous_link_enabled)?;
+        restore_generation_with(paths, None, None, boundary)?;
     }
     Ok(())
 }
@@ -4815,6 +4815,7 @@ mod tests {
                 "got: {err}"
             );
             assert_eq!(boundary.clear_current_generation_calls, 1);
+            assert!(!fx.paths.startup_shortcut.exists());
             assert!(!fx.paths.current_binary.exists());
             assert!(!fx.paths.current_generation.exists());
         }
@@ -4845,6 +4846,7 @@ mod tests {
             );
             assert!(err.contains("simulated os error 5"), "got: {err}");
             assert_eq!(fail_boundary.clear_current_generation_calls, 1);
+            assert!(!fx.paths.startup_shortcut.exists());
             assert!(fx.paths.current_binary.exists());
             assert!(fx.paths.current_generation.exists());
         }
