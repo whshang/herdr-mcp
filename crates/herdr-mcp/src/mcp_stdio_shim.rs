@@ -175,7 +175,7 @@ struct ShimConfig {
     instance: String,
     expected_runtime_generation: Option<String>,
     edge_origin: Option<String>,
-    device_secret: Option<String>,
+    device_auth: Option<crate::device_auth::DeviceAuthMaterial>,
     contract_epoch: u64,
     contract_hash: String,
     /// Set from the discover handshake. False until
@@ -480,10 +480,10 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
     // The device credential stays optional: without it the shim still serves
     // the loopback path, and Edge-bound calls report
     // `edge_credential_unsupported` instead of failing startup.
-    let device_secret = edge_origin.as_deref().and_then(|origin| {
+    let device_auth = edge_origin.as_deref().and_then(|origin| {
         crate::worker::stored_bootstrap_credential(&paths, origin, &device_id)
             .ok()
-            .map(|credential| credential.device_secret)
+            .map(|credential| credential.auth)
     });
     let mut shim = ShimConfig {
         endpoint: format!("http://127.0.0.1:{}/mcp", config.runtime_port),
@@ -491,7 +491,7 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
         instance: paths.instance.name().unwrap_or("default").to_owned(),
         expected_runtime_generation,
         edge_origin,
-        device_secret,
+        device_auth,
         contract_epoch: u64::from(identity.epoch),
         contract_hash: identity.hash,
         loopback_fast_path: false,
@@ -733,11 +733,11 @@ fn print_client_config(shim: &ShimConfig) -> Result<ExitCode, String> {
             "contract_epoch": shim.contract_epoch,
             "contract_hash": shim.contract_hash,
             "edge_origin": shim.edge_origin,
-            "edge_credential": if shim.device_secret.is_some() { "enrolled" } else { "unavailable" },
+            "edge_credential": if shim.device_auth.is_some() { "enrolled" } else { "unavailable" },
             "route_priority": ["local", "tailnet", "edge"],
             "tailnet_direct": {
                 "platform_supported": crate::tailnet_localapi::is_whois_platform_supported(),
-                "edge_direct_token_ready": shim.edge_origin.is_some() && shim.device_secret.is_some(),
+                "edge_direct_token_ready": shim.edge_origin.is_some() && shim.device_auth.is_some(),
             },
         }))
         .map_err(|error| format!("cannot encode client config: {error}"))?
@@ -1564,11 +1564,15 @@ fn clamp_timeout_field(params: &mut serde_json::Map<String, Value>) -> bool {
 
 fn edge_headers(shim: &ShimConfig) -> Option<Vec<(String, String)>> {
     shim.edge_origin.as_ref()?;
-    let secret = shim.device_secret.as_ref()?;
-    Some(vec![
-        ("authorization".to_owned(), format!("Bearer {secret}")),
-        ("x-herdr-workstation".to_owned(), shim.device_id.clone()),
-    ])
+    let auth = shim.device_auth.as_ref()?;
+    crate::device_auth::http_auth_header_pairs(
+        auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: Some(&shim.device_id),
+            json_content_type: false,
+        },
+    )
+    .ok()
 }
 
 fn forward_loopback(
@@ -2683,7 +2687,7 @@ pub(crate) struct CrossDeviceClientConfig {
     pub(crate) source_device_id: String,
     pub(crate) source_instance: String,
     pub(crate) edge_origin: String,
-    device_secret: String,
+    device_auth: crate::device_auth::DeviceAuthMaterial,
     pub(crate) contract_epoch: u64,
     pub(crate) contract_hash: String,
 }
@@ -2694,7 +2698,7 @@ impl std::fmt::Debug for CrossDeviceClientConfig {
             .field("source_device_id", &self.source_device_id)
             .field("source_instance", &self.source_instance)
             .field("edge_origin", &self.edge_origin)
-            .field("device_secret", &"[REDACTED]")
+            .field("device_auth", &self.device_auth)
             .field("contract_epoch", &self.contract_epoch)
             .field("contract_hash", &self.contract_hash)
             .finish()
@@ -2715,7 +2719,7 @@ impl CrossDeviceClientConfig {
         let credential =
             crate::worker::stored_bootstrap_credential(paths, &edge_origin, &source_device_id)
                 .ok()?;
-        if credential.device_secret.trim().is_empty() {
+        if credential.auth.is_empty_or_whitespace() {
             return None;
         }
         let identity = crate::contract::identity().ok()?;
@@ -2723,7 +2727,7 @@ impl CrossDeviceClientConfig {
             source_device_id,
             source_instance: paths.instance.name().unwrap_or("default").to_owned(),
             edge_origin,
-            device_secret: credential.device_secret,
+            device_auth: credential.auth,
             contract_epoch: u64::from(identity.epoch),
             contract_hash: identity.hash,
         })
@@ -2743,7 +2747,9 @@ impl CrossDeviceClientConfig {
             source_device_id,
             source_instance,
             edge_origin: edge_origin.trim_end_matches('/').to_owned(),
-            device_secret,
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                device_secret,
+            ),
             contract_epoch,
             contract_hash,
         }
@@ -2756,7 +2762,7 @@ impl CrossDeviceClientConfig {
             instance: self.source_instance.clone(),
             expected_runtime_generation: None,
             edge_origin: Some(self.edge_origin.clone()),
-            device_secret: Some(self.device_secret.clone()),
+            device_auth: Some(self.device_auth.clone()),
             contract_epoch: self.contract_epoch,
             contract_hash: self.contract_hash.clone(),
             loopback_fast_path: false,
@@ -3089,7 +3095,7 @@ mod tests {
             instance: "default".to_owned(),
             expected_runtime_generation: Some(PINNED_GEN.to_owned()),
             edge_origin: None,
-            device_secret: None,
+            device_auth: None,
             contract_epoch: 6,
             contract_hash: "hash-abc".to_owned(),
             loopback_fast_path: true,
@@ -3597,7 +3603,8 @@ mod tests {
         let mut shim_off = test_shim(format!("http://{addr}/mcp"));
         shim_off.loopback_fast_path = false;
         shim_off.edge_origin = Some(format!("http://{addr}"));
-        shim_off.device_secret = Some("secret".to_owned());
+        shim_off.device_auth =
+            Some(crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("secret"));
         let refused = dispatch(
             &loopback_client,
             &edge_client,
@@ -3762,7 +3769,8 @@ mod tests {
         let edge_client = build_edge_client().unwrap();
         let mut shim = test_shim(format!("http://{addr}/mcp"));
         shim.edge_origin = Some(format!("http://{addr}"));
-        shim.device_secret = Some("secret".to_owned());
+        shim.device_auth =
+            Some(crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("secret"));
         let send = |request: Value| {
             dispatch(&loopback_client, &edge_client, &shim, PINNED_GEN, &request).unwrap()
         };
@@ -3825,7 +3833,8 @@ mod tests {
         let edge_client = build_edge_client().unwrap();
         let mut shim = test_shim(format!("http://{addr}/mcp"));
         shim.edge_origin = Some(format!("http://{addr}"));
-        shim.device_secret = Some("secret".to_owned());
+        shim.device_auth =
+            Some(crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("secret"));
 
         let lb_302 = dispatch(
             &loopback_client,
@@ -4265,7 +4274,8 @@ mod tests {
         let make_shim = || {
             let mut shim = test_shim(format!("http://{}/mcp", loopback.addr));
             shim.edge_origin = Some(format!("http://{}", edge.addr));
-            shim.device_secret = Some("secret".to_owned());
+            shim.device_auth =
+                Some(crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("secret"));
             shim
         };
 
@@ -4580,7 +4590,8 @@ mod tests {
         let edge_client = build_edge_client().unwrap();
         let mut shim = test_shim(format!("http://{}/mcp", loopback.addr));
         shim.edge_origin = Some(format!("http://{}", edge.addr));
-        shim.device_secret = Some("secret".to_owned());
+        shim.device_auth =
+            Some(crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("secret"));
         let hs = verify_loopback_identity(&loopback_client, &shim).unwrap();
         shim.loopback_fast_path = hs.fast_path;
         shim.advertised_dedupe_kinds = hs.dedupe_kinds;
@@ -4971,7 +4982,9 @@ mod tests {
             instance: "default".to_owned(),
             expected_runtime_generation: Some("rust-local-1".to_owned()),
             edge_origin: Some(format!("http://{}", edge.addr)),
-            device_secret: Some("edge-secret".to_owned()),
+            device_auth: Some(
+                crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("edge-secret"),
+            ),
             contract_epoch: 6,
             contract_hash: "hash-abc".to_owned(),
             loopback_fast_path: false,
@@ -5437,7 +5450,9 @@ mod tests {
             instance: "default".to_owned(),
             expected_runtime_generation: Some("rust-local-1".to_owned()),
             edge_origin: Some(format!("http://{}", edge.addr)),
-            device_secret: Some("edge-secret".to_owned()),
+            device_auth: Some(
+                crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("edge-secret"),
+            ),
             contract_epoch: 6,
             contract_hash: "hash-abc".to_owned(),
             loopback_fast_path: true,

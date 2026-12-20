@@ -334,7 +334,7 @@ pub(crate) fn configured_edge_device_identity(home: &Path) -> Option<(String, St
     let path = home.join(".config").join("herdr-mcp").join("config.json");
     let config = Config::load_for_instance(&path, &InstanceId::default_instance()).ok()?;
     let device_id = config.edge_device_id?;
-    let service = format!("herdr-edge-link-{device_id}");
+    let service = crate::device_auth::device_credential_service(&device_id);
     Some((device_id, service))
 }
 

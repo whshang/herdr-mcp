@@ -191,7 +191,7 @@ pub(crate) fn switch_prod_link_credential_service(
         return Err("credential repair is available only on the default Herdr instance".to_owned());
     }
     let normalized = crate::config::normalize_device_id(device_id)?;
-    let expected_service = format!("herdr-edge-link-{normalized}");
+    let expected_service = crate::device_auth::device_credential_service(&normalized);
     if keychain_service != expected_service {
         return Err(
             "credential repair refused a Keychain service that does not match the enrolled device"
@@ -1343,7 +1343,7 @@ mod tests {
         std::fs::write(&plist_path, bytes).unwrap();
 
         let device_id = "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        let service = format!("herdr-edge-link-{device_id}");
+        let service = crate::device_auth::device_credential_service(device_id);
         assert!(rewrite_prod_plist_credential_identity(&plist_path, device_id, &service).unwrap());
         let updated = PlistValue::from_file(&plist_path).unwrap();
         let env = updated

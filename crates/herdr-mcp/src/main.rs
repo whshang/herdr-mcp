@@ -19,6 +19,7 @@ mod core_terminal;
 mod core_topology;
 mod credential_store;
 mod dev;
+mod device_auth;
 mod device_name;
 mod device_refs;
 mod durable_request_ledger;

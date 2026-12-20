@@ -4,7 +4,7 @@ use super::valid_sha256;
 use crate::config::{Config, normalize_device_id};
 use crate::paths::RuntimePaths;
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -14,7 +14,6 @@ use std::time::Duration;
 use url::Url;
 
 pub(super) const EDGE_UPGRADE_BRIDGE_CONSUME_PATH: &str = "/devices/upgrade-bridge/consume";
-const WORKSTATION_HEADER: &str = "X-Herdr-Workstation";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -70,15 +69,36 @@ impl EdgeCasInitError {
 pub(super) struct EdgeCasClient {
     origin: Url,
     workstation_id: String,
-    device_secret: String,
+    device_auth: crate::device_auth::DeviceAuthMaterial,
     client: Client,
 }
 
+impl std::fmt::Debug for EdgeCasClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeCasClient")
+            .field("origin", &self.origin)
+            .field("workstation_id", &self.workstation_id)
+            .field("device_auth", &self.device_auth)
+            .finish()
+    }
+}
+
 impl EdgeCasClient {
+    #[cfg(test)]
     pub(super) fn new(
         origin: Url,
         workstation_id: String,
         device_secret: String,
+    ) -> Result<Self, String> {
+        let device_auth = crate::device_auth::DeviceAuthMaterial::from_bearer_secret(device_secret)
+            .map_err(|_| "edge CAS device credential is invalid".to_owned())?;
+        Self::with_auth(origin, workstation_id, device_auth)
+    }
+
+    pub(super) fn with_auth(
+        origin: Url,
+        workstation_id: String,
+        device_auth: crate::device_auth::DeviceAuthMaterial,
     ) -> Result<Self, String> {
         let loopback = validate_origin(&origin)?;
         if workstation_id.is_empty()
@@ -87,12 +107,9 @@ impl EdgeCasClient {
         {
             return Err("edge CAS workstation id is invalid".to_owned());
         }
-        if device_secret.is_empty()
-            || device_secret.len() > 4096
-            || device_secret.chars().any(char::is_control)
-        {
-            return Err("edge CAS device credential is invalid".to_owned());
-        }
+        device_auth
+            .validate_transport_secret()
+            .map_err(|_| "edge CAS device credential is invalid".to_owned())?;
         let mut builder = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -108,7 +125,7 @@ impl EdgeCasClient {
         Ok(Self {
             origin,
             workstation_id,
-            device_secret,
+            device_auth,
             client,
         })
     }
@@ -172,13 +189,13 @@ impl EdgeCasClient {
                 "cannot resolve user account for edge credential lookup".to_owned(),
             )
         })?;
-        let secret = crate::credential_store::load_installed_in_config_dir(
+        let auth = crate::device_auth::DeviceCredentialStore::load_installed_in_config_dir(
             &paths.config_dir,
             &service,
             &account,
         )
         .map_err(EdgeCasInitError::CredentialUnavailable)?;
-        Self::new(origin, device_id, secret).map_err(EdgeCasInitError::Config)
+        Self::with_auth(origin, device_id, auth).map_err(EdgeCasInitError::Config)
     }
 
     pub(super) fn consume(&self, req: &EdgeCasRequest) -> Result<EdgeCasOutcome, String> {
@@ -251,11 +268,6 @@ impl EdgeCasClient {
             .origin
             .join(EDGE_UPGRADE_BRIDGE_CONSUME_PATH)
             .map_err(|_| "cannot construct edge CAS URL".to_owned())?;
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.device_secret))
-            .map_err(|_| "invalid edge CAS credential header".to_owned())?;
-        bearer.set_sensitive(true);
-        let workstation = HeaderValue::from_str(&self.workstation_id)
-            .map_err(|_| "invalid edge CAS workstation header".to_owned())?;
         let payload = serde_json::to_vec(&json!({
             "attempt_id": req.attempt_id,
             "instance": req.instance,
@@ -265,16 +277,19 @@ impl EdgeCasClient {
         }))
         .map_err(|_| "cannot encode edge CAS request".to_owned())?;
 
-        let response = self
-            .client
-            .post(url)
-            .header(AUTHORIZATION, bearer)
-            .header(WORKSTATION_HEADER, workstation)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .body(payload)
-            .send()
-            .map_err(|error| format!("edge CAS request failed: {}", super::error_kind(&error)))?;
+        let response = crate::device_auth::apply_blocking_device_auth(
+            self.client.post(url),
+            &self.device_auth,
+            crate::device_auth::DeviceHttpAuthRequest {
+                workstation_id: Some(&self.workstation_id),
+                json_content_type: true,
+            },
+        )
+        .map_err(|_| "invalid edge CAS credential or workstation header".to_owned())?
+        .header(ACCEPT, "application/json")
+        .body(payload)
+        .send()
+        .map_err(|error| format!("edge CAS request failed: {}", super::error_kind(&error)))?;
         let status = response.status().as_u16();
         if response
             .content_length()
@@ -651,7 +666,7 @@ mod tests {
         let mut paths = RuntimePaths::discover().unwrap();
         paths.config_dir = root.clone();
         paths.config_file = root.join("config.json");
-        let err = EdgeCasClient::from_paths(&paths).err().expect("must fail");
+        let err = EdgeCasClient::from_paths(&paths).expect_err("must fail");
         assert!(matches!(err, EdgeCasInitError::Config(_)));
         assert!(!paths.config_file.exists());
         let _ = std::fs::remove_dir_all(&root);

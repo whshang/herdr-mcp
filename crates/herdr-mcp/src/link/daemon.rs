@@ -84,12 +84,12 @@ const DAEMON_MAX_SILENCE_MS: i64 = 90_000;
 const DAEMON_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const DAEMON_DRAIN_MS: u64 = 5_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LinkDaemonConfig {
     pub edge_url: String,
     pub workstation_id: String,
     pub device_name: Option<String>,
-    pub link_token: String,
+    pub device_auth: crate::device_auth::DeviceAuthMaterial,
     pub runtime_token: String,
     pub runtime_endpoint: String,
     pub runtime_generation: String,
@@ -103,6 +103,30 @@ pub struct LinkDaemonConfig {
     pub link_upstream_origin: Option<String>,
     pub preferred_route_kind: Option<super::ladder::TransportRouteKind>,
     pub ladder: Option<super::ladder::TransportLadder>,
+}
+
+impl std::fmt::Debug for LinkDaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkDaemonConfig")
+            .field("edge_url", &self.edge_url)
+            .field("workstation_id", &self.workstation_id)
+            .field("device_name", &self.device_name)
+            .field("device_auth", &self.device_auth)
+            .field("runtime_token", &"[REDACTED]")
+            .field("runtime_endpoint", &self.runtime_endpoint)
+            .field("runtime_generation", &self.runtime_generation)
+            .field("runtime_version", &self.runtime_version)
+            .field("contract_epoch", &self.contract_epoch)
+            .field("contract_hash", &self.contract_hash)
+            .field("runtime_control_path", &self.runtime_control_path)
+            .field("runtime_status_path", &self.runtime_status_path)
+            .field("runtime_control_poll_ms", &self.runtime_control_poll_ms)
+            .field("public_origin", &self.public_origin)
+            .field("link_upstream_origin", &self.link_upstream_origin)
+            .field("preferred_route_kind", &self.preferred_route_kind)
+            .field("ladder", &self.ladder)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +156,7 @@ pub fn read_link_daemon_config(
     let device_name = optional_trimmed(env_map, "HERDR_DEVICE_NAME")
         .and_then(|value| crate::device_name::normalize_device_display_name(&value));
     let link_token = required(env_map, "HERDR_LINK_TOKEN")?;
+    let device_auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(link_token);
     let runtime_token = required(env_map, "HERDR_MCP_TOKEN")?;
     let runtime_endpoint = optional_trimmed(env_map, "HERDR_MCP_ENDPOINT")
         .unwrap_or_else(|| default_endpoint_for_instance(&instance));
@@ -231,7 +256,7 @@ pub fn read_link_daemon_config(
         edge_url,
         workstation_id,
         device_name,
-        link_token,
+        device_auth,
         runtime_token,
         runtime_endpoint,
         runtime_generation,
@@ -501,7 +526,7 @@ async fn run_link_daemon_with_options(
     let io_config = LinkIoConfig {
         edge_url,
         application_protocol: LINK_SUBPROTOCOL.to_owned(),
-        link_token: config.link_token.clone(),
+        device_auth: config.device_auth.clone(),
         device_name: config.device_name.clone(),
         socket: Default::default(),
         drain_ms: DAEMON_DRAIN_MS,
@@ -544,7 +569,7 @@ async fn run_link_daemon_with_options(
         &config.edge_url,
         config.link_upstream_origin.as_deref(),
         &config.runtime_endpoint,
-        &config.link_token,
+        &config.device_auth,
         &config.runtime_token,
         Arc::clone(&manager),
         sync_stop_rx,
@@ -656,7 +681,7 @@ fn spawn_tailnet_sync_task(
     edge_url: &str,
     link_upstream_origin: Option<&str>,
     runtime_endpoint: &str,
-    link_token: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
     runtime_token: &str,
     manager: Arc<RuntimeGenerationManager>,
     stop_rx: watch::Receiver<bool>,
@@ -690,7 +715,7 @@ fn spawn_tailnet_sync_task(
         match crate::tailnet_sync::TailnetSyncWorker::new(crate::tailnet_sync::TailnetSyncConfig {
             edge_origin,
             workstation_id: workstation_id.to_owned(),
-            link_token: link_token.to_owned(),
+            device_auth: device_auth.clone(),
             runtime_token: runtime_token.to_owned(),
             runtime_endpoint_resolver: resolver,
             clock: Arc::new(crate::tailnet_auth::SystemTailnetClock::new()),
@@ -1342,7 +1367,9 @@ mod tests {
             edge_url: "wss://herdr-edge-dev.example/ws".to_owned(),
             workstation_id: "dev-w1".to_owned(),
             device_name: Some("Test Mac".to_owned()),
-            link_token: "link-secret".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "link-secret",
+            ),
             runtime_token: "runtime-secret".to_owned(),
             runtime_endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
             runtime_generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
@@ -1412,7 +1439,7 @@ mod tests {
             LinkIoConfig {
                 edge_url: cfg.edge_url,
                 application_protocol: LINK_SUBPROTOCOL.to_owned(),
-                link_token: cfg.link_token,
+                device_auth: cfg.device_auth,
                 device_name: cfg.device_name,
                 socket: Default::default(),
                 drain_ms: DAEMON_DRAIN_MS,
@@ -1476,7 +1503,9 @@ mod tests {
             edge_url: "wss://herdr-edge-dev.example/ws".to_owned(),
             workstation_id: "dev-w1".to_owned(),
             device_name: None,
-            link_token: "link-secret".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "link-secret",
+            ),
             runtime_token: "runtime-secret".to_owned(),
             runtime_endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
             runtime_generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
@@ -1535,7 +1564,9 @@ mod tests {
             edge_url: "wss://herdr-edge-dev.example/ws".to_owned(),
             workstation_id: "dev-w1".to_owned(),
             device_name: None,
-            link_token: "link-secret".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "link-secret",
+            ),
             runtime_token: "runtime-secret".to_owned(),
             runtime_endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
             runtime_generation: DEFAULT_RUNTIME_GENERATION.to_owned(),
@@ -1934,7 +1965,9 @@ mod tests {
             edge_url: ws_base_url,
             workstation_id: target_dev.to_owned(),
             device_name: None,
-            link_token: link_token.to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                link_token.to_owned(),
+            ),
             runtime_token: runtime.runtime_token.clone(),
             runtime_endpoint: format!("http://{}/mcp", runtime.loopback_addr),
             runtime_generation: "rust-rrevoke-gen".to_owned(),
@@ -2126,7 +2159,9 @@ mod tests {
             edge_url: ws_base_url,
             workstation_id: target_dev.to_owned(),
             device_name: None,
-            link_token: link_token.to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                link_token.to_owned(),
+            ),
             runtime_token: runtime.runtime_token.clone(),
             runtime_endpoint: format!("http://{}/mcp", runtime.loopback_addr),
             runtime_generation: "rust-rrevoke-gen".to_owned(),
@@ -2399,7 +2434,9 @@ mod tests {
             edge_url: format!("ws://{edge_addr}/ws"),
             workstation_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
             device_name: None,
-            link_token: "p14c-link-token".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "p14c-link-token",
+            ),
             runtime_token: "p14c-runtime-token".to_owned(),
             runtime_endpoint,
             runtime_generation: DEFAULT_RUNTIME_GENERATION.to_owned(),

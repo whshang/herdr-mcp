@@ -39,7 +39,7 @@ const DIRECT_RECOVERY_PROBE_MS: u64 = 30_000;
 pub(crate) struct LinkIoConfig {
     pub edge_url: String,
     pub application_protocol: String,
-    pub link_token: String,
+    pub device_auth: crate::device_auth::DeviceAuthMaterial,
     pub device_name: Option<String>,
     pub socket: SocketDriverConfig,
     pub drain_ms: u64,
@@ -72,7 +72,9 @@ impl LinkIoConfig {
         Self {
             edge_url: edge_url.into(),
             application_protocol: LINK_SUBPROTOCOL.to_owned(),
-            link_token: link_token.into(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                link_token,
+            ),
             device_name: None,
             socket: SocketDriverConfig::default(),
             drain_ms: LINK_DEFAULT_DRAIN_MS,
@@ -118,7 +120,7 @@ impl From<RunnerError> for LinkIoError {
 pub(crate) struct SocketConnectRequest {
     pub(crate) edge_url: String,
     pub(crate) application_protocol: String,
-    pub(crate) link_token: String,
+    pub(crate) device_auth: crate::device_auth::DeviceAuthMaterial,
     pub(crate) device_name: Option<String>,
     pub(crate) attempt_id: SocketAttemptId,
     pub(crate) config: SocketDriverConfig,
@@ -180,7 +182,7 @@ impl LoopSocketConnector for ProductionSocketConnector {
         connect_socket_attempt_with_proxy(
             &request.edge_url,
             &request.application_protocol,
-            &request.link_token,
+            &request.device_auth,
             request.device_name.as_deref(),
             request.attempt_id,
             request.config,
@@ -833,7 +835,7 @@ where
         let request = SocketConnectRequest {
             edge_url: current_route.endpoint_url,
             application_protocol: self.config.application_protocol.clone(),
-            link_token: self.config.link_token.clone(),
+            device_auth: self.config.device_auth.clone(),
             device_name: self.config.device_name.clone(),
             attempt_id,
             config: self.config.socket,
@@ -1504,7 +1506,9 @@ mod tests {
         LinkIoConfig {
             edge_url: "wss://edge.test/link".to_owned(),
             application_protocol: LINK_SUBPROTOCOL.to_owned(),
-            link_token: "test-link-token".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "test-link-token",
+            ),
             device_name: None,
             socket: Default::default(),
             drain_ms,
@@ -2928,7 +2932,9 @@ mod tests {
         let request = || SocketConnectRequest {
             edge_url: "ws://127.0.0.1:9/ws/w1".to_owned(),
             application_protocol: LINK_SUBPROTOCOL.to_owned(),
-            link_token: "p14c-link-token".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "p14c-link-token",
+            ),
             device_name: None,
             attempt_id: SocketAttemptId(1),
             config: SocketDriverConfig::default(),

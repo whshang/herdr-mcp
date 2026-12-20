@@ -3760,7 +3760,10 @@ fn create_and_consume_first_pairing(
     Ok(crate::worker::EnrolledCredential {
         device_id: required_string(&payload, "device_id")?,
         workstation_id: required_string(&payload, "workstation_id")?,
-        device_secret: required_string(&payload, "device_secret")?,
+        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(required_string(
+            &payload,
+            "device_secret",
+        )?),
         recovered_existing: false,
         credential_persisted: false,
         pairing_transport: None,
@@ -3874,16 +3877,18 @@ fn verify_device_fleet_admin(
     edge_origin: &str,
     enrolled: &crate::worker::EnrolledCredential,
 ) -> Result<(), String> {
-    let response = edge_http
-        .client
-        .get(format!("{edge_origin}/devices"))
-        .bearer_auth(&enrolled.device_secret)
-        .header("x-herdr-workstation", &enrolled.workstation_id)
-        .send()
-        .map_err(|error| {
-            "canonical device credential could not be verified as fleet-admin".to_owned()
-                + &format!(": {error}")
-        })?;
+    let request = crate::device_auth::apply_blocking_device_auth(
+        edge_http.client.get(format!("{edge_origin}/devices")),
+        &enrolled.auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: Some(&enrolled.workstation_id),
+            json_content_type: false,
+        },
+    )?;
+    let response = request.send().map_err(|error| {
+        "canonical device credential could not be verified as fleet-admin".to_owned()
+            + &format!(": {error}")
+    })?;
     let status = response.status();
     let payload: Value = response.json().map_err(|_| {
         format!(
@@ -5809,7 +5814,7 @@ mod tests {
         let credential = || crate::worker::EnrolledCredential {
             device_id: device.into(),
             workstation_id: device.into(),
-            device_secret: "test-secret".into(),
+            auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("test-secret"),
             recovered_existing: false,
             credential_persisted: false,
             pairing_transport: None,

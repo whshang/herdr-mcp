@@ -3381,7 +3381,8 @@ pub(super) mod tests {
     /// (including code after a `#[cfg(test)]` helper inside an impl block).
     #[test]
     fn rejection_7_runtime_serve_and_tailnet_modules_never_load_device_credentials() {
-        const MARKER: &str = "credential_store::load";
+        const RAW_MARKER: &str = "credential_store::load";
+        const UNIFIED_MARKER: &str = "DeviceCredentialStore::load";
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for rel in [
             "mcp_http.rs",
@@ -3391,11 +3392,13 @@ pub(super) mod tests {
             "tailnet_localapi.rs",
         ] {
             let source = std::fs::read_to_string(src_dir.join(rel)).unwrap();
-            let hits = crate::test_source_scan::marker_lines(&source, MARKER);
-            assert!(
-                hits.is_empty(),
-                "production runtime file {rel} must never call {MARKER} (DG-1 B); found on lines {hits:?}"
-            );
+            for marker in [RAW_MARKER, UNIFIED_MARKER] {
+                let hits = crate::test_source_scan::marker_lines(&source, marker);
+                assert!(
+                    hits.is_empty(),
+                    "production runtime file {rel} must never call {marker} (DG-1 B); found on lines {hits:?}"
+                );
+            }
         }
     }
 

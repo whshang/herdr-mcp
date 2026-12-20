@@ -611,9 +611,9 @@ pub fn reconcile_link() -> Result<(), String> {
         "Windows Link activation cannot derive the device credential key".to_owned()
     })?;
     let account = current_account()?;
-    crate::credential_store::load(&service, &account).map_err(|error| {
-        format!("Windows Link activation cannot load enrolled device credential: {error}")
-    })?;
+    crate::device_auth::DeviceCredentialStore::load_default(&service, &account).map_err(
+        |error| format!("Windows Link activation cannot load enrolled device credential: {error}"),
+    )?;
     runtime_token()?;
 
     // A Windows service install can atomically move runtime/current while the

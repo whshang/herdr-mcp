@@ -1060,9 +1060,9 @@ fn ensure_link_installed_with_restart(restart_existing: bool) -> Result<(), Stri
         "Linux Link activation cannot derive the device credential key".to_owned()
     })?;
     let account = current_account()?;
-    crate::credential_store::load(&service, &account).map_err(|error| {
-        format!("Linux Link activation cannot load credential for {device_id}: {error}")
-    })?;
+    crate::device_auth::DeviceCredentialStore::load_default(&service, &account).map_err(
+        |error| format!("Linux Link activation cannot load credential for {device_id}: {error}"),
+    )?;
     read_runtime_token(&paths.runtime_env)?;
     match backend_for_control(&paths)? {
         LinuxBackend::SystemdUser => {
