@@ -20,7 +20,7 @@ use std::time::Duration;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "macos", test))]
-const HINT_SETUP: &str = "run `herdr-mcp permissions setup`";
+const HINT_SETUP: &str = "run `herdr-mcp permissions grant`";
 const HINT_DENIED: &str =
     "enable Full Disk Access for herdr-mcp-broker, then `herdr-mcp permissions verify`";
 #[cfg(any(target_os = "macos", test))]
@@ -1305,10 +1305,13 @@ pub enum PermissionsCommand {
     Verify,
 }
 
-pub fn run_cli(command: PermissionsCommand) -> Result<ExitCode, String> {
+pub fn run_cli(
+    command: PermissionsCommand,
+    language: crate::locale::Locale,
+) -> Result<ExitCode, String> {
     match command {
-        PermissionsCommand::Status { json } => run_status_cli(json),
-        PermissionsCommand::Grant => run_grant(),
+        PermissionsCommand::Status { json } => run_status_cli(json, language),
+        PermissionsCommand::Grant => run_grant(language),
         PermissionsCommand::Setup { upgrade_broker } => run_setup(upgrade_broker),
         PermissionsCommand::Verify => run_verify(),
     }
@@ -1320,7 +1323,7 @@ fn read_runtime_port(paths: &crate::paths::RuntimePaths) -> u16 {
         .unwrap_or_else(|_| crate::config::Config::default().runtime_port)
 }
 
-fn run_status_cli(json_output: bool) -> Result<ExitCode, String> {
+fn run_status_cli(json_output: bool, language: crate::locale::Locale) -> Result<ExitCode, String> {
     let paths = crate::paths::RuntimePaths::discover()?;
     let runtime_port = read_runtime_port(&paths);
     let snapshot =
@@ -1331,8 +1334,10 @@ fn run_status_cli(json_output: bool) -> Result<ExitCode, String> {
         println!("{rendered}");
     } else {
         let report = permission_report_from_snapshot(&paths.config_dir, &snapshot);
-        println!("status: {}", report.state.as_str());
-        println!("hint: {}", report.hint);
+        println!(
+            "{}:",
+            language.text("Host authorization", "宿主授权", "ホスト認可")
+        );
         println!(
             "authorization_state: {}",
             snapshot.authorization_state.as_str()
@@ -1340,9 +1345,6 @@ fn run_status_cli(json_output: bool) -> Result<ExitCode, String> {
         println!("ready: {}", snapshot.ready);
         println!("scope: {}", snapshot.scope);
         println!("probe: {}", snapshot.probe);
-        if let Some(probed_at_ms) = snapshot.probed_at_ms {
-            println!("probed_at_ms: {probed_at_ms}");
-        }
         if let Some(bundle_path) = snapshot.bundle_path.as_deref() {
             println!("bundle_path: {bundle_path}");
         }
@@ -1361,6 +1363,13 @@ fn run_status_cli(json_output: bool) -> Result<ExitCode, String> {
         if let Some(next_step) = snapshot.next_step.as_deref() {
             println!("next_step: {next_step}");
         }
+        println!();
+        println!(
+            "{}:",
+            language.text("Legacy broker", "兼容 broker", "互換 broker")
+        );
+        println!("status: {}", report.state.as_str());
+        println!("hint: {}", report.hint);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1516,9 +1525,10 @@ pub(crate) fn collect_status() -> Result<PermissionReport, String> {
     }
 }
 
-fn run_grant() -> Result<ExitCode, String> {
+fn run_grant(language: crate::locale::Locale) -> Result<ExitCode, String> {
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = language;
         println!("authorization_state: not_applicable");
         println!("ready: false");
         println!("scope: not_applicable");
@@ -1528,6 +1538,7 @@ fn run_grant() -> Result<ExitCode, String> {
 
     #[cfg(target_os = "macos")]
     {
+        let _ = language;
         let paths = crate::paths::RuntimePaths::discover()?;
         let runtime_port = read_runtime_port(&paths);
         let home = std::env::var_os("HOME")
@@ -1917,9 +1928,9 @@ fn permission_onboarding_copy(language: crate::locale::Locale) -> PermissionOnbo
             "権限を付与した後に `herdr-mcp permissions verify` を実行してください",
         ),
         setup: language.text(
-            "run `herdr-mcp permissions setup` to open Full Disk Access settings",
-            "运行 `herdr-mcp permissions setup` 打开“完全磁盘访问权限”设置",
-            "`herdr-mcp permissions setup` を実行して「フルディスクアクセス」設定を開いてください",
+            "run `herdr-mcp permissions grant` to open Full Disk Access settings",
+            "运行 `herdr-mcp permissions grant` 打开“完全磁盘访问权限”设置",
+            "`herdr-mcp permissions grant` を実行して「フルディスクアクセス」設定を開いてください",
         ),
         open_error: language.text(
             "macOS permissions: could not open Full Disk Access settings",
@@ -2472,7 +2483,7 @@ mod tests {
         assert!(
             PermissionState::NeedsSetup
                 .hint()
-                .contains("permissions setup")
+                .contains("permissions grant")
         );
         assert!(PermissionState::Timeout.hint().contains("2s"));
         assert!(
@@ -2496,7 +2507,7 @@ mod tests {
             "not applicable: this command manages macOS privacy/TCC permissions"
         );
         assert!(!HINT_NOT_APPLICABLE.contains("Full Disk Access"));
-        assert!(!HINT_NOT_APPLICABLE.contains("permissions setup"));
+        assert!(!HINT_NOT_APPLICABLE.contains("permissions grant"));
         assert!(!HINT_NOT_APPLICABLE.contains("permissions verify"));
     }
 
@@ -2514,7 +2525,7 @@ mod tests {
             assert!(!copy.locate_error.trim().is_empty());
             assert!(!copy.state_error.trim().is_empty());
             assert!(copy.verify.contains("herdr-mcp permissions verify"));
-            assert!(copy.setup.contains("herdr-mcp permissions setup"));
+            assert!(copy.setup.contains("herdr-mcp permissions grant"));
             assert!(!copy.target.trim().is_empty());
             assert!(!copy.open_error.trim().is_empty());
         }

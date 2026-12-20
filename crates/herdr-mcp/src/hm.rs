@@ -277,7 +277,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         name: "attach",
         alias: Some("terminal attach"),
         usage: "attach <target> [--observe | --write] [--history <n>] [--allow-submit] [--allow-interrupt]",
-        summary: "attach to a local Core terminal (observe default; --write receipt-only; detach: ctrl+\\)",
+        summary: "attach to a Core terminal (observe default; --write receipt-only; detach: ctrl+\\)",
         status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: true,
@@ -387,7 +387,7 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         group: CommandGroupId::Talk,
         name: "agent",
         alias: None,
-        usage: "agent dispatch|inbox ...",
+        usage: "agent dispatch|inbox|status|ack|reclaim ...",
         summary: "dispatch an agent task or read agent inbox",
         status: CommandStatus::Implemented,
         mutating: true,
@@ -490,7 +490,17 @@ pub const COMMAND_CATALOG: &[CommandSpec] = &[
         name: "permissions",
         alias: None,
         usage: "permissions status|verify",
-        summary: "inspect/verify permissions (setup stays on herdr-mcp)",
+        summary: "inspect/verify permissions (grant/setup stay on herdr-mcp)",
+        status: CommandStatus::Implemented,
+        mutating: false,
+        allows_on_device: false,
+    },
+    CommandSpec {
+        group: CommandGroupId::More,
+        name: "version",
+        alias: None,
+        usage: "version",
+        summary: "print hm/herdr-mcp runtime version and contract",
         status: CommandStatus::Implemented,
         mutating: false,
         allows_on_device: false,
@@ -522,7 +532,8 @@ fn herdr_mcp_only_next_step(name: &str) -> Option<&'static str> {
         | "native-host" | "extension-host" | "worker" | "connector" | "automation"
         | "candidate" | "dev" | "artifact" | "browser-page" | "semantic" | "continuity"
         | "qualification" | "instance" | "config" | "scan" | "network" | "webchat" | "memory"
-        | "mcp-stdio" | "lang" | "profile" => Some("--help"),
+        | "mcp-stdio" | "lang" | "profile" | "host" | "extension" | "agent-skill"
+        | "git-filter" => Some("--help"),
         _ => None,
     }
 }
@@ -1247,6 +1258,30 @@ pub(crate) fn execute_with_context(
     execute_inner(args, stdout_is_tty, Some(ctx))
 }
 
+struct ScopedInstanceEnv {
+    prev: Option<std::ffi::OsString>,
+}
+
+impl ScopedInstanceEnv {
+    fn enter(instance: Option<&str>) -> Option<Self> {
+        let name = instance?;
+        let prev = std::env::var_os("HERDR_MCP_INSTANCE");
+        unsafe { std::env::set_var("HERDR_MCP_INSTANCE", name) };
+        Some(Self { prev })
+    }
+}
+
+impl Drop for ScopedInstanceEnv {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var("HERDR_MCP_INSTANCE", v),
+                None => std::env::remove_var("HERDR_MCP_INSTANCE"),
+            }
+        }
+    }
+}
+
 fn execute_inner(
     args: &[String],
     stdout_is_tty: bool,
@@ -1270,18 +1305,31 @@ fn execute_inner(
         }
     };
 
-    // `--help` / `-h` flag defaults to human-readable text even when piped,
-    // unless `--json` was explicitly passed. `hm help` (verb form) follows the
-    // standard TTY/piped rule.
-    let help_flag_format = if extracted.explicit_json {
+    let _instance_guard = if injected_ctx.is_none() {
+        ScopedInstanceEnv::enter(extracted.instance.as_deref())
+    } else {
+        None
+    };
+
+    // `--help` / `-h` and `--version` / `-V` default to human-readable text even
+    // when piped, unless `--json` was explicitly passed.
+    let flag_format = if extracted.explicit_json {
         OutputFormat::Json
     } else {
         OutputFormat::Text
     };
-    let standard_format = OutputFormat::resolve(extracted.explicit_json, stdout_is_tty);
+    let standard_format = if extracted.explicit_text {
+        OutputFormat::Text
+    } else {
+        OutputFormat::resolve(extracted.explicit_json, stdout_is_tty)
+    };
 
     if extracted.help_flag {
-        return handle_help(&extracted.positionals, help_flag_format);
+        let topic = extract_help_topic_for_flag(&extracted.positionals);
+        return handle_help(&topic, flag_format);
+    }
+    if extracted.version_flag {
+        return handle_version(flag_format);
     }
 
     let Some(first) = extracted.positionals.first().map(String::as_str) else {
@@ -1301,7 +1349,7 @@ fn execute_inner(
             "retryable": false,
             "fallback_allowed": false,
             "message": format!("unknown option '{}'", sanitize_for_message(first)),
-            "next_step": "Run 'hm --help' to see supported global options and commands.",
+            "next_step": "Run 'hm --help' to see global options and commands.",
         });
         return project_tool_response("hm", None, raw, standard_format);
     }
@@ -1315,10 +1363,34 @@ fn execute_inner(
     )
 }
 
+fn extract_help_topic_for_flag(positionals: &[String]) -> Vec<String> {
+    let Some(first) = positionals.first() else {
+        return Vec::new();
+    };
+    if first.starts_with('-') || first == "--" {
+        return Vec::new();
+    }
+    let mut topic = vec![first.clone()];
+    if let Some(second) = positionals.get(1)
+        && !second.starts_with('-')
+        && second != "--"
+        && matches!(
+            first.as_str(),
+            "terminal" | "file" | "agent" | "device" | "machine" | "permissions"
+        )
+    {
+        topic.push(second.clone());
+    }
+    topic
+}
+
 #[derive(Debug)]
 struct GlobalFlags {
     explicit_json: bool,
+    explicit_text: bool,
     help_flag: bool,
+    version_flag: bool,
+    instance: Option<String>,
     on_device: Option<String>,
     positionals: Vec<String>,
 }
@@ -1334,7 +1406,10 @@ struct FlagParseError {
 
 fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, FlagParseError> {
     let mut explicit_json = false;
+    let mut explicit_text = false;
     let mut help_flag = false;
+    let mut version_flag = false;
+    let mut instance: Option<String> = None;
     let mut on_device: Option<String> = None;
     let mut positionals = Vec::with_capacity(args.len());
     let mut index = 0;
@@ -1344,13 +1419,14 @@ fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, FlagParseError> 
         if arg == "--" {
             break;
         }
-        if arg == "--json" {
+        if arg == "--json" || arg == "--format=json" {
             explicit_json = true;
             break;
         }
     }
 
     let mut seen_json = false;
+    let mut seen_text = false;
     while index < args.len() {
         let arg = args[index].as_str();
         if arg == "--" {
@@ -1368,11 +1444,195 @@ fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, FlagParseError> 
                         next_step: "Pass '--json' at most once.".to_owned(),
                     });
                 }
+                if seen_text {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "cannot combine '--json' with '--text'".to_owned(),
+                        next_step: "Pass either '--json' or '--text', not both.".to_owned(),
+                    });
+                }
                 seen_json = true;
+                index += 1;
+            }
+            "--text" => {
+                if seen_text {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "duplicate '--text' flag".to_owned(),
+                        next_step: "Pass '--text' at most once.".to_owned(),
+                    });
+                }
+                if seen_json {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "cannot combine '--text' with '--json'".to_owned(),
+                        next_step: "Pass either '--text' or '--json', not both.".to_owned(),
+                    });
+                }
+                seen_text = true;
+                explicit_text = true;
+                index += 1;
+            }
+            "--format" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "'--format' requires 'text' or 'json'".to_owned(),
+                        next_step: "Pass '--format text' or '--format json'.".to_owned(),
+                    });
+                };
+                match value.as_str() {
+                    "json" => {
+                        if seen_text {
+                            return Err(FlagParseError {
+                                explicit_json,
+                                code: "invalid_argument",
+                                target: None,
+                                message: "cannot combine '--format json' with '--text'".to_owned(),
+                                next_step: "Pass either '--json' or '--text', not both.".to_owned(),
+                            });
+                        }
+                        seen_json = true;
+                    }
+                    "text" => {
+                        if seen_json {
+                            return Err(FlagParseError {
+                                explicit_json,
+                                code: "invalid_argument",
+                                target: None,
+                                message: "cannot combine '--format text' with '--json'".to_owned(),
+                                next_step: "Pass either '--text' or '--json', not both.".to_owned(),
+                            });
+                        }
+                        seen_text = true;
+                        explicit_text = true;
+                    }
+                    other => {
+                        return Err(FlagParseError {
+                            explicit_json,
+                            code: "invalid_argument",
+                            target: None,
+                            message: format!(
+                                "invalid '--format' value '{}': expected 'text' or 'json'",
+                                sanitize_for_message(other)
+                            ),
+                            next_step: "Pass '--format text' or '--format json'.".to_owned(),
+                        });
+                    }
+                }
+                index += 2;
+            }
+            value if value.starts_with("--format=") => {
+                let fmt_val = &value["--format=".len()..];
+                match fmt_val {
+                    "json" => {
+                        if seen_text {
+                            return Err(FlagParseError {
+                                explicit_json,
+                                code: "invalid_argument",
+                                target: None,
+                                message: "cannot combine '--format=json' with '--text'".to_owned(),
+                                next_step: "Pass either '--json' or '--text', not both.".to_owned(),
+                            });
+                        }
+                        seen_json = true;
+                    }
+                    "text" => {
+                        if seen_json {
+                            return Err(FlagParseError {
+                                explicit_json,
+                                code: "invalid_argument",
+                                target: None,
+                                message: "cannot combine '--format=text' with '--json'".to_owned(),
+                                next_step: "Pass either '--text' or '--json', not both.".to_owned(),
+                            });
+                        }
+                        seen_text = true;
+                        explicit_text = true;
+                    }
+                    other => {
+                        return Err(FlagParseError {
+                            explicit_json,
+                            code: "invalid_argument",
+                            target: None,
+                            message: format!(
+                                "invalid '--format' value '{}': expected 'text' or 'json'",
+                                sanitize_for_message(other)
+                            ),
+                            next_step: "Pass '--format=text' or '--format=json'.".to_owned(),
+                        });
+                    }
+                }
                 index += 1;
             }
             "-h" | "--help" => {
                 help_flag = true;
+                index += 1;
+            }
+            "-V" | "--version" => {
+                version_flag = true;
+                index += 1;
+            }
+            "--instance" | "-i" => {
+                if instance.is_some() {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "duplicate '--instance' flag".to_owned(),
+                        next_step: "Specify '--instance <name>' at most once.".to_owned(),
+                    });
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "'--instance' requires an instance name".to_owned(),
+                        next_step: "Pass an instance name such as '--instance uat'.".to_owned(),
+                    });
+                };
+                if let Err(reason) = crate::instance::InstanceId::parse(value) {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: reason,
+                        next_step: "Pass a valid instance name (letters, digits, '-' or '_'; not 'server').".to_owned(),
+                    });
+                }
+                instance = Some(value.clone());
+                index += 2;
+            }
+            value if value.starts_with("--instance=") => {
+                if instance.is_some() {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: "duplicate '--instance' flag".to_owned(),
+                        next_step: "Specify '--instance <name>' at most once.".to_owned(),
+                    });
+                }
+                let inst_val = &value["--instance=".len()..];
+                if let Err(reason) = crate::instance::InstanceId::parse(inst_val) {
+                    return Err(FlagParseError {
+                        explicit_json,
+                        code: "invalid_argument",
+                        target: None,
+                        message: reason,
+                        next_step: "Pass a valid instance name (letters, digits, '-' or '_'; not 'server').".to_owned(),
+                    });
+                }
+                instance = Some(inst_val.to_owned());
                 index += 1;
             }
             "--on" => {
@@ -1448,10 +1708,33 @@ fn extract_global_flags(args: &[String]) -> Result<GlobalFlags, FlagParseError> 
 
     Ok(GlobalFlags {
         explicit_json: seen_json,
+        explicit_text,
         help_flag,
+        version_flag,
+        instance,
         on_device,
         positionals,
     })
+}
+
+fn handle_version(format: OutputFormat) -> HmResponse {
+    let version = crate::runtime_meta::runtime_version();
+    let channel = crate::runtime_meta::runtime_channel();
+    let (epoch, tool_count, hash) = match crate::contract::identity() {
+        Ok(c) => (c.epoch, c.tool_count, c.hash),
+        Err(_) => (0, 0, String::new()),
+    };
+    let raw = json!({
+        "ok": true,
+        "runtime": "hm",
+        "version": version,
+        "channel": channel,
+        "contract_epoch": epoch,
+        "tool_count": tool_count,
+        "state_schema": crate::state_store::SCHEMA_VERSION,
+        "contract_hash": hash,
+    });
+    project_tool_response("version", None, raw, format)
 }
 
 fn find_spec(verb: &str) -> Option<&'static CommandSpec> {
@@ -1471,18 +1754,21 @@ fn handle_help(topic: &[String], format: OutputFormat) -> HmResponse {
         return project_tool_response("help", None, payload, format);
     }
 
-    let spec = match topic {
-        [verb] => find_spec(verb.as_str()),
-        [ns, sub] if ns == "terminal" => find_terminal_subverb_spec(sub.as_str()),
-        [verb, _] => {
-            // Allow `hm help file read` style lookup on multi-subcommand verbs.
-            if matches!(
-                verb.as_str(),
-                "file" | "agent" | "device" | "machine" | "permissions"
-            ) {
-                find_spec(verb.as_str())
+    let (spec, subtopic) = match topic {
+        [verb] => (find_spec(verb.as_str()), None),
+        [ns, sub] if ns == "terminal" => (find_terminal_subverb_spec(sub.as_str()), None),
+        [verb, sub] => {
+            let allowed = match verb.as_str() {
+                "file" => &["read", "write", "edit"][..],
+                "agent" => &["dispatch", "inbox", "status", "ack", "reclaim"][..],
+                "device" | "machine" => &["ls"][..],
+                "permissions" => &["status", "verify"][..],
+                _ => &[][..],
+            };
+            if allowed.contains(&sub.as_str()) {
+                (find_spec(verb.as_str()), Some(sub.as_str()))
             } else {
-                None
+                (None, None)
             }
         }
         _ => {
@@ -1505,12 +1791,22 @@ fn handle_help(topic: &[String], format: OutputFormat) -> HmResponse {
         return unknown_command_response(&name, format);
     };
 
+    let details = command_help_details(spec.name, subtopic);
+    let options_json: Vec<Value> = details
+        .options
+        .iter()
+        .map(|(flag, desc)| json!({ "flag": flag, "description": desc }))
+        .collect();
+    let examples_json: Vec<Value> = details.examples.iter().map(|e| json!(e)).collect();
+    let notes_json: Vec<Value> = details.notes.iter().map(|n| json!(n)).collect();
+
     let raw = json!({
         "ok": true,
         "runtime": "hm",
         "message": format!("hm {}: {}", spec.usage, spec.summary),
         "data": {
             "command": spec.name,
+            "subcommand": subtopic,
             "group": spec.group.id(),
             "group_title": spec.group.title(),
             "alias": spec.alias,
@@ -1519,9 +1815,284 @@ fn handle_help(topic: &[String], format: OutputFormat) -> HmResponse {
             "status": spec.status.as_str(),
             "mutating": spec.mutating,
             "allows_on_device": spec.allows_on_device,
+            "options": options_json,
+            "examples": examples_json,
+            "notes": notes_json,
         },
     });
     project_tool_response("help", None, raw, format)
+}
+
+struct CommandHelpDetails {
+    options: &'static [(&'static str, &'static str)],
+    examples: &'static [&'static str],
+    notes: &'static [&'static str],
+}
+
+fn command_help_details(verb: &str, _sub: Option<&str>) -> CommandHelpDetails {
+    match verb {
+        "run" => CommandHelpDetails {
+            options: &[
+                ("--cwd <path>", "Working directory for the new terminal"),
+                (
+                    "--endpoint <alias>",
+                    "Explicit backend endpoint alias (core, tui, tmux, rex, pty)",
+                ),
+                ("--name <name>", "Optional terminal name (Core)"),
+                ("--label <k=v>", "Optional Core label metadata (Core only)"),
+                (
+                    "--expected-generation <gen>",
+                    "Guard against endpoint restart",
+                ),
+            ],
+            examples: &[
+                "hm run --cwd /tmp -- echo hello",
+                "hm run --endpoint pty --cwd /tmp -- bash -lc 'ls'",
+            ],
+            notes: &["Records a durable creation receipt so subsequent send/keys/kill/rm succeed."],
+        },
+        "ls" => CommandHelpDetails {
+            options: &[
+                ("--all", "Include finished Core terminals"),
+                ("--limit <n>", "Maximum terminals returned"),
+                ("--endpoint <alias>", "Filter to one endpoint alias"),
+            ],
+            examples: &["hm ls", "hm ls --all --limit 20", "hm ls tui"],
+            notes: &["Metadata only; never reads screen contents."],
+        },
+        "get" => CommandHelpDetails {
+            options: &[
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Require matching endpoint generation",
+                ),
+            ],
+            examples: &["hm get core:t7", "hm get tui:w1:p1"],
+            notes: &["Returns canonical target, terminal_ref, and object_generation."],
+        },
+        "attach" => CommandHelpDetails {
+            options: &[
+                ("--observe", "Read-only observe mode (default)"),
+                (
+                    "--write",
+                    "Interactive writer mode (receipt-owned Core terminals only)",
+                ),
+                ("--allow-submit", "Allow Enter/submit keys in writer mode"),
+                (
+                    "--allow-interrupt",
+                    "Allow Ctrl+C/interrupt keys in writer mode",
+                ),
+                ("--history <n>", "Initial scrollback lines"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &[
+                "hm attach core:t7",
+                "hm attach core:t7 --write --allow-submit",
+            ],
+            notes: &["Supports Core terminals only (local or tailnet). Detach with Ctrl+\\."],
+        },
+        "read" => CommandHelpDetails {
+            options: &[
+                (
+                    "--history",
+                    "Read bounded scrollback instead of visible screen",
+                ),
+                ("--lines <n>", "Maximum lines to return"),
+                ("--max-bytes <n>", "Maximum bytes to return"),
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &["hm read core:t7", "hm read tui:w1:p1 --history --lines 100"],
+            notes: &[],
+        },
+        "search" => CommandHelpDetails {
+            options: &[
+                ("--history", "Search bounded scrollback"),
+                ("--case-sensitive", "Case-sensitive literal match"),
+                ("--lines <n>", "Lines per pane to scan"),
+                ("--max-bytes <n>", "Max bytes per pane"),
+                ("--max-matches <n>", "Max matches to return"),
+                ("--max-panes <n>", "Max panes to scan"),
+            ],
+            examples: &["hm search core \"error\"", "hm search tui:w1:p1 \"PASS\""],
+            notes: &[],
+        },
+        "kill" | "rm" => CommandHelpDetails {
+            options: &[
+                ("--confirm", "Required confirmation flag"),
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &["hm kill core:t7 --confirm", "hm rm core:t7 --confirm"],
+            notes: &["Receipt-owned terminals only."],
+        },
+        "label" => CommandHelpDetails {
+            options: &[
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &["hm label core:t7 worker-a"],
+            notes: &["Receipt-owned Core and tmux terminals."],
+        },
+        "send" => CommandHelpDetails {
+            options: &[
+                ("--if <idle|working>", "Require matching OSC 7501 status"),
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &[
+                "hm send core:t7 \"cargo test\"",
+                "hm send core:t7 \"ls\" --if idle",
+            ],
+            notes: &["Receipt-owned terminals only."],
+        },
+        "keys" => CommandHelpDetails {
+            options: &[
+                ("--allow-submit", "Required for Enter/Return/Ctrl+M/Ctrl+J"),
+                (
+                    "--allow-interrupt",
+                    "Required for Ctrl+C/Ctrl+D/Ctrl+Z/Ctrl+\\",
+                ),
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &[
+                "hm keys core:t7 Enter --allow-submit",
+                "hm keys core:t7 ctrl+c --allow-interrupt",
+            ],
+            notes: &[],
+        },
+        "interrupt" => CommandHelpDetails {
+            options: &[
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &["hm interrupt core:t7"],
+            notes: &["Sends Ctrl+C through the explicit interrupt gate."],
+        },
+        "wait" => CommandHelpDetails {
+            options: &[
+                ("--for <text>", "Expected literal text (or --output <text>)"),
+                ("--timeout-ms <ms>", "Wait budget (clamped to 20000ms)"),
+                ("--history", "Check scrollback instead of visible screen"),
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &["hm wait core:t7 --for \"PASS\" --timeout-ms 10000"],
+            notes: &["Timeout returns ok:true with wait.outcome=checkpoint (exit 0)."],
+        },
+        "put" => CommandHelpDetails {
+            options: &[
+                ("--endpoint <alias>", "Disambiguate endpoint alias"),
+                (
+                    "--expected-generation <gen>",
+                    "Pin expected terminal generation",
+                ),
+            ],
+            examples: &["hm put core:t7 ./notes.txt"],
+            notes: &["Validates source path against allowed workspace roots."],
+        },
+        "agent" => CommandHelpDetails {
+            options: &[
+                (
+                    "--parent <target>",
+                    "Parent terminal target (dispatch / inbox)",
+                ),
+                (
+                    "--idempotency-key <key>",
+                    "Stable idempotency key (dispatch)",
+                ),
+                ("--wait", "Wait for idle/done/blocked (dispatch)"),
+                (
+                    "--timeout-ms <ms>",
+                    "Wait timeout clamped to 20000ms (dispatch)",
+                ),
+                ("--workspace-id <id>", "Filter inbox by workspace (inbox)"),
+                (
+                    "--include-acknowledged",
+                    "Include acknowledged tasks (inbox)",
+                ),
+                ("--limit <1..=100>", "Max inbox entries (inbox)"),
+                ("--task-id <id>", "Target task id (status/ack/reclaim)"),
+            ],
+            examples: &[
+                "hm agent dispatch tui:w1:p2 \"fix tests\" --parent tui:w1:p1 --idempotency-key k1",
+                "hm agent inbox --limit 10",
+                "hm agent status task_123",
+                "hm agent ack task_123",
+            ],
+            notes: &[],
+        },
+        "exec" => CommandHelpDetails {
+            options: &[
+                ("--cwd <path>", "Working directory inside allowed roots"),
+                ("--timeout-ms <ms>", "Execution timeout (max 60000ms)"),
+            ],
+            examples: &["hm exec --cwd /tmp -- ls -la"],
+            notes: &["Refuses macOS TCC protected roots pre-launch."],
+        },
+        "file" => CommandHelpDetails {
+            options: &[
+                ("--old <text>", "Exact old text (file edit)"),
+                ("--new <text>", "Replacement text (file edit)"),
+                (
+                    "--idempotency-key <key>",
+                    "Durable idempotency key (write/edit)",
+                ),
+                ("--confirm-dirty", "Allow write/edit on dirty git worktree"),
+                ("--confirm-busy", "Allow write/edit while agent is working"),
+            ],
+            examples: &[
+                "hm file read ./README.md",
+                "printf 'hi\\n' | hm file write ./note.txt --idempotency-key w1",
+                "hm file edit ./note.txt --old hi --new bye --idempotency-key e1",
+            ],
+            notes: &[],
+        },
+        "events" => CommandHelpDetails {
+            options: &[
+                ("--since <cursor>", "Resume from event cursor"),
+                ("--limit <n>", "Max events returned"),
+            ],
+            examples: &["hm events --since 0 --limit 50"],
+            notes: &[],
+        },
+        "version" => CommandHelpDetails {
+            options: &[("--json", "Emit machine-readable version metadata")],
+            examples: &["hm version", "hm --version"],
+            notes: &[],
+        },
+        _ => CommandHelpDetails {
+            options: &[("--json", "Emit machine-readable JSON output")],
+            examples: &[],
+            notes: &[],
+        },
+    }
 }
 
 fn dispatch_verb(
@@ -1642,6 +2213,21 @@ fn dispatch_spec(
             "status" => handle_status(rest, on_device, format, ctx),
             "doctor" => daily::handle_doctor(rest, on_device, format, ctx),
             "permissions" => daily::handle_permissions(spec, rest, on_device, format, ctx),
+            "version" => {
+                if let Some(unexpected) = rest.first() {
+                    return usage_error_response(
+                        "version",
+                        on_device,
+                        format!(
+                            "unexpected argument '{}' for 'hm version'",
+                            sanitize_for_message(unexpected)
+                        ),
+                        "Usage: hm version [--json]",
+                        format,
+                    );
+                }
+                handle_version(format)
+            }
             _ => planned_unsupported_response(spec, spec.name, on_device, format),
         };
     }
@@ -1656,58 +2242,8 @@ fn dispatch_planned_spec(
     format: OutputFormat,
 ) -> HmResponse {
     // Validate subcommand groups first so typos produce exit 2 (`unknown_command` / `invalid_argument`).
-    match spec.name {
-        "file" => {
-            return dispatch_subcommand(
-                spec,
-                rest,
-                &["read", "write", "edit"],
-                &[],
-                on_device,
-                format,
-            );
-        }
-        "agent" => {
-            let Some(sub) = rest.first().map(String::as_str) else {
-                return missing_subcommand_response(spec, &["dispatch", "inbox"], format);
-            };
-            if sub == "dispatch" {
-                let target_arg = first_non_flag_before_dash(&rest[1..]);
-                let target =
-                    match validate_optional_target("agent dispatch", target_arg, on_device, format)
-                    {
-                        Ok(target) => target,
-                        Err(err_resp) => return err_resp,
-                    };
-                return planned_unsupported_response(
-                    spec,
-                    "agent dispatch",
-                    target.as_deref(),
-                    format,
-                );
-            }
-            if sub == "inbox" {
-                return planned_unsupported_response(spec, "agent inbox", on_device, format);
-            }
-            return unknown_command_response(&format!("agent {sub}"), format);
-        }
-        "device" => {
-            return dispatch_subcommand(spec, rest, &["ls"], &[], on_device, format);
-        }
-        "machine" => {
-            return dispatch_subcommand(spec, rest, &["ls"], &[], on_device, format);
-        }
-        "permissions" => {
-            return dispatch_subcommand(
-                spec,
-                rest,
-                &["status", "verify"],
-                &[("setup", "herdr-mcp permissions setup")],
-                on_device,
-                format,
-            );
-        }
-        _ => {}
+    if spec.name == "machine" {
+        return dispatch_subcommand(spec, rest, &["ls"], on_device, format);
     }
 
     // Validate target syntax before reporting `unsupported` so invalid target
@@ -1729,7 +2265,6 @@ fn dispatch_subcommand(
     spec: &'static CommandSpec,
     rest: &[String],
     allowed: &[&str],
-    herdr_mcp_only: &[(&str, &str)],
     on_device: Option<&str>,
     format: OutputFormat,
 ) -> HmResponse {
@@ -1739,20 +2274,6 @@ fn dispatch_subcommand(
     if allowed.contains(&sub) {
         let command = format!("{} {sub}", spec.name);
         return planned_unsupported_response(spec, &command, on_device, format);
-    }
-    if let Some((_, replacement)) = herdr_mcp_only.iter().find(|(name, _)| *name == sub) {
-        let command = format!("{} {sub}", spec.name);
-        let raw = json!({
-            "ok": false,
-            "code": "unsupported",
-            "runtime": "hm",
-            "delivery_state": "not_delivered",
-            "retryable": false,
-            "fallback_allowed": false,
-            "message": format!("'{command}' is intentionally kept on 'herdr-mcp' and not exposed on 'hm'"),
-            "next_step": format!("Run '{replacement}' instead."),
-        });
-        return project_tool_response(&command, on_device, raw, format);
     }
     unknown_command_response(&format!("{} {sub}", spec.name), format)
 }
@@ -1987,7 +2508,7 @@ fn cross_device_unsupported_response(
             "cross-device routing to '{}' is not yet implemented for 'hm {command}'; local fallback is forbidden",
             sanitize_for_message(&device.normalized_device)
         ),
-        "next_step": "Run against a local endpoint without '--on' or '<device>/' (cross-device read arrives in H1-5).",
+        "next_step": "Run against a local endpoint without '--on' or '<device>/'.",
         "data": {
             "reason": "cross_device_routing_unimplemented",
             "resolved_selector": {
@@ -3714,21 +4235,9 @@ fn handle_search(
 
     let (selector_raw, query) = match positionals.as_slice() {
         [] => {
-            if let Some(dev) = on_device {
-                let resolved = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
-                return cross_device_unsupported_response(
-                    "search",
-                    &resolved,
-                    None,
-                    "none",
-                    endpoint_flag.as_deref(),
-                    &resolved.normalized_device,
-                    format,
-                );
-            }
             return usage_error_response(
                 "search",
-                None,
+                on_device,
                 "'hm search' requires a query (and an explicit selector for Core/TUI)",
                 "Usage: hm search [core|tui|<alias>|<target>] <query>",
                 format,
@@ -4562,6 +5071,8 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "conflicting_target_routing"
         | "ambiguous_backend"
         | "ambiguous_machine"
+        | "ambiguous_endpoint"
+        | "ambiguous_target"
         | "cross_plane_target_refused"
         | "schema_error" => exit_code::USAGE,
 
@@ -4607,7 +5118,13 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "secret_path"
         | "secret_path_denied"
         | "outside_managed_roots"
+        | "path_outside_allowed_roots"
         | "symlink_escape"
+        | "symlink_not_allowed"
+        | "path_escape_refused"
+        | "insecure_permissions"
+        | "tmux_hooks_present"
+        | "tmux_hook_check_failed"
         | "operational_root_mutation_unsupported"
         | "agent_working"
         | "file_dirty_confirmation_required"
@@ -4631,6 +5148,11 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "deadline_exceeded"
         | "core_timeout"
         | "tui_timeout"
+        | "tmux_timeout"
+        | "rex_timeout"
+        | "pty_timeout"
+        | "request_timeout"
+        | "remote_tui_timeout"
         | "timeout"
         | "exec_timeout"
         | "idempotency_in_flight"
@@ -4660,6 +5182,15 @@ pub fn exit_code_for_payload(payload: &Value) -> u8 {
         | "herdr_core_windows_ipc_unverified"
         | "herdr_tui_unreachable"
         | "herdr_tui_socket_unconfigured"
+        | "tui_unconfigured"
+        | "endpoint_not_registered"
+        | "herdr_cli_unavailable"
+        | "hc_machine_unreachable"
+        | "hc_machine_not_connected"
+        | "remote_tui_unreachable"
+        | "rex_unreachable"
+        | "tmux_unreachable"
+        | "runtime_backend_drift"
         | "tmux_not_installed"
         | "pty_unavailable"
         | "terminal_runtime_not_configured"
@@ -4761,19 +5292,19 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         | "automation_device_not_routable"
         | "target_not_routable"
         | "workstation_offline" => {
-            "Verify the target device is active, enabled, and online in 'herdr-mcp device list' before retrying; local fallback is forbidden.".to_owned()
+            "Verify the target device is active, enabled, and online in 'hm device ls' before retrying; local fallback is forbidden.".to_owned()
         }
         "device_not_found" => {
-            "Run 'herdr-mcp device list' to inspect enrolled herdr-mcp devices (only enrolled devices are valid targets; local fallback is forbidden).".to_owned()
+            "Run 'hm device ls' to inspect enrolled herdr-mcp devices (only enrolled devices are valid targets; local fallback is forbidden).".to_owned()
         }
         "device_ambiguous" => {
-            "Disambiguate the target using its canonical 'dev_...' device_id from 'herdr-mcp device list'.".to_owned()
+            "Disambiguate the target using its canonical 'dev_...' device_id from 'hm device ls'.".to_owned()
         }
         "device_offline" | "device_paused" | "device_unavailable" => {
             "Verify the target device's herdr-mcp Link is online and enabled before retrying; local fallback is forbidden.".to_owned()
         }
         "device_revoked" | "device_suspended" => {
-            "Target device authorization is revoked or suspended; inspect 'herdr-mcp device list' before re-enrolling.".to_owned()
+            "Target device authorization is revoked or suspended; inspect 'hm device ls' before re-enrolling.".to_owned()
         }
         "device_ref_conflict" => {
             "Pass a target or opaque reference belonging to the selected device; never mix refs across devices.".to_owned()
@@ -4797,7 +5328,7 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
             "Protected (macOS TCC) root execution is refused under herdr-core; run in an unprotected workspace root instead.".to_owned()
         }
         "core_template_argv_unsupported" => {
-            "'hm run' starts programs, not herdr-core templates; launch the template with 'hm agent dispatch --spawn-kind core:<template>', or pass the same-named program's absolute path to run it instead.".to_owned()
+            "'hm run' runs executables, not herdr-core templates. Launch templates with 'herdr-mcp agent dispatch --spawn-kind core:<template> ...', or pass the executable's absolute path.".to_owned()
         }
         "protected_root_authorization_required" => {
             crate::tcc_auth::TCC_GRANT_NEXT_STEP.to_owned()
@@ -4817,8 +5348,62 @@ fn default_next_step(code: &str, delivery_state: Option<&str>) -> String {
         "herdr_tui_unreachable" | "herdr_tui_socket_unconfigured" => {
             "Start a local Herdr TUI server or verify HERDR_SOCKET_PATH, then retry (no Core fallback).".to_owned()
         }
-        "ambiguous_endpoint" => {
+        "ambiguous_endpoint" | "ambiguous_target" => {
             "Disambiguate the endpoint with '--endpoint <alias>' or pass an opaque terminal_ref from 'hm ls'.".to_owned()
+        }
+        "endpoint_not_registered" => {
+            "Verify the endpoint alias in config.json or run 'hm ls' / 'herdr-mcp doctor' to inspect registered endpoints.".to_owned()
+        }
+        "terminal_not_found" => {
+            "Run 'hm ls' to verify the target terminal still exists and pass its current target or terminal_ref.".to_owned()
+        }
+        "tmux_not_installed" => {
+            "Install tmux on the target host or target another configured terminal backend (Core/TUI/PTY).".to_owned()
+        }
+        "tmux_hooks_present" | "tmux_hook_check_failed" => {
+            "Inspect or remove unexpected tmux hooks on the target session before retrying.".to_owned()
+        }
+        "pty_unavailable" => {
+            "Check PTY support on this host or target another configured terminal backend.".to_owned()
+        }
+        "outside_managed_roots" | "path_outside_allowed_roots" => {
+            "Pass a path inside an allowed workspace root configured for this workstation.".to_owned()
+        }
+        "symlink_escape" | "symlink_not_allowed" | "path_escape_refused" => {
+            "Pass a direct non-escaping path inside the allowed workspace root.".to_owned()
+        }
+        "secret_path_denied" => {
+            "Secret and credential files are blocked; target a non-secret workspace file instead.".to_owned()
+        }
+        "insecure_permissions" => {
+            "Fix file/socket ownership and permissions (mode 0600/0700) before retrying.".to_owned()
+        }
+        "file_dirty_confirmation_required" => {
+            "Inspect git status in the workspace and re-run with '--confirm-dirty' if overwriting dirty changes is intended.".to_owned()
+        }
+        "agent_working" => {
+            "Wait for the active agent to finish or pass '--confirm-busy' if modifying a busy workspace is intended.".to_owned()
+        }
+        "single_writer_lease_conflict" => {
+            "Another writer holds the lease; wait for it to release or re-check target state with 'hm get <target>'.".to_owned()
+        }
+        "tcc_denied" | "tcc_unverified" | "macos_tcc_authorization_required" => {
+            "Run 'herdr-mcp permissions grant' on the target Mac, then re-run 'hm permissions verify'.".to_owned()
+        }
+        "service_unavailable" => {
+            "Run 'herdr-mcp status' or 'herdr-mcp service start' to verify the local runtime service.".to_owned()
+        }
+        "config_invalid" => {
+            "Run 'herdr-mcp doctor' to inspect local configuration errors.".to_owned()
+        }
+        "runtime_backend_drift" => {
+            "Run 'herdr-mcp service restart' so the running service admits the current runtime.backend configuration.".to_owned()
+        }
+        "idempotency_in_flight" => {
+            "An identical request with this idempotency key is still in flight; wait briefly and inspect target state before retrying.".to_owned()
+        }
+        "transport_interrupted" => {
+            "Transport was interrupted; inspect target state with 'hm ls' or 'hm get <target>' before deciding whether to retry.".to_owned()
         }
         "invalid_target" => {
             "Use a local target like 't7', 'core:t7', 'tui:w1:p1', or '<device>/<target>' (or '--on <device> <target>').".to_owned()
@@ -4880,9 +5465,13 @@ fn render_payload(payload: &Value, format: OutputFormat) -> (String, String) {
             (text, String::new())
         }
         OutputFormat::Text => {
-            if payload.get("ok").and_then(Value::as_bool) == Some(true) {
-                let text = match payload.get("command").and_then(Value::as_str) {
+            let cmd_name = payload.get("command").and_then(Value::as_str);
+            let is_doctor_snapshot =
+                cmd_name == Some("doctor") && payload.pointer("/data/runtime_backend").is_some();
+            if payload.get("ok").and_then(Value::as_bool) == Some(true) || is_doctor_snapshot {
+                let text = match cmd_name {
                     Some("help") => render_help_text(payload),
+                    Some("version") => render_version_text(payload),
                     Some("ls") => render_ls_text(payload),
                     Some("get") => render_get_text(payload),
                     Some("read") => render_read_text(payload),
@@ -4919,6 +5508,23 @@ fn render_payload(payload: &Value, format: OutputFormat) -> (String, String) {
     }
 }
 
+fn render_version_text(payload: &Value) -> String {
+    let data = payload.get("data").and_then(Value::as_object);
+    let version = data
+        .and_then(|d| d.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let epoch = data
+        .and_then(|d| d.get("contract_epoch"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tools = data
+        .and_then(|d| d.get("tool_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    format!("hm {version} (herdr-mcp {version}, contract epoch {epoch}, {tools} tools)\n")
+}
+
 fn render_error_text(payload: &Value) -> String {
     let code = payload
         .get("code")
@@ -4929,41 +5535,49 @@ fn render_error_text(payload: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("command failed");
     let mut out = format!("hm: error [{code}]: {message}\n");
-    if let Some(command) = payload.get("command").and_then(Value::as_str) {
-        out.push_str(&format!("  command: {command}\n"));
-    }
-    if let Some(target) = payload.get("target").and_then(Value::as_str) {
-        out.push_str(&format!("  target: {target}\n"));
-    }
-    if let Some(device_line) = format_remote_device_text_line(payload) {
-        out.push_str(&format!("  {device_line}\n"));
-    }
-    if let Some(runtime) = payload.get("runtime").and_then(Value::as_str) {
-        out.push_str(&format!("  runtime: {runtime}\n"));
-    }
-    if let Some(endpoint) = payload.get("endpoint_identity").and_then(Value::as_str) {
-        out.push_str(&format!("  endpoint_identity: {endpoint}\n"));
-    }
-    if let Some(object_generation) = payload.get("object_generation").and_then(Value::as_str) {
-        out.push_str(&format!("  object_generation: {object_generation}\n"));
-    }
-    if let Some(delivery) = payload.get("delivery_state").and_then(Value::as_str) {
-        out.push_str(&format!("  delivery_state: {delivery}\n"));
-        if is_unknown_delivery_state(delivery) {
-            out.push_str("  fallback_allowed: false\n");
-            out.push_str("  retryable: false\n");
-        }
-    }
     if let Some(next) = payload.get("next_step") {
         match next {
             Value::String(step) => out.push_str(&format!("  next: {step}\n")),
-            Value::Object(_) => {
-                if let Ok(compact) = serde_json::to_string(next) {
+            Value::Object(map) => {
+                if let Some(cmd) = map.get("command").and_then(Value::as_str) {
+                    out.push_str(&format!("  next: {cmd}\n"));
+                } else if let Some(msg) = map
+                    .get("message")
+                    .or_else(|| map.get("action"))
+                    .and_then(Value::as_str)
+                {
+                    out.push_str(&format!("  next: {msg}\n"));
+                } else if let Ok(compact) = serde_json::to_string(next) {
                     out.push_str(&format!("  next: {compact}\n"));
                 }
             }
             _ => {}
         }
+    }
+    let mut ctx_parts = Vec::new();
+    if let Some(command) = payload.get("command").and_then(Value::as_str) {
+        ctx_parts.push(format!("command={command}"));
+    }
+    if let Some(target) = payload.get("target").and_then(Value::as_str) {
+        ctx_parts.push(format!("target={target}"));
+    }
+    if let Some(runtime) = payload.get("runtime").and_then(Value::as_str) {
+        ctx_parts.push(format!("runtime={runtime}"));
+    }
+    if let Some(delivery) = payload.get("delivery_state").and_then(Value::as_str) {
+        if is_unknown_delivery_state(delivery) {
+            ctx_parts.push(format!(
+                "delivery_state: {delivery} (retryable=false, fallback_allowed=false)"
+            ));
+        } else {
+            ctx_parts.push(format!("delivery_state: {delivery}"));
+        }
+    }
+    if !ctx_parts.is_empty() {
+        out.push_str(&format!("  ctx: {}\n", ctx_parts.join(" ")));
+    }
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("  {device_line}\n"));
     }
     out
 }
@@ -5011,8 +5625,20 @@ fn help_overview_json() -> Value {
                     "description": "Emit JSON (default when stdout is not a TTY; accepted before or after the verb)",
                 },
                 {
+                    "flag": "--text / --format text|json",
+                    "description": "Force text or JSON output even when piped",
+                },
+                {
                     "flag": "--on <device>",
                     "description": "Target an enrolled herdr-mcp device (cannot be combined with <device>/<target>)",
+                },
+                {
+                    "flag": "-i, --instance <name>",
+                    "description": "Select a named herdr-mcp instance",
+                },
+                {
+                    "flag": "-V, --version",
+                    "description": "Print hm/herdr-mcp runtime version and contract",
                 },
                 {
                     "flag": "-h, --help",
@@ -5053,6 +5679,36 @@ fn render_help_text(payload: &Value) -> String {
         let mut out = format!("Usage: {usage}\n\n{summary}\n\nGroup:  {group}\nStatus: {status}\n");
         if let Some(alias) = data.get("alias").and_then(Value::as_str) {
             out.push_str(&format!("Alias:  hm {alias}\n"));
+        }
+        if let Some(options) = data.get("options").and_then(Value::as_array)
+            && !options.is_empty()
+        {
+            out.push_str("\nOptions:\n");
+            for opt in options {
+                let flag = opt.get("flag").and_then(Value::as_str).unwrap_or("");
+                let desc = opt.get("description").and_then(Value::as_str).unwrap_or("");
+                out.push_str(&format!("  {flag:<26} {desc}\n"));
+            }
+        }
+        if let Some(examples) = data.get("examples").and_then(Value::as_array)
+            && !examples.is_empty()
+        {
+            out.push_str("\nExamples:\n");
+            for ex in examples {
+                if let Some(line) = ex.as_str() {
+                    out.push_str(&format!("  {line}\n"));
+                }
+            }
+        }
+        if let Some(notes) = data.get("notes").and_then(Value::as_array)
+            && !notes.is_empty()
+        {
+            out.push_str("\nNotes:\n");
+            for note in notes {
+                if let Some(line) = note.as_str() {
+                    out.push_str(&format!("  - {line}\n"));
+                }
+            }
         }
         if status == "planned" {
             out.push_str(
@@ -5095,10 +5751,9 @@ fn render_help_text(payload: &Value) -> String {
     }
 
     out.push_str(
-        "Targets: t7, core:t7, tui:<w>:<p>, <device>/<target>, or --on <device> <target>.\n",
+        "Targets: t7, core:t7, tui:<w>:<p>, tmux:<target>, rex:<block>, pty:<id>, *_ref_v1|..., <device>/<target>, or --on <device> <target>.\n",
     );
-    out.push_str("Options: --json (default when piped; accepted before or after the verb),\n");
-    out.push_str("         --on <device> (enrolled herdr-mcp device), -h/--help.\n");
+    out.push_str("Options: --json, --text, --format text|json, --on <device>, -i/--instance <name>, -V/--version, -h/--help.\n");
     out.push_str("Planned verbs marked [planned] fail closed with code 'unsupported' (exit 3).\n");
     out.push_str("Service lifecycle, install/uninstall, update apply, Link, credentials, and\n");
     out.push_str("permission setup remain on 'herdr-mcp' (run 'herdr-mcp --help').\n");
@@ -5196,6 +5851,18 @@ fn render_ls_text(payload: &Value) -> String {
     if terminals.is_empty() {
         out.push_str("(no terminals)\n");
     } else {
+        let multi = endpoints.len() > 1;
+        if multi {
+            out.push_str(&format!(
+                "  {:<22}  {:<10}  {:<10}  {:<28}  {}\n",
+                "TARGET", "ENDPOINT", "STATE", "CWD", "TITLE"
+            ));
+        } else {
+            out.push_str(&format!(
+                "  {:<22}  {:<10}  {:<28}  {}\n",
+                "TARGET", "STATE", "CWD", "TITLE"
+            ));
+        }
         for item in terminals {
             let target = item.get("target").and_then(Value::as_str).unwrap_or("-");
             let backend = item
@@ -5220,18 +5887,15 @@ fn render_ls_text(payload: &Value) -> String {
                 .or_else(|| item.get("block_label").and_then(Value::as_str))
                 .filter(|s| !s.is_empty())
                 .unwrap_or("-");
-            let obj_gen = item
-                .get("object_generation")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    item.get("identity")
-                        .and_then(|id| id.get("object_generation"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("-");
-            out.push_str(&format!(
-                "  {target}  endpoint={backend}  state={state}  cwd={cwd}  title={title}  object_generation={obj_gen}\n"
-            ));
+            if multi {
+                out.push_str(&format!(
+                    "  {target:<22}  {backend:<10}  {state:<10}  {cwd:<28}  {title}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  {target:<22}  {state:<10}  {cwd:<28}  {title}\n"
+                ));
+            }
         }
     }
     if hidden_finished > 0 {
@@ -5357,18 +6021,6 @@ fn render_read_text(payload: &Value) -> String {
         .and_then(|d| d.get("target"))
         .and_then(Value::as_str)
         .unwrap_or(requested);
-    let runtime = payload
-        .get("runtime")
-        .and_then(Value::as_str)
-        .unwrap_or("terminal");
-    let endpoint_id = payload
-        .get("endpoint_identity")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
-    let object_gen = payload
-        .get("object_generation")
-        .and_then(Value::as_str)
-        .unwrap_or("-");
     let status = data
         .and_then(|d| d.get("status"))
         .and_then(Value::as_str)
@@ -5386,9 +6038,12 @@ fn render_read_text(payload: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let mut out = format!(
-        "# target={canonical} requested={requested} runtime={runtime} endpoint_identity={endpoint_id} object_generation={object_gen} status={status} lines={lines} bytes={bytes}\n"
-    );
+    let req_suffix = if requested != canonical {
+        format!(" requested={requested}")
+    } else {
+        String::new()
+    };
+    let mut out = format!("# {canonical} ({status} · {lines} lines, {bytes} B){req_suffix}\n");
     if let Some(device_line) = format_remote_device_text_line(payload) {
         out.push_str(&format!("# {device_line}\n"));
     }
@@ -5552,49 +6207,117 @@ fn render_status_text(payload: &Value) -> String {
         .and_then(|d| d.get("endpoint_generation"))
         .and_then(Value::as_str)
         .unwrap_or("-");
-    let version = data
-        .and_then(|d| d.get("core"))
-        .and_then(|c| c.get("version"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let proto_gen = data
-        .and_then(|d| d.get("core"))
-        .and_then(|c| c.get("protocol_generation"))
-        .and_then(Value::as_u64)
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "-".to_owned());
-    let live = data
-        .and_then(|d| d.get("live_terminals"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let finished = data
-        .and_then(|d| d.get("finished_terminals"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
     let link_health = data
         .and_then(|d| d.get("link_health"))
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    let tcc_status = data
+        .and_then(|d| d.get("tcc_status"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let tcc_verified = data
+        .and_then(|d| d.get("tcc_verified"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let drifted = data
+        .and_then(|d| d.get("core_identity_drift"))
+        .and_then(|c| c.get("drifted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let ready = data
         .and_then(|d| d.get("ready"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let tui_status = data
+        .and_then(|d| d.get("tui_status"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
 
-    let mut out = String::new();
-    if let Some(device_line) = format_remote_device_text_line(payload) {
-        out.push_str(&format!("{device_line}\n"));
+    let mut reasons = Vec::new();
+    if drifted {
+        reasons.push("drift");
     }
-    out.push_str(&format!("runtime: {runtime}\n"));
-    out.push_str(&format!("endpoint_identity: {endpoint_id}\n"));
-    out.push_str(&format!("endpoint_generation: {endpoint_gen}\n"));
-    out.push_str(&format!(
-        "core_version: {version} (protocol_generation={proto_gen})\n"
-    ));
-    out.push_str(&format!(
-        "terminals: live={live} finished={finished} (global, not visibility-filtered)\n"
-    ));
-    out.push_str(&format!("link_health: {link_health}\n"));
-    out.push_str(&format!("ready: {ready}\n"));
+    if runtime == "tui" && tui_status != "reachable" {
+        reasons.push("tui_unreachable");
+    }
+    if runtime == "none" {
+        reasons.push("terminal_not_configured");
+    }
+    if !tcc_verified && tcc_status != "granted" && tcc_status != "not_applicable" {
+        reasons.push("tcc_unverified");
+    }
+    if link_health != "healthy" {
+        reasons.push("link_not_healthy");
+    }
+
+    let mut out = if ready {
+        "Ready:   yes\n".to_owned()
+    } else if reasons.is_empty() {
+        "Ready:   no\n".to_owned()
+    } else {
+        format!("Ready:   no ({})\n", reasons.join(", "))
+    };
+    if let Some(device_line) = format_remote_device_text_line(payload) {
+        out.push_str(&format!("Device:  {device_line}\n"));
+    }
+
+    match runtime {
+        "tui" => {
+            let ver = data
+                .and_then(|d| d.get("tui_version"))
+                .and_then(Value::as_str)
+                .map(|v| format!(", v{v}"))
+                .unwrap_or_default();
+            out.push_str(&format!("Runtime: tui ({tui_status}{ver})\n"));
+        }
+        "none" => {
+            let term = data
+                .and_then(|d| d.get("terminal"))
+                .and_then(Value::as_str)
+                .unwrap_or("not_configured");
+            out.push_str(&format!("Runtime: none (terminal={term})\n"));
+        }
+        _ => {
+            let version = data
+                .and_then(|d| d.get("core"))
+                .and_then(|c| c.get("version"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let live = data
+                .and_then(|d| d.get("live_terminals"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let finished = data
+                .and_then(|d| d.get("finished_terminals"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            out.push_str(&format!(
+                "Runtime: herdr-core {version} (live={live}, finished={finished})\n"
+            ));
+            out.push_str(&format!("Endpoint: {endpoint_id} (gen={endpoint_gen})\n"));
+        }
+    }
+    if drifted {
+        out.push_str("Drift:   drifted\n");
+    }
+    out.push_str(&format!("TCC:     {tcc_status}\n"));
+    out.push_str(&format!("Link:    {link_health}\n"));
+    if !ready {
+        let next = if drifted {
+            "herdr-mcp service restart"
+        } else if !tcc_verified && tcc_status != "granted" && tcc_status != "not_applicable" {
+            "herdr-mcp permissions grant"
+        } else if runtime == "tui" && tui_status != "reachable" {
+            "Start Herdr TUI or run 'herdr-mcp doctor'"
+        } else if runtime == "none" {
+            "Configure runtime.backend or register a tmux/rex endpoint"
+        } else if link_health != "healthy" {
+            "herdr-mcp link status"
+        } else {
+            "herdr-mcp doctor"
+        };
+        out.push_str(&format!("Next:    {next}\n"));
+    }
     out
 }
 
@@ -6116,6 +6839,30 @@ fn handle_run(
             params.insert("name".to_owned(), json!(name));
         }
         if !labels.is_empty() {
+            let is_core_endpoint = match endpoint_flag.as_deref() {
+                Some(ep) => ep == CORE_BUILTIN_ALIAS,
+                None => ctx
+                    .backend_selection
+                    .as_ref()
+                    .is_some_and(|sel| sel.backend == RuntimeBackend::HerdrCore),
+            };
+            if !is_core_endpoint {
+                return project_tool_response(
+                    "run",
+                    endpoint_flag.as_deref(),
+                    json!({
+                        "ok": false,
+                        "code": "unsupported",
+                        "runtime": "hm",
+                        "delivery_state": "not_delivered",
+                        "retryable": false,
+                        "fallback_allowed": false,
+                        "message": "'hm run --label' is supported only on Herdr Core endpoints",
+                        "next_step": "Omit '--label' when creating non-Core terminals, then set a label with 'hm label <target> <label>'.",
+                    }),
+                    format,
+                );
+            }
             let label_map: Map<String, Value> = labels
                 .into_iter()
                 .map(|(k, v)| (k, Value::String(v)))
@@ -8571,6 +9318,23 @@ fn handle_remote_run(
         format,
     ) {
         return resp;
+    }
+    if !labels.is_empty() && backend_instance != CORE_BUILTIN_ALIAS {
+        return project_tool_response(
+            "run",
+            Some(&selector.normalized_device),
+            json!({
+                "ok": false,
+                "code": "unsupported",
+                "runtime": "hm",
+                "delivery_state": "not_delivered",
+                "retryable": false,
+                "fallback_allowed": false,
+                "message": "'hm run --label' is supported only on Herdr Core endpoints",
+                "next_step": "Omit '--label' when creating non-Core terminals, then set a label with 'hm label <target> <label>'.",
+            }),
+            format,
+        );
     }
     let (cfg, target_device) = match resolve_enrolled_target_device(
         "run",
@@ -11319,12 +12083,8 @@ pub(crate) mod tests {
 
         let ls_text = execute_with_context(&args(&["ls"]), true, &ctx);
         assert_eq!(ls_text.exit_code, exit_code::OK);
-        assert!(ls_text.stdout.contains("core:t7"));
-        assert!(
-            ls_text
-                .stdout
-                .contains("object_generation=core_h11_main_01:t7:1796354951470")
-        );
+        assert!(ls_text.stdout.contains("core:t7"), "{}", ls_text.stdout);
+        assert!(ls_text.stdout.contains("TARGET"), "{}", ls_text.stdout);
         assert!(!ls_text.stdout.contains("SECRET_SCREEN_BODY"));
 
         // 3. `hm get t7` (short address) and `hm get core:t7` (explicit namespace), JSON + text.
@@ -11554,12 +12314,20 @@ pub(crate) mod tests {
         let status_text = execute_with_context(&args(&["status"]), true, &ctx);
         assert_eq!(status_text.exit_code, exit_code::OK);
         assert!(
-            status_text
-                .stdout
-                .contains("endpoint_identity: core_h11_main_01")
+            status_text.stdout.contains("Endpoint: core_h11_main_01"),
+            "{}",
+            status_text.stdout
         );
-        assert!(status_text.stdout.contains("link_health: unknown"));
-        assert!(status_text.stdout.contains("ready: false"));
+        assert!(
+            status_text.stdout.contains("Link:    unknown"),
+            "{}",
+            status_text.stdout
+        );
+        assert!(
+            status_text.stdout.contains("Ready:   no"),
+            "{}",
+            status_text.stdout
+        );
         assert!(!status_text.stdout.contains(&sock_str));
 
         // 8. Core restart (same core.id + address + created_ms, new socket inode -> new endpoint_generation):
@@ -11757,8 +12525,8 @@ pub(crate) mod tests {
             let resp = execute_with_context(&args(disabled_ep_args), false, &ctx);
             assert_eq!(
                 resp.exit_code,
-                exit_code::FAILED,
-                "expected exit 1 (endpoint_not_registered) for {disabled_ep_args:?}, got {}",
+                exit_code::RUNTIME_UNAVAILABLE,
+                "expected exit 5 (endpoint_not_registered) for {disabled_ep_args:?}, got {}",
                 resp.payload
             );
             assert_eq!(resp.payload["code"], json!("endpoint_not_registered"));
@@ -12813,7 +13581,7 @@ for cmd in cmds:
         }
 
         // 2. Ambiguous endpoints (alias collision across tmux/rex, or multiple registered
-        //    tmux/rex endpoints without `--endpoint` or `terminal_ref`) -> `ambiguous_endpoint` (exit 1).
+        //    tmux/rex endpoints without `--endpoint` or `terminal_ref`) -> `ambiguous_endpoint` (exit 2).
         for ambig_args in [
             vec!["ls", "shared"],
             vec!["get", "tmux:%1"],
@@ -12822,8 +13590,8 @@ for cmd in cmds:
             let resp = execute_with_context(&args(&ambig_args), false, &ctx);
             assert_eq!(
                 resp.exit_code,
-                exit_code::FAILED,
-                "expected exit 1 (ambiguous_endpoint) for {ambig_args:?}, got {}",
+                exit_code::USAGE,
+                "expected exit 2 (ambiguous_endpoint) for {ambig_args:?}, got {}",
                 resp.payload
             );
             assert_eq!(resp.payload["code"], json!("ambiguous_endpoint"));
@@ -12832,7 +13600,7 @@ for cmd in cmds:
 
         // 3. Unregistered endpoint fails closed without touching Core or TUI.
         let unreg_ls = execute_with_context(&args(&["ls", "nonexistent_ep"]), false, &ctx);
-        assert_eq!(unreg_ls.exit_code, exit_code::FAILED);
+        assert_eq!(unreg_ls.exit_code, exit_code::RUNTIME_UNAVAILABLE);
         assert_eq!(unreg_ls.payload["code"], json!("endpoint_not_registered"));
         assert_eq!(unreg_ls.payload["fallback_allowed"], json!(false));
 
@@ -15097,7 +15865,7 @@ for cmd in cmds:
         // 6. `hm doctor` separates broker_file_access, core_command_path, and core_identity_drift.
         let r = h14_cmd("doctor", false, &base);
         let d = &r.payload["data"];
-        assert_eq!(r.exit_code, exit_code::OK, "{}", r.payload);
+        assert_eq!(r.exit_code, exit_code::RUNTIME_UNAVAILABLE, "{}", r.payload);
         assert_eq!(d["broker_file_access"]["status"], "granted");
         assert_eq!(d["broker_file_access"]["verified"], true);
         assert_eq!(
@@ -15109,9 +15877,10 @@ for cmd in cmds:
         assert!(!r.stdout.contains(&sock_str));
         let txt = h14_cmd("doctor", true, &base).stdout;
         assert!(
-            txt.contains("broker_file_access: granted")
-                && txt.contains("protected_roots=refused_unverified")
-                && txt.contains("core_identity_drift: matched")
+            txt.contains("Ready:   no")
+                && txt.contains("TCC:     granted (protected_roots=refused_unverified)")
+                && txt.contains("drift=matched"),
+            "{txt}"
         );
 
         // 7. `hm device ls` strips secrets and projects enrolled inventory.
@@ -15294,7 +16063,7 @@ for cmd in cmds:
         deny(pv, "tcc_unverified");
         let dr = h14_cmd("doctor", false, &ctx);
         let dd = &dr.payload["data"];
-        assert_eq!(dr.exit_code, exit_code::OK);
+        assert_eq!(dr.exit_code, exit_code::RUNTIME_UNAVAILABLE);
         assert_eq!(
             (
                 &dd["tcc_status"],
@@ -17466,5 +18235,450 @@ for cmd in cmds:
         assert_eq!(rm_explicit.payload["data"]["removed"], json!(true));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hm_rm_label_interrupt_tty_text_output_is_non_empty() {
+        let rm_resp = project_tool_response(
+            "rm",
+            Some("core:t7"),
+            json!({
+                "ok": true,
+                "runtime": "core",
+                "delivery_state": "delivered",
+                "endpoint_identity": "ep1",
+                "object_generation": "ep1:t7:1",
+                "removed": true,
+                "remove_acknowledged": true,
+                "verification": { "state": "not_found" },
+                "creation_receipt_op_id": "op_rm_1"
+            }),
+            OutputFormat::Text,
+        );
+        assert!(
+            rm_resp.stdout.contains("removed: true"),
+            "{}",
+            rm_resp.stdout
+        );
+        assert!(
+            rm_resp.stdout.contains("delivery_state: delivered"),
+            "{}",
+            rm_resp.stdout
+        );
+
+        let label_resp = project_tool_response(
+            "label",
+            Some("core:t7"),
+            json!({
+                "ok": true,
+                "runtime": "core",
+                "delivery_state": "delivered",
+                "endpoint_identity": "ep1",
+                "object_generation": "ep1:t7:1",
+                "label": "worker-a",
+                "creation_receipt_op_id": "op_lbl_1"
+            }),
+            OutputFormat::Text,
+        );
+        assert!(
+            label_resp.stdout.contains("label: worker-a"),
+            "{}",
+            label_resp.stdout
+        );
+        assert!(
+            label_resp.stdout.contains("delivery_state: delivered"),
+            "{}",
+            label_resp.stdout
+        );
+
+        let int_resp = project_tool_response(
+            "interrupt",
+            Some("core:t7"),
+            json!({
+                "ok": true,
+                "runtime": "core",
+                "delivery_state": "delivered",
+                "endpoint_identity": "ep1",
+                "object_generation": "ep1:t7:1",
+                "keys_sent": 1,
+                "creation_receipt_op_id": "op_int_1"
+            }),
+            OutputFormat::Text,
+        );
+        assert!(
+            int_resp.stdout.contains("keys_sent: 1"),
+            "{}",
+            int_resp.stdout
+        );
+        assert!(
+            int_resp.stdout.contains("delivery_state: delivered"),
+            "{}",
+            int_resp.stdout
+        );
+    }
+
+    #[test]
+    fn hm_doctor_returns_real_exit_code_and_renders_reasons_and_next() {
+        let mut ctx_tcc = HmLocalCoreContext::for_none(vec![], std::env::temp_dir());
+        ctx_tcc.backend_selection = Some(RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        });
+        ctx_tcc.daily.permissions_override = Some(Err("probe_failed".to_owned()));
+        let r_tcc = execute_with_context(&args(&["doctor"]), true, &ctx_tcc);
+        assert_eq!(r_tcc.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(r_tcc.payload["ok"], json!(false));
+        assert!(r_tcc.stdout.contains("Ready:   no"), "{}", r_tcc.stdout);
+        assert!(r_tcc.stdout.contains("tcc_unverified"), "{}", r_tcc.stdout);
+        assert!(
+            r_tcc
+                .stdout
+                .contains("Next:    herdr-mcp permissions grant"),
+            "{}",
+            r_tcc.stdout
+        );
+
+        let mut ctx_drift = HmLocalCoreContext::for_none(vec![], std::env::temp_dir());
+        ctx_drift.backend_selection = Some(RuntimeBackendSelection {
+            backend: RuntimeBackend::Tui,
+            source: "test",
+            herdr_core_socket: None,
+        });
+        ctx_drift.daily.doctor_admission_override =
+            Some(crate::runtime_adapter::RuntimeProcessAdmissionObservation {
+                admitted_backend: Some("herdr-core".to_owned()),
+                admitted_socket: None,
+                health_reported_drift: true,
+                drift_message: Some("drifted".to_owned()),
+            });
+        let r_drift = execute_with_context(&args(&["doctor"]), true, &ctx_drift);
+        assert_eq!(r_drift.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert_eq!(r_drift.payload["ok"], json!(false));
+        assert!(
+            r_drift.stdout.contains("herdr-mcp service restart"),
+            "{}",
+            r_drift.stdout
+        );
+    }
+
+    #[test]
+    fn hm_core_template_argv_next_step_points_to_herdr_mcp_agent_dispatch() {
+        let step = default_next_step("core_template_argv_unsupported", None);
+        assert!(
+            step.contains("herdr-mcp agent dispatch --spawn-kind core:<template>"),
+            "{step}"
+        );
+        assert!(!step.contains("hm agent dispatch --spawn-kind"), "{step}");
+    }
+
+    #[test]
+    fn hm_status_text_branches_by_herdr_core_tui_and_none() {
+        let tui_resp = project_tool_response(
+            "status",
+            Some("tui"),
+            json!({
+                "ok": true,
+                "runtime": "tui",
+                "tui_status": "reachable",
+                "tui_version": "0.9.5",
+                "tcc_status": "granted",
+                "tcc_verified": true,
+                "link_health": "healthy",
+                "ready": true
+            }),
+            OutputFormat::Text,
+        );
+        assert!(
+            tui_resp.stdout.contains("Ready:   yes"),
+            "{}",
+            tui_resp.stdout
+        );
+        assert!(
+            tui_resp.stdout.contains("tui (reachable"),
+            "{}",
+            tui_resp.stdout
+        );
+        assert!(
+            !tui_resp.stdout.contains("core_version:"),
+            "{}",
+            tui_resp.stdout
+        );
+        assert!(!tui_resp.stdout.contains("live=0"), "{}", tui_resp.stdout);
+
+        let none_resp = project_tool_response(
+            "status",
+            None,
+            json!({
+                "ok": true,
+                "runtime": "none",
+                "terminal": "not_configured",
+                "tcc_status": "granted",
+                "tcc_verified": true,
+                "link_health": "healthy",
+                "ready": false
+            }),
+            OutputFormat::Text,
+        );
+        assert!(
+            none_resp.stdout.contains("none (terminal=not_configured)"),
+            "{}",
+            none_resp.stdout
+        );
+        assert!(
+            !none_resp.stdout.contains("core_version:"),
+            "{}",
+            none_resp.stdout
+        );
+        assert!(none_resp.stdout.contains("Next:"), "{}", none_resp.stdout);
+    }
+
+    #[test]
+    fn hm_exit_code_for_payload_covers_full_backend_error_catalog() {
+        for (code, expected) in [
+            ("ambiguous_endpoint", exit_code::USAGE),
+            ("ambiguous_target", exit_code::USAGE),
+            (
+                "path_outside_allowed_roots",
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+            ),
+            ("symlink_not_allowed", exit_code::PERMISSION_OR_UNSUPPORTED),
+            ("path_escape_refused", exit_code::PERMISSION_OR_UNSUPPORTED),
+            ("insecure_permissions", exit_code::PERMISSION_OR_UNSUPPORTED),
+            ("tmux_hooks_present", exit_code::PERMISSION_OR_UNSUPPORTED),
+            (
+                "tmux_hook_check_failed",
+                exit_code::PERMISSION_OR_UNSUPPORTED,
+            ),
+            ("tmux_timeout", exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT),
+            ("request_timeout", exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT),
+            (
+                "remote_tui_timeout",
+                exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT,
+            ),
+            ("rex_timeout", exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT),
+            ("pty_timeout", exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT),
+            ("tui_unconfigured", exit_code::RUNTIME_UNAVAILABLE),
+            ("endpoint_not_registered", exit_code::RUNTIME_UNAVAILABLE),
+            ("herdr_cli_unavailable", exit_code::RUNTIME_UNAVAILABLE),
+            ("hc_machine_unreachable", exit_code::RUNTIME_UNAVAILABLE),
+            ("hc_machine_not_connected", exit_code::RUNTIME_UNAVAILABLE),
+            ("remote_tui_unreachable", exit_code::RUNTIME_UNAVAILABLE),
+            ("runtime_backend_drift", exit_code::RUNTIME_UNAVAILABLE),
+        ] {
+            let payload = json!({ "ok": false, "code": code, "delivery_state": "not_delivered" });
+            assert_eq!(
+                exit_code_for_payload(&payload),
+                expected,
+                "wrong exit code for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn hm_help_structured_options_examples_and_strict_subcommand_parsing() {
+        let bad_sub = execute(&args(&["help", "file", "nonexistent"]), false);
+        assert_eq!(bad_sub.exit_code, exit_code::USAGE);
+        assert_eq!(bad_sub.payload["code"], json!("unknown_command"));
+
+        let flag_with_args = execute(&args(&["ls", "--limit", "5", "--help"]), true);
+        assert_eq!(flag_with_args.exit_code, exit_code::OK);
+        assert!(flag_with_args.stdout.contains("Usage: hm ls"));
+
+        let run_help = execute(&args(&["help", "run"]), false);
+        assert_eq!(run_help.exit_code, exit_code::OK);
+        assert!(
+            run_help.payload["data"]["options"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "{}",
+            run_help.payload
+        );
+        assert!(
+            run_help.payload["data"]["examples"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "{}",
+            run_help.payload
+        );
+
+        let overview = execute(&args(&["--help"]), true);
+        for token in ["tmux:", "rex:", "pty:", "*_ref_v1|"] {
+            assert!(
+                overview.stdout.contains(token),
+                "missing {token} in overview:\n{}",
+                overview.stdout
+            );
+        }
+    }
+
+    #[test]
+    fn hm_search_on_missing_query_and_hm_wait_none_backend_admission() {
+        let search_missing = execute(&args(&["--on", "dev_alpha", "search"]), false);
+        assert_eq!(search_missing.exit_code, exit_code::USAGE);
+        assert_eq!(search_missing.payload["code"], json!("invalid_argument"));
+
+        let ctx_none = HmLocalCoreContext::for_none(vec![], std::env::temp_dir());
+        let wait_none =
+            execute_with_context(&args(&["wait", "t1", "--for", "ok"]), false, &ctx_none);
+        assert_eq!(wait_none.exit_code, exit_code::RUNTIME_UNAVAILABLE);
+        assert_eq!(
+            wait_none.payload["code"],
+            json!("terminal_runtime_not_configured")
+        );
+    }
+
+    #[test]
+    fn hm_default_next_step_uses_hm_device_ls_and_covers_common_errors() {
+        assert!(default_next_step("device_not_found", None).contains("hm device ls"));
+        assert!(!default_next_step("device_not_found", None).contains("herdr-mcp device list"));
+        for code in [
+            "endpoint_not_registered",
+            "terminal_not_found",
+            "tmux_not_installed",
+            "pty_unavailable",
+            "outside_managed_roots",
+            "symlink_escape",
+            "secret_path_denied",
+            "file_dirty_confirmation_required",
+            "agent_working",
+            "single_writer_lease_conflict",
+            "tcc_denied",
+            "tcc_unverified",
+            "service_unavailable",
+            "config_invalid",
+            "idempotency_in_flight",
+            "transport_interrupted",
+        ] {
+            let step = default_next_step(code, None);
+            assert!(
+                !step.contains("Inspect the error code and run 'hm --help'"),
+                "{code} fell through to generic fallback: {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn hm_version_flag_verb_and_instance_flag_validation() {
+        let _env_guard = crate::test_env::lock();
+        let v_flag = execute(&args(&["--version"]), false);
+        assert_eq!(v_flag.exit_code, exit_code::OK, "{}", v_flag.stderr);
+        assert!(v_flag.stdout.contains("herdr-mcp"), "{}", v_flag.stdout);
+
+        let v_short = execute(&args(&["-V"]), false);
+        assert_eq!(v_short.exit_code, exit_code::OK, "{}", v_short.stderr);
+
+        let v_json = execute(&args(&["--version", "--json"]), true);
+        assert_eq!(v_json.exit_code, exit_code::OK);
+        assert!(v_json.payload["data"]["version"].as_str().is_some());
+
+        let v_verb = execute(&args(&["version"]), false);
+        assert_eq!(v_verb.exit_code, exit_code::OK);
+        assert_eq!(v_verb.payload["ok"], json!(true));
+
+        let inst = execute(&args(&["--instance", "uat", "--version"]), false);
+        assert_eq!(inst.exit_code, exit_code::OK, "{}", inst.stderr);
+        let inst_short = execute(&args(&["-i", "uat", "-V"]), false);
+        assert_eq!(inst_short.exit_code, exit_code::OK, "{}", inst_short.stderr);
+        let inst_bad = execute(&args(&["--instance", "server", "version"]), false);
+        assert_eq!(inst_bad.exit_code, exit_code::USAGE);
+    }
+
+    #[test]
+    fn hm_agent_inbox_status_ack_reclaim_routing_and_rendering() {
+        struct ReadonlyEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for ReadonlyEnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("HERDR_MCP_READONLY", v),
+                        None => std::env::remove_var("HERDR_MCP_READONLY"),
+                    }
+                }
+            }
+        }
+        let _env_guard = crate::test_env::lock();
+        let ctx_none = HmLocalCoreContext::for_none(vec![], std::env::temp_dir());
+        // Even in readonly mode, `inbox` and `status` are read-only and must not
+        // be rejected as readonly_mode, whereas `ack` and `reclaim` must be refused.
+        {
+            let prev = std::env::var_os("HERDR_MCP_READONLY");
+            unsafe { std::env::set_var("HERDR_MCP_READONLY", "1") };
+            let _ro = ReadonlyEnvGuard(prev);
+            let ack_ro = execute_with_context(&args(&["agent", "ack", "task_1"]), false, &ctx_none);
+            assert_eq!(ack_ro.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+            assert_eq!(ack_ro.payload["code"], json!("readonly_mode"));
+
+            let reclaim_ro =
+                execute_with_context(&args(&["agent", "reclaim", "task_1"]), false, &ctx_none);
+            assert_eq!(reclaim_ro.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+            assert_eq!(reclaim_ro.payload["code"], json!("readonly_mode"));
+        }
+
+        let inbox_resp = project_tool_response(
+            "agent inbox",
+            None,
+            json!({
+                "ok": true,
+                "runtime": "tui",
+                "tasks": [{ "task_id": "task_1", "status": "done", "target": "tui:w1:p1" }]
+            }),
+            OutputFormat::Text,
+        );
+        assert!(
+            inbox_resp.stdout.contains("task_1"),
+            "{}",
+            inbox_resp.stdout
+        );
+    }
+
+    #[test]
+    fn hm_run_label_core_only_no_internal_milestones_and_text_flag() {
+        let rex_label = execute(
+            &args(&[
+                "run",
+                "--on",
+                "dev_alpha",
+                "--cwd",
+                "/tmp",
+                "--endpoint",
+                "rex",
+                "--label",
+                "a=b",
+                "--",
+                "echo",
+                "hi",
+            ]),
+            false,
+        );
+        assert_eq!(rex_label.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(rex_label.payload["code"], json!("unsupported"));
+
+        let no_h15 = execute(&args(&["--on", "dev_alpha", "events"]), false);
+        assert!(!no_h15.stdout.contains("H1-5"), "{}", no_h15.stdout);
+        assert!(!no_h15.stderr.contains("H1-5"), "{}", no_h15.stderr);
+
+        let text_piped = execute(&args(&["--text", "help", "ls"]), false);
+        assert_eq!(text_piped.exit_code, exit_code::OK, "{}", text_piped.stderr);
+        assert!(text_piped.stdout.contains("Usage: hm ls"));
+
+        let host_next = execute(&args(&["host"]), false);
+        assert_eq!(host_next.exit_code, exit_code::USAGE);
+        assert!(
+            host_next.payload["next_step"]
+                .as_str()
+                .unwrap_or("")
+                .contains("herdr-mcp --help")
+        );
+
+        let perm_grant = execute(&args(&["permissions", "grant"]), false);
+        assert_eq!(perm_grant.exit_code, exit_code::PERMISSION_OR_UNSUPPORTED);
+        assert_eq!(perm_grant.payload["code"], json!("unsupported"));
+        assert!(
+            perm_grant.payload["next_step"]
+                .as_str()
+                .unwrap_or("")
+                .contains("herdr-mcp permissions grant")
+        );
     }
 }

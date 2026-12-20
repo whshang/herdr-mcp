@@ -1020,19 +1020,21 @@ fn parse_attach_args(rest: &[String], on_device: Option<&str>) -> Result<AttachA
     } else if local.starts_with("tui:")
         || local.starts_with("tmux:")
         || local.starts_with("rex:")
+        || local.starts_with("pty:")
         || local.starts_with("tui_ref_v1|")
         || local.starts_with("tmux_ref_v1|")
         || local.starts_with("rex_ref_v1|")
+        || local.starts_with(crate::pty_terminal::REF_PREFIX)
         || local.starts_with("herdr_ref_")
     {
         return Err(AttachError::new(
             "unsupported",
             format!(
-                "'hm attach' supports local Herdr Core terminals only; target '{}' cannot be attached and no fallback was attempted",
+                "'hm attach' supports Herdr Core terminals only; target '{}' cannot be attached and no fallback was attempted",
                 sanitize_for_message(local)
             ),
         )
-        .with_next_step("Use 'hm read <target>' for non-Core terminals, or target a local Core terminal like 'core:t7'."));
+        .with_next_step("Use 'hm read <target>' for non-Core terminals, or target a Core terminal like 'core:t7'."));
     } else {
         CoreAttachTarget::Address {
             raw: local.to_owned(),
@@ -1285,7 +1287,7 @@ pub(crate) fn build_attach_success_response(
 ) -> HmResponse {
     let resume_suffix = if outcome.resume.resume_count > 0 {
         format!(
-            ", resumed_count={}, dropped_gap_input_bytes={}, fell_back_to_observe={}",
+            ", resumed={}, dropped_input={} B, observe_fallback={}",
             outcome.resume.resume_count,
             outcome.resume.dropped_gap_input_bytes,
             outcome.resume.fell_back_to_observe
@@ -1295,16 +1297,13 @@ pub(crate) fn build_attach_success_response(
     };
     let notice = if outcome.write_mode {
         format!(
-            "[hm attach: detached from {canonical} (writer, transport={transport}, object_generation={}, screen={}, output_continuity=not_guaranteed, lease_released={}, input_replayed=false, reason={}, terminal_killed=false{resume_suffix})]",
-            outcome.object_generation,
-            outcome.screen,
-            outcome.lease_released,
-            outcome.detach_reason
+            "[hm attach: detached from {canonical} (write, reason={}, screen={}, lease_released={}, terminal_killed=false{resume_suffix})]",
+            outcome.detach_reason, outcome.screen, outcome.lease_released
         )
     } else {
         format!(
-            "[hm attach: detached from {canonical} (observe-only, transport={transport}, object_generation={}, screen={}, output_continuity=not_guaranteed, reason={}, terminal_killed=false{resume_suffix})]",
-            outcome.object_generation, outcome.screen, outcome.detach_reason
+            "[hm attach: detached from {canonical} (observe, reason={}, screen={}, terminal_killed=false{resume_suffix})]",
+            outcome.detach_reason, outcome.screen
         )
     };
     let mode_str = if outcome.write_mode {
@@ -3094,34 +3093,20 @@ fn format_gap_notice(
     dropped_gap_input_bytes: u64,
     attempts: u32,
 ) -> String {
-    let screen_note = if screen == "inexact" {
-        "screen=inexact (older history may be missing after core crash)".to_owned()
-    } else {
-        format!("screen={}", sanitize_for_message(screen))
-    };
     let mode_note = match observe_fallback_reason {
-        Some(r) => format!(
-            "writer lease re-acquisition failed ({}): fell back to observe-only",
-            sanitize_for_message(r)
-        ),
-        None if write_mode => "mode=write".to_owned(),
-        None => "mode=observe".to_owned(),
-    };
-    let input_note = if dropped_gap_input_bytes > 0 {
-        format!(
-            "input during the gap dropped ({dropped_gap_input_bytes} bytes discarded, no keystrokes replayed)"
-        )
-    } else {
-        "input during the gap dropped, no keystrokes replayed".to_owned()
+        Some(r) => format!("observe-fallback ({})", sanitize_for_message(r)),
+        None if write_mode => "write".to_owned(),
+        None => "observe".to_owned(),
     };
     let inflight = if prior_in_flight_input_unknown {
-        "; prior in-flight input delivery: unknown (not replayed)"
+        "; prior in-flight unknown"
     } else {
         ""
     };
     format!(
-        "[hm attach: resumed core:{} after stream drop (replacement paint; output continuity: not guaranteed — output during the gap may be missing; {input_note}{inflight}; {screen_note}; {mode_note}; attempts={attempts})]",
-        sanitize_for_message(address)
+        "[hm attach: resumed core:{} ({mode_note}, attempts={attempts}) — gap output may be missing; {dropped_gap_input_bytes} B input dropped (not replayed){inflight}; screen={}]",
+        sanitize_for_message(address),
+        sanitize_for_message(screen),
     )
 }
 
@@ -5761,11 +5746,9 @@ pub(crate) mod tests {
             );
             assert_eq!(notice.lines().count(), 1, "notice={notice:?}");
             for needle in [
-                "replacement paint",
-                "output continuity: not guaranteed",
-                "output during the gap may be missing",
-                "input during the gap dropped",
-                "no keystrokes replayed",
+                "resumed core:",
+                "gap output may be missing",
+                "input dropped (not replayed)",
                 "screen=inexact",
             ] {
                 assert!(notice.contains(needle), "missing {needle} in {notice}");
@@ -5835,9 +5818,8 @@ pub(crate) mod tests {
             assert!(d["writer_resize_frames"].as_u64().unwrap_or(0) >= 1);
             assert_eq!(notice.lines().count(), 1, "notice={notice:?}");
             assert!(
-                notice.contains("prior in-flight input delivery: unknown")
-                    && notice.contains("input during the gap dropped")
-                    && notice.contains("no keystrokes replayed")
+                notice.contains("prior in-flight unknown")
+                    && notice.contains("7 B input dropped (not replayed)")
                     && !notice.contains("gap_key")
             );
             assert_resumed(&server, false);
@@ -5903,10 +5885,7 @@ pub(crate) mod tests {
             assert_eq!(d["fell_back_to_observe"], json!(true));
             assert_eq!(d["observe_fallback_reason"], json!("attach_writer_busy"));
             assert_eq!(notice.lines().count(), 1, "notice={notice:?}");
-            assert!(
-                notice.contains("fell back to observe-only")
-                    && notice.contains("attach_writer_busy")
-            );
+            assert!(notice.contains("observe-fallback") && notice.contains("attach_writer_busy"));
             assert_resumed(&server, true);
             let g = server.state.lock().unwrap();
             assert_eq!(g.received_data_frames, vec![b"w1".to_vec()]);
@@ -5999,5 +5978,21 @@ pub(crate) mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn hm_attach_rejects_pty_and_pty_ref_without_core_dial() {
+        for raw in ["pty:p1", "pty_ref_v1|pty|ep|gen|p1|p1"] {
+            let err = parse_attach_args(&[raw.to_owned()], None)
+                .expect_err("pty targets must be refused by hm attach");
+            let info = *err.0;
+            assert_eq!(info.code, "unsupported", "target={raw}");
+            assert_eq!(info.delivery_state, "not_delivered", "target={raw}");
+            assert!(
+                info.next_step.as_deref().unwrap_or("").contains("hm read"),
+                "missing hm read hint for {raw}: {:?}",
+                info.next_step
+            );
+        }
     }
 }

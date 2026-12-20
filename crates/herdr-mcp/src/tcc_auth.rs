@@ -34,7 +34,7 @@ pub(crate) const PROTECTED_ROOT_EXEC_AUTH_REQUIRED_CODE: &str =
 
 /// Stable operator guidance sequence for macOS TCC re-authorization.
 pub(crate) const TCC_REAUTH_NEXT_STEP: &str =
-    "herdr-mcp permissions setup → click Allow → herdr-mcp permissions verify";
+    "herdr-mcp permissions grant → enable Full Disk Access → herdr-mcp permissions verify";
 
 /// Guidance for granting Full Disk Access to the managed host bundle.
 #[cfg(target_os = "macos")]
