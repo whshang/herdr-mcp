@@ -3396,7 +3396,9 @@ pub(crate) mod tests {
             edge_url: "ws://127.0.0.1:9/ws".to_owned(),
             workstation_id: device_id.to_owned(),
             device_name: None,
-            link_token: "p14c-link-token".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "p14c-link-token",
+            ),
             runtime_token: "p14c-runtime-token".to_owned(),
             runtime_endpoint: "http://127.0.0.1:9/mcp".to_owned(),
             runtime_generation: "local-mcp-active".to_owned(),
@@ -3957,7 +3959,9 @@ pub(crate) mod tests {
                 edge_url: format!("ws://{edge_addr}/ws"),
                 workstation_id: device_id.to_owned(),
                 device_name: None,
-                link_token: "p14c-link-token".to_owned(),
+                device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                    "p14c-link-token",
+                ),
                 runtime_token: "p14c-runtime-token".to_owned(),
                 runtime_endpoint,
                 runtime_generation: crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned(),
@@ -4956,7 +4960,9 @@ pub(crate) mod tests {
                     edge_url: format!("ws://127.0.0.1:{}/ws", edge_addr.port()),
                     workstation_id: device_id.to_owned(),
                     device_name: None,
-                    link_token: "test-link-token".to_owned(),
+                    device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        "test-link-token",
+                    ),
                     runtime_token: "test-runtime-token".to_owned(),
                     runtime_endpoint,
                     runtime_generation: crate::link::daemon::DEFAULT_RUNTIME_GENERATION.to_owned(),

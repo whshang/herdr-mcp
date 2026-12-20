@@ -12,12 +12,10 @@ use crate::paths::RuntimePaths;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use reqwest::blocking::{Client, Response};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 use serde_json::json;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 use std::env;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -46,7 +44,7 @@ use url::Url;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
-const LEGACY_LINK_KEYCHAIN_SERVICE: &str = "herdr-edge-prod-link-secret";
+const LEGACY_LINK_KEYCHAIN_SERVICE: &str = crate::device_auth::LEGACY_LINK_CREDENTIAL_SERVICE;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 const PAIRING_VIA_RELAY_ENV: &str = "HERDR_MCP_PAIRING_VIA_RELAY";
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -67,7 +65,7 @@ fn pairing_via_relay_enabled(flag: bool, env_value: Option<&str>) -> bool {
 struct FleetLinkIdentity {
     edge_origin: String,
     workstation_id: String,
-    credential: String,
+    auth: crate::device_auth::DeviceAuthMaterial,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +78,7 @@ pub(crate) enum PairingTransport {
 pub(crate) struct EnrolledCredential {
     pub(crate) device_id: String,
     pub(crate) workstation_id: String,
-    pub(crate) device_secret: String,
+    pub(crate) auth: crate::device_auth::DeviceAuthMaterial,
     pub(crate) recovered_existing: bool,
     /// The device secret was loaded from the local credential store rather than
     /// minted by this pairing, so a later run can re-adopt it without the Worker.
@@ -804,32 +802,6 @@ pub fn run(command: WorkerCommand, language: Locale) -> Result<ExitCode, String>
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn credential_repair_staging_service(device_id: &str) -> String {
-    format!("herdr-edge-link-recovery-{device_id}")
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn device_secret_verifier(secret: &str) -> String {
-    let digest = Sha256::digest(secret.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn new_local_device_secret() -> Result<String, String> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| format!("cannot generate credential-repair secret: {error}"))?;
-    let mut out = String::with_capacity(64 + "devsec_".len());
-    out.push_str("devsec_");
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut out, "{byte:02x}")
-            .map_err(|_| "cannot encode credential-repair secret".to_owned())?;
-    }
-    Ok(out)
-}
-
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn prepare_device_credential_repair(_paths: &RuntimePaths) -> Result<ExitCode, String> {
     Err("credential repair is supported on macOS and Linux enrolled devices".to_owned())
@@ -844,11 +816,11 @@ fn prepare_device_credential_repair(paths: &RuntimePaths) -> Result<ExitCode, St
         .ok_or_else(|| "credential repair requires an enrolled device_id".to_owned())?;
     let device_id = crate::config::normalize_device_id(device_id)?;
     let account = current_account()?;
-    let staging_service = credential_repair_staging_service(&device_id);
-    let secret = new_local_device_secret()?;
-    validate_device_secret(&secret)?;
-    crate::credential_store::store(&staging_service, &account, &secret)?;
-    let verifier = device_secret_verifier(&secret);
+    let staging_service = crate::device_auth::recovery_credential_service(&device_id);
+    let auth = crate::device_auth::DeviceAuthMaterial::generate_canonical_bearer()?;
+    auth.validate_canonical_device_secret()?;
+    crate::device_auth::DeviceCredentialStore::store_default(&staging_service, &account, &auth)?;
+    let verifier = auth.verifier_sha256();
     print_json(&json!({
         "ok": true,
         "action": "credential_repair_prepare",
@@ -887,24 +859,19 @@ fn rebind_device_credential_verifier(
                 .to_owned(),
         );
     }
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(
             &identity.edge_origin,
             "/devices/credential-rebind",
-        )?)
-        .headers(headers)
-        .json(&json!({
-            "device_id": device_id,
-            "credential_verifier_sha256": verifier,
-        }))
-        .send()
-        .map_err(|error| format!("cannot apply device credential repair: {error}"))?;
+        )?),
+        identity,
+    )?
+    .json(&json!({
+        "device_id": device_id,
+        "credential_verifier_sha256": verifier,
+    }))
+    .send()
+    .map_err(|error| format!("cannot apply device credential repair: {error}"))?;
     parse_json_response(response, "device credential repair")
 }
 
@@ -945,28 +912,29 @@ fn finalize_device_credential_repair(paths: &RuntimePaths) -> Result<ExitCode, S
     let target_service = config.edge_link_keychain_service().ok_or_else(|| {
         "credential repair requires a device-specific credential service".to_owned()
     })?;
-    let expected_service = format!("herdr-edge-link-{device_id}");
+    let expected_service = crate::device_auth::device_credential_service(&device_id);
     if target_service != expected_service {
         return Err("configured credential service does not match the enrolled device".to_owned());
     }
     let account = current_account()?;
-    let staging_service = credential_repair_staging_service(&device_id);
-    let secret = crate::credential_store::load(&staging_service, &account)
+    let staging_service = crate::device_auth::recovery_credential_service(&device_id);
+    let auth = crate::device_auth::DeviceCredentialStore::load_default(&staging_service, &account)
         .map_err(|error| format!("cannot load staged credential repair secret: {error}"))?;
-    validate_device_secret(&secret)?;
+    auth.validate_canonical_device_secret()?;
 
-    crate::credential_store::store(&target_service, &account, &secret).map_err(|error| {
-        format!("cannot commit repaired credential to the device service: {error}")
-    })?;
+    crate::device_auth::DeviceCredentialStore::store_default(&target_service, &account, &auth)
+        .map_err(|error| {
+            format!("cannot commit repaired credential to the device service: {error}")
+        })?;
 
     #[cfg(target_os = "macos")]
     crate::link::switch_prod_link_credential_service(paths, &device_id, &target_service)?;
     #[cfg(target_os = "linux")]
     crate::linux_service_manager::reconcile_link()?;
 
-    crate::credential_store::delete(&staging_service, &account).map_err(|error| {
-        format!("credential repair succeeded but staging cleanup failed: {error}")
-    })?;
+    crate::device_auth::DeviceCredentialStore::delete_default(&staging_service, &account).map_err(
+        |error| format!("credential repair succeeded but staging cleanup failed: {error}"),
+    )?;
     print_json(&json!({
         "ok": true,
         "action": "credential_repair_finalize",
@@ -1099,15 +1067,7 @@ fn fetch_device_inventory(
     let request_url = endpoint(&owner.edge_origin, "/devices")?;
     let requested_origin = canonical_origin(&request_url)
         .ok_or_else(|| "cannot canonicalize the Worker device inventory origin".to_owned())?;
-    let mut headers = bearer_headers(&owner.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&owner.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client
-        .get(request_url)
-        .headers(headers)
+    let response = apply_identity_auth(client.get(request_url), owner)?
         .send()
         .map_err(|error| format!("cannot read Worker device inventory: {error}"))?;
     let status = response.status();
@@ -1351,15 +1311,7 @@ fn request_pairing_creation(
     recover_device_id: Option<&str>,
 ) -> Result<CreatedPairing, String> {
     let endpoint = endpoint(&owner.edge_origin, "/devices/pairings")?;
-    let mut headers = bearer_headers(&owner.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&owner.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client
-        .post(endpoint)
-        .headers(headers)
+    let response = apply_identity_auth(client.post(endpoint), owner)?
         .json(&pairing_create_request_body(
             ttl_seconds,
             name,
@@ -1762,8 +1714,7 @@ fn redact_pairing_secrets(text: &str, pairing: &CreatedPairing) -> String {
     redacted = redacted.replace(&formatted_code, "[REDACTED_PAIRING_CODE]");
     redacted = redact_prefixed_tokens(&redacted, "/pair#", "/pair#[REDACTED_PAIRING_ID]");
     redacted = redact_prefixed_tokens(&redacted, "pair_", "[REDACTED_PAIRING_ID]");
-    redacted = redact_prefixed_tokens(&redacted, "devsec_", "[REDACTED_DEVICE_SECRET]");
-    redacted
+    crate::device_auth::redact_device_secrets(&redacted)
 }
 
 /// Invalidates the exact pending pairing on Edge without requiring any Edge
@@ -2538,11 +2489,14 @@ where
         &pairing_id,
         &code,
         name,
-        crate::credential_store::store,
+        |service, account, secret| {
+            let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
+            crate::device_auth::DeviceCredentialStore::store_default(service, account, &auth)
+        },
         Config::load_for_instance,
         write_config_atomic,
         revoke_self,
-        crate::credential_store::delete,
+        crate::device_auth::DeviceCredentialStore::delete_default,
         activate_connected_runtime_after_pairing,
         |_paths| crate::windows_service_manager::reconcile_link(),
         move |origin, id, code, name| consume_pairing(origin, id, code, name, pairing_via_relay),
@@ -2576,11 +2530,17 @@ where
                 pairing_id,
                 code,
                 name,
-                crate::credential_store::store,
+                |service, account, secret| {
+                    let auth =
+                        crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
+                    crate::device_auth::DeviceCredentialStore::store_default(
+                        service, account, &auth,
+                    )
+                },
                 Config::load_for_instance,
                 write_config_atomic,
                 revoke_self,
-                crate::credential_store::delete,
+                crate::device_auth::DeviceCredentialStore::delete_default,
                 activate_connected_runtime_after_pairing,
                 |_paths| crate::linux_service_manager::reconcile_link(),
                 move |origin, id, code, name| {
@@ -2618,11 +2578,17 @@ where
                 pairing_id,
                 code,
                 name,
-                crate::credential_store::store,
+                |service, account, secret| {
+                    let auth =
+                        crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
+                    crate::device_auth::DeviceCredentialStore::store_default(
+                        service, account, &auth,
+                    )
+                },
                 Config::load_for_instance,
                 write_config_atomic,
                 revoke_self,
-                crate::credential_store::delete,
+                crate::device_auth::DeviceCredentialStore::delete_default,
                 activate_connected_runtime_after_pairing,
                 crate::link::reconcile_after_service_generation_change,
                 move |origin, id, code, name| {
@@ -2931,7 +2897,7 @@ where
         .as_deref()
         .ok_or_else(|| "isolated config has no edge.public_origin".to_owned())?;
     let edge_origin = normalize_edge_origin(raw_origin)?;
-    let credential_service = format!("herdr-edge-link-{device_id}");
+    let credential_service = crate::device_auth::device_credential_service(&device_id);
     let account = current_account()?;
     let credential = load_secret(&credential_service, &account).map_err(|error| {
         format!("isolated device credential ({credential_service}) is unavailable: {error}")
@@ -2939,7 +2905,7 @@ where
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id: device_id,
-        credential,
+        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential),
     })
 }
 
@@ -3063,18 +3029,28 @@ where
             isolated_device_inventory_with(
                 config,
                 move |service, account| {
-                    crate::credential_store::load_in_config_dir(&load_dir, service, account)
+                    crate::device_auth::DeviceCredentialStore::load_in_config_dir(
+                        &load_dir, service, account,
+                    )
+                    .map(|auth| auth.expose_bearer_for_store().to_owned())
                 },
                 client_for_origin,
             )
         },
         read_code,
         move |service, account, secret| {
-            crate::credential_store::store_in_config_dir(&store_dir, service, account, secret)
+            let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
+            crate::device_auth::DeviceCredentialStore::store_in_config_dir(
+                &store_dir, service, account, &auth,
+            )
         },
         revoke_self,
         move |service, account| {
-            crate::credential_store::delete_in_config_dir(&delete_dir, service, account)
+            crate::device_auth::DeviceCredentialStore::delete_in_config_dir(
+                &delete_dir,
+                service,
+                account,
+            )
         },
         |_, _, _, _| Ok(()),
         |_| Ok(()),
@@ -3207,15 +3183,17 @@ pub(crate) fn stored_bootstrap_credential(
         return Err("bootstrap journal conflicts with the local device and origin".to_owned());
     }
     let account = current_account()?;
-    let service = format!("herdr-edge-link-{device_id}");
-    let device_secret = crate::credential_store::load(&service, &account).map_err(|_| {
-        "bootstrap device credential is unavailable; refusing enrollment or activation".to_owned()
-    })?;
-    validate_device_secret(&device_secret)?;
+    let service = crate::device_auth::device_credential_service(&device_id);
+    let auth = crate::device_auth::DeviceCredentialStore::load_default(&service, &account)
+        .map_err(|_| {
+            "bootstrap device credential is unavailable; refusing enrollment or activation"
+                .to_owned()
+        })?;
+    auth.validate_canonical_device_secret()?;
     Ok(EnrolledCredential {
         workstation_id: device_id.clone(),
         device_id,
-        device_secret,
+        auth,
         recovered_existing: false,
         credential_persisted: true,
         pairing_transport: None,
@@ -3284,11 +3262,14 @@ where
         "bootstrap-enrollment",
         "000000",
         None,
-        crate::credential_store::store,
+        |service, account, secret| {
+            let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret);
+            crate::device_auth::DeviceCredentialStore::store_default(service, account, &auth)
+        },
         Config::load_for_instance,
         write_config_atomic,
         recording_revoke(device_id, &revoked, revoke_self),
-        crate::credential_store::delete,
+        crate::device_auth::DeviceCredentialStore::delete_default,
         activate_connected_runtime_after_pairing,
         reconcile_restore,
         move |_, _, _, _| Ok(enrolled.clone()),
@@ -3396,14 +3377,20 @@ where
         ));
     }
     let identity = resolve_isolated_device_identity(&config, load_secret)?;
-    let keychain_service = format!("herdr-edge-link-{device_id}");
+    let keychain_service = crate::device_auth::device_credential_service(&device_id);
     let account = current_account()?;
-    let response = client_for(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/devices/revoke-self")?)
-        .headers(bearer_headers(&identity.credential)?)
-        .json(&json!({ "workstation_id": device_id }))
-        .send()
-        .map_err(|error| format!("cannot revoke isolated Worker device: {error}"))?;
+    let response = crate::device_auth::apply_blocking_device_auth(
+        client_for(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/devices/revoke-self")?),
+        &identity.auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: None,
+            json_content_type: true,
+        },
+    )?
+    .json(&json!({ "workstation_id": device_id }))
+    .send()
+    .map_err(|error| format!("cannot revoke isolated Worker device: {error}"))?;
     let payload = parse_json_response(response, "isolated device revoke")?;
     let revoked_device_id = required_string(&payload, "device_id")?;
     if crate::config::normalize_device_id(&revoked_device_id)? != device_id {
@@ -3444,11 +3431,18 @@ fn revoke_isolated_device(
         &prod_dirs,
         device_id,
         move |service, account| {
-            crate::credential_store::load_in_config_dir(&load_dir, service, account)
+            crate::device_auth::DeviceCredentialStore::load_in_config_dir(
+                &load_dir, service, account,
+            )
+            .map(|auth| auth.expose_bearer_for_store().to_owned())
         },
         client_for_origin,
         move |service, account| {
-            crate::credential_store::delete_in_config_dir(&delete_dir, service, account)
+            crate::device_auth::DeviceCredentialStore::delete_in_config_dir(
+                &delete_dir,
+                service,
+                account,
+            )
         },
     )?;
     print_json(&output)?;
@@ -3468,18 +3462,14 @@ fn revoke_device(paths: &RuntimePaths, device_id: &str) -> Result<ExitCode, Stri
     let device_id = crate::config::normalize_device_id(device_id)?;
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/devices/revoke")?)
-        .headers(headers)
-        .json(&json!({ "device_id": device_id }))
-        .send()
-        .map_err(|error| format!("cannot revoke Worker device: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/devices/revoke")?),
+        &identity,
+    )?
+    .json(&json!({ "device_id": device_id }))
+    .send()
+    .map_err(|error| format!("cannot revoke Worker device: {error}"))?;
     let payload = parse_json_response(response, "device revoke")?;
     let revoked_device_id = required_string(&payload, "device_id")?;
     println!(
@@ -3584,19 +3574,14 @@ fn approve_connector(
     ensure_connector_local_runtime_ready(language)?;
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
     let client = client_for_origin(&identity.edge_origin)?;
-    let inspect = client
-        .post(endpoint(&identity.edge_origin, "/connectors/inspect")?)
-        .headers(headers.clone())
-        .json(&json!({ "request_id": request_id }))
-        .send()
-        .map_err(|error| format!("cannot inspect Connector approval: {error}"))?;
+    let inspect = apply_identity_auth(
+        client.post(endpoint(&identity.edge_origin, "/connectors/inspect")?),
+        &identity,
+    )?
+    .json(&json!({ "request_id": request_id }))
+    .send()
+    .map_err(|error| format!("cannot inspect Connector approval: {error}"))?;
     let details = parse_json_response(inspect, "connector approval inspection")?;
     eprintln!(
         "{}",
@@ -3647,12 +3632,13 @@ fn approve_connector(
         );
     }
     let code = read_pairing_code_tty(language)?;
-    let response = client
-        .post(endpoint(&identity.edge_origin, "/connectors/approve")?)
-        .headers(headers)
-        .json(&json!({ "request_id": request_id, "code": code }))
-        .send()
-        .map_err(|error| format!("cannot approve Connector: {error}"))?;
+    let response = apply_identity_auth(
+        client.post(endpoint(&identity.edge_origin, "/connectors/approve")?),
+        &identity,
+    )?
+    .json(&json!({ "request_id": request_id, "code": code }))
+    .send()
+    .map_err(|error| format!("cannot approve Connector: {error}"))?;
     let payload = parse_json_response(response, "connector approval")?;
     println!(
         "{}",
@@ -3683,18 +3669,14 @@ fn cancel_connector(paths: &RuntimePaths, request_id: &str) -> Result<ExitCode, 
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/cancel")?)
-        .headers(headers)
-        .json(&json!({ "request_id": request_id }))
-        .send()
-        .map_err(|error| format!("cannot cancel Connector approval: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/cancel")?),
+        &identity,
+    )?
+    .json(&json!({ "request_id": request_id }))
+    .send()
+    .map_err(|error| format!("cannot cancel Connector approval: {error}"))?;
     let payload = parse_json_response(response, "connector approval cancel")?;
     println!(
         "{}",
@@ -3725,18 +3707,14 @@ fn revoke_connector(paths: &RuntimePaths, connector_id: &str) -> Result<ExitCode
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/revoke")?)
-        .headers(headers)
-        .json(&connector_revoke_request_body(connector_id))
-        .send()
-        .map_err(|error| format!("cannot revoke Connector: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/revoke")?),
+        &identity,
+    )?
+    .json(&connector_revoke_request_body(connector_id))
+    .send()
+    .map_err(|error| format!("cannot revoke Connector: {error}"))?;
     let payload = parse_json_response(response, "connector revoke")?;
     println!(
         "{}",
@@ -3766,18 +3744,14 @@ fn revoke_connector_client(paths: &RuntimePaths, client_id: &str) -> Result<Exit
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/revoke")?)
-        .headers(headers)
-        .json(&connector_client_revoke_request_body(client_id))
-        .send()
-        .map_err(|error| format!("cannot revoke Connector client: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/revoke")?),
+        &identity,
+    )?
+    .json(&connector_client_revoke_request_body(client_id))
+    .send()
+    .map_err(|error| format!("cannot revoke Connector client: {error}"))?;
     let payload = parse_json_response(response, "connector client revoke")?;
     println!(
         "{}",
@@ -3808,21 +3782,16 @@ fn connector_planner_control(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(
             &identity.edge_origin,
             "/connectors/planner-control",
-        )?)
-        .headers(headers)
-        .json(&json!({ "action": action, "request_id": request_id }))
-        .send()
-        .map_err(|error| format!("cannot manage planner control: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&json!({ "action": action, "request_id": request_id }))
+    .send()
+    .map_err(|error| format!("cannot manage planner control: {error}"))?;
     let payload = parse_json_response(response, "planner control")?;
     println!(
         "{}",
@@ -3861,27 +3830,23 @@ fn connector_page_assist_orphans(
     };
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
     let client = client_for_origin(&identity.edge_origin)?;
-    let response = client
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client.post(endpoint(
             &identity.edge_origin,
             "/connectors/page-assist/orphans",
-        )?)
-        .headers(headers.clone())
-        .json(&body)
-        .send()
-        .map_err(|error| format!("cannot read Connector Page Assist orphans: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&body)
+    .send()
+    .map_err(|error| format!("cannot read Connector Page Assist orphans: {error}"))?;
     let mut payload = parse_json_response(response, "connector Page Assist orphans")?;
     if from.is_none() && to.is_none() {
         let mut active_ids = std::collections::BTreeSet::new();
         if let Ok(inv_url) = endpoint(&identity.edge_origin, "/connectors")
-            && let Ok(inv_resp) = client.get(inv_url).headers(headers).send()
+            && let Ok(inv_req) = apply_identity_auth(client.get(inv_url), &identity)
+            && let Ok(inv_resp) = inv_req.send()
             && let Ok(inv_json) = parse_json_response(inv_resp, "connector inventory")
             && let Some(conns) = inv_json.get("connectors").and_then(Value::as_array)
         {
@@ -3930,12 +3895,6 @@ fn connector_page_assist_migrate(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
     let client = client_for_origin(&identity.edge_origin)?;
 
     // 1. Device-scoped dry run: the plan and its digest cover only this device.
@@ -3957,15 +3916,16 @@ fn connector_page_assist_migrate(
         }
         None => {
             let plan_body = crate::grant_migration::orphans_request_body(Some(from), Some(to))?;
-            let plan_response = client
-                .post(endpoint(
+            let plan_response = apply_identity_auth(
+                client.post(endpoint(
                     &identity.edge_origin,
                     "/connectors/page-assist/orphans",
-                )?)
-                .headers(headers.clone())
-                .json(&plan_body)
-                .send()
-                .map_err(|error| format!("cannot read migrate dry-run plan: {error}"))?;
+                )?),
+                &identity,
+            )?
+            .json(&plan_body)
+            .send()
+            .map_err(|error| format!("cannot read migrate dry-run plan: {error}"))?;
             let plan = parse_json_response(plan_response, "migrate dry-run plan")?;
             println!(
                 "{}",
@@ -3994,15 +3954,16 @@ fn connector_page_assist_migrate(
         "plan_digest": plan_digest,
         "idempotency_key": key,
     });
-    let response = client
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client.post(endpoint(
             &identity.edge_origin,
             "/connectors/page-assist/migrate",
-        )?)
-        .headers(headers)
-        .json(&confirm_body)
-        .send()
-        .map_err(|error| format!("cannot apply connector Page Assist migrate: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&confirm_body)
+    .send()
+    .map_err(|error| format!("cannot apply connector Page Assist migrate: {error}"))?;
     let payload = parse_json_response(response, "connector Page Assist migrate")?;
     println!(
         "{}",
@@ -4099,18 +4060,19 @@ fn select_active_connector_id(selector: &str, inventory: &Value) -> Result<Strin
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn resolve_connector_selector(
-    edge_origin: &str,
-    headers: &HeaderMap,
+    identity: &FleetLinkIdentity,
     selector: &str,
 ) -> Result<String, String> {
     if explicit_connector_id(selector) {
         return Ok(selector.to_owned());
     }
-    let response = client_for_origin(edge_origin)?
-        .get(endpoint(edge_origin, "/connectors")?)
-        .headers(headers.clone())
-        .send()
-        .map_err(|error| format!("cannot resolve platform account {selector}: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .get(endpoint(&identity.edge_origin, "/connectors")?),
+        identity,
+    )?
+    .send()
+    .map_err(|error| format!("cannot resolve platform account {selector}: {error}"))?;
     let inventory = parse_json_response(response, "connector inventory")?;
     select_active_connector_id(selector, &inventory)
 }
@@ -4209,14 +4171,7 @@ fn set_connector_webchat_control(
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let connector_id =
-        resolve_connector_selector(&identity.edge_origin, &headers, connector_selector.trim())?;
+    let connector_id = resolve_connector_selector(&identity, connector_selector.trim())?;
     if !explicit_connector_id(&connector_id) {
         return Err("connector id is invalid".to_owned());
     }
@@ -4237,15 +4192,16 @@ fn set_connector_webchat_control(
             "allowed": allowed,
         })
     };
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(
             &identity.edge_origin,
             "/connectors/webchat-control",
-        )?)
-        .headers(headers)
-        .json(&body)
-        .send()
-        .map_err(|error| format!("cannot change Connector WebChat Control grant: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&body)
+    .send()
+    .map_err(|error| format!("cannot change Connector WebChat Control grant: {error}"))?;
     let payload = if device_wide {
         // Device scope needs an Edge that understands `scope: "device"`.
         parse_edge_feature_response(
@@ -4300,21 +4256,17 @@ fn label_connector(
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/label")?)
-        .headers(headers)
-        .json(&json!({
-            "connector_id": connector_id,
-            "platform_account": platform_account,
-        }))
-        .send()
-        .map_err(|error| format!("cannot label connector: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/label")?),
+        &identity,
+    )?
+    .json(&json!({
+        "connector_id": connector_id,
+        "platform_account": platform_account,
+    }))
+    .send()
+    .map_err(|error| format!("cannot label connector: {error}"))?;
     let payload = parse_edge_feature_response(
         response,
         "connector label",
@@ -4366,28 +4318,23 @@ fn set_connector_page_assist(
     }
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_owner_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let connector_id =
-        resolve_connector_selector(&identity.edge_origin, &headers, connector_selector)?;
+    let connector_id = resolve_connector_selector(&identity, connector_selector)?;
     if !explicit_connector_id(&connector_id) {
         return Err("connector id is invalid".to_owned());
     }
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/page-assist")?)
-        .headers(headers)
-        .json(&json!({
-            "connector_id": connector_id,
-            "device_id": device_id,
-            "endpoint_ref": endpoint_ref,
-            "allowed": allowed,
-        }))
-        .send()
-        .map_err(|error| format!("cannot change Connector Page Assist grant: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/page-assist")?),
+        &identity,
+    )?
+    .json(&json!({
+        "connector_id": connector_id,
+        "device_id": device_id,
+        "endpoint_ref": endpoint_ref,
+        "allowed": allowed,
+    }))
+    .send()
+    .map_err(|error| format!("cannot change Connector Page Assist grant: {error}"))?;
     let payload = parse_json_response(response, "connector Page Assist")?;
     let effective_allowed = payload
         .get("allowed")
@@ -4432,17 +4379,13 @@ fn list_connectors(_paths: &RuntimePaths, _include_all: bool) -> Result<ExitCode
 fn list_connectors(paths: &RuntimePaths, include_all: bool) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .get(endpoint(&identity.edge_origin, "/connectors")?)
-        .headers(headers)
-        .send()
-        .map_err(|error| format!("cannot list Connectors: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .get(endpoint(&identity.edge_origin, "/connectors")?),
+        &identity,
+    )?
+    .send()
+    .map_err(|error| format!("cannot list Connectors: {error}"))?;
     let payload = render_connector_inventory(
         parse_json_response(response, "connector inventory")?,
         inventory_now_ms(),
@@ -4476,18 +4419,13 @@ fn prune_stale_connectors(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
     let client = client_for_origin(&identity.edge_origin)?;
-    let response = client
-        .get(endpoint(&identity.edge_origin, "/connectors")?)
-        .headers(headers.clone())
-        .send()
-        .map_err(|error| format!("cannot list Connectors: {error}"))?;
+    let response = apply_identity_auth(
+        client.get(endpoint(&identity.edge_origin, "/connectors")?),
+        &identity,
+    )?
+    .send()
+    .map_err(|error| format!("cannot list Connectors: {error}"))?;
     let inventory = parse_json_response(response, "connector inventory")?;
     let candidates = plan_stale_connector_prune(&inventory, inventory_now_ms(), idle_days);
     if !confirm {
@@ -4512,12 +4450,13 @@ fn prune_stale_connectors(
         let Some(conn_id) = candidate.get("connector_id").and_then(Value::as_str) else {
             continue;
         };
-        let revoke_resp = client
-            .post(endpoint(&identity.edge_origin, "/connectors/revoke")?)
-            .headers(headers.clone())
-            .json(&connector_revoke_request_body(conn_id))
-            .send()
-            .map_err(|error| format!("cannot revoke stale Connector {conn_id}: {error}"))?;
+        let revoke_resp = apply_identity_auth(
+            client.post(endpoint(&identity.edge_origin, "/connectors/revoke")?),
+            &identity,
+        )?
+        .json(&connector_revoke_request_body(conn_id))
+        .send()
+        .map_err(|error| format!("cannot revoke stale Connector {conn_id}: {error}"))?;
         let _ = parse_json_response(revoke_resp, "connector revoke")?;
         revoked.push(conn_id.to_owned());
     }
@@ -4996,23 +4935,19 @@ fn inspect_connector_stage(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
     let body = if target_id.starts_with("conn_") {
         json!({ "target_id": target_id, "connector_id": target_id })
     } else {
         json!({ "target_id": target_id, "request_id": target_id })
     };
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/inspect")?)
-        .headers(headers)
-        .json(&body)
-        .send()
-        .map_err(|error| format!("cannot inspect Connector: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/inspect")?),
+        &identity,
+    )?
+    .json(&body)
+    .send()
+    .map_err(|error| format!("cannot inspect Connector: {error}"))?;
     let payload = parse_connector_inspect_response(response, "connector inspect", target_id)?;
     if json_output {
         println!(
@@ -5050,22 +4985,18 @@ fn create_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/connectors/clients")?)
-        .headers(headers)
-        .json(&json!({
-            "name": name,
-            "redirect_uris": redirect_uris,
-            "token_endpoint_auth_method": token_auth,
-        }))
-        .send()
-        .map_err(|error| format!("cannot create managed OAuth client: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/connectors/clients")?),
+        &identity,
+    )?
+    .json(&json!({
+        "name": name,
+        "redirect_uris": redirect_uris,
+        "token_endpoint_auth_method": token_auth,
+    }))
+    .send()
+    .map_err(|error| format!("cannot create managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client creation")?;
     if json_output {
@@ -5101,21 +5032,16 @@ fn list_managed_oauth_clients(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
     let mut url = endpoint(&identity.edge_origin, "/connectors/clients")?;
     if include_all {
         url.set_query(Some("all=1"));
     }
-    let response = client_for_origin(&identity.edge_origin)?
-        .get(url)
-        .headers(headers)
-        .send()
-        .map_err(|error| format!("cannot list managed OAuth clients: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.get(url),
+        &identity,
+    )?
+    .send()
+    .map_err(|error| format!("cannot list managed OAuth clients: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client inventory")?;
     if json_output {
@@ -5151,21 +5077,16 @@ fn inspect_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(
             &identity.edge_origin,
             "/connectors/clients/inspect",
-        )?)
-        .headers(headers)
-        .json(&json!({ "client_id": client_id }))
-        .send()
-        .map_err(|error| format!("cannot inspect managed OAuth client: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&json!({ "client_id": client_id }))
+    .send()
+    .map_err(|error| format!("cannot inspect managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client inspection")?;
     if json_output {
@@ -5201,21 +5122,16 @@ fn rotate_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(
             &identity.edge_origin,
             "/connectors/clients/rotate",
-        )?)
-        .headers(headers)
-        .json(&json!({ "client_id": client_id }))
-        .send()
-        .map_err(|error| format!("cannot rotate managed OAuth client: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&json!({ "client_id": client_id }))
+    .send()
+    .map_err(|error| format!("cannot rotate managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client secret rotation")?;
     let client_id_out = required_string(&payload, "client_id")?;
@@ -5261,21 +5177,16 @@ fn revoke_managed_oauth_client(
 ) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(
             &identity.edge_origin,
             "/connectors/clients/revoke",
-        )?)
-        .headers(headers)
-        .json(&json!({ "client_id": client_id }))
-        .send()
-        .map_err(|error| format!("cannot revoke managed OAuth client: {error}"))?;
+        )?),
+        &identity,
+    )?
+    .json(&json!({ "client_id": client_id }))
+    .send()
+    .map_err(|error| format!("cannot revoke managed OAuth client: {error}"))?;
     let payload =
         parse_oauth_client_management_response(response, "managed OAuth client revocation")?;
     let resolved_id = payload
@@ -5314,18 +5225,14 @@ fn create_automation(
 fn create_automation(paths: &RuntimePaths, name: &str, device: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/automations")?)
-        .headers(headers)
-        .json(&automation_create_request_body(name, device))
-        .send()
-        .map_err(|error| format!("cannot create automation credential: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/automations")?),
+        &identity,
+    )?
+    .json(&automation_create_request_body(name, device))
+    .send()
+    .map_err(|error| format!("cannot create automation credential: {error}"))?;
     let payload = parse_json_response(response, "automation credential creation")?;
     let client_id = required_string(&payload, "client_id")?;
     let client_secret = required_string(&payload, "client_secret")?;
@@ -5365,17 +5272,13 @@ fn list_automations(_paths: &RuntimePaths) -> Result<ExitCode, String> {
 fn list_automations(paths: &RuntimePaths) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .get(endpoint(&identity.edge_origin, "/automations")?)
-        .headers(headers)
-        .send()
-        .map_err(|error| format!("cannot list automation credentials: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .get(endpoint(&identity.edge_origin, "/automations")?),
+        &identity,
+    )?
+    .send()
+    .map_err(|error| format!("cannot list automation credentials: {error}"))?;
     let payload = render_automation_inventory(
         parse_json_response(response, "automation credential inventory")?,
         inventory_now_ms(),
@@ -5397,18 +5300,14 @@ fn rotate_automation(_paths: &RuntimePaths, _client_id: &str) -> Result<ExitCode
 fn rotate_automation(paths: &RuntimePaths, client_id: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/automations/rotate")?)
-        .headers(headers)
-        .json(&json!({ "client_id": client_id }))
-        .send()
-        .map_err(|error| format!("cannot rotate automation credential: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/automations/rotate")?),
+        &identity,
+    )?
+    .json(&json!({ "client_id": client_id }))
+    .send()
+    .map_err(|error| format!("cannot rotate automation credential: {error}"))?;
     let payload = parse_json_response(response, "automation credential rotation")?;
     let secret = required_string(&payload, "client_secret")?;
     println!(
@@ -5435,18 +5334,14 @@ fn revoke_automation(_paths: &RuntimePaths, _client_id: &str) -> Result<ExitCode
 fn revoke_automation(paths: &RuntimePaths, client_id: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_fleet_link_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/automations/revoke")?)
-        .headers(headers)
-        .json(&json!({ "client_id": client_id }))
-        .send()
-        .map_err(|error| format!("cannot revoke automation credential: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/automations/revoke")?),
+        &identity,
+    )?
+    .json(&json!({ "client_id": client_id }))
+    .send()
+    .map_err(|error| format!("cannot revoke automation credential: {error}"))?;
     let payload = parse_json_response(response, "automation credential revoke")?;
     println!(
         "{}",
@@ -5472,21 +5367,17 @@ fn rename_current_device(_paths: &RuntimePaths, _name: &str) -> Result<ExitCode,
 fn rename_current_device(paths: &RuntimePaths, name: &str) -> Result<ExitCode, String> {
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_enrolled_device_identity(paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, "/devices/rename-self")?)
-        .headers(headers)
-        .json(&json!({
-            "workstation_id": identity.workstation_id,
-            "name": name,
-        }))
-        .send()
-        .map_err(|error| format!("cannot rename current device: {error}"))?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?
+            .post(endpoint(&identity.edge_origin, "/devices/rename-self")?),
+        &identity,
+    )?
+    .json(&json!({
+        "workstation_id": identity.workstation_id,
+        "name": name,
+    }))
+    .send()
+    .map_err(|error| format!("cannot rename current device: {error}"))?;
     let payload = parse_json_response(response, "device rename")?;
     let device_id = required_string(&payload, "device_id")?;
     let renamed = required_string(&payload, "name")?;
@@ -5853,13 +5744,10 @@ where
     let recovered_existing = enrolled.recovered_existing
         || previous_config.edge_device_id.as_deref() == Some(device_id.as_str());
     let via_relay = matches!(enrolled.pairing_transport, Some(PairingTransport::Relay(_)));
+    let enrolled_secret = enrolled.auth.expose_bearer_for_store();
     if enrolled.workstation_id != device_id {
         if !recovered_existing && !via_relay {
-            let _ = revoke_fn(
-                edge_origin,
-                &enrolled.workstation_id,
-                &enrolled.device_secret,
-            );
+            let _ = revoke_fn(edge_origin, &enrolled.workstation_id, enrolled_secret);
         }
         let base =
             "Worker returned a workstation identity that does not match the immutable device_id";
@@ -5871,9 +5759,9 @@ where
         }
         return Err(base.to_owned());
     }
-    if let Err(error) = validate_device_secret(&enrolled.device_secret) {
+    if let Err(error) = enrolled.auth.validate_canonical_device_secret() {
         if !recovered_existing && !via_relay {
-            let _ = revoke_fn(edge_origin, &device_id, &enrolled.device_secret);
+            let _ = revoke_fn(edge_origin, &device_id, enrolled_secret);
         }
         if via_relay {
             return Err(format!(
@@ -5888,7 +5776,7 @@ where
             Ok(origin) => Some(origin),
             Err(error) => {
                 if !recovered_existing && !via_relay {
-                    let _ = revoke_fn(edge_origin, &device_id, &enrolled.device_secret);
+                    let _ = revoke_fn(edge_origin, &device_id, enrolled_secret);
                 }
                 if via_relay {
                     return Err(format!(
@@ -5902,7 +5790,7 @@ where
         None => None,
     };
 
-    let keychain_service = format!("herdr-edge-link-{device_id}");
+    let keychain_service = crate::device_auth::device_credential_service(&device_id);
     // Bootstrap enrollment must never destroy its own recovery state: the
     // credential and journal are what the resume path completes from. Only the
     // pair flow compensates failed post-store stages with revoke+delete.
@@ -5924,7 +5812,7 @@ where
             &device_id,
             &keychain_service,
             &account,
-            &enrolled.device_secret,
+            enrolled_secret,
             &revoke_fn,
             &delete_secret,
         );
@@ -5932,7 +5820,7 @@ where
             "{stage} for {device_id}: {error}; compensation revoked={revoked} keychain_deleted={deleted}"
         )
     };
-    if let Err(error) = store_secret(&keychain_service, &account, &enrolled.device_secret) {
+    if let Err(error) = store_secret(&keychain_service, &account, enrolled_secret) {
         if recovered_existing {
             let suffix = if via_relay {
                 "; delivery_state=remote_registered_local_not_ready"
@@ -5958,7 +5846,7 @@ where
                 relay_local_failure_guidance(edge_origin, &device_id)
             ));
         }
-        let revoked = revoke_fn(edge_origin, &device_id, &enrolled.device_secret).unwrap_or(false);
+        let revoked = revoke_fn(edge_origin, &device_id, enrolled_secret).unwrap_or(false);
         return Err(format!(
             "cannot persist the new device credential; remote compensation revoked={revoked}: {error}"
         ));
@@ -6083,7 +5971,7 @@ where
                 &device_id,
                 &keychain_service,
                 &account,
-                &enrolled.device_secret,
+                enrolled_secret,
                 paths,
                 &previous_config,
                 &write_config,
@@ -6097,7 +5985,7 @@ where
                 &device_id,
                 &keychain_service,
                 &account,
-                &enrolled.device_secret,
+                enrolled_secret,
                 paths,
                 &previous_config,
                 &write_config,
@@ -6427,7 +6315,10 @@ fn parse_enrolled_credential_from_payload(
     Ok(EnrolledCredential {
         device_id: required_string(payload, "device_id")?,
         workstation_id: required_string(payload, "workstation_id")?,
-        device_secret: required_string(payload, "device_secret")?,
+        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(required_string(
+            payload,
+            "device_secret",
+        )?),
         recovered_existing: payload
             .get("recovered_existing")
             .and_then(Value::as_bool)
@@ -6768,12 +6659,18 @@ fn consume_pairing_with_options(
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn revoke_self(edge_origin: &str, workstation_id: &str, credential: &str) -> Result<bool, String> {
-    let response = client_for_origin(edge_origin)?
-        .post(endpoint(edge_origin, "/devices/revoke-self")?)
-        .headers(bearer_headers(credential)?)
-        .json(&json!({ "workstation_id": workstation_id }))
-        .send()
-        .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
+    let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential);
+    let response = crate::device_auth::apply_blocking_device_auth(
+        client_for_origin(edge_origin)?.post(endpoint(edge_origin, "/devices/revoke-self")?),
+        &auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: None,
+            json_content_type: true,
+        },
+    )?
+    .json(&json!({ "workstation_id": workstation_id }))
+    .send()
+    .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
     Ok(response.status().is_success())
 }
 
@@ -6819,12 +6716,10 @@ fn resolve_owner_link_identity(
         return resolve_enrolled_device_identity(paths, config);
     }
     let home = env::var_os("HOME").ok_or("HOME is required to locate the production Link plist")?;
-    resolve_default_owner_identity(
-        Path::new(&home),
-        paths,
-        config,
-        crate::credential_store::load,
-    )
+    resolve_default_owner_identity(Path::new(&home), paths, config, |service, account| {
+        crate::device_auth::DeviceCredentialStore::load_default(service, account)
+            .map(|auth| auth.expose_bearer_for_store().to_owned())
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -6859,7 +6754,7 @@ fn resolve_default_owner_identity(
             return Err("single-host Link identity conflicts with local enrollment".to_owned());
         }
         let identity = load_enrolled_device_identity((device, service, origin), load)?;
-        if identity.credential.trim().is_empty() {
+        if identity.auth.is_empty_or_whitespace() {
             return Err("single-host device credential is empty".to_owned());
         }
         return Ok(identity);
@@ -6874,7 +6769,7 @@ fn resolve_default_owner_identity(
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
-        credential,
+        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential),
     })
 }
 
@@ -6906,7 +6801,10 @@ fn resolve_enrolled_device_identity(
         None
     };
     let fields = resolve_fleet_link_fields(config, plist_env.as_ref())?;
-    load_enrolled_device_identity(fields, crate::credential_store::load)
+    load_enrolled_device_identity(fields, |service, account| {
+        crate::device_auth::DeviceCredentialStore::load_default(service, account)
+            .map(|auth| auth.expose_bearer_for_store().to_owned())
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -6923,7 +6821,7 @@ fn load_enrolled_device_identity(
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
-        credential,
+        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential),
     })
 }
 
@@ -6935,17 +6833,18 @@ fn resolve_enrolled_device_identity(
     let (workstation_id, credential_service, edge_origin) =
         resolve_fleet_link_fields(config, None)?;
     let account = current_account()?;
-    let credential =
-        crate::credential_store::load(&credential_service, &account).map_err(|error| {
-            enrolled_device_required_error(&format!(
-                "the enrolled device credential is unavailable: {error}"
-            ))
-        })?;
+    let auth =
+        crate::device_auth::DeviceCredentialStore::load_default(&credential_service, &account)
+            .map_err(|error| {
+                enrolled_device_required_error(&format!(
+                    "the enrolled device credential is unavailable: {error}"
+                ))
+            })?;
     let _ = paths;
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
-        credential,
+        auth,
     })
 }
 
@@ -6957,17 +6856,18 @@ fn resolve_fleet_link_identity(
     let (workstation_id, credential_service, edge_origin) =
         resolve_fleet_link_fields(config, None)?;
     let account = current_account()?;
-    let credential =
-        crate::credential_store::load(&credential_service, &account).map_err(|error| {
-            enrolled_device_required_error(&format!(
-                "the enrolled device credential is unavailable: {error}"
-            ))
-        })?;
+    let auth =
+        crate::device_auth::DeviceCredentialStore::load_default(&credential_service, &account)
+            .map_err(|error| {
+                enrolled_device_required_error(&format!(
+                    "the enrolled device credential is unavailable: {error}"
+                ))
+            })?;
     let _ = paths;
     Ok(FleetLinkIdentity {
         edge_origin,
         workstation_id,
-        credential,
+        auth,
     })
 }
 
@@ -7201,25 +7101,16 @@ pub(crate) fn semantic_proxy_capabilities() -> SemanticProxyCapabilities {
     let Ok(identity) = resolve_enrolled_device_identity(&paths, &config) else {
         return SemanticProxyCapabilities::default();
     };
-    let Ok(mut headers) = bearer_headers(&identity.credential) else {
-        return SemanticProxyCapabilities::default();
-    };
-    let Ok(workstation) = HeaderValue::from_str(&identity.workstation_id) else {
-        return SemanticProxyCapabilities::default();
-    };
-    headers.insert("x-herdr-workstation", workstation);
     let Ok(client) = client_for_origin(&identity.edge_origin) else {
         return SemanticProxyCapabilities::default();
     };
     let Ok(url) = endpoint(&identity.edge_origin, "/semantic/status") else {
         return SemanticProxyCapabilities::default();
     };
-    let Ok(response) = client
-        .get(url)
-        .headers(headers)
-        .timeout(std::time::Duration::from_secs(2))
-        .send()
-    else {
+    let Ok(request) = apply_identity_auth(client.get(url), &identity) else {
+        return SemanticProxyCapabilities::default();
+    };
+    let Ok(response) = request.timeout(std::time::Duration::from_secs(2)).send() else {
         return SemanticProxyCapabilities::default();
     };
     if !response.status().is_success() {
@@ -7265,25 +7156,20 @@ fn semantic_proxy_request_to(
     let paths = RuntimePaths::discover()?;
     let config = Config::load_for_instance(&paths.config_file, &paths.instance)?;
     let identity = resolve_enrolled_device_identity(&paths, &config)?;
-    let mut headers = bearer_headers(&identity.credential)?;
-    headers.insert(
-        "x-herdr-workstation",
-        HeaderValue::from_str(&identity.workstation_id)
-            .map_err(|_| "current workstation identity is not a valid HTTP header".to_owned())?,
-    );
-    let response = client_for_origin(&identity.edge_origin)?
-        .post(endpoint(&identity.edge_origin, path)?)
-        .headers(headers)
-        .timeout(timeout)
-        .json(payload)
-        .send()
-        .map_err(|error| {
-            if error.is_timeout() {
-                format!("edge_proxy_timeout: {error}")
-            } else {
-                format!("semantic proxy request failed: {error}")
-            }
-        })?;
+    let response = apply_identity_auth(
+        client_for_origin(&identity.edge_origin)?.post(endpoint(&identity.edge_origin, path)?),
+        &identity,
+    )?
+    .timeout(timeout)
+    .json(payload)
+    .send()
+    .map_err(|error| {
+        if error.is_timeout() {
+            format!("edge_proxy_timeout: {error}")
+        } else {
+            format!("semantic proxy request failed: {error}")
+        }
+    })?;
     let status = response.status();
     let payload: Value = response
         .json()
@@ -7317,17 +7203,18 @@ fn client_for_origin(edge_origin: &str) -> Result<Client, String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn bearer_headers(credential: &str) -> Result<HeaderMap, String> {
-    if credential.is_empty() || credential.len() > 4096 || credential.chars().any(char::is_control)
-    {
-        return Err("workstation credential is invalid".to_owned());
-    }
-    let mut headers = HeaderMap::new();
-    let value = HeaderValue::from_str(&format!("Bearer {credential}"))
-        .map_err(|_| "workstation credential cannot be encoded as an HTTP header".to_owned())?;
-    headers.insert(AUTHORIZATION, value);
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(headers)
+fn apply_identity_auth(
+    builder: reqwest::blocking::RequestBuilder,
+    identity: &FleetLinkIdentity,
+) -> Result<reqwest::blocking::RequestBuilder, String> {
+    crate::device_auth::apply_blocking_device_auth(
+        builder,
+        &identity.auth,
+        crate::device_auth::DeviceHttpAuthRequest {
+            workstation_id: Some(&identity.workstation_id),
+            json_content_type: true,
+        },
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -7546,18 +7433,6 @@ fn read_pairing_code_tty(language: Locale) -> Result<String, String> {
     }
     let mut reader = io::BufReader::new(stdin.lock());
     read_pairing_code_from(&mut reader)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn validate_device_secret(value: &str) -> Result<(), String> {
-    let suffix = value
-        .strip_prefix("devsec_")
-        .ok_or_else(|| "Worker returned an invalid device credential".to_owned())?;
-    if suffix.len() != 64 || !suffix.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        return Err("Worker returned an invalid device credential".to_owned());
-    }
-    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
@@ -7814,7 +7689,10 @@ fn preflight_local_connect(
         }
     }
     preflight_config_dir_writable(paths, mode)?;
-    crate::credential_store::preflight_in_config_dir(&paths.config_dir, &account)?;
+    crate::device_auth::DeviceCredentialStore::preflight_in_config_dir(
+        &paths.config_dir,
+        &account,
+    )?;
     Ok(account)
 }
 
@@ -8037,7 +7915,8 @@ mod tests {
     #[test]
     fn device_secret_verifier_is_lowercase_sha256_without_exposing_secret() {
         let secret = "devsec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let verifier = device_secret_verifier(secret);
+        let verifier = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(secret)
+            .verifier_sha256();
         assert_eq!(verifier.len(), 64);
         assert!(
             verifier
@@ -8084,8 +7963,14 @@ mod tests {
             )
             .is_err()
         );
-        assert!(validate_device_secret(&format!("devsec_{}", "b".repeat(64))).is_ok());
-        assert!(validate_device_secret("devsec_bad").is_err());
+        assert!(
+            crate::device_auth::validate_canonical_device_secret_str(&format!(
+                "devsec_{}",
+                "b".repeat(64)
+            ))
+            .is_ok()
+        );
+        assert!(crate::device_auth::validate_canonical_device_secret_str("devsec_bad").is_err());
     }
 
     #[test]
@@ -8182,7 +8067,10 @@ mod tests {
             .unwrap();
             assert_eq!(identity.workstation_id, LOCAL_CONTEXT_DEVICE);
             assert_eq!(identity.edge_origin, "https://edge.example");
-            assert_eq!(identity.credential, "fixture-credential");
+            assert_eq!(
+                identity.auth.expose_bearer_for_store(),
+                "fixture-credential"
+            );
         });
     }
 
@@ -8566,7 +8454,9 @@ mod tests {
         FleetLinkIdentity {
             edge_origin: origin.to_owned(),
             workstation_id: device_id.to_owned(),
-            credential: "test-credential-not-a-production-secret".to_owned(),
+            auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "test-credential-not-a-production-secret",
+            ),
         }
     }
 
@@ -9452,7 +9342,7 @@ mod tests {
                 Ok(EnrolledCredential {
                     device_id: DEVICE.into(),
                     workstation_id: DEVICE.into(),
-                    device_secret: SECRET.into(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(SECRET),
                     recovered_existing: false,
                     credential_persisted: false,
                     pairing_transport: None,
@@ -9500,7 +9390,7 @@ mod tests {
         let resumed = || EnrolledCredential {
             device_id: DEVICE.into(),
             workstation_id: DEVICE.into(),
-            device_secret: SECRET.into(),
+            auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(SECRET),
             recovered_existing: false,
             credential_persisted: true,
             pairing_transport: None,
@@ -9595,7 +9485,7 @@ mod tests {
                 Ok(EnrolledCredential {
                     device_id: DEVICE.into(),
                     workstation_id: DEVICE.into(),
-                    device_secret: SECRET.into(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(SECRET),
                     recovered_existing: false,
                     credential_persisted: false,
                     pairing_transport: None,
@@ -9649,7 +9539,9 @@ mod tests {
                     Ok(EnrolledCredential {
                         device_id: DEVICE.into(),
                         workstation_id: DEVICE.into(),
-                        device_secret: SECRET.into(),
+                        auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                            SECRET,
+                        ),
                         recovered_existing: false,
                         credential_persisted: false,
                         pairing_transport: None,
@@ -9775,7 +9667,9 @@ mod tests {
             Ok(EnrolledCredential {
                 device_id: NEW_DEVICE_ID.to_owned(),
                 workstation_id: NEW_DEVICE_ID.to_owned(),
-                device_secret: DEVICE_SECRET.to_owned(),
+                auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                    DEVICE_SECRET,
+                ),
                 recovered_existing: false,
                 credential_persisted: false,
                 pairing_transport: None,
@@ -9884,7 +9778,9 @@ mod tests {
             Ok(EnrolledCredential {
                 device_id: DEVICE_ID.to_owned(),
                 workstation_id: DEVICE_ID.to_owned(),
-                device_secret: DEVICE_SECRET.to_owned(),
+                auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                    DEVICE_SECRET,
+                ),
                 recovered_existing: true,
                 credential_persisted: false,
                 pairing_transport: None,
@@ -9987,7 +9883,9 @@ mod tests {
             Ok(EnrolledCredential {
                 device_id: DEVICE_ID.to_owned(),
                 workstation_id: DEVICE_ID.to_owned(),
-                device_secret: DEVICE_SECRET.to_owned(),
+                auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                    DEVICE_SECRET,
+                ),
                 // Deliberately false: the local same-device binding is the
                 // mixed-version safety fence when an older Edge omits the bit.
                 recovered_existing: false,
@@ -10085,7 +9983,9 @@ mod tests {
             Ok(EnrolledCredential {
                 device_id: NEW_DEVICE_ID.to_owned(),
                 workstation_id: NEW_DEVICE_ID.to_owned(),
-                device_secret: DEVICE_SECRET.to_owned(),
+                auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                    DEVICE_SECRET,
+                ),
                 recovered_existing: false,
                 credential_persisted: false,
                 pairing_transport: None,
@@ -11824,6 +11724,7 @@ mod pairing_via_relay_tests {
     }
 
     fn sha256_file(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
         let bytes = fs::read(path).expect("read file for sha256");
         let digest = Sha256::digest(&bytes);
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -12201,7 +12102,9 @@ mod pairing_via_relay_tests {
                 Ok(EnrolledCredential {
                     device_id: TEST_DEVICE_ID.to_owned(),
                     workstation_id: TEST_DEVICE_ID.to_owned(),
-                    device_secret: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                     recovered_existing: false,
                     credential_persisted: false,
                     pairing_transport: None,
@@ -12618,12 +12521,19 @@ mod pairing_via_relay_tests {
         // Prove direct /devices/revoke-self is genuinely unreachable under the direct-Edge blackhole.
         let blackholed_revoke_probe = |origin: &str, workstation_id: &str, credential: &str| {
             let client = crate::worker_bootstrap::build_pairing_http_client(&opts)?;
-            let response = client
-                .post(endpoint(origin, "/devices/revoke-self")?)
-                .headers(bearer_headers(credential)?)
-                .json(&json!({ "workstation_id": workstation_id }))
-                .send()
-                .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
+            let auth =
+                crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(credential);
+            let response = crate::device_auth::apply_blocking_device_auth(
+                client.post(endpoint(origin, "/devices/revoke-self")?),
+                &auth,
+                crate::device_auth::DeviceHttpAuthRequest {
+                    workstation_id: None,
+                    json_content_type: true,
+                },
+            )?
+            .json(&json!({ "workstation_id": workstation_id }))
+            .send()
+            .map_err(|error| format!("cannot compensate failed device pairing: {error}"))?;
             Ok(response.status().is_success())
         };
         assert!(
@@ -13812,7 +13722,9 @@ mod pairing_via_relay_tests {
                 Ok(FleetLinkIdentity {
                     edge_origin: owner_origin,
                     workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
-                    credential: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                 })
             },
             move |_| crate::worker_bootstrap::build_pairing_http_client(&opts_owner),
@@ -13999,7 +13911,9 @@ mod pairing_via_relay_tests {
                 Ok(FleetLinkIdentity {
                     edge_origin: origin,
                     workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
-                    credential: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                 })
             }
         };
@@ -14237,7 +14151,9 @@ mod pairing_via_relay_tests {
                 Ok(FleetLinkIdentity {
                     edge_origin: owner_origin,
                     workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
-                    credential: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                 })
             },
             move |_| crate::worker_bootstrap::build_pairing_http_client(&opts_owner),
@@ -14363,7 +14279,9 @@ mod pairing_via_relay_tests {
                 Ok(FleetLinkIdentity {
                     edge_origin: origin,
                     workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
-                    credential: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                 })
             }
         };
@@ -14520,7 +14438,9 @@ mod pairing_via_relay_tests {
                 Ok(FleetLinkIdentity {
                     edge_origin: origin,
                     workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
-                    credential: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                 })
             }
         };
@@ -14815,7 +14735,9 @@ mod pairing_via_relay_tests {
                 Ok(FleetLinkIdentity {
                     edge_origin: origin,
                     workstation_id: "dev_01OWNER0000000000000000000".to_owned(),
-                    credential: TEST_DEVICE_SECRET.to_owned(),
+                    auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                        TEST_DEVICE_SECRET,
+                    ),
                 })
             }
         };

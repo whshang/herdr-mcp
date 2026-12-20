@@ -716,8 +716,8 @@ impl Config {
 
     pub fn edge_link_keychain_service(&self) -> Option<String> {
         self.edge_device_id
-            .as_ref()
-            .map(|device_id| format!("herdr-edge-link-{device_id}"))
+            .as_deref()
+            .map(crate::device_auth::device_credential_service)
     }
 
     /// The effective origin used by the Link transport (prefers explicit

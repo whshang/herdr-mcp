@@ -31,7 +31,8 @@ use url::Url;
 
 pub const EDGE_DIRECT_TOKENS_SYNC_PATH: &str = "/devices/direct-tokens/sync";
 pub const EDGE_TAILNET_BINDING_PATH: &str = "/devices/tailnet-binding";
-pub const WORKSTATION_HEADER: &str = "x-herdr-workstation";
+#[cfg_attr(not(test), allow(dead_code))]
+pub const WORKSTATION_HEADER: &str = crate::device_auth::WORKSTATION_HEADER;
 
 pub const TAILNET_SYNC_BASE_INTERVAL_MS: u64 = 60_000;
 pub const TAILNET_SYNC_JITTER_MS: u64 = 5_000;
@@ -270,7 +271,7 @@ impl PublishedBindingKey {
 struct EdgeTailnetClient {
     origin: Url,
     workstation_id: String,
-    link_token: String,
+    device_auth: crate::device_auth::DeviceAuthMaterial,
     client: reqwest::Client,
 }
 
@@ -278,7 +279,7 @@ impl EdgeTailnetClient {
     fn new(
         origin: Url,
         workstation_id: String,
-        link_token: String,
+        device_auth: crate::device_auth::DeviceAuthMaterial,
         timeout: Duration,
     ) -> Result<Self, TailnetSyncError> {
         let client = reqwest::Client::builder()
@@ -291,7 +292,7 @@ impl EdgeTailnetClient {
         Ok(Self {
             origin,
             workstation_id,
-            link_token,
+            device_auth,
             client,
         })
     }
@@ -302,24 +303,19 @@ impl EdgeTailnetClient {
             .map_err(|_| TailnetSyncError::Config("cannot build fixed Edge route URL".to_owned()))
     }
 
-    fn auth_header(&self) -> Result<HeaderValue, TailnetSyncError> {
-        HeaderValue::from_str(&format!("Bearer {}", self.link_token))
-            .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))
-    }
-
-    fn workstation_header(&self) -> Result<HeaderValue, TailnetSyncError> {
-        HeaderValue::from_str(&self.workstation_id)
-            .map_err(|_| TailnetSyncError::Config("invalid workstation header".to_owned()))
-    }
-
     async fn fetch_revocation_sync(&self) -> Result<EdgeRevocationSyncEnvelope, TailnetSyncError> {
         let url = self.fixed_url(EDGE_DIRECT_TOKENS_SYNC_PATH)?;
-        let response = self
-            .client
-            .get(url)
-            .header(AUTHORIZATION, self.auth_header()?)
-            .header(WORKSTATION_HEADER, self.workstation_header()?)
-            .header(ACCEPT, "application/json")
+        let request = crate::device_auth::apply_async_device_auth(
+            self.client.get(url),
+            &self.device_auth,
+            crate::device_auth::DeviceHttpAuthRequest {
+                workstation_id: Some(&self.workstation_id),
+                json_content_type: false,
+            },
+        )
+        .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))?
+        .header(ACCEPT, "application/json");
+        let response = request
             .send()
             .await
             .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
@@ -353,14 +349,18 @@ impl EdgeTailnetClient {
         let url = self.fixed_url(EDGE_TAILNET_BINDING_PATH)?;
         let body = serde_json::to_vec(request)
             .map_err(|_| TailnetSyncError::Config("cannot serialize tailnet binding".to_owned()))?;
-        let response = self
-            .client
-            .post(url)
-            .header(AUTHORIZATION, self.auth_header()?)
-            .header(WORKSTATION_HEADER, self.workstation_header()?)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .body(body)
+        let request = crate::device_auth::apply_async_device_auth(
+            self.client.post(url),
+            &self.device_auth,
+            crate::device_auth::DeviceHttpAuthRequest {
+                workstation_id: Some(&self.workstation_id),
+                json_content_type: true,
+            },
+        )
+        .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))?
+        .header(ACCEPT, "application/json")
+        .body(body);
+        let response = request
             .send()
             .await
             .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
@@ -382,14 +382,18 @@ impl EdgeTailnetClient {
             endpoint: None,
         })
         .map_err(|_| TailnetSyncError::Config("cannot serialize binding withdraw".to_owned()))?;
-        let response = self
-            .client
-            .post(url)
-            .header(AUTHORIZATION, self.auth_header()?)
-            .header(WORKSTATION_HEADER, self.workstation_header()?)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .body(body)
+        let request = crate::device_auth::apply_async_device_auth(
+            self.client.post(url),
+            &self.device_auth,
+            crate::device_auth::DeviceHttpAuthRequest {
+                workstation_id: Some(&self.workstation_id),
+                json_content_type: true,
+            },
+        )
+        .map_err(|_| TailnetSyncError::Config("invalid Link credential header".to_owned()))?
+        .header(ACCEPT, "application/json")
+        .body(body);
+        let response = request
             .send()
             .await
             .map_err(|_| TailnetSyncError::EdgeUnreachable)?;
@@ -570,7 +574,7 @@ pub type RuntimeEndpointResolver = Arc<dyn Fn() -> (String, Option<String>) + Se
 pub struct TailnetSyncConfig {
     pub edge_origin: Url,
     pub workstation_id: String,
-    pub link_token: String,
+    pub device_auth: crate::device_auth::DeviceAuthMaterial,
     pub runtime_token: String,
     pub runtime_endpoint_resolver: RuntimeEndpointResolver,
     pub clock: Arc<dyn TailnetClock>,
@@ -636,7 +640,7 @@ impl TailnetSyncWorker {
         let edge = EdgeTailnetClient::new(
             config.edge_origin,
             canonical_device_id.clone(),
-            config.link_token,
+            config.device_auth,
             config.edge_timeout,
         )?;
         let runtime =
@@ -1433,7 +1437,9 @@ mod tests {
             TailnetSyncWorker::new(TailnetSyncConfig {
                 edge_origin,
                 workstation_id: TEST_TARGET_DEV.to_owned(),
-                link_token: TEST_LINK_TOKEN.to_owned(),
+                device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                    TEST_LINK_TOKEN,
+                ),
                 runtime_token: runtime_token.to_owned(),
                 runtime_endpoint_resolver: Arc::new(move || {
                     (runtime_ep.clone(), Some("rust-a5c1-gen".to_owned()))
@@ -1670,14 +1676,9 @@ mod tests {
     #[test]
     fn acceptance_3_structural_no_new_credential_store_load_callers() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let allowed: BTreeSet<&str> = BTreeSet::from([
-            "link/run.rs",
-            "linux_service_manager.rs",
-            "updater/edge_cas.rs",
-            "windows_service_manager.rs",
-            "worker.rs",
-        ]);
-        let found = crate::test_source_scan::scan_rs_tree(&src_dir, &src_dir, MARKER);
+        let raw_allowed: BTreeSet<&str> =
+            BTreeSet::from(["device_auth.rs", "windows_service_manager.rs"]);
+        let raw_found = crate::test_source_scan::scan_rs_tree(&src_dir, &src_dir, MARKER);
 
         for rel in [
             "mcp_http.rs",
@@ -1688,26 +1689,60 @@ mod tests {
             "link/daemon.rs",
         ] {
             assert!(
-                !found.contains_key(rel),
+                !raw_found.contains_key(rel),
                 "runtime/tailnet module {rel} must never call {MARKER} (DG-1 B); found on lines {:?}",
-                found.get(rel).map(Vec::as_slice),
+                raw_found.get(rel).map(Vec::as_slice),
             );
         }
-        let unexpected: Vec<&String> = found
+        let unexpected_raw: Vec<&String> = raw_found
             .keys()
-            .filter(|rel| !allowed.contains(rel.as_str()))
+            .filter(|rel| !raw_allowed.contains(rel.as_str()))
             .collect();
         assert!(
-            unexpected.is_empty(),
-            "unexpected {MARKER} callers introduced: {unexpected:?}"
+            unexpected_raw.is_empty(),
+            "unexpected {MARKER} callers outside device_auth.rs: {unexpected_raw:?}"
         );
+
+        const UNIFIED_MARKER: &str = "DeviceCredentialStore::load";
+        let unified_allowed: BTreeSet<&str> = BTreeSet::from([
+            "link/run.rs",
+            "linux_service_manager.rs",
+            "updater/edge_cas.rs",
+            "windows_service_manager.rs",
+            "worker.rs",
+        ]);
+        let unified_found =
+            crate::test_source_scan::scan_rs_tree(&src_dir, &src_dir, UNIFIED_MARKER);
+        for rel in [
+            "mcp_http.rs",
+            "mcp_http/tailnet.rs",
+            "tailnet_auth.rs",
+            "tailnet_localapi.rs",
+            "tailnet_sync.rs",
+            "link/daemon.rs",
+        ] {
+            assert!(
+                !unified_found.contains_key(rel),
+                "runtime/tailnet module {rel} must never call {UNIFIED_MARKER} (DG-1 B); found on lines {:?}",
+                unified_found.get(rel).map(Vec::as_slice),
+            );
+        }
+        let unexpected_unified: Vec<&String> = unified_found
+            .keys()
+            .filter(|rel| !unified_allowed.contains(rel.as_str()))
+            .collect();
+        assert!(
+            unexpected_unified.is_empty(),
+            "unexpected {UNIFIED_MARKER} callers introduced: {unexpected_unified:?}"
+        );
+
         // `updater/edge_cas.rs` may ONLY use the installed-helper read mode, never
-        // `credential_store::load` or `credential_store::load_in_config_dir`.
+        // `DeviceCredentialStore::load_default` / `load_in_config_dir` or raw `credential_store::load*`.
         let edge_cas_source = std::fs::read_to_string(src_dir.join("updater/edge_cas.rs"))
             .expect("read updater/edge_cas.rs");
         let installed_only_lines = crate::test_source_scan::marker_lines(
             &edge_cas_source,
-            "credential_store::load_installed_in_config_dir(",
+            "DeviceCredentialStore::load_installed_in_config_dir(",
         );
         assert_eq!(
             installed_only_lines.len(),
@@ -1715,9 +1750,20 @@ mod tests {
             "updater/edge_cas.rs must have exactly one installed-helper credential read"
         );
         assert_eq!(
-            found.get("updater/edge_cas.rs"),
+            unified_found.get("updater/edge_cas.rs"),
             Some(&installed_only_lines),
-            "updater/edge_cas.rs must not call any other {MARKER} function"
+            "updater/edge_cas.rs must not call any other {UNIFIED_MARKER} function"
+        );
+        let device_auth_source =
+            std::fs::read_to_string(src_dir.join("device_auth.rs")).expect("read device_auth.rs");
+        let raw_installed_lines = crate::test_source_scan::marker_lines(
+            &device_auth_source,
+            "credential_store::load_installed_in_config_dir(",
+        );
+        assert_eq!(
+            raw_installed_lines.len(),
+            1,
+            "device_auth.rs must have exactly one installed-helper credential read forwarding"
         );
     }
 

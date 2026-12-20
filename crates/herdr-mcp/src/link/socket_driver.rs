@@ -37,7 +37,7 @@ use crate::relay::protocol::HelloMessage;
 
 pub const LINK_SUBPROTOCOL: &str = "herdr-link.v1";
 const DEVICE_NAME_HEADER: &str = "x-herdr-device-name-b64";
-pub const LINK_AUTH_PROTOCOL_PREFIX: &str = "herdr-auth.";
+pub const LINK_AUTH_PROTOCOL_PREFIX: &str = crate::device_auth::WS_AUTH_PROTOCOL_PREFIX;
 pub const DEFAULT_WS_HARD_LIMIT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_WS_WRITE_BUFFER_BYTES: usize = 16 * 1024;
 pub const DEFAULT_WS_MAX_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
@@ -255,21 +255,13 @@ impl Drop for SocketAttemptHandle {
 }
 
 pub fn build_link_auth_protocol(link_token: &str) -> String {
-    let mut out = String::with_capacity(LINK_AUTH_PROTOCOL_PREFIX.len() + link_token.len() * 2);
-    out.push_str(LINK_AUTH_PROTOCOL_PREFIX);
-    for byte in link_token.as_bytes() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(link_token);
+    crate::device_auth::encode_ws_bearer_subprotocol(&auth)
 }
 
 pub fn build_link_protocols(protocol_id: &str, link_token: &str) -> Vec<String> {
-    if link_token.is_empty() {
-        vec![protocol_id.to_owned()]
-    } else {
-        vec![protocol_id.to_owned(), build_link_auth_protocol(link_token)]
-    }
+    let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(link_token);
+    crate::device_auth::ws_auth_subprotocols(protocol_id, &auth)
 }
 
 fn encode_uri_component(value: &str) -> String {
@@ -398,15 +390,14 @@ fn ensure_rustls_crypto_provider() {
 fn client_request(
     edge_url: &str,
     application_protocol: &str,
-    link_token: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
     device_name: Option<&str>,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, SocketDriverError> {
     validate_wss_url(edge_url)?;
     let mut request = edge_url
         .into_client_request()
         .map_err(|_| SocketDriverError::InvalidUrl)?;
-    let protocols = build_link_protocols(application_protocol, link_token);
-    let header = HeaderValue::from_str(&protocols.join(", "))
+    let header = crate::device_auth::ws_auth_protocol_header(application_protocol, device_auth)
         .map_err(|_| SocketDriverError::InvalidSubprotocol)?;
     request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, header);
     if let Some(name) = device_name.and_then(crate::device_name::normalize_device_display_name) {
@@ -575,7 +566,7 @@ fn direct_target_host_port(edge_url: &str) -> Result<(String, u16), SocketDriver
 pub async fn connect_socket_attempt_with_proxy(
     edge_url: &str,
     application_protocol: &str,
-    link_token: &str,
+    device_auth: &crate::device_auth::DeviceAuthMaterial,
     device_name: Option<&str>,
     attempt_id: SocketAttemptId,
     config: SocketDriverConfig,
@@ -584,7 +575,7 @@ pub async fn connect_socket_attempt_with_proxy(
 ) -> Result<SocketAttemptHandle, SocketDriverError> {
     ensure_rustls_crypto_provider();
     let config = config.normalized();
-    let request = client_request(edge_url, application_protocol, link_token, device_name)?;
+    let request = client_request(edge_url, application_protocol, device_auth, device_name)?;
     let proxy_target = if let Some(proxy) = proxy {
         let (target_host, target_port) =
             wss_target(edge_url).ok_or(SocketDriverError::InvalidUrl)?;
@@ -672,10 +663,11 @@ pub async fn connect_socket_attempt(
         LinkProxyResolution::Proxy(resolved) => Some(resolved),
         _ => None,
     };
+    let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(link_token);
     connect_socket_attempt_with_proxy(
         edge_url,
         application_protocol,
-        link_token,
+        &auth,
         device_name,
         attempt_id,
         config,
@@ -1132,10 +1124,11 @@ mod tests {
 
     #[test]
     fn request_header_contains_app_then_hex_auth_protocol() {
+        let auth = crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("tok-123");
         let request = client_request(
             "wss://edge.test/ws/w5C",
             LINK_SUBPROTOCOL,
-            "tok-123",
+            &auth,
             Some("青闲 MacBook Air"),
         )
         .unwrap();

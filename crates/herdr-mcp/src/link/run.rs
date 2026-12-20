@@ -25,7 +25,7 @@ use super::local_mcp::{default_endpoint_for_port, endpoint_targets_port};
 ///
 /// Node canary still uses `herdr-edge-dev-link-secret` against edge-dev. Rust
 /// `link run` requires public contract epoch 2, so defaults follow edge-prod.
-pub const MACOS_LINK_KEYCHAIN_SERVICE: &str = "herdr-edge-prod-link-secret";
+pub const MACOS_LINK_KEYCHAIN_SERVICE: &str = crate::device_auth::LEGACY_LINK_CREDENTIAL_SERVICE;
 /// Legacy fallback Edge WSS URL for Rust Link when no instance-specific
 /// canonical public origin has been configured yet. New installations should
 /// persist `[edge].public_origin` during setup instead of relying on this.
@@ -250,7 +250,7 @@ fn load_link_config_for_host_from_env(
                     "host link config: refusing to run Link for named instance '{instance_name}' with HERDR_WORKSTATION_ID='{existing_workstation}' (expected enrolled edge.device_id '{device_id}')"
                 ));
             }
-            let expected_service = format!("herdr-edge-link-{device_id}");
+            let expected_service = crate::device_auth::device_credential_service(device_id);
             if let Some(existing_service) =
                 optional_trimmed(&env_map, "HERDR_LINK_KEYCHAIN_SERVICE")
             {
@@ -472,7 +472,7 @@ fn enrich_macos_credentials_for_instance(
             env_map.insert("HERDR_EDGE_URL".to_owned(), edge_url);
         }
 
-        let expected_service = format!("herdr-edge-link-{device_id}");
+        let expected_service = crate::device_auth::device_credential_service(device_id);
         if let Some(existing_service) = optional_trimmed(env_map, "HERDR_LINK_KEYCHAIN_SERVICE") {
             if existing_service == MACOS_LINK_KEYCHAIN_SERVICE {
                 return Err(DaemonConfigError::Message(format!(
@@ -798,14 +798,18 @@ fn load_isolated_link_token(
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        crate::credential_store::load_in_config_dir(&canon_dir, &service, &username).map_err(
-            |error| {
-                DaemonConfigError::Message(format!(
-                    "refusing to start Link for named instance '{instance_name}': isolated device credential ({service}) in {} is unavailable ({error}); never falling back to the production link credential ({MACOS_LINK_KEYCHAIN_SERVICE})",
-                    canon_dir.display()
-                ))
-            },
+        crate::device_auth::DeviceCredentialStore::load_in_config_dir(
+            &canon_dir,
+            &service,
+            &username,
         )
+        .map(|auth| auth.expose_bearer_for_store().to_owned())
+        .map_err(|error| {
+            DaemonConfigError::Message(format!(
+                "refusing to start Link for named instance '{instance_name}': isolated device credential ({service}) in {} is unavailable ({error}); never falling back to the production link credential ({MACOS_LINK_KEYCHAIN_SERVICE})",
+                canon_dir.display()
+            ))
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -820,31 +824,24 @@ fn load_link_token_from_keychain(
     env_map: &HashMap<String, String>,
 ) -> Result<String, DaemonConfigError> {
     let service = resolved_link_keychain_service(env_map)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        let username = optional_trimmed(env_map, "USER").unwrap_or_else(current_username);
-        crate::credential_store::load(&service, &username).map_err(DaemonConfigError::Message)
+        let env_key = if cfg!(target_os = "windows") {
+            "USERNAME"
+        } else {
+            "USER"
+        };
+        let username = optional_trimmed(env_map, env_key).unwrap_or_else(current_username);
+        crate::device_auth::DeviceCredentialStore::load_default(&service, &username)
+            .map(|auth| auth.expose_bearer_for_store().to_owned())
+            .map_err(DaemonConfigError::Message)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        #[cfg(target_os = "linux")]
-        {
-            let username = optional_trimmed(env_map, "USER").unwrap_or_else(current_username);
-            crate::credential_store::load(&service, &username).map_err(DaemonConfigError::Message)
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let username = optional_trimmed(env_map, "USERNAME").unwrap_or_else(current_username);
-            crate::credential_store::load(&service, &username).map_err(DaemonConfigError::Message)
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            Err(DaemonConfigError::Message(
-                "HERDR_LINK_TOKEN is required on this platform".to_owned(),
-            ))
-        }
+        let _ = service;
+        Err(DaemonConfigError::Message(
+            "HERDR_LINK_TOKEN is required on this platform".to_owned(),
+        ))
     }
 }
 
@@ -995,7 +992,7 @@ mod tests {
         let cfg = read_link_daemon_config(&base_env()).expect("config");
         assert_eq!(cfg.edge_url, "wss://herdr-edge-dev.example/ws");
         assert_eq!(cfg.workstation_id, "dev-w1");
-        assert_eq!(cfg.link_token, "link-secret");
+        assert_eq!(cfg.device_auth.expose_bearer_for_store(), "link-secret");
         assert_eq!(cfg.runtime_token, "runtime-secret");
         assert_eq!(cfg.contract_epoch, PUBLIC_CONTRACT_EPOCH);
         assert_eq!(cfg.contract_hash, PUBLIC_CONTRACT_HASH);
@@ -1079,7 +1076,9 @@ mod tests {
             edge_url: "wss://custom.example.test/ws".to_owned(),
             workstation_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
             device_name: None,
-            link_token: "test-token".to_owned(),
+            device_auth: crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked(
+                "test-token",
+            ),
             runtime_token: "runtime-token".to_owned(),
             runtime_endpoint: "http://127.0.0.1:8772/mcp".to_owned(),
             runtime_generation: "rust-test".to_owned(),
@@ -1667,7 +1666,10 @@ mod tests {
         let daemon_cfg =
             load_link_run_config_from_env(env_map.clone()).expect("isolated link config");
         assert_eq!(daemon_cfg.workstation_id, device_id);
-        assert_eq!(daemon_cfg.link_token, isolated_secret);
+        assert_eq!(
+            daemon_cfg.device_auth.expose_bearer_for_store(),
+            isolated_secret
+        );
         assert_eq!(
             daemon_cfg.edge_url,
             format!("wss://127.0.0.1:{}/ws", fake_edge_addr.port())
@@ -1682,7 +1684,10 @@ mod tests {
         );
         let explicit_cfg =
             load_link_run_config_from_env(explicit_env).expect("explicit token override");
-        assert_eq!(explicit_cfg.link_token, "explicit-link-token-override");
+        assert_eq!(
+            explicit_cfg.device_auth.expose_bearer_for_store(),
+            "explicit-link-token-override"
+        );
 
         // Handshake with the fake Edge using Link's real URL & auth protocol builders.
         let ws_url = super::super::socket_driver::build_edge_url(
@@ -1694,7 +1699,7 @@ mod tests {
         let mut req = ws_url.into_client_request().unwrap();
         let protocols = super::super::socket_driver::build_link_protocols(
             super::super::socket_driver::LINK_SUBPROTOCOL,
-            &daemon_cfg.link_token,
+            daemon_cfg.device_auth.expose_bearer_for_store(),
         );
         req.headers_mut().insert(
             SEC_WEBSOCKET_PROTOCOL,
@@ -1926,7 +1931,10 @@ mod tests {
         .expect("host link config must load isolated credential")
         .expect("Edge config is present");
         assert_eq!(daemon_cfg.workstation_id, device_id);
-        assert_eq!(daemon_cfg.link_token, isolated_secret);
+        assert_eq!(
+            daemon_cfg.device_auth.expose_bearer_for_store(),
+            isolated_secret
+        );
         assert_eq!(daemon_cfg.runtime_endpoint, "http://127.0.0.1:19873/mcp");
         assert_eq!(daemon_cfg.runtime_token, "host-in-memory-runtime-token");
         assert_eq!(daemon_cfg.edge_url, "wss://edge.example.test/ws");
@@ -1953,7 +1961,10 @@ mod tests {
         )
         .expect("explicit token override")
         .expect("Edge config is present");
-        assert_eq!(explicit_cfg.link_token, "explicit-host-link-token");
+        assert_eq!(
+            explicit_cfg.device_auth.expose_bearer_for_store(),
+            "explicit-host-link-token"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
