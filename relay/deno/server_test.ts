@@ -1236,10 +1236,13 @@ Deno.test("auth challenge route forwards allowlisted requests, enforces strict O
         capturedUrl = String(input);
         capturedHeaders = new Headers(init?.headers);
         return Promise.resolve(
-          new Response(JSON.stringify({ ok: true, challenge_id: challengeId }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          }),
+          new Response(
+            JSON.stringify({ ok: true, challenge_id: challengeId }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
         );
       },
     },

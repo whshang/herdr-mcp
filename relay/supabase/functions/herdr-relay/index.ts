@@ -387,7 +387,9 @@ function isAllowedRelayOrigin(
   if (requestUrl.protocol === "https:") {
     if (parsed.protocol !== "https:") return false;
   } else if (requestUrl.protocol === "http:") {
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
     if (parsed.protocol === "http:" && !allowLoopbackForTest) return false;
   } else {
     return false;
