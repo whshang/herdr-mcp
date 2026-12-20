@@ -128,6 +128,27 @@ const COMPLETED_CLEANUP_ALARM_GRANULARITY_MS = 60_000;
 /** Suppress immediate identical host-generated read calls without any DO writes. */
 const READ_DUPLICATE_COALESCE_WINDOW_MS = 3_000;
 const MAX_RECENT_READ_DEDUPE_RESULTS = 128;
+const MIN_V7_CONTRACT_EPOCH = 7;
+const V7_ONLY_TOOL_PARAMS: Readonly<Record<string, readonly string[]>> = {
+  herdr_inspect: ["workspace", "since_cursor", "view"],
+  herdr_exec: ["max_output_bytes"],
+  herdr_fs_read: ["reads"],
+};
+
+function unsupportedV7Params(op: string, args: unknown): string[] {
+  const gatedParams = V7_ONLY_TOOL_PARAMS[op];
+  if (!gatedParams || args === null || typeof args !== "object" || Array.isArray(args)) {
+    return [];
+  }
+  const record = args as Record<string, unknown>;
+  const present: string[] = [];
+  for (const key of gatedParams) {
+    if (Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined) {
+      present.push(key);
+    }
+  }
+  return present;
+}
 
 /**
  * Durable settlement row (completed:<id>). The completed row is the
@@ -299,12 +320,26 @@ interface EphemeralReadRequest {
 type BuildWireResult =
   | { ok: true; wire: ToolRequestMessage }
   | { ok: false; reason: "unavailable" | "unverified_hello" | "deadline_expired" }
-  | { ok: false; reason: "dedupe_capability_unsupported"; requiredCapability: string };
+  | { ok: false; reason: "dedupe_capability_unsupported"; requiredCapability: string }
+  | {
+      ok: false;
+      reason: "runtime_contract_upgrade_required";
+      activeContractEpoch: number;
+      requiredContractEpoch: number;
+      unsupportedParams: string[];
+    };
 
 type SendToolRequestResult =
   | { sent: true }
   | { sent: false; reason: "unavailable" | "unverified_hello" | "deadline_expired" | "oversize" }
-  | { sent: false; reason: "dedupe_capability_unsupported"; requiredCapability: string };
+  | { sent: false; reason: "dedupe_capability_unsupported"; requiredCapability: string }
+  | {
+      sent: false;
+      reason: "runtime_contract_upgrade_required";
+      activeContractEpoch: number;
+      requiredContractEpoch: number;
+      unsupportedParams: string[];
+    };
 
 export class WorkstationDO {
   private readonly state: DurableObjectState;
@@ -811,6 +846,7 @@ export class WorkstationDO {
     const deadlineMs = req.deadlineMs ?? now + this.limits.requestTimeoutMs;
     const opClass = classifyRequestOp(req.op, req.args);
     const requiredDedupeCap = requiredDedupeCapability(req.op, req.args, opClass);
+    const v7OnlyParams = unsupportedV7Params(req.op, req.args);
     // #1119 round 3: nothing about the recipient decides frame shape or
     // dedupe admission here. The params form (object verbatim vs string for an
     // epoch-2 peer), the per-tool `client_request_id` dedupe capability gate,
@@ -826,6 +862,23 @@ export class WorkstationDO {
       if (attachment.contractEpoch === undefined) {
         this.logger.warn("ws.send.hello_unverified", { workstationId, requestId });
         return { ok: false, reason: "unverified_hello" };
+      }
+      if (v7OnlyParams.length > 0 && attachment.contractEpoch < MIN_V7_CONTRACT_EPOCH) {
+        this.logger.warn("ws.send.runtime_contract_upgrade_required", {
+          workstationId,
+          requestId,
+          op: req.op,
+          activeContractEpoch: attachment.contractEpoch,
+          requiredContractEpoch: MIN_V7_CONTRACT_EPOCH,
+          unsupportedParams: v7OnlyParams,
+        });
+        return {
+          ok: false,
+          reason: "runtime_contract_upgrade_required",
+          activeContractEpoch: attachment.contractEpoch,
+          requiredContractEpoch: MIN_V7_CONTRACT_EPOCH,
+          unsupportedParams: v7OnlyParams,
+        };
       }
       if (
         requiredDedupeCap !== null
@@ -1203,6 +1256,28 @@ export class WorkstationDO {
           requiredCapability: sendResult.requiredCapability,
         });
       }
+      if (sendResult.reason === "runtime_contract_upgrade_required") {
+        this.activeDurableAdmissions.delete(entry.requestId);
+        this.registry.removeActive(entry.requestId);
+        try {
+          await this.state.storage.delete(PREFIX_PENDING + entry.requestId);
+          await this.armAlarm();
+        } catch (cleanupErr) {
+          this.logger.warn("pending.contract_upgrade_refusal_cleanup_failed", {
+            requestId: entry.requestId,
+            op: req.op,
+            reason: cleanupErr instanceof Error ? cleanupErr.message : "storage_delete_failed",
+          });
+        }
+        return this.runtimeContractUpgradeRequiredResponse({
+          requestId: entry.requestId,
+          workstationId,
+          op: req.op,
+          activeContractEpoch: sendResult.activeContractEpoch,
+          requiredContractEpoch: sendResult.requiredContractEpoch,
+          unsupportedParams: sendResult.unsupportedParams,
+        });
+      }
       // #1119 round 3: an unverified hello or an expired deadline means zero
       // bytes left — never a frame built for the wrong peer or padded with a
       // fabricated budget.
@@ -1352,6 +1427,16 @@ export class WorkstationDO {
           workstationId,
           op,
           requiredCapability: sendResult.requiredCapability,
+        });
+      }
+      if (sendResult.reason === "runtime_contract_upgrade_required") {
+        return this.runtimeContractUpgradeRequiredResponse({
+          requestId,
+          workstationId,
+          op,
+          activeContractEpoch: sendResult.activeContractEpoch,
+          requiredContractEpoch: sendResult.requiredContractEpoch,
+          unsupportedParams: sendResult.unsupportedParams,
         });
       }
       return this.json(
@@ -1869,6 +1954,38 @@ export class WorkstationDO {
     );
   }
 
+  private runtimeContractUpgradeRequiredResponse(opts: {
+    requestId: string;
+    workstationId: string;
+    op: string;
+    activeContractEpoch: number;
+    requiredContractEpoch: number;
+    unsupportedParams: readonly string[];
+  }): Response {
+    return this.json(
+      {
+        status: "error",
+        error: {
+          ok: false,
+          code: "runtime_contract_upgrade_required",
+          retryable: false,
+          delivery_state: "not_delivered",
+          requestId: opts.requestId,
+          workstationId: opts.workstationId,
+          atMs: Date.now(),
+          message: `active workstation link uses runtime contract epoch ${opts.activeContractEpoch}, which does not support ${opts.op} parameter(s) ${opts.unsupportedParams.join(", ")}; upgrade workstation runtime to contract epoch ${opts.requiredContractEpoch} or retry without those parameters`,
+          details: {
+            operation: opts.op,
+            active_contract_epoch: opts.activeContractEpoch,
+            required_contract_epoch: opts.requiredContractEpoch,
+            unsupported_params: [...opts.unsupportedParams],
+          },
+        },
+      },
+      412,
+    );
+  }
+
   /**
    * Shape and send a tool_request against the socket that actually carries
    * it (#1119 round 3). `buildWire` reads the recipient socket's own
@@ -1893,6 +2010,15 @@ export class WorkstationDO {
             sent: false,
             reason: "dedupe_capability_unsupported",
             requiredCapability: built.requiredCapability,
+          };
+        }
+        if (built.reason === "runtime_contract_upgrade_required") {
+          return {
+            sent: false,
+            reason: "runtime_contract_upgrade_required",
+            activeContractEpoch: built.activeContractEpoch,
+            requiredContractEpoch: built.requiredContractEpoch,
+            unsupportedParams: built.unsupportedParams,
           };
         }
         return { sent: false, reason: built.reason };
@@ -2015,6 +2141,8 @@ export class WorkstationDO {
     this.activeLinkAcceptedAtMs = now;
     this.sameIsolateHelloRan = true;
     this.currentConnectionRequestIds.clear();
+    this.inFlightReadDedupe.clear();
+    this.recentReadDedupe.clear();
 
     // Exactly one active link per workstation.
     ws.serializeAttachment({

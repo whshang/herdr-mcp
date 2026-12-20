@@ -984,6 +984,44 @@ function forwardEnvelopeError(forwarded: ForwardEnvelope): RelayErrorResult | un
   return undefined;
 }
 
+/**
+ * Strip deprecated `#980 B6` duplicate fields (`semantic_judgment` and
+ * `workstation_info.native_migration`) from `herdr_inspect` responses without
+ * mutating the caller-owned object.
+ */
+function stripDeprecatedInspectPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...payload };
+  delete next.semantic_judgment;
+  if (isRecord(next.workstation_info)) {
+    const info: Record<string, unknown> = { ...next.workstation_info };
+    delete info.native_migration;
+    next.workstation_info = info;
+  }
+  return next;
+}
+
+function stripDeprecatedInspectFields(value: unknown, toolName: string): unknown {
+  if (toolName !== "herdr_inspect" || !isRecord(value)) return value;
+  if (Array.isArray(value.content)) {
+    const out: Record<string, unknown> = { ...value };
+    if (isRecord(value.structuredContent)) {
+      out.structuredContent = stripDeprecatedInspectPayload(value.structuredContent);
+    }
+    out.content = value.content.map((item) => {
+      if (!isRecord(item) || item.type !== "text" || typeof item.text !== "string") return item;
+      try {
+        const parsed = JSON.parse(item.text) as unknown;
+        if (!isRecord(parsed)) return item;
+        return { ...item, text: JSON.stringify(stripDeprecatedInspectPayload(parsed)) };
+      } catch {
+        return item;
+      }
+    });
+    return out;
+  }
+  return stripDeprecatedInspectPayload(value);
+}
+
 export function publicContractTools(edgeEnv?: string): readonly unknown[] {
   return resolvePublicContract(edgeEnv).tools;
 }
@@ -2261,7 +2299,13 @@ export async function handleMcp(
         route.device_id,
         route.device_name ?? forwarded.route_device_name,
       );
-      return rpcResult(id, annotateConnectorDenial(normalizeSuccessfulToolResult(wrapped, name, args), deps.client));
+      return rpcResult(
+        id,
+        annotateConnectorDenial(
+          normalizeSuccessfulToolResult(stripDeprecatedInspectFields(wrapped, name), name, args),
+          deps.client,
+        ),
+      );
     }
     if (forwarded.status === "ok" && forwarded.completion?.status === "error") {
       return rpcResult(id, annotateConnectorDenial(relayErrorToolResult(forwarded.completion.error, activeRequestId, route.workstation_id, deps), deps.client));
