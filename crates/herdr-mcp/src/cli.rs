@@ -19,6 +19,7 @@ pub enum HelpSection {
     Continuity,
     Memory,
     WebChat,
+    Topic(&'static str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,9 +30,12 @@ pub enum Command {
     Lang {
         preference: Option<String>,
     },
-    Version,
+    Version {
+        json: bool,
+    },
     Status {
         verbose: bool,
+        json: bool,
     },
     Doctor {
         verbose: bool,
@@ -725,12 +729,79 @@ fn strip_instance_flag(args: &[String]) -> Result<(Option<String>, Vec<String>),
     Ok((instance, rest))
 }
 
+fn help_section_for_topic(topic: &str) -> Option<HelpSection> {
+    Some(match topic {
+        "semantic" => HelpSection::Semantic,
+        "worker" | "device" => HelpSection::Worker,
+        "connector" => HelpSection::Connector,
+        "automation" => HelpSection::Automation,
+        "instance" => HelpSection::Instance,
+        "qualification" => HelpSection::Qualification,
+        "continuity" => HelpSection::Continuity,
+        "memory" => HelpSection::Memory,
+        "webchat" => HelpSection::WebChat,
+        "status" => HelpSection::Topic("status"),
+        "doctor" => HelpSection::Topic("doctor"),
+        "config" => HelpSection::Topic("config"),
+        "service" => HelpSection::Topic("service"),
+        "link" => HelpSection::Topic("link"),
+        "update" => HelpSection::Topic("update"),
+        "permissions" => HelpSection::Topic("permissions"),
+        "scan" => HelpSection::Topic("scan"),
+        "profile" => HelpSection::Topic("profile"),
+        "agent" => HelpSection::Topic("agent"),
+        "agent-skill" => HelpSection::Topic("agent-skill"),
+        "browser-page" => HelpSection::Topic("browser-page"),
+        "dev" => HelpSection::Topic("dev"),
+        "host" => HelpSection::Topic("host"),
+        "candidate" => HelpSection::Topic("candidate"),
+        "extension" => HelpSection::Topic("extension"),
+        "native-host" => HelpSection::Topic("native-host"),
+        "tcc-broker" => HelpSection::Topic("tcc-broker"),
+        "herdr-supervisor" => HelpSection::Topic("herdr-supervisor"),
+        "artifact" => HelpSection::Topic("artifact"),
+        "network" => HelpSection::Topic("network"),
+        "mcp-stdio" => HelpSection::Topic("mcp-stdio"),
+        "lang" => HelpSection::Topic("lang"),
+        "version" => HelpSection::Topic("version"),
+        "install" => HelpSection::Topic("install"),
+        "rollback" => HelpSection::Topic("rollback"),
+        "reinstall" => HelpSection::Topic("reinstall"),
+        "uninstall" => HelpSection::Topic("uninstall"),
+        "git-filter" => HelpSection::Topic("git-filter"),
+        _ => return None,
+    })
+}
+
 fn parse_command(args: &[String]) -> Result<Command, String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Ok(Command::Help {
             section: HelpSection::General,
         });
     };
+
+    if command == "help" {
+        return match args {
+            [_] => Ok(Command::Help {
+                section: HelpSection::General,
+            }),
+            [_, topic] => help_section_for_topic(topic)
+                .map(|section| Command::Help { section })
+                .ok_or_else(|| format!("unknown help topic '{topic}'\n\n{}", help())),
+            _ => Err("usage: herdr-mcp help [command]".to_owned()),
+        };
+    }
+
+    if let Some(section) = help_section_for_topic(command)
+        && (args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h" | "help")
+            || (command != "worker"
+                && args[1..]
+                    .iter()
+                    .take_while(|arg| arg.as_str() != "--")
+                    .any(|arg| matches!(arg.as_str(), "--help" | "-h"))))
+    {
+        return Ok(Command::Help { section });
+    }
 
     match command {
         "lang" => match &args[1..] {
@@ -742,13 +813,17 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             }
             _ => Err("usage: herdr-mcp lang [auto|en|zh|ja]".to_owned()),
         },
-        "help" | "-h" | "--help" => no_extra(
+        "-h" | "--help" => no_extra(
             args,
             Command::Help {
                 section: HelpSection::General,
             },
         ),
-        "version" | "-V" | "--version" => no_extra(args, Command::Version),
+        "version" | "-V" | "--version" => match &args[1..] {
+            [] => Ok(Command::Version { json: false }),
+            [flag] if flag == "--json" => Ok(Command::Version { json: true }),
+            _ => Err("usage: herdr-mcp version [--json]".to_owned()),
+        },
         "install" => no_extra(
             args,
             Command::Service(ServiceCommand::Install { adopt_node: false }),
@@ -831,9 +906,19 @@ fn parse_network(args: &[String]) -> Result<Command, String> {
 
 fn parse_status(args: &[String]) -> Result<Command, String> {
     match args {
-        [] => Ok(Command::Status { verbose: false }),
-        [flag] if flag == "--verbose" => Ok(Command::Status { verbose: true }),
-        _ => Err("usage: herdr-mcp status [--verbose]".to_owned()),
+        [] => Ok(Command::Status {
+            verbose: false,
+            json: false,
+        }),
+        [flag] if flag == "--verbose" => Ok(Command::Status {
+            verbose: true,
+            json: false,
+        }),
+        [flag] if flag == "--json" => Ok(Command::Status {
+            verbose: false,
+            json: true,
+        }),
+        _ => Err("usage: herdr-mcp status [--verbose|--json]".to_owned()),
     }
 }
 
@@ -4086,18 +4171,20 @@ pub fn help() -> &'static str {
     "Herdr MCP native runtime\n\n\
 User path:\n\
   herdr-mcp install\n\
-  herdr-mcp status [--verbose]\n\
+  herdr-mcp status [--verbose|--json]\n\
   herdr-mcp doctor [--verbose|--json|--local]  (default is concise; exit 0 = no known failure in probed layers)\n\
-  --local prints a read-only local snapshot: allow-listed processes, loopback ports and config file mtimes; metadata only - never file contents, environment values or secrets\n\
+  herdr-mcp doctor --local  (read-only metadata snapshot: allow-listed processes, loopback ports and config file mtimes; never file contents, environment values or secrets)\n\
   herdr-mcp semantic <status|setup|remove> ...  (optional openai-chat semantic route)\n\
+  herdr-mcp network repair\n\
   herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>\n\
   herdr-mcp scan [--json] [--refresh] [--probe]\n\
   herdr-mcp agent-skill <status|sync>  (repo-fetched user-global local-agent Skill; exact runtime source identity)\n\
   herdr-mcp continuity <search|resume> ...  (durable prior-work discovery for local coding agents)\n\
-  herdr-mcp agent dispatch (<target> | --target <target>) <text> --parent <target> --idempotency-key <key> [--inject-task-identity] [--parent-session-ref REF] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--max-concurrent 1..16] [--workspace-id ID] [--wait] [--timeout-ms N]\n\
-  herdr-mcp agent dispatch --spawn-kind KIND [--spawn-workspace W] [--spawn-cwd P] [--spawn-name N] [--spawn-model ALIAS] [--spawn-tab-label L] [--spawn-split-from PANE] [--spawn-direction right|down] [--spawn-startup-timeout-ms N] <text> --idempotency-key <key> [--parent <target>] [--inject-task-identity]\n\
+  herdr-mcp agent dispatch (<target> | --target <target>) <text> --parent <target> --idempotency-key <key> [--machine <label-or-id>] [--inject-task-identity] [--parent-session-ref REF] [--stall-after-ms N] [--max-runtime-ms N] [--on-budget notify|interrupt] [--max-concurrent 1..16] [--workspace-id ID] [--wait] [--timeout-ms N]\n\
+  herdr-mcp agent dispatch --spawn-kind KIND [--spawn-workspace W] [--spawn-cwd P] [--spawn-name N] [--spawn-model ALIAS] [--spawn-keep] [--spawn-tab-label L] [--spawn-split-from PANE] [--spawn-direction right|down] [--spawn-startup-timeout-ms N] <text> --idempotency-key <key> [--parent <target>] [--inject-task-identity]\n\
       Roles: @idle, @kind, @kind:idle; first idle pane only, @all rejected. --max-concurrent caps role tasks in the parent scope.\n\
       Wait timeout returns ok:true + wait.outcome:checkpoint; re-check status/inbox.\n\
+  herdr-mcp agent <status --task-id ID|inbox [--workspace-id ID] [--parent TARGET] [--include-acknowledged] [--limit N]|ack --task-id ID|reclaim --task-id ID>\n\
   herdr-mcp agent gate create --task-id ID --question TEXT --option TEXT --option TEXT [--option TEXT ...]\n\
   herdr-mcp agent gate status|cancel --gate-id ID\n\
   herdr-mcp agent gate resolve --gate-id ID --resolution TEXT  (independent interactive TTY only; retype option)\n\
@@ -4109,48 +4196,51 @@ User path:\n\
   herdr-mcp instance reap <name> --confirm  (ownership-checked named-instance uninstall; never default)\n\
   herdr-mcp qualification <lock|unlock|status>  (hold the runtime generation during release qualification)\n\
   herdr-mcp worker bootstrap  (macOS/Linux/Windows first device; guided Cloudflare Worker + enrollment bootstrap)\n\
-  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]  (macOS/Linux/Windows enrolled default instance; probes remote support before creating a pairing and delivers address+code only via stdin over hc)\n  herdr-mcp worker credential-repair prepare|apply|finalize  (advanced headless repair; device secret never leaves the target machine)\n\
+  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]  (macOS/Linux/Windows enrolled device; creates pairing or exact-device credential recovery)\n\
+  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay] [--isolated-config-dir DIR] [--remote-binary ABS_PATH]  (macOS/Linux/Windows enrolled default instance; probes remote support before creating a pairing and delivers address+code only via stdin over hc)\n\
+  herdr-mcp worker credential-repair prepare|apply|finalize  (advanced headless repair; device secret never leaves the target machine)\n\
   herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows; uses the platform credential store and reads the 6-digit code as visible interactive terminal input (or one stdin line), never argv; pass --pairing-stdin to read both address and code from stdin)\n\
   herdr-mcp worker update  (existing fleet; release-matched in-place Edge reconcile)\n\
   herdr-mcp device list  (non-secret enrolled-device inventory; worker list is an alias)\n\
   herdr-mcp connector list  (enrolled-device credential; non-secret connector inventory)\n\
   herdr-mcp connector inspect <connector-id|approval-request-id> [--json]  (redacted OAuth & MCP stage checklist without secrets)\n\
   herdr-mcp connector approve <approval-request-id>  (macOS/Linux/Windows enrolled device; reads the 6-digit code interactively, never argv)\n\
+  herdr-mcp connector cancel <approval-request-id>\n\
+  herdr-mcp connector prune-stale [--dry-run | --confirm] [--idle-days <days>]\n\
   herdr-mcp connector revoke <connector-id> --confirm  (connector ids begin with conn_)\n\
   herdr-mcp connector client create --name NAME --redirect-uri HTTPS_URL [--redirect-uri HTTPS_URL ...] [--token-auth client_secret_post|client_secret_basic] [--json]  (registers a fleet-managed OAuth 2.0 client; secret is shown once)\n\
   herdr-mcp connector client <list [--all]|inspect <client-id>|rotate <client-id> --confirm|revoke <client-id> --confirm> [--json]\n\
   herdr-mcp connector revoke-client <client-id> --confirm  (legacy client/grant kill switch)\n\
   herdr-mcp connector planner-control list | <approve|revoke> <request-id> --confirm  (enrolled owner device)\n\
-  herdr-mcp connector label <connector-id> <platform-account> | <connector-id> --clear  (requires Edge connector-label support; otherwise fails connector_label_requires_edge_support)\n\
-  herdr-mcp connector webchat-control <allow|deny> <connector-id> <device-id> <endpoint-ref> <provider> [<account-ref>] --confirm  (macOS/Linux enrolled owner device)\n\
-  herdr-mcp connector webchat-control <allow-device|deny-device> <connector-id-or-platform-account> <device-id> --confirm  (owner device; requires Edge device-grant support, otherwise fails device_grant_requires_edge_support)\n\
-  herdr-mcp connector page-assist <allow|deny> <connector-id> <device-id> <endpoint-ref> --confirm  (macOS/Linux enrolled owner device; the endpoint ref must be concrete)\n\
-  herdr-mcp connector page-assist orphans [list] [--device-id <device-id>]  (read-only: grant rows left under a previous connector; always scoped server-side to the authenticated owner device; --device-id is only an assertion and must match it, else 403 orphans_device_mismatch)\n\
-  herdr-mcp connector page-assist migrate --from <connector-id> --to <connector-id> [--idempotency-key <key>] [--plan-digest <digest>] [--confirm]  (dry run without --confirm; with --confirm fetches the device-scoped plan, prints it plus the idempotency key, and applies it by plan_digest; --plan-digest applies a digest from an earlier dry run instead of re-planning, so a retry with the same --idempotency-key replays the stored result)\n\
+  herdr-mcp connector label <connector-id> <platform-account> | <connector-id> --clear\n\
+  herdr-mcp connector webchat-control <allow|deny> <connector-id> <device-id> <endpoint-ref> <provider> [<account-ref>] --confirm\n\
+  herdr-mcp connector webchat-control <allow-device|deny-device> <connector-id-or-platform-account> <device-id> --confirm\n\
+  herdr-mcp connector page-assist <allow|deny> <connector-id> <device-id> <endpoint-ref> --confirm\n\
+  herdr-mcp connector page-assist orphans [list] [--device-id <device-id>]\n\
+  herdr-mcp connector page-assist migrate --from <connector-id> --to <connector-id> [--idempotency-key <key>] [--plan-digest <digest>] [--confirm]\n\
   herdr-mcp automation create --name NAME --device <device-id-or-unique-name>  (creates one CI/service principal bound to a device; secret is shown once)\n\
   herdr-mcp automation list\n\
   herdr-mcp automation rotate <client-id> --confirm\n\
   herdr-mcp automation revoke <client-id> --confirm\n\
-  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n\
-  herdr-mcp update cleanup-major-backup [--confirm]  Archive a major-upgrade backup; --confirm relinquishes an active rollback point\n\
-  herdr-mcp update repair  Archive a newer incompatible update store\n\
-      apply updates the Runtime only; Worker updates stay a separate operator-run `herdr-mcp worker update`.\n\
-      --with-worker chains that Worker update, but only from an interactive terminal.\n\
+  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker] [--force]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n\
   herdr-mcp extension standalone <install [--ref REF] [--path PATH]|status>\n\
   herdr-mcp rollback  (generation rollback)\n\
   herdr-mcp reinstall  (macOS product lifecycle; Linux repair uses herdr-mcp install)\n\
-  herdr-mcp uninstall  (macOS product lifecycle; Linux removal uses service uninstall)\n\n\
+  herdr-mcp uninstall  (macOS product lifecycle; Linux removal uses service uninstall)\n\
+  herdr-mcp lang [auto|en|zh|ja]  (or pass --lang <en|zh|ja> before any command)\n\n\
 Same-machine UAT isolation (macOS launchd path):\n\
   herdr-mcp --instance uat install\n\
   HERDR_MCP_INSTANCE=uat herdr-mcp doctor\n\
   Named macOS instances use distinct LaunchAgent labels, a non-8772 port, and\n\
   ~/.config/herdr-mcp-<name>. They never rewrite ~/.local/bin/herdr-mcp.\n\n\
 Advanced / internal:\n\
-  herdr-mcp version\n\
+  herdr-mcp version [--json]\n\
+  herdr-mcp mcp-stdio [--print-config]\n\
   herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n\
   herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n\
   herdr-mcp service rollback --restore-split  (Linux & Windows; explicit topology rollback)\n\
-  herdr-mcp host migrate [--dry-run | --execute [--force | --app] | --restore-bare | --restore-split]  (macOS; --execute --app switches to locally signed ~/Applications/Herdr MCP.app with a one-time Full Disk Access grant so updates keep TCC; --restore-bare restores the saved pre-app bare single-host generation)\n\
+  herdr-mcp host run [--port PORT]\n\
+  herdr-mcp host migrate [--dry-run | --execute [--force | --app] | --restore-bare | --restore-split]\n\
   herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n\
   herdr-mcp link status\n\
   herdr-mcp link run\n\
@@ -4159,7 +4249,8 @@ Advanced / internal:\n\
   herdr-mcp link cutover [--dry-run|--execute|--rollback]\n\
   herdr-mcp link seal [status|record --dual-uat|record --rollback-uat|adopt-existing-rust --ack --reason REASON|--dry-run|--execute]\n\
   herdr-mcp link migrate-runtime-control [--dry-run|--write-staging|--apply]\n\
-  herdr-mcp browser-page <lifecycle|action> --params-json JSON  (advanced trusted-local Generic Web control; Runtime validates typed params)\n\
+  herdr-mcp browser-page <lifecycle|action> --params-json JSON\n\
+  herdr-mcp browser-page unknown list [--limit N] [--json]\n\
   herdr-mcp tcc-broker <install [--force]|status|uninstall>\n\
   herdr-mcp native-host install [--user-data-dir PATH]...\n\
   herdr-mcp native-host <status|uninstall|rollback>\n\
@@ -4167,35 +4258,76 @@ Advanced / internal:\n\
   herdr-mcp native-host use <store|standalone|dev> [--user-data-dir PATH]...\n\
   herdr-mcp extension-host [chrome-extension://.../]\n\
   herdr-mcp artifact import --url HTTPS_URL --path PROJECT_PATH [--sha256 HEX] [--capability-env NAME | --signed-url] [--overwrite] [--confirm-dirty] [--confirm-busy]\n\
-  (--signed-url imports a safe signed HTTPS URL directly; R2 relay objects use
-  HERDR_ARTIFACT_CAPABILITY, which is never a CLI arg)\n\
   herdr-mcp dev [status]\n\
   herdr-mcp dev sync [--dry-run] [--allow-dirty]\n\
   herdr-mcp dev rollback\n\
   herdr-mcp candidate [--port PORT]  (default: 8873, or an explicit config.json runtime.port)\n\n\
-Prefer top-level install/status/doctor/permissions/scan/update for normal lifecycle on both\n\
-macOS and Linux. macOS also exposes product rollback/reinstall/uninstall; on Linux use install\n\
-for repair and service uninstall for explicit service removal. Use service ... otherwise only for\n\
-advanced service control (for example macOS service install --adopt-node). link status is read-only ownership/gates reporting.\n\
-On Linux, link install/reconcile activates the enrolled production Link through the Linux\n\
-service manager; Linux Link removal follows the Linux service lifecycle. On macOS, link\n\
-run/install/uninstall retain the candidate LaunchAgent dev.herdr-mcp.link-rust-candidate soak path\n\
-used by the launchd migration machinery. Candidate defaults to an epoch-2 Edge (edge-prod) and refuses install\n\
-when Edge /health is still epoch 1. macOS link cutover defaults to dry-run plan/validate only;\n\
---execute / --rollback\n\
-require HERDR_LINK_CUTOVER_I_UNDERSTAND=1, mutate only link-prod via\n\
-bootout/bootstrap (never the forbidden launchd submission path), and --rollback clears any active\n\
-production_ready seal. link seal writes an auditable evidence artifact; it never\n\
-auto-flips from LaunchAgent ownership alone (HERDR_LINK_SEAL_I_UNDERSTAND=1 for\n\
---execute). adopt-existing-rust is an explicit irreversible migration record for a healthy,\n\
-aligned Rust prod owner only when no valid Node rollback backup remains. link migrate-runtime-control prepares a\n\
-Rust-compatible runtime-control-prod generation (default dry-run; --write-staging\n\
-writes a pending sibling; --apply rewrites the live control file only with\n\
-HERDR_LINK_MIGRATE_RUNTIME_CONTROL=1) and never mutates LaunchAgents.\n"
+Notes: link run/install/uninstall retain the dev.herdr-mcp.link-rust-candidate soak path; link cutover defaults to dry-run plan/validate only; link migrate-runtime-control --apply requires HERDR_LINK_MIGRATE_RUNTIME_CONTROL=1. Run 'herdr-mcp <command> --help' for per-command usage.\n"
+}
+
+pub fn topic_help(topic: &str) -> &'static str {
+    match topic {
+        "status" => {
+            "Usage: herdr-mcp status [--verbose|--json]\n\nShow local runtime, backend, TCC, semantic, and WebChat grant status.\n"
+        }
+        "doctor" => {
+            "Usage: herdr-mcp doctor [--verbose|--json|--local]\n\nDiagnose local runtime, MCP endpoints, Edge connectivity, and repair steps.\n"
+        }
+        "config" => {
+            "Usage: herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n"
+        }
+        "service" => {
+            "Usage: herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback [--restore-split]|uninstall>\n"
+        }
+        "link" => {
+            "Usage: herdr-mcp link <status|run|install|uninstall|cutover|seal|migrate-runtime-control> ...\n"
+        }
+        "update" => {
+            "Usage: herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker] [--force]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n"
+        }
+        "permissions" => {
+            "Usage: herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>\n"
+        }
+        "scan" => "Usage: herdr-mcp scan [--json] [--refresh] [--probe]\n",
+        "profile" => "Usage: herdr-mcp profile check --file <profile.json>\n",
+        "agent" => "Usage: herdr-mcp agent <dispatch|status|inbox|ack|reclaim|gate|report> ...\n",
+        "agent-skill" => "Usage: herdr-mcp agent-skill <status|sync>\n",
+        "browser-page" => {
+            "Usage: herdr-mcp browser-page <lifecycle|action> --params-json JSON\n       herdr-mcp browser-page unknown list [--limit N] [--json]\n"
+        }
+        "dev" => "Usage: herdr-mcp dev [status|sync [--dry-run] [--allow-dirty]|rollback]\n",
+        "host" => {
+            "Usage: herdr-mcp host <run [--port PORT]|migrate [--dry-run|--execute [--force|--app]|--restore-bare|--restore-split]>\n"
+        }
+        "candidate" => "Usage: herdr-mcp candidate [--port PORT]\n",
+        "extension" => {
+            "Usage: herdr-mcp extension standalone <install [--ref REF] [--path PATH]|status>\n"
+        }
+        "native-host" => {
+            "Usage: herdr-mcp native-host <install|status|uninstall|rollback|dev|use> ...\n"
+        }
+        "tcc-broker" => "Usage: herdr-mcp tcc-broker <install [--force]|status|uninstall>\n",
+        "herdr-supervisor" => {
+            "Usage: herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n"
+        }
+        "artifact" => {
+            "Usage: herdr-mcp artifact import --url HTTPS_URL --path PROJECT_PATH [--sha256 HEX] [--capability-env NAME | --signed-url] [--overwrite] [--confirm-dirty] [--confirm-busy]\n"
+        }
+        "network" => "Usage: herdr-mcp network repair\n",
+        "mcp-stdio" => "Usage: herdr-mcp mcp-stdio [--print-config]\n",
+        "lang" => "Usage: herdr-mcp lang [auto|en|zh|ja]\n",
+        "version" => "Usage: herdr-mcp version [--json]\n",
+        "install" => "Usage: herdr-mcp install\n",
+        "rollback" => "Usage: herdr-mcp rollback\n",
+        "reinstall" => "Usage: herdr-mcp reinstall\n",
+        "uninstall" => "Usage: herdr-mcp uninstall\n",
+        "git-filter" => "Usage: herdr-mcp git-filter strip-handoff\n",
+        _ => help(),
+    }
 }
 
 pub fn semantic_help() -> &'static str {
-    "Herdr-MCP semantic chat\n\n\
+    "Herdr MCP semantic chat\n\n\
 Optional openai-chat routes power Work Memory compaction, browser Goal Supervisor, Auto LLM judge, and handoff fallback summaries.\n\
 Herdr keeps deterministic behavior when no route is configured.\n\n\
 Usage:\n\
@@ -4206,7 +4338,7 @@ semantic setup never accepts an API key on argv. It reads the key privately from
 }
 
 pub fn continuity_help() -> &'static str {
-    "Herdr-MCP durable continuity\n\n\
+    "Herdr MCP durable continuity\n\n\
 Usage:\n\
   herdr-mcp continuity search <query> [--project-id ID] [--project-path PATH] [--workspace-id ID] [--limit N]\n\
   herdr-mcp continuity resume <continuity_id>\n\n\
@@ -4224,7 +4356,7 @@ Examples:\n\
 }
 
 pub fn memory_help() -> &'static str {
-    "Herdr-MCP bounded Work Memory\n\n\
+    "Herdr MCP bounded Work Memory\n\n\
 Usage:\n\
   herdr-mcp memory resume <project_ref> <repo_id> <work_chain_id> [--max-turns N]\n\
   herdr-mcp memory search <project_ref> <repo_id> <work_chain_id> <query> [--limit N]\n\n\
@@ -4921,11 +5053,23 @@ mod tests {
     fn parses_global_language_override_and_persistent_language_command() {
         let parsed = parse(args(&["--lang", "ja", "status"])).unwrap();
         assert_eq!(parsed.lang, Some(crate::locale::Locale::Ja));
-        assert_eq!(parsed.command, Command::Status { verbose: false });
+        assert_eq!(
+            parsed.command,
+            Command::Status {
+                verbose: false,
+                json: false
+            }
+        );
 
         let parsed = parse(args(&["status", "--lang=zh-CN"])).unwrap();
         assert_eq!(parsed.lang, Some(crate::locale::Locale::ZhCn));
-        assert_eq!(parsed.command, Command::Status { verbose: false });
+        assert_eq!(
+            parsed.command,
+            Command::Status {
+                verbose: false,
+                json: false
+            }
+        );
 
         assert_eq!(
             parse(args(&["lang", "ja"])).unwrap().command,
@@ -5149,42 +5293,30 @@ mod tests {
                 work_chain_id: None,
             })
         );
-        assert_eq!(
-            parse(args(&[
-                "webchat",
-                "send",
-                "--session-ref",
-                "br_session",
-                "--message",
-                "invoke Herdr",
-                "--expected-generation",
-                "7",
-                "--idempotency-key",
-                "app-send",
-                "--required-app",
-                "Herdr",
-            ]))
-            .unwrap()
-            .command,
-            Command::WebChat(WebChatCommand::Send {
-                session_ref: "br_session".to_owned(),
-                required_app: Some("herdr".to_owned()),
-                message: "invoke Herdr".to_owned(),
-                expected_generation: 7,
-                idempotency_key: "app-send".to_owned(),
-                work_chain_id: None,
-            })
-        );
+        let err = parse(args(&[
+            "webchat",
+            "send",
+            "--session-ref",
+            "br_session",
+            "--message",
+            "invoke Herdr",
+            "--expected-generation",
+            "7",
+            "--idempotency-key",
+            "app-send",
+            "--required-app",
+            "Herdr",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("webchat create"), "{err}");
         for forbidden in ["@herdr", "herdr extra", "herdr?", ""] {
             let mut argv = args(&[
                 "webchat",
-                "send",
-                "--session-ref",
-                "br_session",
+                "create",
+                "--source-url",
+                "https://chatgpt.com/c/source",
                 "--message",
                 "test",
-                "--expected-generation",
-                "7",
                 "--idempotency-key",
                 "safe",
                 "--required-app",
@@ -5396,18 +5528,27 @@ mod tests {
                 section: HelpSection::General,
             }
         );
-        assert_eq!(parse(args(&["version"])).unwrap().command, Command::Version);
+        assert_eq!(
+            parse(args(&["version"])).unwrap().command,
+            Command::Version { json: false }
+        );
         assert_eq!(
             parse(args(&["install"])).unwrap().command,
             Command::Service(ServiceCommand::Install { adopt_node: false })
         );
         assert_eq!(
             parse(args(&["status"])).unwrap().command,
-            Command::Status { verbose: false }
+            Command::Status {
+                verbose: false,
+                json: false
+            }
         );
         assert_eq!(
             parse(args(&["status", "--verbose"])).unwrap().command,
-            Command::Status { verbose: true }
+            Command::Status {
+                verbose: true,
+                json: false
+            }
         );
         assert_eq!(
             parse(args(&["git-filter", "strip-handoff"]))
@@ -5963,19 +6104,19 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(args(&["worker", "rename", "  qingxian-macbookair  "]))
+            parse(args(&["worker", "rename", "  workstation-laptop  "]))
                 .unwrap()
                 .command,
             Command::Worker(WorkerCommand::Rename {
-                name: "qingxian-macbookair".to_owned(),
+                name: "workstation-laptop".to_owned(),
             })
         );
         assert_eq!(
-            parse(args(&["device", "rename", "青闲的 MacBook Air"]))
+            parse(args(&["device", "rename", "测试工作站 MacBook"]))
                 .unwrap()
                 .command,
             Command::Worker(WorkerCommand::Rename {
-                name: "青闲的 MacBook Air".to_owned(),
+                name: "测试工作站 MacBook".to_owned(),
             })
         );
         assert!(parse(args(&["worker", "rename"])).is_err());
@@ -6859,14 +7000,14 @@ mod tests {
                 "connector",
                 "webchat-control",
                 "allow-device",
-                "grokbot-whshang@gmail.com",
+                "demo-operator@example.com",
                 "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
                 "--confirm"
             ]))
             .unwrap()
             .command,
             Command::Worker(WorkerCommand::ConnectorWebChatControl {
-                connector_id: "grokbot-whshang@gmail.com".to_owned(),
+                connector_id: "demo-operator@example.com".to_owned(),
                 device_id: "dev_01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
                 endpoint_ref: "*".to_owned(),
                 provider: "*".to_owned(),
@@ -7259,7 +7400,13 @@ mod tests {
     fn parses_instance_flag_before_command() {
         let parsed = parse(args(&["--instance", "uat", "status"])).unwrap();
         assert_eq!(parsed.instance.as_deref(), Some("uat"));
-        assert_eq!(parsed.command, Command::Status { verbose: false });
+        assert_eq!(
+            parsed.command,
+            Command::Status {
+                verbose: false,
+                json: false
+            }
+        );
         let parsed = parse(args(&["-i", "clean", "doctor"])).unwrap();
         assert_eq!(parsed.instance.as_deref(), Some("clean"));
         assert_eq!(
@@ -7350,15 +7497,13 @@ mod tests {
                 "help missing user-path command: {needle}"
             );
         }
-        assert!(text.contains("herdr-mcp status [--verbose]"));
+        assert!(text.contains("herdr-mcp status [--verbose|--json]"));
         assert!(text.contains("herdr-mcp doctor [--verbose|--json|--local]"));
         assert!(text.contains("default is concise"));
         assert!(text.contains(
-            "--local prints a read-only local snapshot: allow-listed processes, loopback ports and config file mtimes"
+            "herdr-mcp doctor --local  (read-only metadata snapshot: allow-listed processes, loopback ports and config file mtimes"
         ));
-        assert!(
-            text.contains("metadata only - never file contents, environment values or secrets")
-        );
+        assert!(text.contains("never file contents, environment values or secrets"));
         assert!(text.contains("worker bootstrap  (macOS/Linux/Windows first device"));
         assert!(text.contains(
             "worker connect <pairing-address> [--name NAME] [--pairing-via-relay]  (macOS/Linux/Windows"
@@ -7817,5 +7962,106 @@ mod tests {
             .is_err()
         );
         assert!(!help().contains("activate-single-host-worker"));
+    }
+
+    #[test]
+    fn every_top_level_command_accepts_help_and_webchat_send_rejects_required_app() {
+        for cmd in [
+            "status",
+            "doctor",
+            "config",
+            "service",
+            "link",
+            "update",
+            "permissions",
+            "scan",
+            "profile",
+            "agent",
+            "agent-skill",
+            "browser-page",
+            "dev",
+            "host",
+            "candidate",
+            "extension",
+            "native-host",
+            "tcc-broker",
+            "herdr-supervisor",
+            "artifact",
+            "network",
+            "mcp-stdio",
+            "lang",
+            "version",
+            "install",
+            "rollback",
+            "reinstall",
+            "uninstall",
+            "device",
+            "git-filter",
+        ] {
+            let parsed = parse(args(&[cmd, "--help"]))
+                .unwrap_or_else(|e| panic!("{cmd} --help failed: {e}"));
+            assert!(
+                matches!(parsed.command, Command::Help { .. }),
+                "{cmd} --help must parse as Command::Help, got {:?}",
+                parsed.command
+            );
+            let help_cmd =
+                parse(args(&["help", cmd])).unwrap_or_else(|e| panic!("help {cmd} failed: {e}"));
+            assert!(
+                matches!(help_cmd.command, Command::Help { .. }),
+                "help {cmd} must parse as Command::Help, got {:?}",
+                help_cmd.command
+            );
+        }
+
+        // `webchat send --required-app` is rejected on the wire; CLI must reject it too.
+        let send_err = parse(args(&[
+            "webchat",
+            "send",
+            "--session-ref",
+            "br_session",
+            "--message",
+            "hello",
+            "--expected-generation",
+            "7",
+            "--idempotency-key",
+            "k1",
+            "--required-app",
+            "herdr",
+        ]))
+        .unwrap_err();
+        assert!(send_err.contains("webchat create"), "{send_err}");
+        let send_help_line = webchat_help()
+            .lines()
+            .find(|l| l.contains("herdr-mcp webchat send "))
+            .expect("webchat send line in webchat_help");
+        assert!(
+            !send_help_line.contains("--required-app"),
+            "webchat_help must not advertise send --required-app: {send_help_line}"
+        );
+        assert!(webchat_help().contains("dispatch-status --work-chain-id"));
+
+        // `status --json` & `version --json`
+        assert!(parse(args(&["status", "--json"])).is_ok());
+        assert!(parse(args(&["status", "--json", "--verbose"])).is_err());
+        assert!(parse(args(&["version", "--json"])).is_ok());
+
+        // English & zh/ja help alignment + brand consistency
+        let en = help();
+        assert!(en.contains("herdr-mcp lang"));
+        assert!(en.contains("herdr-mcp network repair"));
+        assert!(en.contains("herdr-mcp mcp-stdio"));
+        assert!(en.contains("herdr-mcp permissions <status [--json]|grant|"));
+        for loc in [crate::locale::Locale::ZhCn, crate::locale::Locale::Ja] {
+            let localized = crate::locale::help(HelpSection::General, loc);
+            assert!(localized.contains("permissions <status [--json]|grant|"));
+            assert!(localized.contains("herdr-mcp mcp-stdio"));
+            assert!(localized.contains("herdr-mcp agent"));
+            assert!(localized.contains("herdr-mcp worker enroll"));
+            assert!(localized.contains("herdr-mcp host "));
+            assert!(localized.contains("herdr-mcp service rollback --restore-split"));
+            assert!(localized.contains("herdr-mcp browser-page"));
+            assert!(!localized.contains("Herdr-MCP"));
+        }
     }
 }

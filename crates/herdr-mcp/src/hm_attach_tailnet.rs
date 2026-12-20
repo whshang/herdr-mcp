@@ -109,7 +109,7 @@ pub(crate) fn handle_remote_attach(
             Err(e) => {
                 let err = AttachError::new(e.code, e.message)
                     .with_delivery_state(e.delivery_state)
-                    .with_next_step("Ensure Tailscale is online; Edge attach is H1-A6.");
+                    .with_next_step("Ensure Tailscale is online and the target host is reachable over tailnet direct.");
                 return err_resp(cfg, sel, &dev, &aud, wf, err, None, None, fmt);
             }
         };

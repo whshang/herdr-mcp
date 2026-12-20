@@ -985,7 +985,7 @@ pub(crate) fn format_gui_domain_inactive_error(command_label: &str, detail: &str
         format!(" ({})", detail.trim())
     };
     format!(
-        "{GUI_DOMAIN_INACTIVE_CODE}: cannot run `{command_label}` from a non-GUI SSH session because the macOS LaunchAgent domain `{domain}` is not active{detail_suffix}; log in to the macOS graphical session for this user so `{domain}` is active (preserving Keychain ACL and credential helper checks), or run `{command_label}` from an interactive Mac Terminal"
+        "{GUI_DOMAIN_INACTIVE_CODE}: cannot run `{command_label}` from a non-GUI SSH session — macOS LaunchAgent domain `{domain}` is inactive{detail_suffix}.\nNext: log in to the macOS graphical session or run `{command_label}` from an interactive Mac Terminal."
     )
 }
 

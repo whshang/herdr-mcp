@@ -1083,7 +1083,9 @@ fn call_private_with_context(
         trusted_local_read,
         None,
     )
-    .map_err(|(_, message)| message)?;
+    .map_err(|(_, message)| {
+        format!("{message} (run 'herdr-mcp status' or 'herdr-mcp service start' to verify the local runtime)")
+    })?;
     match result {
         RuntimeToolResult::Success { result } => decode_tool_result(result),
         RuntimeToolResult::Failure {
@@ -1092,7 +1094,7 @@ fn call_private_with_context(
             message,
             details,
         } => Err(format!(
-            "local MCP call failed: code={code} retryable={retryable} message={message}{}",
+            "local MCP call failed: code={code} retryable={retryable} message={message}{} (run 'herdr-mcp status' or 'herdr-mcp service start' to verify the local runtime)",
             details
                 .as_ref()
                 .map(|value| format!(" details={}", compact_json(value)))
@@ -1288,6 +1290,23 @@ pub(crate) fn dispatch_agent_task_for_hm(
     params: Value,
     endpoint_override: Option<(&str, &str)>,
 ) -> Value {
+    call_agent_method_for_hm(
+        AGENT_TASK_DISPATCH_METHOD,
+        "hm-agent-dispatch",
+        params,
+        false,
+        endpoint_override,
+    )
+}
+
+/// Structured local MCP helper for `hm agent <dispatch|inbox|status|ack|reclaim>`.
+pub(crate) fn call_agent_method_for_hm(
+    method: &str,
+    workstation_id: &str,
+    params: Value,
+    read_only: bool,
+    endpoint_override: Option<(&str, &str)>,
+) -> Value {
     let err_json = |code: &str, delivery_state: &str, message: String, details: Option<Value>| {
         let mut payload = json!({
             "ok": false,
@@ -1304,11 +1323,11 @@ pub(crate) fn dispatch_agent_task_for_hm(
         payload
     };
     match dispatch_local_private_raw(
-        AGENT_TASK_DISPATCH_METHOD,
+        method,
         &params,
-        "hm-agent-dispatch",
+        workstation_id,
         None,
-        false,
+        read_only,
         endpoint_override,
     ) {
         Err((code, message)) => err_json(code, "not_delivered", message, None),
@@ -1322,7 +1341,16 @@ pub(crate) fn dispatch_agent_task_for_hm(
                 }
                 value
             }
-            Err(error) => err_json("invalid_runtime_response", "unknown", error, None),
+            Err(error) => err_json(
+                "invalid_runtime_response",
+                if read_only {
+                    "not_delivered"
+                } else {
+                    "unknown"
+                },
+                error,
+                None,
+            ),
         },
         Ok(RuntimeToolResult::Failure {
             code,
@@ -1330,14 +1358,15 @@ pub(crate) fn dispatch_agent_task_for_hm(
             message,
             details,
         }) => {
-            let delivery_state = if matches!(
-                code.as_str(),
-                "bad_request"
-                    | "unauthorized"
-                    | "runtime_generation_mismatch"
-                    | "contract_mismatch"
-                    | "jsonrpc_error"
-            ) {
+            let delivery_state = if read_only
+                || matches!(
+                    code.as_str(),
+                    "bad_request"
+                        | "unauthorized"
+                        | "runtime_generation_mismatch"
+                        | "contract_mismatch"
+                        | "jsonrpc_error"
+                ) {
                 "not_delivered"
             } else {
                 "unknown"

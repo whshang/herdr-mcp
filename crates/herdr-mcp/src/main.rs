@@ -180,10 +180,27 @@ fn main_inner() -> ExitCode {
     // attribution is measured against the actual process lifetime, not the
     // first diagnostics call that happens to request build metadata.
     let _ = runtime_meta::runtime_started_at_ms();
+    let raw_args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let wants_json = raw_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--json");
     match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("herdr-mcp: {error}");
+            if wants_json {
+                let envelope = serde_json::json!({
+                    "ok": false,
+                    "code": "cli_error",
+                    "message": error,
+                });
+                println!("{envelope}");
+            } else {
+                eprintln!("herdr-mcp: {error}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -229,22 +246,43 @@ fn run_public_argv(
             println!("{}", locale::resolve(parsed.lang).code());
             Ok(ExitCode::SUCCESS)
         }
-        cli::Command::Version => {
+        cli::Command::Version { json } => {
             let contract = contract::identity()?;
-            println!("herdr-mcp {}", runtime_meta::runtime_version());
-            println!(
-                "contract epoch {} / {} tools",
-                contract.epoch, contract.tool_count
-            );
-            println!("state schema {}", state_store::SCHEMA_VERSION);
-            println!("contract hash {}", contract.hash);
+            if json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "version": runtime_meta::runtime_version(),
+                    "channel": runtime_meta::runtime_channel(),
+                    "contract_epoch": contract.epoch,
+                    "tool_count": contract.tool_count,
+                    "state_schema": state_store::SCHEMA_VERSION,
+                    "contract_hash": contract.hash,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| format!("cannot serialize version: {e}"))?
+                );
+            } else {
+                println!("herdr-mcp {}", runtime_meta::runtime_version());
+                println!(
+                    "contract epoch {} / {} tools",
+                    contract.epoch, contract.tool_count
+                );
+                println!("state schema {}", state_store::SCHEMA_VERSION);
+                println!("contract hash {}", contract.hash);
+            }
             Ok(ExitCode::SUCCESS)
         }
         cli::Command::McpStdio { print_config } => mcp_stdio_shim::run(print_config),
-        cli::Command::Status { verbose } => {
+        cli::Command::Status { verbose, json } => {
             let paths = paths::RuntimePaths::discover()?;
             let config = config::Config::load_for_instance(&paths.config_file, &paths.instance)?;
-            status::print_status(&paths, &config, language, verbose);
+            if json {
+                status::print_status_json(&paths, &config);
+            } else {
+                status::print_status(&paths, &config, language, verbose);
+            }
             Ok(ExitCode::SUCCESS)
         }
         cli::Command::Doctor {
@@ -316,7 +354,7 @@ fn run_public_argv(
         cli::Command::TccHerdrHost => tcc_broker::run_herdr_host(),
         cli::Command::CredentialHelperRun => Ok(macos_credential_helper::run_once()),
         cli::Command::TccBroker(command) => tcc_broker::run_cli(command),
-        cli::Command::Permissions(command) => macos_permissions::run_cli(command),
+        cli::Command::Permissions(command) => macos_permissions::run_cli(command, language),
         cli::Command::HerdrSupervisor(command) => herdr_supervisor::run(command),
         cli::Command::Scan {
             json,

@@ -50,7 +50,9 @@ pub(crate) fn run(command: AgentGateCommand) -> Result<ExitCode, String> {
                 .unwrap_or(paths.config_dir);
             let path = state_dir.join("state.db");
             if !path.is_file() {
-                return Err("gate_store_unavailable".to_owned());
+                return Err(
+                    "gate_store_unavailable (run 'herdr-mcp status' or 'herdr-mcp service start' to verify the local runtime)".to_owned(),
+                );
             }
             let store = StateStore::open(path)?;
             let now = || {

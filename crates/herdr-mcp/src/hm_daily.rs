@@ -818,13 +818,180 @@ pub(super) fn handle_agent(
     ctx: &HmLocalCoreContext,
 ) -> HmResponse {
     match rest.first().map(String::as_str) {
-        None => missing_subcommand_response(spec, &["dispatch", "inbox"], fmt),
+        None => missing_subcommand_response(
+            spec,
+            &["dispatch", "inbox", "status", "ack", "reclaim"],
+            fmt,
+        ),
         Some("dispatch") => {
             run_agent_dispatch(&rest[1..], on_device, fmt, ctx).unwrap_or_else(|e| e)
         }
-        Some("inbox") => planned_unsupported_response(spec, "agent inbox", on_device, fmt),
+        Some("inbox") => run_agent_inbox(&rest[1..], on_device, fmt, ctx).unwrap_or_else(|e| e),
+        Some("status") => {
+            run_agent_task_verb("agent status", true, &rest[1..], on_device, fmt, ctx)
+                .unwrap_or_else(|e| e)
+        }
+        Some("ack") => run_agent_task_verb("agent ack", false, &rest[1..], on_device, fmt, ctx)
+            .unwrap_or_else(|e| e),
+        Some("reclaim") => {
+            run_agent_task_verb("agent reclaim", false, &rest[1..], on_device, fmt, ctx)
+                .unwrap_or_else(|e| e)
+        }
         Some(other) => unknown_command_response(&format!("agent {other}"), fmt),
     }
+}
+
+fn run_agent_inbox(
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    if let Some(dev) = on_device {
+        let res = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return Err(cross_device_unsupported_response(
+            "agent inbox",
+            &res,
+            None,
+            "none",
+            None,
+            &res.normalized_device,
+            fmt,
+        ));
+    }
+    const USAGE: &str = "Usage: hm agent inbox [--workspace-id <id>] [--parent <target>] [--include-acknowledged] [--limit <1..=100>]";
+    let mut s = FlagScanner::new("agent inbox", rest, on_device, USAGE, fmt);
+    let (mut workspace_id, mut parent_target, mut limit) = (None, None, None);
+    let mut include_acknowledged = false;
+    while let Some(arg) = s.cur() {
+        if s.str_opt(
+            &["--workspace-id"],
+            &mut workspace_id,
+            "'--workspace-id' requires a workspace id",
+        )? || s.str_opt(
+            &["--parent", "--parent-target"],
+            &mut parent_target,
+            "'--parent' requires a parent target",
+        )? || s.u64_opt("--limit", &mut limit, 100)?
+            || s.bool_flag("--include-acknowledged", &mut include_acknowledged)?
+        {
+            continue;
+        }
+        return Err(s.usage_err(
+            on_device,
+            format!(
+                "unknown option or unexpected argument '{}' for 'hm agent inbox'",
+                sanitize_for_message(arg)
+            ),
+        ));
+    }
+    let mut params = Map::new();
+    if let Some(ws) = workspace_id {
+        params.insert("workspace_id".to_owned(), json!(ws));
+    }
+    if let Some(parent) = parent_target {
+        params.insert("parent_target".to_owned(), json!(parent));
+    }
+    params.insert(
+        "include_acknowledged".to_owned(),
+        json!(include_acknowledged),
+    );
+    params.insert("limit".to_owned(), json!(limit.unwrap_or(20).clamp(1, 100)));
+    let override_ep = ctx
+        .daily
+        .local_mcp_override
+        .as_ref()
+        .map(|(e, t)| (e.as_str(), t.as_str()));
+    let raw = local_agent_cli::call_agent_method_for_hm(
+        prompt::AGENT_TASK_INBOX_METHOD,
+        "hm-agent-inbox",
+        Value::Object(params),
+        true,
+        override_ep,
+    );
+    Ok(project_tool_response(
+        "agent inbox",
+        None,
+        sanitize_context_sockets(raw, ctx),
+        fmt,
+    ))
+}
+
+fn run_agent_task_verb(
+    cmd: &'static str,
+    read_only: bool,
+    rest: &[String],
+    on_device: Option<&str>,
+    fmt: OutputFormat,
+    ctx: &HmLocalCoreContext,
+) -> Result<HmResponse, HmResponse> {
+    if let Some(dev) = on_device {
+        let res = ResolvedDeviceSelector::resolve(dev, DeviceSelectorSource::FlagOn);
+        return Err(cross_device_unsupported_response(
+            cmd,
+            &res,
+            None,
+            "none",
+            None,
+            &res.normalized_device,
+            fmt,
+        ));
+    }
+    let usage = match cmd {
+        "agent status" => "Usage: hm agent status <task_id> | --task-id <task_id>",
+        "agent ack" => "Usage: hm agent ack <task_id> | --task-id <task_id>",
+        _ => "Usage: hm agent reclaim <task_id> | --task-id <task_id>",
+    };
+    let mut s = FlagScanner::new(cmd, rest, on_device, usage, fmt);
+    let mut task_id = None;
+    let mut pos = Vec::new();
+    while let Some(arg) = s.cur() {
+        if s.str_opt(&["--task-id"], &mut task_id, "'--task-id' requires an id")? {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(s.usage_err(
+                on_device,
+                format!(
+                    "unknown option '{}' for 'hm {cmd}'",
+                    sanitize_for_message(arg)
+                ),
+            ));
+        }
+        pos.push(arg.to_owned());
+        s.i += 1;
+    }
+    let task_id = match (task_id, pos.as_slice()) {
+        (Some(id), []) => id,
+        (None, [id]) => id.clone(),
+        _ => return Err(s.usage_err(on_device, format!("'hm {cmd}' requires <task_id>"))),
+    };
+    let method = match cmd {
+        "agent status" => prompt::AGENT_TASK_STATUS_METHOD,
+        "agent ack" => prompt::AGENT_TASK_ACK_METHOD,
+        _ => prompt::AGENT_TASK_RECLAIM_METHOD,
+    };
+    if !read_only {
+        check_readonly_for_hm(cmd, Some(&task_id), method, backend_label(ctx), fmt)?;
+    }
+    let override_ep = ctx
+        .daily
+        .local_mcp_override
+        .as_ref()
+        .map(|(e, t)| (e.as_str(), t.as_str()));
+    let raw = local_agent_cli::call_agent_method_for_hm(
+        method,
+        "hm-agent-task",
+        json!({ "task_id": task_id }),
+        read_only,
+        override_ep,
+    );
+    Ok(project_tool_response(
+        cmd,
+        Some(&task_id),
+        sanitize_context_sockets(raw, ctx),
+        fmt,
+    ))
 }
 
 fn run_agent_dispatch(
@@ -976,10 +1143,13 @@ fn run_agent_dispatch(
         "target": parsed.local, "text": text,
         "parent_target": parent, "idempotency_key": idem_key,
     });
+    let mut clamped_info = None;
     if wait {
-        let clamped_ms = timeout_ms
-            .unwrap_or(HM_AGENT_WAIT_MAX_TIMEOUT_MS)
-            .min(HM_AGENT_WAIT_MAX_TIMEOUT_MS);
+        let requested_ms = timeout_ms.unwrap_or(HM_AGENT_WAIT_MAX_TIMEOUT_MS);
+        let clamped_ms = requested_ms.min(HM_AGENT_WAIT_MAX_TIMEOUT_MS);
+        if requested_ms > HM_AGENT_WAIT_MAX_TIMEOUT_MS {
+            clamped_info = Some((requested_ms, clamped_ms));
+        }
         params["wait"] = json!({ "until": ["idle", "done", "blocked"], "timeout_ms": clamped_ms });
     }
     let override_ep = ctx
@@ -987,7 +1157,14 @@ fn run_agent_dispatch(
         .local_mcp_override
         .as_ref()
         .map(|(e, t)| (e.as_str(), t.as_str()));
-    let raw = local_agent_cli::dispatch_agent_task_for_hm(params, override_ep);
+    let mut raw = local_agent_cli::dispatch_agent_task_for_hm(params, override_ep);
+    if let Some((requested_ms, effective_ms)) = clamped_info
+        && let Some(obj) = raw.as_object_mut()
+    {
+        obj.insert("wait_timeout_clamped".to_owned(), json!(true));
+        obj.insert("requested_timeout_ms".to_owned(), json!(requested_ms));
+        obj.insert("effective_timeout_ms".to_owned(), json!(effective_ms));
+    }
     Ok(project_tool_response(
         "agent dispatch",
         Some(&parsed.local),
@@ -1112,13 +1289,24 @@ pub(super) fn handle_permissions(
         None => missing_subcommand_response(spec, &["status", "verify"], fmt),
         Some("verify") => handle_permissions_sub(true, &rest[1..], fmt, ctx),
         Some("status") => handle_permissions_sub(false, &rest[1..], fmt, ctx),
+        Some("grant") => {
+            let mut raw = err_raw(
+                "unsupported",
+                "hm",
+                "'permissions grant' is intentionally kept on 'herdr-mcp' and not exposed on 'hm'",
+            );
+            raw["next_step"] = json!("Run 'herdr-mcp permissions grant' instead.");
+            project_tool_response("permissions grant", on_device, raw, fmt)
+        }
         Some("setup") => {
             let mut raw = err_raw(
                 "unsupported",
                 "hm",
                 "'permissions setup' is intentionally kept on 'herdr-mcp' and not exposed on 'hm'",
             );
-            raw["next_step"] = json!("Run 'herdr-mcp permissions setup' instead.");
+            raw["next_step"] = json!(
+                "Run 'herdr-mcp permissions grant' (or 'herdr-mcp permissions setup --upgrade-broker' for broker upgrades) instead."
+            );
             project_tool_response("permissions setup", on_device, raw, fmt)
         }
         Some(other) => unknown_command_response(&format!("permissions {other}"), fmt),
@@ -1188,7 +1376,7 @@ fn handle_permissions_sub(
                 };
                 let mut e = err_raw(code, "hm", msg);
                 e["next_step"] = json!(
-                    "Run 'herdr-mcp permissions setup' to authorize the stable broker, then re-run 'hm permissions verify'."
+                    "Run 'herdr-mcp permissions grant' to grant Full Disk Access, then re-run 'hm permissions verify'."
                 );
                 e
             } else {
@@ -1211,7 +1399,7 @@ fn handle_permissions_sub(
                 format!("cannot verify permissions (unknown state is not ready): {error}"),
             );
             e["next_step"] = json!(
-                "Run 'herdr-mcp permissions status' or 'herdr-mcp permissions setup' to inspect broker TCC state."
+                "Run 'herdr-mcp permissions status' or 'herdr-mcp permissions grant' to inspect/grant TCC access."
             );
             (
                 e,
@@ -1283,9 +1471,99 @@ fn run_doctor(
         .and_then(Value::as_str)
         .unwrap_or("hm")
         .to_owned();
-    raw["ok"] = json!(true);
+    let ready = raw.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let service_health_fail = raw.get("service_health").and_then(Value::as_str) == Some("fail");
+    let tcc_status = raw
+        .get("tcc_status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let reasons: Vec<String> = raw
+        .get("readiness_reasons")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    raw["ok"] = json!(ready);
     raw["runtime"] = json!(rt);
+    raw["delivery_state"] = json!("not_delivered");
+    raw["retryable"] = json!(false);
     raw["fallback_allowed"] = json!(false);
+    if !ready {
+        let has_reason = |needle: &str| reasons.iter().any(|r| r == needle);
+        let (code, message, next) = if rt == "invalid" {
+            (
+                "invalid_runtime_backend",
+                "configured runtime.backend is invalid".to_owned(),
+                "herdr-mcp doctor".to_owned(),
+            )
+        } else if has_reason("runtime_unhealthy") {
+            (
+                "runtime_unavailable",
+                "local herdr-mcp runtime endpoint is unhealthy".to_owned(),
+                "herdr-mcp service start".to_owned(),
+            )
+        } else if has_reason("core_identity_drift") {
+            (
+                "runtime_backend_drift",
+                "running service admitted a different backend/socket than current config"
+                    .to_owned(),
+                "herdr-mcp service restart".to_owned(),
+            )
+        } else if has_reason("core_session_unreachable") {
+            (
+                "herdr_core_unreachable",
+                "configured herdr-core session is unreachable".to_owned(),
+                "Start a local herdr-core session (hc), then re-run 'hm doctor'.".to_owned(),
+            )
+        } else if has_reason("tui_transport_unreachable") {
+            (
+                "herdr_tui_unreachable",
+                "configured Herdr TUI transport is unreachable".to_owned(),
+                "Start Herdr TUI, then re-run 'hm doctor'.".to_owned(),
+            )
+        } else if has_reason("tcc_unverified") {
+            let tcc_code = match tcc_status.as_str() {
+                "denied" => "tcc_denied",
+                "needs_setup" | "required" | "pending_verification" | "authorization_lost" => {
+                    "macos_tcc_authorization_required"
+                }
+                _ => "tcc_unverified",
+            };
+            (
+                tcc_code,
+                format!("macOS TCC authorization is not verified (tcc_status={tcc_status})"),
+                "herdr-mcp permissions grant".to_owned(),
+            )
+        } else if has_reason("link_health_not_ready") || service_health_fail {
+            (
+                "service_unavailable",
+                format!(
+                    "workstation readiness check failed ({})",
+                    if reasons.is_empty() {
+                        "service_health_fail".to_owned()
+                    } else {
+                        reasons.join(", ")
+                    }
+                ),
+                "herdr-mcp link status".to_owned(),
+            )
+        } else {
+            (
+                "service_unavailable",
+                "workstation readiness check failed".to_owned(),
+                "herdr-mcp doctor".to_owned(),
+            )
+        };
+        raw["code"] = json!(code);
+        raw["message"] = json!(message);
+        raw["next_step"] = json!(next);
+    }
     Ok(project_tool_response(
         "doctor",
         None,
@@ -1462,37 +1740,106 @@ pub(super) fn render_text(cmd: &str, payload: &Value) -> Option<String> {
         }
         "file write" => render_file_mutation_text("write", "bytes", payload),
         "file edit" => render_file_mutation_text("edit", "replaced", payload),
-        "agent dispatch" => format!(
-            "agent dispatch: target={} task_id={} status={} replayed={}\n",
-            payload.get("target").and_then(Value::as_str).unwrap_or("-"),
-            payload
+        "agent dispatch" => {
+            let clamped = if ptr_bool(payload, "/data/wait_timeout_clamped") {
+                format!(
+                    " (timeout clamped to {}ms)",
+                    payload
+                        .pointer("/data/effective_timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(HM_AGENT_WAIT_MAX_TIMEOUT_MS)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "agent dispatch: target={} task_id={} status={} replayed={}{clamped}\n",
+                payload.get("target").and_then(Value::as_str).unwrap_or("-"),
+                payload
+                    .pointer("/data/task_id")
+                    .or_else(|| payload.pointer("/data/task/task_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-"),
+                payload
+                    .pointer("/data/status")
+                    .or_else(|| payload.pointer("/data/task/status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("dispatched"),
+                ptr_bool(payload, "/data/replayed"),
+            )
+        }
+        "agent inbox" => {
+            let tasks = payload
+                .pointer("/data/tasks")
+                .or_else(|| payload.pointer("/data/items"))
+                .and_then(Value::as_array);
+            let Some(tasks) = tasks.filter(|items| !items.is_empty()) else {
+                return Some("agent inbox: 0 tasks\n".to_owned());
+            };
+            let mut out = format!("agent inbox: {} task(s)\n", tasks.len());
+            for task in tasks {
+                let id = task.get("task_id").and_then(Value::as_str).unwrap_or("-");
+                let status = task.get("status").and_then(Value::as_str).unwrap_or("-");
+                let target = task.get("target").and_then(Value::as_str).unwrap_or("-");
+                out.push_str(&format!("  {id}  {status}  {target}\n"));
+            }
+            out
+        }
+        "agent status" | "agent ack" | "agent reclaim" => {
+            let task_id = payload
                 .pointer("/data/task_id")
                 .or_else(|| payload.pointer("/data/task/task_id"))
+                .or_else(|| payload.get("target"))
                 .and_then(Value::as_str)
-                .unwrap_or("-"),
-            payload
+                .unwrap_or("-");
+            let status = payload
                 .pointer("/data/status")
                 .or_else(|| payload.pointer("/data/task/status"))
                 .and_then(Value::as_str)
-                .unwrap_or("dispatched"),
-            ptr_bool(payload, "/data/replayed"),
-        ),
-        "doctor" => format!(
-            "backend: {}\nbroker_file_access: {} (verified={})\ncore_command_path: session={} protected_roots={}\ncore_identity_drift: {}\ntcc_status: {}\nlink_health: {}\nready: {}\n",
-            ptr_str(payload, "/data/runtime_backend/selected", "unknown"),
-            ptr_str(payload, "/data/broker_file_access/status", "unknown"),
-            ptr_bool(payload, "/data/broker_file_access/verified"),
-            ptr_str(payload, "/data/core_command_path/session_status", "unknown"),
-            ptr_str(
+                .unwrap_or("ok");
+            format!("{cmd}: task_id={task_id} status={status}\n")
+        }
+        "doctor" => {
+            let ready = ptr_bool(payload, "/data/ready");
+            let backend = ptr_str(payload, "/data/runtime_backend/selected", "unknown");
+            let session = ptr_str(payload, "/data/core_command_path/session_status", "unknown");
+            let drift = ptr_str(payload, "/data/core_identity_drift/state", "not_observed");
+            let tcc = ptr_str(payload, "/data/tcc_status", "unknown");
+            let protected = ptr_str(
                 payload,
                 "/data/core_command_path/protected_roots",
-                "refused_unverified"
-            ),
-            ptr_str(payload, "/data/core_identity_drift/state", "not_observed"),
-            ptr_str(payload, "/data/tcc_status", "unknown"),
-            ptr_str(payload, "/data/link_health", "unknown"),
-            ptr_bool(payload, "/data/ready"),
-        ),
+                "refused_unverified",
+            );
+            let link = ptr_str(payload, "/data/link_health", "unknown");
+            let reasons: Vec<&str> = payload
+                .pointer("/data/readiness_reasons")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let ready_line = if ready {
+                "Ready:   yes".to_owned()
+            } else if reasons.is_empty() {
+                "Ready:   no".to_owned()
+            } else {
+                format!("Ready:   no ({})", reasons.join(", "))
+            };
+            let backend_line = match backend {
+                "herdr-core" => format!("Backend: herdr-core (session={session}, drift={drift})"),
+                "tui" => format!(
+                    "Backend: tui (terminal={}, drift={drift})",
+                    ptr_str(payload, "/data/terminal", "unknown")
+                ),
+                "none" => "Backend: none (terminal=not_configured)".to_owned(),
+                other => format!("Backend: {other} (drift={drift})"),
+            };
+            let mut out = format!(
+                "{ready_line}\n{backend_line}\nTCC:     {tcc} (protected_roots={protected})\nLink:    {link}\n"
+            );
+            if !ready && let Some(next) = payload.get("next_step").and_then(Value::as_str) {
+                out.push_str(&format!("Next:    {next}\n"));
+            }
+            out
+        }
         "device ls" => {
             let Some(devs) = payload
                 .pointer("/data/devices")
@@ -1589,6 +1936,41 @@ pub(super) fn render_text(cmd: &str, payload: &Value) -> Option<String> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         ),
+        "rm" => {
+            let mut out = render_write_status_header(payload);
+            let removed = ptr_bool(payload, "/data/removed");
+            let acked = ptr_bool(payload, "/data/remove_acknowledged");
+            let ver_state = ptr_str(payload, "/data/verification/state", "-");
+            let receipt = ptr_str(payload, "/data/creation_receipt_op_id", "-");
+            out.push_str(&format!(
+                "removed: {removed}\nremove_acknowledged: {acked}\nverification: {ver_state}\ncreation_receipt_op_id: {receipt}\n"
+            ));
+            out
+        }
+        "label" => {
+            let mut out = render_write_status_header(payload);
+            let label = payload
+                .pointer("/data/label")
+                .and_then(Value::as_str)
+                .unwrap_or("<cleared>");
+            let receipt = ptr_str(payload, "/data/creation_receipt_op_id", "-");
+            out.push_str(&format!(
+                "label: {label}\ncreation_receipt_op_id: {receipt}\n"
+            ));
+            out
+        }
+        "interrupt" => {
+            let mut out = render_write_status_header(payload);
+            let keys_sent = payload
+                .pointer("/data/keys_sent")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let receipt = ptr_str(payload, "/data/creation_receipt_op_id", "-");
+            out.push_str(&format!(
+                "keys_sent: {keys_sent}\ncreation_receipt_op_id: {receipt}\n"
+            ));
+            out
+        }
         "kill" => {
             let mut out = render_write_status_header(payload);
             let killed = ptr_bool(payload, "/data/killed");
@@ -1740,6 +2122,18 @@ fn run_wait(
             target.insert_into_params(&mut params);
             if let Some(ep) = endpoint_flag.as_deref() {
                 params.insert("backend_instance".to_owned(), json!(ep));
+            }
+            if ctx
+                .backend_selection
+                .as_ref()
+                .is_some_and(|sel| sel.backend == RuntimeBackend::None)
+                && let Err(err) = runtime_adapter::none_terminal_endpoint_admission(
+                    &ctx.terminals,
+                    TERMINAL_READ_METHOD,
+                    &Value::Object(params.clone()),
+                )
+            {
+                return Ok(project_tool_response("wait", Some(target.raw()), err, fmt));
             }
             WaitReadSource::Local {
                 target_label: target.raw().to_owned(),

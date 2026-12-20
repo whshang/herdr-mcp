@@ -13,11 +13,31 @@ pub(super) fn parse_webchat(args: &[String]) -> Result<Command, String> {
             section: HelpSection::WebChat,
         }),
         Some("endpoints") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
             let limit = parse_optional_limit_flag(&args[1..], 32)?;
             Ok(Command::WebChat(WebChatCommand::Endpoints { limit }))
         }
-        Some("resources") => parse_webchat_resources(&args[1..]),
+        Some("resources") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            parse_webchat_resources(&args[1..])
+        }
         Some("inspect") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
             if args.len() != 2 || args[1].is_empty() {
                 return Err("webchat inspect requires <resource_ref>".to_owned());
             }
@@ -25,8 +45,24 @@ pub(super) fn parse_webchat(args: &[String]) -> Result<Command, String> {
                 resource_ref: args[1].clone(),
             }))
         }
-        Some("create") => parse_webchat_create(&args[1..]),
-        Some("send") => parse_webchat_send(&args[1..]),
+        Some("create") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            parse_webchat_create(&args[1..])
+        }
+        Some("send") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            parse_webchat_send(&args[1..])
+        }
         Some("dispatch-status") if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) => {
             Ok(Command::Help {
                 section: HelpSection::WebChat,
@@ -49,9 +85,33 @@ pub(super) fn parse_webchat(args: &[String]) -> Result<Command, String> {
             }))
         }
         Some("stop") => parse_webchat_stop(&args[1..]),
-        Some("open") => parse_webchat_open(&args[1..]),
-        Some("archive") => parse_webchat_archive(&args[1..]),
-        Some("archive-status") => parse_webchat_archive_status(&args[1..]),
+        Some("open") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            parse_webchat_open(&args[1..])
+        }
+        Some("archive") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            parse_webchat_archive(&args[1..])
+        }
+        Some("archive-status") => {
+            if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) && args.len() == 2
+            {
+                return Ok(Command::Help {
+                    section: HelpSection::WebChat,
+                });
+            }
+            parse_webchat_archive_status(&args[1..])
+        }
         Some("handoff") => parse_webchat_handoff(&args[1..]),
         Some(value) => Err(format!(
             "unknown webchat command '{value}' (expected endpoints, resources, inspect, create, send, dispatch-status, stop, open, archive, archive-status, or handoff)"
@@ -171,7 +231,6 @@ fn parse_webchat_create(args: &[String]) -> Result<Command, String> {
 
 fn parse_webchat_send(args: &[String]) -> Result<Command, String> {
     let mut session_ref = None;
-    let mut required_app = None;
     let mut message = None;
     let mut expected_generation = None;
     let mut idempotency_key = None;
@@ -179,12 +238,16 @@ fn parse_webchat_send(args: &[String]) -> Result<Command, String> {
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
+        if flag == "--required-app" {
+            return Err(
+                "webchat send does not support --required-app; pass --required-app to 'herdr-mcp webchat create' instead".to_owned(),
+            );
+        }
         let value = args
             .get(index + 1)
             .ok_or_else(|| format!("{flag} requires a value"))?;
         match flag {
             "--session-ref" => session_ref = Some(value.clone()),
-            "--required-app" => required_app = Some(parse_webchat_required_app(value)?),
             "--message" => message = Some(value.clone()),
             "--expected-generation" => {
                 expected_generation = Some(parse_positive_i64(value, "--expected-generation")?)
@@ -197,7 +260,7 @@ fn parse_webchat_send(args: &[String]) -> Result<Command, String> {
     }
     Ok(Command::WebChat(WebChatCommand::Send {
         session_ref: required_flag(session_ref, "--session-ref")?,
-        required_app,
+        required_app: None,
         message: required_flag(message, "--message")?,
         expected_generation: expected_generation
             .ok_or_else(|| "webchat send requires --expected-generation".to_owned())?,
@@ -431,15 +494,16 @@ fn required_flag(value: Option<String>, flag: &str) -> Result<String, String> {
 }
 
 pub fn webchat_help() -> &'static str {
-    "Herdr-MCP supported local WebChat control\n\n\
+    "Herdr MCP supported local WebChat control\n\n\
 Usage:\n\
   herdr-mcp webchat endpoints [--limit N]\n\
   herdr-mcp webchat resources [--endpoint-ref REF] [--provider PROVIDER] [--kind account|space|session] [--parent-ref REF] [--limit N]\n\
   herdr-mcp webchat inspect <resource_ref>\n\
   herdr-mcp webchat create --endpoint-ref REF --provider PROVIDER --account-ref REF --display-label LABEL --message MESSAGE --expected-generation N --idempotency-key KEY [--space-ref REF] [--work-chain-id ID] [--required-app APP_KEYWORD]\n\
   herdr-mcp webchat create --source-url URL --message MESSAGE --idempotency-key KEY [--work-chain-id ID] [--required-app APP_KEYWORD]\n\
-  herdr-mcp webchat send --session-ref REF --message MESSAGE --expected-generation N --idempotency-key KEY [--work-chain-id ID] [--required-app APP_KEYWORD]\n\
+  herdr-mcp webchat send --session-ref REF --message MESSAGE --expected-generation N --idempotency-key KEY [--work-chain-id ID]\n\
   herdr-mcp webchat dispatch-status <dispatch_id>  (includes settled dispatch.result.answer capped at 64 KiB, or answer_unavailable when no Work Memory turn exists)\n\
+  herdr-mcp webchat dispatch-status --work-chain-id <work_chain_id>\n\
   herdr-mcp webchat stop <dispatch_id> [--expected-generation N] [--idempotency-key KEY]\n\
   herdr-mcp webchat open --session-ref REF --expected-generation N --idempotency-key KEY\n\
   herdr-mcp webchat archive --session-ref REF --expected-generation N --idempotency-key KEY\n\

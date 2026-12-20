@@ -143,105 +143,141 @@ fn default_doctor_and_status_verbose_show_grant_state_and_consent_revision() {
 
     // An empty config dir has no runtime to probe, so doctor legitimately
     // exits 2 (service_health fail); exit 0 when the host is fully healthy.
-    // The grant-display contract is independent of that outcome.
+    // Concise doctor/status must keep WebChat grants to a single summary line
+    // without LAYER dump or internal issue numbers (#713).
     let doctor = run_with_config(&["doctor"], &config, &[0, 2]);
     assert!(
-        doctor.contains("state=unknown"),
-        "default doctor missing grant state:\n{doctor}"
+        doctor.contains("WebChat grants: state=unknown"),
+        "default doctor missing 1-line grant state:\n{doctor}"
     );
-    // With no readable local evidence the doctor must not claim an Edge-side
-    // absence; it names the Edge authority and the owner-device grant (#791).
     assert!(
-        doctor.contains("herdr-mcp connector webchat-control allow"),
-        "default doctor missing the owner-device grant hint:\n{doctor}"
+        !doctor.contains("LAYER webchat-"),
+        "default doctor must not dump LAYER lines:\n{doctor}"
+    );
+    assert!(
+        !doctor.contains("#713"),
+        "default doctor must not leak #713:\n{doctor}"
     );
     assert!(
         !doctor.contains("extension consent"),
         "default doctor still blames extension consent:\n{doctor}"
     );
 
-    let status = run_with_config(&["status", "--verbose"], &config, &[0]);
+    let status = run_with_config(&["status"], &config, &[0]);
     assert!(
-        status.contains("state=unknown"),
-        "status --verbose missing grant state:\n{status}"
+        status.contains("WebChat grants: state=unknown"),
+        "default status missing 1-line grant state:\n{status}"
+    );
+    assert!(
+        !status.contains("LAYER webchat-"),
+        "default status must not dump LAYER lines:\n{status}"
+    );
+    assert!(
+        !status.contains("#713"),
+        "default status must not leak #713:\n{status}"
     );
 
-    // With a state DB present, default doctor and status --verbose must show
-    // the per-endpoint line including consent_revision. The seeded endpoint is
-    // a legacy row (`webchat_control_allowed=0`) with no local grant evidence,
-    // so state must be `absent_locally` (never an Edge-side `absent`) and the
-    // hint must point at the owner-device connector grant (#791).
+    let status_verbose = run_with_config(&["status", "--verbose"], &config, &[0]);
+    assert!(
+        status_verbose.contains("state=unknown"),
+        "status --verbose missing grant state:\n{status_verbose}"
+    );
+
+    // With a state DB present, default doctor/status keep WebChat grants to 1
+    // line, while doctor --verbose and status --verbose show the per-endpoint
+    // LAYER line including consent_revision and legacy_ignored.
     seed_state_db(&config.join("state.db"));
     let doctor = run_with_config(&["doctor"], &config, &[0, 2]);
     assert!(
-        doctor.contains("state=absent_locally"),
-        "default doctor missing grant state=absent_locally:\n{doctor}"
+        doctor.contains("WebChat grants: state=absent_locally"),
+        "default doctor missing 1-line state=absent_locally:\n{doctor}"
     );
     assert!(
-        doctor.contains("consent_revision=4"),
-        "default doctor missing consent_revision line:\n{doctor}"
+        !doctor.contains("LAYER webchat-endpoint"),
+        "default doctor must not print LAYER webchat-endpoint:\n{doctor}"
     );
     assert!(
-        doctor.contains("bep_test_endpoint_placeholder"),
-        "default doctor missing endpoint ref:\n{doctor}"
+        !doctor.contains("#713"),
+        "default doctor must not leak #713:\n{doctor}"
     );
-    assert!(
-        doctor.contains("webchat_control=legacy_ignored"),
-        "default doctor still presents the retired WebChat switch as a gate:\n{doctor}"
-    );
-    assert!(
-        doctor.contains("stored_webchat_control=false"),
-        "default doctor hides the stale legacy value:\n{doctor}"
-    );
-    // Empty local evidence is not a failure prediction (#791 review).
     assert!(
         !doctor.contains("would fail"),
         "default doctor predicts an Edge-side failure it cannot see:\n{doctor}"
     );
     assert!(
-        doctor.contains("herdr-mcp connector webchat-control allow"),
-        "default doctor missing the connector grant next step:\n{doctor}"
-    );
-    assert!(
         !doctor.contains("extension consent"),
         "default doctor still blames extension consent:\n{doctor}"
     );
 
-    let status = run_with_config(&["status", "--verbose"], &config, &[0]);
+    let doctor_verbose = run_with_config(&["doctor", "--verbose"], &config, &[0, 2]);
     assert!(
-        status.contains("state=absent_locally"),
-        "status --verbose missing grant state=absent_locally:\n{status}"
+        doctor_verbose.contains("state=absent_locally"),
+        "doctor --verbose missing grant state=absent_locally:\n{doctor_verbose}"
     );
     assert!(
-        status.contains("consent_revision=4"),
-        "status --verbose missing consent_revision line:\n{status}"
+        doctor_verbose.contains("consent_revision=4"),
+        "doctor --verbose missing consent_revision line:\n{doctor_verbose}"
     );
     assert!(
-        status.contains("herdr-mcp connector webchat-control allow"),
-        "status --verbose missing the connector grant next step:\n{status}"
+        doctor_verbose.contains("bep_test_endpoint_placeholder"),
+        "doctor --verbose missing endpoint ref:\n{doctor_verbose}"
     );
     assert!(
-        status.contains("stored_webchat_control=false"),
-        "status --verbose hides the stale legacy value:\n{status}"
+        doctor_verbose.contains("webchat_control=legacy_ignored"),
+        "doctor --verbose still presents the retired WebChat switch as a gate:\n{doctor_verbose}"
     );
     assert!(
-        !status.contains("would fail"),
-        "status --verbose predicts an Edge-side failure it cannot see:\n{status}"
+        doctor_verbose.contains("stored_webchat_control=false"),
+        "doctor --verbose hides the stale legacy value:\n{doctor_verbose}"
     );
     assert!(
-        !status.contains("extension consent"),
-        "status --verbose still blames extension consent:\n{status}"
+        doctor_verbose.contains("herdr-mcp connector webchat-control allow"),
+        "doctor --verbose missing the connector grant next step:\n{doctor_verbose}"
+    );
+    assert!(
+        !doctor_verbose.contains("#713"),
+        "doctor --verbose must not leak #713:\n{doctor_verbose}"
+    );
+
+    let status_verbose = run_with_config(&["status", "--verbose"], &config, &[0]);
+    assert!(
+        status_verbose.contains("state=absent_locally"),
+        "status --verbose missing grant state=absent_locally:\n{status_verbose}"
+    );
+    assert!(
+        status_verbose.contains("consent_revision=4"),
+        "status --verbose missing consent_revision line:\n{status_verbose}"
+    );
+    assert!(
+        status_verbose.contains("herdr-mcp connector webchat-control allow"),
+        "status --verbose missing the connector grant next step:\n{status_verbose}"
+    );
+    assert!(
+        status_verbose.contains("stored_webchat_control=false"),
+        "status --verbose hides the stale legacy value:\n{status_verbose}"
+    );
+    assert!(
+        !status_verbose.contains("would fail"),
+        "status --verbose predicts an Edge-side failure it cannot see:\n{status_verbose}"
+    );
+    assert!(
+        !status_verbose.contains("extension consent"),
+        "status --verbose still blames extension consent:\n{status_verbose}"
+    );
+    assert!(
+        !status_verbose.contains("#713"),
+        "status --verbose must not leak #713:\n{status_verbose}"
     );
     // No line may print twice: the `state=` rollup must not be repeated by
     // the detail iteration, and each consent line appears exactly once.
-    let status_lines: Vec<&str> = status.lines().collect();
+    let status_lines: Vec<&str> = status_verbose.lines().collect();
     let state_lines = status_lines
         .iter()
         .filter(|line| line.contains("WebChat grants: state="))
         .count();
     assert_eq!(
         state_lines, 1,
-        "state= rollup printed {state_lines} times:\n{status}"
+        "state= rollup printed {state_lines} times:\n{status_verbose}"
     );
     let consent_lines = status_lines
         .iter()
@@ -249,7 +285,7 @@ fn default_doctor_and_status_verbose_show_grant_state_and_consent_revision() {
         .count();
     assert_eq!(
         consent_lines, 1,
-        "consent detail line printed {consent_lines} times:\n{status}"
+        "consent detail line printed {consent_lines} times:\n{status_verbose}"
     );
 
     let _ = fs::remove_dir_all(&root);

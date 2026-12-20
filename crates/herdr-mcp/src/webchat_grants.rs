@@ -50,9 +50,9 @@ pub(crate) const CONNECTOR_GRANT_COMMAND: &str = "herdr-mcp connector webchat-co
 /// writes nothing, so the per-endpoint command above always leads.
 pub(crate) const DEVICE_WIDE_GRANT_COMMAND: &str = "herdr-mcp connector webchat-control allow-device <connector-id-or-platform-account> <device-id> --confirm";
 /// Why the device-wide form is offered last. Named next to the command in both
-/// text and JSON so an operator on a pre-#713 Edge does not read the failure as
+/// text and JSON so an operator on an older Edge does not read the failure as
 /// a grant problem.
-pub(crate) const DEVICE_WIDE_GRANT_REQUIRES: &str = "#713 / Edge device-scope (scope=device) support; otherwise device_grant_requires_edge_support and no grant is written";
+pub(crate) const DEVICE_WIDE_GRANT_REQUIRES: &str = "Edge device-scope (scope=device) support; otherwise device_grant_requires_edge_support and no grant is written";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrantState {
@@ -136,7 +136,41 @@ impl WebChatGrantSnapshot {
         }
     }
 
-    /// Compact lines for the concise doctor / status views. Always starts
+    /// Single-line summary for default concise `status` and `doctor` output.
+    /// Keeps LAYER diagnostics and long hints out of the default view.
+    pub(crate) fn one_line_summary(&self, language: crate::locale::Locale) -> String {
+        let label = language.text("WebChat grants", "WebChat 授权", "WebChat 認可");
+        match self.state {
+            GrantState::Present => format!(
+                "{label}: state=present (principals={} · {}; --verbose for details)",
+                self.principals.len(),
+                language.text(
+                    "local evidence; Edge-authoritative",
+                    "仅为本地证据；以 Edge 授权为准",
+                    "ローカル証拠のみ；権威は Edge",
+                ),
+            ),
+            GrantState::AbsentLocally => format!(
+                "{label}: state=absent_locally ({}; --verbose for details)",
+                language.text(
+                    "Edge-authoritative; run 'herdr-mcp connector --help' if binding fails with grant_missing",
+                    "以 Edge 授权为准；若绑定报 grant_missing 请运行 'herdr-mcp connector --help'",
+                    "権威は Edge；grant_missing で失敗する場合は 'herdr-mcp connector --help' を実行",
+                ),
+            ),
+            GrantState::Unknown => format!(
+                "{label}: state=unknown ({} · {}; --verbose for details)",
+                self.reason.as_deref().unwrap_or("unavailable"),
+                language.text(
+                    "Edge-authoritative",
+                    "以 Edge 授权为准",
+                    "権威は Edge",
+                ),
+            ),
+        }
+    }
+
+    /// Compact lines for the verbose doctor / status views. Always starts
     /// with the `state=` summary; when a state DB exists, includes every
     /// principal and per-endpoint line (bounded by the snapshot limits), so
     /// grant evidence and `consent_revision` are visible without
@@ -783,16 +817,17 @@ mod tests {
             line.find(CONNECTOR_GRANT_COMMAND) < line.find(DEVICE_WIDE_GRANT_COMMAND),
             "per-endpoint command must lead the device-wide form:\n{line}"
         );
-        // The device-wide form is never offered unconditionally: a pre-#713
+        // The device-wide form is never offered unconditionally: a pre-device-scope
         // Edge rejects `scope=device` and writes no grant.
         assert!(
             line.contains("device_grant_requires_edge_support"),
             "device-wide form must name its Edge requirement:\n{line}"
         );
         assert!(
-            line.contains("#713"),
-            "device-wide form must name the #713 dependency:\n{line}"
+            line.contains("scope=device"),
+            "device-wide form must name scope=device:\n{line}"
         );
+        assert!(!line.contains("#713"), "must not leak #713:\n{line}");
         // The status rollup must not predict an Edge-side failure from empty
         // local evidence; `grant_missing` appears only as the real refusal
         // condition, never as "binding would fail" (#791 review).
@@ -941,7 +976,8 @@ mod tests {
                     hint.find(CONNECTOR_GRANT_COMMAND) < hint.find(DEVICE_WIDE_GRANT_COMMAND),
                     "per-endpoint command must lead:\n{hint}"
                 );
-                assert!(hint.contains("#713"), "{hint}");
+                assert!(hint.contains("scope=device"), "{hint}");
+                assert!(!hint.contains("#713"), "{hint}");
                 assert!(!hint.contains("extension consent"), "{hint}");
             }
         }

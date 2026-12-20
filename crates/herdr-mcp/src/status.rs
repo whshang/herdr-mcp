@@ -366,14 +366,13 @@ pub fn print_status(
         crate::runtime_meta::runtime_channel()
     );
     println!(
-        "{}: {} · 127.0.0.1:{} · mcp=http://127.0.0.1:{}/mcp · local_auth=loopback_open",
+        "{}: {} · http://127.0.0.1:{}/mcp (loopback open)",
         language.text("Runtime", "运行时", "ランタイム"),
         if matches!(report.runtime, RuntimeHealth::Healthy(_)) {
             "OK"
         } else {
             "FAIL"
         },
-        config.runtime_port,
         config.runtime_port
     );
     println!(
@@ -401,7 +400,7 @@ pub fn print_status(
             .and_then(Value::as_u64);
         if let (Some(live), Some(finished)) = (live, finished) {
             println!(
-                "Herdr Core: {} · {} · terminals live={} finished={} (read-only preview)",
+                "Herdr Core: {} · {} · terminals live={} finished={}",
                 if session_ok { "OK" } else { "FAIL" },
                 core_version,
                 live,
@@ -452,9 +451,9 @@ pub fn print_status(
         println!(
             "WARN runtime_backend_drift: {}",
             language.text(
-                "running process admitted a different backend/socket than current config — restart the service to apply changes",
-                "运行中进程已准入的后端/socket 与当前配置不一致 — 请重启服务使配置生效",
-                "実行中プロセスが承認したバックエンド/socket が現在の設定と一致しません — サービスを再起動してください",
+                "running process admitted a different backend/socket than current config — run `herdr-mcp service restart` to apply changes",
+                "运行中进程已准入的后端/socket 与当前配置不一致 — 请运行 `herdr-mcp service restart` 使配置生效",
+                "実行中プロセスが承認したバックエンド/socket が現在の設定と一致しません — `herdr-mcp service restart` を実行してください",
             )
         );
     }
@@ -480,20 +479,37 @@ pub fn print_status(
         crate::tcc_auth::format_status_tcc_line(&runtime_tcc_auth, &tcc_summary, language)
     );
     println!("{}", semantic_status_line(language));
-    // #772/#791: WebChat grant evidence is part of the default status view.
     let webchat_grants = crate::webchat_grants::snapshot(paths);
-    println!(
-        "{}",
-        crate::webchat_grants::summary_line(&webchat_grants, language)
-    );
-    for line in webchat_grants.concise_lines(language).iter().skip(1) {
-        println!("{line}");
-    }
-    println!("{}", webchat_grants.hint(language));
+    println!("{}", webchat_grants.one_line_summary(language));
     println!();
     println!(
-        "{}: herdr-mcp status --verbose",
+        "{}: herdr-mcp status --verbose | --json",
         language.text("Details", "详细信息", "詳細")
+    );
+}
+
+pub(crate) fn print_status_json(paths: &RuntimePaths, config: &Config) {
+    let report = collect(paths, config);
+    let admission = probe_runtime_admission(config.runtime_port);
+    let runtime_backend_json =
+        crate::runtime_adapter::doctor_report_json_with_admission(config, admission.as_ref());
+    let runtime_tcc_auth =
+        crate::tcc_auth::collect_managed_host_tcc_status(&paths.config_dir, config.runtime_port);
+    let webchat_grants = crate::webchat_grants::snapshot(paths);
+    let payload = json!({
+        "ok": matches!(report.runtime, RuntimeHealth::Healthy(_)),
+        "version": crate::runtime_meta::runtime_version(),
+        "channel": crate::runtime_meta::runtime_channel(),
+        "runtime_port": config.runtime_port,
+        "runtime_healthy": matches!(report.runtime, RuntimeHealth::Healthy(_)),
+        "herdr_transport_reachable": report.herdr_transport_reachable,
+        "runtime_backend": runtime_backend_json,
+        "tcc_authorization": runtime_tcc_auth.as_health_json(),
+        "webchat_grants": webchat_grants.as_json(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
     );
 }
 
@@ -787,9 +803,9 @@ fn semantic_status_line(language: crate::locale::Locale) -> String {
         .is_some_and(|routes| !routes.is_empty());
     if !configured {
         let base = language.text(
-            "Semantic: optional · no openai-chat route configured · herdr-mcp semantic setup --name NAME --url URL --model MODEL",
-            "语义对话：可选 · 尚未配置 openai-chat route · herdr-mcp semantic setup --name NAME --url URL --model MODEL",
-            "セマンティックチャット：任意 · openai-chat route 未設定 · herdr-mcp semantic setup --name NAME --url URL --model MODEL",
+            "Semantic: optional (not configured; run 'herdr-mcp semantic setup --help')",
+            "语义对话：可选（尚未配置；可运行 'herdr-mcp semantic setup --help'）",
+            "セマンティックチャット：任意（未設定；'herdr-mcp semantic setup --help' で設定可能）",
         );
         return if has_retired {
             format!(
@@ -1170,21 +1186,21 @@ pub fn print_doctor(
         "{}",
         language.text(
             if !semantic_configured {
-                "CHECK Semantic chat: OPTIONAL · Herdr works normally without a provider · configure with herdr-mcp semantic setup --name NAME --url URL --model MODEL"
+                "CHECK Semantic chat: OPTIONAL · Herdr works normally without a provider · run 'herdr-mcp semantic setup --help' to configure"
             } else if semantic_degraded {
                 "CHECK Semantic chat: DEGRADED · provider fallback is active · deterministic behavior is preserved"
             } else {
                 "CHECK Semantic chat: READY · openai-chat advisory summaries are available · deterministic checks stay authoritative"
             },
             if !semantic_configured {
-                "检查 语义对话：可选 · 未配置 Provider 不影响 Herdr 正常工作 · 可运行 herdr-mcp semantic setup --name NAME --url URL --model MODEL"
+                "检查 语义对话：可选 · 未配置 Provider 不影响 Herdr 正常工作 · 可运行 'herdr-mcp semantic setup --help' 配置"
             } else if semantic_degraded {
                 "检查 语义对话：降级 · Provider fallback 已启用 · 确定性行为保持不变"
             } else {
                 "检查 语义对话：就绪 · openai-chat 辅助摘要可用 · 确定性检查仍保持权威"
             },
             if !semantic_configured {
-                "確認 セマンティックチャット：任意 · Provider 未設定でも Herdr は通常動作 · herdr-mcp semantic setup --name NAME --url URL --model MODEL で設定可能"
+                "確認 セマンティックチャット：任意 · Provider 未設定でも Herdr は通常動作 · 'herdr-mcp semantic setup --help' で設定可能"
             } else if semantic_degraded {
                 "確認 セマンティックチャット：DEGRADED · Provider fallback が有効 · 決定論的動作は維持"
             } else {
@@ -1429,60 +1445,85 @@ pub fn print_doctor(
                     .text("not configured", "未配置", "未設定")
                     .to_owned()
             });
-
-        std::println!("Herdr MCP {}", language.text("doctor", "诊断", "診断"));
-        std::println!(
-            "{}: {} · {}",
-            language.text("Local", "本机", "ローカル"),
-            diagnostic_label(if service_health {
-                DiagnosticState::Pass
-            } else {
-                DiagnosticState::Fail
-            }),
-            language.text(
-                "runtime, Herdr and local control checks",
-                "运行时、Herdr 与本地控制检查",
-                "runtime、Herdr、ローカル制御チェック"
-            )
+        let local_failures = local_failure_items(
+            selected_backend,
+            windows_service_healthy,
+            runtime_healthy,
+            admission_drifted,
+            core_session_healthy,
+            report.herdr_transport_reachable,
+            schema_healthy,
+            native_call_healthy,
+            snapshot_healthy,
+            inspect_healthy,
+            event_cache.healthy,
+            permissions_healthy,
         );
+        let overall_fail = !service_health || readiness == OverallReadiness::Fail;
+        let mut top_reasons: Vec<&str> = local_failures.clone();
+        if authenticated_local_mcp.state == DiagnosticState::Fail {
+            top_reasons.push("local_mcp");
+        }
+        if remote_summary == DiagnosticState::Fail {
+            top_reasons.push("edge");
+        }
+        if overall_fail {
+            let reason_str = if top_reasons.is_empty() {
+                "checked_layer_failed".to_owned()
+            } else {
+                top_reasons.join(", ")
+            };
+            std::println!(
+                "Herdr MCP {} — FAIL ({reason_str})",
+                language.text("doctor", "诊断", "診断")
+            );
+        } else {
+            std::println!(
+                "Herdr MCP {} — PASS",
+                language.text("doctor", "诊断", "診断")
+            );
+        }
+        if service_health {
+            std::println!(
+                "{}: PASS · {}",
+                language.text("Local", "本机", "ローカル"),
+                language.text(
+                    "runtime, Herdr and local control checks",
+                    "运行时、Herdr 与本地控制检查",
+                    "runtime、Herdr、ローカル制御チェック"
+                )
+            );
+        } else {
+            let detail = if local_failures.is_empty() {
+                "health_check_failed".to_owned()
+            } else {
+                local_failures.join(", ")
+            };
+            std::println!(
+                "{}: FAIL ({detail})",
+                language.text("Local", "本机", "ローカル")
+            );
+        }
         std::println!(
             "{}: {}",
             language.text("Local MCP", "本地 MCP", "ローカル MCP"),
             diagnostic_label(authenticated_local_mcp.state)
         );
         std::println!("Edge: {} · {edge_host}", diagnostic_label(remote_summary));
-        // #772/#791: grant evidence is always visible, even in the concise view.
-        let grants_hint = webchat_grants.hint(language);
+        std::println!("{}", webchat_grants.one_line_summary(language));
         std::println!(
-            "{}",
-            crate::webchat_grants::summary_line(&webchat_grants, language)
-        );
-        for line in webchat_grants.concise_lines(language).iter().skip(1) {
-            std::println!("{line}");
-        }
-        std::println!("{grants_hint}");
-        std::println!(
-            "{}: SKIP · {}",
+            "{}: SKIP ({})",
             language.text("Remote MCP auth", "远程 MCP 认证", "リモート MCP 認証"),
             language.text(
-                "doctor does not use a Connector OAuth credential",
-                "doctor 不使用 Connector OAuth 凭据",
-                "doctor は Connector OAuth credential を使用しません"
+                "no Connector OAuth credential",
+                "无 Connector OAuth 凭据",
+                "Connector OAuth 資格情報なし"
             )
         );
 
+        let has_tcc_repair = repair_guide.iter().any(|item| item.id == "tcc_broker");
+        let has_skill_repair = repair_guide.iter().any(|item| item.id == "agent_skill");
         let mut attention = Vec::new();
-        if !service_health {
-            attention.push(
-                language
-                    .text(
-                        "A local health check failed; use --verbose for the failing layer",
-                        "本机健康检查失败；使用 --verbose 查看失败层",
-                        "ローカルの健全性チェックに失敗しました。--verbose で失敗したレイヤーを確認してください",
-                    )
-                    .to_owned(),
-            );
-        }
         if authenticated_local_mcp.state == DiagnosticState::Fail {
             attention.push(
                 language
@@ -1505,7 +1546,7 @@ pub fn print_doctor(
                     .to_owned(),
             );
         }
-        if let Some(tcc) = tcc_broker_upgrade.as_ref() {
+        if !has_tcc_repair && let Some(tcc) = tcc_broker_upgrade.as_ref() {
             if tcc.metadata_invalid.is_some() {
                 attention.push(
                     language
@@ -1567,7 +1608,7 @@ pub fn print_doctor(
             ),
             _ => {}
         }
-        if !local_agent_skill.0 {
+        if !has_skill_repair && !local_agent_skill.0 {
             attention.push(format!(
                 "{}: {}",
                 language.text(
@@ -1582,9 +1623,9 @@ pub fn print_doctor(
             attention.push(
                 language
                     .text(
-                        "running process admitted a different runtime backend/socket than current config — restart the service to apply changes",
-                        "运行中进程已准入的运行时后端/socket 与当前配置不一致 — 请重启服务使配置生效",
-                        "実行中プロセスが承認したランタイムバックエンド/socket が現在の設定と一致しません — サービスを再起動してください",
+                        "running process admitted a different runtime backend/socket than current config — run `herdr-mcp service restart` to apply changes",
+                        "运行中进程已准入的运行时后端/socket 与当前配置不一致 — 请运行 `herdr-mcp service restart` 使配置生效",
+                        "実行中プロセスが承認したランタイムバックエンド/socket が現在の設定と一致しません — `herdr-mcp service restart` を実行してください",
                     )
                     .to_owned(),
             );
@@ -1593,8 +1634,8 @@ pub fn print_doctor(
             attention.push(
                 language
                     .text(
-                        "herdr-core / Herdr app detected; active backend is Herdr TUI (https://herdr.dev/tui/docs/) — agents started in the app are not visible to herdr-mcp (switch explicitly via runtime.backend or HERDR_MCP_RUNTIME_BACKEND, read-only Core preview, no silent fallback)",
-                        "检测到 herdr-core / Herdr app；当前后端为 Herdr TUI（https://herdr.dev/tui/docs/）— 在 app 中启动的 Agent 对 herdr-mcp 不可见（如需切换请显式配置 runtime.backend 或 HERDR_MCP_RUNTIME_BACKEND，只读 Core 预览，零静默回退）",
+                        "herdr-core / Herdr app detected; active backend is Herdr TUI (https://herdr.dev/tui/docs/) — agents started in the app are not visible to herdr-mcp (switch explicitly via runtime.backend or HERDR_MCP_RUNTIME_BACKEND, no silent fallback)",
+                        "检测到 herdr-core / Herdr app；当前后端为 Herdr TUI（https://herdr.dev/tui/docs/）— 在 app 中启动的 Agent 对 herdr-mcp 不可见（如需切换请显式配置 runtime.backend 或 HERDR_MCP_RUNTIME_BACKEND，零静默回退）",
                         "herdr-core / Herdr app を検出。現在のバックエンドは Herdr TUI（https://herdr.dev/tui/docs/）— app で起動した Agent は herdr-mcp から見えません（切り替える場合は runtime.backend または HERDR_MCP_RUNTIME_BACKEND を明示設定してください）",
                     )
                     .to_owned(),
@@ -1646,32 +1687,9 @@ pub fn print_doctor(
         }
         std::println!();
         std::println!(
-            "{}: {} · {}",
-            language.text("Result", "结果", "結果"),
-            if readiness == OverallReadiness::Fail {
-                "FAIL"
-            } else {
-                "PASS"
-            },
-            if readiness == OverallReadiness::Fail {
-                language.text(
-                    "one or more checked layers failed",
-                    "至少一项已检查层失败",
-                    "チェック済みレイヤーの一部が失敗しました",
-                )
-            } else {
-                language.text(
-                    "all checked layers are healthy",
-                    "已检查层均健康",
-                    "チェック済みレイヤーはすべて正常です",
-                )
-            }
-        );
-        std::println!(
-            "{}: herdr-mcp doctor --verbose",
+            "{}: herdr-mcp doctor --verbose | --json",
             language.text("Details", "详细信息", "詳細")
         );
-        std::println!("JSON: herdr-mcp doctor --json");
     }
 
     service_health && readiness != OverallReadiness::Fail
@@ -1832,9 +1850,9 @@ fn build_doctor_repair_guide(
                     consequence: Some(
                         language
                             .text(
-                                "Read-only inspection. If replacing the broken broker identity is intended, run `herdr-mcp tcc-broker uninstall` and then `herdr-mcp permissions setup` (requires macOS TCC reauthorization).",
-                                "只读检查；若确认需要重置损坏的 broker 身份，请依次运行 `herdr-mcp tcc-broker uninstall` 与 `herdr-mcp permissions setup`（需要重新授予 macOS TCC 权限）。",
-                                "読み取り専用の確認です。破損した broker ID を置き換える場合は `herdr-mcp tcc-broker uninstall` の後に `herdr-mcp permissions setup` を実行してください（macOS TCC の再許可が必要）。",
+                                "Read-only inspection. If replacing the broken broker identity is intended, run `herdr-mcp tcc-broker uninstall` and then `herdr-mcp permissions grant` (requires macOS TCC reauthorization).",
+                                "只读检查；若确认需要重置损坏的 broker 身份，请依次运行 `herdr-mcp tcc-broker uninstall` 与 `herdr-mcp permissions grant`（需要重新授予 macOS TCC 权限）。",
+                                "読み取り専用の確認です。破損した broker ID を置き換える場合は `herdr-mcp tcc-broker uninstall` の後に `herdr-mcp permissions grant` を実行してください（macOS TCC の再許可が必要）。",
                             )
                             .to_owned(),
                     ),
@@ -1854,9 +1872,9 @@ fn build_doctor_repair_guide(
                     consequence: Some(
                         language
                             .text(
-                                "Installs the stable TCC broker binary; if protected-folder access is needed, follow with `herdr-mcp permissions setup`.",
-                                "安装稳定的 TCC broker 二进制；如需受保护目录访问权限，请继续运行 `herdr-mcp permissions setup`。",
-                                "安定した TCC broker をインストールします。保護フォルダへのアクセスが必要な場合は続けて `herdr-mcp permissions setup` を実行してください。",
+                                "Installs the stable TCC broker binary; if protected-folder access is needed, follow with `herdr-mcp permissions grant`.",
+                                "安装稳定的 TCC broker 二进制；如需受保护目录访问权限，请继续运行 `herdr-mcp permissions grant`。",
+                                "安定した TCC broker をインストールします。保護フォルダへのアクセスが必要な場合は続けて `herdr-mcp permissions grant` を実行してください。",
                             )
                             .to_owned(),
                     ),
@@ -3253,6 +3271,61 @@ fn probe_event_cache(paths: &RuntimePaths) -> EventCacheProbe {
 
 fn event_cache_doctor_pass(health: &EventCacheHealth, since_ok: bool) -> bool {
     health.doctor_pass() && since_ok
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_failure_items(
+    selected_backend: &str,
+    windows_service_healthy: bool,
+    runtime_healthy: bool,
+    admission_drifted: bool,
+    core_session_healthy: bool,
+    herdr_transport_reachable: bool,
+    schema_healthy: bool,
+    native_call_healthy: bool,
+    snapshot_healthy: bool,
+    inspect_healthy: bool,
+    event_cache_healthy: bool,
+    permissions_healthy: bool,
+) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    if !windows_service_healthy {
+        items.push("windows_service");
+    }
+    if !runtime_healthy {
+        items.push("runtime_endpoint");
+    }
+    if admission_drifted {
+        items.push("runtime_backend_drift");
+    }
+    if selected_backend == "invalid" {
+        items.push("runtime_backend_invalid");
+    } else if selected_backend == "herdr-core" && !core_session_healthy {
+        items.push("herdr_core_session");
+    } else if selected_backend == "tui" {
+        if !herdr_transport_reachable {
+            items.push("herdr_transport");
+        }
+        if !schema_healthy {
+            items.push("herdr_schema");
+        }
+        if !native_call_healthy {
+            items.push("herdr_native_call");
+        }
+        if !snapshot_healthy {
+            items.push("herdr_snapshot");
+        }
+        if !inspect_healthy {
+            items.push("herdr_inspect");
+        }
+        if !event_cache_healthy {
+            items.push("event_cache");
+        }
+    }
+    if !permissions_healthy {
+        items.push("macos_permissions");
+    }
+    items
 }
 
 fn compute_doctor_service_health(
@@ -4943,5 +5016,52 @@ mod tests {
             user_cli_shadow_attention_hint(&manual, Locale::En),
             "Rename-Item -LiteralPath"
         );
+    }
+
+    #[test]
+    fn concise_doctor_verdict_first_names_local_failures_and_dedupes_next() {
+        let tui_failures = local_failure_items(
+            "tui", true, false, true, false, false, true, true, true, true, false, false,
+        );
+        assert_eq!(
+            tui_failures,
+            vec![
+                "runtime_endpoint",
+                "runtime_backend_drift",
+                "herdr_transport",
+                "event_cache",
+                "macos_permissions",
+            ]
+        );
+        let core_failures = local_failure_items(
+            "herdr-core",
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(core_failures, vec!["herdr_core_session"]);
+        let _env_guard = crate::test_env::lock();
+        let empty_cfg =
+            std::env::temp_dir().join(format!("herdr-mcp-semantic-status-{}", std::process::id()));
+        let _ = fs::create_dir_all(&empty_cfg);
+        let prev_cfg = std::env::var_os("HERDR_MCP_CONFIG_DIR");
+        unsafe { std::env::set_var("HERDR_MCP_CONFIG_DIR", &empty_cfg) };
+        let line = semantic_status_line(crate::locale::Locale::En);
+        unsafe {
+            match prev_cfg {
+                Some(v) => std::env::set_var("HERDR_MCP_CONFIG_DIR", v),
+                None => std::env::remove_var("HERDR_MCP_CONFIG_DIR"),
+            }
+        }
+        let _ = fs::remove_dir_all(&empty_cfg);
+        assert!(line.contains("semantic setup --help"), "{line}");
     }
 }

@@ -55,7 +55,7 @@ pub fn strip_lang_flag(args: &[String]) -> Result<(Option<Locale>, Vec<String>),
         let value = if arg == "--lang" {
             Some(
                 iter.next()
-                    .ok_or("--lang requires en, zh-CN or ja")?
+                    .ok_or("--lang requires en, zh (or zh-CN), or ja")?
                     .as_str(),
             )
         } else {
@@ -65,8 +65,10 @@ pub fn strip_lang_flag(args: &[String]) -> Result<(Option<Locale>, Vec<String>),
             if locale.is_some() {
                 return Err("duplicate --lang flag".into());
             }
-            locale =
-                Some(Locale::explicit(value).ok_or("unsupported --lang; use en, zh-CN or ja")?);
+            locale = Some(
+                Locale::explicit(value)
+                    .ok_or("unsupported --lang; use en, zh (or zh-CN), or ja")?,
+            );
         } else {
             rest.push(arg.clone());
         }
@@ -220,6 +222,7 @@ pub fn help(section: HelpSection, locale: Locale) -> String {
             HelpSection::Continuity => crate::cli::continuity_help(),
             HelpSection::Memory => crate::cli::memory_help(),
             HelpSection::WebChat => crate::cli::webchat_help(),
+            HelpSection::Topic(topic) => crate::cli::topic_help(topic),
         }
         .to_owned();
     }
@@ -235,7 +238,16 @@ pub fn help(section: HelpSection, locale: Locale) -> String {
         HelpSection::Continuity => continuity_help(locale),
         HelpSection::Memory => memory_help(locale),
         HelpSection::WebChat => webchat_help(locale),
+        HelpSection::Topic(topic) => topic_help(topic, locale),
     }
+}
+
+fn topic_help(topic: &str, l: Locale) -> String {
+    let header = l.text("Command usage", "命令用法", "コマンド構文");
+    format!(
+        "Herdr MCP — {header} ({topic})\n\n{}",
+        crate::cli::topic_help(topic)
+    )
 }
 
 fn general_help(l: Locale) -> String {
@@ -247,7 +259,7 @@ fn general_help(l: Locale) -> String {
     ));
     out.push_str(l.text("", "用户常用命令：\n", "ユーザー向けコマンド：\n"));
     out.push_str(
-        "  herdr-mcp install\n  herdr-mcp status [--verbose]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker connect <pairing-address> [--name NAME]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector inspect <connector-id|approval-request-id> [--json]\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp connector client <create|list|inspect|rotate|revoke> ...\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
+        "  herdr-mcp install\n  herdr-mcp status [--verbose|--json]\n  herdr-mcp doctor [--verbose|--json|--local]\n  herdr-mcp semantic <status|setup|remove> ...\n  herdr-mcp network repair\n  herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>\n  herdr-mcp scan [--json] [--refresh] [--probe]\n  herdr-mcp agent-skill <status|sync>\n  herdr-mcp continuity <search|resume> ...\n  herdr-mcp agent <dispatch|status|inbox|ack|reclaim|gate|report> ...\n  herdr-mcp memory <resume|search> ...\n  herdr-mcp webchat <endpoints|resources|inspect|create|send|dispatch-status|stop|open|archive|archive-status|handoff> ...\n  herdr-mcp profile check --file <profile.json>\n  herdr-mcp instance list\n  herdr-mcp instance reap <name> --confirm\n  herdr-mcp qualification <lock|unlock|status>\n  herdr-mcp worker bootstrap\n  herdr-mcp worker pair [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID]\n  herdr-mcp worker enroll --on <machine> [--ttl-seconds 600] [--name NAME] [--recover-device DEVICE_ID] [--pairing-via-relay]\n  herdr-mcp worker connect <pairing-address> [--name NAME] [--pairing-via-relay]\n  herdr-mcp worker update\n  herdr-mcp device list\n  herdr-mcp connector list\n  herdr-mcp connector inspect <connector-id|approval-request-id> [--json]\n  herdr-mcp connector approve <approval-request-id>\n  herdr-mcp connector cancel <approval-request-id>\n  herdr-mcp connector prune-stale [--dry-run | --confirm] [--idle-days <days>]\n  herdr-mcp connector revoke <connector-id> --confirm\n  herdr-mcp connector client <create|list|inspect|rotate|revoke> ...\n  herdr-mcp automation create --name NAME --device <device-id-or-unique-name>\n  herdr-mcp automation list\n  herdr-mcp update [check [--manifest URL]|apply [--manifest URL] [--with-worker] [--force]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]\n",
     );
     out.push_str(l.text(
         "  herdr-mcp update cleanup-major-backup [--confirm]  Archive a major-upgrade backup; --confirm relinquishes an active rollback point\n  herdr-mcp update repair  Archive a newer incompatible update store\n",
@@ -271,7 +283,7 @@ fn general_help(l: Locale) -> String {
     );
     out.push_str(l.text("", "高级 / 内部命令：\n", "高度な操作 / 内部コマンド：\n"));
     out.push_str(
-        "  herdr-mcp version\n  herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n  herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n  herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n  herdr-mcp link <status|run|install|uninstall>\n  herdr-mcp link cutover [--dry-run|--execute|--rollback]\n  herdr-mcp link seal [status|record --dual-uat|record --rollback-uat|adopt-existing-rust --ack --reason REASON|--dry-run|--execute]\n  herdr-mcp link migrate-runtime-control [--dry-run|--write-staging|--apply]\n  herdr-mcp tcc-broker <install [--force]|status|uninstall>\n  herdr-mcp native-host install [--user-data-dir PATH]...\n  herdr-mcp native-host <status|uninstall|rollback>\n  herdr-mcp native-host dev <enable [PATH]|disable>\n  herdr-mcp native-host use <store|standalone|dev> [--user-data-dir PATH]...\n  herdr-mcp extension-host [chrome-extension://.../]\n  herdr-mcp artifact import --url HTTPS_URL --path PROJECT_PATH [--sha256 HEX] [--capability-env NAME | --signed-url] [--overwrite] [--confirm-dirty] [--confirm-busy]\n  herdr-mcp dev [status]\n  herdr-mcp dev sync [--dry-run] [--allow-dirty]\n  herdr-mcp dev rollback\n  herdr-mcp candidate [--port PORT]  (default: 8873, or an explicit config.json runtime.port)\n",
+        "  herdr-mcp version [--json]\n  herdr-mcp mcp-stdio [--print-config]\n  herdr-mcp config [path|show|init [--edge-origin https://host]|set-edge-origin https://host]\n  herdr-mcp service <install [--adopt-node]|status|start|stop|restart|rollback|uninstall>\n  herdr-mcp service rollback --restore-split\n  herdr-mcp host run [--port PORT]\n  herdr-mcp host migrate [--dry-run | --execute [--force | --app] | --restore-bare | --restore-split]\n  herdr-mcp herdr-supervisor <install|status|enable|disable|start|stop|uninstall>\n  herdr-mcp link <status|run|install|uninstall>\n  herdr-mcp link cutover [--dry-run|--execute|--rollback]\n  herdr-mcp link seal [status|record --dual-uat|record --rollback-uat|adopt-existing-rust --ack --reason REASON|--dry-run|--execute]\n  herdr-mcp link migrate-runtime-control [--dry-run|--write-staging|--apply]\n  herdr-mcp browser-page <lifecycle|action> --params-json JSON\n  herdr-mcp browser-page unknown list [--limit N] [--json]\n  herdr-mcp tcc-broker <install [--force]|status|uninstall>\n  herdr-mcp native-host install [--user-data-dir PATH]...\n  herdr-mcp native-host <status|uninstall|rollback>\n  herdr-mcp native-host dev <enable [PATH]|disable>\n  herdr-mcp native-host use <store|standalone|dev> [--user-data-dir PATH]...\n  herdr-mcp extension-host [chrome-extension://.../]\n  herdr-mcp artifact import --url HTTPS_URL --path PROJECT_PATH [--sha256 HEX] [--capability-env NAME | --signed-url] [--overwrite] [--confirm-dirty] [--confirm-busy]\n  herdr-mcp dev [status]\n  herdr-mcp dev sync [--dry-run] [--allow-dirty]\n  herdr-mcp dev rollback\n  herdr-mcp candidate [--port PORT]  (default: 8873, or an explicit config.json runtime.port)\n",
     );
     out
 }
@@ -359,7 +371,7 @@ fn qualification_help(l: Locale) -> String {
 
 fn continuity_help(l: Locale) -> String {
     format!(
-        "Herdr-MCP — {}\n\n  herdr-mcp continuity search <query> [--project-id ID] [--project-path PATH] [--workspace-id ID] [--limit N]\n  herdr-mcp continuity resume <continuity_id>\n\n{}\n",
+        "Herdr MCP — {}\n\n  herdr-mcp continuity search <query> [--project-id ID] [--project-path PATH] [--workspace-id ID] [--limit N]\n  herdr-mcp continuity resume <continuity_id>\n\n{}\n",
         l.text("", "持久 Continuity", "永続 Continuity"),
         l.text(
             "",
@@ -371,7 +383,7 @@ fn continuity_help(l: Locale) -> String {
 
 fn memory_help(l: Locale) -> String {
     format!(
-        "Herdr-MCP — {}\n\n  herdr-mcp memory resume <project_ref> <repo_id> <work_chain_id> [--max-turns N]\n  herdr-mcp memory search <project_ref> <repo_id> <work_chain_id> <query> [--limit N]\n\n{}\n",
+        "Herdr MCP — {}\n\n  herdr-mcp memory resume <project_ref> <repo_id> <work_chain_id> [--max-turns N]\n  herdr-mcp memory search <project_ref> <repo_id> <work_chain_id> <query> [--limit N]\n\n{}\n",
         l.text("", "有界 Work Memory", "境界付き Work Memory"),
         l.text(
             "",
@@ -383,7 +395,7 @@ fn memory_help(l: Locale) -> String {
 
 fn webchat_help(l: Locale) -> String {
     format!(
-        "Herdr-MCP — {}\n\n  herdr-mcp webchat endpoints [--limit N]\n  herdr-mcp webchat resources [--endpoint-ref REF] [--provider PROVIDER] [--kind account|space|session] [--parent-ref REF] [--limit N]\n  herdr-mcp webchat inspect <resource_ref>\n  herdr-mcp webchat create ...\n  herdr-mcp webchat send ...\n  herdr-mcp webchat dispatch-status <dispatch_id>\n  herdr-mcp webchat stop <dispatch_id> [--expected-generation N] [--idempotency-key KEY]\n  herdr-mcp webchat open ...\n  herdr-mcp webchat archive ...\n  herdr-mcp webchat handoff --continuity-id HC --source-url URL ...\n\n{}\n",
+        "Herdr MCP — {}\n\n  herdr-mcp webchat endpoints [--limit N]\n  herdr-mcp webchat resources [--endpoint-ref REF] [--provider PROVIDER] [--kind account|space|session] [--parent-ref REF] [--limit N]\n  herdr-mcp webchat inspect <resource_ref>\n  herdr-mcp webchat create ...\n  herdr-mcp webchat send ...\n  herdr-mcp webchat dispatch-status <dispatch_id>\n  herdr-mcp webchat dispatch-status --work-chain-id <work_chain_id>\n  herdr-mcp webchat stop <dispatch_id> [--expected-generation N] [--idempotency-key KEY]\n  herdr-mcp webchat open ...\n  herdr-mcp webchat archive ...\n  herdr-mcp webchat archive-status --session-ref REF --expected-generation N\n  herdr-mcp webchat handoff --continuity-id HC --source-url URL ...\n\n{}\n",
         l.text("", "受支持的本机 WebChat 控制", "サポート対象のローカル WebChat 操作"),
         l.text(
             "",
