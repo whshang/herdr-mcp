@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::herdr::{HerdrClient, HerdrError};
+use crate::herdr::{HerdrClient, HerdrError, HerdrSendPhase};
 use crate::progressive_skills::{TERMINAL_READ_METHOD, TERMINAL_SEARCH_METHOD};
 use crate::tmux_terminal::{
     ReadSource, apply_timeout_flags, optional_endpoint_alias, optional_non_empty_string,
@@ -105,6 +105,50 @@ impl TuiError {
         Self::retryable("deadline_exceeded", message)
     }
 
+    pub(crate) fn unknown(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable: false,
+            delivery_state: "unknown",
+        }
+    }
+
+    pub(crate) fn from_herdr_write_error(
+        error: HerdrError,
+        socket_path: &Path,
+        deadline: Instant,
+    ) -> Self {
+        match error.send_phase {
+            HerdrSendPhase::BeforeWrite => map_herdr_error(error, socket_path, deadline, false),
+            HerdrSendPhase::AfterWriteStarted => {
+                let message = sanitize_socket_from_message(&error.message, socket_path);
+                let code = match error.code.as_str() {
+                    "timeout" => {
+                        if Instant::now() >= deadline {
+                            "deadline_exceeded"
+                        } else {
+                            "tui_timeout"
+                        }
+                    }
+                    "socket_missing" | "connection_refused" | "socket_error" | "unexpected_eof" => {
+                        "herdr_tui_unreachable"
+                    }
+                    other => other,
+                };
+                Self::unknown(code, message)
+            }
+        }
+    }
+
+    pub(crate) fn from_herdr_read_error(
+        error: HerdrError,
+        socket_path: &Path,
+        deadline: Instant,
+    ) -> Self {
+        map_herdr_error(error, socket_path, deadline, false)
+    }
+
     pub(crate) fn into_json(self, method: &str) -> Value {
         let mut obj = json!({
             "ok": false,
@@ -129,9 +173,15 @@ pub(crate) fn capabilities_json() -> Value {
         "search": "supported",
         "wait": "supported",
         "events": "supported",
+        "run": "supported",
+        "send": "supported",
+        "keys": "supported",
+        "kill": "supported",
+        "put": "supported",
+        "label": "unsupported",
+        "rm": "unsupported",
         "send_keys": "unsupported",
         "send_text": "unsupported",
-        "run": "unsupported",
         "exec": "supported",
         "dispatch_agent": "supported",
     })
@@ -1100,6 +1150,7 @@ fn read_snapshot_for_record(
 }
 
 /// Handles `herdr_mcp.terminal.read` for a TUI target or `tui_ref_v1`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_read(
     tui_config: &TuiEndpointConfig,
     object: &Map<String, Value>,
@@ -1107,6 +1158,8 @@ pub(crate) fn handle_read(
     lines: usize,
     max_bytes: usize,
     deadline: Instant,
+    write_enabled: bool,
+    allow_object: impl Fn(&str) -> bool,
 ) -> Value {
     let method = TERMINAL_READ_METHOD;
     let socket_path = match tui_config {
@@ -1127,6 +1180,13 @@ pub(crate) fn handle_read(
         Ok(resolved) => resolved,
         Err(err) => return err.into_json(method),
     };
+    if !allow_object(&resolved.record.pane_id) {
+        return crate::terminal_router::remote_object_not_allowed_json(
+            method,
+            TUI_BUILTIN_ALIAS,
+            &resolved.record.pane_id,
+        );
+    }
     let snapshot = match read_snapshot_for_record(
         socket_path,
         &resolved.info.endpoint_identity,
@@ -1193,7 +1253,7 @@ pub(crate) fn handle_read(
         "nesting": {"state": "unknown"},
         "plain_text": true,
         "text": snapshot.text,
-        "capabilities": capabilities_json(),
+        "capabilities": crate::terminal_router::tui_endpoint_capabilities_json(write_enabled),
     })
 }
 
@@ -1209,6 +1269,7 @@ pub(crate) fn handle_search_single(
     max_bytes: usize,
     max_matches: usize,
     deadline: Instant,
+    allow_object: impl Fn(&str) -> bool,
 ) -> Value {
     let method = TERMINAL_SEARCH_METHOD;
     let socket_path = match tui_config {
@@ -1229,6 +1290,13 @@ pub(crate) fn handle_search_single(
         Ok(resolved) => resolved,
         Err(err) => return err.into_json(method),
     };
+    if !allow_object(&resolved.record.pane_id) {
+        return crate::terminal_router::remote_object_not_allowed_json(
+            method,
+            TUI_BUILTIN_ALIAS,
+            &resolved.record.pane_id,
+        );
+    }
 
     let mut errors: Vec<Value> = Vec::new();
     let mut deadline_exceeded = false;
@@ -1564,5 +1632,50 @@ mod tests {
             None
         );
         assert_eq!(build_endpoint_generation(Some(1234), None, None), None);
+    }
+
+    #[test]
+    fn herdr_write_error_after_write_started_maps_to_unknown_and_redacts_socket() {
+        let sock = Path::new("/tmp/secret-dir/herdr.sock");
+        let future_dl = Instant::now() + Duration::from_secs(10);
+        let past_dl = Instant::now() - Duration::from_secs(1);
+
+        let eof = TuiError::from_herdr_write_error(
+            HerdrError::after_write("unexpected_eof", "eof on /tmp/secret-dir/herdr.sock"),
+            sock,
+            future_dl,
+        );
+        assert_eq!(eof.code, "herdr_tui_unreachable");
+        assert_eq!(eof.delivery_state, "unknown");
+        assert!(!eof.retryable);
+        assert!(!eof.message.contains("/tmp/secret-dir/herdr.sock"));
+        assert!(eof.message.contains("<tui-socket>"));
+
+        let to_mid = TuiError::from_herdr_write_error(
+            HerdrError::after_write("timeout", "timed out"),
+            sock,
+            future_dl,
+        );
+        assert_eq!(to_mid.code, "tui_timeout");
+        assert_eq!(to_mid.delivery_state, "unknown");
+        assert!(!to_mid.retryable);
+
+        let to_dl = TuiError::from_herdr_write_error(
+            HerdrError::after_write("timeout", "timed out"),
+            sock,
+            past_dl,
+        );
+        assert_eq!(to_dl.code, "deadline_exceeded");
+        assert_eq!(to_dl.delivery_state, "unknown");
+        assert!(!to_dl.retryable);
+
+        let before = TuiError::from_herdr_write_error(
+            HerdrError::before_write("connection_refused", "refused /tmp/secret-dir/herdr.sock"),
+            sock,
+            future_dl,
+        );
+        assert_eq!(before.code, "herdr_tui_unreachable");
+        assert_eq!(before.delivery_state, "not_delivered");
+        assert!(!before.message.contains("/tmp/secret-dir/herdr.sock"));
     }
 }

@@ -924,16 +924,16 @@ impl ControlConnection {
         .await
     }
 
-    /// `peer_uid_required` is set by discovery probes, which contact a socket
-    /// nobody registered; the registered-endpoint path keeps its existing
-    /// admission (file ownership checked by [`admit_socket`]) unchanged.
+    /// `bounded_candidate_ws` is set by discovery probes, which contact a socket
+    /// nobody registered (bounding WebSocket frame buffering). Peer UID and
+    /// `(dev, ino)` fingerprint checks run unconditionally for every connection.
     async fn connect_with_fingerprint_and_client(
         endpoint: &RexEndpoint,
         fingerprint: SocketFingerprint,
         client_name: &str,
         client_label: &str,
         timeout: Duration,
-        peer_uid_required: bool,
+        bounded_candidate_ws: bool,
     ) -> Result<Self, RexError> {
         let timeout = timeout.min(CONNECT_TIMEOUT);
         let stream = tokio::time::timeout(timeout, async {
@@ -954,16 +954,12 @@ impl ControlConnection {
             )
             .retryable()
         })?;
-        if peer_uid_required {
-            verify_peer_uid(&stream)?;
-            // Discovery only: the dial must reach the exact object the caller
-            // admitted, before any protocol traffic leaves this process.
-            if admit_socket(&endpoint.socket_path, &endpoint.alias)? != fingerprint {
-                return Err(RexError::new(
-                    "endpoint_mismatch",
-                    "rex candidate socket was replaced between admission and connect",
-                ));
-            }
+        verify_peer_uid(&stream)?;
+        if admit_socket(&endpoint.socket_path, &endpoint.alias)? != fingerprint {
+            return Err(RexError::new(
+                "endpoint_mismatch",
+                "rex socket was replaced between admission and connect",
+            ));
         }
 
         let request = tokio_tungstenite::tungstenite::http::Request::builder()
@@ -985,7 +981,7 @@ impl ControlConnection {
 
         // Discovery talks to a socket nobody registered: bound what an unverified
         // peer can make us buffer (registered endpoints keep library defaults).
-        let ws_config = peer_uid_required.then(|| {
+        let ws_config = bounded_candidate_ws.then(|| {
             tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
                 .max_message_size(Some(CANDIDATE_MAX_MESSAGE_BYTES))
                 .max_frame_size(Some(CANDIDATE_MAX_MESSAGE_BYTES))
@@ -1053,7 +1049,7 @@ impl ControlConnection {
         // Discovery contacts a socket nobody registered: a welcome with no
         // `api_revision` at all is unverifiable, while an explicitly supplied
         // revision stays subject to the range check below.
-        if peer_uid_required && !welcome.api_revision_reported {
+        if bounded_candidate_ws && !welcome.api_revision_reported {
             return Err(RexError::new(
                 "protocol_incomplete",
                 "rex candidate welcome reports no api_revision",
@@ -5377,7 +5373,10 @@ fn resolve_rex_write_target(
     // `kill` additionally recognizes its own in-flight/terminal receipt phases so a
     // fresh key can fail closed without another close request.
     let endpoint_identity = endpoint.hashed_endpoint_identity();
-    let phases: &[&str] = if method == TERMINAL_KILL_METHOD {
+    let phases: &[&str] = if matches!(
+        method,
+        TERMINAL_KILL_METHOD | TERMINAL_EXEC_METHOD | TERMINAL_PUT_METHOD | TERMINAL_LABEL_METHOD
+    ) {
         &["active", "kill_in_flight", "kill_unknown", "kill_accepted"]
     } else {
         &["active"]
@@ -6393,6 +6392,23 @@ async fn observe_rex_close_independent(
 /// and never authorizes any write, so a successful durable metadata write
 /// settles `delivered`.
 #[cfg(unix)]
+fn check_active_rex_receipt(phase: &str, verb: &str) -> Result<(), RexWriteError> {
+    match phase {
+        "active" => Ok(()),
+        "kill_accepted" => Err(RexWriteError::not_sent(
+            "kill_already_accepted",
+            format!("this rex block already has an accepted close; refusing {verb}"),
+        )),
+        _ => Err(RexWriteError::not_sent(
+            "kill_outcome_unknown",
+            format!(
+                "this rex block's creation receipt is not in the active phase; refusing {verb}"
+            ),
+        )),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) async fn op_label(
     endpoint: &RexEndpoint,
     store: &mut StateStore,
@@ -6428,12 +6444,8 @@ pub(crate) async fn op_label(
         Ok(target) => target,
         Err(err) => return err.into_json(method),
     };
-    if target.receipt_phase != "active" {
-        return RexWriteError::unknown(
-            "rm_outcome_unknown",
-            "this rex block's creation receipt is not in the active phase; refusing label",
-        )
-        .into_json(method);
+    if let Err(err) = check_active_rex_receipt(&target.receipt_phase, "label") {
+        return err.into_json(method);
     }
     let verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
         Ok(verified) => verified,
@@ -6516,12 +6528,8 @@ pub(crate) async fn op_put(
         Ok(target) => target,
         Err(err) => return err.into_json(method),
     };
-    if target.receipt_phase != "active" {
-        return RexWriteError::unknown(
-            "rm_outcome_unknown",
-            "this rex block's creation receipt is not in the active phase; refusing put",
-        )
-        .into_json(method);
+    if let Err(err) = check_active_rex_receipt(&target.receipt_phase, "put") {
+        return err.into_json(method);
     }
     let verified = match open_and_verify_rex_write_block(endpoint, &target, deadline).await {
         Ok(verified) => verified,
@@ -6648,12 +6656,8 @@ pub(crate) async fn op_exec(
         Ok(target) => target,
         Err(err) => return err.into_json(method),
     };
-    if target.receipt_phase != "active" {
-        return RexWriteError::unknown(
-            "rm_outcome_unknown",
-            "this rex block's creation receipt is not in the active phase; refusing exec",
-        )
-        .into_json(method);
+    if let Err(err) = check_active_rex_receipt(&target.receipt_phase, "exec") {
+        return err.into_json(method);
     }
     let shell = match crate::terminal_ops::verify_managed_shell_ready(store, &target.receipt.op_id)
     {

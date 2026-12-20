@@ -205,4 +205,58 @@ mod tests {
         );
         assert!(err.contains("none"), "unexpected error: {err}");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_cli_probes_success_failure_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "herdr-dep-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let write_exe = |name: &str, body: &str| -> PathBuf {
+            let p = root.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let ok_bin = write_exe(
+            "herdr-ok",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'herdr 0.9.5'; exit 0; fi\nif [ \"$1\" = \"api\" ] && [ \"$2\" = \"schema\" ]; then echo '{}'; exit 0; fi\nexit 1\n",
+        );
+        assert_eq!(
+            prepare_existing_herdr_for_tui(Some(ok_bin.clone())).unwrap(),
+            ok_bin
+        );
+
+        let bad_ver = write_exe("herdr-bad-ver", "#!/bin/sh\necho 'boom' >&2\nexit 1\n");
+        let err = prepare_existing_herdr_for_tui(Some(bad_ver)).unwrap_err();
+        assert!(err.contains("Herdr version probe failed: boom"), "{err}");
+
+        let bad_schema = write_exe(
+            "herdr-bad-schema",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nexit 2\n",
+        );
+        let err = prepare_existing_herdr_for_tui(Some(bad_schema)).unwrap_err();
+        assert!(err.contains("Herdr API schema probe failed"), "{err}");
+
+        let slow_bin = write_exe("herdr-slow", "#!/bin/sh\nsleep 2\n");
+        let err = run_success(&slow_bin, &[], Duration::from_millis(50), "Slow probe").unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+
+        let missing_bin = root.join("does-not-exist");
+        let err =
+            run_success(&missing_bin, &[], Duration::from_secs(1), "Missing probe").unwrap_err();
+        assert!(err.contains("failed to start"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

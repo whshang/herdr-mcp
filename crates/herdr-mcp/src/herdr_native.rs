@@ -257,31 +257,7 @@ fn run_remote_herdr_cli(
             "remote herdr command failed"
         };
         let lower = detail.to_ascii_lowercase();
-        let (code, delivery_state, retryable) = if lower.contains("agent_blocked") {
-            ("agent_blocked", "not_delivered", true)
-        } else if lower.contains("not_found") || lower.contains("not found") {
-            ("remote_target_not_found", "not_delivered", false)
-        } else if lower.contains("connection")
-            || lower.contains("timed out")
-            || lower.contains("ssh:")
-            || lower.contains("unreachable")
-        {
-            (
-                "remote_tui_unreachable",
-                if mutating && !lower.contains("connect to host") {
-                    "unknown"
-                } else {
-                    "not_delivered"
-                },
-                true,
-            )
-        } else {
-            (
-                "remote_tui_command_failed",
-                if mutating { "unknown" } else { "not_delivered" },
-                false,
-            )
-        };
+        let (code, delivery_state, retryable) = classify_remote_cli_failure(&lower, mutating);
         return Err(remote_tui_error(
             code,
             format!("herdr --machine {} failed: {detail}", machine.label),
@@ -291,6 +267,32 @@ fn run_remote_herdr_cli(
         ));
     }
     Ok((stdout, output.truncated))
+}
+
+fn classify_remote_cli_failure(lower: &str, mutating: bool) -> (&'static str, &'static str, bool) {
+    if lower.contains("agent_blocked") {
+        ("agent_blocked", "not_delivered", true)
+    } else if lower.contains("not_found") || lower.contains("not found") {
+        ("remote_target_not_found", "not_delivered", false)
+    } else if lower.contains("connection")
+        || lower.contains("timed out")
+        || lower.contains("ssh:")
+        || lower.contains("unreachable")
+    {
+        let delivery_state = if mutating && !lower.contains("connect to host") {
+            "unknown"
+        } else {
+            "not_delivered"
+        };
+        let retryable = delivery_state != "unknown";
+        ("remote_tui_unreachable", delivery_state, retryable)
+    } else {
+        (
+            "remote_tui_command_failed",
+            if mutating { "unknown" } else { "not_delivered" },
+            false,
+        )
+    }
 }
 
 fn parse_remote_agent_snapshot(machine_label: &str, value: &Value) -> RemoteTuiAgentSnapshot {
@@ -514,7 +516,7 @@ pub(crate) fn remote_agent_prompt(requested_machine: &str, target: &str, text: &
     let (stdout, _) = match run_remote_herdr_cli(
         &binary,
         &machine,
-        &["agent", "prompt", clean_target, text],
+        &["agent", "prompt", "--", clean_target, text],
         true,
     ) {
         Ok(out) => out,
@@ -738,5 +740,140 @@ mod tests {
         let value = project_runtime(&probe, Some("0.7.0"), 70);
         assert_eq!(value["version_state"], "server_restart_pending");
         assert_eq!(value["handoff_blocked_reason"], "legacy_sender_pane_limit");
+    }
+
+    #[cfg(unix)]
+    struct HerdrBinEnvGuard {
+        root: PathBuf,
+        prev_bin: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl HerdrBinEnvGuard {
+        fn with_script(tag: &str, script_body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!(
+                "herdr-native-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let bin = root.join("herdr");
+            std::fs::write(&bin, script_body).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let prev_bin = std::env::var_os("HERDR_BIN");
+            unsafe {
+                std::env::set_var("HERDR_BIN", &bin);
+            }
+            Self { root, prev_bin }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for HerdrBinEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_bin {
+                Some(v) => unsafe { std::env::set_var("HERDR_BIN", v) },
+                None => unsafe { std::env::remove_var("HERDR_BIN") },
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_mutating_ssh_failure_unknown_is_never_retryable() {
+        let _env = crate::test_env::lock();
+        let script = r#"#!/bin/sh
+if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  printf '[{"id":"m1","label":"box","session":"default","enabled":true}]\n'
+  exit 0
+fi
+printf 'ssh: connection reset while sending\n' >&2
+exit 1
+"#;
+        let _guard = HerdrBinEnvGuard::with_script("ssh-unknown", script);
+        let res = remote_agent_prompt("box", "w1:p1", "hello");
+        assert_eq!(res["ok"], json!(false), "{res}");
+        assert_eq!(res["code"], json!("remote_tui_unreachable"), "{res}");
+        assert_eq!(res["delivery_state"], json!("unknown"), "{res}");
+        assert_eq!(res["retryable"], json!(false), "{res}");
+
+        let script_timeout = r#"#!/bin/sh
+if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  printf '[{"id":"m1","label":"box","session":"default","enabled":true}]\n'
+  exit 0
+fi
+printf 'Operation timed out\n' >&2
+exit 1
+"#;
+        let _guard2 = HerdrBinEnvGuard::with_script("ssh-timeout", script_timeout);
+        let res2 = remote_agent_prompt("box", "w1:p1", "hello");
+        assert_eq!(res2["delivery_state"], json!("unknown"), "{res2}");
+        assert_eq!(res2["retryable"], json!(false), "{res2}");
+
+        let script_connect = r#"#!/bin/sh
+if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  printf '[{"id":"m1","label":"box","session":"default","enabled":true}]\n'
+  exit 0
+fi
+printf 'ssh: connect to host box: Connection refused\n' >&2
+exit 1
+"#;
+        let _guard3 = HerdrBinEnvGuard::with_script("ssh-connect", script_connect);
+        let res3 = remote_agent_prompt("box", "w1:p1", "hello");
+        assert_eq!(res3["delivery_state"], json!("not_delivered"), "{res3}");
+        assert_eq!(res3["retryable"], json!(true), "{res3}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_agent_prompt_inserts_double_dash_before_positional_args() {
+        let _env = crate::test_env::lock();
+        let root = std::env::temp_dir().join(format!(
+            "herdr-native-args-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let args_log = root.join("args.txt");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  printf '[{{"id":"m1","label":"box","session":"default","enabled":true}}]\n'
+  exit 0
+fi
+printf '%s\n' "$@" > '{}'
+printf '{{"ok":true,"result":{{"agent":{{"pane_id":"w1:p1","status":"working"}}}}}}\n'
+exit 0
+"#,
+            args_log.display()
+        );
+        let _guard = HerdrBinEnvGuard::with_script("prompt-args", &script);
+        let res = remote_agent_prompt("box", "w1:p1", "- fix tests");
+        assert_eq!(res["ok"], json!(true), "{res}");
+        let recorded: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "--machine=box",
+                "agent",
+                "prompt",
+                "--",
+                "w1:p1",
+                "- fix tests"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

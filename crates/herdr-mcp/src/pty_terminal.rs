@@ -2064,7 +2064,11 @@ mod engine {
     /// supported agent, so the verb is `agent_identity_unverifiable` with zero
     /// writes instead of a caller-supplied `agent_kind` label being trusted.
     pub(crate) fn dispatch_agent(method: &str, params: &Value, _deadline: Instant) -> Value {
-        let _ = params;
+        if let Some(object) = params.as_object()
+            && let Err(err) = crate::tmux_terminal::reject_cross_machine(object)
+        {
+            return error(method, err);
+        }
         error(
             method,
             Error::new(
@@ -2338,31 +2342,43 @@ mod engine {
             .ok_or_else(|| Error::new("invalid_params", "keys must contain 1–32 key names"))?;
         let mut bytes = Vec::new();
         for key in keys {
-            match key.as_str() {
-                Some("Enter") if submit => bytes.push(b'\r'),
-                Some("Enter") => {
+            let Some(raw) = key.as_str() else {
+                return Err(Error::new("invalid_params", "unsupported PTY key"));
+            };
+            if raw.len() == 1 && !raw.as_bytes()[0].is_ascii_control() {
+                bytes.extend_from_slice(raw.as_bytes());
+                continue;
+            }
+            match raw.to_ascii_lowercase().as_str() {
+                "enter" | "return" | "kp_enter" | "ctrl+m" | "c-m" if submit => bytes.push(b'\r'),
+                "ctrl+j" | "c-j" if submit => bytes.push(b'\n'),
+                "enter" | "return" | "kp_enter" | "ctrl+m" | "c-m" | "ctrl+j" | "c-j" => {
                     return Err(Error::new(
                         "submit_key_authorization_required",
                         "Enter requires allow_submit=true",
                     ));
                 }
-                Some("C-c" | "Ctrl+C") if interrupt => bytes.push(3),
-                Some("C-c" | "Ctrl+C") => {
+                "c-c" | "ctrl+c" if interrupt => bytes.push(3),
+                "c-d" | "ctrl+d" if interrupt => bytes.push(4),
+                "c-z" | "ctrl+z" if interrupt => bytes.push(26),
+                "c-\\" | "ctrl+\\" if interrupt => bytes.push(28),
+                "c-c" | "ctrl+c" | "c-d" | "ctrl+d" | "c-z" | "ctrl+z" | "c-\\" | "ctrl+\\" => {
                     return Err(Error::new(
                         "interrupt_key_authorization_required",
                         "Ctrl+C requires allow_interrupt=true",
                     ));
                 }
-                Some("Tab") => bytes.push(b'\t'),
-                Some("Backspace") => bytes.push(127),
-                Some("Escape") => bytes.push(27),
-                Some("Up") => bytes.extend_from_slice(b"\x1b[A"),
-                Some("Down") => bytes.extend_from_slice(b"\x1b[B"),
-                Some("Right") => bytes.extend_from_slice(b"\x1b[C"),
-                Some("Left") => bytes.extend_from_slice(b"\x1b[D"),
-                Some(key) if key.len() == 1 && !key.as_bytes()[0].is_ascii_control() => {
-                    bytes.extend_from_slice(key.as_bytes())
-                }
+                "tab" => bytes.push(b'\t'),
+                "backspace" | "bs" => bytes.push(127),
+                "escape" | "esc" => bytes.push(27),
+                "space" => bytes.push(b' '),
+                "up" => bytes.extend_from_slice(b"\x1b[A"),
+                "down" => bytes.extend_from_slice(b"\x1b[B"),
+                "right" => bytes.extend_from_slice(b"\x1b[C"),
+                "left" => bytes.extend_from_slice(b"\x1b[D"),
+                "home" => bytes.extend_from_slice(b"\x1b[H"),
+                "end" => bytes.extend_from_slice(b"\x1b[F"),
+                "delete" | "del" => bytes.extend_from_slice(b"\x1b[3~"),
                 _ => return Err(Error::new("invalid_params", "unsupported PTY key")),
             }
         }
@@ -3370,6 +3386,59 @@ mod cross_platform_tests {
             key_bytes(&nav).unwrap(),
             b"\t\x7f\x1b\x1b[A\x1b[B\x1b[C\x1b[Da"
         );
+    }
+
+    #[test]
+    fn pty_keys_case_insensitive_and_dispatch_agent_rejects_cross_machine() {
+        for submit_key in ["enter", "return", "kp_enter", "ctrl+m", "ctrl+j"] {
+            let denied: Map<String, Value> =
+                serde_json::from_value(json!({"keys": [submit_key]})).unwrap();
+            assert_eq!(
+                key_bytes(&denied).unwrap_err().code,
+                "submit_key_authorization_required",
+                "{submit_key}"
+            );
+            let allowed: Map<String, Value> =
+                serde_json::from_value(json!({"keys": [submit_key], "allow_submit": true}))
+                    .unwrap();
+            assert!(!key_bytes(&allowed).unwrap().is_empty(), "{submit_key}");
+        }
+
+        for (int_key, expected) in [
+            ("ctrl+c", vec![3u8]),
+            ("ctrl+d", vec![4u8]),
+            ("ctrl+z", vec![26u8]),
+            ("ctrl+\\", vec![28u8]),
+        ] {
+            let denied: Map<String, Value> =
+                serde_json::from_value(json!({"keys": [int_key]})).unwrap();
+            assert_eq!(
+                key_bytes(&denied).unwrap_err().code,
+                "interrupt_key_authorization_required",
+                "{int_key}"
+            );
+            let allowed: Map<String, Value> =
+                serde_json::from_value(json!({"keys": [int_key], "allow_interrupt": true}))
+                    .unwrap();
+            assert_eq!(key_bytes(&allowed).unwrap(), expected, "{int_key}");
+        }
+
+        let nav: Map<String, Value> = serde_json::from_value(
+            json!({"keys": ["tab", "backspace", "escape", "esc", "up", "down", "left", "right"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            key_bytes(&nav).unwrap(),
+            b"\t\x7f\x1b\x1b\x1b[A\x1b[B\x1b[D\x1b[C"
+        );
+
+        let cross = dispatch_agent(
+            crate::progressive_skills::TERMINAL_DISPATCH_AGENT_METHOD,
+            &json!({"machine": "remote-box", "target": "pty:p1", "prompt": "hi"}),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+        assert_eq!(cross["ok"], json!(false), "{cross}");
+        assert_eq!(cross["code"], json!("cross_machine_unsupported"), "{cross}");
     }
 }
 
