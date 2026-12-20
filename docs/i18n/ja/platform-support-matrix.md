@@ -20,9 +20,9 @@ Herdr-MCP には互いに独立した複数のプロトコル層があります�
 
 ## 単体動作と端末チャネルのサポート
 
-`herdr-mcp`（現在の Cargo バージョン `1.4.1`、`1.5` は `main` 上の次期リリース）は特定の端末から切り離されています。新規インストールはローカル `herdr` 実行ファイルが見つかった場合のみ既定で `tui` を選び、それ以外は単体 `none` モードを選択し、チャネル間の暗黙フォールバックを行いません。詳細は[端末チャネルと単体動作モード](terminal-channels.md)を参照してください。
+`herdr-mcp`（Cargo バージョン `1.6.0`）は特定の端末から切り離されています。新規インストールはローカル `herdr` 実行ファイルが見つかった場合のみ既定で `tui` を選び、それ以外は単体 `none` モードを選択し、チャネル間の暗黙フォールバックを行いません。詳細は[端末チャネルと単体動作モード](terminal-channels.md)を参照してください。
 
-| ランタイム / 端末チャネル | 現在の `main`（1.5 向け）の状態 | 備考 |
+| ランタイム / 端末チャネル | 現在の `1.6.0` 状態 | 備考 |
 | --- | --- | --- |
 | 単体モード（`runtime.backend = "none"`） | **`herdr` 未導入時の既定** | `workspace_roots` 経由で `15` / `18` 個の公開ツールをローカル提供（ファイル操作・Git・ネイティブ `herdr_exec*`・`herdr_inspect`・`herdr_methods`・`herdr_call`）。`herdr_prompt`/`herdr_since`/`herdr_skill`・予約済み `core:`/`tui:` ターゲット・未選択呼び出しは `terminal_runtime_not_configured` を返し、組み込み `pty`（macOS/Linux/Windows）と登録済み `tmux`/`rex` は対応機能を維持します。 |
 | 組み込み PTY（`pty`） | **macOS・Linux・Windows 対応（`delivered` コア書き込み）** | インプロセス Unix PTY（macOS/Linux）および Windows ConPTY（`pty:<id>`、`pty_ref_v1|*`）。全 `12` コア動詞（`list`・`get`・`read`・`search`・`wait`・`events`・`run`・`send`・`keys`・`kill`・`label`・`rm`）、共有 `toc1.` カーソル、`delivered` グレードに対応しローカルループバック限定です（`put`/`exec` は Unix 限定で非 Unix では `put_unsupported_platform`/`exec_unsupported_platform`）。その他の非対応プラットフォームは `pty_unsupported_platform` で fail-closed 拒否します。 |

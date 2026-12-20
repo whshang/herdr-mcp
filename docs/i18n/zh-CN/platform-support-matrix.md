@@ -20,9 +20,9 @@ Herdr-MCP 有多层彼此独立的协议，它们不会共用一个版本号。
 
 ## 独立运行与终端渠道支持
 
-`herdr-mcp`（Cargo 包当前版本 `1.4.1`，`1.5` 为 `main` 分支上即将发布的版本）已脱离对单一终端的强制绑定：全新安装仅在检测到本地 `herdr` 时默认选择 `tui`，否则默认使用独立 `none` 模式；各渠道间绝不静默回退。详见[终端渠道与独立模式](terminal-channels.md)。
+`herdr-mcp`（Cargo 包版本 `1.6.0`）已脱离对单一终端的强制绑定：全新安装仅在检测到本地 `herdr` 时默认选择 `tui`，否则默认使用独立 `none` 模式；各渠道间绝不静默回退。详见[终端渠道与独立模式](terminal-channels.md)。
 
-| 运行时 / 终端渠道 | 当前 `main`（面向 1.5）状态 | 说明 |
+| 运行时 / 终端渠道 | 当前 `1.6.0` 状态 | 说明 |
 | --- | --- | --- |
 | 独立模式（`runtime.backend = "none"`） | **默认可用（无 `herdr` 时）** | 通过 `workspace_roots` 本地提供 `15` / `18` 个公共工具（文件读写编辑、Git、原生 `herdr_exec*`、`herdr_inspect`、`herdr_methods`、`herdr_call`）；`herdr_prompt`/`herdr_since`/`herdr_skill`、保留前缀 `core:`/`tui:` 以及未选择目标的调用返回 `terminal_runtime_not_configured`，而本机内置 `pty`（macOS/Linux/Windows）与已登记 `tmux`/`rex` 保留各自能力。 |
 | 内置 PTY（`pty`） | **macOS、Linux 与 Windows（`delivered` 级核心写入）** | 进程内 Unix PTY（macOS/Linux）与 Windows ConPTY（`pty:<id>`、`pty_ref_v1|*`），支持全部 `12` 个核心动词（`list`、`get`、`read`、`search`、`wait`、`events`、`run`、`send`、`keys`、`kill`、`label`、`rm`）、统一 `toc1.` 游标与 `delivered` 等级（`put`/`exec` 仍仅限 Unix，非 Unix 返回 `put_unsupported_platform`/`exec_unsupported_platform`）；仅限本机回环；其余不支持平台以 `pty_unsupported_platform` 失败关闭。 |

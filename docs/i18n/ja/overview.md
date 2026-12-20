@@ -2,7 +2,7 @@
 
 herdr-mcp は**単体で動作する汎用ローカル実行サービス**です。特定のターミナルに依存せず、**Web AI の推論・計画能力**を自分の開発マシンへ接続し、ファイル読み書き・Git 操作・コマンド実行を提供します。必要に応じて複数のモダン端末チャネルも接続できます。
 
-> **バージョン注記:** 現在の Cargo パッケージバージョンは `1.4.1`、`1.5` は `main` ブランチで予定されている次期リリースです。
+> **バージョン注記:** 現在の Cargo パッケージバージョンは `1.6.0` です。
 
 ## 概要：単体コア＋選択可能な端末チャネル
 
@@ -17,14 +17,14 @@ Cloudflare Edge
       ▼
 herdr-mcp（単体ローカルサービス）
       ├─ workspace_roots：ファイル / Git / exec（端末不要）
-      ├─ herdr_mcp.terminal.*：組み込み pty（macOS/Linux）+ 任意の herdr-core (hc) / TUI / Rex / tmux
+      ├─ herdr_mcp.terminal.*：組み込み pty（macOS/Linux/Windows）+ 任意の herdr-core (hc) / TUI / Rex / tmux
       └─ 任意のブラウザ拡張：Control Center / Continuity / WebChat 連携
 ```
 
 従来版と異なり、**herdr-mcp は Herdr TUI に縛られません**：
 
 - **端末なしで即利用可能**：端末ランタイムが未導入の環境では、初回インストール時に自動で `runtime.backend` = `none` を選択します。`config.json` に `workspace_roots` を設定すれば、18 個の公開ツールのうち 15 個がローカルで動作します。
-- **端末チャネルはユーザーが選択**：ライブペインや対話シェル、ローカル Agent 委譲が必要な場合は、組み込み `pty`（macOS/Linux）や Herdr App（`herdr-core` / `hc`）、従来の Herdr TUI、Superlogical Rex、tmux（`3.3`+）を誠実な結果グレード付きで明示指定でき、プロバイダ間の暗黙フォールバックは行いません。
+- **端末チャネルはユーザーが選択**：ライブペインや対話シェル、ローカル Agent 委譲が必要な場合は、組み込み `pty`（macOS/Linux/Windows）や Herdr App（`herdr-core` / `hc`）、従来の Herdr TUI、Superlogical Rex、tmux（`3.3`+）を誠実な結果グレード付きで明示指定でき、プロバイダ間の暗黙フォールバックは行いません。日常のローカル端末操作には `herdr-mcp` 同梱の `hm` CLI も利用できます（[CLI リファレンス](cli-reference.md)参照）。
 - **受信ポート非公開の複数マシン管理**：各ワークステーションが自分の Cloudflare Worker へ外向き暗号化 WSS Link を張り、不変の `device_id` で明示的にルーティングします。
 
 ## リクエストの流れと事実の保管場所
