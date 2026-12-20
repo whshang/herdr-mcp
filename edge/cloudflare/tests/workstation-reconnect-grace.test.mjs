@@ -151,7 +151,8 @@ test("user cannot attach a retired epoch1 runtime through the Durable Object | G
   assert.equal(sent[0].kind, "hello_ack");
   assert.equal(sent[0].ok, false);
   assert.equal(sent[0].code, "contract_mismatch");
-  assert.match(sent[0].message, /epoch 6/, "{sent}");
+  assert.match(sent[0].message, /epoch 7/, "{sent}");
+  assert.match(sent[0].message, /7\/6\/5\/4\/2/, "{sent}");
   assert.equal(sent[0].workstation_id, "prod-real-runtime");
   assert.deepEqual(closed, [[1008, "contract mismatch"]]);
 
@@ -212,7 +213,7 @@ test("validated hello records disconnect recovery duration and count in durable 
   assert.equal(typeof sent.at(-1).sent_at_ms, "number");
 });
 
-test("user with an old runtime keeps working | Given a herdr_call with object params | When the peer runtime validates as epoch 2 vs epoch 6 | Then the wire carries the string form only for the epoch-2 peer and the object form otherwise", async () => {
+test("user with an old runtime keeps working | Given a herdr_call with object params | When the peer runtime validates as epoch 2 vs epoch 7 | Then the wire carries the string form only for the epoch-2 peer and the object form otherwise", async () => {
   const helloFor = (contract) => ({
     protocol_version: 1,
     kind: "hello",
@@ -281,11 +282,11 @@ test("user with an old runtime keeps working | Given a herdr_call with object pa
     "epoch 2 publishes params as a JSON object string only, so objects serialize for that peer");
   assert.deepEqual(JSON.parse(epoch2Wire.arguments.params), { worktree: "/repo" });
 
-  const epoch6 = makeSubject();
-  await init(epoch6.subject);
-  await connectPeer(epoch6.subject, epoch6.sockets, RUNTIME_EXECUTION_CONTRACT);
-  const epoch6Wire = await forwardObjectParams(epoch6.subject, epoch6.sockets);
-  assert.deepEqual(epoch6Wire.arguments.params, { worktree: "/repo" },
+  const epoch7 = makeSubject();
+  await init(epoch7.subject);
+  await connectPeer(epoch7.subject, epoch7.sockets, RUNTIME_EXECUTION_CONTRACT);
+  const epoch7Wire = await forwardObjectParams(epoch7.subject, epoch7.sockets);
+  assert.deepEqual(epoch7Wire.arguments.params, { worktree: "/repo" },
     "epoch 3+ runtimes accept the union, so the object shape passes through verbatim (#1119)");
 
   // String params are the caller's wire shape in every epoch: they must reach
@@ -374,11 +375,11 @@ test("user request shape follows the connection that actually carries it | Given
     assert.ok(wire, `the mutation must reach the reconnected epoch-${next.contract_epoch} link`);
     if (expectString) {
       assert.equal(typeof wire.arguments.params, "string",
-        `6 -> 2 reconnect: the epoch-2 peer must receive the string form, not the previous peer's object shape`);
+        `${previous.contract_epoch} -> ${next.contract_epoch} reconnect: the epoch-2 peer must receive the string form, not the previous peer's object shape`);
       assert.deepEqual(JSON.parse(wire.arguments.params), { worktree: "/repo" });
     } else {
       assert.deepEqual(wire.arguments.params, { worktree: "/repo" },
-        `2 -> 6 reconnect: the modern peer must receive the object form, not the previous peer's string shape`);
+        `${previous.contract_epoch} -> ${next.contract_epoch} reconnect: the modern peer must receive the object form, not the previous peer's string shape`);
     }
     await subject.handleToolResult({
       protocol_version: 1,
