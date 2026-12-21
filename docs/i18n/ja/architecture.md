@@ -43,7 +43,7 @@ herdr-mcp ローカルサービス (18 公開ツール · 安全ゲート · 冪
 
 ## 18 個の公開ツールと `herdr_call` 統一拡張面
 
-ワークステーションの Runtime Execution Contract は **epoch 6 / 18 tools**、ファーストパーティ DEV/PROD 公開 Edge contract は **epoch 8 / 19 actions**（Edge ローカルの `herdr_devices` を含む）です。凍結された epoch `5` / `4` / `2` は有界な互換・ロールバック基準として維持され、epoch `3` は履歴および非 DEV/PROD ベースラインです。
+ワークステーションの Runtime Execution Contract は **epoch 7 / 18 tools**、ファーストパーティ DEV/PROD 公開 Edge contract は **epoch 8 / 19 actions**（Edge ローカルの `herdr_devices` を含む）です。凍結された epoch `6` / `5` / `4` / `2` は有界な互換・ロールバック基準として維持され、epoch `3` は履歴および非 DEV/PROD ベースラインです。
 
 | カテゴリ | 公開ツール | 単体 `none` モード |
 | --- | --- | --- |

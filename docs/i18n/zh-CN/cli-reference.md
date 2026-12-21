@@ -58,7 +58,7 @@ herdr-mcp network repair
 herdr-mcp mcp-stdio [--print-config]
 herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>
 herdr-mcp update [check|apply [--with-worker|--force]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]
-herdr-mcp worker <bootstrap|pair|enroll|credential-repair|connect|update>
+herdr-mcp worker <bootstrap|pair|self-claim|enroll|credential-repair|connect|update>
 herdr-mcp profile check --file ./workstation-profile.json
 herdr-mcp instance list
 herdr-mcp instance reap <name> --confirm
@@ -71,7 +71,7 @@ herdr-mcp uninstall
 - **`update` / `update apply`**：仅升级本机 Runtime 并校验来源证明，进度输出到 stderr，最终 JSON 输出到 stdout。当已配置 Worker 的 `edgeVersion` 落后时，Runtime 升级仍正常退出 0 并提示 `worker_update_required` 与 `next_action: herdr-mcp worker update`（仅交互式终端中的 `update apply --with-worker` 会串联执行 Worker 更新）。`update apply --force` 显式覆盖幂等/渠道守卫；`update cleanup-major-backup [--confirm]` 归档大版本升级备份；`update repair` 归档不兼容的更新版本库。
 - **`update major-apply` / `major-rollback`**：带私有二进制与 SQLite 备份的显式 schema 跨版本升级原语（在受管 `herdr_exec` 会话中拒绝执行）。
 - **`update auto`**：macOS 默认 PROD + Stable 实例上的每日自动更新入口（`dev.herdr-mcp.auto-update`），遇到降级时以 `auto_update_skipped` 安全跳过。
-- **`worker update` / `enroll`**：原地协调已有 fleet 的 Worker，保持公网 OAuth origin、DNS 与 Connectors 不变；`worker enroll --on <machine>` 先探测远端支持再经 `hc` stdin 传递配对凭据。
+- **`worker update` / `enroll` / `self-claim`**：原地协调已有 fleet 的 Worker，保持公网 OAuth origin、DNS 与 Connectors 不变；`worker enroll --on <machine>` 先探测远端支持再经 `hc` stdin 传递配对凭据；`worker self-claim` 可在不重新配对的情况下为当前已登记设备绑定 Ed25519 密钥对，`worker pair` / `enroll` / `connect` 上的 `--direct-only` 用于强制 10 分钟直连限定 Ed25519 配对窗口（与 `--pairing-via-relay` 互斥）。
 - **`profile check --file`**：只读漂移校验（`schema_version: 1`、`secrets_policy: "reauthorize"`）；若缺少能力清单，先运行 `herdr-mcp scan --probe`。
 - **`reinstall` / `uninstall`**：在 macOS 上，`reinstall` 修复受管服务并保留配置与凭据，`uninstall` 清理强拥有的本机运行时/配置状态（并写入 update-fence 墓碑），同时保留 `herdr`、扩展状态、Cloudflare 资源、Keychain 与 TCC；在 Linux 上修复用 `herdr-mcp install`，卸载用 `herdr-mcp service uninstall`。
 - **`mcp-stdio` / `network repair`**：`mcp-stdio` 提供本机 stdio MCP 桥接（`--print-config` 输出客户端配置）；`network repair` 诊断并修复本机网络/DNS 路由状态。
@@ -154,7 +154,7 @@ herdr-mcp scan --refresh --probe
 
 ### Web planner 的动态规划建议
 
-当前工作站 Runtime Execution Contract 为 epoch 6 / 18 tools，公网 Edge 契约为 epoch 8 / 19 actions。渐进式 `herdr_skill` 通过现有 `herdr_call` 暴露只读方法：
+当前工作站 Runtime Execution Contract 为 epoch 7 / 18 tools，公网 Edge 契约为 epoch 8 / 19 actions。渐进式 `herdr_skill` 通过现有 `herdr_call` 暴露只读方法：
 
 ```text
 herdr_call(

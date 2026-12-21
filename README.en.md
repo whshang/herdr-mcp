@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-A standalone general-purpose local service for Web AI: let ChatGPT, Claude, Grok, and other Web AI read/write files, use Git, and run commands on your own computers without tying your setup to any single terminal, while optionally connecting built-in `pty` (macOS/Linux), Herdr App (`herdr-core`), Herdr TUI, Rex, or tmux across your fleet.
+A standalone general-purpose local service for Web AI: let ChatGPT, Claude, Grok, and other Web AI read/write files, use Git, and run commands on your own computers without tying your setup to any single terminal, while optionally connecting built-in `pty` (macOS/Linux/Windows), Herdr App (`herdr-core`), Herdr TUI, Rex, or tmux across your fleet.
 
 **[Documentation](https://whshang.github.io/herdr-mcp/)**
 
@@ -16,7 +16,7 @@ Send this to a coding agent on the computer:
 Install and configure herdr-mcp by following https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/en/agent-install.md; use the latest Stable GitHub Release, automate every safe step, and pause only when I must sign in or authorize Cloudflare, macOS Full Disk Access, or ChatGPT OAuth/Connector approval.
 ```
 
-The agent checks the machine, installs herdr-mcp, deploys the Worker, connects the workstation, and verifies the result. Herdr (TUI), herdr-core, rex, and tmux are optional terminal runtimes that you choose and install yourself; with none of them installed herdr-mcp still runs standalone (local built-in `pty` works on macOS/Linux, and only legacy pane tools `herdr_prompt`/`herdr_since`/`herdr_skill` answer `terminal_runtime_not_configured`).
+The agent checks the machine, installs herdr-mcp, deploys the Worker, connects the workstation, and verifies the result. Herdr (TUI), herdr-core, rex, and tmux are optional terminal runtimes that you choose and install yourself; with none of them installed herdr-mcp still runs standalone (local built-in `pty` works on macOS/Linux/Windows, and only legacy pane tools `herdr_prompt`/`herdr_since`/`herdr_skill` answer `terminal_runtime_not_configured`).
 
 Normal users do not need git clone, npm, Cargo, Wrangler, or a manual Runtime install.
 

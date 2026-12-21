@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
 
-独立运行的通用本地开发服务：无需绑定单一终端，即可让 ChatGPT、Claude、Grok 等 Web AI 在你自己的电脑上读写文件、使用 Git、运行命令和测试，并按需接入内置 `pty`（macOS/Linux）、Herdr App（`herdr-core`）、Herdr TUI、Rex、tmux 等现代终端渠道与多机浏览器闭环。
+独立运行的通用本地开发服务：无需绑定单一终端，即可让 ChatGPT、Claude、Grok 等 Web AI 在你自己的电脑上读写文件、使用 Git、运行命令和测试，并按需接入内置 `pty`（macOS/Linux/Windows）、Herdr App（`herdr-core`）、Herdr TUI、Rex、tmux 等现代终端渠道与多机浏览器闭环。
 
 **[文档站](https://whshang.github.io/herdr-mcp/zh-CN/)**
 
@@ -16,7 +16,7 @@
 请按 https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/zh-CN/agent-install.md 安装并配置 herdr-mcp；使用最新 Stable GitHub Release，自动完成所有可安全自动执行的步骤，只在 Cloudflare 登录/授权、macOS 完全磁盘访问和 ChatGPT OAuth/Connector 审批需要我操作时暂停。
 ```
 
-Agent 会检查环境、安装 herdr-mcp、部署 Worker、连接工作站并完成验证。Herdr（TUI）、herdr-core、rex、tmux 都是可选的终端运行时，装不装完全由你自己决定；一个都不装也能独立使用（macOS/Linux 下内置 `pty` 也可本地工作，仅旧式窗格工具 `herdr_prompt`/`herdr_since`/`herdr_skill` 会返回 `terminal_runtime_not_configured`）。
+Agent 会检查环境、安装 herdr-mcp、部署 Worker、连接工作站并完成验证。Herdr（TUI）、herdr-core、rex、tmux 都是可选的终端运行时，装不装完全由你自己决定；一个都不装也能独立使用（macOS/Linux/Windows 下内置 `pty` 也可本地工作，仅旧式窗格工具 `herdr_prompt`/`herdr_since`/`herdr_skill` 会返回 `terminal_runtime_not_configured`）。
 
 普通用户不需要 git clone、npm、Cargo、Wrangler，也不需要手动安装 Runtime。
 

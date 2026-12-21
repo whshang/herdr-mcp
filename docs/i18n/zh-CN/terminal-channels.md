@@ -1,8 +1,8 @@
 # 终端渠道与独立运行模式
 
-*herdr-mcp 1.6.0 是面向多种现代终端渠道的通用服务，不再绑定 Herdr TUI：可独立安装运行，并按统一协议接入内置 `pty`、Herdr App（`herdr-core`）、Herdr TUI、Rex 与 tmux，同时诚实区分结果等级。*
+*herdr-mcp 1.7.0 是面向多种现代终端渠道的通用服务，不再绑定 Herdr TUI：可独立安装运行，并按统一协议接入内置 `pty`、Herdr App（`herdr-core`）、Herdr TUI、Rex 与 tmux，同时诚实区分结果等级。*
 
-> **版本说明：** Cargo 包版本为 `1.6.0`。本页说明的技术行为均已对照当前 `main` 源码核对（`crates/herdr-mcp/src/terminal_router.rs` 的 `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs` 与 `crates/herdr-mcp/src/runtime_adapter.rs`）。
+> **版本说明：** Cargo 包版本为 `1.7.0`。本页说明的技术行为均已对照当前 `main` 源码核对（`crates/herdr-mcp/src/terminal_router.rs` 的 `TERMINAL_VERB_DESCRIPTORS`、`crates/herdr-mcp/src/pty_terminal.rs`、`crates/herdr-mcp/src/config.rs` 与 `crates/herdr-mcp/src/runtime_adapter.rs`）。
 
 ## 独立通用服务：`runtime.backend` 与 `workspace_roots`
 

@@ -2,7 +2,7 @@
 
 herdr-mcp is a **standalone, general-purpose local execution service**: it connects **Web AI reasoning and planning** to your own computers so you can read/write project files, use Git, and run commands with zero terminal dependencies—or plug in multiple modern terminal channels on demand.
 
-> **Version note:** The current Cargo package version is `1.6.0`.
+> **Version note:** The current Cargo package version is `1.7.0`.
 
 ## What It Is: Standalone Core + Pluggable Terminal Channels
 

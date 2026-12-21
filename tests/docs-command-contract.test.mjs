@@ -200,7 +200,7 @@ test("user checks the terminal provider capability matrix | Given TERMINAL_VERB_
   }
 });
 
-test("user follows built-in Skill and multilingual CLI guidance | Given the herdr-mcp Skill assets and trilingual docs | When command, version, and safety facts are checked | Then hm CLI, loopback_open, required-app, pipe refs, write_refused, Windows proxy/PTY, and 1.6.0 facts stay aligned", () => {
+test("user follows built-in Skill and multilingual CLI guidance | Given the herdr-mcp Skill assets and trilingual docs | When command, version, and safety facts are checked | Then hm CLI, loopback_open, required-app, pipe refs, write_refused, Windows proxy/PTY, and 1.7.0 facts stay aligned", () => {
   const resources = read("assets/local-agent-skill/herdr-mcp/references/resources.md");
   assert.doesNotMatch(resources, /~\/\.agents\/skills\/herdr\/SKILL\.md/);
   assert.match(resources, /references\/herdr-runtime\.md/);
@@ -233,18 +233,29 @@ test("user follows built-in Skill and multilingual CLI guidance | Given the herd
     assert.match(webchatDoc, /required_apps/);
 
     const cliDoc = read(`docs/i18n/${locale}/cli-reference.md`);
-    for (const token of ["hm ", "loopback_open", "host migrate --restore-bare", "mcp-stdio"]) {
+    for (const token of ["hm ", "loopback_open", "host migrate --restore-bare", "mcp-stdio", "self-claim", "--direct-only", "epoch 7 / 18 tools"]) {
       assert.ok(cliDoc.includes(token), `${locale}/cli-reference.md must document ${token}`);
     }
     assert.doesNotMatch(cliDoc, /\(1\.5 [^)]*\)/);
+    assert.doesNotMatch(cliDoc, /epoch 6 \/ 18 tools/);
 
     const triage = read(`docs/i18n/${locale}/troubleshooting.md`);
     assert.doesNotMatch(triage, /wait`?\/`?events`?\/`?label/);
+    assert.doesNotMatch(triage, /epoch 6 \/ 18 tools/);
+    assert.match(triage, /epoch 7 \/ 18 tools/);
     assert.match(triage, /Windows/);
+
+    for (const slug of ["architecture", "runtime-self-upgrade"]) {
+      const doc = read(`docs/i18n/${locale}/${slug}.md`);
+      assert.doesNotMatch(doc, /epoch 6 \/ 18 tools/);
+      assert.match(doc, /epoch 7 \/ 18 tools/);
+    }
 
     for (const slug of ["terminal-channels", "overview", "platform-support-matrix"]) {
       const doc = read(`docs/i18n/${locale}/${slug}.md`);
       assert.doesNotMatch(doc, /1\.4\.1|upcoming 1\.5|heading toward 1\.5|即将发布的 1\.5|公開予定の 1\.5/);
+      assert.doesNotMatch(doc, /`1\.6\.0`|herdr-mcp 1\.6\.0/);
+      assert.match(doc, /1\.7\.0/);
     }
   }
 });
