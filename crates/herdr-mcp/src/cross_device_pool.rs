@@ -926,11 +926,27 @@ pub(crate) fn daemon_pool_disabled_by_env() -> bool {
     )
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RedactedDaemonToken(pub(crate) String);
+
+impl RedactedDaemonToken {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedDaemonToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum DaemonProxyError {
-    /// Pre-send local daemon unavailability (connect refused, 404, 503 pool
-    /// unavailable / admission, 409 runtime identity mismatch). Caller may
-    /// fall back to in-process direct/Edge.
+    /// Pre-send local daemon unavailability (connect refused, 503 pool
+    /// unavailable / admission, 409 runtime identity mismatch, 401
+    /// unauthorized, or 404 on read-only capability probe). Caller may fall
+    /// back to in-process direct/Edge.
     Unavailable(#[allow(dead_code)] String),
     /// Remote execution/transport failure or post-send unknown delivery from
     /// the loopback proxy. Caller MUST NOT fall back.
@@ -960,8 +976,56 @@ impl DaemonCrossDeviceClient {
             })
     }
 
+    /// Read-only capability probe against `/internal/cross-device/capabilities`
+    /// before sending any mutating RPC. Returns `Ok(pool_ready)` when supported.
+    pub(crate) fn probe_capabilities(
+        port: u16,
+        bearer_token: &str,
+        expected_instance: &str,
+        expected_device_id: &str,
+    ) -> Result<bool, DaemonProxyError> {
+        let client = Self::build_client()?;
+        let url = format!("http://127.0.0.1:{port}/internal/cross-device/capabilities");
+        let response = client
+            .get(url)
+            .header(reqwest::header::HOST, format!("127.0.0.1:{port}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {bearer_token}"),
+            )
+            .header(EXPECTED_INSTANCE_HEADER, expected_instance)
+            .header(EXPECTED_DEVICE_ID_HEADER, expected_device_id)
+            .send()
+            .map_err(|err| Self::classify_send_error(err, false))?;
+
+        let status = response.status();
+        let body_bytes = Self::read_bounded_bytes(response).map_err(|_| {
+            DaemonProxyError::Unavailable(
+                "local daemon /internal/cross-device/capabilities read failed".to_owned(),
+            )
+        })?;
+        let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|_| {
+            DaemonProxyError::Unavailable(format!(
+                "local daemon /internal/cross-device/capabilities returned non-JSON (HTTP {status})"
+            ))
+        })?;
+        if !status.is_success() || parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(Self::classify_http_failure(status, &parsed, true));
+        }
+        if parsed.get("version").and_then(Value::as_u64) != Some(1) {
+            return Err(DaemonProxyError::Unavailable(
+                "unsupported local daemon cross-device capabilities version".to_owned(),
+            ));
+        }
+        Ok(parsed
+            .get("pool_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
     pub(crate) fn fetch_devices(
         port: u16,
+        bearer_token: &str,
         expected_instance: &str,
         expected_device_id: &str,
         refresh: bool,
@@ -975,6 +1039,10 @@ impl DaemonCrossDeviceClient {
         let response = client
             .get(url)
             .header(reqwest::header::HOST, format!("127.0.0.1:{port}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {bearer_token}"),
+            )
             .header(EXPECTED_INSTANCE_HEADER, expected_instance)
             .header(EXPECTED_DEVICE_ID_HEADER, expected_device_id)
             .send()
@@ -987,11 +1055,8 @@ impl DaemonCrossDeviceClient {
                 "local daemon /internal/cross-device/devices returned non-JSON (HTTP {status})"
             ))
         })?;
-        if !status.is_success() {
-            return Err(Self::classify_http_failure(status, &parsed));
-        }
-        if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(Self::classify_http_failure(status, &parsed));
+        if !status.is_success() || parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(Self::classify_http_failure(status, &parsed, true));
         }
         let cached = parsed
             .get("cached")
@@ -1001,13 +1066,16 @@ impl DaemonCrossDeviceClient {
         Ok(DaemonInventoryResponse { cached, inventory })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_rpc(
         port: u16,
+        bearer_token: &str,
         expected_instance: &str,
         expected_device_id: &str,
         target_device_id: &str,
         request: &Value,
         request_id: &Value,
+        is_notification: bool,
     ) -> Result<RemoteCallOutcome, DaemonProxyError> {
         let client = Self::build_client()?;
         let url = format!("http://127.0.0.1:{port}/internal/cross-device/rpc");
@@ -1019,6 +1087,10 @@ impl DaemonCrossDeviceClient {
         let response = client
             .post(url)
             .header(reqwest::header::HOST, format!("127.0.0.1:{port}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {bearer_token}"),
+            )
             .header(EXPECTED_INSTANCE_HEADER, expected_instance)
             .header(EXPECTED_DEVICE_ID_HEADER, expected_device_id)
             .json(&payload)
@@ -1036,23 +1108,18 @@ impl DaemonCrossDeviceClient {
             })
         })?;
         let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|_| {
-            if status == StatusCode::NOT_FOUND {
-                DaemonProxyError::Unavailable(
-                    "local daemon does not expose /internal/cross-device/rpc".to_owned(),
-                )
-            } else {
-                DaemonProxyError::RemoteFailure(RemoteTransportFailure {
-                    code: "delivery_unknown",
-                    message: format!(
-                        "local daemon /internal/cross-device/rpc returned non-JSON (HTTP {status})"
-                    ),
-                    delivery_state: "unknown",
-                    retryable: false,
-                })
-            }
+            // Post-send non-JSON (including unstructured 404/413/500) NEVER falls back.
+            DaemonProxyError::RemoteFailure(RemoteTransportFailure {
+                code: "delivery_unknown",
+                message: format!(
+                    "local daemon /internal/cross-device/rpc returned non-JSON (HTTP {status})"
+                ),
+                delivery_state: "unknown",
+                retryable: false,
+            })
         })?;
         if !status.is_success() || parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(Self::classify_http_failure(status, &parsed));
+            return Err(Self::classify_http_failure(status, &parsed, false));
         }
 
         let rpc_response = parsed.get("response").cloned().ok_or_else(|| {
@@ -1063,10 +1130,35 @@ impl DaemonCrossDeviceClient {
                 retryable: false,
             })
         })?;
-        let route_val = parsed.get("route").unwrap_or(&Value::Null);
+        if let Err(err) = verify_upstream_response(&rpc_response, is_notification, request_id) {
+            return Err(DaemonProxyError::RemoteFailure(RemoteTransportFailure {
+                code: "delivery_unknown",
+                message: err.message,
+                delivery_state: "unknown",
+                retryable: false,
+            }));
+        }
+        let Some(route_val) = parsed.get("route").filter(|v| v.is_object()) else {
+            return Err(DaemonProxyError::RemoteFailure(RemoteTransportFailure {
+                code: "invalid_runtime_response",
+                message: "local daemon /internal/cross-device/rpc missing route object".to_owned(),
+                delivery_state: "unknown",
+                retryable: false,
+            }));
+        };
         let transport = match route_val.get("transport").and_then(Value::as_str) {
             Some("tailnet_direct") => RemoteTransportRoute::TailnetDirect,
-            _ => RemoteTransportRoute::Edge,
+            Some("edge") => RemoteTransportRoute::Edge,
+            _ => {
+                return Err(DaemonProxyError::RemoteFailure(RemoteTransportFailure {
+                    code: "invalid_runtime_response",
+                    message:
+                        "local daemon /internal/cross-device/rpc returned unknown route.transport"
+                            .to_owned(),
+                    delivery_state: "unknown",
+                    retryable: false,
+                }));
+            }
         };
         let route = RemoteRouteEvidence {
             transport,
@@ -1092,6 +1184,7 @@ impl DaemonCrossDeviceClient {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn acquire_attach_endpoint(
         port: u16,
+        bearer_token: &str,
         expected_instance: &str,
         expected_device_id: &str,
         target_device_id: &str,
@@ -1101,6 +1194,10 @@ impl DaemonCrossDeviceClient {
         let response = client
             .post(url)
             .header(reqwest::header::HOST, format!("127.0.0.1:{port}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {bearer_token}"),
+            )
             .header(EXPECTED_INSTANCE_HEADER, expected_instance)
             .header(EXPECTED_DEVICE_ID_HEADER, expected_device_id)
             .json(&json!({ "target_device_id": target_device_id }))
@@ -1115,7 +1212,7 @@ impl DaemonCrossDeviceClient {
             ))
         })?;
         if !status.is_success() || parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(Self::classify_http_failure(status, &parsed));
+            return Err(Self::classify_http_failure(status, &parsed, true));
         }
         let dial_addr = parsed
             .get("dial_addr")
@@ -1187,17 +1284,24 @@ impl DaemonCrossDeviceClient {
         }
     }
 
-    fn classify_http_failure(status: StatusCode, body: &Value) -> DaemonProxyError {
-        if status == StatusCode::NOT_FOUND {
+    fn classify_http_failure(
+        status: StatusCode,
+        body: &Value,
+        allow_404_unavailable: bool,
+    ) -> DaemonProxyError {
+        if status == StatusCode::NOT_FOUND && allow_404_unavailable {
             return DaemonProxyError::Unavailable(
                 "local daemon does not expose cross-device pool endpoint".to_owned(),
             );
         }
+        let ok_is_false = body.get("ok").and_then(Value::as_bool) == Some(false);
         let code_str = body.get("code").and_then(Value::as_str).unwrap_or("");
         let delivery_state = body
             .get("delivery_state")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        let fallback_disallowed =
+            body.get("fallback_allowed").and_then(Value::as_bool) == Some(false);
         let message = body
             .get("message")
             .or_else(|| body.get("error"))
@@ -1205,17 +1309,19 @@ impl DaemonCrossDeviceClient {
             .unwrap_or("local daemon cross-device proxy failed")
             .to_owned();
 
-        if delivery_state == "not_delivered"
-            && (status == StatusCode::SERVICE_UNAVAILABLE
-                || status == StatusCode::CONFLICT
-                || matches!(
+        let is_verified_pre_dispatch_unavailable = ok_is_false
+            && delivery_state == "not_delivered"
+            && !fallback_disallowed
+            && ((status == StatusCode::SERVICE_UNAVAILABLE
+                && matches!(
                     code_str,
                     "cross_device_pool_unavailable"
-                        | "runtime_identity_mismatch"
                         | "backend_admission_overloaded"
                         | "backend_admission_failed"
                 ))
-        {
+                || (status == StatusCode::CONFLICT && code_str == "runtime_identity_mismatch")
+                || (status == StatusCode::UNAUTHORIZED && code_str == "unauthorized"));
+        if is_verified_pre_dispatch_unavailable {
             return DaemonProxyError::Unavailable(message);
         }
 
@@ -1226,6 +1332,7 @@ impl DaemonCrossDeviceClient {
             "runtime_capability_unsupported" => "runtime_capability_unsupported",
             "client_request_id_required" => "client_request_id_required",
             "idempotency_key_required" => "idempotency_key_required",
+            "payload_too_large" => "payload_too_large",
             "delivery_unknown" => "delivery_unknown",
             "invalid_params" => "invalid_params",
             _ if delivery_state == "not_delivered" => "transport_error",
@@ -1670,5 +1777,130 @@ mod tests {
             resolve_unique_online_device_from_inventory(&inv, "offline-node"),
             None
         );
+    }
+
+    #[test]
+    fn daemon_client_capabilities_404_and_rpc_correlation_contracts() {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let (origin, _srv) = spawn_scripted_http(move |method, path, _| {
+            let m = mode_srv.load(Ordering::SeqCst);
+            match (method, path, m) {
+                ("GET", "/internal/cross-device/capabilities", 0) => {
+                    Some((404, "not found".to_owned()))
+                }
+                ("GET", "/internal/cross-device/capabilities", 1) => Some((
+                    200,
+                    json!({"ok": true, "version": 1, "pool_ready": false}).to_string(),
+                )),
+                ("GET", "/internal/cross-device/capabilities", _) => Some((
+                    200,
+                    json!({"ok": true, "version": 1, "pool_ready": true}).to_string(),
+                )),
+                ("POST", "/internal/cross-device/rpc", 2) => Some((404, "plain 404".to_owned())),
+                ("POST", "/internal/cross-device/rpc", 3) => Some((
+                    503,
+                    json!({
+                        "ok": false,
+                        "code": "cross_device_pool_unavailable",
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false
+                    })
+                    .to_string(),
+                )),
+                ("POST", "/internal/cross-device/rpc", 4) => Some((
+                    200,
+                    json!({
+                        "ok": true,
+                        "response": {"jsonrpc": "2.0", "id": "wrong-id", "result": {"ok": true}},
+                        "route": {"transport": "tailnet_direct", "fallback_from_tailnet": false}
+                    })
+                    .to_string(),
+                )),
+                ("POST", "/internal/cross-device/rpc", 5) => Some((
+                    200,
+                    json!({
+                        "ok": true,
+                        "response": {"jsonrpc": "2.0", "id": "req-1", "result": {"ok": true}},
+                        "route": {"transport": "mystery_bus"}
+                    })
+                    .to_string(),
+                )),
+                ("POST", "/internal/cross-device/rpc", 6) => Some((
+                    413,
+                    json!({
+                        "ok": false,
+                        "code": "payload_too_large",
+                        "delivery_state": "not_delivered",
+                        "fallback_allowed": false,
+                        "error": "too big"
+                    })
+                    .to_string(),
+                )),
+                _ => Some((404, "{}".to_owned())),
+            }
+        });
+        let port: u16 = origin
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let req_id = json!("req-1");
+        let req = json!({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}});
+
+        // 0: capabilities 404 -> Unavailable (safe read-only probe)
+        assert!(matches!(
+            DaemonCrossDeviceClient::probe_capabilities(port, "tok", "default", LOCAL_DEV),
+            Err(DaemonProxyError::Unavailable(_))
+        ));
+        // 1: capabilities pool_ready=false -> Ok(false)
+        mode.store(1, Ordering::SeqCst);
+        assert!(
+            !DaemonCrossDeviceClient::probe_capabilities(port, "tok", "default", LOCAL_DEV)
+                .unwrap()
+        );
+        // 2: POST /rpc unstructured 404 -> RemoteFailure(delivery_unknown), NEVER Unavailable
+        mode.store(2, Ordering::SeqCst);
+        match DaemonCrossDeviceClient::dispatch_rpc(
+            port, "tok", "default", LOCAL_DEV, PEER_DEV, &req, &req_id, false,
+        ) {
+            Err(DaemonProxyError::RemoteFailure(err)) => {
+                assert_eq!(err.code, "delivery_unknown");
+                assert_eq!(err.delivery_state, "unknown");
+            }
+            other => panic!("expected RemoteFailure on 404 POST /rpc, got {other:?}"),
+        }
+        // 3: 503 with fallback_allowed=false -> RemoteFailure (never Unavailable)
+        mode.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            DaemonCrossDeviceClient::dispatch_rpc(
+                port, "tok", "default", LOCAL_DEV, PEER_DEV, &req, &req_id, false,
+            ),
+            Err(DaemonProxyError::RemoteFailure(_))
+        ));
+        // 4: mismatched JSON-RPC response id -> RemoteFailure(delivery_unknown)
+        mode.store(4, Ordering::SeqCst);
+        assert!(matches!(
+            DaemonCrossDeviceClient::dispatch_rpc(
+                port, "tok", "default", LOCAL_DEV, PEER_DEV, &req, &req_id, false,
+            ),
+            Err(DaemonProxyError::RemoteFailure(err)) if err.delivery_state == "unknown"
+        ));
+        // 5: unknown route.transport -> RemoteFailure(invalid_runtime_response, unknown)
+        mode.store(5, Ordering::SeqCst);
+        assert!(matches!(
+            DaemonCrossDeviceClient::dispatch_rpc(
+                port, "tok", "default", LOCAL_DEV, PEER_DEV, &req, &req_id, false,
+            ),
+            Err(DaemonProxyError::RemoteFailure(err)) if err.code == "invalid_runtime_response" && err.delivery_state == "unknown"
+        ));
+        // 6: 413 payload_too_large -> RemoteFailure(payload_too_large, not_delivered)
+        mode.store(6, Ordering::SeqCst);
+        assert!(matches!(
+            DaemonCrossDeviceClient::dispatch_rpc(
+                port, "tok", "default", LOCAL_DEV, PEER_DEV, &req, &req_id, false,
+            ),
+            Err(DaemonProxyError::RemoteFailure(err)) if err.code == "payload_too_large" && err.delivery_state == "not_delivered"
+        ));
     }
 }

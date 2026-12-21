@@ -190,6 +190,41 @@ pub(crate) struct ShimConfig {
     pub(crate) advertised_dedupe_kinds: Vec<String>,
     /// Optional loopback port of the resident `herdr-mcp` daemon pool.
     pub(crate) daemon_pool_port: Option<u16>,
+    /// Optional local runtime bearer token authenticating `/internal/cross-device/*`.
+    pub(crate) daemon_pool_token: Option<crate::cross_device_pool::RedactedDaemonToken>,
+    /// Cached capability-probe verdict (`Some(true)` when `/internal/cross-device/capabilities`
+    /// returned `pool_ready: true`, `Some(false)` when unsupported/unready).
+    pub(crate) daemon_pool_ready: std::cell::Cell<Option<bool>>,
+}
+
+impl ShimConfig {
+    fn daemon_pool_endpoint(&self) -> Option<(u16, &str)> {
+        Some((
+            self.daemon_pool_port?,
+            self.daemon_pool_token.as_ref()?.expose(),
+        ))
+    }
+
+    fn ensure_daemon_pool_ready(&self) -> Option<(u16, &str)> {
+        let (port, token) = self.daemon_pool_endpoint()?;
+        match self.daemon_pool_ready.get() {
+            Some(true) => Some((port, token)),
+            Some(false) => None,
+            None => {
+                let ready = matches!(
+                    crate::cross_device_pool::DaemonCrossDeviceClient::probe_capabilities(
+                        port,
+                        token,
+                        &self.instance,
+                        &self.device_id,
+                    ),
+                    Ok(true)
+                );
+                self.daemon_pool_ready.set(Some(ready));
+                ready.then_some((port, token))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -488,6 +523,10 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
             .ok()
             .map(|credential| credential.auth)
     });
+    let daemon_pool_token = crate::service_manager::doctor_runtime_token()
+        .ok()
+        .flatten()
+        .map(crate::cross_device_pool::RedactedDaemonToken);
     let mut shim = ShimConfig {
         endpoint: format!("http://127.0.0.1:{}/mcp", config.runtime_port),
         device_id,
@@ -499,8 +538,11 @@ pub fn run(print_config: bool) -> Result<ExitCode, String> {
         contract_hash: identity.hash,
         loopback_fast_path: false,
         advertised_dedupe_kinds: Vec::new(),
-        daemon_pool_port: (!crate::cross_device_pool::daemon_pool_disabled_by_env())
-            .then_some(config.runtime_port),
+        daemon_pool_port: (!crate::cross_device_pool::daemon_pool_disabled_by_env()
+            && daemon_pool_token.is_some())
+        .then_some(config.runtime_port),
+        daemon_pool_token,
+        daemon_pool_ready: std::cell::Cell::new(None),
     };
     if print_config {
         return print_client_config(&shim);
@@ -945,9 +987,9 @@ fn dispatch_with_tailnet(
     };
     if method == "tools/call"
         && matches!(route, Route::EdgeMcp)
-        && let Some(port) = shim.daemon_pool_port
+        && let Some((port, token)) = shim.daemon_pool_endpoint()
         && let Some(rewritten) =
-            resolve_display_name_via_daemon_pool(&effective_request, shim, port)
+            resolve_display_name_via_daemon_pool(&effective_request, shim, port, token)
     {
         effective_request = rewritten;
         route = classify_tool_call(&effective_request, shim);
@@ -974,25 +1016,18 @@ fn dispatch_with_tailnet(
             }
         }
         Route::Tailnet { target_device_id } => {
-            if let Some(port) = shim.daemon_pool_port {
+            if let Some((port, token)) = shim.ensure_daemon_pool_ready() {
                 match crate::cross_device_pool::DaemonCrossDeviceClient::dispatch_rpc(
                     port,
+                    token,
                     &shim.instance,
                     &shim.device_id,
                     &target_device_id,
                     &clamped,
                     &request_id,
+                    is_notification,
                 ) {
-                    Ok(outcome) => {
-                        match verify_upstream_response(
-                            &outcome.response,
-                            is_notification,
-                            &request_id,
-                        ) {
-                            Ok(()) => Ok(ResponseBody::JsonRpc(outcome.response)),
-                            Err(err) => Err(err),
-                        }
-                    }
+                    Ok(outcome) => Ok(ResponseBody::JsonRpc(outcome.response)),
                     Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
                         forward_tailnet_or_edge(
                             edge_client,
@@ -1089,6 +1124,7 @@ fn resolve_display_name_via_daemon_pool(
     request: &Value,
     shim: &ShimConfig,
     daemon_port: u16,
+    bearer_token: &str,
 ) -> Option<Value> {
     let raw_name = request
         .pointer("/params/name")
@@ -1118,11 +1154,13 @@ fn resolve_display_name_via_daemon_pool(
 
     let inv = crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
         daemon_port,
+        bearer_token,
         &shim.instance,
         &shim.device_id,
         false,
     )
     .ok()?;
+    shim.daemon_pool_ready.set(Some(true));
     let resolved_id = crate::cross_device_pool::resolve_unique_online_device_from_inventory(
         &inv.inventory,
         raw_device,
@@ -1133,6 +1171,7 @@ fn resolve_display_name_via_daemon_pool(
         }
         let refreshed = crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
             daemon_port,
+            bearer_token,
             &shim.instance,
             &shim.device_id,
             true,
@@ -2903,6 +2942,8 @@ impl CrossDeviceClientConfig {
             loopback_fast_path: false,
             advertised_dedupe_kinds: Vec::new(),
             daemon_pool_port: None,
+            daemon_pool_token: None,
+            daemon_pool_ready: std::cell::Cell::new(None),
         }
     }
 }
@@ -3215,6 +3256,8 @@ mod tests {
             loopback_fast_path: true,
             advertised_dedupe_kinds: Vec::new(),
             daemon_pool_port: None,
+            daemon_pool_token: None,
+            daemon_pool_ready: std::cell::Cell::new(None),
         }
     }
 
@@ -5105,6 +5148,8 @@ mod tests {
             loopback_fast_path: false,
             advertised_dedupe_kinds: Vec::new(),
             daemon_pool_port: None,
+            daemon_pool_token: None,
+            daemon_pool_ready: std::cell::Cell::new(None),
         };
         let hs = verify_loopback_identity(&loopback_client, &shim).unwrap();
         shim.loopback_fast_path = hs.fast_path;
@@ -5574,6 +5619,8 @@ mod tests {
             loopback_fast_path: true,
             advertised_dedupe_kinds: Vec::new(),
             daemon_pool_port: None,
+            daemon_pool_token: None,
+            daemon_pool_ready: std::cell::Cell::new(None),
         };
         let hs = verify_loopback_identity(&loopback_client, &shim).unwrap();
         shim.loopback_fast_path = hs.fast_path;
@@ -5902,6 +5949,8 @@ mod tests {
             loopback_fast_path: false,
             advertised_dedupe_kinds: Vec::new(),
             daemon_pool_port: None,
+            daemon_pool_token: None,
+            daemon_pool_ready: std::cell::Cell::new(None),
         };
 
         let mcp_req = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
@@ -5934,8 +5983,10 @@ mod tests {
         let rpc_calls = Arc::new(AtomicUsize::new(0));
         let edge_calls = Arc::new(AtomicUsize::new(0));
         let return_unknown = Arc::new(AtomicBool::new(false));
+        let return_404 = Arc::new(AtomicBool::new(false));
         let rpc_srv = Arc::clone(&rpc_calls);
         let unk_srv = Arc::clone(&return_unknown);
+        let r404_srv = Arc::clone(&return_404);
 
         let daemon_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let daemon_port = daemon_listener.local_addr().unwrap().port();
@@ -5943,6 +5994,7 @@ mod tests {
             for stream in daemon_listener.incoming().flatten() {
                 let rpc_srv = Arc::clone(&rpc_srv);
                 let unk_srv = Arc::clone(&unk_srv);
+                let r404_srv = Arc::clone(&r404_srv);
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut req_line = String::new();
@@ -5953,6 +6005,7 @@ mod tests {
                     let method = parts.next().unwrap_or("").to_owned();
                     let path = parts.next().unwrap_or("").to_owned();
                     let mut content_len = 0usize;
+                    let mut auth_ok = false;
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -5962,88 +6015,106 @@ mod tests {
                         if trimmed.is_empty() {
                             break;
                         }
-                        if let Some((k, v)) = trimmed.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("authorization")
+                                && v.trim() == "Bearer shim-daemon-token"
+                            {
+                                auth_ok = true;
+                            }
                         }
                     }
                     let mut body_buf = vec![0u8; content_len];
                     if content_len > 0 {
                         let _ = reader.read_exact(&mut body_buf);
                     }
-                    let (status, resp_body) = match (method.as_str(), path.as_str()) {
-                        ("GET", p) if p.starts_with("/internal/cross-device/devices") => (
-                            200,
-                            json!({
-                                "ok": true,
-                                "cached": false,
-                                "inventory": {
+                    let (status, resp_body) = if !auth_ok {
+                        (
+                            401,
+                            json!({"ok": false, "code": "unauthorized", "delivery_state": "not_delivered"})
+                                .to_string(),
+                        )
+                    } else {
+                        match (method.as_str(), path.as_str()) {
+                            ("GET", "/internal/cross-device/capabilities") => (
+                                200,
+                                json!({"ok": true, "version": 1, "pool_ready": true}).to_string(),
+                            ),
+                            ("GET", p) if p.starts_with("/internal/cross-device/devices") => (
+                                200,
+                                json!({
                                     "ok": true,
-                                    "devices": [
-                                        {
-                                            "device_id": PEER_DEV,
-                                            "name": "unique-peer",
-                                            "authorization": "active",
-                                            "scheduling": "enabled",
-                                            "connection": "online"
-                                        },
-                                        {
-                                            "device_id": "dev_01J9Z000000000000000000003",
-                                            "name": "ambig-peer",
-                                            "authorization": "active",
-                                            "scheduling": "enabled",
-                                            "connection": "online"
-                                        },
-                                        {
-                                            "device_id": "dev_01J9Z000000000000000000004",
-                                            "name": "ambig-peer",
-                                            "authorization": "active",
-                                            "scheduling": "enabled",
-                                            "connection": "online"
-                                        }
-                                    ]
-                                }
-                            })
-                            .to_string(),
-                        ),
-                        ("POST", "/internal/cross-device/rpc") => {
-                            if unk_srv.load(Ordering::SeqCst) {
-                                (
-                                    502,
-                                    json!({
-                                        "ok": false,
-                                        "code": "delivery_unknown",
-                                        "message": "post-send drop",
-                                        "delivery_state": "unknown",
-                                        "retryable": false,
-                                        "fallback_allowed": false
-                                    })
-                                    .to_string(),
-                                )
-                            } else {
-                                rpc_srv.fetch_add(1, Ordering::SeqCst);
-                                let req: Value = serde_json::from_slice(&body_buf).unwrap();
-                                assert_eq!(req["target_device_id"], PEER_DEV);
-                                (
-                                    200,
-                                    json!({
+                                    "cached": false,
+                                    "inventory": {
                                         "ok": true,
-                                        "response": {
-                                            "jsonrpc": "2.0",
-                                            "id": req["request_id"],
-                                            "result": { "ok": true }
-                                        },
-                                        "route": {
-                                            "transport": "tailnet_direct",
-                                            "fallback_from_tailnet": false
-                                        }
-                                    })
-                                    .to_string(),
-                                )
+                                        "devices": [
+                                            {
+                                                "device_id": PEER_DEV,
+                                                "name": "unique-peer",
+                                                "authorization": "active",
+                                                "scheduling": "enabled",
+                                                "connection": "online"
+                                            },
+                                            {
+                                                "device_id": "dev_01J9Z000000000000000000003",
+                                                "name": "ambig-peer",
+                                                "authorization": "active",
+                                                "scheduling": "enabled",
+                                                "connection": "online"
+                                            },
+                                            {
+                                                "device_id": "dev_01J9Z000000000000000000004",
+                                                "name": "ambig-peer",
+                                                "authorization": "active",
+                                                "scheduling": "enabled",
+                                                "connection": "online"
+                                            }
+                                        ]
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                            ("POST", "/internal/cross-device/rpc") => {
+                                if r404_srv.load(Ordering::SeqCst) {
+                                    (404, "Not Found".to_owned())
+                                } else if unk_srv.load(Ordering::SeqCst) {
+                                    (
+                                        502,
+                                        json!({
+                                            "ok": false,
+                                            "code": "delivery_unknown",
+                                            "message": "post-send drop",
+                                            "delivery_state": "unknown",
+                                            "retryable": false,
+                                            "fallback_allowed": false
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                    rpc_srv.fetch_add(1, Ordering::SeqCst);
+                                    let req: Value = serde_json::from_slice(&body_buf).unwrap();
+                                    assert_eq!(req["target_device_id"], PEER_DEV);
+                                    (
+                                        200,
+                                        json!({
+                                            "ok": true,
+                                            "response": {
+                                                "jsonrpc": "2.0",
+                                                "id": req["request_id"],
+                                                "result": { "ok": true }
+                                            },
+                                            "route": {
+                                                "transport": "tailnet_direct",
+                                                "fallback_from_tailnet": false
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                                }
                             }
+                            _ => (404, "{}".to_owned()),
                         }
-                        _ => (404, "{}".to_owned()),
                     };
                     let mut stream = stream;
                     let resp = format!(
@@ -6111,6 +6182,9 @@ mod tests {
             crate::device_auth::DeviceAuthMaterial::from_raw_bearer_unchecked("sec_shim_pool_test"),
         );
         shim.daemon_pool_port = Some(daemon_port);
+        shim.daemon_pool_token = Some(crate::cross_device_pool::RedactedDaemonToken(
+            "shim-daemon-token".to_owned(),
+        ));
 
         let loopback_client = build_loopback_client().unwrap();
         let edge_client = build_edge_client().unwrap();
@@ -6159,6 +6233,21 @@ mod tests {
         .unwrap();
         assert_eq!(resp_unk["error"]["data"]["delivery_state"], "unknown");
         assert_eq!(resp_unk["error"]["data"]["fallback_allowed"], false);
+        assert_eq!(edge_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Unstructured 404 from daemon POST /rpc fails closed as unknown with zero Edge fallback (H13).
+        return_404.store(true, Ordering::SeqCst);
+        let resp_404 = dispatch_with_tailnet(
+            &loopback_client,
+            &edge_client,
+            &shim,
+            "rust-gen-1",
+            &mut tailnet,
+            &req_unk,
+        )
+        .unwrap();
+        assert_eq!(resp_404["error"]["data"]["delivery_state"], "unknown");
+        assert_eq!(resp_404["error"]["data"]["fallback_allowed"], false);
         assert_eq!(edge_calls.load(Ordering::SeqCst), 1);
     }
 }
