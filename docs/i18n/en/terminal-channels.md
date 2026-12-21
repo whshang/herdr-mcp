@@ -1,8 +1,8 @@
 # Terminal Channels & Standalone Mode
 
-*herdr-mcp 1.6.0 is a general service across modern terminal channels—no longer tied to Herdr TUI: it installs standalone and drives built-in `pty`, Herdr App (`herdr-core`), Herdr TUI, Rex, and tmux with honest result grades.*
+*herdr-mcp 1.7.0 is a general service across modern terminal channels—no longer tied to Herdr TUI: it installs standalone and drives built-in `pty`, Herdr App (`herdr-core`), Herdr TUI, Rex, and tmux with honest result grades.*
 
-> **Version note:** Cargo package version `1.6.0`. Every technical behavior on this page is verified against the current `main` source code (`TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/terminal_router.rs`, `crates/herdr-mcp/src/pty_terminal.rs`, `crates/herdr-mcp/src/config.rs`, and `crates/herdr-mcp/src/runtime_adapter.rs`).
+> **Version note:** Cargo package version `1.7.0`. Every technical behavior on this page is verified against the current `main` source code (`TERMINAL_VERB_DESCRIPTORS` in `crates/herdr-mcp/src/terminal_router.rs`, `crates/herdr-mcp/src/pty_terminal.rs`, `crates/herdr-mcp/src/config.rs`, and `crates/herdr-mcp/src/runtime_adapter.rs`).
 
 ## Standalone General Service: `runtime.backend` & `workspace_roots`
 

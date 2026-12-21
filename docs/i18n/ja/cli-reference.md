@@ -58,7 +58,7 @@ herdr-mcp network repair
 herdr-mcp mcp-stdio [--print-config]
 herdr-mcp permissions <status [--json]|grant|setup [--upgrade-broker]|verify>
 herdr-mcp update [check|apply [--with-worker|--force]|major-apply|major-rollback|cleanup-major-backup [--confirm]|repair|auto|status]
-herdr-mcp worker <bootstrap|pair|enroll|credential-repair|connect|update>
+herdr-mcp worker <bootstrap|pair|self-claim|enroll|credential-repair|connect|update>
 herdr-mcp profile check --file ./workstation-profile.json
 herdr-mcp instance list
 herdr-mcp instance reap <name> --confirm
@@ -71,7 +71,7 @@ herdr-mcp uninstall
 - **`update` / `update apply`**：Runtime 単体の来歴検証付きアップグレード。進捗を stderr、JSON を stdout に出力します。設定済み Worker の `edgeVersion` が遅れている場合は終了コード 0 で `worker_update_required` と `next_action: herdr-mcp worker update` を通知します（対話型 TTY での `update apply --with-worker` のみ Worker 更新を連鎖実行します）。`update apply --force` は冪等/チャネルガードを明示的に上書きし、`update cleanup-major-backup [--confirm]` はメジャーアップグレードのバックアップをアーカイブし、`update repair` は非互換の新しい更新ストアを退避します。
 - **`update major-apply` / `major-rollback`**：バイナリと SQLite の個別バックアップを伴う明示的スキーマ移行プリミティブ（管理下の `herdr_exec` セッション内では拒否）。
 - **`update auto`**：macOS 既定の PROD + Stable インスタンス向け日次自動更新エントリポイント（`dev.herdr-mcp.auto-update`）。ダウングレードは `auto_update_skipped` で安全にスキップします。
-- **`worker update` / `enroll`**：既存フリートの Worker を公開 OAuth origin・DNS・Connector を変えずにインプレース更新します。`worker enroll --on <machine>` はリモート対応を確認したうえで `hc` の stdin 経由でペアリング資格情報を渡します。
+- **`worker update` / `enroll` / `self-claim`**：既存フリートの Worker を公開 OAuth origin・DNS・Connector を変えずにインプレース更新します。`worker enroll --on <machine>` はリモート対応を確認したうえで `hc` の stdin 経由でペアリング資格情報を渡します。`worker self-claim` は再ペアリングなしで既存の登録済みデバイスに Ed25519 鍵ペアを紐付け、`worker pair` / `enroll` / `connect` の `--direct-only` は 10 分間の直連限定 Ed25519 ペアリングウィンドウを強制します（`--pairing-via-relay` とは排他）。
 - **`profile check --file`**：読み取り専用のドリフト検証（`schema_version: 1`、`secrets_policy: "reauthorize"`）。能力インベントリがない場合は `herdr-mcp scan --probe` を実行します。
 - **`reinstall` / `uninstall`**：macOS では `reinstall` が設定と資格情報を保持したままサービスを修復し、`uninstall` は所有するランタイム/設定（および update-fence tombstone）を削除しつつ `herdr`・拡張機能状態・Cloudflare リソース・Keychain・TCC を保持します。Linux では修復に `herdr-mcp install`、削除に `herdr-mcp service uninstall` を使用します。
 - **`mcp-stdio` / `network repair`**：`mcp-stdio` はローカル stdio MCP ブリッジを提供します（`--print-config` でクライアント設定を出力）。`network repair` はローカルネットワーク/DNS ルーティング状態を診断・修復します。
@@ -154,7 +154,7 @@ herdr-mcp scan --refresh --probe
 
 ### Web planner 向けの動的プランニング助言
 
-現在のワークステーション Runtime Execution Contract は epoch 6 / 18 tools、公開 Edge 契約は epoch 8 / 19 actions です。段階的 `herdr_skill` は `herdr_call` 経由で読み取り専用メソッドを公開します：
+現在のワークステーション Runtime Execution Contract は epoch 7 / 18 tools、公開 Edge 契約は epoch 8 / 19 actions です。段階的 `herdr_skill` は `herdr_call` 経由で読み取り専用メソッドを公開します：
 
 ```text
 herdr_call(

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
 
-特定の端末に依存せず単体で動作する汎用ローカル実行サービス：ChatGPT・Claude・Grok などの Web AI を自分の開発マシンに接続し、端末未導入のままファイル操作・Git・コマンド実行を提供し、必要に応じて組み込み `pty`（macOS/Linux）・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux などの端末チャネルや複数マシン連携を追加できます。
+特定の端末に依存せず単体で動作する汎用ローカル実行サービス：ChatGPT・Claude・Grok などの Web AI を自分の開発マシンに接続し、端末未導入のままファイル操作・Git・コマンド実行を提供し、必要に応じて組み込み `pty`（macOS/Linux/Windows）・Herdr App（`herdr-core`）・Herdr TUI・Rex・tmux などの端末チャネルや複数マシン連携を追加できます。
 
 **[ドキュメント](https://whshang.github.io/herdr-mcp/ja/)**
 
@@ -16,7 +16,7 @@
 https://raw.githubusercontent.com/whshang/herdr-mcp/main/docs/i18n/ja/agent-install.md に従って herdr-mcp をインストール・設定してください。最新の Stable GitHub Release を使い、安全に自動化できる手順はすべて自動実行し、Cloudflare のサインイン/承認、macOS のフルディスクアクセス、ChatGPT OAuth/Connector 承認で私の操作が必要なときだけ一時停止してください。
 ```
 
-Agent が環境確認、herdr-mcp のインストール、Worker のデプロイ、ワークステーション接続、最終検証まで実行します。Herdr（TUI）、herdr-core、rex、tmux はすべて任意のターミナルランタイムで、導入するかはユーザーが決めます。どれも入れなくても herdr-mcp は単体で動作し（macOS/Linux では組み込み `pty` もローカル動作し）、従来型ペインツール（`herdr_prompt`/`herdr_since`/`herdr_skill`）だけが `terminal_runtime_not_configured` を返します。
+Agent が環境確認、herdr-mcp のインストール、Worker のデプロイ、ワークステーション接続、最終検証まで実行します。Herdr（TUI）、herdr-core、rex、tmux はすべて任意のターミナルランタイムで、導入するかはユーザーが決めます。どれも入れなくても herdr-mcp は単体で動作し（macOS/Linux/Windows では組み込み `pty` もローカル動作し）、従来型ペインツール（`herdr_prompt`/`herdr_since`/`herdr_skill`）だけが `terminal_runtime_not_configured` を返します。
 
 通常の利用では git clone、npm、Cargo、Wrangler、手動 Runtime インストールは不要です。
 
