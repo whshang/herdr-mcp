@@ -898,6 +898,7 @@ where
     let config = prepared.config.clone();
     let runtime_token = prepared.runtime_token.clone();
     let mcp_success_count = prepared.mcp_success_count.clone();
+    let cross_device_pool_slot = prepared.cross_device_pool.clone();
     let allow_spawn_herdr =
         should_allow_supervisor_spawn_herdr(&paths, prepared.runtime_backend.backend);
 
@@ -962,6 +963,7 @@ where
         &runtime_token,
         host_generation,
         host_status.clone(),
+        cross_device_pool_slot,
         link_stop_rx,
         escalation_tx.clone(),
         #[cfg(test)]
@@ -1250,6 +1252,7 @@ fn start_lazy_link_task(
     runtime_token: &str,
     host_generation: String,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
+    cross_device_pool_slot: crate::mcp_http::CrossDevicePoolSlot,
     stop_rx: watch::Receiver<bool>,
     escalation_tx: watch::Sender<Option<HostEscalation>>,
     #[cfg(test)] budget_override: Option<RestartBudget>,
@@ -1304,7 +1307,31 @@ fn start_lazy_link_task(
                 status.link.transport_state = Some(link_telemetry::STATE_CONNECTING.to_owned());
                 status.link.reason = Some("link_starting".to_owned());
             });
-            Some(tokio::spawn(supervise_link_task(
+            let cross_device_pool = config
+                .edge_public_origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .and_then(|origin| {
+                    let identity = crate::contract::identity().ok()?;
+                    let xdev_cfg = crate::mcp_stdio_shim::CrossDeviceClientConfig::from_parts(
+                        link_config.workstation_id.clone(),
+                        paths.instance.name().unwrap_or("default").to_owned(),
+                        origin.to_owned(),
+                        link_config.device_auth.clone(),
+                        u64::from(identity.epoch),
+                        identity.hash,
+                    );
+                    crate::cross_device_pool::CrossDevicePool::new(xdev_cfg)
+                        .ok()
+                        .map(Arc::new)
+                });
+            if let Some(pool) = cross_device_pool.as_ref()
+                && let Ok(mut guard) = cross_device_pool_slot.write()
+            {
+                *guard = Some(Arc::clone(pool));
+            }
+            Some(tokio::spawn(supervise_link_task_with_pool(
                 link_config,
                 bound_port,
                 paths.config_dir.clone(),
@@ -1312,6 +1339,7 @@ fn start_lazy_link_task(
                 handover_probe,
                 budget,
                 host_status,
+                cross_device_pool,
                 stop_rx,
                 escalation_tx,
                 #[cfg(test)]
@@ -1629,6 +1657,7 @@ async fn probe_edge_contract_until_reachable(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 async fn supervise_link_task(
     link_config: crate::link::daemon::LinkDaemonConfig,
     bound_port: u16,
@@ -1637,6 +1666,37 @@ async fn supervise_link_task(
     handover_probe: Arc<LegacyLinkHandoverProbe>,
     budget: RestartBudget,
     host_status: Arc<RwLock<HostRuntimeStatus>>,
+    stop_rx: watch::Receiver<bool>,
+    escalation_tx: watch::Sender<Option<HostEscalation>>,
+    #[cfg(test)] attempt_factory_override: Option<LinkAttemptFactory>,
+) {
+    supervise_link_task_with_pool(
+        link_config,
+        bound_port,
+        lock_dir,
+        host_generation,
+        handover_probe,
+        budget,
+        host_status,
+        None,
+        stop_rx,
+        escalation_tx,
+        #[cfg(test)]
+        attempt_factory_override,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_link_task_with_pool(
+    link_config: crate::link::daemon::LinkDaemonConfig,
+    bound_port: u16,
+    lock_dir: std::path::PathBuf,
+    host_generation: String,
+    handover_probe: Arc<LegacyLinkHandoverProbe>,
+    budget: RestartBudget,
+    host_status: Arc<RwLock<HostRuntimeStatus>>,
+    cross_device_pool: Option<Arc<crate::cross_device_pool::CrossDevicePool>>,
     stop_rx: watch::Receiver<bool>,
     escalation_tx: watch::Sender<Option<HostEscalation>>,
     #[cfg(test)] mut attempt_factory_override: Option<LinkAttemptFactory>,
@@ -1653,10 +1713,16 @@ async fn supervise_link_task(
         // here so Link startup remains immune to blocking-pool saturation.
         let claim_dir = lock_dir.clone();
         let mut claim_cfg = link_config.clone();
+        let claim_pool = cross_device_pool.clone();
         let _ = std::thread::Builder::new()
             .name("herdr-self-claim".to_owned())
             .spawn(move || {
                 crate::link::run::maybe_self_claim_on_startup_in(&claim_dir, &mut claim_cfg);
+                if claim_cfg.device_auth.ed25519_keypair().is_some()
+                    && let Some(pool) = claim_pool
+                {
+                    pool.update_auth(claim_cfg.device_auth);
+                }
             });
     }
     let status_for_events = host_status.clone();
@@ -5314,9 +5380,7 @@ pub(crate) mod tests {
                 link_attempt_factory: Some(factory),
                 handover_probe: None,
                 #[cfg(target_os = "macos")]
-                precommit_action: Some(
-                    crate::service_manager::HostStartRecoveryAction::HandedOffToService,
-                ),
+                precommit_action: None,
             };
             let res = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -5332,6 +5396,238 @@ pub(crate) mod tests {
             let exit = res
                 .expect("spawned run_host_async_inner must not panic")
                 .expect("spawned run_host_async_inner must succeed");
+            assert_eq!(exit, ExitCode::SUCCESS);
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_populates_cross_device_pool_and_serves_loopback_devices_and_rpc() {
+        let _env_guard = crate::test_env::lock();
+        let root = unique_temp_dir("host-xdev-pool");
+        let device_id = "dev_01J9Z000000000000000000001";
+        let peer_id = "dev_01J9Z000000000000000000002";
+
+        let edge_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        let devices_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let devices_calls_srv = Arc::clone(&devices_calls);
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            for stream in edge_listener.incoming().flatten() {
+                let devices_calls_srv = Arc::clone(&devices_calls_srv);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body_buf);
+                    }
+                    let (status, body) = match (method.as_str(), path.as_str()) {
+                        ("GET", "/devices") => {
+                            devices_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "devices": [{
+                                        "device_id": peer_id,
+                                        "name": "peer-box",
+                                        "authorization": "active",
+                                        "scheduling": "enabled",
+                                        "connection": "online"
+                                    }]
+                                })
+                                .to_string(),
+                            )
+                        }
+                        ("POST", "/mcp") => {
+                            let req: Value = serde_json::from_slice(&body_buf).unwrap();
+                            let id = req.get("id").cloned().unwrap_or(Value::Null);
+                            (
+                                200,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{
+                                            "type": "text",
+                                            "text": json!({"ok": true, "delivery_state": "delivered"}).to_string()
+                                        }]
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                        _ => (404, "{}".to_owned()),
+                    };
+                    let mut stream = stream;
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let edge_origin = format!("https://127.0.0.1:{}", edge_addr.port());
+        let edge_ws = format!("wss://127.0.0.1:{}/ws", edge_addr.port());
+        let (cfg_dir, _guard) =
+            setup_isolated_host_env(&root, "xdevpool", device_id, "host-xdev-token");
+        let _edge_env = ScopedEnv::apply(&[
+            ("HERDR_EDGE_URL", Some(&edge_ws)),
+            ("HERDR_WORKSTATION_ID", Some(device_id)),
+            ("HERDR_LINK_TOKEN", Some("sec_host_pool_test")),
+        ]);
+        let config_path = cfg_dir.join("config.json");
+        let mut cfg: Value =
+            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        cfg["edge"]["public_origin"] = json!(edge_origin);
+        fs::write(&config_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder.worker_threads(2).enable_all();
+        crate::test_env::configure_runtime_lock_inheritance(&mut rt_builder);
+        let rt = rt_builder.build().unwrap();
+        rt.block_on(async {
+            let (bound_port_tx, bound_port_rx) = tokio::sync::oneshot::channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let factory: LinkAttemptFactory = Box::new(|mut stop_rx, _status, _on_state| {
+                Box::pin(async move {
+                    wait_until_stopped(&mut stop_rx).await;
+                    Ok(LinkExitKind::Stopped)
+                })
+            });
+            let hooks = HostTestHooks {
+                bound_port_tx: Some(bound_port_tx),
+                status_tx: None,
+                link_budget: None,
+                link_attempt_factory: Some(factory),
+                handover_probe: None,
+                #[cfg(target_os = "macos")]
+                precommit_action: None,
+            };
+            let host_handle = tokio::spawn(run_host_async_inner(
+                0,
+                crate::test_env::tui_backend_selection(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Some(hooks),
+            ));
+
+            let port = match tokio::time::timeout(Duration::from_secs(10), bound_port_rx).await {
+                Ok(Ok(port)) => port,
+                other => {
+                    let host_res = tokio::time::timeout(Duration::from_secs(5), host_handle).await;
+                    panic!("bound_port_rx failed ({other:?}); host_handle={host_res:?}");
+                }
+            };
+
+            // `start_lazy_link_task` populates `CrossDevicePoolSlot` from `link_config` + `edge.public_origin`.
+            // Poll briefly for the slot to be populated (not 503 `cross_device_pool_unavailable`).
+            let instance_label = crate::runtime_meta::runtime_instance_label();
+            let mut inv_err = None;
+            for _ in 0..40 {
+                let instance_label = instance_label.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
+                        port,
+                        &instance_label,
+                        device_id,
+                        false,
+                    )
+                })
+                .await
+                .unwrap();
+                match res {
+                    Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    other => {
+                        inv_err = Some(other);
+                        break;
+                    }
+                }
+            }
+            match inv_err {
+                Some(Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err))) => {
+                    assert_ne!(err.code, "cross_device_pool_unavailable");
+                }
+                other => {
+                    panic!("expected populated CrossDevicePool to attempt Edge call, got {other:?}")
+                }
+            }
+
+            let instance_label_rpc = instance_label.clone();
+            let rpc_res = tokio::task::spawn_blocking(move || {
+                let req_id = json!("host-rpc-1");
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "herdr_call",
+                        "arguments": {
+                            "device": peer_id,
+                            "method": "herdr_mcp.terminal.send",
+                            "client_request_id": "cr-host-1",
+                            "params": { "target": "core:t1", "text": "hi" }
+                        }
+                    }
+                });
+                crate::cross_device_pool::DaemonCrossDeviceClient::dispatch_rpc(
+                    port,
+                    &instance_label_rpc,
+                    device_id,
+                    peer_id,
+                    &req,
+                    &req_id,
+                )
+            })
+            .await
+            .unwrap();
+            match rpc_res {
+                Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err)) => {
+                    assert_ne!(err.code, "cross_device_pool_unavailable");
+                }
+                other => panic!(
+                    "expected populated CrossDevicePool RPC to attempt Edge call, got {other:?}"
+                ),
+            }
+            let _ = devices_calls.load(std::sync::atomic::Ordering::SeqCst);
+
+            let _ = shutdown_tx.send(());
+            let exit = tokio::time::timeout(Duration::from_secs(10), host_handle)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(exit, ExitCode::SUCCESS);
         });
 

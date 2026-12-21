@@ -98,7 +98,29 @@ pub(crate) fn handle_remote_attach(
         if write && let Err(err) = check_writer_readonly() {
             return err_resp(cfg, sel, &dev, &aud, wf, err, None, None, fmt);
         }
-        let ep_res = if let Some(sh) = ctx.cross_device_tailnet.as_ref() {
+        let ep_res = if let Some(port) = ctx.local_daemon_port {
+            match crate::cross_device_pool::DaemonCrossDeviceClient::acquire_attach_endpoint(
+                port,
+                &ctx.local_instance,
+                &cfg.source_device_id,
+                &dev.device_id,
+            ) {
+                Ok(ep) => Ok(ep),
+                Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
+                    if let Some(sh) = ctx.cross_device_tailnet.as_ref() {
+                        shim::acquire_direct_attach_endpoint(
+                            cfg,
+                            &mut sh.borrow_mut(),
+                            &dev.device_id,
+                        )
+                    } else {
+                        let mut rtr = CrossDeviceTailnetRouter::new_production();
+                        shim::acquire_direct_attach_endpoint(cfg, &mut rtr, &dev.device_id)
+                    }
+                }
+                Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err)) => Err(err),
+            }
+        } else if let Some(sh) = ctx.cross_device_tailnet.as_ref() {
             shim::acquire_direct_attach_endpoint(cfg, &mut sh.borrow_mut(), &dev.device_id)
         } else {
             let mut rtr = CrossDeviceTailnetRouter::new_production();

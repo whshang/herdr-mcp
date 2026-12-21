@@ -983,6 +983,8 @@ pub(crate) struct HmLocalCoreContext {
     pub(crate) state_dir_override: Option<PathBuf>,
     pub(crate) cross_device_config: Option<CrossDeviceClientConfig>,
     pub(crate) cross_device_tailnet: Option<Rc<RefCell<CrossDeviceTailnetRouter>>>,
+    pub(crate) local_daemon_port: Option<u16>,
+    pub(crate) local_instance: String,
     pub(crate) admitted_config: Option<AdmittedBackendConfig>,
     daily: daily::HmDailyOverrides,
 }
@@ -1003,6 +1005,8 @@ impl HmLocalCoreContext {
                     state_dir_override: None,
                     cross_device_config: None,
                     cross_device_tailnet: None,
+                    local_daemon_port: None,
+                    local_instance: "default".to_owned(),
                     admitted_config: None,
                     daily: daily::HmDailyOverrides::default(),
                 };
@@ -1022,6 +1026,8 @@ impl HmLocalCoreContext {
                     state_dir_override: None,
                     cross_device_config: None,
                     cross_device_tailnet: None,
+                    local_daemon_port: None,
+                    local_instance: "default".to_owned(),
                     admitted_config: None,
                     daily: daily::HmDailyOverrides::default(),
                 };
@@ -1041,6 +1047,8 @@ impl HmLocalCoreContext {
                     state_dir_override: None,
                     cross_device_config: None,
                     cross_device_tailnet: None,
+                    local_daemon_port: None,
+                    local_instance: "default".to_owned(),
                     admitted_config: None,
                     daily: daily::HmDailyOverrides::default(),
                 };
@@ -1059,6 +1067,9 @@ impl HmLocalCoreContext {
         let cross_device_tailnet = cross_device_config
             .as_ref()
             .map(|_| Rc::new(RefCell::new(CrossDeviceTailnetRouter::new_production())));
+        let local_daemon_port = (!crate::cross_device_pool::daemon_pool_disabled_by_env())
+            .then_some(config.runtime_port);
+        let local_instance = paths.instance.name().unwrap_or("default").to_owned();
         Self {
             terminals: config.terminals,
             core_config,
@@ -1070,6 +1081,8 @@ impl HmLocalCoreContext {
             state_dir_override: None,
             cross_device_config,
             cross_device_tailnet,
+            local_daemon_port,
+            local_instance,
             admitted_config,
             daily: daily::HmDailyOverrides::default(),
         }
@@ -1111,6 +1124,8 @@ impl HmLocalCoreContext {
             state_dir_override: None,
             cross_device_config: None,
             cross_device_tailnet: None,
+            local_daemon_port: None,
+            local_instance: "default".to_owned(),
             admitted_config: None,
             daily: daily::HmDailyOverrides::isolated(),
         }
@@ -1142,6 +1157,8 @@ impl HmLocalCoreContext {
             state_dir_override: Some(state_dir),
             cross_device_config: None,
             cross_device_tailnet: None,
+            local_daemon_port: None,
+            local_instance: "default".to_owned(),
             admitted_config: None,
             daily: daily::HmDailyOverrides::isolated(),
         }
@@ -1179,6 +1196,8 @@ impl HmLocalCoreContext {
             state_dir_override: None,
             cross_device_config: None,
             cross_device_tailnet: None,
+            local_daemon_port: None,
+            local_instance: "default".to_owned(),
             admitted_config: None,
             daily: daily::HmDailyOverrides::isolated(),
         }
@@ -1193,6 +1212,13 @@ impl HmLocalCoreContext {
     ) -> Self {
         self.cross_device_config = Some(cfg);
         self.cross_device_tailnet = Some(Rc::new(RefCell::new(router)));
+        self
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn with_local_daemon_port(mut self, port: u16) -> Self {
+        self.local_daemon_port = Some(port);
         self
     }
 
@@ -8707,50 +8733,193 @@ pub(crate) fn resolve_enrolled_target_device<'a>(
         ));
     };
 
-    let inventory = match mcp_stdio_shim::fetch_cross_device_inventory(cfg) {
-        Ok(payload) => payload,
-        Err(err) => {
-            let raw = json!({
-                "ok": false,
-                "code": err.code,
-                "runtime": "hm",
-                "delivery_state": err.delivery_state,
-                "retryable": err.retryable,
-                "fallback_allowed": false,
-                "message": format!(
-                    "cannot resolve target device '{}' from herdr-mcp device inventory: {}; local fallback is forbidden",
-                    sanitize_for_message(&selector.normalized_device),
-                    err.message
-                ),
-                "data": {
-                    "resolved_selector": resolved_selector_json(
-                        selector,
-                        local_target,
-                        target_namespace,
-                        endpoint_hint,
-                        canonical_target,
-                    ),
-                    "source_device": source_device_json(cfg),
-                    "target_device": {
-                        "device_id": (selector.kind == DeviceSelectorKind::DeviceId).then_some(selector.normalized_device.as_str()),
-                        "name": (selector.kind == DeviceSelectorKind::DeviceName).then_some(selector.raw_device.as_str()),
-                        "selector": selector.raw_device,
-                        "selector_kind": selector.kind.as_str(),
-                        "selector_source": selector.source.as_str(),
-                        "status": "inventory_unavailable",
-                    },
-                    "route": route_evidence_json(None),
+    let (inventory, mut from_cache) = match ctx.local_daemon_port {
+        Some(port) => match crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
+            port,
+            &ctx.local_instance,
+            &cfg.source_device_id,
+            false,
+        ) {
+            Ok(resp) => (resp.inventory, resp.cached),
+            Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
+                match mcp_stdio_shim::fetch_cross_device_inventory(cfg) {
+                    Ok(payload) => (payload, false),
+                    Err(err) => {
+                        let raw = json!({
+                            "ok": false,
+                            "code": err.code,
+                            "runtime": "hm",
+                            "delivery_state": err.delivery_state,
+                            "retryable": err.retryable,
+                            "fallback_allowed": false,
+                            "message": format!(
+                                "cannot resolve target device '{}' from herdr-mcp device inventory: {}; local fallback is forbidden",
+                                sanitize_for_message(&selector.normalized_device),
+                                err.message
+                            ),
+                            "data": {
+                                "resolved_selector": resolved_selector_json(
+                                    selector,
+                                    local_target,
+                                    target_namespace,
+                                    endpoint_hint,
+                                    canonical_target,
+                                ),
+                                "source_device": source_device_json(cfg),
+                                "target_device": {
+                                    "device_id": (selector.kind == DeviceSelectorKind::DeviceId).then_some(selector.normalized_device.as_str()),
+                                    "name": (selector.kind == DeviceSelectorKind::DeviceName).then_some(selector.raw_device.as_str()),
+                                    "selector": selector.raw_device,
+                                    "selector_kind": selector.kind.as_str(),
+                                    "selector_source": selector.source.as_str(),
+                                    "status": "inventory_unavailable",
+                                },
+                                "route": route_evidence_json(None),
+                            }
+                        });
+                        return Err(project_tool_response(
+                            command,
+                            Some(canonical_target),
+                            raw,
+                            format,
+                        ));
+                    }
                 }
-            });
-            return Err(project_tool_response(
-                command,
-                Some(canonical_target),
-                raw,
-                format,
-            ));
+            }
+            Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err)) => {
+                let raw = json!({
+                    "ok": false,
+                    "code": err.code,
+                    "runtime": "hm",
+                    "delivery_state": err.delivery_state,
+                    "retryable": err.retryable,
+                    "fallback_allowed": false,
+                    "message": format!(
+                        "cannot resolve target device '{}' from herdr-mcp device inventory: {}; local fallback is forbidden",
+                        sanitize_for_message(&selector.normalized_device),
+                        err.message
+                    ),
+                    "data": {
+                        "resolved_selector": resolved_selector_json(
+                            selector,
+                            local_target,
+                            target_namespace,
+                            endpoint_hint,
+                            canonical_target,
+                        ),
+                        "source_device": source_device_json(cfg),
+                        "target_device": {
+                            "device_id": (selector.kind == DeviceSelectorKind::DeviceId).then_some(selector.normalized_device.as_str()),
+                            "name": (selector.kind == DeviceSelectorKind::DeviceName).then_some(selector.raw_device.as_str()),
+                            "selector": selector.raw_device,
+                            "selector_kind": selector.kind.as_str(),
+                            "selector_source": selector.source.as_str(),
+                            "status": "inventory_unavailable",
+                        },
+                        "route": route_evidence_json(None),
+                    }
+                });
+                return Err(project_tool_response(
+                    command,
+                    Some(canonical_target),
+                    raw,
+                    format,
+                ));
+            }
+        },
+        None => match mcp_stdio_shim::fetch_cross_device_inventory(cfg) {
+            Ok(payload) => (payload, false),
+            Err(err) => {
+                let raw = json!({
+                    "ok": false,
+                    "code": err.code,
+                    "runtime": "hm",
+                    "delivery_state": err.delivery_state,
+                    "retryable": err.retryable,
+                    "fallback_allowed": false,
+                    "message": format!(
+                        "cannot resolve target device '{}' from herdr-mcp device inventory: {}; local fallback is forbidden",
+                        sanitize_for_message(&selector.normalized_device),
+                        err.message
+                    ),
+                    "data": {
+                        "resolved_selector": resolved_selector_json(
+                            selector,
+                            local_target,
+                            target_namespace,
+                            endpoint_hint,
+                            canonical_target,
+                        ),
+                        "source_device": source_device_json(cfg),
+                        "target_device": {
+                            "device_id": (selector.kind == DeviceSelectorKind::DeviceId).then_some(selector.normalized_device.as_str()),
+                            "name": (selector.kind == DeviceSelectorKind::DeviceName).then_some(selector.raw_device.as_str()),
+                            "selector": selector.raw_device,
+                            "selector_kind": selector.kind.as_str(),
+                            "selector_source": selector.source.as_str(),
+                            "status": "inventory_unavailable",
+                        },
+                        "route": route_evidence_json(None),
+                    }
+                });
+                return Err(project_tool_response(
+                    command,
+                    Some(canonical_target),
+                    raw,
+                    format,
+                ));
+            }
+        },
+    };
+    let mut current_inventory = inventory;
+    let resolved = loop {
+        let attempt = resolve_device_from_inventory_payload(
+            command,
+            selector,
+            local_target,
+            target_namespace,
+            endpoint_hint,
+            canonical_target,
+            format,
+            cfg,
+            &current_inventory,
+        );
+        match attempt {
+            Ok(target) => break Ok(target),
+            Err((err_resp, can_refresh)) if from_cache && can_refresh => {
+                from_cache = false;
+                if let Some(port) = ctx.local_daemon_port
+                    && let Ok(refreshed) =
+                        crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
+                            port,
+                            &ctx.local_instance,
+                            &cfg.source_device_id,
+                            true,
+                        )
+                {
+                    current_inventory = refreshed.inventory;
+                    continue;
+                }
+                break Err(err_resp);
+            }
+            Err((err_resp, _)) => break Err(err_resp),
         }
     };
+    resolved.map(|target| (cfg, target))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_device_from_inventory_payload(
+    command: &str,
+    selector: &ResolvedDeviceSelector,
+    local_target: Option<&str>,
+    target_namespace: &'static str,
+    endpoint_hint: Option<&str>,
+    canonical_target: &str,
+    format: OutputFormat,
+    cfg: &CrossDeviceClientConfig,
+    inventory: &Value,
+) -> Result<ResolvedInventoryDevice, (HmResponse, bool)> {
     if inventory.get("ok").and_then(Value::as_bool) != Some(true) {
         let code = inventory
             .get("code")
@@ -8783,11 +8952,9 @@ pub(crate) fn resolve_enrolled_target_device<'a>(
                 "route": route_evidence_json(None),
             }
         });
-        return Err(project_tool_response(
-            command,
-            Some(canonical_target),
-            raw,
-            format,
+        return Err((
+            project_tool_response(command, Some(canonical_target), raw, format),
+            false,
         ));
     }
 
@@ -8805,11 +8972,9 @@ pub(crate) fn resolve_enrolled_target_device<'a>(
                 "route": route_evidence_json(None),
             }
         });
-        return Err(project_tool_response(
-            command,
-            Some(canonical_target),
-            raw,
-            format,
+        return Err((
+            project_tool_response(command, Some(canonical_target), raw, format),
+            false,
         ));
     };
 
@@ -8859,11 +9024,9 @@ pub(crate) fn resolve_enrolled_target_device<'a>(
                 "route": route_evidence_json(None),
             }
         });
-        return Err(project_tool_response(
-            command,
-            Some(canonical_target),
-            raw,
-            format,
+        return Err((
+            project_tool_response(command, Some(canonical_target), raw, format),
+            true,
         ));
     }
 
@@ -8911,11 +9074,9 @@ pub(crate) fn resolve_enrolled_target_device<'a>(
                 "route": route_evidence_json(None),
             }
         });
-        return Err(project_tool_response(
-            command,
-            Some(canonical_target),
-            raw,
-            format,
+        return Err((
+            project_tool_response(command, Some(canonical_target), raw, format),
+            false,
         ));
     }
 
@@ -8982,15 +9143,13 @@ pub(crate) fn resolve_enrolled_target_device<'a>(
                 "route": route_evidence_json(None),
             }
         });
-        return Err(project_tool_response(
-            command,
-            Some(&audited_target),
-            raw,
-            format,
+        return Err((
+            project_tool_response(command, Some(&audited_target), raw, format),
+            true,
         ));
     }
 
-    Ok((cfg, target))
+    Ok(target)
 }
 
 pub(crate) fn attach_remote_audit_metadata(
@@ -9035,26 +9194,64 @@ fn execute_remote_readonly_tool_call(
         }
     });
 
-    let outcome = match ctx.cross_device_tailnet.as_ref() {
-        Some(shared_router) => {
-            let mut router = shared_router.borrow_mut();
-            mcp_stdio_shim::call_cross_device_readonly_rpc(
-                cfg,
-                &mut router,
-                &target_device.device_id,
-                &request,
-                &request_id,
-            )
+    let outcome = if let Some(port) = ctx.local_daemon_port {
+        match crate::cross_device_pool::DaemonCrossDeviceClient::dispatch_rpc(
+            port,
+            &ctx.local_instance,
+            &cfg.source_device_id,
+            &target_device.device_id,
+            &request,
+            &request_id,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
+                match ctx.cross_device_tailnet.as_ref() {
+                    Some(shared_router) => {
+                        let mut router = shared_router.borrow_mut();
+                        mcp_stdio_shim::call_cross_device_readonly_rpc(
+                            cfg,
+                            &mut router,
+                            &target_device.device_id,
+                            &request,
+                            &request_id,
+                        )
+                    }
+                    None => {
+                        let mut router = CrossDeviceTailnetRouter::new_production();
+                        mcp_stdio_shim::call_cross_device_readonly_rpc(
+                            cfg,
+                            &mut router,
+                            &target_device.device_id,
+                            &request,
+                            &request_id,
+                        )
+                    }
+                }
+            }
+            Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err)) => Err(err),
         }
-        None => {
-            let mut router = CrossDeviceTailnetRouter::new_production();
-            mcp_stdio_shim::call_cross_device_readonly_rpc(
-                cfg,
-                &mut router,
-                &target_device.device_id,
-                &request,
-                &request_id,
-            )
+    } else {
+        match ctx.cross_device_tailnet.as_ref() {
+            Some(shared_router) => {
+                let mut router = shared_router.borrow_mut();
+                mcp_stdio_shim::call_cross_device_readonly_rpc(
+                    cfg,
+                    &mut router,
+                    &target_device.device_id,
+                    &request,
+                    &request_id,
+                )
+            }
+            None => {
+                let mut router = CrossDeviceTailnetRouter::new_production();
+                mcp_stdio_shim::call_cross_device_readonly_rpc(
+                    cfg,
+                    &mut router,
+                    &target_device.device_id,
+                    &request,
+                    &request_id,
+                )
+            }
         }
     };
 
@@ -9216,7 +9413,7 @@ fn decode_remote_mcp_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_remote_edge_write_call(
+fn execute_remote_write_call(
     command: &str,
     audited_target: &str,
     cfg: &CrossDeviceClientConfig,
@@ -9225,10 +9422,13 @@ fn execute_remote_edge_write_call(
     method: &str,
     params: Map<String, Value>,
     format: OutputFormat,
+    ctx: &HmLocalCoreContext,
 ) -> Result<(Value, RemoteRouteEvidence), HmResponse> {
+    let client_request_id = crate::cross_device_pool::generate_hm_client_request_id();
     let mut arguments = Map::new();
     arguments.insert("device".to_owned(), json!(target_device.device_id));
     arguments.insert("method".to_owned(), json!(method));
+    arguments.insert("client_request_id".to_owned(), json!(client_request_id));
     arguments.insert("params".to_owned(), Value::Object(params));
 
     let request_id = json!(format!("hm-{command}-{}", target_device.device_id));
@@ -9242,7 +9442,68 @@ fn execute_remote_edge_write_call(
         }
     });
 
-    let outcome = match mcp_stdio_shim::call_cross_device_edge_rpc(cfg, &request, &request_id) {
+    let rpc_res = if let Some(port) = ctx.local_daemon_port {
+        match crate::cross_device_pool::DaemonCrossDeviceClient::dispatch_rpc(
+            port,
+            &ctx.local_instance,
+            &cfg.source_device_id,
+            &target_device.device_id,
+            &request,
+            &request_id,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
+                match ctx.cross_device_tailnet.as_ref() {
+                    Some(shared_router) => {
+                        let mut router = shared_router.borrow_mut();
+                        mcp_stdio_shim::call_cross_device_rpc(
+                            cfg,
+                            &mut router,
+                            &target_device.device_id,
+                            &request,
+                            &request_id,
+                        )
+                    }
+                    None => {
+                        let mut router = CrossDeviceTailnetRouter::new_production();
+                        mcp_stdio_shim::call_cross_device_rpc(
+                            cfg,
+                            &mut router,
+                            &target_device.device_id,
+                            &request,
+                            &request_id,
+                        )
+                    }
+                }
+            }
+            Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(err)) => Err(err),
+        }
+    } else {
+        match ctx.cross_device_tailnet.as_ref() {
+            Some(shared_router) => {
+                let mut router = shared_router.borrow_mut();
+                mcp_stdio_shim::call_cross_device_rpc(
+                    cfg,
+                    &mut router,
+                    &target_device.device_id,
+                    &request,
+                    &request_id,
+                )
+            }
+            None => {
+                let mut router = CrossDeviceTailnetRouter::new_production();
+                mcp_stdio_shim::call_cross_device_rpc(
+                    cfg,
+                    &mut router,
+                    &target_device.device_id,
+                    &request,
+                    &request_id,
+                )
+            }
+        }
+    };
+
+    let outcome = match rpc_res {
         Ok(outcome) => outcome,
         Err(err) => {
             let raw = json!({
@@ -9370,7 +9631,7 @@ fn handle_remote_run(
         params.insert("expected_generation".to_owned(), json!(expected));
     }
 
-    let (mut raw, route) = match execute_remote_edge_write_call(
+    let (mut raw, route) = match execute_remote_write_call(
         "run",
         &target_device.device_id,
         cfg,
@@ -9379,6 +9640,7 @@ fn handle_remote_run(
         TERMINAL_RUN_METHOD,
         params,
         format,
+        ctx,
     ) {
         Ok(res) => res,
         Err(resp) => return resp,
@@ -9496,7 +9758,7 @@ fn handle_remote_send(
         params.insert("expected_generation".to_owned(), json!(expected));
     }
 
-    let (mut raw, route) = match execute_remote_edge_write_call(
+    let (mut raw, route) = match execute_remote_write_call(
         "send",
         &audited_target,
         cfg,
@@ -9505,6 +9767,7 @@ fn handle_remote_send(
         TERMINAL_SEND_METHOD,
         params,
         format,
+        ctx,
     ) {
         Ok(res) => res,
         Err(resp) => return resp,
@@ -9572,7 +9835,7 @@ fn handle_remote_keys(
         params.insert("expected_generation".to_owned(), json!(expected));
     }
 
-    let (mut raw, route) = match execute_remote_edge_write_call(
+    let (mut raw, route) = match execute_remote_write_call(
         "keys",
         &audited_target,
         cfg,
@@ -9581,6 +9844,7 @@ fn handle_remote_keys(
         TERMINAL_KEYS_METHOD,
         params,
         format,
+        ctx,
     ) {
         Ok(res) => res,
         Err(resp) => return resp,
@@ -18680,5 +18944,443 @@ for cmd in cmds:
                 .unwrap_or("")
                 .contains("herdr-mcp permissions grant")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_cross_device_write_uses_tailnet_direct_and_fails_closed_on_post_send_drop() {
+        const LOCAL_DEV: &str = "dev_01J9Z000000000000000000001";
+        const REMOTE_DEV: &str = "dev_01J9Z000000000000000000002";
+
+        let root = fake_core::temp_socket_dir("hm-xdev-write-tn");
+        let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let _local_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "local-core-untouched".to_owned(),
+                methods: vec!["terminal.send".to_owned()],
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+
+        let identity = crate::contract::identity().unwrap();
+        let peer_epoch = identity.epoch;
+        let peer_hash = identity.hash.clone();
+        let drop_write = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drop_srv = std::sync::Arc::clone(&drop_write);
+        let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            for stream in peer_listener.incoming().flatten() {
+                let drop_srv = std::sync::Arc::clone(&drop_srv);
+                let peer_hash = peer_hash.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body_buf);
+                    }
+                    let req: Value = serde_json::from_slice(&body_buf).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let mut stream = stream;
+                    let body = match req.get("method").and_then(Value::as_str) {
+                        Some("server/discover") => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "_meta": {
+                                    "herdr_capabilities": [
+                                        crate::mcp::RUNTIME_IDENTITY_FENCE_CAPABILITY,
+                                        crate::durable_request_ledger::HERDR_CALL_CLIENT_REQUEST_KIND,
+                                    ],
+                                    "herdr_device_id": REMOTE_DEV,
+                                    "herdr_contract_epoch": peer_epoch,
+                                    "herdr_contract_hash": peer_hash,
+                                    "herdr_instance": "default",
+                                    "herdr_runtime_generation": "rust-peer-1"
+                                }
+                            }
+                        })
+                        .to_string(),
+                        Some("tools/call") => {
+                            if drop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                                return;
+                            }
+                            let args = req["params"]["arguments"].as_object().unwrap();
+                            let crid = args["client_request_id"].as_str().unwrap_or("");
+                            assert!(
+                                crid.starts_with("hm-write-"),
+                                "expected top-level client_request_id, got {args:?}"
+                            );
+                            assert!(
+                                args["params"].get("client_request_id").is_none(),
+                                "client_request_id must NOT be inside params"
+                            );
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": json!({
+                                            "ok": true,
+                                            "runtime": "herdr-core",
+                                            "target": "core:t9",
+                                            "delivery_state": "delivered"
+                                        }).to_string()
+                                    }]
+                                }
+                            })
+                            .to_string()
+                        }
+                        _ => "{}".to_owned(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let fake_edge =
+            FakeHttpRouteServer::start(move |method, path, _body| match (method, path) {
+                ("GET", "/devices") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "devices": [{
+                            "device_id": REMOTE_DEV,
+                            "name": "peer-laptop",
+                            "authorization": "active",
+                            "scheduling": "enabled",
+                            "connection": "online",
+                            "health": "ok"
+                        }]
+                    }),
+                ),
+                ("POST", "/devices/direct-tokens/issue") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "token": "dt1.hm_write_direct_token_0123456789",
+                        "target_device_id": REMOTE_DEV,
+                        "iat_ms": 1_800_000_000_000_u64,
+                        "exp_ms": 4_000_000_000_000_u64,
+                        "target_tailnet_endpoint": { "ip": "100.64.0.42", "port": 44242 }
+                    }),
+                ),
+                ("POST", "/mcp") => panic!("Edge /mcp must NOT be called for Tailnet direct write"),
+                _ => (404, json!({"ok": false, "code": "not_found"})),
+            });
+
+        struct RunningTailnet;
+        impl crate::mcp_stdio_shim::TailnetStatusProvider for RunningTailnet {
+            fn local_status(
+                &self,
+            ) -> Result<
+                crate::tailnet_localapi::TailnetStatus,
+                crate::tailnet_localapi::LocalApiError,
+            > {
+                Ok(crate::tailnet_localapi::TailnetStatus {
+                    backend_state: "Running".to_owned(),
+                    tailscale_ipv4s: vec!["100.64.0.10".parse().unwrap()],
+                    self_node_stable_id: "node-local-1".to_owned(),
+                    self_user_id: "user-1".to_owned(),
+                })
+            }
+        }
+
+        let cfg = CrossDeviceClientConfig::for_test(
+            LOCAL_DEV.to_owned(),
+            "default".to_owned(),
+            fake_edge.origin.clone(),
+            "sec_hm_write_tailnet".to_owned(),
+            u64::from(identity.epoch),
+            identity.hash.clone(),
+        );
+        let rewrites =
+            std::collections::HashMap::from([("100.64.0.42:44242".to_owned(), peer_addr)]);
+        let router = CrossDeviceTailnetRouter::new_for_test(Box::new(RunningTailnet), rewrites);
+        let ctx = HmLocalCoreContext::for_core_socket(sock_path).with_cross_device(cfg, router);
+
+        for argv in [
+            &[
+                "--on",
+                "peer-laptop",
+                "run",
+                "--cwd",
+                "/tmp",
+                "--",
+                "/bin/echo",
+                "hi",
+            ][..],
+            &["--on", "peer-laptop", "send", "core:t9", "echo ok"][..],
+            &[
+                "--on",
+                "peer-laptop",
+                "keys",
+                "core:t9",
+                "Enter",
+                "--allow-submit",
+            ][..],
+        ] {
+            let resp = execute_with_context(&args(argv), false, &ctx);
+            assert_eq!(resp.exit_code, exit_code::OK, "{argv:?}: {}", resp.payload);
+            assert_eq!(
+                resp.payload["data"]["route"]["transport"],
+                json!("tailnet_direct")
+            );
+        }
+        assert_eq!(fake_edge.mcp_call_count(), 0);
+
+        drop_write.store(true, std::sync::atomic::Ordering::SeqCst);
+        let drop_resp = execute_with_context(
+            &args(&["--on", "peer-laptop", "send", "core:t9", "drop-me"]),
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            drop_resp.exit_code,
+            exit_code::DELIVERY_UNKNOWN_OR_TRANSPORT
+        );
+        assert_eq!(drop_resp.payload["delivery_state"], json!("unknown"));
+        assert_eq!(drop_resp.payload["fallback_allowed"], json!(false));
+        assert_eq!(fake_edge.mcp_call_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hm_daemon_pool_reuses_inventory_refreshes_stale_offline_and_falls_back_when_closed() {
+        const LOCAL_DEV: &str = "dev_01J9Z000000000000000000001";
+        const REMOTE_DEV: &str = "dev_01J9Z000000000000000000002";
+
+        let root = fake_core::temp_socket_dir("hm-daemon-pool");
+        let sock_path = root.join("local-core.sock");
+        let _sock_guard = crate::test_env::TempUnixSocketGuard::file(&sock_path);
+        let _local_server = fake_core::FakeCoreServer::start(
+            &sock_path,
+            fake_core::FakeCoreState {
+                core_id: "local-core-untouched".to_owned(),
+                methods: vec!["terminal.list".to_owned()],
+                terminals: vec![],
+                hidden_finished: 0,
+                screen_by_addr: vec![],
+            },
+        );
+
+        let edge_devices_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let edge_dev_srv = std::sync::Arc::clone(&edge_devices_calls);
+        let return_offline = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let off_srv = std::sync::Arc::clone(&return_offline);
+        let fake_edge =
+            FakeHttpRouteServer::start(move |method, path, body| match (method, path) {
+                ("GET", "/devices") => {
+                    let n = edge_dev_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let conn = if off_srv.load(std::sync::atomic::Ordering::SeqCst) && n == 2 {
+                        "offline"
+                    } else {
+                        "online"
+                    };
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "devices": [{
+                                "device_id": REMOTE_DEV,
+                                "name": "peer-laptop",
+                                "authorization": "active",
+                                "scheduling": "enabled",
+                                "connection": conn,
+                                "health": "ok"
+                            }]
+                        }),
+                    )
+                }
+                ("POST", "/mcp") => {
+                    let req: Value = serde_json::from_str(body).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let inner = json!({
+                        "ok": true,
+                        "runtime": "herdr-core",
+                        "terminals": []
+                    });
+                    (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": inner.to_string()}]
+                            }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false, "code": "not_found"})),
+            });
+
+        let identity = crate::contract::identity().unwrap();
+        let cfg = CrossDeviceClientConfig::for_test(
+            LOCAL_DEV.to_owned(),
+            "default".to_owned(),
+            fake_edge.origin.clone(),
+            "sec_hm_daemon_pool".to_owned(),
+            u64::from(identity.epoch),
+            identity.hash,
+        );
+        let pool = std::sync::Arc::new(
+            crate::cross_device_pool::CrossDevicePool::new(cfg.clone()).unwrap(),
+        );
+
+        // Start a minimal loopback daemon HTTP listener exposing `/internal/cross-device/devices` and `/rpc`.
+        let daemon_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let daemon_port = daemon_listener.local_addr().unwrap().port();
+        let pool_srv = std::sync::Arc::clone(&pool);
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            for stream in daemon_listener.incoming().flatten() {
+                let pool_srv = std::sync::Arc::clone(&pool_srv);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body_buf);
+                    }
+                    let resp_body = match (method.as_str(), path.as_str()) {
+                        ("GET", p) if p.starts_with("/internal/cross-device/devices") => {
+                            let refresh = p.contains("refresh=1");
+                            let (inv, cached) = pool_srv.inventory(refresh).unwrap();
+                            json!({
+                                "ok": true,
+                                "source_device_id": LOCAL_DEV,
+                                "cached": cached,
+                                "inventory": inv
+                            })
+                            .to_string()
+                        }
+                        ("POST", "/internal/cross-device/rpc") => {
+                            let req: Value = serde_json::from_slice(&body_buf).unwrap();
+                            let out = pool_srv
+                                .dispatch_rpc(
+                                    req["target_device_id"].as_str().unwrap(),
+                                    &req["request"],
+                                    &req["request_id"],
+                                )
+                                .unwrap();
+                            json!({
+                                "ok": true,
+                                "response": out.response,
+                                "route": {
+                                    "transport": out.route.transport.as_str(),
+                                    "fallback_from_tailnet": out.route.fallback_from_tailnet,
+                                    "peer_instance": out.route.peer_instance,
+                                    "peer_runtime_generation": out.route.peer_runtime_generation,
+                                }
+                            })
+                            .to_string()
+                        }
+                        _ => json!({"ok": false}).to_string(),
+                    };
+                    let mut stream = stream;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let ctx = HmLocalCoreContext::for_core_socket(sock_path.clone())
+            .with_cross_device(
+                cfg.clone(),
+                CrossDeviceTailnetRouter::new_unavailable_for_test(),
+            )
+            .with_local_daemon_port(daemon_port);
+
+        // Two consecutive `hm --on peer-laptop ls` hit Edge `/devices` only ONCE (cached on 2nd).
+        let r1 = execute_with_context(&args(&["--on", "peer-laptop", "ls"]), false, &ctx);
+        assert_eq!(r1.exit_code, exit_code::OK, "{}", r1.payload);
+        let r2 = execute_with_context(&args(&["--on", "peer-laptop", "ls"]), false, &ctx);
+        assert_eq!(r2.exit_code, exit_code::OK, "{}", r2.payload);
+        assert_eq!(
+            edge_devices_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Stale-negative cache refresh: force-seed cached offline -> `hm --on` refreshes with `?refresh=1` -> succeeds.
+        pool.invalidate_inventory();
+        return_offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = pool.inventory(false).unwrap(); // call #2 returns offline and caches it
+        return_offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r3 = execute_with_context(&args(&["--on", "peer-laptop", "ls"]), false, &ctx);
+        assert_eq!(r3.exit_code, exit_code::OK, "{}", r3.payload);
+        assert_eq!(
+            edge_devices_calls.load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+
+        // Closed daemon port cleanly falls back to in-process direct/Edge.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let ctx_closed = HmLocalCoreContext::for_core_socket(sock_path)
+            .with_cross_device(cfg, CrossDeviceTailnetRouter::new_unavailable_for_test())
+            .with_local_daemon_port(closed_port);
+        let r4 = execute_with_context(&args(&["--on", "peer-laptop", "ls"]), false, &ctx_closed);
+        assert_eq!(r4.exit_code, exit_code::OK, "{}", r4.payload);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

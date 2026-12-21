@@ -1194,19 +1194,58 @@ fn run_device_ls(
 ) -> Result<HmResponse, HmResponse> {
     ensure_no_extra_args("device ls", rest, "Usage: hm device ls [--json]", fmt)?;
     let (inventory, source_id) = if let Some(cfg) = ctx.cross_device_config.as_ref() {
-        let inv = mcp_stdio_shim::fetch_cross_device_inventory(cfg).map_err(|e| {
-            project_tool_response(
-                "device ls",
-                None,
-                json!({
-                    "ok": false, "code": e.code, "runtime": "hm",
-                    "delivery_state": e.delivery_state, "retryable": e.retryable,
-                    "fallback_allowed": false,
-                    "message": format!("cannot list enrolled herdr-mcp devices: {}", e.message),
-                }),
-                fmt,
-            )
-        })?;
+        let inv = if let Some(port) = ctx.local_daemon_port {
+            match crate::cross_device_pool::DaemonCrossDeviceClient::fetch_devices(
+                port,
+                &ctx.local_instance,
+                &cfg.source_device_id,
+                true,
+            ) {
+                Ok(resp) => resp.inventory,
+                Err(crate::cross_device_pool::DaemonProxyError::Unavailable(_)) => {
+                    mcp_stdio_shim::fetch_cross_device_inventory(cfg).map_err(|e| {
+                        project_tool_response(
+                            "device ls",
+                            None,
+                            json!({
+                                "ok": false, "code": e.code, "runtime": "hm",
+                                "delivery_state": e.delivery_state, "retryable": e.retryable,
+                                "fallback_allowed": false,
+                                "message": format!("cannot list enrolled herdr-mcp devices: {}", e.message),
+                            }),
+                            fmt,
+                        )
+                    })?
+                }
+                Err(crate::cross_device_pool::DaemonProxyError::RemoteFailure(e)) => {
+                    return Err(project_tool_response(
+                        "device ls",
+                        None,
+                        json!({
+                            "ok": false, "code": e.code, "runtime": "hm",
+                            "delivery_state": e.delivery_state, "retryable": e.retryable,
+                            "fallback_allowed": false,
+                            "message": format!("cannot list enrolled herdr-mcp devices: {}", e.message),
+                        }),
+                        fmt,
+                    ));
+                }
+            }
+        } else {
+            mcp_stdio_shim::fetch_cross_device_inventory(cfg).map_err(|e| {
+                project_tool_response(
+                    "device ls",
+                    None,
+                    json!({
+                        "ok": false, "code": e.code, "runtime": "hm",
+                        "delivery_state": e.delivery_state, "retryable": e.retryable,
+                        "fallback_allowed": false,
+                        "message": format!("cannot list enrolled herdr-mcp devices: {}", e.message),
+                    }),
+                    fmt,
+                )
+            })?
+        };
         (inv, Some(cfg.source_device_id.clone()))
     } else if !ctx.daily.test_isolated {
         let paths = RuntimePaths::discover()
