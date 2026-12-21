@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v1.7.0 — 2026-12-21
+
+> 完整升级指引、PR 变更清单与已知问题见 [docs/releases/v1.7.0.md](docs/releases/v1.7.0.md)。本版本基于 `main`（`141039c2`），推进 Runtime Execution Contract 至 Epoch 7（`#1004`）、落地 Pair-Ed25519 基础设施与 `accept` 双轨兼容、补齐 Windows ConPTY / 系统代理 / 服务回滚与 macOS 单宿主 DEV 切换，并完成跨组件联调门禁与扩展 `0.1.270` 加固。
+
+- **Runtime Execution Contract Epoch 7 与双端兼容窗（#1359 / #1364 / #1366）：** 推进 Runtime 执行契约至 epoch 7（`herdr_inspect` 过滤参数、`herdr_exec` `max_output_bytes` 上限控制、以及带 4 层嵌套防绕过校验的 `herdr_fs_read` `reads[]` 批量读取），同步将 Cloudflare Edge 与 Deno / Supabase 双 Relay 的兼容契约窗扩展至 `{7, 6, 5, 4, 2}`。
+- **Pair-Ed25519 设备身份、Relay 挑战与 Edge `off -> accept` 过渡（#1365 / #1369 / #1367）：** 重构 Rust 设备凭据抽象层（`W2-PairCred`），落地基于严格 Ed25519 验签、防变砖暂存槽、幂等 `self-claim` 与 10 分钟 `direct_only` PoP 配对的 Rust 客户端，以及 Deno/Supabase 中继挑战路由与 Cloudflare Edge `DEVICE_AUTH_MODE`（默认 `accept` 双轨模式，100% 向后兼容既有 `1.6.0` / `1.5.4` `devsec_` 设备）。
+- **路由缓存、`#1009` 会话取证、CLI 与跨组件联调收口（#1349 / #1353 / #1361 / #1362 / #1363）：** 落地 Witness-Validated `ProjectTopology` 与 `validated_roots` 双层路由缓存（`#1069`）、基于强校验的会话 JSONL 交付取证（`#1009` Phase B）、`hm` CLI 完整命令面与精简 `status`/`doctor` 输出、跨组件联调门禁与协议语义加固，以及内置 Skill 与三语 CLI 指南同步脱敏校验。
+- **Windows / macOS 平台能力与扩展加固（#1348 / #1350–#1352 / #1354–#1358 / #1360）：** 新增 Windows 内置 ConPTY 提供方、Windows 系统代理发现与统一出站 HTTP 代理路由、以 `state.db` 为 SSOT 的 Windows 公开 `service rollback` 与 fail-closed `restore(None)` / 文件锁释放加固；落地 macOS 单宿主 `DevActivate-SH` 与 `host migrate --restore-bare` 跨布局恢复、TCC 测试锁隔离与 panic-safe 守卫；支持独立扩展 GitHub Token 鉴权下载与 Skill 同步状态持久化，扩展升级至 `0.1.270` 加固 Handoff 账号门禁与同号竞态，并清理残留 `v1.6.0-rc.1` 发布说明。
+
 ## v1.6.0 — 2026-12-19
 
 > 完整升级指引、变更列表与已知问题见 [docs/releases/v1.6.0.md](docs/releases/v1.6.0.md)。本版本基于 `main`（`6cbcb4db`），在 `v1.5.4` 与 `v1.6.0-rc.1`–`rc.3` 基础上合入受管 OAuth 2.0 客户端生命周期、S1–S6b 统一终端/机器路由、macOS `single_host_app_v1` 符号链接修复及 Gemini 扩展隔离修复。
