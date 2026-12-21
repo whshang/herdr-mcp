@@ -435,7 +435,15 @@ fn runtime_context(config: &SkillConfig) -> Value {
     let runtime_status = read_optional_json(&config.runtime_status_path);
     let worker_fallbacks = worker_fallback_context(config);
     let contract = contract::identity().ok();
-    let runtime_generation = compact_runtime_status(runtime_status.as_ref());
+    let live_generation = env::var("HERDR_MCP_RUNTIME_GENERATION")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let runtime_generation = resolve_runtime_generation_status(
+        runtime_status.as_ref(),
+        live_generation.as_deref(),
+        crate::runtime_meta::runtime_version(),
+    );
     let source_commit = crate::runtime_meta::compiled_source_commit();
     json!({
         "server_version": crate::runtime_meta::runtime_version(),
@@ -473,6 +481,60 @@ fn read_optional_json(path: &Path) -> Option<Value> {
     let raw = fs::read(path).ok()?;
     let value: Value = serde_json::from_slice(&raw).ok()?;
     value.is_object().then_some(value)
+}
+
+fn status_active_runtime_version(
+    manager: &serde_json::Map<String, Value>,
+    active_gen: &str,
+) -> Option<String> {
+    manager
+        .get("generations")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|entry| entry.get("generation").and_then(Value::as_str) == Some(active_gen))
+        .and_then(|entry| entry.pointer("/validation/runtime_version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_runtime_generation_status(
+    value: Option<&Value>,
+    live_generation: Option<&str>,
+    live_runtime_version: &str,
+) -> Value {
+    let compacted = compact_runtime_status(value);
+    let Some(manager) = value
+        .and_then(|value| value.get("manager"))
+        .and_then(Value::as_object)
+    else {
+        return match live_generation {
+            Some(gen_id) => json!({ "active_generation": gen_id }),
+            None => Value::Null,
+        };
+    };
+    let status_active = manager
+        .get("active_generation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|gen_id| !gen_id.is_empty());
+    let status_version =
+        status_active.and_then(|gen_id| status_active_runtime_version(manager, gen_id));
+    let env_mismatch = live_generation.is_some_and(|gen_id| status_active != Some(gen_id));
+    let version_mismatch = status_version
+        .as_deref()
+        .is_some_and(|version| version != live_runtime_version);
+    if env_mismatch || version_mismatch {
+        return match live_generation {
+            Some(gen_id) => json!({
+                "active_generation": gen_id,
+                "stale_status_file": true,
+            }),
+            None => Value::Null,
+        };
+    }
+    compacted
 }
 
 fn compact_runtime_status(value: Option<&Value>) -> Value {
@@ -830,6 +892,41 @@ mod tests {
         assert!(result.get("mode").is_none());
         assert!(result.get("project_skill").is_some());
         assert!(result.get("runtime").is_some());
+    }
+
+    #[test]
+    fn stale_runtime_status_is_superseded_by_live_generation_and_version() {
+        let _guard = crate::test_env::lock();
+        let config = config();
+        fs::write(
+            &config.runtime_status_path,
+            br#"{"manager":{"active_generation":"rust-485074c5bd851455","generations":[{"generation":"rust-485074c5bd851455","validation":{"runtime_version":"1.4.1"}}]}}"#,
+        )
+        .unwrap();
+
+        let prev = env::var_os("HERDR_MCP_RUNTIME_GENERATION");
+        unsafe {
+            env::remove_var("HERDR_MCP_RUNTIME_GENERATION");
+        }
+        let without_env = runtime_context(&config);
+        assert_eq!(without_env["active_runtime"]["generation"], Value::Null);
+        assert_eq!(without_env["runtime_generation"], Value::Null);
+
+        unsafe {
+            env::set_var("HERDR_MCP_RUNTIME_GENERATION", "rust-c8523f3e7138b942");
+        }
+        let with_env = runtime_context(&config);
+        assert_eq!(
+            with_env["active_runtime"]["generation"],
+            "rust-c8523f3e7138b942"
+        );
+        assert_eq!(with_env["runtime_generation"]["stale_status_file"], true);
+
+        match prev {
+            Some(val) => unsafe { env::set_var("HERDR_MCP_RUNTIME_GENERATION", val) },
+            None => unsafe { env::remove_var("HERDR_MCP_RUNTIME_GENERATION") },
+        }
+        fs::remove_dir_all(config.runtime_status_path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -5303,23 +5303,35 @@ impl StateStore {
             return Ok(None);
         };
 
-        let continuity_id = match resolve_browser_dispatch_work_memory_scope(
-            &self.conn,
-            work_chain_id,
-            &dispatch.provider,
-            &dispatch.target_session_ref,
-        ) {
-            Ok((continuity_id, _, _)) => continuity_id,
-            Err(error) if error.starts_with("work_memory_") => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        if !valid_work_chain_id(work_chain_id) {
+            return Ok(None);
+        }
+        let mut continuity_ids = self
+            .conn
+            .prepare(BROWSER_DISPATCH_ANSWER_SCOPE_SQL)
+            .map_err(|error| format!("cannot prepare browser dispatch answer scope: {error}"))?
+            .query_map(
+                params![
+                    dispatch.provider,
+                    dispatch.target_session_ref,
+                    work_chain_id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| format!("cannot query browser dispatch answer scope: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("cannot decode browser dispatch answer scope: {error}"))?;
+        if continuity_ids.len() != 1 {
+            return Ok(None);
+        }
+        let continuity_id = continuity_ids.remove(0);
 
         self.conn
             .query_row(
                 "SELECT t.text
                  FROM continuity_evidence e
                  JOIN continuity_turns t
-                   ON t.continuity_id = e.continuity_id
+                   ON t.continuity_id = ?1
                  WHERE e.continuity_id = ?1
                    AND e.evidence_id = ?2
                    AND e.kind = 'browser_result'
@@ -9361,6 +9373,17 @@ fn read_browser_dispatch_by_accepted_message(
         _ => Err("browser_dispatch_result_ambiguous".to_owned()),
     }
 }
+
+const BROWSER_DISPATCH_ANSWER_SCOPE_SQL: &str = "SELECT b.continuity_id
+     FROM continuity_provider_bindings b
+     JOIN continuity_chains c
+       ON c.continuity_id = b.continuity_id
+     WHERE b.provider = ?1
+       AND b.session_ref = ?2
+       AND c.work_chain_id = ?3
+       AND c.status = 'active'
+     ORDER BY b.continuity_id, b.account_ref, b.space_ref
+     LIMIT 2";
 
 /// Resolve the single active Continuity chain and provider binding that own a
 /// browser dispatch's Work Chain + provider session scope. Ambiguous or missing
@@ -19812,6 +19835,89 @@ mod tests {
         assert_eq!(
             store
                 .browser_dispatch_result_answer(&no_scope_settled.dispatch)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn browser_dispatch_result_answer_scope_query_avoids_continuity_chains_scan() {
+        const WORK_CHAIN: &str = "wc_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let mut store = StateStore::open(":memory:").unwrap();
+
+        let plan_sql = format!("EXPLAIN QUERY PLAN {BROWSER_DISPATCH_ANSWER_SCOPE_SQL}");
+        let mut stmt = store.conn.prepare(&plan_sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(["chatgpt", "br_test", WORK_CHAIN], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        drop(stmt);
+        let plan_text = details.join(" | ");
+        assert!(
+            !plan_text.contains("SCAN continuity_chains"),
+            "unexpected full scan of continuity_chains: {plan_text}"
+        );
+        assert!(
+            plan_text.contains("idx_continuity_provider_session"),
+            "expected indexed provider-session lookup: {plan_text}"
+        );
+
+        let (_endpoint_ref, dispatch_id) = applied_submit_fixture(
+            &mut store,
+            Some(WORK_CHAIN),
+            "indexed scope prompt",
+            "indexed-scope-key",
+        );
+        let session_ref = store
+            .browser_dispatch(&dispatch_id)
+            .unwrap()
+            .unwrap()
+            .target_session_ref;
+        store
+            .update_browser_dispatch(BrowserDispatchUpdateInput {
+                dispatch_id: &dispatch_id,
+                expected_generation: 7,
+                delivery_state: BrowserDeliveryState::Applied,
+                generation_owner: Some(7),
+                accepted_user_message_ref: Some("user-msg-idx"),
+                updated_at: 12,
+            })
+            .unwrap();
+        let settled = store
+            .settle_browser_dispatch_result_for_dispatch(
+                &dispatch_id,
+                BrowserDispatchResultInput {
+                    provider: "chatgpt",
+                    session_ref: &session_ref,
+                    expected_generation: 7,
+                    accepted_user_message_ref: "user-msg-idx",
+                    assistant_message_ref: "assistant-msg-idx",
+                    assistant_text: "indexed settled answer",
+                    observed_at: 13,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
+                .unwrap(),
+            Some("indexed settled answer".to_owned())
+        );
+
+        // Inactive chain must fail closed (Ok(None)).
+        store
+            .conn
+            .execute(
+                "UPDATE continuity_chains SET status = 'archived' WHERE work_chain_id = ?1",
+                [WORK_CHAIN],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .browser_dispatch_result_answer(&settled.dispatch)
                 .unwrap(),
             None
         );
